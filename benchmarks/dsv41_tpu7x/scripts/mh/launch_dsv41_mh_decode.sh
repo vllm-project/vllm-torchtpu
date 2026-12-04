@@ -5,7 +5,8 @@
 # Required env (written to /tmp/mh_env.sh by run_mh_decode.py):
 #   HOST_INDEX (0 = head), NUM_HOSTS, HEAD_IP, DP_LOCAL (8), POD_IP (this host's routable IP)
 # Optional: DSPARK_TOKENS (5), MAX_NUM_SEQS (64), MNBT (384), COMPILE_SIZES, PORT (9400),
-#           DP_RPC_PORT (29500), TORCH_TPU_DP_MASTER_PORT (29700), DSV41_EXTRA_SERVE_ARGS
+#           DP_RPC_PORT (29500), TORCH_TPU_DP_MASTER_PORT (29700), DSV41_EXTRA_SERVE_ARGS,
+#           MH_TCMALLOC (0; 1 = also preload tcmalloc, see below)
 set -uo pipefail
 source /tmp/mh_env.sh
 : "${HOST_INDEX:?}" "${NUM_HOSTS:?}" "${HEAD_IP:?}" "${DP_LOCAL:=8}" "${POD_IP:?}"
@@ -35,6 +36,24 @@ export TORCH_TPU_DP_MASTER_PORT="${TORCH_TPU_DP_MASTER_PORT:-29700}"
 export GCE_METADATA_HOST=127.0.0.1:80 GCE_METADATA_IP=127.0.0.1
 export GOOGLE_CLOUD_PROJECT=tpu-prod-env-one-vm GCLOUD_PROJECT=tpu-prod-env-one-vm
 export LD_PRELOAD=/workspace/metadata_hook.so
+# Opt-in (MH_TCMALLOC=1): also preload tcmalloc. The plain assignment above drops any
+# allocator the image preloads, and torch_tpu then warns in every engine/worker process
+# (mh8 launches 1-4) that host performance may be degraded by glibc ptmalloc contention.
+# TCMALLOC_AGGRESSIVE_DECOMMIT returns freed pages to the OS (weight-load buffers would
+# otherwise stay resident). A no-op with a log line when no tcmalloc library exists.
+if [[ "${MH_TCMALLOC:-0}" == "1" ]]; then
+  _tcm=""
+  for _c in /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4 /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4; do
+    [[ -f "$_c" ]] && { _tcm="$_c"; break; }
+  done
+  if [[ -n "$_tcm" ]]; then
+    export LD_PRELOAD="${LD_PRELOAD}:${_tcm}" TCMALLOC_AGGRESSIVE_DECOMMIT="${TCMALLOC_AGGRESSIVE_DECOMMIT:-true}"
+    echo "[MH-LAUNCH] tcmalloc preloaded: LD_PRELOAD=${LD_PRELOAD}"
+  else
+    echo "[MH-LAUNCH] MH_TCMALLOC=1 but no libtcmalloc found; continuing with glibc malloc"
+  fi
+  unset _tcm _c
+fi
 
 # ---- same DSv4.1 decode runtime env as the single-host decode server
 export VLLM_CACHE_ROOT="${CACHE_ROOT}/vllm" VLLM_XLA_CACHE_PATH="${CACHE_ROOT}/xla"
