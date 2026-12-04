@@ -23,6 +23,10 @@ expert weight ring with grouped whole-expert FP4 slots:
      NaNs), dynamically quantizes per row to ``FP8``, and accumulates its
      block-scaled ``w2`` down projection (``fp4 -> fp8`` widen per ``bk2``
      K-block) into ``owner_ref [M, H] f32``.
+
+The all-reduce takes the chip-pair and piece settings of ``moe_tp_decode``
+(``ag_pairs``, ``exchange_pieces``): the same output bits, and the kernel name
+gains ``-pairs_<rows>`` / ``-pieces_<rows>``.
 """
 
 import functools
@@ -125,6 +129,8 @@ def kernel_name(
     fast: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = _W2_N_CHUNK,
+    pair_rows: int = 0,
+    piece_rows: int = 0,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -137,6 +143,10 @@ def kernel_name(
         name += "-sm"
     if num_experts is not None and num_experts != experts:
         name += f"-ne_{num_experts}"
+    if pair_rows:
+        name += f"-pairs_{pair_rows}"
+    if piece_rows:
+        name += f"-pieces_{piece_rows}"
     if fast:
         name += "-fast"
     return name
@@ -158,6 +168,8 @@ def can_use_moe_tp_decode_nvfp4(
     topk: int,
     n_ranks: int,
     w2_n_chunk: int = _W2_N_CHUNK,
+    ag_pairs: int = 0,
+    exchange_pieces: int = 0,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel."""
     info = pltpu.get_tpu_info()
@@ -213,7 +225,10 @@ def can_use_moe_tp_decode_nvfp4(
         return False
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
-    spec = all_reduce.make_spec(n_ranks, m, h)
+    try:
+        spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+    except ValueError:
+        return False
     g = group_size(i, experts)
     plan = _vmem_plan(
         m,
@@ -555,6 +570,8 @@ def _kernel(
         "hbm_operands",
         "split_meta",
         "w2_n_chunk",
+        "ag_pairs",
+        "exchange_pieces",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -580,6 +597,8 @@ def moe_tp_decode_nvfp4(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = _W2_N_CHUNK,
+    ag_pairs: int = 0,
+    exchange_pieces: int = 0,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -607,6 +626,11 @@ def moe_tp_decode_nvfp4(
       split_meta: pass n_valid, rank, experts_start as three int32[1] scalar
         prefetch buffers rather than one stacked int32[3].
       w2_n_chunk: output-column tile width for the w2 down projection.
+      ag_pairs: the all-reduce's trim and full paths that exchange at least
+        this many rows all-gather by chip pairs (0: none); needs mesh
+        indices 2i and 2i + 1 on one chip (all_reduce.check_chip_pairs).
+      exchange_pieces: the all-reduce's trim and full paths that exchange at
+        least this many rows exchange by lane-group piece (0: none).
 
     Returns:
       bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
@@ -627,7 +651,7 @@ def moe_tp_decode_nvfp4(
             f"w2_n_chunk {w2_n_chunk} must be positive and a multiple of "
             f"{info.num_lanes}"
         )
-    ar_spec = all_reduce.make_spec(n_ranks, m, h)
+    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     g = group_size(i, experts)
     plan = _vmem_plan(
         m,
@@ -751,6 +775,8 @@ def moe_tp_decode_nvfp4(
             fast,
             split_meta,
             w2_n_chunk,
+            ar_spec.pair_rows,
+            ar_spec.piece_rows,
         ),
     )(
         *metas,

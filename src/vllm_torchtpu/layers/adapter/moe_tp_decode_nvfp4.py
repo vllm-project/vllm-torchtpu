@@ -8,7 +8,8 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major FP4
 (default off):
   - At ``n < 16``, pads ``x`` and ``scores`` to ``m = 16``, runs
     ``moe_tp_decode_nvfp4`` (W4A8 grouped FP4 decode kernel + in-kernel
-    all-reduce), and slices ``[:n]``.
+    all-reduce, with ``moe_tp_decode``'s chip-pair and piece settings), and
+    slices ``[:n]``.
   - At ``n in (16, 32, 64)``, runs ``moe_tp_decode_nvfp4`` directly.
   - At ``n > 64`` (mixed / prefill buckets), runs
     ``fused_moe_prefill_nvfp4_stage_a`` (W4A16 default, Stage-A whole-expert
@@ -26,6 +27,7 @@ linear expert placement) and plain TP MoE (``tp_size == n_ranks``).
 """
 
 import dataclasses
+import functools
 import types
 from typing import TYPE_CHECKING, Any, cast
 
@@ -189,6 +191,9 @@ def _admit(
             return f"missing {s13_attr} / {s2_attr}"
         return (w13_scale, w2_scale)
 
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+
     def _build_statics(
         base: dict[str, Any],
         rnr: Any,
@@ -251,6 +256,8 @@ def _admit(
             prefill_above=prefill_above,
             prefill_act_mode=prefill_act_mode,
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
+            ag_pairs=ag_pairs,
+            exchange_pieces=exchange_pieces,
         )
 
     return fp8_decode._admit_common(
@@ -260,7 +267,11 @@ def _admit(
         pre_check=_pre_check,
         get_scales=_get_scales,
         row_buckets=kernel.ROW_BUCKETS,
-        can_use_fn=kernel.can_use_moe_tp_decode_nvfp4,
+        can_use_fn=functools.partial(
+            kernel.can_use_moe_tp_decode_nvfp4,
+            ag_pairs=ag_pairs,
+            exchange_pieces=exchange_pieces,
+        ),
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
             f"{w13.dtype}, s13 {list(scales[0].shape)}, "
@@ -445,6 +456,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             topk=statics.topk,
             n_ranks=n_ranks,
             w2_n_chunk=statics.w2_n_chunk,
+            ag_pairs=statics.ag_pairs,
+            exchange_pieces=statics.exchange_pieces,
         ),
         decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
             kernel.moe_tp_decode_nvfp4(
@@ -461,6 +474,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 hbm_operands=statics.hbm_operands,
                 split_meta=statics.split_meta,
                 w2_n_chunk=statics.w2_n_chunk,
+                ag_pairs=statics.ag_pairs,
+                exchange_pieces=statics.exchange_pieces,
             )
         ),
         above_fn=_above,
@@ -499,6 +514,8 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         env_flag=_ENV_FLAG,
         log_tag="moe_tp_decode_nvfp4",
         log_obj=logger,
+        ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
+        pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
     )
 
 

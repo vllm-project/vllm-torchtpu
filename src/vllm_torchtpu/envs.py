@@ -1479,7 +1479,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on-chip copy latency. The reduce-scatter and its f32 sum are unchanged
     # and the same bytes land in the same places, so the output bits are the
     # same. Needs mesh indices 2i and 2i + 1 on one chip (checked at arming).
-    # Kernel names gain -pairs_<rows>.
+    # Kernel names gain -pairs_<rows>. moe_tp_decode_nvfp4 takes it too.
     "TPU_MOE_TP_DECODE_AG_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_AG_PAIRS", 0),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows (0: none) exchange each column chunk
@@ -1489,7 +1489,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # arrive, so the two rounds overlap. Each element gets the same f32 sum in
     # rank order and lands in the same place, so the output bits are the same.
     # The fold path stays serial. Works with TPU_MOE_TP_DECODE_AG_PAIRS.
-    # Kernel names gain -pieces_<rows>. Default off.
+    # Kernel names gain -pieces_<rows>. moe_tp_decode_nvfp4 takes it too.
+    # Default off.
     "TPU_MOE_TP_DECODE_EXCHANGE_PIECES": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES", 0
     ),
