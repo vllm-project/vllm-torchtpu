@@ -183,3 +183,29 @@ def patch_executor_for_pp_buffered(vllm_config: Any) -> None:
         stages + extra,
         _ring_chunks_needed,
     )
+
+
+def patch_executor_for_pp_handoff(vllm_config: Any) -> None:
+    """Install the engine side of the configured hand-off: this module's
+    under ``TPU_PP_HANDOFF=buffered``, ``pp_push``'s lockstep push and settle
+    otherwise. A process installs one of the two, so one ring widening
+    applies; the lockstep push is never installed beside the buffered
+    hand-off, whose workers wait on no push."""
+    if buffered_handoff():
+        patch_executor_for_pp_buffered(vllm_config)
+        return
+    from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+
+    patch_executor_for_pp_wave(vllm_config)
+
+
+def widen_handoff_message_rings(vllm_config: Any) -> None:
+    """Widen a worker's reply ring for the configured hand-off, before vLLM
+    builds it: ``widen_message_rings`` under ``TPU_PP_HANDOFF=buffered``,
+    ``pp_push``'s otherwise."""
+    if buffered_handoff():
+        widen_message_rings(vllm_config)
+        return
+    from vllm_torchtpu.distributed import pp_push
+
+    pp_push.widen_message_rings(vllm_config)
