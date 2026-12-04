@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+from typing import cast
 
 import jax
 from jax import numpy as jnp
@@ -25,12 +26,21 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     dense_expert_moe,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    SCATTER_FULL_COLLECTIVE_ID,
+    ArrayOrStruct,
     MlpOptions,
     MlpWeights,
+    OwnerTailInputs,
+    ScatterExtraInputs,
+    ScatterInputs,
+    ScatterOptions,
+    ScatterTargets,
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
+    gmm_v2_mlp_scatter,
     mlp_supported,
+    scatter_rows_supported,
 )
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
@@ -75,6 +85,10 @@ _ONEHOT_AUTO_CAP = 512
 # TPU_MOE_RAGGED_A2A by default.
 _ONEHOT_DECODE_CAP = 3840
 _FP4_BITS = 4
+_HIDDEN_NDIM = 2
+_WEIGHT_NDIM = 3
+_BLOCK_SCALE_3D_NDIM = 3
+_INT32_VALUE_BITS = 31
 # Decode/verify routed-row cap for the fused gate/up + down MLP kernel; larger
 # prefill chunks stay on separate gate/up and down GMM launches.
 _MLP_KERNEL_MAX_ROWS = 4096
@@ -252,14 +266,14 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
-def _is_fp4_weight(rhs: jax.Array) -> bool:
+def _is_fp4_weight(rhs: ArrayOrStruct) -> bool:
     """Return whether ``rhs`` uses a 4-bit floating-point storage dtype.
 
     Args:
-        rhs: Weight tensor to inspect.
+        rhs: Weight tensor or ``ShapeDtypeStruct`` to inspect.
 
     Returns:
-        True when ``rhs`` is a 4-bit floating-point array.
+        True when ``rhs`` has a 4-bit floating-point dtype.
     """
     return (
         jnp.issubdtype(rhs.dtype, jnp.floating)
@@ -894,6 +908,507 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class ScatterMoEWeights:
+    """Weights, optional scales, and optional biases inspected by scatter admission.
+
+    Attributes:
+        w1: Gate/up projection weights or shape/dtype spec.
+        w2: Down projection weights or shape/dtype spec.
+        w1_scale: Optional 3-D or 4-D gate/up block scales.
+        w2_scale: Optional 3-D or 4-D down block scales.
+        w1_bias: Optional gate/up biases (must be None for fused scatter).
+        w2_bias: Optional down biases (must be None for fused scatter).
+    """
+
+    w1: ArrayOrStruct
+    w2: ArrayOrStruct
+    w1_scale: ArrayOrStruct | None = None
+    w2_scale: ArrayOrStruct | None = None
+    w1_bias: ArrayOrStruct | None = None
+    w2_bias: ArrayOrStruct | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ScatterMoESupportConfig:
+    """Static routing and activation settings checked by ``scatter_moe_supported``.
+
+    Attributes:
+        num_routes: Total routes in the incoming batch.
+        max_local_routes: Upper bound on local routes (0 uses ``num_routes``).
+        activation: Fused gate/up activation function name.
+        use_sparse_core: Whether SparseCore EP thresholds are enabled.
+        onehot_moe_permute_threshold: Maximum routes eligible for one-hot permute.
+        rhs_quant_dtype: Optional logical dtype for packed RHS carriers.
+    """
+
+    num_routes: int
+    max_local_routes: int
+    activation: str
+    use_sparse_core: bool
+    onehot_moe_permute_threshold: int
+    rhs_quant_dtype: jnp.dtype | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class ScatterRoutePlan:
+    """Expert-ordered local route plan consumed by ``fused_moe_scatter_planned``.
+
+    Attributes:
+        token_sorted: Source token index per sorted route ``int32[max_local_routes]``.
+        group_sizes: Active route count per local expert ``int32[local_num_experts]``.
+        dest_member: Destination member per sorted route ``int32[max_local_routes]``.
+        dest_row: Destination receive row per sorted route ``int32[max_local_routes]``.
+    """
+
+    token_sorted: jax.Array
+    group_sizes: jax.Array
+    dest_member: jax.Array
+    dest_row: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class PlannedScatterInputs:
+    """Dynamic inputs for ``fused_moe_scatter_planned``.
+
+    Attributes:
+        hidden_states: Input activations ``[num_tokens, hidden_size]``.
+        route_plan: Expert-ordered local route plan.
+        member_id: Single-element ``int32[1]`` identifying this mesh member.
+        expected_recv: Single-element ``int32[1]`` incoming remote row count.
+        extra: Optional extra rows sent once at entry overlapping compute.
+        tail: Optional owner-tail routing metadata for fused owner combine.
+    """
+
+    hidden_states: jax.Array
+    route_plan: ScatterRoutePlan
+    member_id: jax.Array
+    expected_recv: jax.Array
+    extra: ScatterExtraInputs | None = None
+    tail: OwnerTailInputs | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PlannedScatterOptions:
+    """Static mesh and MoE dispatch options for ``fused_moe_scatter_planned``.
+
+    Attributes:
+        activation: Fused gate/up activation function name.
+        num_recv_rows: Row capacity of the primary receive buffer.
+        axes: Ordered mesh axis names numbering members row-major.
+        axis_sizes: Member count for each axis in ``axes``.
+        collective_id: Non-negative barrier semaphore collective identifier.
+        num_extra_recv_rows: Row capacity of the optional secondary receive buffer.
+        rhs_quant_dtype: Optional logical dtype for packed RHS carriers.
+    """
+
+    activation: str
+    num_recv_rows: int
+    axes: tuple[str, ...]
+    axis_sizes: tuple[int, ...]
+    collective_id: int = SCATTER_FULL_COLLECTIVE_ID
+    num_extra_recv_rows: int = 0
+    rhs_quant_dtype: jnp.dtype | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class LocalRoutesInputs:
+    """Dynamic inputs for ``onehot_moe_local_routes``.
+
+    Attributes:
+        hidden_states: Input activations ``[num_tokens, hidden_size]``.
+        topk_weights: Routing weights ``[num_tokens, topk]``.
+        topk_ids: Local expert IDs ``[num_tokens, topk]`` (negative = non-local).
+    """
+
+    hidden_states: jax.Array
+    topk_weights: jax.Array
+    topk_ids: jax.Array
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class LocalRoutesOptions:
+    """Static configuration for ``onehot_moe_local_routes``.
+
+    Attributes:
+        max_local_routes: Upper bound on local routes materialized.
+        padded_hidden_size: Hidden dimension expected by ``w1``.
+        activation: Fused gate/up activation function name.
+        rhs_quant_dtype: Optional logical dtype for packed RHS carriers.
+        skip_padded_tokens: Whether zero-weight routes are dropped as padding.
+    """
+
+    max_local_routes: int
+    padded_hidden_size: int
+    activation: str
+    rhs_quant_dtype: jnp.dtype | None = None
+    skip_padded_tokens: bool = False
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LocalSortConfig:
+    """Static expert count and route cap for bounded expert-order sorting."""
+
+    local_num_experts: int
+    max_local_routes: int
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SortedLocalRoutes:
+    """Bounded expert-sorted route indices, validity flags, counts, and weights."""
+
+    route_sorted: jax.Array
+    valid_sorted: jax.Array
+    group_sizes: jax.Array
+    weights_sorted: jax.Array
+
+
+def _onehot_local_routes_allowed(
+    local_routes: int,
+    *,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+) -> bool:
+    """Return whether bounded local-route one-hot execution is allowed.
+
+    Args:
+        local_routes: Upper bound on local routes materialized.
+        use_sparse_core: Whether SparseCore EP thresholds are enabled.
+        onehot_moe_permute_threshold: Max routes eligible for one-hot permute.
+
+    Returns:
+        True when SparseCore thresholds admit ``local_routes`` and owner
+        output mode is not enabled.
+    """
+    return (
+        local_routes > 0
+        and use_sparse_core
+        and local_routes <= onehot_moe_permute_threshold
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+    )
+
+
+def _pack_and_sort_local_routes(
+    local_ids: jax.Array,
+    valid: jax.Array,
+    config: _LocalSortConfig,
+    flat_weights: jax.Array,
+) -> _SortedLocalRoutes:
+    """Sort valid local routes by ``(local_expert, route)`` and cap to budget.
+
+    Counts ``group_sizes`` strictly over the kept ``[:max_local_routes]`` slice
+    using sentinel bin ``local_num_experts`` so ``group_sizes.sum() <=
+    max_local_routes`` unconditionally even when valid routes exceed the cap.
+
+    Args:
+        local_ids: Flat local expert IDs ``[num_routes]`` (cast to ``int32``).
+        valid: Boolean validity mask ``[num_routes]``.
+        config: Static ``local_num_experts`` and ``max_local_routes`` bounds.
+        flat_weights: Flat routing weights ``[num_routes]`` sorted in lockstep
+            with the packed keys.
+
+    Returns:
+        ``_SortedLocalRoutes`` holding bounded route indices, validity mask,
+        per-expert counts, and sorted routing weights.
+
+    Raises:
+        ValueError: If ``max_local_routes`` is out of bounds or packed keys
+            exceed signed 32-bit integer range.
+    """
+    num_routes = local_ids.shape[0]
+    if config.max_local_routes <= 0 or config.max_local_routes > num_routes:
+        msg = (
+            "bounded local-route sort requires 0 < max_local_routes <= num_routes, "
+            f"got max_local_routes={config.max_local_routes}, num_routes={num_routes}"
+        )
+        raise ValueError(msg)
+    route_bits = max(1, (num_routes - 1).bit_length())
+    if config.local_num_experts.bit_length() + route_bits >= _INT32_VALUE_BITS:
+        msg = (
+            "bounded local-route packed key exceeds int32 range: "
+            f"local_num_experts={config.local_num_experts}, num_routes={num_routes}"
+        )
+        raise ValueError(msg)
+    keys = jnp.where(valid, local_ids.astype(jnp.int32), config.local_num_experts)
+    route = jnp.arange(num_routes, dtype=jnp.int32)
+    packed_keys = jnp.left_shift(keys, route_bits) | route
+    packed, weights_sorted = jax.lax.sort((packed_keys, flat_weights), num_keys=1)
+    packed = packed[: config.max_local_routes]
+    weights_sorted = weights_sorted[: config.max_local_routes]
+    route_sorted = jnp.bitwise_and(packed, (1 << route_bits) - 1)
+    kept_experts = jnp.right_shift(packed, route_bits)
+    valid_sorted = kept_experts < config.local_num_experts
+    group_sizes = jnp.bincount(kept_experts, length=config.local_num_experts + 1)[
+        : config.local_num_experts
+    ].astype(jnp.int32)
+    return _SortedLocalRoutes(
+        route_sorted=route_sorted,
+        valid_sorted=valid_sorted,
+        group_sizes=group_sizes,
+        weights_sorted=weights_sorted,
+    )
+
+
+def onehot_moe_local_routes(
+    inputs: LocalRoutesInputs,
+    weights: ExpertMlpWeights,
+    options: LocalRoutesOptions,
+) -> jax.Array:
+    """Run one-hot permute, expert MLP, and one-hot combine over local routes.
+
+    Valid routes sort first in stable expert order, keeping the first
+    ``options.max_local_routes`` rows through the expert MLP and combine
+    matmul with ``group_sizes`` counted strictly over the kept slice.
+
+    Args:
+        inputs: Hidden states, routing weights, and already-local expert IDs.
+        weights: Gate/up and down weights, optional scales, and optional biases.
+        options: Local route cap, padded hidden size, activation, and flags.
+
+    Returns:
+        Combined local expert output ``[num_tokens, padded_hidden_size]``.
+
+    Raises:
+        ValueError: If ``max_local_routes`` is out of bounds or packed sort
+            keys exceed signed 32-bit integer range.
+    """
+    num_tokens = inputs.hidden_states.shape[0]
+    local_num_experts = weights.w1.shape[0]
+    topk = inputs.topk_ids.shape[1]
+    ids = inputs.topk_ids.astype(jnp.int32).reshape(-1)
+    flat_weights = inputs.topk_weights.reshape(-1)
+    valid = (ids >= 0) & (flat_weights != 0) if options.skip_padded_tokens else ids >= 0
+    sorted_routes = _pack_and_sort_local_routes(
+        ids,
+        valid,
+        _LocalSortConfig(
+            local_num_experts=local_num_experts,
+            max_local_routes=options.max_local_routes,
+        ),
+        flat_weights,
+    )
+    row_sorted = sorted_routes.route_sorted // topk
+    weights_sorted = sorted_routes.weights_sorted
+
+    onehot = jax.nn.one_hot(row_sorted, num_tokens, dtype=inputs.hidden_states.dtype)
+    permuted = onehot @ inputs.hidden_states
+    permuted = jnp.pad(
+        permuted, ((0, 0), (0, options.padded_hidden_size - permuted.shape[1]))
+    )
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    gmm2_res = expert_mlp(
+        permuted,
+        weights,
+        sorted_routes.group_sizes,
+        group_offset,
+        ExpertMlpOptions(
+            activation=options.activation,
+            rhs_quant_dtype=options.rhs_quant_dtype,
+        ),
+    )
+    # Rows past the computed prefix are never written by the expert MLP.
+    computed = jnp.arange(
+        gmm2_res.shape[0], dtype=jnp.int32
+    ) < sorted_routes.group_sizes.sum(dtype=jnp.int32)
+    gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+    combine = (
+        onehot.T.astype(gmm2_res.dtype) * weights_sorted * sorted_routes.valid_sorted
+    )
+    return (combine @ gmm2_res).astype(permuted.dtype)
+
+
+def _normalize_scale_4d(scale: jax.Array | None) -> jax.Array | None:
+    """Expand an optional 3-D ``[E, blocks, N]`` scale tensor to 4-D.
+
+    Args:
+        scale: Optional 3-D or 4-D block-scale array.
+
+    Returns:
+        4-D ``[E, blocks, 1, N]`` scale array when ``scale`` is 3-D, otherwise
+        ``scale`` unchanged.
+    """
+    if scale is not None and scale.ndim == _BLOCK_SCALE_3D_NDIM:
+        return jnp.expand_dims(scale, 2)
+    return scale
+
+
+def scatter_moe_supported(
+    hidden_states: ArrayOrStruct,
+    weights: ScatterMoEWeights,
+    config: ScatterMoESupportConfig,
+) -> bool:
+    """Return whether ``fused_moe_scatter_planned`` supports these static specs.
+
+    Requires 3-D block-scaled weights without biases (``block_size >= 128``
+    verified through ``mlp_supported``), bfloat16 activations with 2048-aligned
+    hidden width, and local routes within both the one-hot permute threshold
+    and the fused MLP row cap.
+
+    Args:
+        hidden_states: Input activations or spec ``[num_tokens, hidden_size]``.
+        weights: Gate/up and down weights, optional scales, and optional biases.
+        config: Static routing, activation, and quantization settings.
+
+    Returns:
+        True when the planned scatter MoE kernel supports this configuration.
+    """
+    if (
+        weights.w1_bias is not None
+        or weights.w2_bias is not None
+        or weights.w1_scale is None
+        or weights.w2_scale is None
+        or hidden_states.ndim != _HIDDEN_NDIM
+        or weights.w1.ndim != _WEIGHT_NDIM
+        or weights.w2.ndim != _WEIGHT_NDIM
+    ):
+        return False
+    num_tokens, hidden_size = hidden_states.shape
+    local_routes = min(config.max_local_routes or config.num_routes, config.num_routes)
+    if not (
+        _onehot_local_routes_allowed(
+            local_routes,
+            use_sparse_core=config.use_sparse_core,
+            onehot_moe_permute_threshold=config.onehot_moe_permute_threshold,
+        )
+        and not (0 < num_tokens <= _DENSE_EXPERT_THRESHOLD)
+        and local_routes <= _MLP_KERNEL_MAX_ROWS
+        and weights.w1.dtype == weights.w2.dtype
+        and get_packing_factor(weights.w1.dtype, config.rhs_quant_dtype) == 1
+        and weights.w1.shape[1] == hidden_size
+        and weights.w2.shape[2] == hidden_size
+        and scatter_rows_supported(hidden_states.dtype, hidden_size)
+    ):
+        return False
+    w1_scale = jax.eval_shape(_normalize_scale_4d, weights.w1_scale)
+    w2_scale = jax.eval_shape(_normalize_scale_4d, weights.w2_scale)
+    rows = jax.ShapeDtypeStruct((local_routes, hidden_size), hidden_states.dtype)
+    mlp_weights = MlpWeights(
+        w1=weights.w1,
+        w2=weights.w2,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+    mlp_options = MlpOptions(
+        fuse_act=config.activation,
+        down_parts=1,
+        maybe_quantize_lhs=not _is_fp4_weight(weights.w1),
+        rhs_quant_dtype=config.rhs_quant_dtype,
+    )
+    return mlp_supported(
+        rows,
+        mlp_weights,
+        jax.ShapeDtypeStruct((weights.w1.shape[0],), jnp.int32),
+        mlp_options,
+    )
+
+
+def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Array:
+    """Gather rows ``token_sorted`` of ``hidden_states`` via one-hot matmul.
+
+    Out-of-range indices yield zero rows. Non-finite entries in
+    ``hidden_states`` are zeroed before the matmul so they cannot contaminate
+    unrelated rows.
+
+    Args:
+        hidden_states: Input activations ``[num_tokens, hidden_size]``.
+        token_sorted: Source row indices ``[num_routes]``.
+
+    Returns:
+        Permuted activations ``[num_routes, hidden_size]``.
+    """
+    num_tokens = hidden_states.shape[0]
+    finite_hidden = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+    onehot = jax.nn.one_hot(token_sorted, num_tokens, dtype=hidden_states.dtype)
+    return onehot @ finite_hidden
+
+
+@functools.partial(jax.jit, static_argnames=("options",))
+def fused_moe_scatter_planned(
+    inputs: PlannedScatterInputs,
+    weights: MlpWeights,
+    *,
+    options: PlannedScatterOptions,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Run planned expert MLP with overlapped remote-DMA scatter to owners.
+
+    Permutes ``inputs.hidden_states`` via ``onehot_permute`` according to
+    ``inputs.route_plan.token_sorted`` and invokes ``gmm_v2_mlp_scatter`` so
+    each routed expert output lands directly at
+    ``(route_plan.dest_member[j], route_plan.dest_row[j])``.
+
+    Caller contract:
+        ``inputs.route_plan`` must hold expert-ordered local routes with
+        ``group_sizes.sum() <= token_sorted.shape[0]`` and in-bounds
+        destination indices. ``inputs.expected_recv`` must equal the exact
+        number of remote rows routed to this member across all peers to avoid
+        a receive-semaphore hang.
+
+    Args:
+        inputs: Activations, expert-ordered route plan, member ID, incoming row
+            count, and optional extra rows and owner-tail metadata.
+        weights: Gate/up and down weights with 3-D or 4-D block scales.
+        options: Static activation, mesh axes, buffer capacities, and collective ID.
+
+    Returns:
+        Result of ``gmm_v2_mlp_scatter``: owner-tail summed output when
+        ``inputs.tail`` is provided, ``(recv, extra_recv)`` when ``inputs.extra``
+        is provided without tail, or ``recv`` otherwise.
+
+    Raises:
+        ValueError: If block scales are missing from ``weights``.
+    """
+    if weights.w1_scale is None or weights.w2_scale is None:
+        msg = (
+            "fused_moe_scatter_planned requires block-scaled w1_scale and w2_scale, "
+            f"got w1_scale={weights.w1_scale is not None}, "
+            f"w2_scale={weights.w2_scale is not None}"
+        )
+        raise ValueError(msg)
+    normalized_weights = MlpWeights(
+        w1=weights.w1,
+        w2=weights.w2,
+        w1_scale=_normalize_scale_4d(cast("jax.Array", weights.w1_scale)),
+        w2_scale=_normalize_scale_4d(cast("jax.Array", weights.w2_scale)),
+    )
+    permuted_x = onehot_permute(inputs.hidden_states, inputs.route_plan.token_sorted)
+    scatter_inputs = ScatterInputs(
+        lhs=permuted_x,
+        group_sizes=inputs.route_plan.group_sizes,
+        group_offset=jnp.array([0], dtype=jnp.int32),
+        targets=ScatterTargets(
+            dest_member=inputs.route_plan.dest_member,
+            dest_row=inputs.route_plan.dest_row,
+            member_id=inputs.member_id,
+            expected_recv=inputs.expected_recv,
+        ),
+        extra=inputs.extra,
+        tail=inputs.tail,
+    )
+    scatter_options = ScatterOptions(
+        num_recv_rows=options.num_recv_rows,
+        num_extra_recv_rows=options.num_extra_recv_rows,
+        axes=options.axes,
+        axis_sizes=options.axis_sizes,
+        collective_id=options.collective_id,
+        mlp=MlpOptions(
+            fuse_act=options.activation,
+            down_parts=1,
+            maybe_quantize_lhs=not _is_fp4_weight(weights.w1),
+            rhs_quant_dtype=options.rhs_quant_dtype,
+        ),
+    )
+    return gmm_v2_mlp_scatter(
+        scatter_inputs,
+        normalized_weights,
+        options=scatter_options,
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -906,6 +1421,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "max_local_routes",
     ),
 )
 def fused_moe_func(
@@ -929,6 +1445,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    max_local_routes: int = 0,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -952,14 +1469,23 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    Args:
+        max_local_routes: Optional caller-enforced upper bound on active local
+            routes per rank (default ``0`` keeps the standard path). When
+            positive under EP with ``row_info=None``, ``return_rows=False``,
+            and ``local_routes <= onehot_moe_permute_threshold``, routes are
+            sorted and capped to ``min(max_local_routes, num_routes)`` via
+            ``onehot_moe_local_routes``; callers must ensure
+            ``max_local_routes >= active local routes`` on that path because
+            routes beyond the cap are silently truncated by
+            ``_pack_and_sort_local_routes``.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
-        w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
-        w2_scale = jnp.expand_dims(w2_scale, 2)
+    w1_scale = _normalize_scale_4d(w1_scale)
+    w2_scale = _normalize_scale_4d(w2_scale)
 
     num_tokens, hidden_size = hidden_states.shape
 
@@ -980,7 +1506,24 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
+    num_routes = num_tokens * topk
+    local_routes = min(max_local_routes or num_routes, num_routes)
+    # Opt-in bounded local-routes path: default max_local_routes == 0 keeps
+    # the standard routed GMM path.
+    local_routes_path = (
+        max_local_routes > 0
+        and row_info is None
+        and not return_rows
+        and use_ep
+        and _onehot_local_routes_allowed(
+            local_routes,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        )
+    )
+    if (
+        use_ep and use_sparse_core and num_routes <= onehot_moe_permute_threshold
+    ) or local_routes_path:
         # The one-hot permute and unpermute are matmuls across all tokens, and
         # 0 * NaN == NaN: one token with a non-finite hidden state or routing
         # weight would turn every token's output into NaN. Zero those values
@@ -1021,6 +1564,30 @@ def fused_moe_func(
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
+
+    if local_routes_path:
+        return onehot_moe_local_routes(
+            LocalRoutesInputs(
+                hidden_states=hidden_states,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+            ),
+            ExpertMlpWeights(
+                w1=w1,
+                w1_scale=w1_scale,
+                w1_bias=w1_bias,
+                w2=w2,
+                w2_scale=w2_scale,
+                w2_bias=w2_bias,
+            ),
+            LocalRoutesOptions(
+                max_local_routes=local_routes,
+                padded_hidden_size=padded_hidden_size,
+                activation=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+                skip_padded_tokens=skip_padded_tokens,
+            ),
+        )[:num_tokens, :hidden_size]
 
     (
         x,
