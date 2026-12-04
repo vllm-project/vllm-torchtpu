@@ -169,7 +169,11 @@ def test_test_packer_matches_runtime_quantizer():
     q, s = fp4pc.quant_kn(w, native=False)
     # Same backend as torch (CPU): a TPU f32 divide may move a value that sits exactly
     # on a rounding boundary, which random data has and FP4-grid data does not.
-    with jax.default_device(jax.devices("cpu")[0]):
+    try:
+        cpu = jax.devices("cpu")[0]
+    except RuntimeError:  # a TPU-only process (JAX_PLATFORMS=tpu)
+        pytest.skip("no CPU backend; run with JAX_PLATFORMS=cpu")
+    with jax.default_device(cpu):
         c_j, s_j = wi.fp4_columns(jnp.asarray(w.float().numpy()).astype(jnp.bfloat16))
         car = np.asarray(wi.fp4_carrier(c_j))
     assert np.array_equal(np.asarray(c_j, np.uint8), fp4pc.unpack(q).numpy())

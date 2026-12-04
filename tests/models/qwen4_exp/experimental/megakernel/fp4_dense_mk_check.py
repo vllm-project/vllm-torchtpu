@@ -154,6 +154,9 @@ def main() -> int:
         (ws, "test_two_groups_on_tpu", {"mp": True, "fp4": True}),
     ]
     only = set(sys.argv[1:])
+    # Usage on a TPU host: run the TPU group, then `JAX_PLATFORMS=cpu
+    # XLA_FLAGS=--xla_force_host_platform_device_count=8 ... match_reference
+    # test_test_packer` for the interpret-mode and CPU cross-check group.
     failed = 0
     for mod, name, kw in cases:
         label = name + ("" if "fp4" not in kw else f"[fp4={kw['fp4']}]")
