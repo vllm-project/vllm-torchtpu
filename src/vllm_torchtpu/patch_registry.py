@@ -166,6 +166,11 @@ PATCHES = (
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
         ("engine_core",),
     ),
+    # q38 D1e (RBPAR port): VLLM_TPU_HOST_GC in the engine core (inert unset).
+    Patch(
+        "vllm_torchtpu.core.host_knobs:patch_engine_core_for_host_knobs",
+        ("engine_core",),
+    ),
     Patch(
         "vllm_torchtpu.core.preproc_in_wait:patch_preproc_in_wait",
         ("engine_core",),
