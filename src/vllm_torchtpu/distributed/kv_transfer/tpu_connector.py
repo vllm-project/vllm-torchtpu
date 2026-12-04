@@ -6093,7 +6093,13 @@ class TPURaidenConnectorWorker:
             0.5 * float(dist_utils.get_p2p_wait_pull_timeout()),
             time.time(),
             tp_group,
+            wait_hook=self._stage3_admission_wait_hook(),
         )
+
+    def _stage3_admission_wait_hook(self) -> Any:
+        """Host work run while batched admission's collective is in flight
+        (``stage3_admission.prepare``); None waits synchronously."""
+        return None
 
     def _stage3_admission_free_map(self) -> Any:
         """The local free map of model-owned destination storage, or None."""
