@@ -25,6 +25,7 @@ from vllm.v1.worker.encoder_cudagraph import (
 )
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed.collectives import synchronized_all_gather
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.mm_video_chunking import (
@@ -181,11 +182,8 @@ class MMEncoderManager(EncoderCudaGraphManager):
         # We compile the forward pass function using the TPU backend.
         # This acts as our XLA cache. We compile it once, and it will generate
         # separate XLA graphs for each unique budget size passed to it.
-        self._compiled_budget_forward = torch.compile(
-            self.model.encoder_cudagraph_forward,
-            backend="tpu",
-            fullgraph=True,
-            dynamic=False,
+        self._compiled_budget_forward = helper_compile("mm_encoder_budget_forward")(
+            self.model.encoder_cudagraph_forward
         )
 
         logger.info(
