@@ -157,7 +157,7 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 `Q38_OXPD_FORM=1` runs `_forms/oxpd` (Jiaxin's). Frozen forms never change; living forms (`b1`, `b3`, `d1121`, `hix`, `q38f`) take new
 levers env-keyed and default off.
 
-## Posted points (7 jobs, membership as of 2026-12-02 19:01Z: hix c32s4-r2 `j-85a59853` posted, nothing untagged; at 18:44Z hix c28s4 `j-4f7cc33d` posted and FP4 B6 `j-2cac7223` untagged; before that 2026-11-30 19:15Z)
+## Posted points (9 jobs, membership as of 2026-12-04 08:07Z: B5 Z2SG z64 `j-295c80c9` and z48 `j-c3a81364` posted (GSC), nothing untagged; at 2026-12-02 19:01Z hix c32s4-r2 `j-85a59853` posted, nothing untagged; at 18:44Z hix c28s4 `j-4f7cc33d` posted and FP4 B6 `j-2cac7223` untagged; before that 2026-11-30 19:15Z)
 
 | Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
 |---|---|---|---|---|---|---|
@@ -168,6 +168,8 @@ levers env-keyed and default off.
 | `j-b157161f-b75d-4283-ac5e` | 180.10 @ 169.53 (TTFT 7.43) | 1P1D c108, d32 k3 / p14, FP4-A | b7261403bd, Q38_FORM=b3 | `Q38_FORM=b3fa` | exact: _forms/b3fa == b7261403bd's _forms/b3 (tree fb68add9e6) | stored render |
 | `j-4f7cc33d-d6c7-4658-b620` | 57.69 @ 450.80 (TTFT 8.07) | Exos 1P1D c28, d4 k3 / p8, hix form, FP8 decode (`VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`) | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix` | `Q38_FORM=hixs` | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (J6 `j-2c187f4c-a276-4617-841d`) | stored render (Exos) |
 | `j-85a59853-3589-4602-99ba` | 59.48 @ 449.59 (TTFT 9.50) | Exos 1P1D c32, d4 k3 / p8, hix form, FP8 decode (`VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`); car `ea0a3f58`, as c28s4 except client concurrency 28 -> 32, salt and name | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix` | `Q38_FORM=hixs` | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) | stored render (Exos) |
+| `j-295c80c9-b541-44e1-b4e8` | 110.54 @ 213.00 (TTFT 9.79) | GSC 1P1D c64, 16 decode seats, decode MTP k3 / prefill MTP k1 (prefill PP8, decode TP8 / DCP4), FP4 decode (routed experts, load-time requant FP8 -> FP4 e2m1, layers 3..46; prefill FP8), Z2 paired KV (`QWEN4_EXP_PACK_MAIN_KV=1`); car `14e3cc55`; B5 Z2SG z64; posted 2026-12-04 08:07Z | GSC map-dir `tree_stk_d588b04a28` (COMMIT `d588b04a28`, SRC `ae422209a8`, 16260 files), `Q38_FORM=q38fxp` on both legs (form-gate log: q38fxp n=10 on decode + prefill, plain q38f n=0) | `Q38_FORM=q38fxp` | exact: the served `_forms/q38fxp` is git tree `e7c513f720`, the same tree as this branch's `_forms/q38fxp` (digest `aeb84fcd95bcb00d` / 654 files). `d588b04a28` sits on the PD branch's lineage, not this branch's; only the form tree and the shared files are claimed equal. Gate: served `244047d997` vs this branch's `9b0637d8c2` (names added only; disclosed). | stored render (GSC) |
+| `j-c3a81364-e354-4173-a37e` | 88.65 @ 223.32 (TTFT 2.05) | GSC 1P1D c48, 16 decode seats, decode MTP k3 / prefill MTP k1 (prefill PP8, decode TP8 / DCP4), FP4 decode (routed experts, load-time requant FP8 -> FP4 e2m1, layers 3..46; prefill FP8), Z2 paired KV (`QWEN4_EXP_PACK_MAIN_KV=1`); car `bfce7b6f`; B5 Z2SG z48; posted 2026-12-04 08:07Z | as z64: map-dir `tree_stk_d588b04a28`, `Q38_FORM=q38fxp` on both legs (form-gate log: q38fxp n=10, plain q38f n=0) | `Q38_FORM=q38fxp` | exact (as z64): served `_forms/q38fxp` tree `e7c513f720` == this branch's; gate `244047d997` -> `9b0637d8c2` disclosed. | stored render (GSC) |
 
 Correction (2026-11-30): an earlier draft of this file gave `j-2cac7223` the form `q38f` = `3b578d14ad` + PAIRKV. That missed the
 7-file Exos pre-patch its tree carried, so no dir on the branch equalled what it ran until `q38fx` was added (commit M5). This
@@ -186,8 +188,6 @@ tree inferred from identical tarball bytes and the same form key as a sibling wh
 
 | Car (job) | Ran (both legs) | Re-run here with | Code equality on this branch |
 |---|---|---|---|
-| B5 Z2SG z64 `q38-b5c-z2sg-c64s16-h224-fp4-gsc` (`j-295c80c9-b541-44e1-b4e8`, GSC, car `14e3cc55`): **read, VALID, not posted**: 110.54 Mtok/$ @ x 213.00 (TTFT p90 9.793 s); D2 0.05669 (< 0.10); ok 12033, dropped 702 (warm-up). GSC 1P1D c64, 16 decode seats, FP4 decode, Z2 paired KV. Posts only after the gate v3 pair (x56z3 / x48z3) PASS + `curve_postcheck.py` PASS on the pushed head + main's posting rule. | GSC map-dir `tree_stk_d588b04a28` (COMMIT `d588b04a28`, SRC `ae422209a8`, 16260 files), `Q38_FORM=q38fxp` on both legs (form-gate log: q38fxp n=10 on decode + prefill, plain q38f n=0) | `Q38_FORM=q38fxp` | exact: the served `_forms/q38fxp` is git tree `e7c513f720`, the same tree as this branch's `_forms/q38fxp` (digest `aeb84fcd95bcb00d` / 654 files). `d588b04a28` sits on the PD branch's lineage, not this branch's; only the form tree and the shared files are claimed equal. Gate: served `244047d997` vs this branch's `9b0637d8c2` (names added only; disclosed). |
-| B5 Z2SG z48 `q38-b5c-z2sg-c48s16-h224-fp4-gsc` (`j-c3a81364-e354-4173-a37e`, GSC, car `bfce7b6f`): **read, VALID, not posted**: 88.65 Mtok/$ @ x 223.32 (TTFT p90 2.050 s); D2 0.05603 (< 0.10); ok 9288, dropped 526 (warm-up). GSC 1P1D c48, 16 decode seats, FP4 decode, Z2 paired KV. Posts only after the gate v3 pair (x56z3 / x48z3) PASS + `curve_postcheck.py` PASS on the pushed head + main's posting rule. | as z64: map-dir `tree_stk_d588b04a28`, `Q38_FORM=q38fxp` on both legs (form-gate log: q38fxp n=10, plain q38f n=0) | `Q38_FORM=q38fxp` | exact (as z64): served `_forms/q38fxp` tree `e7c513f720` == this branch's; gate `244047d997` -> `9b0637d8c2` disclosed. |
 | F16 r2 `q38-jxexos2-sheet-x-c56s16-h224-fp4-r2` (`j-d9ca650f-4165-4046-85e9`, Exos): **read, VALID, not posted**: 101.65 Mtok/$ @ x 214.63 (TTFT p90 6.17 s); D2 FAIL (draft-KV rows zeroed / landed = 0.509, bar < 0.10). Same form dirs as r1; only the salt and the name changed. | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | F12 `q38-jxexos2-sheet-x-c48s12-h224-fp4` (`j-b51183e2-7ab2-4597-bc91`, Exos): **read, VALID, not posted**: 86.33 Mtok/$ @ x 246.79 (TTFT p90 5.20 s); D2 FAIL (0.353, bar < 0.10) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` | exact: `q38fx` == that tree's `q38f` file by file (measured on the VM) |
 | F16 r1 `q38-jxexos2-sheet-x-c56s16-h224-fp4` (`j-751ce8a7-0c8a-4a9f-9079`, Exos): **VOID-INFRA**, no data (the A0 memory guard stopped the prefill leg: MemAvailable 540.1 GiB, other jobs' leftovers on the host) | Exos tree `tree_475cf570b2_fp4mkasfix12`, `Q38_FORM=q38f` | `Q38_FORM=q38fx` (its code; the run itself is void) | as F16 r2 |
@@ -233,6 +233,8 @@ and are replaced as re-runs with the zeroing fix land.
 | `j-0e5adfa9` (C2-f c184) | **0.3028** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-23d6b74d` (C2-f c176) | **0.2872** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-fb22a973` (C2-f c160) | **0.2616** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
+| `j-295c80c9` (Z2SG z64, GSC) | 0.05669 | B5-CLIMB-31 READ OF RECORD 2026-12-03 06:10Z (reader gscrd v1w2 `bb7e6a92` under the LOCKED addendum `b0b6faf3`; GSC route through Cloud Logging per main's GSC D2 route rule of 2026-12-03 08:50Z; never the GCS decode object) |
+| `j-c3a81364` (Z2SG z48, GSC) | 0.05603 | same read (B5-CLIMB-31 06:10Z) |
 
 The values marked 'in-pod reader `j-4e2d1860`' were re-read inside a CDK CPU pod by `q38-cpu-d2rd-r1` =
 `j-4e2d1860-8d43-4f47-9571` (FILLRD-4, 2026-12-01 04:32Z) from each job's own decode logs; each one equals the earlier
@@ -256,6 +258,54 @@ MK_L47_FOLD (VLLM_TPU_MK_L47_FOLD=1) is a fold, not a removal: model layer 47 (t
 
 Its server env is byte-identical to c28s4's (only client concurrency 28 -> 32, salt and name differ), so the gate pair
 `q38_jxv3gx28hx` and the fold and PACK disclosures above cover it unchanged.
+
+### `j-295c80c9` (Z2SG z64, GSC 1P1D c64, 110.54 @ 213.00) and `j-c3a81364` (Z2SG z48, GSC 1P1D c48, 88.65 @ 223.32): gate v3 pair x56z3 / x48z3 and the post disclosures
+
+Posted 2026-12-04 08:07Z by main with the post package `post_z2sg_1125_v2.sh` (sha256 `def6d57c`; EDIT wrapper `d35a21dc`). A
+tag-driven sheet row has no note field, so the disclosures live here and in main's POSTED line. The note texts are
+DASHCHK v1 s4.1 / s4.2 (`efa5e84a`) verbatim, each with the 'KV layout' line of DASHCHK v2 s4 (`5e0b765d`) added after
+'Config:', as DASHCHK v2 s4 directs. The wrong-label line (bench-json metadata fp8 / none) stays until the recipe fix
+(user item 22) lands.
+
+```text
+FP4 (decode) | draft exclusion by source + attach-range evidence; no explicit line
+q38-1p1d-curve-1125 + j-295c80c9-b541-44e1-b4e8 (B5, Z2SG z64, q38-b5c-z2sg-c64s16-h224-fp4-gsc): 110.54 Mtok/$ @ x 213.00, TTFT p90 9.79 s, D2 0.0567. Untag: none.
+Config: 1P1D on GSC, 8 chips (prefill PP8, decode TP8 / DCP4); form q38fxp on both legs; Z2 paired KV (decode QWEN4_EXP_PACK_MAIN_KV=1); FP4 routed experts on decode only (load-time requant FP8 -> FP4 e2m1, layers 3..46; prefill FP8); 16 decode seats, c64.
+KV layout: Z2 paired KV (QWEN4_EXP_PACK_MAIN_KV=1). IX rules are silent on KV layout; PACK_MAIN_KV is a pure FP8 layout change (refuses non-FP8 main KV, excludes the MTP draft layers; pool_layout.py l.233-249 at d588b04a28); stored-bytes identity proven on CPU (PKVB j-d64c6c3e, 7/7 rows, 8/8 mutants); byte identity under TPU Mosaic compilation not separately proven; accuracy gates v3 PASS on the TPU runs.
+IX basis: thinking ON; golden synthetic AL 2.32 (decode MTP k3); prefill MTP drafter k1; canonical 3600 s, 10 warm-up per lane, 0 errors.
+Gates: gate v3 PASS OF RECORD on both gate cars (x56z3 = this 16-seat form; x48z3 = 12 seats). LongBench-only scope by user decision on 12-02; GSM = the 12-01 Z2 GSM legs, PASS of record, not re-run. 2-sigma floor = the 4-seat G1 FP8 X twin bar (LB 0.52232). The gate ran at c24; this point is at c64.
+Gate disclosures:
+ (1) The Z2OFF completeness test (z2offc_clq_v1.sh ac49a0a5) was written after the r2 counts were seen. It is supplementary evidence only; the verdict of record is the prereg-literal r2 clq counts.
+ (2) Both gate preregs cite scratch/fp4read/gscacc/acc1/tree/gscacc.py, a path that does not exist. The sha pin 80243ca8 is correct and is the file scratch/fp4read/gscgate/acc1/tree/gscacc.py.
+ (3) The z3 gate cars were judged under the z2 judge variant names (x48z2 / x56z2), as each prereg states.
+ (4) Procedure slips, none affecting a read of record:
+     - B5-34 started the r1 Z2 rows before the logs were complete (COVER=LIVE). They were not used; r2 re-ran them with a guard.
+     - B5-34 first started one judge gate with POST=60. It was stopped before the judge ran and restarted with POST=25.
+     - B5-35 made one read-only job desc at 10:23:27Z inside the TRAIN-OPS-150 BLACKOUT.
+Other caveats:
+ - TTFT p90 9.79 s is 0.21 s under the 10 s bar and above the 8.5 s dash-bound target.
+ - One prefill Traceback at 03:49:50Z, during teardown after the job ended at 03:46:53Z. It is outside the bench window.
+ - NOWORSE fails (the point is below our drawn 1125 line). It is waived by the user's 11-30 gap-point ruling.
+ - The point is below the B5 competitor points 113.27 @ 225.37 (q38f-1124-final) and 112.33 @ 223.41 (curveox-cloud). Neither competitor is on the IX basis.
+ - GSC replicate of the Exos Z2S s64 car (110.55 @ 211.28).
+ - The result json's metadata says precision fp8 / spec_decoding none. These are recipe defaults, the same as on the posted FP4 B1 point. The labels above come from the served config.
+```
+
+```text
+FP4 (decode) | draft exclusion by source + attach-range evidence; no explicit line
+q38-1p1d-curve-1125 + j-c3a81364-e354-4173-a37e (B5, Z2SG z48, q38-b5c-z2sg-c48s16-h224-fp4-gsc): 88.65 Mtok/$ @ x 223.32, TTFT p90 2.05 s, D2 0.0560. Untag: none.
+Config: as z64 but c48 (1P1D GSC 8 chips; q38fxp both legs; Z2 paired KV; FP4 routed experts on decode only; 16 seats).
+KV layout: Z2 paired KV (QWEN4_EXP_PACK_MAIN_KV=1). IX rules are silent on KV layout; PACK_MAIN_KV is a pure FP8 layout change (refuses non-FP8 main KV, excludes the MTP draft layers; pool_layout.py l.233-249 at d588b04a28); stored-bytes identity proven on CPU (PKVB j-d64c6c3e, 7/7 rows, 8/8 mutants); byte identity under TPU Mosaic compilation not separately proven; accuracy gates v3 PASS on the TPU runs.
+IX basis: thinking ON; golden synthetic AL 2.32 (decode MTP k3); prefill MTP drafter k1; canonical 3600 s, 10 warm-up per lane, 0 errors.
+Gates: as z64 (gate v3 PASS OF RECORD on x56z3 + x48z3; LongBench-only by user decision 12-02; GSM = 12-01 Z2 GSM legs PASS of record; 2-sigma floor = 4-seat G1 FP8 X twin bar). The gate ran at c24; this point is at c48.
+Gate disclosures (1)-(4): the same four as z64, verbatim.
+Other caveats:
+ - The same form at c48 on Exos (j-2d61e14a) read VOID-CONFIG (decode-clean FAIL: oom 16, Traceback 1, engine_dead 6 lines). This GSC car read decode-clean (Traceback 0, OOM 0).
+ - NOWORSE fails, waived by the user's 11-30 gap-point ruling.
+ - The point is below the B5 competitor points (113.27 @ 225.37; 112.33 @ 223.41; neither is IX basis).
+ - It replicates the Exos s48 served number within 0.2 % (descriptive).
+ - The result json's metadata says fp8 / none; these are recipe defaults.
+```
 
 ### `j-2cac7223` (FP4 B6, Exos 1P1D c28, 56.71 @ 425.82): erratum X16F-P1, decode `QWEN4_EXP_PACK_MAIN_KV` of the gate's base arms
 
