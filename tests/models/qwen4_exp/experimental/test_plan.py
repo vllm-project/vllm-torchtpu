@@ -222,6 +222,8 @@ _ALLOWED = {
     "runner/runner.py": "OMP_NUM_THREADS as vLLM leaves it (WARM_SERVING_THREADS)",
     "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
     "spec_decode/eagle3.py": "MK draft fused loop needs MOE_FUSED_EP_SORTED_GATHER",
+    "pd_connector.py": "shared Raiden transport and deployment flags",
+    "pd_manifest.py": "cross-build Raiden fingerprint override",
 }
 # The megakernel library and runtime keep the served reference's MK knob reads
 # (each marked `experimental-env-read`) and additional_config megakernel keys.
