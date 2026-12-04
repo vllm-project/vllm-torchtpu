@@ -107,6 +107,13 @@ class KVLayout(enum.StrEnum):
                 return "nhs"
 
 
+# kv_fetch_mode values (ServingConfigs) and their kernel-name suffixes.
+KV_FETCH_MODES = {
+    "": "",
+    "fast": "-f",
+}
+
+
 class RpaCase(enum.StrEnum):
     """Represents the different cases for Ragged Paged Attention.
 
@@ -200,6 +207,10 @@ class ServingConfigs:
     # many pages, each group only when the tile has a token in it, so the pages
     # past the tile's last one cost no zero-size DMAs. 0 issues every slot.
     kv_skip_group: int = 0
+    # With compact_kv_schedule (and lean_kv_fetch), how the decode fetch issues
+    # its page DMAs ("": per-page; "fast": unclipped full-tile / partial-tile
+    # fast path skipping empty pages).
+    kv_fetch_mode: str = ""
     # Read-only decode: a per-token word of query bits replaces the causal,
     # window and scope masks. Query j of a sequence attends key t when bit j of
     # the word for t is set. Each lane-tile fetches its words beside its KV.

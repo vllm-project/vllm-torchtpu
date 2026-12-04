@@ -366,7 +366,135 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
         page_size = self.cfgs.serve.page_size
         last_index = self.cfgs.serve.num_page_indices - 1
         for b in range(self.cfgs.batch_size):
-            if self.cfgs.serve.compact_kv_schedule:
+            if (
+                self.cfgs.serve.compact_kv_schedule
+                and self.cfgs.serve.kv_fetch_mode == "fast"
+            ):
+                # VLLM_TPU_QSA_DECODE_RPA_FETCH=fast: full tiles issue
+                # page_size tokens per page without per-page clamps/clips;
+                # partial tiles issue full pages, one tail DMA, and skip empty
+                # pages. Empty tiles (and no-op steps) issue nothing.
+                pages = self.cfgs.bkv_p_cache
+                if page_indices_ref is not None:
+                    p0 = schedule_ref.dma_kv_cache[block_idx, b, 0, 0]
+                    tokens = schedule_ref.dma_kv_cache[block_idx, b, 0, 2]
+                    tokens = jnp.where(is_no_op, 0, tokens)
+                    full = tokens == pages * page_size
+
+                    def _full_tile(b=b, p0=p0, pages=pages):
+                        row = page_indices_ref.at[pl.ds(p0, pages)]
+                        for i in range(pages):
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[
+                                    pl.ds(row[i] * page_size, page_size)
+                                ],
+                                vmem_dst.at[b, pl.ds(i * page_size, page_size)],
+                                sem,
+                            ).start()
+
+                    pl.when(full)(_full_tile)
+
+                    n_full = tokens // page_size
+                    rem = tokens - n_full * page_size
+                    in_range = (p0 + (pages - 1)) <= last_index
+                    partial = jnp.logical_not(full) & (tokens > 0) & in_range
+
+                    @pl.when(partial)
+                    def _partial_tile(
+                        b=b, p0=p0, pages=pages, n_full=n_full, rem=rem
+                    ):
+                        row = page_indices_ref.at[pl.ds(p0, pages)]
+                        for i in range(pages):
+
+                            @pl.when(i < n_full)
+                            def _issue_page(i=i):
+                                pltpu.make_async_copy(
+                                    kv_cache_hbm_flat.at[
+                                        pl.ds(row[i] * page_size, page_size)
+                                    ],
+                                    vmem_dst.at[b, pl.ds(i * page_size, page_size)],
+                                    sem,
+                                ).start()
+
+                        @pl.when(rem > 0)
+                        def _tail(n_full=n_full, rem=rem):
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[
+                                    pl.ds(row[n_full] * page_size, rem)
+                                ],
+                                vmem_dst.at[b, pl.ds(n_full * page_size, rem)],
+                                sem,
+                            ).start()
+
+                    @pl.when(
+                        jnp.logical_not(full) & (tokens > 0) & jnp.logical_not(in_range)
+                    )
+                    def _per_page(b=b, p0=p0, tokens=tokens, pages=pages):
+                        for i in range(pages):
+                            sz = jnp.clip(tokens - i * page_size, 0, page_size)
+                            p_idx = jnp.minimum(p0 + i, last_index) if i else p0
+                            src_off = page_indices_ref[p_idx] * page_size
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[pl.ds(src_off, sz)],
+                                vmem_dst.at[b, pl.ds(i * page_size, sz)],
+                                sem,
+                            ).start()
+                else:
+                    tokens = schedule_ref.dma_kv_cache[
+                        block_idx, b, self.cfgs.kv_schedule_entries - 1, 2
+                    ]
+                    tokens = jnp.where(is_no_op, 0, tokens)
+                    full = tokens == pages * page_size
+
+                    def _full_tile_resolved(b=b, pages=pages):
+                        for i in range(pages):
+                            p_idx = schedule_ref.dma_kv_cache[
+                                block_idx, b, i // 3, i % 3
+                            ]
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[
+                                    pl.ds(p_idx * page_size, page_size)
+                                ],
+                                vmem_dst.at[b, pl.ds(i * page_size, page_size)],
+                                sem,
+                            ).start()
+
+                    pl.when(full)(_full_tile_resolved)
+
+                    n_full = tokens // page_size
+                    rem = tokens - n_full * page_size
+                    partial = jnp.logical_not(full) & (tokens > 0)
+
+                    @pl.when(partial)
+                    def _partial_tile_resolved(
+                        b=b, pages=pages, n_full=n_full, rem=rem
+                    ):
+                        for i in range(pages):
+
+                            @pl.when(i < n_full)
+                            def _issue_page_resolved(i=i):
+                                p_idx = schedule_ref.dma_kv_cache[
+                                    block_idx, b, i // 3, i % 3
+                                ]
+                                pltpu.make_async_copy(
+                                    kv_cache_hbm_flat.at[
+                                        pl.ds(p_idx * page_size, page_size)
+                                    ],
+                                    vmem_dst.at[b, pl.ds(i * page_size, page_size)],
+                                    sem,
+                                ).start()
+
+                        @pl.when(rem > 0)
+                        def _tail_resolved(n_full=n_full, rem=rem):
+                            p_idx = schedule_ref.dma_kv_cache[
+                                block_idx, b, n_full // 3, n_full % 3
+                            ]
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_flat.at[pl.ds(p_idx * page_size, rem)],
+                                vmem_dst.at[b, pl.ds(n_full * page_size, rem)],
+                                sem,
+                            ).start()
+            elif self.cfgs.serve.compact_kv_schedule:
                 # Compact schedule: resolved physical page IDs packed into
                 # (i // 3, i % 3) and total tile tokens in the last slot; pages
                 # are full except the last nonempty one.

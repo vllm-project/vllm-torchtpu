@@ -1443,6 +1443,50 @@ def token_shard_step(starts, context, shard_index, rows):
     return base, sub_starts, (context + before).astype(context.dtype)
 
 
+def request_shard_width(starts, rows, size, align):
+    """Live rows per rank of a request-sharded decode step (O1s).
+
+    The step's ``starts[-1]`` live token rows are split into ``size``
+    consecutive ranges of ``w`` rows: ``ceil(live / size)`` rounded up to
+    ``align`` (the rows of one MTP verify request, so a request stays on one
+    rank when every request carries ``align`` rows), capped at the static
+    per-rank slice ``rows = T / size`` so a rank's range always fits its
+    slice.
+    """
+    live = starts[-1].astype(jnp.int32)
+    w = (live + size - 1) // size
+    w = (w + align - 1) // align * align
+    return jnp.clip(w, 1, rows)
+
+
+def request_shard_step(starts, context, shard_index, rows, size, align):
+    """``token_shard_step`` over this rank's ``request_shard_width`` rows.
+
+    Returns ``(base, sub_starts, sub_context)`` for the static slice
+    ``[base, base + rows)``: rows past this rank's ``w`` live rows lie outside
+    every request, so the indexer skips them.
+    """
+    w = request_shard_width(starts, rows, size, align)
+    base = shard_index.reshape(()).astype(jnp.int32) * w
+    sub_starts = jnp.clip(starts - base, 0, w).astype(starts.dtype)
+    before = jnp.clip(base - starts[:-1], 0, starts[1:] - starts[:-1])
+    return base, sub_starts, (context + before).astype(context.dtype)
+
+
+def request_shard_blocks(gathered, starts, align):
+    """The step's ``[T, k]`` blocks from every rank's ``[size, T / size, k]``
+    request-shard selections (rank order): flat row ``t`` is row ``t - r * w``
+    of rank ``r = t // w``. Rows past the live tokens get ``-1``.
+    """
+    size, rows, _ = gathered.shape
+    w = request_shard_width(starts, rows, size, align)
+    t = jnp.arange(size * rows, dtype=jnp.int32)
+    rank = jnp.minimum(t // w, size - 1)
+    offset = jnp.clip(t - rank * w, 0, rows - 1)
+    blocks = gathered[rank, offset]
+    return jnp.where((t < starts[-1])[:, None], blocks, -1).astype(jnp.int32)
+
+
 def token_shard_selection(
     select, iq, lengths, req, starts, context, max_query_len, token_shard
 ):
@@ -2338,6 +2382,7 @@ def _pooled_qsa(
     shared: jax.Array | None = None,
     dcp: tuple | None = None,
     compressed_dcp: bool = False,
+    request_shard: tuple[jax.Array, int] | None = None,
     write_indexer: bool = True,
     indexer_writes: bool | None = None,
     token_shard_decode: bool = False,
@@ -2526,6 +2571,40 @@ def _pooled_qsa(
                 select, iq, lengths, req, starts, context, max_query_len, token_shard
             )
         return pool, q, gate, lengths, req, starts, vals, pos
+    if request_shard is not None:
+        assert (
+            rows is None
+            and token_shard is None
+            and shard is None
+            and shared is None
+            and index_state
+        ), "the request shard covers the all-token decode path"
+        index, size = request_shard
+        width = len(iq) // size
+        assert width * size == len(iq), (
+            "request shard: tokens must divide by the shard count"
+        )
+        base, sub_starts, sub_context = request_shard_step(
+            starts, context, index, width, size, max_query_len
+        )
+
+        def own_req_shard(x):
+            return jax.lax.dynamic_slice_in_dim(x, base, width)
+
+        blocks = select_blocks(
+            own_req_shard(iq),
+            pool,
+            own_req_shard(lengths),
+            compressed_table,
+            own_req_shard(req),
+            sub_starts,
+            sub_context,
+            ratio=compress_ratio,
+            block_topk=token_topk // compress_ratio,
+            slot=compressed_slot,
+            max_query_len=max_query_len,
+        )
+        return pool, q, gate, lengths, req, starts, blocks
     if token_shard is not None:
         assert rows is None, "the token shard covers the all-token prefill path"
         # Shards with more rows than request slots take the ragged prefill
@@ -2710,11 +2789,12 @@ def _attend(
     dcp=None,
     ascending=False,
     union=False,
+    o1s_target=False,
 ):
     """``dcp`` (see ``qsa_cache_writes``): returns ``(pool, out, lse, selected)``
     with this rank's partial, ungated attention for ``dcp_combine``.
     ``ascending``: ``blocks`` rows are ascending (``qsa_rpa.virtual_page_metadata``).
-    ``union``: see ``qsa_attention``."""
+    ``union`` / ``o1s_target``: see ``qsa_attention``."""
     result = qsa_attention(
         q,
         gate,
@@ -2732,6 +2812,7 @@ def _attend(
         **({"dcp": dcp} if dcp is not None else {}),
         **({"ascending": True} if ascending and dcp is not None else {}),
         **({"union": True} if union else {}),
+        **({"o1s_target": True} if o1s_target else {}),
     )
     selected = selected_tokens(blocks, lengths, token_topk, compress_ratio)
     if dcp is not None:
@@ -3000,6 +3081,7 @@ def _shard_attend(
     merged,
     dcp=None,
     union=False,
+    o1s_target=False,
 ) -> Any:
     """Merge the gathered candidates, attend, and pick ``rows`` if given.
 
@@ -3050,6 +3132,7 @@ def _shard_attend(
         dcp=dcp,
         ascending=merged and not own_list,
         union=union and picked is None,
+        o1s_target=o1s_target and picked is None,
     )
 
 
@@ -3479,6 +3562,200 @@ def pooled_qsa_shard_attend_dcp_step(
         max_query_len=max_query_len,
         merged=merged,
         dcp=(dcp_rank, dcp_size),
+    )
+
+
+def pooled_qsa_request_select_dcp_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shard_index: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    shard_size: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+]:
+    """O1s (VLLM_TPU_QSA_DECODE_REQUEST_SHARD): decode step writes (main KV by
+    DCP ownership) and the indexer for this TP rank's request shard only.
+    Returns ``(pool, q, gate, lengths, req, starts, blocks [T / shard_size, k])``.
+    """
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA O1s request-sharded select traced: tokens %d, slots %d, "
+        "shard %d of %d rows, DCP %d, rows per request %d",
+        qgate.shape[0],
+        context.shape[0],
+        qgate.shape[0] // shard_size,
+        qgate.shape[0],
+        dcp_size,
+        max_query_len,
+    )
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        request_shard=(shard_index, shard_size),
+        dcp=(dcp_rank, dcp_size),
+    )
+
+
+def pooled_qsa_request_attend_dcp_step(
+    q: jax.Array,
+    gate: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    main_table: jax.Array,
+    context: jax.Array,
+    pool: jax.Array,
+    gathered: jax.Array,
+    dcp_rank: jax.Array,
+    kv_heads: int,
+    compress_ratio: int,
+    token_topk: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """O1s: ``gathered`` is every TP rank's request-shard blocks
+    ``[shard_size, T / shard_size, k]`` in rank order. Rebuild the step's
+    ``[T, k]`` selection and attend this rank's DCP main-KV rows of it."""
+    blocks = request_shard_blocks(gathered, starts, max_query_len)
+    return _shard_attend(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        blocks,
+        None,
+        kv_heads=kv_heads,
+        compress_ratio=compress_ratio,
+        token_topk=token_topk,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
+        merged=True,
+        dcp=(dcp_rank, dcp_size),
+        o1s_target=True,
+    )
+
+
+def pooled_qsa_request_plain_dcp_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shard_index: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """O1s: ``pooled_qsa_dcp_step`` for graphs of a request-sharded module that
+    do not take the request shard (prefill-shaped or below min_rows). Keeps
+    ``shard_index`` as an unused operand so compile ranges share one input list.
+    """
+    del shard_index
+    return pooled_qsa_dcp_step(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=dcp_size,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        compressed_slot=compressed_slot,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
     )
 
 
