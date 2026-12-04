@@ -153,6 +153,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
+from vllm_torchtpu.runner.stage_timing_log import StageTimingLogger
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
     StaticPoolerSpec,
@@ -389,6 +390,27 @@ def _substitute_placeholder_token(
 
 
 logger = init_logger(__name__)
+
+
+def _log_unexported_stage_timings(
+    stage_log: StageTimingLogger | None, scheduler_output, samples
+) -> None:
+    """Feeds the stage timings no TPU KV connector took (a (cpu, device)
+    pair from RunnerStageTiming.take_samples) to the optional periodic log
+    (TPU_STAGE_TIMING_LOG_INTERVAL); a no-op when that log is off."""
+    if stage_log is None:
+        return
+    cpu_samples, device_samples = samples
+    line = stage_log.add(
+        cpu_samples,
+        device_samples,
+        time.monotonic(),
+        scheduled_tokens=int(
+            getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0
+        ),
+    )
+    if line is not None:
+        logger.info(line)
 
 
 def _spec_warmup_all_token_ids(
@@ -1183,6 +1205,11 @@ class TPUModelRunner(GPUModelRunner):
         self._stage_timing = RunnerStageTiming(
             profiler_rank, enabled=self._stage_timing_has_consumer()
         )
+        # Off by default; logs the stage timings that no TPU KV connector exports.
+        stage_log_s = envs.TPU_STAGE_TIMING_LOG_INTERVAL
+        self._stage_timing_log: StageTimingLogger | None = None
+        if stage_log_s > 0:
+            self._stage_timing_log = StageTimingLogger(stage_log_s, time.monotonic())
         logger.info(
             "Decode admission switches rank=%d: "
             "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH=%s "
@@ -1268,6 +1295,9 @@ class TPUModelRunner(GPUModelRunner):
         the serving thread and wakes a collector thread that synchronizes them.
         """
         if not envs.TPU_STAGE_TIMING_ONLY_WITH_CONSUMER:
+            return True
+        # TPU_STAGE_TIMING_LOG_INTERVAL's periodic log is a sink of its own.
+        if envs.TPU_STAGE_TIMING_LOG_INTERVAL > 0:
             return True
         return self.vllm_config.kv_transfer_config is not None
 
@@ -1414,7 +1444,11 @@ class TPUModelRunner(GPUModelRunner):
 
     def get_finished_kv_transfers(self, scheduler_output):
         if not has_kv_transfer_group():
-            self._stage_timing.take_samples()
+            _log_unexported_stage_timings(
+                getattr(self, "_stage_timing_log", None),
+                scheduler_output,
+                self._stage_timing.take_samples(),
+            )
             return None, None, None, set(), None, None
         kv_connector = get_kv_transfer_group()
         # The step's forward and drafter are dispatched by now. The held loads
@@ -1439,16 +1473,25 @@ class TPUModelRunner(GPUModelRunner):
         worker_meta = kv_connector.build_connector_worker_meta()
         kv_connector_stats = kv_connector.get_kv_connector_stats()
         cpu_samples, device_samples = self._stage_timing.take_samples()
+        exported = False
         if cpu_samples or device_samples:
-            # Preserve connector-owned stats; discard timings without a TPU sink.
+            # Preserve connector-owned stats; timings without a TPU sink go to
+            # the optional log below, else are discarded.
             stats_to_visit = [kv_connector_stats]
             while stats_to_visit:
                 stats = stats_to_visit.pop()
                 if isinstance(stats, TpuKVConnectorStats):
                     stats.record_runner_timings(cpu_samples, device_samples)
+                    exported = True
                     break
                 if isinstance(stats, MultiKVConnectorStats):
                     stats_to_visit.extend(stats.data.values())
+        if not exported:
+            _log_unexported_stage_timings(
+                getattr(self, "_stage_timing_log", None),
+                scheduler_output,
+                (cpu_samples, device_samples),
+            )
         # Mirror KVConnectorModelRunnerMixin._get_kv_connector_output:
         # metadata is bound per-step and must be cleared after use.
         kv_connector.clear_connector_metadata()
