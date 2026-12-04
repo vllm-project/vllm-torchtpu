@@ -1608,7 +1608,16 @@ def qsa_attention(
             tile=active_union_tile,
         ):
             first = None
-            if _UNION_META_FIRST:
+            from . import qsa_glue_keys
+
+            if qsa_glue_keys.meta_first():
+                qsa_glue_keys.engaged(
+                    "UNION_META_FIRST",
+                    "rows %d request slots %d",
+                    len(query),
+                    len(starts) - 1,
+                )
+            if _UNION_META_FIRST or qsa_glue_keys.meta_first():
                 first = union_metadata(
                     blocks,
                     lengths,
@@ -2068,6 +2077,19 @@ def selected_tokens(blocks, lengths, token_topk, compress_ratio):
     ).reshape(len(blocks), token_topk)
     selected = jnp.pad(selected, ((0, 0), (0, compress_ratio - 1)), constant_values=-1)
     count = jnp.minimum(lengths // compress_ratio, blocks.shape[1])
+    from . import qsa_glue_keys
+
+    if qsa_glue_keys.selected_selects():
+        qsa_glue_keys.engaged(
+            "SELECTED_SELECTS", "selected_tokens rows %d", len(blocks)
+        )
+        columns = jnp.arange(selected.shape[1], dtype=count.dtype)[None, :]
+        for tail in range(compress_ratio - 1):
+            token = lengths // compress_ratio * compress_ratio + tail
+            value = jnp.where(token < lengths, token, -1).astype(selected.dtype)
+            at = (count * compress_ratio + tail)[:, None]
+            selected = jnp.where(columns == at, value[:, None], selected)
+        return selected
     for tail in range(compress_ratio - 1):
         token = lengths // compress_ratio * compress_ratio + tail
         selected = selected.at[

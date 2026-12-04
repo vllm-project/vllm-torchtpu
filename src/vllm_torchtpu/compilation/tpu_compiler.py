@@ -618,6 +618,14 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     fp4 = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
     if fp4:
         factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4
+    for name in (
+        "VLLM_TPU_QSA_STEP_PLAN",
+        "VLLM_TPU_QSA_UNION_META_FIRST",
+        "VLLM_TPU_QSA_SELECTED_SELECTS",
+    ):
+        val = os.environ.get(name, "").strip()
+        if val:
+            factors[name] = val
     return factors
 
 
