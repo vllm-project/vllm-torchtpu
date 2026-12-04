@@ -117,6 +117,8 @@ PATCHES = (
         "vllm_torchtpu.core.fanin_late:patch_fanin_late",
         ("engine_core",),
     ),
+    # Garbage collections at message-queue waits (VLLM_TPU_GC_AT_WAITS).
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
     Patch(
         "vllm_torchtpu.core.eagle_block_drop:patch_disable_eagle_block_drop",
         _ENGINE,
