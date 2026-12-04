@@ -34,6 +34,7 @@ N_MEMBERS = 8
 
 
 ENV = "VLLM_TPU_DECODE_TP_AR"
+MAX_ROWS_ENV = "VLLM_TPU_DECODE_TP_AR_MAX_ROWS"
 MODES = {"h8": "bf16", "h8x": "f32"}  # mode -> H8 wire
 
 
@@ -48,11 +49,20 @@ def mode() -> str:
 
 
 def max_rows() -> int:
+    """The H8 row cap: ``h8.MAX_ROWS`` (256) when VLLM_TPU_DECODE_TP_AR_MAX_ROWS
+    is unset or empty; else a multiple of 16 in [16, ``h8.MAX_ROWS_LIMIT``] (up
+    to 384). Anything else raises."""
     from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
         tp8_hier_all_reduce as h8,
     )
 
-    return h8.MAX_ROWS
+    raw = str(envs.VLLM_TPU_DECODE_TP_AR_MAX_ROWS).strip()
+    value = int(raw) if raw else h8.MAX_ROWS
+    if not (16 <= value <= h8.MAX_ROWS_LIMIT) or value % 16:
+        raise ValueError(
+            f"{MAX_ROWS_ENV}={raw!r}: a multiple of 16 in [16, {h8.MAX_ROWS_LIMIT}]"
+        )
+    return value
 
 
 def compile_factors() -> dict[str, str]:
@@ -60,7 +70,7 @@ def compile_factors() -> dict[str, str]:
     m = mode()
     if not m:
         return {}
-    return {ENV: m}
+    return {ENV: m, MAX_ROWS_ENV: str(max_rows())}
 
 
 def local_body(
@@ -85,7 +95,13 @@ def local_body(
     rows, hidden = x.shape
     if h8.supports(rows, hidden, x.dtype, max_rows_):
         return h8.tp8_hier_all_reduce_local(
-            x, axis=axis, pairs=pairs, ag="fwd", wire=wire, interpret=interpret
+            x,
+            axis=axis,
+            pairs=pairs,
+            ag="fwd",
+            wire=wire,
+            interpret=interpret,
+            max_rows=max_rows_,
         )
     return lax.psum(x, axis)
 
