@@ -546,6 +546,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sp_microbatch=None,
         combine_from=None,
         defer_combine=False,
+        qsa_plan=None,
     ):
         """``sequence_parallel``: ``hidden`` and the result are this TP rank's
         token shard; the token-indexed inputs still cover the whole step.
@@ -641,6 +642,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                         not sequence_parallel and self.self_attn.decode_token_shard
                     ),
                     **unprojected,
+                    **({"qsa_plan": qsa_plan} if qsa_plan is not None else {}),
                 )[0]
             if exit_all_to_all:
                 block = self.attn_out_full(sp.heads_to_token_owners(block))
@@ -937,6 +939,19 @@ class Qwen4ExpBackbone(nn.Module):
         ]
         for attention in attentions[1:]:
             attention.rope_cache = attentions[0].rope_cache
+        # VLLM_TPU_QSA_STEP_PLAN (default off): index of the first target QSA
+        # layer that builds the step plan for row-shard graphs.
+        self._step_plan_layer = next(
+            (
+                i
+                for i, layer in enumerate(
+                    cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+                )
+                if layer.layer_type == "full_attention"
+                and getattr(layer.self_attn, "step_plan_enabled", False)
+            ),
+            None,
+        )
         qwen_cfg = cfg.additional_config.get("qwen4_exp", {})
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
@@ -1100,6 +1115,27 @@ class Qwen4ExpBackbone(nn.Module):
         ) and not sequence_parallel
         stage_list = list(stage)
         pending = None
+        # VLLM_TPU_QSA_STEP_PLAN: one step plan for every QSA layer's row-shard
+        # op (None off row-shard graphs).
+        qsa_plan = None
+        if (
+            getattr(self, "_step_plan_layer", None) is not None
+            and not sequence_parallel
+        ):
+            plan_attn = cast(
+                Qwen4ExpDecoderLayer, self.layers[self._step_plan_layer]
+            ).self_attn
+            plan_metadata = QSAMetadata(
+                query_start_loc,
+                context_lens,
+                state_slots,
+                main_block_table,
+                compressed_block_table,
+            )
+            plan_attn.step_plan_touch(positions, plan_metadata)
+            qsa_plan = plan_attn.qsa_step_plan(
+                num_tokens, positions.to(torch.int64), plan_metadata
+            )
         for position, index in enumerate(stage_list):
             layer = self.layers[index]
             if ple_token is not None and index == self.host_ple_index:
@@ -1121,6 +1157,8 @@ class Qwen4ExpBackbone(nn.Module):
             if pending is not None or defer:
                 layer_kwargs["combine_from"] = pending
                 layer_kwargs["defer_combine"] = defer
+            if qsa_plan is not None:
+                layer_kwargs["qsa_plan"] = qsa_plan
             output = layer(
                 hidden,
                 positions.to(torch.int64),

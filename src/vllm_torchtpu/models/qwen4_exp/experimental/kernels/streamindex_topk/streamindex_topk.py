@@ -1406,6 +1406,7 @@ def _effective_row_lengths(
         "score_sublane_align",
         "early_exit_select",
         "scheduling_group_base",
+        "return_step_metadata",
     ),
 )
 def streamindex_topk(
@@ -1447,6 +1448,8 @@ def streamindex_topk(
     score_sublane_align: int = 1,
     early_exit_select: bool = False,
     scheduling_group_base: int | None = None,
+    step_metadata: Any = None,
+    return_step_metadata: bool = False,
 ) -> Any:
     """StreamIndex Top-K retrieval.
 
@@ -2036,6 +2039,32 @@ def streamindex_topk(
     hoisted = (
         _passes(step_meta[0]) if step_meta is not None and num_chunks == 1 else None
     )
+    if step_metadata is not None or return_step_metadata:
+        if (
+            num_chunks != 1
+            or pinned
+            or (step_metadata is not None and return_step_metadata)
+        ):
+            raise ValueError(
+                "step_metadata / return_step_metadata cover single-chunk calls "
+                "without scheduling groups, one at a time"
+            )
+        if step_metadata is not None:
+            plan_end, plan_lengths, plan_metas = step_metadata
+            plan_specs = _pass_specs(plan_end)
+            if len(plan_metas) != len(plan_specs):
+                raise ValueError(
+                    f"step_metadata holds {len(plan_metas)} pass schedules, "
+                    f"the call runs {len(plan_specs)}"
+                )
+            step_meta = (plan_end, plan_lengths)
+            hoisted = tuple(zip(plan_specs, plan_metas))
+        else:
+            plan_end, plan_lengths = (
+                step_meta if step_meta is not None else _step_metadata()
+            )
+            plan_passes = hoisted if hoisted is not None else _passes(plan_end)
+            return plan_end, plan_lengths, tuple(meta for _, meta in plan_passes)
 
     def _padded_score_rows(rows):
         """``(rows, padded)`` when ``VLLM_TPU_QSA_INDEXER_PADDED_ROWS`` is on,

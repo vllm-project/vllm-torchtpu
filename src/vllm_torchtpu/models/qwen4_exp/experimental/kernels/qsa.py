@@ -261,6 +261,12 @@ def _onehot_rows(index, table):
     return out.astype(table.dtype)
 
 
+def complete_mask(valid, logical, ratio):
+    """Tokens that complete their compression group (the step plan's
+    ``complete`` site; ``_indexer_updates``)."""
+    return valid & (logical % ratio == ratio - 1)
+
+
 def _indexer_updates(
     raw,
     positions,
@@ -276,6 +282,8 @@ def _indexer_updates(
     rotary_dim,
     rows_are_slots=False,
     prefill_rows=False,
+    token_meta=None,
+    step_plan=None,
 ):
     """``rows_are_slots``: request row ``r`` owns ring row ``r`` (``ring`` and
     ``tags`` hold one row per request and ``slots`` is ``r`` or -1, as in the
@@ -283,7 +291,10 @@ def _indexer_updates(
     become selects.
     """
     count = len(raw)
-    req, logical, valid = _token_metadata(count, starts, context, slots)
+    if token_meta is not None:
+        req, logical, valid = token_meta
+    else:
+        req, logical, valid = _token_metadata(count, starts, context, slots)
     safe_slots = (
         jnp.arange(len(slots), dtype=jnp.int32)
         if rows_are_slots
@@ -357,7 +368,12 @@ def _indexer_updates(
         trig,
         rotary_dim,
     )
-    complete = valid & (logical % ratio == ratio - 1)
+    if step_plan is not None:
+        complete = step_plan.site(
+            "complete", lambda: complete_mask(valid, logical, ratio)
+        )
+    else:
+        complete = valid & (logical % ratio == ratio - 1)
 
     # Exactly one scatter per request/lane: no duplicate-index last-writer race.
     lengths = starts[1:] - starts[:-1]
