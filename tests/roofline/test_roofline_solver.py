@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from itertools import pairwise
 from typing import TYPE_CHECKING
@@ -1239,6 +1240,109 @@ def test_cli_ici_bw_override_scales_ici_bw_and_pool_tables(
     assert "pareto" in table_out
 
 
+def _assert_search_funnel(serving_plan: rf.ServingPlan) -> None:
+    """Assert SearchStats monotonicity and frontier/SLO candidate counts match."""
+    assert serving_plan.search is not None
+    assert serving_plan.search.core_grid >= serving_plan.search.enumerated
+    assert serving_plan.search.enumerated >= serving_plan.search.hbm_fit
+    assert serving_plan.search.hbm_fit >= serving_plan.search.slo_met
+    assert serving_plan.search.slo_met >= serving_plan.search.frontier
+    assert serving_plan.search.frontier == len(serving_plan.frontier)
+    assert serving_plan.search.slo_met == sum(
+        1 for point in serving_plan.candidates if point.slo_met
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FunnelCase:
+    """Test configuration for SearchStats funnel and decode floor checks."""
+
+    mode: str
+    max_chips: int
+    include_pairs: bool
+    topo_names: tuple[str, ...] | None = None
+    think_time_s: float | None = None
+    tpot_slo_ms: float | None = None
+    concurrencies: tuple[int, ...] = (1, 8)
+    check_floor: bool = False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _FunnelCase(mode="mixed", max_chips=4, include_pairs=False, check_floor=True),
+        _FunnelCase(
+            mode="mixed",
+            max_chips=4,
+            include_pairs=False,
+            think_time_s=0.0,
+            tpot_slo_ms=0.001,
+        ),
+        _FunnelCase(
+            mode="disagg",
+            max_chips=256,
+            include_pairs=True,
+            topo_names=("2x2x1",),
+            concurrencies=(8,),
+        ),
+    ],
+    ids=["mixed_4chips", "mixed_tight_slo", "disagg_256chips_pairs"],
+)
+def test_hbm_breakdown_search_funnel_and_decode_floor_on_basis(
+    case: _FunnelCase,
+) -> None:
+    """Verify HBM breakdown sums, SearchStats monotonicity, and decode_floor."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    funnel_isl = 4096
+    funnel_osl = 256
+    scenario = rf.TrafficScenario(
+        name=f"funnel-{case.mode}",
+        isl=funnel_isl,
+        osl=funnel_osl,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=case.think_time_s,
+        tpot_slo_ms=case.tpot_slo_ms,
+        concurrencies=case.concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    topologies = (
+        tuple(rf.TOPOLOGIES[name] for name in case.topo_names)
+        if case.topo_names is not None
+        else None
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode=case.mode,
+            max_chips=case.max_chips,
+            include_pairs=case.include_pairs,
+            topologies=topologies,
+        ),
+    )
+    _assert_search_funnel(serving_plan)
+    if case.tpot_slo_ms is not None:
+        assert serving_plan.search is not None
+        assert serving_plan.search.slo_met == 0
+        assert serving_plan.search.frontier == 0
+        assert len(serving_plan.frontier) == 0
+        assert any("INFEASIBLE_SLO" in warn for warn in serving_plan.warnings)
+    if case.check_floor:
+        assert serving_plan.search is not None
+        assert serving_plan.search.frontier > 0
+        assert serving_plan.recommended is not None
+        record = serving_plan.recommended
+        assert record.decode_floor is not None
+        assert record.decode_floor.hard_floor_ms > 0.0
+        pool = record.decode_pool
+        hbm_sum = pool.hbm_weights_gb + pool.hbm_kv_gb + pool.hbm_state_gb
+        assert hbm_sum == pytest.approx(pool.hbm_used_gb, rel=1e-6)
+
+
 def test_decode_pool_record_counts_decode_steps_after_first_token() -> None:
     """Verify standalone decode pool records use max(0, osl - 1) decode steps."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
@@ -1984,25 +2088,14 @@ def test_frontier_built_before_top_k_slice() -> None:
             max_chips=8,
             topologies=topos,
             sort_by="throughput",
-            top_k=None,
-        ),
-    )
-    topk_plan = rf.solve_serving_plan(
-        bundle.geometry,
-        bundle.dtypes,
-        chip,
-        scenario,
-        SolveOptions(
-            mode="mixed",
-            max_chips=8,
-            topologies=topos,
-            sort_by="throughput",
-            top_k=1,
         ),
     )
     assert len(full_plan.frontier) >= _EXPECTED_TWO_INSTANCES
-    assert len(topk_plan.candidates) == 1
-    assert topk_plan.frontier == full_plan.frontier
+    full_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=None)
+    topk_payload = rf.build_solve_payload(full_plan, chip=chip, top_k=1)
+    assert len(topk_payload["candidates"]) == 1
+    assert len(topk_payload["frontier"]) == len(full_plan.frontier)
+    assert len(topk_payload["frontier"]) == len(full_payload["frontier"])
 
 
 def test_disagg_ratio_search_clamps_b_one_by_hbm_cap() -> None:
@@ -2604,6 +2697,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
     chip = rf.CHIPS["tpu7x"]
     topo = rf.TOPOLOGIES["2x2x1"]
     max_instances = 10
+    budget_instances = 6
     scenario = rf.build_example_scenario(
         "chat-8k1k", overrides=ScenarioOverrides(concurrencies=(64,))
     )
@@ -2628,7 +2722,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
         SolveOptions(
             mode="disagg",
             include_pairs=True,
-            max_chips=topo.num_chips * (max_instances // 2),
+            max_chips=topo.num_chips * budget_instances,
             max_instances=max_instances,
             topologies=(topo,),
         ),
@@ -3526,3 +3620,18 @@ def test_prefill_only_osl_one_ignores_tpot_slo() -> None:
     assert disagg_plan.candidates
     assert any(pt.slo_met for pt in disagg_plan.candidates)
     assert not any("tpot_slo_ms" in w for w in disagg_plan.warnings)
+
+
+def test_traffic_scenario_rejects_duplicate_concurrencies() -> None:
+    """Verify TrafficScenario rejects duplicate concurrency entries."""
+    with pytest.raises(ValueError, match="duplicate"):
+        rf.TrafficScenario(
+            name="dup-conc",
+            isl=1024,
+            osl=128,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(8, 16, 8),
+            kv_working_set_turns=1.0,
+        )

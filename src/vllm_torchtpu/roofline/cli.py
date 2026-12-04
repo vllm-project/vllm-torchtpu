@@ -46,7 +46,12 @@ from .constants import (
     UNIT_MICRO,
     WEIGHT_DTYPE_BYTES,
 )
-from .emit import emit_ceiling_rows
+from .emit import (
+    build_solve_payload,
+    emit_ceiling_rows,
+    format_solve_json,
+    slice_per_concurrency,
+)
 from .geometry import UnsupportedArchitectureError, from_hf_config
 from .hf_loader import dtypes_from_hf_config, load_hf_config_with_identity
 from .modules import (
@@ -255,17 +260,43 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--max-chips",
+        "--num-chips",
+        dest="max_chips",
         type=int,
         default=None,
-        help="Total chip budget across all evaluated pool slices or disagg pairs.",
+        help=(
+            "Total chip budget across all evaluated pool slices or disagg pairs "
+            "(--num-chips is an alias)."
+        ),
+    )
+    parser.add_argument(
+        "--prefill-topology",
+        type=str,
+        default=None,
+        help="Pin prefill pool slice topology name (e.g., 2x2x1).",
+    )
+    parser.add_argument(
+        "--decode-topology",
+        type=str,
+        default=None,
+        help="Pin decode pool slice topology name (e.g., 2x2x2).",
+    )
+    parser.add_argument(
+        "--pd",
+        type=str,
+        default=None,
+        help=(
+            "Pin disaggregated prefill:decode instance ratio as PREFILL:DECODE "
+            "(e.g., 1:1)."
+        ),
     )
     parser.add_argument(
         "--max-instances",
         type=int,
         default=None,
         help=(
-            "Maximum pool instances (allowed without --max-chips only in "
-            "--mode disagg --pairs)."
+            "Maximum total pool instances (allowed without --max-chips only in "
+            "--mode disagg --pairs; disagg pairs require >= 2)."
         ),
     )
     parser.add_argument(
@@ -319,7 +350,9 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         "--think-time-s",
         type=float,
         default=None,
-        help="Closed-loop client think pause between turns in seconds (>= 0.0).",
+        help=(
+            "Optional closed-loop client think pause between turns in seconds (>= 0.0)."
+        ),
     )
     parser.add_argument(
         "--max-num-batched-tokens",
@@ -516,8 +549,8 @@ def _require_positive_int(name: str, value: int | None) -> None:
 
 
 def _parse_concurrencies(raw: str) -> tuple[int, ...]:
-    """Parse a non-empty comma-separated list of positive concurrency ints."""
-    values = tuple(int(item) for item in raw.split(",") if item.strip())
+    """Parse a non-empty comma-separated list of positive unique concurrency ints."""
+    values = tuple(dict.fromkeys(int(item) for item in raw.split(",") if item.strip()))
     if not values or any(val < 1 for val in values):
         msg = f"--concurrency must contain positive integers (>= 1), got {raw!r}"
         raise ValueError(msg)
@@ -559,12 +592,10 @@ def _resolve_scenario(
         or args.osl is None
         or args.prefix_hit_rate is None
         or args.accept_len is None
-        or args.think_time_s is None
     ):
         parser.error(
             "Either --example-scenario or all of --isl, --osl, "
-            "--prefix-hit-rate, --accept-len, and --think-time-s "
-            "are required."
+            "--prefix-hit-rate, and --accept-len are required."
         )
     return TrafficScenario(
         name="custom",
@@ -624,7 +655,7 @@ def _dispatch_ceiling(
     dtypes: Dtypes | None = None,
 ) -> int:
     """Write uncalibrated candidate ceiling rows as JSON array or JSON lines."""
-    ceiling_rows = emit_ceiling_rows(serving_plan)
+    ceiling_rows = emit_ceiling_rows(serving_plan, top_k=args.top_k)
     if dtypes is not None and dtypes.hf_config_diffs:
         sys.stderr.write(_format_hf_config_diffs(dtypes))
     if serving_plan.warnings:
@@ -643,9 +674,31 @@ def _dispatch_ceiling(
     return 0
 
 
+def _parse_pd_ratio(
+    raw_pd: str | None,
+    parser: argparse.ArgumentParser,
+) -> tuple[int, int] | None:
+    """Parse optional --pd PREFILL:DECODE string into positive integer pair."""
+    if raw_pd is None:
+        return None
+    parts = raw_pd.split(":")
+    expected_parts = 2
+    if len(parts) != expected_parts:
+        parser.error(f"--pd must be PREFILL:DECODE, got {raw_pd!r}")
+    try:
+        prefill_instances, decode_instances = int(parts[0]), int(parts[1])
+    except ValueError:
+        parser.error(f"--pd must contain integer counts, got {raw_pd!r}")
+    if prefill_instances < 1 or decode_instances < 1:
+        parser.error(f"--pd counts must be >= 1, got {raw_pd!r}")
+    return (prefill_instances, decode_instances)
+
+
 def _write_solve_text_output(
     serving_plan: ServingPlan,
     dtypes: Dtypes | None = None,
+    *,
+    top_k: int | None = None,
 ) -> int:
     """Write solve warnings to stderr and formatted table rows to stdout."""
     _write_warnings(serving_plan.warnings)
@@ -658,13 +711,14 @@ def _write_solve_text_output(
         )
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
-    if serving_plan.candidates:
+    visible_candidates = slice_per_concurrency(serving_plan.candidates, top_k)
+    if visible_candidates:
         sys.stdout.write(
             f"{'mode':<7}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pools':<32}  "
             f"{'est_int_tok_s':>13}  {'out_tok_chip':>12}  {'out_tok_slice':>13}  "
             f"{'est_qps':>9}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n"
         )
-        for point in serving_plan.candidates:
+        for point in visible_candidates:
             if point.prefill_pool is not None:
                 pools = (
                     f"{point.prefill_pool.instances}x{point.prefill_pool.topology}"
@@ -686,18 +740,18 @@ def _write_solve_text_output(
                 f"{point.request_rate_qps:>9.3f}  "
                 f"{point.est_ttft_ms:>11.1f}  {point.est_tpot_ms:>11.2f}\n"
             )
-    has_paired = any(
-        point.prefill_pool is not None for point in serving_plan.candidates
-    )
+    has_paired = any(point.prefill_pool is not None for point in visible_candidates)
     if (serving_plan.prefill_pools or serving_plan.decode_pools) and not has_paired:
-        if serving_plan.candidates:
+        if visible_candidates:
             sys.stdout.write("\n")
         sys.stdout.write(
             f"{'role':<8}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pool':<28}  "
             f"{'out_tok_chip':>12}  {'out_tok_slice':>13}  {'qps_inst':>9}  "
             f"{'ttft_ms':>10}  {'tpot_ms':>10}\n"
         )
-        for record in (*serving_plan.prefill_pools, *serving_plan.decode_pools):
+        visible_prefill = slice_per_concurrency(serving_plan.prefill_pools, top_k)
+        visible_decode = slice_per_concurrency(serving_plan.decode_pools, top_k)
+        for record in (*visible_prefill, *visible_decode):
             mark = "*" if record.is_pareto else ""
             pool_lbl = f"{record.pool.topology}({_format_pool_axes(record.pool)})"
             ttft_text = (
@@ -730,8 +784,11 @@ def _dispatch_solve(
 ) -> int:
     """Execute the solve or ceiling subcommand and write JSON or table output."""
     scenario = _resolve_scenario(args, parser)
+    pd_ratio = _parse_pd_ratio(args.pd, parser)
+    has_pins = bool(args.prefill_topology and args.decode_topology and pd_ratio)
     if not (
         args.max_chips is not None
+        or has_pins
         or (
             args.mode == "disagg"
             and (args.pairs or args.cmd == "ceiling")
@@ -739,8 +796,9 @@ def _dispatch_solve(
         )
     ):
         parser.error(
-            "--max-chips is required unless running --mode disagg --pairs "
-            "with --max-instances."
+            "--max-chips or complete pins (--prefill-topology, "
+            "--decode-topology, --pd) is required unless running "
+            "--mode disagg --pairs with --max-instances."
         )
     _require_positive_int("--max-chips", args.max_chips)
     _require_positive_int("--max-instances", args.max_instances)
@@ -774,16 +832,28 @@ def _dispatch_solve(
             topologies=tuple(custom_topos.values()) if custom_topos else None,
             sort_by=args.sort_by,
             include_pairs=include_pairs,
-            top_k=args.top_k,
+            prefill_topology=args.prefill_topology,
+            decode_topology=args.decode_topology,
+            pd_ratio=pd_ratio,
             hbm_utilization=args.hbm_utilization,
         ),
     )
     if args.cmd == "ceiling":
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
     if args.json:
-        sys.stdout.write(json.dumps(asdict(serving_plan), allow_nan=False) + "\n")
+        payload = build_solve_payload(
+            serving_plan,
+            chip=chip,
+            dtypes=resolved_dtypes,
+            model=args.model if args.model is not None else (model_ref or args.config),
+            top_k=args.top_k,
+            topologies=custom_topos,
+        )
+        sys.stdout.write(format_solve_json(payload) + "\n")
         return 0
-    return _write_solve_text_output(serving_plan, dtypes=resolved_dtypes)
+    return _write_solve_text_output(
+        serving_plan, dtypes=resolved_dtypes, top_k=args.top_k
+    )
 
 
 def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
