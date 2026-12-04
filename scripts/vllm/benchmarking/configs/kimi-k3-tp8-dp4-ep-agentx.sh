@@ -59,10 +59,19 @@ AGENTX_PRECISION=fp4
 # agentic row gets as a separate eval-only job, is not the config's to name.
 AGENTX_POST_EVAL_SUITES="kimi_tool_call_schema_full"
 
-# What the client pod puts in front of the pair: "toy" (examples/disagg/
-# toy_proxy_server.py, the default) or "router" (vllm-router in its
-# prefill/decode mode, built into the image). Same two-hop protocol.
-AGENTX_PROXY=toy
+# What the client pod puts in front of the pair: "router" (vllm-router in its
+# prefill/decode mode, built into the image, the default) or "toy"
+# (examples/disagg/toy_proxy_server.py). Same two-hop protocol.
+AGENTX_PROXY="${AGENTX_PROXY:-router}"
+# agentx_client.sh already runs InferenceX's reasoning-patched 100-sample GSM8K
+# probe before the replay, and AGENTX_POST_EVAL_SUITES checks Kimi's own
+# tool-call schema eval, so run_eval_flow.sh keeps this 32-chip AgentX lane
+# focused on mmlu_pro without duplicating GSM8K or adding json_schema (even
+# though run_eval_flow.sh caps eval_json_schema.py's --concurrency at
+# min(16, max_num_seqs)). AgentX replay drives perf outside run_eval_flow.sh,
+# so PERF_SUITES stays "none".
+EVAL_SUITES="mmlu_pro"
+PERF_SUITES="none"
 
 # An assertion, not an override: the base is 8 too, but as a single-request
 # probe's value, and it only happens to equal twice this ladder's top
