@@ -326,6 +326,29 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
     )
 
 
+def test_dry_steps_need_no_ascending_shape_order(monkeypatch):
+    """Each dry step marks only its own `num_reqs` rows live, so a shape that
+    runs after a larger one feeds the backbone no rows left from it."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner, controller = engine.runner, engine.controller
+    metadata = []
+
+    def record(attn_metadata, *_args, **_kwargs):
+        metadata.append(attn_metadata["attn.0"])
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(controller_mod, "set_forward_context", record)
+    shapes = DecodeShape.all_decode_shapes(runner)[::-1]
+    assert shapes[0].num_reqs > shapes[-1].num_reqs
+    controller._dry_steps(shapes)
+    assert len(metadata) == len(shapes)
+    for shape, md in zip(shapes, metadata):
+        num_reqs = shape.num_reqs
+        assert md.request_distribution.tolist() == [num_reqs] * 3
+        assert md.seq_lens[:num_reqs].tolist() == [1] * num_reqs
+        assert not md.seq_lens[num_reqs:].any()
+
+
 def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     """Under async scheduling, the stock step after a device step substitutes
     the head's tokens, which come as the stock sampler's int64 [rows, 1]. So

@@ -639,6 +639,7 @@ class DeviceDecodeController:
         idx_np = np.full(config.max_num_reqs, config.null_slot, dtype=np.int32)
         with r._precompile_timed("device_decode_dry_steps"), torch.no_grad():
             for shape in shapes:
+                idx_np.fill(config.null_slot)
                 idx_np[: shape.num_reqs] = 0
                 r._wait_input_staging_fence()
                 idx_mapping = torch.from_numpy(idx_np.copy()).to(r.device)
