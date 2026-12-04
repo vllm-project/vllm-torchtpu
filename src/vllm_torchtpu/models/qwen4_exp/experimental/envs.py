@@ -294,6 +294,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS": env_nonnegative_int(
         "FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS", 0
     ),
+    # QWEN4_EXP_FP4_DENSE: dense linear calls of at most this many rows (decode
+    # steps, MTP fc_hidden at 4 rows per token) run the W4A16 FP4 kernel; larger
+    # calls (prefill chunks) keep the BF16 weight.
+    "QWEN4_EXP_FP4_DENSE_MAX_ROWS": env_nonnegative_int(
+        "QWEN4_EXP_FP4_DENSE_MAX_ROWS", 1536
+    ),
     "MOE_ADAPTIVE_2D_CHANNEL_SCALES": env_bool("MOE_ADAPTIVE_2D_CHANNEL_SCALES"),
     "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
     # Qwen3.8-Flash FP4: requantize the routed experts from the checkpoint's

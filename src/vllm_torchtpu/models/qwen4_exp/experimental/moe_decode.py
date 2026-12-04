@@ -225,7 +225,23 @@ def _gmm_layer(
     # gate_up / down linears, SiluAndMul, and the sigmoid of the replicated
     # expert_gate linear (DeepseekV2MLP: no gate).
     i_s = shared_w2.shape[0]
-    if shared_w1.dtype == jnp.bfloat16:
+    if shared_w1.dtype == jnp.float4_e2m1fn:
+        # FP4 shared expert (QWEN4_EXP_FP4_DENSE): W4A16 with [1, N] scales.
+        gate_up = jnp.dot(
+            x,
+            shared_w1.astype(jnp.float8_e4m3fn).astype(x.dtype),
+            preferred_element_type=jnp.float32,
+        ) * shared_w1_scale.reshape(1, -1)
+        gate_up = gate_up.astype(x.dtype)
+        shared = (
+            jnp.dot(
+                (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x.dtype),
+                shared_w2.astype(jnp.float8_e4m3fn).astype(x.dtype),
+                preferred_element_type=jnp.float32,
+            )
+            * shared_w2_scale.reshape(1, -1)
+        ).astype(x.dtype)
+    elif shared_w1.dtype == jnp.bfloat16:
         gate_up = jnp.dot(x, shared_w1)
         shared = jnp.dot(
             (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x.dtype),
@@ -648,6 +664,20 @@ def _shared_slice(runner, why: list | None = None) -> tuple | None:
             why.append(f"BF16 shared expert shapes {tuple(w1.shape)} {tuple(w2.shape)}")
             return None
         w1, w2 = pad_shared_intermediate(w1, w2, -(-i_s // 128) * 128)
+        if envs.QWEN4_EXP_FP4_DENSE:
+            # FP4 shared expert: e2m1 + f32 [1, N] per-output-channel scales,
+            # W4A16 in the kernel (accumulate_unquantized_shared widens).
+            from .fp4pc import quant_kn
+
+            q1, s1 = quant_kn(w1)
+            q2, s2 = quant_kn(w2)
+            return (
+                q1,
+                s1.reshape(1, -1).clone(),
+                q2,
+                s2.reshape(1, -1).clone(),
+                None if shared_gate_weight is None else shared_gate_weight.data,
+            )
         return (
             w1,
             torch.ones(w1.shape[1], dtype=torch.float32, device=w1.device),
@@ -782,6 +812,11 @@ def _admit_checked(runner, n_ranks: int, why: list) -> tuple[tuple, bool, float]
     e, h, two_i = w1.shape
     i = two_i // 2
     i_s = shared_w2.shape[0]  # the shared expert is a TP slice, even under EP
+    # FP4 shared weights (QWEN4_EXP_FP4_DENSE) are float4_e2m1fn_x2: two codes
+    # per element along N.
+    shared_w1_shape = tuple(shared_w1.shape)
+    if shared_w1.dtype == getattr(torch, "float4_e2m1fn_x2", None):
+        shared_w1_shape = (shared_w1_shape[0], 2 * shared_w1_shape[1])
     # The kernel pads the all-reduce chunk (h / n_ranks) to whole lanes itself.
     if (
         w1.dtype != torch.float8_e4m3fn
@@ -792,7 +827,7 @@ def _admit_checked(runner, n_ranks: int, why: list) -> tuple[tuple, bool, float]
         or h % 512
         or i_s % 128
         or i_s > i
-        or tuple(shared_w1.shape) != (h, 2 * i_s)
+        or shared_w1_shape != (h, 2 * i_s)
         or (shared_gate_weight is not None and shared_gate_weight.numel() != h)
     ):
         why.append(
