@@ -27,6 +27,16 @@ scheduler:
   when that request has fewer uncached tokens and free KV blocks cover the
   kept requests plus it, so a hold does not cause preemption.
 
+With ``VLLM_TPU_SRPT_ORDER_WAITING=1`` it also orders WAITING: each step the
+admissible waiting request with the fewest uncached prompt tokens moves to the
+head of ``waiting``, so it is the request admitted and held for. Otherwise a
+long request at the head blocks every short one behind it until the running
+prefills, all shorter than it, finish. A request's uncached tokens are looked
+up once, when it is first seen waiting (later hits of a shared prefix only
+make it shorter). A request that has waited
+``VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS`` steps goes ahead of the others, the
+longest waiting first.
+
 Held chunks keep their KV blocks; ``max_num_running_reqs`` and
 ``max_num_active_reqs`` are lowered by the number held during the step so
 admission never exceeds ``max_num_seqs``. A hold whose target is not
@@ -69,14 +79,18 @@ class SrptPrefillScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.max_consecutive_holds = envs.VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS
+        self.order_waiting = envs.VLLM_TPU_SRPT_ORDER_WAITING
+        # Waiting request id -> (first step seen waiting, uncached tokens then).
+        self._waiting_seen: dict[str, tuple[int, int]] = {}
         # Running prefill request id -> consecutive steps with less than one
         # block of progress.
         self._stalled_steps: dict[str, int] = {}
         # Target request id -> (failed holds, first step a hold may retry).
         self._hold_backoff: dict[str, tuple[int, int]] = {}
         logger.info(
-            "SrptPrefillScheduler active (max_consecutive_holds=%d)",
+            "SrptPrefillScheduler active (max_consecutive_holds=%d, order_waiting=%s)",
             self.max_consecutive_holds,
+            self.order_waiting,
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -86,6 +100,8 @@ class SrptPrefillScheduler(AsyncScheduler):
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
             self._order_running()
+            if self.order_waiting:
+                self._promote_shortest_waiting()
             prefilling = [r for r in self.running if r.is_prefill_chunk]
             held, target = self._select_chunks_to_hold()
 
@@ -140,13 +156,39 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._stalled_steps = {
             k: v for k, v in self._stalled_steps.items() if k in prefilling
         }
-        if self._hold_backoff:
+        if self._hold_backoff or self._waiting_seen:
             waiting = {
                 r.request_id for r in chain(self.kv_holding_waiting, self.waiting)
             }
             self._hold_backoff = {
                 k: v for k, v in self._hold_backoff.items() if k in waiting
             }
+            self._waiting_seen = {
+                k: v for k, v in self._waiting_seen.items() if k in waiting
+            }
+
+    def _promote_shortest_waiting(self) -> None:
+        """Move the admissible waiting request with the fewest uncached tokens
+        to the head of ``waiting``; one that has waited
+        ``max_consecutive_holds`` steps goes first, the longest waiting first."""
+        best = None
+        best_key = None
+        for r in self.waiting:
+            if self._is_blocked_waiting_status(r.status):
+                continue
+            seen = self._waiting_seen.get(r.request_id)
+            if seen is None:
+                _, hit_tokens = self._prefix_hit(r)
+                seen = (self.current_step, max(r.num_tokens - hit_tokens, 1))
+                self._waiting_seen[r.request_id] = seen
+            first_step, uncached = seen
+            aged = self.current_step - first_step >= self.max_consecutive_holds
+            key = (not aged, first_step if aged else uncached)
+            if best_key is None or key < best_key:
+                best, best_key = r, key
+        if best is not None and best is not self.waiting.peek_request():
+            self.waiting.remove_request(best)
+            self.waiting.prepend_request(best)
 
     def _record_hold_outcome(self, target: Request) -> None:
         # Admission either runs the target or starts its KV load; both move it

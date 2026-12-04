@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
+    VLLM_TPU_SRPT_ORDER_WAITING: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1609,6 +1610,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copies it automatically to DP/Ray engine-core actors.
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
+    ),
+    # SrptPrefillScheduler: also admit WAITING shortest first. Each step the
+    # admissible waiting request with the fewest uncached prompt tokens moves
+    # to the head of the queue, so it is the one admitted and held for; one
+    # that has waited VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS steps goes ahead of
+    # the rest, the longest waiting first.
+    "VLLM_TPU_SRPT_ORDER_WAITING": env_bool(
+        "VLLM_TPU_SRPT_ORDER_WAITING", default=False
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request

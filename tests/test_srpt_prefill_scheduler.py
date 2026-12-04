@@ -199,11 +199,21 @@ def test_holds_back_long_running_chunk_for_shorter_waiting_request(
         assert req_short_wait.is_prefill_chunk is False
 
 
-def test_holds_for_next_waiting_request_without_reordering_waiting(
-    shared_model_config,
+@pytest.mark.parametrize(
+    ("order_waiting", "admitted", "left_waiting"),
+    [
+        # Default: hold for the request upstream admits next (queue order).
+        ("0", "next", "warm"),
+        # Ordered: the request with fewer uncached tokens goes first.
+        ("1", "warm", "next"),
+    ],
+)
+def test_holds_for_waiting_request_in_queue_or_shortest_order(
+    shared_model_config, monkeypatch, order_waiting, admitted, left_waiting
 ):
-    """SRPT holds for the request upstream admits next (queue order) and does
-    not promote a warmer request behind it."""
+    """SRPT holds for the head of WAITING; with VLLM_TPU_SRPT_ORDER_WAITING the
+    request with the fewest uncached tokens is moved to the head first."""
+    monkeypatch.setenv("VLLM_TPU_SRPT_ORDER_WAITING", order_waiting)
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
         max_num_batched_tokens=16,
@@ -233,8 +243,8 @@ def test_holds_for_next_waiting_request_without_reordering_waiting(
     )
 
     out = scheduler.schedule()
-    assert set(out.num_scheduled_tokens) == {"next"}
-    assert [r.request_id for r in scheduler.waiting] == ["warm"]
+    assert set(out.num_scheduled_tokens) == {admitted}
+    assert [r.request_id for r in scheduler.waiting] == [left_waiting]
     assert req_long in scheduler.running
 
 
@@ -510,9 +520,8 @@ def test_max_consecutive_holds_env_var_and_compile_cache(
     monkeypatch.setenv("VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", "16")
     scheduler, _ = _build_real_scheduler(shared_model_config)
     assert scheduler.max_consecutive_holds == 16
-    assert (
-        "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
-    )
+    for name in ("VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", "VLLM_TPU_SRPT_ORDER_WAITING"):
+        assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert (
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS"
         not in tpu_compiler._tpu_compile_env_factors()
