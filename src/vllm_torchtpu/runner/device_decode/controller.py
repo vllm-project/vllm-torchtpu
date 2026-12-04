@@ -316,7 +316,12 @@ class DeviceDecodeController:
         writes the slot rows that changed."""
         if self.slots is None:
             return
-        self._logits_processor_reqs.difference_update(scheduler_output.finished_req_ids)
+        # Finished and preempted requests leave, as their slots do. A
+        # preempted request comes back as a new request when it resumes.
+        self._logits_processor_reqs.difference_update(
+            scheduler_output.finished_req_ids
+            | (scheduler_output.preempted_req_ids or set())
+        )
         for new_req in scheduler_output.scheduled_new_reqs:
             params = new_req.sampling_params
             if params is not None and (params.min_p > 0.0 or params.logit_bias):

@@ -875,3 +875,27 @@ def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
     output = engine.step()
     assert output.total_num_scheduled_tokens == 0
     assert engine.controller.slots.slot_of("a") == NO_SLOT
+
+
+def test_a_preempted_request_leaves_the_logits_processor_requests(monkeypatch):
+    """A preempted request leaves `_logits_processor_reqs` with its slot, as
+    a finished one does, and is back in it once it resumes as a new
+    request."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner, controller = engine.runner, engine.controller
+
+    def update_states():
+        output = engine.sched.schedule()
+        runner._update_states(output)
+        controller.on_states_updated(output)
+
+    engine.add("b", 5, temperature=0.8, min_p=0.1)
+    update_states()
+    assert controller._logits_processor_reqs == {"b"}
+    engine.sched.preempt("b")
+    update_states()
+    assert controller.slots.slot_of("b") == NO_SLOT
+    assert controller._logits_processor_reqs == set()
+    update_states()
+    assert controller.slots.slot_of("b") != NO_SLOT
+    assert controller._logits_processor_reqs == {"b"}
