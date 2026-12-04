@@ -43,10 +43,10 @@
 #
 # HOST_STORE_TUNING=1 also turns on every host-store tuning key
 # (HostStoreTuning in offload/raiden_store.py, see
-# docs/reference/kv_offload_config.md): host-order DMA, run allocation and
-# the in-flight load/store bounds. The bounds are small so loads and stores
-# of one prompt land over several steps. The rig then also fails unless the
-# server logged that the tuning is on.
+# docs/reference/kv_offload_config.md): host-order DMA, run allocation, the in-flight
+# load/store bounds, LRU refresh and touch on finish. The bounds are small
+# so loads and stores of one prompt land over several steps. The rig then
+# also fails unless the server logged that the tuning is on.
 #
 #   STAGING_BLOCKS=64 HOST_STORE_TUNING=1 ./run_dsv4_offload_correctness.sh
 set -uo pipefail
@@ -148,7 +148,8 @@ TUNING_KV=""
 if [[ "${HOST_STORE_TUNING}" -eq 1 ]]; then
   TUNING_KV=',"host_order_dma":true,"contiguous_alloc_scan_factor":3'
   TUNING_KV+=',"max_inflight_load_mib":16,"max_inflight_load_runs":12'
-  TUNING_KV+=',"max_inflight_store_mib":16'
+  TUNING_KV+=',"max_inflight_store_mib":16,"lru_refresh":2'
+  TUNING_KV+=',"touch_on_finish":true'
 fi
 
 KVT='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":'"${CPU_BYTES_TO_USE}"',"raiden_controller_port":'"${RAIDEN_CONTROLLER_PORT}"',"raiden_job_name":"dsv4-offload-probe"'"${STAGING_KV}${TUNING_KV}"'}}'
