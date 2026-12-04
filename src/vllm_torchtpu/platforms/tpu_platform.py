@@ -1331,23 +1331,24 @@ def _configure_short_prefill_first(scheduler_config) -> None:
     )
 
 
-def _pipeline_chunk_scheduler_cls(configured) -> str | None:
+def _pipeline_chunk_scheduler_cls(configured):
     """The time-budget scheduler class a pipeline configured with scheduler
     ``configured`` runs: TpuPipelineChunkScheduler in place of vLLM's own,
-    PipelinePrefixAwareScheduler in place of PrefixAwareScheduler. None for
-    any other scheduler."""
-    from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
+    PipelinePrefixAwareScheduler in place of PrefixAwareScheduler, and a
+    configured TpuPipelineChunkScheduler subclass as it is. None for any
+    other scheduler."""
+    from vllm_torchtpu.core.pp_chunk_scheduler import (
+        SCHEDULER_CLS,
+        is_chunk_scheduler,
+    )
 
-    if configured in (None, SCHEDULER_CLS):
+    if configured is None:
         return SCHEDULER_CLS
+    if is_chunk_scheduler(configured):
+        return configured
     from vllm_torchtpu.core import pipeline_prefix_aware_scheduler as prefix_aware
 
-    if configured in (
-        prefix_aware.PREFIX_AWARE_CLS,
-        prefix_aware.SCHEDULER_CLS,
-        prefix_aware.PrefixAwareScheduler,
-        prefix_aware.PipelinePrefixAwareScheduler,
-    ):
+    if configured in (prefix_aware.PREFIX_AWARE_CLS, prefix_aware.PrefixAwareScheduler):
         return prefix_aware.SCHEDULER_CLS
     return None
 
@@ -1355,9 +1356,10 @@ def _pipeline_chunk_scheduler_cls(configured) -> str | None:
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the time-budget scheduler for a pipeline and the engine-core
     hook that times the stages. A configured PrefixAwareScheduler becomes
-    PipelinePrefixAwareScheduler, which keeps its admission order. Off when
-    the env disables it, when the DP scheduler or another scheduler is
-    configured, or when chunked prefill is disabled."""
+    PipelinePrefixAwareScheduler, which keeps its admission order; a
+    configured TpuPipelineChunkScheduler subclass stays. Off when the env
+    disables it, when the DP scheduler or another scheduler is configured, or
+    when chunked prefill is disabled."""
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
 
     scheduler_config = vllm_config.scheduler_config

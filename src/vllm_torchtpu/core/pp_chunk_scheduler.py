@@ -35,14 +35,10 @@ logger = init_logger(__name__)
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
 
 
-def uses_dynamic_chunks(vllm_config: Any) -> bool:
-    """Whether this configuration sizes pipeline steps by time: a pipeline
-    whose scheduler class is TpuPipelineChunkScheduler or a subclass. The
-    platform installs such a class only when it does. A class name that does
-    not import is not one."""
-    if vllm_config is None or vllm_config.parallel_config.pipeline_parallel_size <= 1:
-        return False
-    scheduler_cls = vllm_config.scheduler_config.scheduler_cls
+def is_chunk_scheduler(scheduler_cls: Any) -> bool:
+    """Whether ``scheduler_cls``, a class or its qualified name, is
+    TpuPipelineChunkScheduler or a subclass. A name that does not import is
+    not one."""
     if scheduler_cls is None:
         return False
     if scheduler_cls == SCHEDULER_CLS:
@@ -54,6 +50,17 @@ def uses_dynamic_chunks(vllm_config: Any) -> bool:
             return False
     return isinstance(scheduler_cls, type) and issubclass(
         scheduler_cls, TpuPipelineChunkScheduler
+    )
+
+
+def uses_dynamic_chunks(vllm_config: Any) -> bool:
+    """Whether this configuration sizes pipeline steps by time: a pipeline
+    whose scheduler class is TpuPipelineChunkScheduler or a subclass. The
+    platform installs such a class only when it does."""
+    return (
+        vllm_config is not None
+        and vllm_config.parallel_config.pipeline_parallel_size > 1
+        and is_chunk_scheduler(vllm_config.scheduler_config.scheduler_cls)
     )
 
 

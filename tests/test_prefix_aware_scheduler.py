@@ -711,7 +711,8 @@ def make_scheduler(
             block_size=BLOCK,
             log_stats=True,
         )
-    assert scheduler.follow_shared_prefix is follow
+    if scheduler_cls is PrefixAwareScheduler:
+        assert scheduler.follow_shared_prefix is follow
     return scheduler
 
 
@@ -1769,8 +1770,11 @@ def run_pipeline(
             )
         )
         worker.apply(out, step, requests, run)
-        in_flight.append((out, starts))
-        if len(in_flight) == depth or not out.num_scheduled_tokens:
+        # A step that schedules nothing lets the oldest step in flight finish,
+        # so the pipeline drains once every request is done.
+        if out.num_scheduled_tokens:
+            in_flight.append((out, starts))
+        if in_flight and (len(in_flight) == depth or not out.num_scheduled_tokens):
             done, done_starts = in_flight.popleft()
             engine_outputs = scheduler.update_from_output(
                 done, model_output(done, requests, done_starts)
@@ -1784,6 +1788,7 @@ def run_pipeline(
         step += 1
     run.steps = step
     assert finished == set(requests), "a request never finished"
+    assert step < max_steps, "the pipeline did not drain"
     return run, decodes
 
 

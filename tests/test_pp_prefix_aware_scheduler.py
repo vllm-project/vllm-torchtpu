@@ -67,10 +67,8 @@ def cost_model() -> StepCostModel:
     )
 
 
-def merged_scheduler(monkeypatch, follow: bool = False):
-    scheduler = pp_scheduler(
-        monkeypatch, follow, scheduler_cls=PipelinePrefixAwareScheduler
-    )
+def merged_scheduler(monkeypatch):
+    scheduler = pp_scheduler(monkeypatch, scheduler_cls=PipelinePrefixAwareScheduler)
     scheduler.install_cost_model(cost_model())
     return scheduler
 
@@ -78,7 +76,9 @@ def merged_scheduler(monkeypatch, follow: bool = False):
 def record_prefill_pairs(scheduler, tile: int = BLOCK) -> list[int]:
     """Have every schedule() append the attention pairs its prefill chunks
     need with ``tile``-token query and KV tiles, counted as the runner counts
-    them."""
+    them. For a chunk scheduler, also check that its accounting holds the
+    step that runs: the same tokens and, with a kernel schedule, the same
+    pairs."""
     pairs: list[int] = []
     schedule = scheduler.schedule
 
@@ -92,6 +92,17 @@ def record_prefill_pairs(scheduler, tile: int = BLOCK) -> list[int]:
                 q_lens.append(tokens)
                 kv_lens.append(request.num_computed_tokens)
         pairs.append(schedule_pairs(q_lens, kv_lens, tile, tile))
+        if isinstance(scheduler, TpuPipelineChunkScheduler):
+            assert scheduler._step_tokens == out.total_num_scheduled_tokens, (
+                f"the chunk accounting holds {scheduler._step_tokens} tokens, "
+                f"the step {out.total_num_scheduled_tokens}"
+            )
+            cost = scheduler._cost
+            if cost is not None and cost.schedule is not None:
+                _, bq, bkv = cost.schedule
+                assert scheduler._step_schedule == schedule_pairs(
+                    q_lens, kv_lens, bq, bkv
+                ), "the chunk accounting holds other attention pairs than the step"
         return out
 
     scheduler.schedule = recording_schedule
@@ -112,12 +123,9 @@ def test_the_merged_class_puts_admission_before_chunk_sizing():
 # --- A pipelined engine loop -------------------------------------------------
 
 
-@pytest.mark.parametrize("follow", [False, True])
-@pytest.mark.parametrize("seed", range(6))
-def test_a_pipeline_keeps_every_step_within_the_attention_schedule(
-    monkeypatch, seed, follow
-):
-    scheduler = merged_scheduler(monkeypatch, follow)
+@pytest.mark.parametrize("seed", range(12))
+def test_a_pipeline_keeps_every_step_within_the_attention_schedule(monkeypatch, seed):
+    scheduler = merged_scheduler(monkeypatch)
     pairs = record_prefill_pairs(scheduler)
     run, decodes = run_pipeline(scheduler, pp_arrivals(seed))
     assert decodes > 0
@@ -135,6 +143,31 @@ def test_prefix_aware_scheduler_alone_overruns_the_attention_schedule(monkeypatc
     pairs = record_prefill_pairs(scheduler)
     run_pipeline(scheduler, pp_arrivals(0))
     assert max(pairs) > SCHEDULE_PAIRS
+
+
+def test_without_the_correction_the_accounting_keeps_cut_chunks(monkeypatch):
+    """The accounting check is not vacuous: short prompts first cuts running
+    long prefills after the chunk scheduler has accounted them, and without
+    the correction the step's totals keep the uncut chunk."""
+    monkeypatch.setattr(
+        PipelinePrefixAwareScheduler,
+        "_reserve_prefill_lookahead",
+        ShortPromptsFirstScheduler._reserve_prefill_lookahead,
+    )
+    scheduler = merged_scheduler(monkeypatch)
+    record_prefill_pairs(scheduler)
+    with pytest.raises(AssertionError, match="chunk accounting"):
+        for seed in range(12):
+            run_pipeline(scheduler, pp_arrivals(seed))
+            scheduler = merged_scheduler(monkeypatch)
+            record_prefill_pairs(scheduler)
+
+
+def test_following_shared_prefixes_is_off_under_a_pipeline(monkeypatch):
+    scheduler = pp_scheduler(
+        monkeypatch, True, scheduler_cls=PipelinePrefixAwareScheduler
+    )
+    assert scheduler.follow_shared_prefix is False
 
 
 # --- The step-fill estimate ----------------------------------------------------
@@ -209,22 +242,23 @@ def spy_step_fill(monkeypatch) -> list[dict]:
 
 
 @pytest.mark.parametrize("seed", range(3))
-def test_the_step_fill_estimate_leaves_the_chunk_accounting_alone(monkeypatch, seed):
+def test_the_step_fill_estimate_sizes_chunks_by_tokens(monkeypatch, seed):
     calls = spy_step_fill(monkeypatch)
     run_pipeline(merged_scheduler(monkeypatch), pp_arrivals(seed))
-    walked = [c for c in calls if c["split_calls"] > 0]
     # The estimate did walk running requests through the split hook ...
-    assert walked
+    assert any(c["split_calls"] > 0 for c in calls)
     for call in calls:
-        # ... sized them by tokens alone, as PrefixAwareScheduler does ...
+        # ... without the chunk scheduler's sizing or accounting.
         assert call["chunk_sizing"] == 0
-        # ... and left the step's accounting to schedule().
         assert call["after"] == call["before"]
 
 
-def test_without_the_guard_the_estimate_changes_the_chunk_accounting(monkeypatch):
-    """The check above is not vacuous: the unguarded estimate runs the chunk
-    scheduler's sizing and adds to its accounting."""
+def test_without_the_guard_the_estimate_sizes_against_the_last_steps_totals(
+    monkeypatch,
+):
+    """Why the guard is there: the estimate runs before schedule() resets the
+    chunk accounting, so without the guard the chunk scheduler sizes the
+    estimate's chunks against the totals the last step left."""
     monkeypatch.setattr(
         PipelinePrefixAwareScheduler,
         "_step_fill_slots",
@@ -232,8 +266,8 @@ def test_without_the_guard_the_estimate_changes_the_chunk_accounting(monkeypatch
     )
     calls = spy_step_fill(monkeypatch)
     run_pipeline(merged_scheduler(monkeypatch), pp_arrivals(0))
-    assert any(c["chunk_sizing"] > 0 for c in calls)
-    assert any(c["after"] != c["before"] for c in calls)
+    # _step_tokens is the first accounting field.
+    assert any(c["chunk_sizing"] > 0 and c["before"][0] > 0 for c in calls)
 
 
 def test_the_step_fill_estimate_matches_prefix_aware_scheduler_alone(monkeypatch):
@@ -429,25 +463,27 @@ def _configure(config):
 
 
 @pytest.mark.parametrize(
-    "configured",
+    "configured,runs",
     [
-        PREFIX_AWARE_CLS,
-        PrefixAwareScheduler,
-        SCHEDULER_CLS,
-        PipelinePrefixAwareScheduler,
+        (PREFIX_AWARE_CLS, SCHEDULER_CLS),
+        (PrefixAwareScheduler, SCHEDULER_CLS),
+        # The merged class configured by name or as a class stays as it is.
+        (SCHEDULER_CLS, SCHEDULER_CLS),
+        (PipelinePrefixAwareScheduler, PipelinePrefixAwareScheduler),
     ],
 )
 def test_a_pipeline_runs_prefix_aware_scheduler_as_the_merged_class(
-    monkeypatch, configured
+    monkeypatch, configured, runs
 ):
     _platform_env(monkeypatch)
     config = _config(cls=configured)
     hook = _configure(config)
-    assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+    assert config.scheduler_config.scheduler_cls == runs
+    assert uses_dynamic_chunks(config)
     hook.assert_called_once_with(config)
     # A second config check (the engine-core process) keeps it.
     hook = _configure(config)
-    assert config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+    assert config.scheduler_config.scheduler_cls == runs
     hook.assert_called_once_with(config)
 
 
@@ -464,6 +500,22 @@ def test_prefix_aware_scheduler_stays_when_chunk_sizing_is_off(monkeypatch):
     hook = _configure(config)
     assert config.scheduler_config.scheduler_cls == PREFIX_AWARE_CLS
     hook.assert_not_called()
+
+
+class _ChunkSchedulerSubclass(TpuPipelineChunkScheduler):
+    pass
+
+
+@pytest.mark.parametrize(
+    "configured", [_ChunkSchedulerSubclass, f"{__name__}._ChunkSchedulerSubclass"]
+)
+def test_a_configured_chunk_scheduler_subclass_stays(monkeypatch, configured):
+    _platform_env(monkeypatch)
+    config = _config(cls=configured)
+    hook = _configure(config)
+    assert config.scheduler_config.scheduler_cls == configured
+    assert uses_dynamic_chunks(config)
+    hook.assert_called_once_with(config)
 
 
 def test_a_subclass_of_prefix_aware_scheduler_turns_chunk_sizing_off(monkeypatch):
