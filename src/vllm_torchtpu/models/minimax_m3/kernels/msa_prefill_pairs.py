@@ -458,23 +458,31 @@ def _kernel(
         wait_copy(turns % _TURNS * _TURN + r)
 
     tiny = float(jnp.finfo(jnp.float32).tiny)
-    eye = jax.lax.broadcasted_iota(
-        jnp.int32, (128, head_dim), 0
-    ) == jax.lax.broadcasted_iota(jnp.int32, (128, head_dim), 1)
+    group_row = jax.lax.broadcasted_iota(jnp.int32, (16, head_dim), 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (16, head_dim), 1)
 
     def finish(tile, carry):
-        tokens = pl.ds(pl.multiple_of(tile * 128, 128), 128)
-        for h in range(num_heads):
-            first = pl.multiple_of(tile * 128 * num_heads, 128 * num_heads) + h
-            rows = pl.ds(first, 128, stride=num_heads)  # head h, 128 tokens
-            total = acc_ref.at[1][rows, :]  # every lane: the token's softmax sum
-            out_vmem[h, tokens, :] = (
-                acc_ref.at[0][rows, :] * (1.0 / jnp.maximum(total, tiny))
-            ).astype(out_vmem.dtype)
-            # Token i's sum is lane i of row i: the diagonal, as a lane row.
-            lse_ref[h : h + 1, tokens] = jnp.log(
-                jnp.sum(jnp.where(eye, total, 0.0), axis=0, keepdims=True)
+        """128 tokens, 16 at a time: a group's rows are contiguous (t * H + h)."""
+        lse = jnp.zeros((num_heads, head_dim), jnp.float32)
+        for g in range(8):
+            t0 = pl.multiple_of(tile * 128 + g * 16, 16)
+            rows = pl.ds(pl.multiple_of(t0 * num_heads, 16 * num_heads), 16 * num_heads)
+            total = acc_ref.at[1][rows, :]  # every lane: the row's softmax sum
+            out = acc_ref.at[0][rows, :] * (1.0 / jnp.maximum(total, tiny))
+            out_vmem[:, pl.ds(t0, 16), :] = pltpu.einshape(
+                "thd->htd", out.astype(out_vmem.dtype).reshape(16, num_heads, head_dim)
             )
+            sums = pltpu.einshape("thd->htd", total.reshape(16, num_heads, head_dim))
+            # Token g * 16 + t's sum goes to lane g * 16 + t of its head's row.
+            diag = group_row + g * 16 == lane
+            lse = lse + jnp.concatenate(
+                [
+                    jnp.sum(jnp.where(diag, sums[h], 0.0), axis=0, keepdims=True)
+                    for h in range(num_heads)
+                ],
+                axis=0,
+            )
+        lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
         return carry
 
     out_copy = pltpu.make_async_copy(
