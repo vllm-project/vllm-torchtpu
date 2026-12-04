@@ -314,6 +314,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
     VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY: bool = False
     VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
+    VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
     VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
@@ -1951,6 +1952,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integer bit trick so XLA fuses the rounding into neighbouring ops.
     "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": env_bool(
         "VLLM_TPU_QSA_BF16_REDUCE_PRECISION", default=False
+    ),
+    # Pad whole-row main KV writes to 128-row tiles (padded rows invalid, page
+    # len(pool)) so non-multiple-of-128 writes (e.g., MTP draft 32/96 rows)
+    # take the tiled writer kernels instead of the XLA scatter fallback.
+    "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
+        "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
     ),
     "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
         "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
