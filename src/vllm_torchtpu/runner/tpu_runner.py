@@ -847,6 +847,7 @@ class TPUModelRunner(GPUModelRunner):
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
     # Default for a runner built without __init__.
+    model_adapter: ModelAdapter | None = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
@@ -1030,6 +1031,10 @@ class TPUModelRunner(GPUModelRunner):
         # The model's runner hook points (no-ops unless a model registers
         # hooks; runner/model_adapters.py), set again in load_model.
         self.model_hooks: ModelHooks = ModelHooks()
+        # Steady-decode substitution left to the adapter's input program
+        # (ModelInputSnapshot.substitution), set by
+        # spec_step_glue.substitute_fresh_ids.
+        self._pending_substitution: tuple | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -3057,6 +3062,38 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+
+    def _substitution_in_step_inputs(self) -> bool:
+        """The steady-decode substitution runs inside the model adapter's
+        input program (`ModelHooks.accepts_substitution`; text-only first
+        stage)."""
+        adapter = self.model_adapter
+        return bool(
+            adapter is not None
+            and adapter.accepts_substitution()
+            and not self.supports_mm_inputs
+            and self._pp_is_first
+        )
+
+    def _step_substitution_sources(self) -> list[tuple[int, torch.dtype]]:
+        """(length, dtype) of the steady-decode substitution sources an
+        adapter that `accepts_substitution` warms its input program for: the
+        bounded source the async drafter parks (int32;
+        `spec_step_glue.substitute_fresh_ids` hands only that dtype to the
+        adapter). Empty without fast token substitution, which
+        `substitute_fresh_ids` needs to hand the substitution to the adapter."""
+        features = model_features.current()
+        if not (
+            self._fast_token_substitution
+            and self._substitution_in_step_inputs()
+            and features.subst_fresh_ids
+            and features.subst_extract_fused
+            and self._is_async_drafter
+        ):
+            return []
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        return [(self.max_num_reqs * (1 + k), torch.int32)]
 
     def _apply_async_token_substitution(
         self,
@@ -5187,6 +5224,7 @@ class TPUModelRunner(GPUModelRunner):
             extract_indices = spec_step_glue.fused_extract_indices(
                 self, spec_decode_metadata, len(cur_input_indices)
             )
+            self._pending_substitution = None
             pending_extract = None
             input_ids = self._apply_async_token_substitution(
                 self.input_ids,
@@ -5204,7 +5242,12 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 # subst_extract_fused: the substitution program itself
                 # gathered the drafts.
-                if not spec_step_glue.take_fused_drafts(self, spec_decode_metadata):
+                if spec_step_glue.take_fused_drafts(self, spec_decode_metadata):
+                    pass
+                elif self._pending_substitution is not None:
+                    # Set from the adapter's input program below.
+                    pass
+                else:
                     extract_args = (
                         input_ids,
                         spec_decode_metadata.final_logits_indices,
@@ -5260,7 +5303,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Later stages start from the previous stage's hidden
                 # states; the token ids only size the forward.
                 inputs_embeds = None
-            if seed_late:
+            if seed_late and self.model_adapter is None:
                 spec_step_glue.stage_seed_copies_late(
                     self, scheduler_output, start_index, num_reqs
                 )
@@ -5318,8 +5361,23 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens_padded=num_tokens_padded,
                         attention_metadata=attn_metadata,
                         input_ids=input_ids,
+                        substitution=self._pending_substitution,
                     )
                 )
+                if self._pending_substitution is not None:
+                    assert spec_decode_metadata is not None
+                    input_ids = model_kwargs.pop("substituted_input_ids")
+                    spec_decode_metadata.draft_token_ids = model_kwargs.pop(
+                        "verified_draft_token_ids"
+                    )
+                    draft_input_ids_src = input_ids
+                    self._pending_substitution = None
+                if seed_late:
+                    # After the adapter's input program, which the device can
+                    # run during the collector's wait.
+                    spec_step_glue.stage_seed_copies_late(
+                        self, scheduler_output, start_index, num_reqs
+                    )
 
             trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
             if "min_kv_len" in trace_kwargs:
