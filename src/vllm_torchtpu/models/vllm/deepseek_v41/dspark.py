@@ -15,7 +15,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+import re
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
 from typing import cast
 
@@ -37,6 +38,7 @@ from vllm.models.deepseek_v41.nvidia import model as upstream
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.logger import init_logger
 
 from .attention import DeepseekV41Attention
 from .model import (
@@ -50,8 +52,11 @@ from .model import (
     validate_draft_tp,
 )
 
+logger = init_logger(__name__)
+
 type ContextSlotMeta = Tensor | AttentionMetadata | None
 _DEFAULT_DSPARK_LAYERS: int = 3
+_MTP_STAGE_RE = re.compile(r"mtp\.(\d+)\.")
 
 
 def _insert_context_kv(
@@ -65,12 +70,24 @@ def _insert_context_kv(
     Intentionally a no-op: the SWA KV-cache layout, slot mapping, trailing-window
     filtering, and write op are owned (and tested) by the DeepSeek-V4.1 KV cache
     design / attention PRs. DSpark keeps the call site so only this body changes.
+    It does not raise because drafter precompile passes real ``AttentionMetadata``
+    through this path; it warns once instead so a served drafter whose context
+    KV is never written (correct outputs, collapsed acceptance) shows up in logs.
 
-    TODO: Rotate ``kv_latent`` with ``attn.rotate`` and scatter the trailing
+    TODO: Once the DeepSeek-V4.1 KV cache design PR lands, apply RoPE with
+    ``attn.rotate(kv_latent, positions)`` and scatter the trailing
     ``attn.window_size`` positions into ``attn.swa_cache_layer`` through the
-    SWA cache write API once the DeepSeek-V4.1 KV cache design PR lands.
+    SWA cache write API. ``kv_latent`` must be the post-``kv_norm``, pre-RoPE
+    latent from ``attn.project_context_kv`` (upstream: ``wkv`` -> ``kv_norm`` ->
+    RoPE -> insert).
     """
-    del attn, kv_latent, positions, slot_meta
+    del attn, kv_latent, positions
+    if slot_meta is not None:
+        logger.warning_once(
+            "DeepSeek-V4.1 DSpark context-KV insertion is a placeholder: target "
+            "context is not written to the draft SWA cache, so draft acceptance "
+            "will be near zero until the DeepSeek-V4.1 KV cache PR lands."
+        )
 
 
 class DSparkDeepseekV41Model(nn.Module):
@@ -219,13 +236,18 @@ class DSparkDeepseekV41Model(nn.Module):
         positions: Tensor,
         kv_caches: Sequence[ContextSlotMeta] | None = None,
     ) -> Tensor:
-        """Project target aux hidden states ``[T, K*D]`` into draft SWA KV."""
+        """Project target aux hidden states ``[T, K*D]`` into draft SWA KV.
+
+        ``kv_caches`` holds one slot mapping / ``AttentionMetadata`` per draft
+        layer, in ``self.layers`` order; a length mismatch raises.
+        """
         main_hidden = self.combine_hidden_states(hidden_states)
-        for idx, layer in enumerate(
-            cast(Iterable[DeepseekV41DecoderLayer], self.layers)
-        ):
+        layers = cast(Sequence[DeepseekV41DecoderLayer], self.layers)
+        slot_metas: Sequence[ContextSlotMeta] = (
+            [None] * len(layers) if kv_caches is None else kv_caches
+        )
+        for layer, slot_meta in zip(layers, slot_metas, strict=True):
             kv_latent = layer.attn.project_context_kv(main_hidden)
-            slot_meta = None if kv_caches is None else kv_caches[idx]
             _insert_context_kv(layer.attn, kv_latent, positions, slot_meta)
         return main_hidden
 
@@ -286,6 +308,9 @@ class DSparkDeepseekV41ForCausalLM(
         # pyrefly: ignore[bad-override-mutable-attribute]
         self.lm_head: nn.Module | None = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        # Checkpoint ``mtp.{i}`` stages seen across (possibly chunked)
+        # load_weights calls; validated once in process_weights_after_loading.
+        self._loaded_mtp_stages: set[int] = set()
         self.set_moe_parameters()
 
     def set_moe_parameters(self) -> None:
@@ -315,22 +340,56 @@ class DSparkDeepseekV41ForCausalLM(
         return self._remap_dspark_name(name) is None
 
     def _remap_dspark_name(self, name: str) -> str | None:
-        if name.endswith("ffn.gate.bias_vl"):
+        # vllm>=0.34 upstream load_weights also yields every draft wkv as
+        # ``context_wkv_proj.*`` for its fused GPU projection; the TPU drafter
+        # projects context KV per layer, so drop those duplicates.
+        if name.endswith("ffn.gate.bias_vl") or name.startswith("context_wkv_proj."):
             return None
-        mapped = super()._remap_dspark_name(name)
-        if (
-            mapped is not None
-            and mapped.startswith("model.layers.")
-            and int(mapped.split(".", 3)[2]) >= len(self.model.layers)
-        ):
-            return None
-        return mapped
+        return super()._remap_dspark_name(name)
 
     def process_weights_after_loading(self) -> None:
+        """Validate loaded DSpark stages, then finalize mHC broadcast weights.
+
+        Called once by the vLLM model loader after every ``load_weights`` call,
+        so the stage check also covers chunked loading.
+        """
+        self._validate_loaded_mtp_stages()
         self.model.finalize_mhc_broadcast_weights()
 
+    def _validate_loaded_mtp_stages(self) -> None:
+        if not self._loaded_mtp_stages:
+            # Dummy / random-init loads never call load_weights with mtp.*.
+            return
+        num_ckpt_stages = max(self._loaded_mtp_stages) + 1
+        num_layers = len(self.model.layers)
+        if num_ckpt_stages != num_layers:
+            # With FP8 checkpoints the model loader skips its own
+            # weights-not-loaded check, so missing stages would otherwise leave
+            # draft layers uninitialized without any error.
+            raise ValueError(
+                f"DSpark checkpoint has {num_ckpt_stages} mtp stage(s) but the "
+                f"config builds {num_layers} draft layer(s) (n_mtp_layers / "
+                "num_nextn_predict_layers); they must match."
+            )
+
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
+        """Record ``mtp.{i}`` stages, then defer to the upstream DSpark loader.
+
+        Stages accumulate across calls and are validated once in
+        ``process_weights_after_loading``. Note: vllm v0.33.0 upstream drops
+        ``confidence_head`` if a single call sees no confidence weights, so it
+        assumes one ``load_weights`` call per load (true for the current
+        ``DefaultModelLoader`` path); vllm>=0.34 removed that behaviour.
+        """
+
+        def _record_stages(
+            named_weights: Iterable[tuple[str, Tensor]],
+        ) -> Iterator[tuple[str, Tensor]]:
+            for name, weight in named_weights:
+                stage_match = _MTP_STAGE_RE.match(name)
+                if stage_match is not None:
+                    self._loaded_mtp_stages.add(int(stage_match.group(1)))
+                yield name, weight
+
         with torch.no_grad():
-            loaded = super().load_weights(weights)
-        self.process_weights_after_loading()
-        return loaded
+            return super().load_weights(_record_stages(weights))

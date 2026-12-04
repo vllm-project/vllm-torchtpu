@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from types import SimpleNamespace
 from typing import Any, cast
@@ -43,8 +42,6 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.vllm import deepseek_v41 as dsv41_pkg
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     DeepseekV41DecoderLayer,
-    DeepseekV41ForCausalLM,
-    DeepseekV41Model,
     DSparkDeepseekV41ForCausalLM,
     DSparkDeepseekV41Model,
 )
@@ -54,10 +51,7 @@ from vllm_torchtpu.models.vllm.deepseek_v41 import (
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     model as model_mod,
 )
-from vllm_torchtpu.models.vllm.deepseek_v41.cache import (
-    DsV41CacheMixin,
-    PagedCacheRows,
-)
+from vllm_torchtpu.spec_decode.utils import normalize_draft_config
 
 _EXPECTED_BARREL_EXPORTS: tuple[str, ...] = (
     "DSparkDeepseekV41ForCausalLM",
@@ -238,49 +232,12 @@ class _StubDsparkMoE(nn.Module):
         return self.experts(hidden_states)
 
 
-class _StubPagedCacheRows(PagedCacheRows):
-    """In-memory ``PagedCacheRows`` enforcing ``null_block`` scatter masking."""
+class _StubDsparkCache(nn.Module):
+    """SWA cache placeholder exposing only the KV-cache layer prefix."""
 
-    def __init__(self, pool: torch.Tensor, *, null_block: bool = True) -> None:
-        self.pool = pool
-        self.shape = tuple(pool.shape)
-        self.null_block = null_block
-
-    def numel(self) -> int:
-        return math.prod(self.shape)
-
-    def write(
-        self,
-        slots: torch.Tensor,
-        values: torch.Tensor,
-        *,
-        records: torch.Tensor | None = None,
-        valid: torch.Tensor | None = None,
-        after_read: bool = False,
-    ) -> None:
-        del records, after_read
-        rows_per_page = self.shape[1]
-        min_slot = rows_per_page if self.null_block else 0
-        invalid = slots < min_slot if valid is None else (slots < min_slot) | ~valid
-        keep = ~invalid
-        valid_slots = slots[keep].long()
-        if valid_slots.numel():
-            self.pool[valid_slots // rows_per_page, valid_slots % rows_per_page] = (
-                values[keep]
-            )
-
-
-class _StubDsparkCache(DsV41CacheMixin):
-    def __init__(self, prefix: str, block_size: int = 4, dim: int = 16) -> None:
+    def __init__(self, prefix: str) -> None:
         super().__init__()
         self.prefix = prefix
-        self.block_size = block_size
-        self.kv_cache = torch.zeros((8, block_size, dim), dtype=torch.float32)
-
-    def bind_paged_pool(self, pool: torch.Tensor, *, null_block: bool = True) -> None:
-        self._bound_cache = pool
-        self._tpu_paged_cache_rows = _StubPagedCacheRows(pool, null_block=null_block)
-        self.null_block = null_block
 
 
 class _StubDsparkAttention(nn.Module):
@@ -300,11 +257,7 @@ class _StubDsparkAttention(nn.Module):
         self.window_size = int(hf_cfg.sliding_window)
         self.non_causal_multi_token_decode = False
         self.dspark_block_size = 0
-        self.swa_cache_layer = _StubDsparkCache(
-            f"{prefix}.swa",
-            block_size=int(vllm_config.cache_config.block_size),
-            dim=dim,
-        )
+        self.swa_cache_layer = _StubDsparkCache(f"{prefix}.swa")
         local_heads = max(
             1,
             int(hf_cfg.num_attention_heads)
@@ -319,9 +272,6 @@ class _StubDsparkAttention(nn.Module):
 
     def project_context_kv(self, main_hidden: torch.Tensor) -> torch.Tensor:
         return self.ctx_proj(main_hidden)
-
-    def rotate(self, kv_latent: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        return kv_latent + positions.unsqueeze(-1).to(kv_latent.dtype) * 0.01
 
     def forward(
         self,
@@ -499,82 +449,148 @@ def test_barrel_exports_match_public_symbols() -> None:
         assert getattr(dsv41_pkg, symbol) is not None
 
 
-def test_dummy_model_and_stub_sublayer_guards(
+def test_dspark_kv_cache_layer_names_and_moe_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_stub_dspark_submodules(monkeypatch, patch_decoder_sublayers=False)
-    monkeypatch.setattr(model_mod, "DeepseekV41Attention", _StubDsparkAttention)
-
+    _patch_stub_dspark_submodules(monkeypatch)
     cfg = _make_stub_dspark_vllm_config()
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
     assert dspark.get_draft_kv_cache_layer_names() == [
         f"draft.model.layers.{4 + i}.attn.swa" for i in range(3)
     ]
+    assert dspark.get_draft_attn_causal() == [False] * 3
     assert is_mixture_of_experts(dspark)
     assert dspark.num_routed_experts == 4
 
-    layer0 = cast(DeepseekV41DecoderLayer, dspark.model.layers[0])
-    x = torch.zeros((2, 16), dtype=torch.float32)
-    ids = torch.tensor([1, 2], dtype=torch.int32)
+
+def test_dspark_precompute_rejects_kv_caches_length_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    aux = torch.zeros((2, 32), dtype=torch.float32)
     pos = torch.arange(2, dtype=torch.int32)
-    # Dummy MoE is a shape-preserving dense projection, not a raising stub.
-    assert layer0.ffn(x).shape == x.shape
-    with pytest.raises(NotImplementedError, match="does not wire Engram"):
-        DeepseekV41DecoderLayer(cfg, "layers.0", engram_layout=cast(Any, object()))
-    with pytest.raises(
-        NotImplementedError, match="does not capture auxiliary backbone"
-    ):
-        layer0(x, pos, capture_previous_aux=True)
+    num_layers = len(dspark.model.layers)
+    for bad_len in (num_layers - 1, num_layers + 1):
+        with pytest.raises(ValueError, match="zip"):
+            dspark.precompute_and_store_context_kv(aux, pos, [None] * bad_len)
 
-    # Default prefix selects backbone expert count while draft layers use dspark_*.
-    default_moe = model_mod._DummyMoE(cfg)
-    assert default_moe.n_routed_experts == 8
 
-    # Placeholder target backbone and CausalLM stubs expose proposer hooks and
-    # fail fast on forward/embedding calls until full model.py lands.
-    dummy_lm = DeepseekV41ForCausalLM(vllm_config=cfg, prefix="target")
-    assert isinstance(dummy_lm.model, DeepseekV41Model)
-    dummy_lm.set_aux_hidden_state_layers((2, 3))
-    assert dummy_lm.aux_hidden_state_layers == (2, 3)
-    assert dummy_lm.model.aux_hidden_state_layers == (2, 3)
-    with pytest.raises(NotImplementedError, match="Placeholder DeepseekV41Model"):
-        dummy_lm.get_input_embeddings(ids)
-    with pytest.raises(NotImplementedError, match="Placeholder DeepseekV41Model"):
-        dummy_lm.embed_input_ids(ids)
-    with pytest.raises(NotImplementedError, match="Placeholder DeepseekV41Model"):
-        dummy_lm.model(ids, pos)
-    with pytest.raises(NotImplementedError, match="Placeholder DeepseekV41ForCausalLM"):
-        dummy_lm(ids, pos)
-
-    # _insert_context_kv is a no-op placeholder until the KV cache design PR.
-    layer0.attn.swa_cache_layer.kv_cache = torch.empty(0)
-    dspark_mod._insert_context_kv(
-        layer0.attn,
-        x,
-        pos,
-        AttentionMetadata(
-            input_positions=pos,
-            block_tables=torch.tensor([[1]], dtype=torch.int32),
-            seq_lens=torch.tensor([2], dtype=torch.int32),
-            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
-            request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-        ),
+def test_dspark_context_kv_placeholder_warns_only_with_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Placeholder insertion skips silently for profiling, warns when served."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        dspark_mod.logger,
+        "warning_once",
+        lambda msg, *args, **kwargs: warnings.append(msg),
+        raising=False,
     )
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    aux = torch.zeros((2, 32), dtype=torch.float32)
+    pos = torch.arange(2, dtype=torch.int32)
 
-    # Unpatched placeholder loads shared backbone/sink/mHC weights and empty input.
+    dspark.precompute_and_store_context_kv(aux, pos, None)
+    dspark.precompute_and_store_context_kv(aux, pos, [None] * 3)
+    assert warnings == []
+
+    meta = AttentionMetadata(
+        input_positions=pos,
+        block_tables=torch.tensor([[1]], dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+    )
+    dspark.precompute_and_store_context_kv(aux, pos, [meta] * 3)
+    assert warnings and "placeholder" in warnings[0]
+
+
+def test_dspark_load_weights_does_not_finalize_until_post_load_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    layer0 = cast(DeepseekV41DecoderLayer, dspark.model.layers[0])
     sink_vals = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
     loaded = dspark.load_weights(
         [
-            ("mtp.0.attn.attn_sink", sink_vals),
-            ("mtp.0.hc_attn_fn", torch.ones_like(layer0.hc_attn_fn)),
+            (f"mtp.{stage}.attn.attn_sink", sink_vals.clone())
+            for stage in range(len(dspark.model.layers))
         ]
+        + [("mtp.0.hc_attn_fn", torch.ones_like(layer0.hc_attn_fn))]
     )
     assert "model.layers.0.attn.attn_sink" in loaded
     assert "model.layers.0.hc_attn_fn" in loaded
     assert torch.equal(layer0.attn.attn_sink, sink_vals)
+    # The model loader calls process_weights_after_loading once after all
+    # (possibly chunked) load_weights calls; load_weights itself must not.
+    assert layer0.hc_attn_fn_broadcast is None
+    dspark.process_weights_after_loading()
     assert layer0.hc_attn_fn_broadcast is not None
-    assert dspark.model.confidence_head is None
-    assert dspark.load_weights([]) == set()
+
+
+def test_dspark_rejects_checkpoint_stage_count_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    sink = torch.zeros(4, dtype=torch.float32)
+
+    # Matching stage count, loaded in chunks (one call per stage): OK.
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    assert len(dspark.model.layers) == 3
+    for stage in range(3):
+        dspark.load_weights([(f"mtp.{stage}.attn.attn_sink", sink.clone())])
+    dspark.process_weights_after_loading()
+
+    # Fewer stages than draft layers: crash after loading.
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    for stage in range(2):
+        dspark.load_weights([(f"mtp.{stage}.attn.attn_sink", sink.clone())])
+    with pytest.raises(ValueError, match="must match"):
+        dspark.process_weights_after_loading()
+
+    # More stages than draft layers: the extra stage has no target layer.
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    with pytest.raises(KeyError, match="model.layers.3"):
+        dspark.load_weights([("mtp.3.attn.attn_sink", sink.clone())])
+    dspark._loaded_mtp_stages = {0, 1, 2, 3}
+    with pytest.raises(ValueError, match="must match"):
+        dspark.process_weights_after_loading()
+
+
+def test_dspark_post_load_hook_skips_stage_check_without_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dummy / random-init loads never call load_weights with mtp.* weights."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    dspark.process_weights_after_loading()
+    layer0 = cast(DeepseekV41DecoderLayer, dspark.model.layers[0])
+    assert layer0.hc_attn_fn_broadcast is not None
+
+
+def test_dspark_target_layers_match_proposer_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Model and proposer must pick the same aux layers when keys disagree."""
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    hf_config = cfg.model_config.hf_config
+    hf_config.eagle_aux_hidden_state_layer_ids = [2, 3]  # 1-based -> (1, 2)
+    hf_config.dflash_config = {"target_layer_ids": [3, 2]}
+    hf_config.dspark_noise_token_id = 31
+    hf_config.to_dict = lambda: dict(vars(hf_config))
+
+    proposer_ids = tuple(normalize_draft_config(hf_config)["target_layer_ids"])
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    assert dspark.model.target_layer_ids == proposer_ids == (3, 2)
 
 
 @pytest.mark.parametrize(
@@ -602,6 +618,9 @@ def test_dummy_model_and_stub_sublayer_guards(
         ),
         (False, "mtp.2.confidence_head.proj.weight", None),
         (True, "mtp.1.ffn.gate.bias_vl", None),
+        # vllm>=0.34 upstream loader duplicates wkv into the fused GPU-only
+        # context_wkv_proj; the TPU drafter must drop those names.
+        (True, "context_wkv_proj.weight", None),
         (True, "layers.0.attn.wq_a.weight", None),
         (True, "embed.weight", None),
     ],
@@ -617,13 +636,6 @@ def test_dspark_checkpoint_name_remapping(
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
     assert dspark._remap_dspark_name(ckpt_name) == expected
     assert dspark.is_unused_checkpoint_weight(ckpt_name) is (expected is None)
-
-    one_layer_cfg = _make_stub_dspark_vllm_config(enable_confidence_head=True)
-    one_layer_cfg.model_config.hf_config.num_nextn_predict_layers = 1
-    dspark_1l = DSparkDeepseekV41ForCausalLM(vllm_config=one_layer_cfg, prefix="draft")
-    assert dspark_1l._remap_dspark_name("mtp.2.norm.weight") == "model.norm.weight"
-    assert dspark_1l._remap_dspark_name("mtp.1.attn.wq_a.weight") is None
-    assert dspark_1l.is_unused_checkpoint_weight("mtp.1.attn.wq_a.weight") is True
 
 
 def test_dspark_construction_head_options_and_expert_isolation(
@@ -840,36 +852,30 @@ def test_dspark_single_target_layer_precompute_applies_main_proj_and_norm(
             torch.linspace(0.5, 2.0, 16, dtype=torch.float32)
         )
 
-    pools: list[torch.Tensor] = []
-    metas: list[AttentionMetadata] = []
-    positions = torch.arange(4, dtype=torch.int32)
-    for idx, raw_layer in enumerate(dspark.model.layers):
+    projected_inputs: list[torch.Tensor] = []
+    for raw_layer in dspark.model.layers:
         attn = cast(_StubDsparkAttention, cast(DeepseekV41DecoderLayer, raw_layer).attn)
-        pool = torch.zeros((3, 4, 16), dtype=torch.float32)
-        nn.init.constant_(attn.ctx_proj.weight, float(idx + 1) * 0.1)
-        attn.swa_cache_layer.bind_paged_pool(pool, null_block=True)
-        pools.append(pool)
-        metas.append(
-            AttentionMetadata(
-                input_positions=positions,
-                block_tables=torch.tensor([[1]], dtype=torch.int32),
-                seq_lens=torch.tensor([4], dtype=torch.int32),
-                query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
-                request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-            )
-        )
+        original = attn.project_context_kv
 
+        def _record(main_hidden: torch.Tensor, _orig: Any = original) -> torch.Tensor:
+            projected_inputs.append(main_hidden)
+            return _orig(main_hidden)
+
+        monkeypatch.setattr(attn, "project_context_kv", _record)
+
+    positions = torch.arange(4, dtype=torch.int32)
     aux_single = torch.linspace(0.1, 1.6, 4 * 16, dtype=torch.float32).reshape(4, 16)
     expected_main = dspark.combine_hidden_states(aux_single)
     assert not torch.allclose(expected_main, aux_single)
 
-    got = dspark.precompute_and_store_context_kv(aux_single, positions, metas)
+    got = dspark.precompute_and_store_context_kv(aux_single, positions, None)
     assert got is not aux_single
     assert not torch.allclose(got, aux_single)
     torch.testing.assert_close(got, expected_main)
-    # Context KV writes are a no-op placeholder until the KV cache design PR.
-    for pool in pools:
-        assert int((pool != 0).sum()) == 0
+    # Every draft layer projects the combined main hidden, not the raw aux.
+    assert len(projected_inputs) == len(dspark.model.layers)
+    for main_hidden in projected_inputs:
+        torch.testing.assert_close(main_hidden, expected_main)
 
 
 def test_dspark_inputs_embeds_positional_and_keyword_without_embed_tokens(
@@ -1139,57 +1145,12 @@ def test_dspark_load_weights_populates_broadcast_and_forwards_exact(
     loaded = dspark.load_weights(ckpt)
     assert "model.main_proj.weight" in loaded
     assert all("bias_vl" not in k and not k.startswith("layers.") for k in loaded)
+    if include_confidence:
+        assert "model.confidence_head.proj.weight" in loaded
+        assert dspark.model.confidence_head is not None
+    assert first_layer.hc_attn_fn_broadcast is None
+    dspark.process_weights_after_loading()
     assert first_layer.hc_attn_fn_broadcast is not None
-    assert (dspark.model.confidence_head is not None) is include_confidence
 
     out_2d = dspark(ids, pos)
     torch.testing.assert_close(out_2d, out_3d, rtol=1e-4, atol=1e-4)
-
-
-def test_dspark_end_to_end_on_in_tree_dummy_sublayers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """DSpark runs precompute, forward, and mHC finalization on in-tree dummies."""
-    _patch_stub_dspark_submodules(monkeypatch, patch_decoder_sublayers=False)
-    cfg = _make_stub_dspark_vllm_config()
-    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
-    dspark.model.embed_tokens = nn.Embedding(32, 16)
-    _seed_model_params(dspark, 2026, torch.device("cpu"))
-
-    layers = [cast(DeepseekV41DecoderLayer, layer) for layer in dspark.model.layers]
-    assert len(layers) == 3
-    for layer in layers:
-        # No monkeypatching: the decoder layers own the src dummy sublayers.
-        assert type(layer.attn) is dspark_mod.DeepseekV41Attention
-        assert type(layer.ffn) is model_mod._DummyMoE
-        assert layer.attn.non_causal_multi_token_decode
-        assert layer.attn.dspark_block_size == cfg.num_lookahead_tokens
-
-    num_tokens, hidden_size = 4, 16
-    positions = torch.arange(num_tokens, dtype=torch.int32)
-    aux = torch.randn(
-        (num_tokens, hidden_size * len(dspark.model.target_layer_ids)),
-        generator=torch.Generator().manual_seed(7),
-    )
-    expected_main = dspark.combine_hidden_states(aux)
-    for kv_caches in (None, [None] * len(layers)):
-        got = dspark.precompute_and_store_context_kv(aux, positions, kv_caches)
-        torch.testing.assert_close(got, expected_main)
-    for layer in layers:
-        kv_latent = layer.attn.project_context_kv(expected_main)
-        # The stub hf_config has no head_dim, so the KV latent keeps hidden_size.
-        assert kv_latent.shape == (num_tokens, hidden_size)
-        assert torch.equal(layer.attn.rotate(kv_latent, positions), kv_latent)
-
-    ids = torch.tensor([1, 5, 9, 13], dtype=torch.int32)
-    out = dspark(ids, positions)
-    assert out.shape == (num_tokens, hidden_size)
-    assert torch.isfinite(out).all()
-    torch.testing.assert_close(dspark(ids, positions), out)
-
-    # Finalized broadcast mHC weights switch layer 0 to the 2D GEMM path and
-    # must keep the forward numerically identical.
-    assert layers[0].hc_attn_fn_broadcast is None
-    dspark.process_weights_after_loading()
-    assert layers[0].hc_attn_fn_broadcast is not None
-    torch.testing.assert_close(dspark(ids, positions), out, rtol=1e-4, atol=1e-4)

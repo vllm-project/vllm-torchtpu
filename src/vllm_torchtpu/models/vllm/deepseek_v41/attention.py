@@ -78,7 +78,12 @@ class DeepseekV41Attention(nn.Module):
         self.dummy_context_kv_proj = nn.Linear(hidden_size, kv_dim, bias=False)
 
     def project_context_kv(self, hidden_states: Tensor) -> Tensor:
-        """Project ``[T, D]`` target hidden states to a ``[T, head_dim]`` KV latent."""
+        """Project ``[T, D]`` target hidden states to a ``[T, head_dim]`` KV latent.
+
+        Contract for the real attention: return the post-``kv_norm``, pre-RoPE
+        latent (``kv_norm(wkv(hidden_states))``, as upstream DSpark's
+        ``precompute_and_store_context_kv`` does); ``rotate`` applies RoPE.
+        """
         weight = self.dummy_context_kv_proj.weight
         return self.dummy_context_kv_proj(hidden_states.to(weight.dtype))
 

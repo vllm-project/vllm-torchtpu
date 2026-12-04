@@ -57,7 +57,18 @@ def _extract_target_layer_ids(config: object) -> Sequence[int] | None:
 def resolve_draft_target_layers(
     hf_config: object,
 ) -> tuple[tuple[int, ...], bool]:
-    """Return ``(target_layer_ids, uses_one_based_aux_ids)`` from ``hf_config``."""
+    """Return ``(target_layer_ids, uses_one_based_aux_ids)`` from ``hf_config``.
+
+    Same priority as ``spec_decode.utils.normalize_draft_config`` (which the
+    DFlash/DSpark proposer uses to tag and concatenate the target aux states):
+    an existing ``dflash_config.target_layer_ids`` wins, then 1-based
+    ``eagle_aux_hidden_state_layer_ids``, then ``dspark_target_layer_ids`` /
+    ``target_layer_ids``. Diverging here would feed ``main_proj`` the wrong
+    aux layers without any shape error.
+    """
+    dflash_ids = _extract_target_layer_ids(getattr(hf_config, "dflash_config", None))
+    if dflash_ids:
+        return tuple(int(idx) for idx in dflash_ids), False
     eagle_aux_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
     if eagle_aux_ids:
         resolved = tuple(int(idx) - 1 for idx in eagle_aux_ids)
@@ -67,11 +78,8 @@ def resolve_draft_target_layers(
                 f"(>= 1), got {tuple(eagle_aux_ids)}."
             )
         return resolved, True
-    dflash_ids = _extract_target_layer_ids(getattr(hf_config, "dflash_config", None))
-    raw_ids = (
-        dflash_ids
-        or getattr(hf_config, "dspark_target_layer_ids", None)
-        or getattr(hf_config, "target_layer_ids", None)
+    raw_ids = getattr(hf_config, "dspark_target_layer_ids", None) or getattr(
+        hf_config, "target_layer_ids", None
     )
     if raw_ids:
         return tuple(int(idx) for idx in raw_ids), False
