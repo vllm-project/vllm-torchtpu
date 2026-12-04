@@ -272,6 +272,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Packed H2D upload for mamba seed-copy index tensors (host-only; values
+    # and compiled programs are unchanged).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED",
+    "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

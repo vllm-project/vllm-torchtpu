@@ -1017,7 +1017,10 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock())
+    runner = SimpleNamespace(
+        _stage_timing=MagicMock(),
+        _submit_deferred_kv_loads=lambda: None,
+    )
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -4757,3 +4760,36 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
     [(source, _)] = runner._unfenced_h2d_sources
     assert source is seen["mask"]
+
+
+def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch):
+    """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
+    active KV connector provides it, stays a no-op otherwise, and runs before
+    `_modify_prev_results` / `get_finished_kv_transfers` in `sample_tokens`."""
+    runner = object.__new__(TPUModelRunner)
+    calls: list[str] = []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: SimpleNamespace())
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    connector = SimpleNamespace(submit_deferred_loads=lambda: calls.append("submitted"))
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
+    runner._submit_deferred_kv_loads()
+    assert calls == ["submitted"]
+
+    sample_src = inspect.getsource(TPUModelRunner.sample_tokens)
+    submit = sample_src.index("self._submit_deferred_kv_loads()")
+    wait = sample_src.index("self._modify_prev_results()", submit)
+    poll = sample_src.index("self._build_kv_connector_output(scheduler_output)", submit)
+    assert submit < wait < poll
+
+    finished_src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
+    assert finished_src.index("self._submit_deferred_kv_loads()") < finished_src.index(
+        "kv_connector.clear_connector_metadata()"
+    )

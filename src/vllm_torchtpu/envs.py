@@ -212,6 +212,14 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_GDN_WINDOW_LOG: bool = False
+    VLLM_TPU_GDN_SEED_COPY_PACKED: bool = False
+    VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK: int = 0
+    TPU_QWEN4_HC_UP_ROW_MAJOR: bool = False
+    VLLM_TPU_MTP_DRAFT_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
+    VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
 
 
 def env_with_choices(
@@ -1364,6 +1372,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Pooled GDN with MTP: keep the state after verify window position 0 in
+    # checkpoint block 0 and log draft positions 1..K in that block's spare
+    # rows; the runner copies checkpoint 0 and migrates the read offset on
+    # block crossings.
+    "VLLM_TPU_GDN_WINDOW_LOG": env_bool("VLLM_TPU_GDN_WINDOW_LOG", default=False),
+    # Upload a step's mamba seed-copy index tensors in one H2D per dtype and
+    # take device views, instead of one upload per tensor (host-only).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED": env_bool(
+        "VLLM_TPU_GDN_SEED_COPY_PACKED", default=False
+    ),
+    # Compare packed device views with per-tensor host arrays for the first N
+    # packed crossing steps and raise on any mismatch (0 = off).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK": env_nonnegative_int(
+        "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK", 0
+    ),
+    # Materialize each hyper-connection's input_mix_weight_up with a row-major
+    # ({1,0}) device layout at load (runner/utils.py).
+    "TPU_QWEN4_HC_UP_ROW_MAJOR": env_bool("TPU_QWEN4_HC_UP_ROW_MAJOR", default=False),
+    # MTP draft step 0 on a draft declaring `supports_draft_rows`: evaluate
+    # only at each request's last token.
+    "VLLM_TPU_MTP_DRAFT_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_ROWS", default=False),
+    # With VLLM_TPU_MTP_DRAFT_ROWS: run a decode-row step-0 program when
+    # request count fits within decode_rows_count(T, K + 1).
+    "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool(
+        "VLLM_TPU_MTP_DRAFT_DECODE_ROWS", default=False
+    ),
+    # MTP draft attending shared selection: skip indexer cache writes in draft.
+    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
+        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES", default=False
+    ),
+    # With TPU_MOE_SKIP_PADDED_TOKENS: write the MoE padding mask for draft
+    # row-evaluated forwards before launching them.
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool(
+        "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
     ),
 }
 
