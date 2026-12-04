@@ -285,13 +285,20 @@ class DFlashProposer:
             )
 
     def _draft_token_paddings(self) -> list[int]:
-        """Query blocks follow request buckets, independently of target rows."""
+        """Query blocks follow request buckets, independently of target rows,
+        plus any smaller request buckets the draft model names
+        (`draft_request_paddings`), so a lightly loaded step drafts fewer
+        padding blocks."""
         runner = self.runner
         max_reqs = max(
             runner.num_reqs_max_model_len, runner.num_reqs_most_model_len or 0
         )
+        small = getattr(self.draft_model, "draft_request_paddings", ())
         return sorted(
-            {min(n, max_reqs) * self.block_size for n in runner.num_reqs_paddings}
+            {
+                min(n, max_reqs) * self.block_size
+                for n in (*small, *runner.num_reqs_paddings)
+            }
             | {max_reqs * self.block_size}
         )
 

@@ -111,7 +111,7 @@ def _samples(mesh, hidden, anchors, embed, markov, weight):
 
 
 @pytest.mark.multichip
-@pytest.mark.parametrize("n", [8, 16, 32])
+@pytest.mark.parametrize("n", [2, 4, 8, 16, 32])
 def test_dspark_samples_are_the_replicated_tokens(n):
     mesh = _mesh()
     keys = jax.random.split(jax.random.PRNGKey(n), 5)

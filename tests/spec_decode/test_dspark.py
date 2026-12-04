@@ -223,6 +223,24 @@ def test_draft_query_buckets_are_independent_of_target(
         proposer._get_padded_len(capacity * 5 + 1)
 
 
+def test_draft_model_adds_smaller_request_buckets():
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS}, num_speculative_tokens=5
+    )
+    proposer.draft_model = SimpleNamespace(draft_request_paddings=(2, 4))
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[2048],
+        num_reqs_paddings=[8, 16],
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=None,
+        _dp_step_max_reqs=1,
+    )
+    assert proposer._draft_token_paddings() == [10, 20, 40, 80]
+    assert proposer._dp_draft_bucket() == 10
+    proposer.runner._dp_step_max_reqs = 3
+    assert proposer._dp_draft_bucket() == 20
+
+
 def test_draft_precompile_keeps_context_kv_on_target_buckets():
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS}, num_speculative_tokens=5

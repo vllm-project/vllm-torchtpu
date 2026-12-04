@@ -335,6 +335,9 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
     # Its CSA2 draft attention, SWA metadata and KV publish take padded
     # request slots as empty query ranges (`DFlashProposer` draft metadata).
     skips_padding_draft_slots = True
+    # Request buckets below the runner's smallest: the vocab-parallel draft
+    # head and Markov chain take 8 ranks x 5 slots x 2 or 4 requests.
+    draft_request_paddings = (2, 4)
     has_own_embed_tokens = False
     has_own_lm_head = False
     owns_context_kv = True

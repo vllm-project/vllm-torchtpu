@@ -31,8 +31,8 @@ TUNED_TILES = {
 # the same dot, bit for bit (the row count does not change them; another tile
 # width does).
 SLICE_TILE = 1280
-# Rows of 8 ranks' target rows (8-64 each) and DSpark slot blocks (5 x 8-32).
-SLICE_ROWS = (64, 128, 256, 320, 512, 640, 1280)
+# Rows of 8 ranks' target rows (8-64 each) and DSpark slot blocks (5 x 2-32).
+SLICE_ROWS = (64, 80, 128, 160, 256, 320, 512, 640, 1280)
 SLICE_BLOCK_ROWS = 640
 SLICE_VMEM_LIMIT_BYTES = 56 * 1024 * 1024
 
