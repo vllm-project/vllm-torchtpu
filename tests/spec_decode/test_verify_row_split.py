@@ -460,3 +460,20 @@ def test_verify_block_rows_matches_block_slice(per_rank):
         rank = torch.tensor([r], dtype=torch.int32)
         got = rs._verify_block_rows(x, rank, per_rank)
         assert torch.equal(got, x[r * per_rank : (r + 1) * per_rank])
+
+
+@pytest.mark.parametrize(
+    "rows,min_rows,expected",
+    [(16, 32, False), (32, 32, True), (288, 32, True), (12, 0, False), (16, 0, True)],
+)
+def test_split_head_follows_sampler_gate(monkeypatch, rows, min_rows, expected):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD delivers a block only where the sampler
+    splits: a 16-row bucket under MIN_ROWS 32 keeps the gathered head (the
+    c64 twin's boot failure: a 2-row block the sampler would not split)."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", str(min_rows))
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner.rejection_sampler = rs.RejectionSampler.__new__(rs.RejectionSampler)
+    runner.rejection_sampler.verify_row_split = (torch.tensor([0]), 8)
+    assert runner._verify_rows_split(rows) is expected
