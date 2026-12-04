@@ -23,6 +23,7 @@ import math
 from typing import Any, cast
 
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.pp_chunks import StepCostModel
@@ -124,8 +125,18 @@ class TpuPipelineChunkScheduler(Scheduler):
         pending = 0
         for request in self.running:
             pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
-        for request in self.waiting:
-            pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
+        # Requests an earlier step skipped wait in a separate queue; count both
+        # queues before the base scheduler scans them. A request still loading
+        # its prefix from a KV connector is left out: its computed tokens are
+        # not known until the load lands, and the loaded part needs no step.
+        for queue in (self.waiting, self.skipped_waiting):
+            for request in queue:
+                if (
+                    getattr(request, "status", None)
+                    == RequestStatus.WAITING_FOR_REMOTE_KVS
+                ):
+                    continue
+                pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
         if pending == 0:
             return None
         granularity = self._cost.granularity
