@@ -8815,7 +8815,11 @@ class TPUModelRunner(GPUModelRunner):
             return False
         if (batch.top_p_cpu_tensor.numpy()[active] < 1.0).any():
             return False
-        return self.rejection_sampler.synthetic_mode or batch.all_greedy
+        # Sampled drafts under the fused verify read p and q in both modes.
+        synthetic = self.rejection_sampler.synthetic_mode and not getattr(
+            self.drafter, "fused_verify", False
+        )
+        return synthetic or batch.all_greedy
 
     def _samples_on_slices(self) -> bool:
         """Whether the vocab-parallel heads sample on their slices: with the

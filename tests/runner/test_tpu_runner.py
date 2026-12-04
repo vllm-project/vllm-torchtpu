@@ -187,7 +187,8 @@ def _lockstep_runner(**kwargs):
 
 
 @pytest.mark.parametrize(
-    "producer,consumer,needed", [(True, False, False), (False, True, True), (True, True, True)]
+    "producer,consumer,needed",
+    [(True, False, False), (False, True, True), (True, True, True)],
 )
 def test_pd_producer_only_builds_draft_context(producer, consumer, needed):
     """A pure PD producer drops its one sampled token, so even its last prompt
@@ -321,6 +322,7 @@ def _shard_samples_runner(**batch):
         rejection_sampler=SimpleNamespace(synthetic_mode=True),
         vocab_size=129280,
         input_batch=SimpleNamespace(**fields),
+        drafter=None,
     )
     runner._samples_on_slices = lambda: TPUModelRunner._samples_on_slices(runner)
     return runner
@@ -336,9 +338,14 @@ def _spec_output(drafts=((1, 2),), structured=False):
 def test_shard_samples_need_a_verify_chunk_without_full_row_consumers():
     """Rows sample on the (FP8) vocabulary slices only when nothing reads a
     full logits row: no grammar, logprobs or top-k/top-p (row 2's filters are
-    outside the 2 active requests), and synthetic or greedy acceptance."""
+    outside the 2 active requests), and synthetic or greedy acceptance;
+    synthetic acceptance of sampled drafts under the fused verify reads full
+    rows, as real acceptance does."""
     eligible = TPUModelRunner._shard_samples_eligible
     assert eligible(_shard_samples_runner(), _spec_output(), 1)
+    fused = _shard_samples_runner()
+    fused.drafter = SimpleNamespace(fused_verify=True)
+    assert not eligible(fused, _spec_output(), 1)
     assert not eligible(_shard_samples_runner(), _spec_output(), 2)
     assert not eligible(_shard_samples_runner(), _spec_output(drafts=((),)), 1)
     assert not eligible(_shard_samples_runner(), _spec_output(structured=True), 1)

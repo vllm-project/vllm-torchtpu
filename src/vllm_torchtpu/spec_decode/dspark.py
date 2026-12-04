@@ -27,6 +27,7 @@ accepts sum(min(p, q)) per position instead of p(argmax q).
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 
 import numpy as np
 import torch
@@ -331,11 +332,10 @@ class DSparkProposer(DFlashProposer):
                 q_i = q_list[-1].to(torch.float32)
             draft = (q_i + noise[:, i]).argmax(dim=-1)
             if fused_verify:
-                # log q(x) by a logsumexp over the row already in hand.
-                z = q_i / scale
-                logq_list.append(
-                    z.gather(1, draft.unsqueeze(1)).squeeze(1) - z.logsumexp(-1)
-                )
+                # log q(x) from the row already in hand: two reductions and
+                # one gather, nothing [rows, vocab] is written.
+                logq = torch.log_softmax(q_i / scale, dim=-1)
+                logq_list.append(logq.gather(1, draft.unsqueeze(1)).squeeze(1))
             step = self.draft_model.map_draft_to_target(draft)
             draft_tokens.append(step)
             prev = step
@@ -442,13 +442,13 @@ class DSparkProposer(DFlashProposer):
 
     def dummy_sampled_drafts(
         self, num_slots: int
-    ) -> list[rejection_sampler.SampledDrafts]:
+    ) -> Iterator[rejection_sampler.SampledDrafts]:
         """Zero ``SampledDrafts`` at every shape ``sampled_drafts`` returns
         for ``num_slots`` verify slots, for the verify's warmup: one cache row
-        per query token of a draft bucket."""
+        per query token of a draft bucket, one bucket alive at a time."""
         device = self.runner.device
-        return [
-            rejection_sampler.SampledDrafts(
+        for rows in self._draft_token_paddings():
+            yield rejection_sampler.SampledDrafts(
                 torch.zeros(
                     (rows, self.runner.vocab_size), dtype=torch.bfloat16, device=device
                 ),
@@ -457,8 +457,6 @@ class DSparkProposer(DFlashProposer):
                 torch.zeros(rows, dtype=torch.int32, device=device),
                 torch.zeros(num_slots, dtype=torch.int32, device=device),
             )
-            for rows in self._draft_token_paddings()
-        ]
 
     def _draft_rows(
         self, req_ids: list, draft_lengths_cpu: np.ndarray, num_slots: int

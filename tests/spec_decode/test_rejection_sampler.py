@@ -1142,17 +1142,18 @@ def _chi_square_p_value(observed: np.ndarray, expected: np.ndarray) -> float:
 def test_sampled_drafts_follow_reference(device, temperature, rates):
     """Sampled drafts (x ~ q) verified in one program emit what the numpy
     reference of the contract does: (accepted count, token) cells by
-    chi-square, and in real mode the first token follows p (lossless). Every
-    fourth request has no cached q (rows -1) and keeps the greedy-draft test.
-    The target temperature is bf16, as the runner passes it; q keeps the
-    drafter's f32 temperature."""
+    chi-square, and in real mode the first token follows p (lossless). Two
+    kinds of request alternate, each with its own p and q, and the cache
+    holds their rows shuffled; every fourth request has no cached q (rows
+    -1) and keeps the greedy-draft test. The target temperature is bf16, as
+    the runner passes it; q keeps the drafter's f32 temperature."""
     num_reqs, calls, vocab, num_drafts = 512, 40, 8, 2
     gen = np.random.default_rng(0)
     # p sharper than q where q is high, so a draft's own residual
     # max(0, p(x) - q(x)) carries real mass.
-    draft_logits = gen.normal(0, 1.5, (num_drafts, vocab))
-    target_logits = gen.normal(0, 1.5, (num_drafts + 1, vocab))
-    target_logits[:num_drafts] = 1.5 * draft_logits + gen.normal(
+    draft_logits = gen.normal(0, 1.5, (2, num_drafts, vocab))
+    target_logits = gen.normal(0, 1.5, (2, num_drafts + 1, vocab))
+    target_logits[:, :num_drafts] = 1.5 * draft_logits + gen.normal(
         0, 0.5, draft_logits.shape
     )
     target = torch.tensor(target_logits).to(torch.bfloat16)
@@ -1160,22 +1161,34 @@ def test_sampled_drafts_follow_reference(device, temperature, rates):
     target_temp = torch.tensor(temperature).to(torch.bfloat16)
     p = _softmax(target.double().numpy(), float(target_temp))
     q = _softmax(draft.double().numpy(), temperature)
+    kind = np.arange(num_reqs) % 2
     cached = np.arange(num_reqs) % 4 != 3
     slots = num_reqs * num_drafts
     rows_per_req = num_drafts + 1
+    slot = np.arange(num_drafts)
     sampler = _synthetic_sampler(rates, device) if rates else RejectionSampler()
     rng_state = torch.from_numpy(uniform_draws.initial_state(9)).to(device)
     observed = np.zeros((num_drafts + 1, vocab))
     expected = np.zeros((num_drafts + 1, vocab))
-    first_tokens = []
+    first_tokens, first_expected = [], np.zeros(vocab)
     for _ in range(calls):
         drafts = np.stack(
-            [gen.choice(vocab, size=num_reqs, p=q[i]) for i in range(num_drafts)], 1
+            [
+                [gen.choice(vocab, p=q[kind[r], i]) for i in slot]
+                for r in range(num_reqs)
+            ]
         )
-        logprobs = np.log(q[np.arange(num_drafts), drafts])
-        rows = np.where(cached[:, None], np.arange(slots).reshape(num_reqs, -1), -1)
+        # Slot s of the batch is cache row perm[s].
+        perm = gen.permutation(slots)
+        cache_logits = torch.empty((slots, vocab), dtype=torch.bfloat16)
+        cache_logits[perm] = draft[kind].reshape(slots, vocab)
+        cache_logprobs = np.empty(slots)
+        cache_logprobs[perm] = np.log(q[kind[:, None], slot, drafts]).reshape(-1)
+        cache_tokens = np.empty(slots, dtype=np.int32)
+        cache_tokens[perm] = drafts.reshape(-1)
+        rows = np.where(cached[:, None], perm.reshape(num_reqs, -1), -1)
         out, rng_state = sampler.sample_and_verify(
-            target.repeat(num_reqs, 1).to(device),
+            target[kind].reshape(-1, vocab).to(device),
             torch.arange(num_drafts, num_reqs * rows_per_req, rows_per_req).to(
                 device, torch.int32
             ),
@@ -1193,10 +1206,10 @@ def test_sampled_drafts_follow_reference(device, temperature, rates):
             None,
             rng_state,
             SampledDrafts(
-                draft.repeat(num_reqs, 1).to(device),
+                cache_logits.to(device),
                 torch.full((slots,), temperature, device=device),
-                torch.from_numpy(logprobs.reshape(-1)).to(device, torch.float32),
-                torch.from_numpy(drafts.reshape(-1)).to(device, torch.int32),
+                torch.from_numpy(cache_logprobs).to(device, torch.float32),
+                torch.from_numpy(cache_tokens).to(device),
                 torch.from_numpy(rows.reshape(-1)).to(device, torch.int32),
             ),
         )
@@ -1205,14 +1218,16 @@ def test_sampled_drafts_follow_reference(device, temperature, rates):
             accepted = int((out[r] != PLACEHOLDER_TOKEN_ID).sum()) - 1
             assert (out[r, :accepted] == drafts[r, :accepted]).all()
             observed[accepted, out[r, accepted]] += 1
-            q_r = q if cached[r] else np.eye(vocab)[drafts[r]]
-            expected += _reference_sampled_verify(p, q_r, drafts[r], rates)
-        first_tokens.append(out[cached, 0])
+            q_r = q[kind[r]] if cached[r] else np.eye(vocab)[drafts[r]]
+            expected += _reference_sampled_verify(p[kind[r]], q_r, drafts[r], rates)
+            if cached[r]:
+                first_tokens.append(out[r, 0])
+                first_expected += p[kind[r], 0]
     assert _chi_square_p_value(observed, expected) > 1e-3
     assert _chi_square_p_value(observed.sum(1), expected.sum(1)) > 1e-3
     if rates is None:
-        tokens = np.bincount(np.concatenate(first_tokens), minlength=vocab)
-        assert _chi_square_p_value(tokens, p[0] * tokens.sum()) > 1e-3
+        tokens = np.bincount(first_tokens, minlength=vocab)
+        assert _chi_square_p_value(tokens, first_expected) > 1e-3
 
 
 def _row_tokens(chunk, sample_u):

@@ -363,7 +363,9 @@ def test_dspark_slots_outside_budget(monkeypatch, method, enabled, slots):
 def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
     """With the fused verify on, each draft is drawn from its cached (bf16)
     q row and the drafter emits that row's log q(x) at the request's
-    temperature, in a cache shaped as the verify's warmup compiles it."""
+    temperature, in a cache shaped as the verify's warmup compiles it.
+    Request 0 is greedy over two logits that tie only once rounded to bf16:
+    its draft is the bf16 row's argmax (the first), not the f32 one's."""
     monkeypatch.setenv("VLLM_TPU_DSPARK_FUSED_VERIFY", "1")
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS},
@@ -376,9 +378,11 @@ def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
     runner.num_reqs_max_model_len = 4
     runner.num_reqs_most_model_len = None
     runner.input_batch.req_ids = ["a", "b"]
-    runner.input_batch.temperature_cpu_tensor = torch.tensor([0.7, 1.3])
+    runner.input_batch.temperature_cpu_tensor = torch.tensor([0.0, 1.3])
     gen = torch.Generator().manual_seed(0)
     logits = torch.randn((num_reqs * block, vocab), generator=gen) * 3
+    logits[:block] = -10.0
+    logits[:block, :2] = torch.tensor([5.0, 5.001])
     model = mock.Mock(return_value=torch.zeros((num_reqs * block, 2)))
     model.markov_head.markov_w2.weight = torch.zeros((vocab, 1))
     proposer.draft_model = SimpleNamespace(
@@ -407,6 +411,7 @@ def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
         drafts.logprobs, q.gather(1, drafts.token_ids.long().unsqueeze(1)).squeeze(1)
     )
     assert torch.equal(drafts.token_ids, tokens.reshape(-1).to(torch.int32))
+    assert tokens[0].tolist() == [0] * block
     assert drafts.rows.tolist() == list(range(num_reqs * block))
 
     def signature(d):

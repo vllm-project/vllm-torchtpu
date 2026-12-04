@@ -1034,13 +1034,13 @@ def _sample_one_row_per_request(
     in_column = in_request.unsqueeze(1) & (
         group_indices.view(1, 1, -1) == columns.view(1, -1, 1)
     )
-    drafts = torch.where(in_column, draft_token_ids.view(1, 1, -1), 0).sum(
+    draft_columns = torch.where(in_column, draft_token_ids.view(1, 1, -1), 0).sum(
         -1, dtype=torch.int32
     )
     accepted_count = accepted_count.unsqueeze(1)
     return torch.where(
         columns < accepted_count,
-        drafts,
+        draft_columns,
         torch.where(
             columns == accepted_count,
             sampled_token_ids.unsqueeze(1),
