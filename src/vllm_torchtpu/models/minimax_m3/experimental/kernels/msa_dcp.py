@@ -1,0 +1,1758 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MiniMax Sparse Attention under decode context parallelism (DCP).
+
+The ``dcp`` ranks that hold one replicated KV head split its context by
+whole sparse blocks instead of each keeping all of it: with
+``--cp-kv-cache-interleave-size`` equal to the block size, vLLM's logical
+block ``j`` of a request covers ``dcp`` sparse blocks and rank ``r`` keeps
+sparse block ``j * dcp + r`` in its page ``block_tables[j]``. So block ``b``
+lives on rank ``b % dcp``, whole, and every block-level step stays local:
+
+1. `msa_write_and_candidates_dcp`: each rank writes the K/V and index keys
+   of its blocks' tokens, scores its blocks (the block max is over one
+   block's keys, all on this rank) and keeps its local top-k candidates
+   ``(score, block)`` under the selection's own order (forced blocks first,
+   then score, ties to the lower block). The global top-k is a subset of the
+   union of the ranks' local top-k, so exchanging ``dcp * topk`` candidates
+   per token (an all-gather of ``[T, 2 * topk]`` f32, block ids as values)
+   gives the exact non-DCP selection.
+2. `msa_attend_dcp`: each rank merges the candidates into that selection,
+   attends every query head of the KV head over the selected blocks it
+   holds and returns the partial output with its log-sum-exp; the caller
+   merges the ranks' partials (`attend_and_merge` runs both, or
+   `ops.msa.merge_head_partials` merges over several KV heads).
+
+A DCP group wider than a KV head's TP replicas (e.g. DCP 8 at TP 8 with 4
+KV heads) spans ``G = dcp / replicas`` KV heads: every rank then stores all
+``G`` heads' K/V rows (and the one shared index-key head) for its blocks,
+and runs both steps per head; the caller all-gathers the new K/V and index
+queries of the group's heads along with the query heads.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    msa,
+    msa_attention,
+    msa_attention_lse,
+    msa_fp4,
+    msa_indexer,
+    msa_prefill_pairs,
+    msa_select,
+    msa_write,
+    tight_vmem,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    page_table as page_table_lib,
+)
+
+_NEG_INF = float("-inf")
+# The fewest tokens for which `local_candidates` picks a width per row block.
+_MIN_CANDIDATE_TOKENS = 1024
+
+# Up to this many tokens (`msa_attention.SMALL_BATCH_TOKENS` is the non-DCP
+# limit; every decode bucket) an 8-token verify group fills an attention tile
+# alone: a 16-token tile holds two requests' disjoint page unions, so its
+# groups score twice the rows over the same pages (AOT, 4-bit 16-page step:
+# ~1,450 bundles at 8 tokens vs ~2,240 at 16). With the twins' selections
+# dispersed as served (int4 index-scale fill), c48 b37 decode attention was
+# 223 us per layer in 16-token tiles (j-52ca6e4b). Before that fill, the
+# twins' tiles were nearly empty and 8-token ones lost on per-tile cost
+# (c48 b39 108.4 -> 116.7 ms per step, j-82660a13 vs j-8a29ceb0).
+DCP_SMALL_BATCH_TOKENS = 1024
+# Pages per kernel step of those 8-token tiles in batches of more than
+# `_WIDE_GROUP_MIN_TOKENS` tokens: a tile's 128 query rows keep a 32-page
+# score tile the size of a 16-token tile's 16-page one (AOT: 32 pages ~3,000
+# bundles vs 2 x ~1,700 for two 16-page steps). Batches of up to 128 tokens
+# (c4 / c16 decode) keep 16-page groups: there the 32-page ones saved at most
+# 1.4 us per layer (c16 b6, j-5eda23f9 vs j-c93c225d), and their other
+# accumulation order re-rolled the twin's dummy-weight expert routing into a
+# reproducibly worse MoE balance at c4 b1 p90-100 (+0.58 ms per step, every
+# core's MSA ops flat, j-eb9a7c1a vs j-fbcd168a).
+_WIDE_PAGES_PER_STEP = 32
+_WIDE_GROUP_MIN_TOKENS = 129
+# With TPU_MINIMAX_M3_MSA_DECODE_G24: pages per kernel step of those 8-token
+# tiles in every batch, and the step widths below it
+# (`msa_attention_lse._kernel` runs a group at the narrowest width holding its
+# pages). With served-like selections (per-rank unions of 16-20 pages per
+# 8-token tile at DCP 2) 16-page groups split most tiles into a full group and
+# a small one; 24 pages run them in one step. Each width is a step body of the
+# kernel's code, which a served step fetches again at every layer's call, so
+# few widths beat tight padding: 24 pages at widths 8 / 16 keep the kernel
+# below the 16-page one's size (AOT at 16 rows: 5.2k vs 5.6k bundles; 32 pages
+# at widths 4..24: 9.8k). Every KV cache dtype takes them.
+_G24_PAGES_PER_STEP = 24
+DECODE_STEP_WIDTHS = (8, 16)
+# TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
+# decode batches of at least this many tokens.
+_DECODE_OPT_MIN_TOKENS = 129
+
+
+def decode_g24() -> bool:
+    """TPU_MINIMAX_M3_MSA_DECODE_G24: 24-page decode groups at widths 8 / 16."""
+    return bool(envs.TPU_MINIMAX_M3_MSA_DECODE_G24)
+
+
+def decode_pages_per_step(num_tokens: int) -> int:
+    """Pages per group of a decode step's 8-token tiles (without
+    TPU_MINIMAX_M3_MSA_DECODE_OPT)."""
+    if decode_g24():
+        return _G24_PAGES_PER_STEP
+    if num_tokens >= _WIDE_GROUP_MIN_TOKENS:
+        return _WIDE_PAGES_PER_STEP
+    return msa_attention.DEFAULT_PAGES_PER_STEP
+
+
+def rank_array(rank: int | jax.Array) -> jax.Array:
+    """The DCP rank as an ``int32[1]`` array.
+
+    Callers pass it as a traced input (`ops.msa.get_msa_dcp_op` feeds a
+    per-rank device buffer), so all ranks lower to one program: a Python
+    ``int`` rank is baked into the HLO and gives every rank its own
+    executable, compile and cache entry.
+    """
+    return jnp.asarray(rank, dtype=jnp.int32).reshape(1)
+
+
+def owner_pages(
+    block_tables_2d: jax.Array,
+    seq_id: jax.Array,
+    pos: jax.Array,
+    valid: jax.Array,
+    *,
+    block_size: int,
+    rank: int | jax.Array,
+    dcp: int,
+) -> jax.Array:
+    """This rank's page of each token, dropped for tokens of other ranks."""
+    block = pos // block_size
+    page = block_tables_2d[seq_id, block // dcp]
+    return jnp.where(valid & (block % dcp == rank), page, msa._DROPPED_PAGE)
+
+
+def local_seq_lens(
+    seq_lens: jax.Array, *, block_size: int, rank: int | jax.Array, dcp: int
+) -> jax.Array:
+    """A length whose page count is the number of blocks this rank holds:
+    blocks ``rank, rank + dcp, ...`` below ``ceil(len / block_size)``."""
+    blocks = -(-seq_lens // block_size)
+    return jnp.maximum(blocks - rank + dcp - 1, 0) // dcp * block_size
+
+
+def _candidates_kernel(
+    rank_ref,
+    scores_ref,
+    pos_ref,
+    score_out_ref,
+    block_out_ref,
+    *,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+):
+    """`msa_select._kernel` over this rank's columns (column ``c`` is block
+    ``c * dcp + rank``), also returning the picked scores. The rank is read
+    from SMEM so that every rank runs the same program."""
+    rank = rank_ref[0]
+    rows, width = scores_ref.shape
+    num_visible = pos_ref[...] // block_size + 1
+    s = scores_ref[...]
+    cols = jax.lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+    blocks = cols * dcp + rank
+    visible = blocks < num_visible
+    s = jnp.where(visible, s, _NEG_INF)
+    s = jnp.where(
+        visible & (blocks >= num_visible - local_blocks),
+        msa_select._FORCED_LOCAL_SCORE,
+        s,
+    )
+    s = jnp.where(visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s)
+    picked_scores, picked_blocks = [], []
+    for _ in range(topk):
+        best_score = jnp.max(s, axis=1, keepdims=True)
+        best = jnp.min(jnp.where(s == best_score, cols, width), axis=1, keepdims=True)
+        picked_scores.append(best_score)
+        picked_blocks.append(jnp.where(best_score > _NEG_INF, best * dcp + rank, -1))
+        s = jnp.where(cols == best, _NEG_INF, s)
+    score_out_ref[...] = jnp.concatenate(picked_scores, axis=1)
+    block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
+
+
+def _candidates_kernel_t(
+    rank_ref,
+    widths_ref,
+    scores_ref,
+    pos_ref,
+    score_out_ref,
+    block_out_ref,
+    s_ref,
+    *,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+    chunk,
+    pretransposed,
+):
+    """`_candidates_kernel` with the row block transposed in VMEM: columns
+    on sublanes, rows on lanes (``pos_ref [1, rows]``, outputs ``[topk,
+    rows]``). Each pick's max and first index then reduce across vregs and
+    sublanes on the VPU instead of across lanes on the XLU, which bound the
+    row-major picks (~310 bundles per pick of a 256 x 128 block in the LLO).
+    `pretransposed` scores already come as ``[columns, rows]``.
+
+    Row block ``i`` scans only its first ``widths_ref[i]`` columns (a
+    multiple of `chunk` covering every block its rows see): the scores span
+    the whole max-model-len width, mostly past every row's context. One
+    body loops over the width in `chunk`-column steps, so the code does not
+    grow with the widths: with a body per static width (20 at 4,096
+    columns, ~70k bundles), a 157k-context 8K-token pick took 970 us, and
+    149 us with only the bodies up to its 768 columns compiled.
+
+    The masked scores go to `s_ref` while the first pick folds them; every
+    later pick reads them back, drops the previous pick and folds again:
+    one pass per pick."""
+    rank = rank_ref[0]
+    num_chunks = widths_ref[pl.program_id(0)] // chunk
+    rows = pos_ref.shape[1]
+    num_visible = pos_ref[...] // block_size + 1  # [1, rows]
+    # Each fold slot keeps the max of its columns and the first column
+    # holding it; the slots of a chunk's sub-slices fold independently.
+    slots = _FOLD_SLOTS if chunk % _FOLD_SLOTS == 0 else chunk
+    iota = jax.lax.broadcasted_iota(jnp.int32, (slots, rows), 0)
+    empty = (
+        jnp.full((slots, rows), _NEG_INF, jnp.float32),
+        jnp.full((slots, rows), _NO_COLUMN, jnp.int32),
+    )
+
+    def fold(acc, s, cols):
+        best, col = acc
+        return jnp.maximum(best, s), jnp.where(s > best, cols, col)
+
+    def emit(k, acc):
+        best, col = acc
+        best_score = jnp.max(best, axis=0, keepdims=True)
+        best = jnp.min(
+            jnp.where(best == best_score, col, _NO_COLUMN), axis=0, keepdims=True
+        )
+        score_out_ref[pl.ds(k, 1), :] = best_score
+        block_out_ref[pl.ds(k, 1), :] = jnp.where(
+            best_score > _NEG_INF, best * dcp + rank, -1
+        )
+        return best
+
+    def mask(j, acc):
+        base = pl.multiple_of(j * chunk, chunk)
+        if not pretransposed:
+            block = scores_ref[:, pl.ds(base, chunk)].T
+        for h in range(0, chunk, slots):
+            if pretransposed:
+                s = scores_ref[pl.ds(base + h, slots), :]
+            else:
+                s = block[h : h + slots]
+            cols = iota + (base + h)
+            blocks = cols * dcp + rank
+            visible = blocks < num_visible
+            s = jnp.where(visible, s, _NEG_INF)
+            s = jnp.where(
+                visible & (blocks >= num_visible - local_blocks),
+                msa_select._FORCED_LOCAL_SCORE,
+                s,
+            )
+            s = jnp.where(
+                visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
+            )
+            s_ref[pl.ds(base + h, slots), :] = s
+            acc = fold(acc, s, cols)
+        return acc
+
+    def pick(k, picked):
+        picked = jnp.broadcast_to(picked, (slots, rows))
+
+        def drop_and_fold(j, acc):
+            base = pl.multiple_of(j * chunk, chunk)
+            for h in range(0, chunk, slots):
+                cols = iota + (base + h)
+                s = s_ref[pl.ds(base + h, slots), :]
+                s = jnp.where(cols == picked, _NEG_INF, s)
+                s_ref[pl.ds(base + h, slots), :] = s
+                acc = fold(acc, s, cols)
+            return acc
+
+        return emit(k, jax.lax.fori_loop(0, num_chunks, drop_and_fold, empty))
+
+    picked = emit(0, jax.lax.fori_loop(0, num_chunks, mask, empty))
+    jax.lax.fori_loop(1, topk, pick, picked)
+
+
+# `_candidates_kernel_t` scans in steps of this many columns (AOT: ~51
+# bundles per 128 x 256 step; 64- and 256-column steps measured 7% and 11%
+# slower on a 157k-context 8K-token pick), and folds them into this many
+# slots per row.
+_PICK_CHUNK = 128
+_FOLD_SLOTS = 32
+_NO_COLUMN = 2**30
+
+# Row blocks of a multiple of this many rows (a vreg's lanes) pick
+# transposed (`_candidates_kernel_t`, `_merge_kernel_t`); smaller decode
+# blocks would fill few lanes of each vreg.
+_TRANSPOSED_ROWS = 128
+
+
+def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
+    """`_candidates_kernel_t`'s scan step: `_PICK_CHUNK` columns, or for
+    pretransposed scores the widest sublane-aligned step dividing
+    `num_cols`; else the whole width in one step (token-major scores are
+    sliced on lanes, which take only whole vregs)."""
+    steps = (_PICK_CHUNK,) if not pretransposed else (_PICK_CHUNK, 64, 32, 16, 8)
+    return next((c for c in steps if num_cols % c == 0), num_cols)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "block_size",
+        "topk",
+        "init_blocks",
+        "local_blocks",
+        "dcp",
+        "block_rows",
+        "interpret",
+    ),
+)
+def local_candidates(
+    scores: jax.Array,
+    pos: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    block_rows: int = msa_select.DEFAULT_BLOCK_ROWS,
+    live_rows: jax.Array | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
+
+    With `live_rows` (a traced count), only the row blocks holding rows
+    ``[0, live_rows)`` are picked; the other rows' results are unset.
+
+    ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
+    block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
+    layout in `msa_indexer`); forced blocks carry `msa_select`'s forced
+    scores and missing picks are ``(-inf, -1)``.
+    """
+    pretransposed = scores.ndim == 2
+    if pretransposed:
+        num_cols, num_tokens = scores.shape
+    else:
+        num_tokens, num_heads, num_cols = scores.shape
+        if num_heads != 1:
+            raise NotImplementedError(
+                f"MSA block selection expects one index head per rank, got {num_heads}."
+            )
+    # A decode batch fills one block of its own (sublane-rounded) size, not
+    # `block_rows` rows mostly of padding: the kernel's topk passes scan every
+    # row of the block.
+    block_rows = min(block_rows, max(8, -(-num_tokens // 8) * 8))
+    if pretransposed:
+        block_rows = -(-block_rows // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+    pad = -num_tokens % block_rows
+    s = scores if pretransposed else scores[:, 0]
+    if pad and (live_rows is None or num_tokens < block_rows):
+        s = jnp.pad(s, ((0, 0), (0, pad)) if pretransposed else ((0, pad), (0, 0)))
+    # Without `live_rows` every row block runs, so a last block past the
+    # scores always reads past them: in the c48 decode twin (384 tokens, DCP 2,
+    # 4-bit) that halted every chip at warmup (j-433e936a). A class's grid
+    # stops at its live rows, so its scores keep no padded copy (~17 us per
+    # layer for the c48 mixed step's small tiles, j-c22c589e); its last block
+    # reads past them only when the live rows reach it. Padding rows pick from
+    # garbage and are dropped, as the kernels reduce within a row only.
+    p = jnp.pad(pos, (0, pad))[:, None]
+    num_blocks = (num_tokens + pad) // block_rows
+    grid = (
+        num_blocks
+        if live_rows is None
+        else jnp.clip(-(-live_rows // block_rows), 1, num_blocks),
+    )
+    params = dict(
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+    )
+    transposed = block_rows % _TRANSPOSED_ROWS == 0
+    if transposed:
+        # Each row block scans the fewest whole chunks holding every block
+        # its rows see (a rank's blocks below n are among its first
+        # ceil(n / dcp) columns). A decode batch scans the full width: its
+        # scan is a few us, and picking a width would cost more.
+        chunk = _pick_chunk(num_cols, pretransposed)
+        if num_tokens > _MIN_CANDIDATE_TOKENS:
+            last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+            needed = -(-(last_pos // block_size + 1) // dcp)
+            row_widths = jnp.minimum(-(-needed // chunk) * chunk, num_cols)
+        else:
+            row_widths = jnp.full((num_blocks,), num_cols, jnp.int32)
+        kernel = functools.partial(
+            _candidates_kernel_t, chunk=chunk, pretransposed=pretransposed, **params
+        )
+        operands = (rank_array(rank), row_widths, s, p.T)
+        widths_spec = [pl.BlockSpec(memory_space=pltpu.SMEM)]
+        pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
+        out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
+        out_dims = (topk, num_tokens + pad)
+        scratch = [pltpu.VMEM((num_cols, block_rows), jnp.float32)]
+    else:
+        kernel = functools.partial(_candidates_kernel, **params)
+        operands = (rank_array(rank), s, p)
+        widths_spec = []
+        pos_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
+        out_spec = pl.BlockSpec((block_rows, topk), lambda i: (i, 0))
+        out_dims = (num_tokens + pad, topk)
+        scratch = []
+    picked_scores, picked_blocks = tight_vmem.pallas_call(
+        kernel,
+        grid=grid,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            *widths_spec,
+            (
+                pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
+                if pretransposed
+                else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
+            ),
+            pos_spec,
+        ],
+        out_specs=[out_spec, out_spec],
+        out_shape=[
+            jax.ShapeDtypeStruct(out_dims, jnp.float32),
+            jax.ShapeDtypeStruct(out_dims, jnp.int32),
+        ],
+        scratch_shapes=scratch,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
+            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_candidates",
+    )(*operands)
+    if transposed:
+        picked_scores, picked_blocks = picked_scores.T, picked_blocks.T
+    return picked_scores[:num_tokens], picked_blocks[:num_tokens]
+
+
+def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
+    """``[T, 2 * topk]`` f32: scores, then the block ids as f32 values, so one
+    all-gather moves both.
+
+    The ids travel as values (exact below 2**24; a block id is below
+    max_model_len / block_size), not bitcast: a bitcast id is a subnormal
+    f32 (and -1 a NaN), which a TPU collective may flush to zero or
+    canonicalize, and every id would decode as block 0.
+    """
+    return jnp.concatenate([scores, blocks.astype(jnp.float32)], axis=-1)
+
+
+def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
+    """Global selection ``[T, topk]`` (``-1`` padded) from every rank's
+    packed candidates ``[dcp, T, 2 * topk]``, in `msa_select.select_blocks`'s
+    order: score descending, ties to the lower block."""
+    dcp, num_tokens, _ = candidates.shape
+    scores = candidates[..., :topk]
+    blocks = candidates[..., topk:].astype(jnp.int32)
+    s = scores.transpose(1, 0, 2).reshape(num_tokens, dcp * topk)
+    b = blocks.transpose(1, 0, 2).reshape(num_tokens, dcp * topk)
+    # The real candidates (score > -inf) are distinct blocks: a rank picks
+    # distinct columns and ranks hold disjoint blocks. So each one's place in
+    # the order is the number of real candidates ahead of it, and the merge
+    # is two dense compare-reduce fusions instead of topk dependent steps.
+    # Their [rows, dcp * topk, dcp * topk] operands stay fused into the
+    # reductions (dcp * topk <= 128 lanes per row at the served shapes).
+    real = s > _NEG_INF
+    s_i, b_i = s[:, :, None], b[:, :, None]
+    s_j, b_j = s[:, None, :], b[:, None, :]
+    ahead = real[:, None, :] & ((s_j > s_i) | ((s_j == s_i) & (b_j < b_i)))
+    place = jnp.where(real, jnp.sum(ahead, axis=2, dtype=jnp.int32), topk)
+    if envs.TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT:
+        # Same selection with the candidates on the reduced (minor) axis:
+        # [rows, topk, dcp * topk] -> max over lanes. XLA lays the
+        # [rows, dcp * topk, topk] form out badly at some row counts (32
+        # rows: 3.5 us vs 0.4 us at 24); the values are identical.
+        slot = jnp.arange(topk, dtype=jnp.int32)[None, :, None]
+        return jnp.max(jnp.where(place[:, None, :] == slot, b[:, None, :], -1), axis=2)
+    slot = jnp.arange(topk, dtype=jnp.int32)[None, None, :]
+    return jnp.max(jnp.where(place[:, :, None] == slot, b_i, -1), axis=1)
+
+
+def _merge_kernel(c_ref, o_ref, *, topk: int):
+    """`merge_candidates` of a block of tokens, every head, in VMEM: ``topk``
+    steps of (best score, lowest block among its ties) over the ``dcp *
+    topk`` candidates. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref [Bt, G *
+    topk]``."""
+    dcp, block_t, width = c_ref.shape
+    lane = jax.lax.broadcasted_iota(jnp.int32, (block_t, topk), 1)
+    no_block = jnp.iinfo(jnp.int32).max
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        s = jnp.concatenate(
+            [c_ref[r, :, base : base + topk] for r in range(dcp)], axis=1
+        )
+        b = jnp.concatenate(
+            [c_ref[r, :, base + topk : base + 2 * topk] for r in range(dcp)], axis=1
+        ).astype(jnp.int32)
+        out = jnp.full((block_t, topk), -1, jnp.int32)
+        for k in range(topk):
+            best_score = jnp.max(s, axis=1, keepdims=True)
+            best = jnp.min(
+                jnp.where(s == best_score, b, no_block), axis=1, keepdims=True
+            )
+            out = jnp.where(lane == k, jnp.where(best_score > _NEG_INF, best, -1), out)
+            s = jnp.where(b == best, _NEG_INF, s)
+        o_ref[:, g * topk : (g + 1) * topk] = out
+
+
+def _merge_kernel_t(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel` with each rank's block transposed in VMEM: candidate
+    slots on sublanes, tokens on lanes, so a head's ``dcp * topk``
+    candidates are whole vreg rows of the ranks' blocks (no lane shuffles)
+    and each pick reduces across vregs and sublanes on the VPU instead of
+    across lanes on the XLU. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref
+    [Bt, G * topk]``."""
+    dcp, block_t, width = c_ref.shape
+    ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
+    no_block = jnp.iinfo(jnp.int32).max
+    out = []
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        s = jnp.concatenate([c[base : base + topk] for c in ranks], axis=0)
+        b = jnp.concatenate(
+            [c[base + topk : base + 2 * topk] for c in ranks], axis=0
+        ).astype(jnp.int32)
+        for _ in range(topk):
+            best_score = jnp.max(s, axis=0, keepdims=True)  # [1, Bt]
+            best = jnp.min(
+                jnp.where(s == best_score, b, no_block), axis=0, keepdims=True
+            )
+            out.append(jnp.where(best_score > _NEG_INF, best, -1))
+            s = jnp.where(b == best, _NEG_INF, s)
+    o_ref[...] = jnp.concatenate(out, axis=0).T
+
+
+# Merges of more than this many candidates per token (DCP 8: 128) run
+# `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
+# of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
+# c64 mixed step (32768 rows; j-c1444339). Narrower merges (DCP 2, as c4/c16/c48
+# serve) keep the dense ranking, cheap at n = 32.
+_KERNEL_MERGE_MIN_CANDIDATES = envs.TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES
+if _KERNEL_MERGE_MIN_CANDIDATES != 64:
+    init_logger(__name__).warning(
+        "TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES=%d on: MSA DCP merges of "
+        "at least that many candidates per token run as the Pallas merge kernel",
+        _KERNEL_MERGE_MIN_CANDIDATES,
+    )
+_MERGE_BLOCK_TOKENS = 256
+
+
+def merge_head_candidates(
+    candidates: jax.Array, topk: int, interpret: bool = False
+) -> jax.Array:
+    """`merge_candidates` per KV head: ``[dcp, T, G * 2 * topk]`` (each
+    rank's `pack_candidates` of its ``G`` heads, head-major) -> selection
+    ``[T, G, topk]``."""
+    dcp, num_tokens, width = candidates.shape
+    num_heads = width // (2 * topk)
+    if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
+        rows = candidates.reshape(dcp, num_tokens * num_heads, 2 * topk)
+        return merge_candidates(rows, topk).reshape(num_tokens, num_heads, topk)
+    block_t = min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
+    pad = -num_tokens % block_t
+    c = jnp.pad(candidates, ((0, 0), (0, pad), (0, 0)))
+    kernel = _merge_kernel_t if block_t % _TRANSPOSED_ROWS == 0 else _merge_kernel
+    out = pl.pallas_call(
+        functools.partial(kernel, topk=topk),
+        grid=((num_tokens + pad) // block_t,),
+        in_specs=[pl.BlockSpec((dcp, block_t, width), lambda i: (0, i, 0))],
+        out_specs=pl.BlockSpec((block_t, num_heads * topk), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens + pad, num_heads * topk), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge",
+    )(c)
+    return out[:num_tokens].reshape(num_tokens, num_heads, topk)
+
+
+def _class_candidates(
+    index_q: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    local_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    num_seqs: jax.Array,
+    seq_id: jax.Array,
+    candidates,
+    *,
+    interpret: bool,
+    scale_cache: jax.Array | None,
+    scale_row: int | None,
+) -> jax.Array:
+    """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
+    head-major) of a prefill-sized step: each `msa_indexer` tile class picks
+    in the layout it scored in, and only the picks go back to token order.
+    Gathering the classes' ``[P, columns]`` scores to ``[T, P]`` first (a
+    concatenate, column gather and transpose, ~110 us per layer at c48)
+    moved 32x the bytes, which the transposing pick kernel then turned back.
+
+    ``index_q [T, G, D]``: ``G > 1`` heads are folded into each request's
+    query rows (`msa.fold_index_heads`), as `msa.partial_block_scores` does.
+    """
+    num_tokens, num_heads, _ = index_q.shape
+    if num_heads == 1:
+        folded = index_q
+        rows = jnp.arange(num_tokens, dtype=jnp.int32)[None]
+    else:
+        folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
+        folded = folded[:, None]
+    folded_cu = num_heads * cu_q_lens
+    plan = msa_indexer.class_plan(
+        folded,
+        index_cache,
+        local_lens,
+        block_tables,
+        folded_cu,
+        num_seqs,
+        **msa.block_score_options(num_heads),
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+        interpret=interpret,
+        fp8_q=msa_indexer.fp8_queries_enabled(),
+    )
+    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+    max_num_seqs = q_lens.shape[0]
+    seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
+    picks, cols = [], []
+    for scored, block_q, transposed in (
+        (plan.small(), plan.small_block_q, not plan.token_major),
+        (plan.large(), plan.large_block_q, True),
+    ):
+        # A column's query row sits at offset o of its request's folded rows,
+        # token o mod q_len of it: position = len - q_len + o mod q_len.
+        per_tile = functools.partial(msa_indexer.lookup, index=scored.tile_seq)
+        row = scored.tile_row0[:, None] + jnp.arange(block_q, dtype=jnp.int32)[None, :]
+        offset = row - per_tile(folded_cu[:-1])[:, None]
+        q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
+        col_pos = (per_tile(seq_lens)[:, None] - q_len + offset % q_len).reshape(-1)
+        # A class's scores are padded to its worst-case tile count (the large
+        # class: 66 tiles of 512 at 8K tokens for ~14 real ones); pick in
+        # its live tiles only.
+        s, b = candidates(
+            scored.scores if transposed else scored.scores[:, None, :],
+            col_pos,
+            live_rows=scored.num_tiles * block_q,
+        )
+        picks.append(pack_candidates(s, b))
+        # Each head's and token's column in this class (`_class_scores`).
+        start = msa_indexer.lookup(scored.tile_start, seq_of_token)[None]
+        off = rows - start
+        col = (
+            msa_indexer.lookup(scored.first_tile, seq_of_token)[None] + off // block_q
+        ) * block_q
+        cols.append(jnp.clip(col + off % block_q, 0, picks[-1].shape[0] - 1))
+    # A head's and token's picks: its large-class column if its request is
+    # large, else its small-class one.
+    col = jnp.where(
+        msa_indexer.lookup(plan.is_large, seq_of_token)[None],
+        picks[0].shape[0] + cols[1],
+        cols[0],
+    )
+    packed = jnp.concatenate(picks, axis=0)[col.reshape(-1)]  # [G * T, 2 * topk]
+    return (
+        packed.reshape(num_heads, num_tokens, -1)
+        .transpose(1, 0, 2)
+        .reshape(num_tokens, -1)
+    )
+
+
+def _write_tokens(
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_cache: jax.Array | None,
+    pages: jax.Array,
+    pos: jax.Array,
+    *,
+    max_num_seqs: int,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    """Write a step's K/V rows and index keys at their owner `pages`
+    (4-bit caches with `scale_cache`): ``(kv_cache, index_cache,
+    scale_cache)``."""
+    if scale_cache is not None:
+        return msa.write_fp4(
+            kv_cache,
+            index_cache,
+            scale_cache,
+            k,
+            v,
+            index_k,
+            pages,
+            pos,
+            max_num_seqs=max_num_seqs,
+            interpret=interpret,
+        )
+    kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
+    kv_cache, index_cache = msa.write_caches(
+        [msa_write.Rows(kv_cache, kv_rows), msa_write.Rows(index_cache, index_k)],
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+    return kv_cache, index_cache, None
+
+
+def msa_write_dcp(
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """The writes of `msa_write_and_candidates_dcp` alone, the same cache
+    bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
+    over a Full layer's selection, so it scores nothing). Returns
+    ``(kv_cache, index_cache[, scale_cache])``."""
+    num_tokens = k.shape[0]
+    rank = rank_array(rank)[0]
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    pages = owner_pages(
+        block_tables_2d,
+        seq_id,
+        pos,
+        valid,
+        block_size=block_size,
+        rank=rank,
+        dcp=dcp,
+    )
+    kv_cache, index_cache, scale_cache = _write_tokens(
+        k,
+        v,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+    if scale_cache is None:
+        return kv_cache, index_cache
+    return kv_cache, index_cache, scale_cache
+
+
+def msa_write_and_candidates_dcp(
+    k: jax.Array,
+    v: jax.Array,
+    index_q: jax.Array,
+    index_k: jax.Array,
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """First half of the DCP forward: write this rank's tokens, score its
+    blocks and pick its candidates.
+
+    With 4-bit caches (`msa_fp4`, one KV head per rank) pass `scale_cache`;
+    it is returned updated after `index_cache`.
+
+    Shapes as `msa.msa_forward`, except that a rank may hold ``G >= 1`` KV
+    heads (DCP wider than a KV head's replicas): ``k``/``v``/``index_q
+    [T, G, D]``, cache rows ``[K_0 | V_0 | ... | K_G-1 | V_G-1]``, and the
+    single index-key head shared by all. ``block_tables`` are vLLM's logical
+    DCP blocks of ``dcp * block_size`` tokens. Returns ``(kv_cache,
+    index_cache, candidates [T, G * 2 * topk] f32)``: `pack_candidates` per
+    head, head-major.
+    """
+    num_tokens, num_heads, _ = k.shape
+    rank = rank_array(rank)[0]
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    pages = owner_pages(
+        block_tables_2d,
+        seq_id,
+        pos,
+        valid,
+        block_size=block_size,
+        rank=rank,
+        dcp=dcp,
+    )
+    fp4 = scale_cache is not None
+    kv_cache, index_cache, scale_cache = _write_tokens(
+        k,
+        v,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        pages,
+        pos,
+        max_num_seqs=max_num_seqs,
+        interpret=interpret,
+    )
+    packed = candidates_dcp(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        distribution,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=rank,
+        dcp=dcp,
+        scale_cache=scale_cache,
+        interpret=interpret,
+        tokens=(seq_id, pos, valid),
+    )
+    if fp4:
+        return kv_cache, index_cache, scale_cache, packed
+    return kv_cache, index_cache, packed
+
+
+def candidates_dcp(
+    index_q: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    interpret: bool = False,
+    tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+) -> jax.Array:
+    """The scoring half of `msa_write_and_candidates_dcp` over caches that
+    already hold the step's writes: this rank's packed candidates ``[T, G *
+    2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
+    `msa.token_positions`, when the caller has them. `block_size`: tokens
+    per page of the KV cache (`msa.page_size`)."""
+    num_tokens, num_heads, _ = index_q.shape
+    rank = rank_array(rank)[0]
+    max_num_seqs = seq_lens.shape[0]
+    if tokens is None:
+        tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    seq_id, pos, _ = tokens
+    fp4 = scale_cache is not None
+    scale_row = msa_fp4.index_scale_row(num_heads) if fp4 else None
+    if fp4:
+        index_q = msa_fp4.rotate_queries(index_q)
+    local_lens = local_seq_lens(seq_lens, block_size=block_size, rank=rank, dcp=dcp)
+    candidates = functools.partial(
+        local_candidates,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=rank,
+        dcp=dcp,
+        interpret=interpret,
+    )
+    if msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs):
+        packed = _class_candidates(
+            index_q,
+            index_cache,
+            seq_lens,
+            local_lens,
+            block_tables,
+            cu_q_lens,
+            distribution[2],
+            seq_id,
+            candidates,
+            interpret=interpret,
+            scale_cache=scale_cache,
+            scale_row=scale_row,
+        )
+        return packed
+    if num_heads == 1:
+        scores = msa._block_scores(
+            index_q,
+            index_cache,
+            local_lens,
+            block_tables,
+            cu_q_lens,
+            distribution[2],
+            interpret,
+            scale_cache,
+            scale_row,
+        )
+    else:
+        # All heads in one pass over this rank's index pages: [G, T, P],
+        # head-major rows for the selection.
+        scores = msa.partial_block_scores(
+            index_q,
+            index_cache,
+            local_lens,
+            block_tables,
+            cu_q_lens,
+            distribution[2],
+            shards=1,
+            interpret=interpret,
+            scale_cache=scale_cache,
+            scale_row=scale_row,
+        ).reshape(num_heads * num_tokens, 1, -1)
+    cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
+    packed = pack_candidates(cand_scores, cand_blocks)  # [G * T, 2 * topk]
+    packed = packed.reshape(num_heads, num_tokens, -1).transpose(1, 0, 2)
+    return packed.reshape(num_tokens, -1)
+
+
+# ---- Decode indexer split over the DCP groups (TPU_MINIMAX_M3_MSA_INDEX_SPLIT)
+#
+# The index keys have one head, written alike by every DCP group (each group
+# keeps all of its context's index keys over its ranks), while each group
+# scores them with its own index-query heads. Member ``r`` of every group
+# holds the same pages (block ``b`` with ``b % dcp == r``), so the ``NG``
+# groups' member-``r`` ranks can split those pages instead of each scoring
+# all of them: part ``p`` takes this rank's columns ``c`` with ``c % NG ==
+# p`` and scores them for all ``NG * G`` index heads (the heads fold into one
+# request's rows, so each key push into the MXU serves 4x the rows). A part
+# is a virtual DCP rank: column ``c' `` of part ``p`` is column ``c' * NG +
+# p``, i.e. block ``c' * (NG * dcp) + p * dcp + r``, so `local_candidates`
+# with ``dcp' = NG * dcp`` and ``rank' = p * dcp + r`` picks its top-k
+# unchanged. The owner of each head merges the ``NG`` parts' lists
+# (`merge_packed_candidates`): the top-k of a union of disjoint top-k lists
+# under one total order (score descending, ties to the lower block) is the
+# top-k of the whole, so the merged candidates equal
+# `msa_write_and_candidates_dcp`'s bit for bit.
+
+
+def split_part_tables(block_tables: jax.Array, max_num_seqs: int, part, parts: int):
+    """The block-table columns ``part, part + parts, ...`` of every request,
+    ``[max_num_seqs * ceil(P / parts)]`` (past-the-end columns repeat the
+    last one; `local_seq_lens` keeps them unread)."""
+    tables = block_tables.reshape(max_num_seqs, -1)
+    width = tables.shape[1]
+    cols = jnp.arange(-(-width // parts), dtype=jnp.int32) * parts + part
+    return tables[:, jnp.minimum(cols, width - 1)].reshape(-1)
+
+
+def split_candidates(
+    index_q: jax.Array,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    part: int | jax.Array,
+    parts: int,
+    dcp: int,
+    cache_heads: int,
+    scale_cache: jax.Array | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """Part `part` of `parts` of a decode step's local candidates, for every
+    index head: ``index_q [T, H, D]`` (all ``H = parts * G`` index heads,
+    unrotated) -> packed ``[H, T, 2 * topk]`` (`pack_candidates`) over this
+    rank's columns ``c % parts == part``. `cache_heads` is ``G`` (the KV
+    heads this rank's caches hold; it sets the 4-bit index scale row).
+    Decode-sized steps only (the transposed indexer tiles)."""
+    num_tokens, num_heads, _ = index_q.shape
+    rank = rank_array(rank)[0]
+    part = rank_array(part)[0]
+    block_size = msa.page_size(index_cache)
+    max_num_seqs = seq_lens.shape[0]
+    _, pos, _ = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    vrank, vdcp = part * dcp + rank, parts * dcp
+    fp4 = scale_cache is not None
+    if fp4:
+        index_q = msa_fp4.rotate_queries(index_q)
+    lens = local_seq_lens(seq_lens, block_size=block_size, rank=vrank, dcp=vdcp)
+    tables = split_part_tables(block_tables, max_num_seqs, part, parts)
+    scores = msa.partial_block_scores(
+        index_q,
+        index_cache,
+        lens,
+        tables,
+        cu_q_lens,
+        distribution[2],
+        shards=1,
+        interpret=interpret,
+        scale_cache=scale_cache,
+        scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
+    )  # [H, T, P']
+    cand_scores, cand_blocks = local_candidates(
+        scores.reshape(num_heads * num_tokens, 1, -1),
+        jnp.tile(pos, num_heads),
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=vrank,
+        dcp=vdcp,
+        interpret=interpret,
+    )
+    return pack_candidates(cand_scores, cand_blocks).reshape(num_heads, num_tokens, -1)
+
+
+def merge_packed_candidates(candidates: jax.Array, topk: int) -> jax.Array:
+    """Packed top-k ``[T, 2 * topk]`` of ``n`` packed lists ``[n, T, 2 *
+    topk]`` over disjoint blocks, in `local_candidates`' order (score
+    descending, ties to the lower block; missing picks ``(-inf, -1)``)."""
+    n, num_tokens, _ = candidates.shape
+    s = candidates[..., :topk].transpose(1, 0, 2).reshape(num_tokens, n * topk)
+    b = candidates[..., topk:].transpose(1, 0, 2).reshape(num_tokens, n * topk)
+    real = s > _NEG_INF
+    s_i, b_i = s[:, :, None], b[:, :, None]
+    s_j, b_j = s[:, None, :], b[:, None, :]
+    ahead = real[:, None, :] & ((s_j > s_i) | ((s_j == s_i) & (b_j < b_i)))
+    place = jnp.where(real, jnp.sum(ahead, axis=2, dtype=jnp.int32), topk)
+    hit = place[:, :, None] == jnp.arange(topk, dtype=jnp.int32)[None, None, :]
+    out_s = jnp.max(jnp.where(hit, s_i, _NEG_INF), axis=1)
+    out_b = jnp.max(jnp.where(hit, b_i, -1.0), axis=1)
+    return jnp.concatenate([out_s, out_b], axis=-1)
+
+
+def split_merge(
+    parts_candidates: jax.Array, group: int | jax.Array, cache_heads: int, topk: int
+) -> jax.Array:
+    """This rank's candidates ``[T, G * 2 * topk]`` (as
+    `msa_write_and_candidates_dcp` returns them) from every part's packed
+    lists of every index head ``[parts, H, T, 2 * topk]``: group `group`
+    owns index heads ``[group * G, (group + 1) * G)``."""
+    parts, num_heads, num_tokens, width = parts_candidates.shape
+    group = rank_array(group)[0]
+    mine = jax.lax.dynamic_slice_in_dim(
+        parts_candidates, group * cache_heads, cache_heads, axis=1
+    )  # [parts, G, T, 2K]
+    merged = [merge_packed_candidates(mine[:, h], topk) for h in range(cache_heads)]
+    return jnp.concatenate(merged, axis=-1)
+
+
+def _fp8_opt() -> str:
+    """TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT (read when traced)."""
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    return envs.TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT
+
+
+def msa_attend_dcp(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    candidates: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    sm_scale: float,
+    topk: int,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    q_head_major: bool = False,
+    interpret: bool = False,
+    return_selected: bool = False,
+) -> tuple[jax.Array, ...]:
+    """Second half of the DCP forward: attend over the selected blocks this
+    rank holds.
+
+    With a 4-bit `kv_cache` pass its `scale_cache`; `q` must then be rotated
+    (`msa_fp4.rotate_queries`) and the partial output is in the rotated
+    basis (callers rotate their own queries before the gather and unrotate
+    their own merged heads, a 1 / DCP share of the group's each).
+
+    ``q [T, G * Hg, D]`` holds every query head of the group's ``G`` KV heads
+    (KV head ``h`` owns query heads ``[h * Hg, (h + 1) * Hg)``), or ``[G * Hg,
+    T, D]`` with `q_head_major`; ``candidates [dcp, T, G * 2 * topk]`` every
+    rank's candidates. Returns
+    the partial head-major, as the kernel writes it, ``(out [G * Hg, T, D],
+    lse [G * Hg, T] f32)``: the LSE merge reduce-scatters heads along the
+    leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
+    sends each rank its block (`attend_and_merge`). With `return_selected`
+    the merged selection ``[T, G, topk]`` int32 follows (MSA index reuse,
+    `index_reuse`).
+    """
+    num_tokens = q.shape[1 if q_head_major else 0]
+    rank = rank_array(rank)[0]
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    pages_per_seq = block_tables_2d.shape[1]
+    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    selected = merge_head_candidates(candidates, topk, interpret)  # [T, G, topk]
+    out = _attend_selected(
+        q,
+        kv_cache,
+        selected,
+        block_tables,
+        (seq_id, pos, valid),
+        num_tokens=num_tokens,
+        rank=rank,
+        block_size=block_size,
+        pages_per_seq=pages_per_seq,
+        dcp=dcp,
+        sm_scale=sm_scale,
+        scale_cache=scale_cache,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+    if return_selected:
+        return (*out, selected)
+    return out
+
+
+def msa_attend_selected_dcp(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    selected: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    sm_scale: float,
+    rank: int | jax.Array,
+    dcp: int,
+    scale_cache: jax.Array | None = None,
+    q_head_major: bool = False,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """`msa_attend_dcp` after the candidate merge: attend over the merged
+    ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
+    index reuse hands a Full layer's to the Shared layers after it)."""
+    num_tokens = q.shape[1 if q_head_major else 0]
+    rank = rank_array(rank)[0]
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    block_tables_2d = block_tables.reshape(max_num_seqs, -1)
+    pages_per_seq = block_tables_2d.shape[1]
+    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    return _attend_selected(
+        q,
+        kv_cache,
+        selected,
+        block_tables,
+        (seq_id, pos, valid),
+        num_tokens=num_tokens,
+        rank=rank,
+        block_size=block_size,
+        pages_per_seq=pages_per_seq,
+        dcp=dcp,
+        sm_scale=sm_scale,
+        scale_cache=scale_cache,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+
+
+def _attend_selected(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    selected: jax.Array,
+    block_tables: jax.Array,
+    tokens: tuple[jax.Array, jax.Array, jax.Array],
+    *,
+    num_tokens: int,
+    rank: jax.Array,
+    block_size: int,
+    pages_per_seq: int,
+    dcp: int,
+    sm_scale: float,
+    scale_cache: jax.Array | None,
+    q_head_major: bool,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """The attention of `msa_attend_dcp` over a merged selection."""
+    seq_id, pos, valid = tokens
+    num_heads = selected.shape[1]
+    own_block = pos // block_size
+    local_key = jnp.where(
+        valid & (own_block % dcp == rank),
+        seq_id * pages_per_seq + own_block // dcp,
+        -1,
+    )
+    # Page keys (seq * pages_per_seq + logical block) of the selected blocks
+    # this rank holds, as `msa.sparse_attention`; [T, G, topk].
+    mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
+    keys = jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
+    small = num_tokens <= DCP_SMALL_BATCH_TOKENS
+    decode_opt = {}
+    if small:
+        block_q = msa_attention.SMALL_BATCH_BLOCK_Q
+        decode_opt = (
+            msa_attention_lse.decode_opt()
+            if num_tokens >= _DECODE_OPT_MIN_TOKENS
+            else {}
+        )
+        pages_per_step = decode_opt.get(
+            "pages_per_step", decode_pages_per_step(num_tokens)
+        )
+    elif scale_cache is not None:
+        block_q = msa_attention.PREFILL_BLOCK_Q_4BIT
+        pages_per_step = msa_attention.PREFILL_PAGES_PER_STEP_4BIT
+    else:
+        block_q = msa_attention.PREFILL_BLOCK_Q
+        pages_per_step = msa_attention.PREFILL_PAGES_PER_STEP
+    common = dict(
+        sm_scale=sm_scale,
+        block_q=block_q,
+        pages_per_step=pages_per_step,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+    if small and decode_g24():
+        common["step_widths"] = decode_opt.get("step_widths", DECODE_STEP_WIDTHS)
+    elif small and "step_widths" in decode_opt:
+        common["step_widths"] = decode_opt["step_widths"]
+    if num_tokens >= _MIN_CANDIDATE_TOKENS:  # prefill-sized steps only
+        common["step_widths"] = msa_attention_lse.PREFILL_STEP_WIDTHS
+        common["row_split"] = msa_attention_lse.PREFILL_ROW_SPLIT
+        if msa_attention_lse.PREFILL_BLOCK_Q:
+            common["block_q"] = msa_attention_lse.PREFILL_BLOCK_Q
+        if msa_attention_lse.PREFILL_PAGES_PER_STEP:
+            common["pages_per_step"] = msa_attention_lse.PREFILL_PAGES_PER_STEP
+        if scale_cache is not None:
+            common["page_cache_slots"] = msa_attention_lse.PREFILL_PAGE_CACHE_SLOTS
+            common["page_cache_bf16"] = msa_attention_lse.PREFILL_PAGE_CACHE_BF16
+        elif _fp8_opt():
+            common["prefill_precision"] = _fp8_opt()
+    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
+    args = (local_key, pos % block_size + 1, table)
+    tiles = functools.partial(
+        _attend_tiles,
+        common=common,
+        num_heads=num_heads,
+        prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
+    )
+    threshold = msa_prefill_pairs.threshold()
+    if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
+        return tiles(q, kv_cache, keys, scale_cache, args)
+    msa_attention_lse._proof(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
+        "MSA prefill attention page-major in steps whose 16-token tiles hold "
+        f"more than {threshold}x the pages their tokens select",
+    )
+    pairs = functools.partial(
+        _attend_pairs,
+        num_heads=num_heads,
+        sm_scale=sm_scale,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+    # Page-major attention costs per selected pair, the tiles per page of
+    # each tile's union: steps whose tokens share most pages keep the tiles.
+    return jax.lax.cond(
+        msa_attention_lse.union_inflation(
+            keys, msa_prefill_pairs.PAIR_BLOCK, threshold
+        ),
+        lambda ops: pairs(*ops),
+        lambda ops: tiles(*ops),
+        (q, kv_cache, keys, scale_cache, args),
+    )
+
+
+def _attend_pairs(
+    q,
+    kv_cache,
+    keys,
+    scale_cache,
+    args,
+    *,
+    num_heads,
+    sm_scale,
+    q_head_major,
+    interpret,
+):
+    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
+    q_per_head = q.shape[0 if q_head_major else 1] // num_heads
+    outs = []
+    for h in range(num_heads):  # KV head h owns query heads [h * Hg, (h + 1) * Hg)
+        heads = slice(h * q_per_head, (h + 1) * q_per_head)
+        outs.append(
+            msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+                q[heads] if q_head_major else q[:, heads],
+                kv_cache,
+                keys[:, h],
+                *args,
+                sm_scale=sm_scale,
+                scale_cache=scale_cache,
+                head=h,
+                k_scale_row=2 * h,
+                v_scale_row=2 * h + 1,
+                q_head_major=q_head_major,
+                interpret=interpret,
+            )
+        )
+    if num_heads == 1:
+        return outs[0]
+    return tuple(jnp.concatenate(x, axis=0) for x in zip(*outs))
+
+
+def _attend_tiles(q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill):
+    """`_attend_selected` by query tiles over their pages' unions
+    (`msa_attention_lse`)."""
+    tiers = (
+        msa_attention_lse.adaptive_tiers()
+        if scale_cache is not None and prefill and common.get("page_cache_slots")
+        else []
+    )
+    if tiers:
+        # Several kernel configurations in the program; each call runs one,
+        # by how wide its selections are (the others' outputs are not
+        # computed).
+        msa_attention_lse._proof(
+            msa_attention_lse.ADAPTIVE_ENV,
+            "MSA prefill tiles per call: "
+            + "; ".join(
+                f"> {threshold} pages per "
+                + (
+                    f"{common['block_q']}-token tile"
+                    if stat == "mean"
+                    else f"widest sampled {common['block_q']}-token tile"
+                )
+                + f" -> block_q {kw['block_q']}, "
+                f"tile pages {kw['page_cache_tile_pages']}"
+                + (
+                    f", pages per step {kw['pages_per_step']}"
+                    if "pages_per_step" in kw
+                    else ""
+                )
+                + (f", widths {kw['step_widths']}" if "step_widths" in kw else "")
+                for threshold, kw, stat in tiers
+            ),
+        )
+
+        def attend(kw):
+            def run(operands):
+                q_, kv_, keys_, sc_, *args_ = operands
+                if num_heads == 1:
+                    return msa_attention_lse.msa_sparse_attention_lse(
+                        q_,
+                        kv_,
+                        keys_[:, 0],
+                        *args_,
+                        head=0,
+                        head_major=True,
+                        **kw,
+                        **msa._fp4_attention_kwargs(sc_),
+                    )
+                return msa_attention_lse.msa_sparse_attention_lse_heads(
+                    q_, kv_, keys_, *args_, head_major=True, **kw, scale_cache=sc_
+                )
+
+            return run
+
+        operands = (q, kv_cache, keys, scale_cache, *args)
+        if len(tiers) == 1 and tiers[0][2] == "mean":
+            threshold, wide_kw, _ = tiers[0]
+            return jax.lax.cond(
+                msa_attention_lse.wide_selection(keys, common["block_q"], threshold),
+                attend(dict(common, **wide_kw)),
+                attend(common),
+                operands,
+            )
+
+        # More tiers: nested two-branch conds, the last tier outermost. A
+        # lax.switch over three or more kernels makes the served compiler
+        # inline the attention code into every layer instead of sharing it
+        # (prefill programs 4-7x more bundles, wide prefill steps ~10%
+        # slower); two-branch conds keep it shared.
+        def nest(i):
+            if i == 0:
+                return lambda tier_ops: attend(common)(tier_ops[1])
+            kw = tiers[i - 1][1]
+            return lambda tier_ops: jax.lax.cond(
+                tier_ops[0] >= i,
+                lambda o: attend(dict(common, **kw))(o[1]),
+                nest(i - 1),
+                tier_ops,
+            )
+
+        index = msa_attention_lse.adaptive_tier(keys, common["block_q"], tiers)
+        return nest(len(tiers))((index, operands))
+    if scale_cache is not None:
+        if num_heads == 1:
+            return msa_attention_lse.msa_sparse_attention_lse(
+                q,
+                kv_cache,
+                keys[:, 0],
+                *args,
+                head=0,
+                head_major=True,
+                **common,
+                **msa._fp4_attention_kwargs(scale_cache),
+            )
+        # KV head h's K / V scales are scale-page rows 2h / 2h + 1.
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache
+        )
+    if num_heads == 1:
+        return msa_attention_lse.msa_sparse_attention_lse(
+            q, kv_cache, keys[:, 0], *args, head=0, head_major=True, **common
+        )
+    # One kernel for all the group's KV heads (the head is a kernel input).
+    return msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv_cache, keys, *args, head_major=True, **common
+    )
+
+
+_PARTIALS_BLOCK_TOKENS = 256
+
+
+def _merge_partials_kernel(lse_ref, parts_ref, *rest, rotated):
+    """One token block of `merge_partials`: ``lse_ref [dcp, Bt, Hl]``,
+    ``parts_ref [dcp, Hl, Bt, D]``, (``hadamard [D, D]``), ``o_ref [Bt,
+    Hl * D]``."""
+    o_ref = rest[-1]
+    dcp, num_heads, _, head_dim = parts_ref.shape
+    lse = lse_ref[...]
+    # torch.logsumexp over the ranks; a token no rank attended (every lse
+    # -inf) gets NaN weights, which the where below turns into zeros.
+    peak = jnp.max(lse, axis=0)
+    peak = jnp.where(jnp.isinf(peak), 0.0, peak)
+    total = peak + jnp.log(jnp.sum(jnp.exp(lse - peak[None]), axis=0))
+    weight = jnp.exp(lse - total[None])
+    weight = jnp.where(weight > 0, weight, 0.0)  # NaN (no rank attended) -> 0
+    for h in range(num_heads):
+        merged = None
+        for r in range(dcp):
+            w = jnp.broadcast_to(weight[r, :, h : h + 1], parts_ref.shape[2:])
+            # A plain product: a rank that attended nothing for a token has
+            # a zero partial (`msa_sparse_attention_lse`), never NaN, so no
+            # select guards it (a compare and a select per element, ~20% of
+            # the kernel's bundles).
+            term = parts_ref[r, h].astype(jnp.float32) * w
+            merged = term if merged is None else merged + term
+        merged = merged.astype(o_ref.dtype)
+        if rotated:
+            merged = jnp.dot(merged, rest[0][...], preferred_element_type=jnp.float32)
+            merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
+        o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
+
+
+@functools.partial(jax.jit, static_argnames=("block_tokens", "interpret"))
+def merge_partials(
+    parts: jax.Array,
+    lse: jax.Array,
+    hadamard: jax.Array | None = None,
+    *,
+    block_tokens: int = _PARTIALS_BLOCK_TOKENS,
+    interpret: bool = False,
+) -> jax.Array:
+    """The log-sum-exp merge of every DCP rank's partial attention output of
+    this rank's heads, token-major: ``parts [dcp, Hl, T, D]`` (rank ``r``'s
+    head-major partial), ``lse [dcp, T, Hl]`` f32 -> ``[T, Hl * D]``.
+
+    Weights and sum in f32, rounded once; a rank's partial of a token it
+    attended nothing for must be zero (as `msa_sparse_attention_lse` writes
+    it), not NaN. A 4-bit cache's partials (in the rotated basis) are
+    unrotated by its bf16 `hadamard` (``x @ H / D``, as
+    `ops.msa._rotate_heads`). One pass that writes the layout the output
+    projection reads: the reduce-scatter merge weighted the whole ``[dcp *
+    Hl, T, D]`` partial and XLA relaid it out for the token-major output
+    (~43 + 24 us per layer at 8K tokens, c4 twin j-db4e365d)."""
+    dcp, num_heads, num_tokens, head_dim = parts.shape
+    block_t = max(1, min(num_tokens, block_tokens))
+    rotated = hadamard is not None
+    return pl.pallas_call(
+        functools.partial(_merge_partials_kernel, rotated=rotated),
+        grid=(pl.cdiv(num_tokens, block_t),),
+        in_specs=[
+            pl.BlockSpec((dcp, block_t, num_heads), lambda i: (0, i, 0)),
+            pl.BlockSpec((dcp, num_heads, block_t, head_dim), lambda i: (0, 0, i, 0)),
+            *(
+                [pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0))]
+                if rotated
+                else []
+            ),
+        ],
+        out_specs=pl.BlockSpec((block_t, num_heads * head_dim), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), parts.dtype),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge_partials",
+    )(lse.astype(jnp.float32), parts, *([hadamard] if rotated else []))
+
+
+def gather_by_permute(x: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax.Array:
+    """Every rank's `x` in rank order, ``[dcp, *x.shape]``, by ``dcp - 1``
+    collective permutes (rank ``r`` gets rank ``r + s``'s `x` from shift
+    ``s``). For decode-sized operands of a DCP pair (two cores of one
+    chip): each XLA all-gather there blocks the TensorCore for its latency
+    (3.2 us per layer at c4 b3, j-c71e5160). Across chips (DCP 8) the
+    permutes' starts cost more than the all-gather (c64 twin j-f92f5540)."""
+    out = jnp.zeros((dcp, *x.shape), x.dtype)
+    out = jax.lax.dynamic_update_index_in_dim(out, x, rank, 0)
+    for shift in range(1, dcp):
+        perm = [(src, (src - shift) % dcp) for src in range(dcp)]
+        received = jax.lax.ppermute(x, axis, perm)
+        out = jax.lax.dynamic_update_index_in_dim(
+            out, received, (rank + shift) % dcp, 0
+        )
+    return out
+
+
+def all_to_all_by_permute(
+    x: jax.Array, rank: jax.Array, axis: str, dcp: int
+) -> jax.Array:
+    """`jax.lax.all_to_all` of ``x [dcp, ...]`` along its leading axis (block
+    ``d`` goes to rank ``d``; block ``s`` of the result came from rank
+    ``s``), by `gather_by_permute`'s permutes. For decode-sized blocks: each
+    XLA all-to-all costs its latency on the TensorCore (~1.3 us per layer at
+    c4 decode, j-c71e5160)."""
+    out = jnp.zeros_like(x)
+    own = jax.lax.dynamic_index_in_dim(x, rank, 0, False)
+    out = jax.lax.dynamic_update_index_in_dim(out, own, rank, 0)
+    for shift in range(1, dcp):
+        perm = [(src, (src - shift) % dcp) for src in range(dcp)]
+        send = jax.lax.dynamic_index_in_dim(x, (rank - shift) % dcp, 0, False)
+        received = jax.lax.ppermute(send, axis, perm)
+        out = jax.lax.dynamic_update_index_in_dim(
+            out, received, (rank + shift) % dcp, 0
+        )
+    return out
+
+
+def _exchange_partials(
+    parts: jax.Array, lses: jax.Array, rank: jax.Array, axis: str, dcp: int
+) -> tuple[jax.Array, jax.Array]:
+    """`all_to_all_by_permute` of ``parts [dcp, Hl, T, D]`` and ``lses [dcp,
+    T, Hl]`` f32 in one set of permutes: the LSEs' bits ride as one more uint16
+    head row (a permute copies bytes; every permute start costs ~1 us on the
+    TensorCore at decode, c4 twin j-6bbe97e2)."""
+    num_ranks, num_heads, num_tokens, head_dim = parts.shape
+    if parts.dtype.itemsize != 2 or 2 * num_heads > head_dim:
+        raise ValueError(
+            f"16-bit partials with 2 * heads <= head_dim, got {parts.dtype} "
+            f"{parts.shape}"
+        )
+    # As 16-bit integers: float copies may canonicalize NaN or flush
+    # subnormal bit patterns (the LSE halves are arbitrary bits).
+    words = jax.lax.bitcast_convert_type(parts, jnp.uint16)
+    if envs.TPU_MINIMAX_M3_DCP_LSE_PLANES:
+        init_logger(__name__).warning_once(
+            "TPU_MINIMAX_M3_DCP_LSE_PLANES=1 on: DCP partial LSEs exchanged as lane planes"
+        )
+        return _exchange_partials_planes(words, parts.dtype, lses, rank, axis, dcp)
+    bits = jax.lax.bitcast_convert_type(lses, jnp.uint16)  # [dcp, T, Hl, 2]
+    bits = bits.reshape(num_ranks, 1, num_tokens, 2 * num_heads)
+    bits = jnp.pad(bits, ((0, 0), (0, 0), (0, 0), (0, head_dim - 2 * num_heads)))
+    both = all_to_all_by_permute(
+        jnp.concatenate([words, bits], axis=1), rank, axis, dcp
+    )
+    bits = both[:, num_heads, :, : 2 * num_heads].reshape(
+        num_ranks, num_tokens, num_heads, 2
+    )
+    return (
+        jax.lax.bitcast_convert_type(both[:, :num_heads], parts.dtype),
+        jax.lax.bitcast_convert_type(bits, lses.dtype),
+    )
+
+
+def _exchange_partials_planes(
+    words: jax.Array, dtype, lses: jax.Array, rank: jax.Array, axis: str, dcp: int
+) -> tuple[jax.Array, jax.Array]:
+    """`_exchange_partials` (TPU_MINIMAX_M3_DCP_LSE_PLANES) with each LSE's
+    low and high 16 bits in two lane planes (lanes ``[0, Hl)`` and ``[Hl,
+    2 Hl)``) of the extra row, not interleaved: the receiver joins two
+    contiguous lane slices with a shift and an or, where the interleaved
+    pairs cost XLA a stride-2 lane slice (~5 us per layer at c48 T=96,
+    j-224a8aae). The same bits arrive."""
+    num_ranks, num_heads, num_tokens, head_dim = words.shape
+    u = jax.lax.bitcast_convert_type(lses, jnp.uint32)  # [dcp, T, Hl]
+    lo = (u & 0xFFFF).astype(jnp.uint16)
+    hi = (u >> 16).astype(jnp.uint16)
+    bits = jnp.concatenate([lo, hi], axis=-1)[:, None]  # [dcp, 1, T, 2 Hl]
+    bits = jnp.pad(bits, ((0, 0), (0, 0), (0, 0), (0, head_dim - 2 * num_heads)))
+    both = all_to_all_by_permute(
+        jnp.concatenate([words, bits], axis=1), rank, axis, dcp
+    )
+    row = both[:, num_heads]
+    lo = row[..., :num_heads].astype(jnp.uint32)
+    hi = row[..., num_heads : 2 * num_heads].astype(jnp.uint32)
+    return (
+        jax.lax.bitcast_convert_type(both[:, :num_heads], dtype),
+        jax.lax.bitcast_convert_type((hi << 16) | lo, lses.dtype),
+    )
+
+
+def _gather_heads(q: jax.Array, rank: jax.Array, axis: str, dcp: int) -> jax.Array:
+    """The group's head-major query heads ``[dcp * Hl, T, D]`` from this
+    rank's ``q [Hl, T, D]``. A pair swaps its halves by one collective
+    permute: XLA's all-gather of the 16 MB c4 / c16 queries took 158 us per
+    layer in the twin (j-094494a7), a permute plus the concatenation ~51 us
+    on the same core pair in a standalone bench (j-a7bf7869; all-gather ~90)."""
+    if dcp != 2:
+        return jax.lax.all_gather(q, axis, axis=0, tiled=True)
+    other = jax.lax.ppermute(q, axis, [(0, 1), (1, 0)])
+    # [q, other, q] from row `rank * Hl` is the pair's heads in rank order.
+    both = jnp.concatenate([q, other, q])
+    return jax.lax.dynamic_slice_in_dim(both, rank * q.shape[0], 2 * q.shape[0])
+
+
+# `attend_and_merge`'s `selection` (MSA index reuse, `index_reuse`):
+# "candidates" takes the local candidates (the default program), "return"
+# also returns the merged selection (a Full layer), "given" takes a merged
+# selection instead of candidates (a Shared layer).
+SELECTIONS = ("candidates", "return", "given")
+
+
+def attend_and_merge(
+    rank: jax.Array,
+    q: jax.Array,
+    kv_cache: jax.Array,
+    candidates: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    scale_cache: jax.Array | None = None,
+    hadamard: jax.Array | None = None,
+    *,
+    axis: str,
+    dcp: int,
+    sm_scale: float,
+    topk: int,
+    interpret: bool = False,
+    selection: str = "candidates",
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """The attention half of the DCP forward over one KV head, inside a
+    ``shard_map`` over `axis` (the DCP group): this rank's head-major query
+    heads ``q [Hl, T, D]`` (rotated for a 4-bit cache, then pass its
+    `scale_cache` and `hadamard`) and packed ``candidates [T, 2 * topk]`` ->
+    its heads' merged output ``[T, Hl * D]``.
+
+    The query heads and candidates are all-gathered, `msa_attend_dcp` runs
+    over the group's heads, and each rank's head block of the partial and
+    its LSEs go to their owner by all-to-all for `merge_partials`. As XLA
+    collectives in one program they move the head-major buffers as laid out;
+    torch's all-to-all of them cost ~890 us per layer at 8K tokens (c4 twin,
+    j-c60806bf).
+
+    MSA index reuse (`index_reuse`, `SELECTIONS`): with ``selection``
+    "return" this rank's copy of the merged selection ``[T, 1, topk]`` int32
+    follows the output (a Full layer); with "given", ``candidates`` is that
+    merged selection (the same on every rank) and is attended as it is (a
+    Shared layer: no candidate gather, no merge)."""
+    if selection not in SELECTIONS:
+        raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
+    num_heads, num_tokens, head_dim = q.shape
+    rank = rank_array(rank)[0]
+    q_all = _gather_heads(q, rank, axis, dcp)
+    # Decode-sized operands of a pair move by permutes (latency); a prefill
+    # step's partials by XLA's all-to-all, which writes them in place.
+    small = dcp == 2 and num_tokens <= DCP_SMALL_BATCH_TOKENS
+    selected = None
+    if selection == "given":
+        out, lse = msa_attend_selected_dcp(
+            q_all,
+            kv_cache,
+            candidates,
+            seq_lens,
+            block_tables,
+            cu_q_lens,
+            sm_scale=sm_scale,
+            rank=rank,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            q_head_major=True,
+            interpret=interpret,
+        )
+    else:
+        if small:
+            cand_all = gather_by_permute(candidates, rank, axis, dcp)
+        else:
+            cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+        out, lse, *rest = msa_attend_dcp(
+            q_all,
+            kv_cache,
+            cand_all,
+            seq_lens,
+            block_tables,
+            cu_q_lens,
+            sm_scale=sm_scale,
+            topk=topk,
+            rank=rank,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            q_head_major=True,
+            interpret=interpret,
+            return_selected=selection == "return",
+        )
+        if rest:
+            (selected,) = rest
+    # Block r of each result came from rank r: its partial of this rank's heads.
+    parts = out.reshape(dcp, num_heads, num_tokens, head_dim)
+    lses = lse.reshape(dcp, num_heads, num_tokens).transpose(0, 2, 1)
+    if small:
+        parts, lses = _exchange_partials(parts, lses, rank, axis, dcp)
+    else:
+        parts = jax.lax.all_to_all(parts, axis, 0, 0, tiled=True)
+        lses = jax.lax.all_to_all(lses, axis, 0, 0, tiled=True)
+    merged = merge_partials(parts, lses, hadamard, interpret=interpret)
+    if selected is not None:
+        return merged, selected
+    return merged
