@@ -24,6 +24,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_short_conv_op,
     inverse_rms,
 )
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 
 from .parallel import PLEParallel
 from .ple import PLEInputs, Qwen4ExpPLELayer, request_rows, token_requests
@@ -79,6 +80,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         # VLLM_TPU_PLE_SHARDED_PROJ: this TP rank's key | value projection columns.
         self._proj_columns: torch.Tensor | None
         self.register_buffer("_proj_columns", None, persistent=False)
+        self._proj_split = (0, 0)
 
     @property
     def storage(self) -> ResidentPLETable:
@@ -141,8 +143,9 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._finalized = True
 
     def _rank_columns(self, rank: int, size: int) -> torch.Tensor:
-        """TP rank ``rank``'s key and value projection rows as one weight, zero rows
-        appended to a multiple of 128 (the gathered block keeps its lane layout)."""
+        """TP rank ``rank``'s key and value projection columns as one ``[in, out]``
+        weight, zero columns appended to a multiple of 128 (the gathered block
+        keeps its lane layout). Sets ``_proj_split`` to the two column counts."""
         parts = []
         for proj in (self.key_proj, self.value_proj):
             weight = proj.weight.data
@@ -152,16 +155,20 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             )
             if scaled or weight.dtype not in floats:
                 raise ValueError("VLLM_TPU_PLE_SHARDED_PROJ needs unquantized weights")
-            if weight.shape[0] % size:
+            # vLLM's [out, in] until the TPU linear method flips it after loading.
+            if not getattr(proj, WEIGHT_FLIPPED_ATTR, False):
+                weight = weight.t()
+            if weight.shape[1] % size:
                 raise ValueError(
-                    f"VLLM_TPU_PLE_SHARDED_PROJ: {weight.shape[0]} projection rows "
+                    f"VLLM_TPU_PLE_SHARDED_PROJ: {weight.shape[1]} projection outputs "
                     f"do not split over {size} TP ranks"
                 )
-            cols = weight.shape[0] // size
-            parts.append(weight[rank * cols : (rank + 1) * cols])
-        rows = sum(p.shape[0] for p in parts)
-        parts.append(parts[0].new_zeros((-rows % 128, parts[0].shape[1])))
-        return torch.cat(parts).contiguous()
+            cols = weight.shape[1] // size
+            parts.append(weight[:, rank * cols : (rank + 1) * cols])
+        self._proj_split = (parts[0].shape[1], parts[1].shape[1])
+        width = sum(self._proj_split)
+        parts.append(parts[0].new_zeros((parts[0].shape[0], -width % 128)))
+        return torch.cat(parts, dim=1).contiguous()
 
     def _sharded_projections(
         self, embeddings: torch.Tensor
@@ -172,10 +179,8 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
 
         assert self._proj_columns is not None
         num_tokens = embeddings.shape[0]
-        size = self.parallel.tp_group.world_size
-        key_cols = self.key_proj.weight.shape[0] // size
-        value_cols = self.value_proj.weight.shape[0] // size
-        local = torch.nn.functional.linear(embeddings, self._proj_columns)
+        key_cols, value_cols = self._proj_split
+        local = torch.matmul(embeddings, self._proj_columns)
         gathered = tp_oneshot_all_gather_op.tp_oneshot_all_gather(local)
         key = gathered[..., :key_cols].transpose(0, 1).reshape(num_tokens, -1)
         value = gathered[..., key_cols : key_cols + value_cols]
