@@ -344,6 +344,9 @@ if TYPE_CHECKING:
     VLLM_TPU_STAGE_TIMING_OFF: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
+    VLLM_TPU_CPU_PIN_MIGRATE: bool = False
+    VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
+    VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
@@ -2134,10 +2137,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Disable runner stage timing completely (no TpuEvent.record() even with a
     # KV connector sink).
     "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
-    # Worker CPU pinning mode ("off", "numa", or "slice") + reserve cores + probe.
+    # Worker CPU pinning mode ("off", "numa", "slice", or "core") + reserve cores
+    # + skip CPUs + NUMA page migration + IRQ dump + probe.
     "VLLM_TPU_CPU_PIN": lambda: os.getenv("VLLM_TPU_CPU_PIN", "off").strip().lower()
     or "off",
     "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
+    # Move each pinned worker's private pages to its chip's NUMA node
+    # (migrate_pages) and prefer that node for the step thread's new
+    # allocations (worker/cpu_pinning.py, default off).
+    "VLLM_TPU_CPU_PIN_MIGRATE": env_bool("VLLM_TPU_CPU_PIN_MIGRATE", default=False),
+    # CPU list (e.g. "0", "0-23") whose physical cores are omitted from worker
+    # slices and the engine reserve while keeping each slice's size.
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS": lambda: os.getenv(
+        "VLLM_TPU_CPU_PIN_SKIP_CPUS", ""
+    ),
+    # Rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64) every N s
+    # (0 = off). Read-only, log-only.
+    "VLLM_TPU_CPU_IRQ_DUMP_S": lambda: max(
+        0.0, float(os.getenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0") or 0)
+    ),
     "VLLM_TPU_CPU_PROBE_S": lambda: max(
         0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
     ),
