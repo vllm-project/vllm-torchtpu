@@ -316,4 +316,12 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     `register_compile_cache_key` passes its `env_factors`; the plan is
     already bound to it.
     """
-    return {"model_plan": bound_plan(), "model_plan_features": features()}
+    factors: dict[str, Any] = {
+        "model_plan": bound_plan(),
+        "model_plan_features": features(),
+    }
+    from . import envs
+
+    if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
+        factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
+    return factors
