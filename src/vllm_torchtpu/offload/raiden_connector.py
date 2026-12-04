@@ -214,6 +214,12 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     staging_urgent_packs: dict[int, tuple[list[int], list[int]]] = field(
         default_factory=dict
     )
+    # VLLM_TPU_OFFLOAD_FP4 (offload/fp4.py): (pool block, staging slot) to quantize and
+    # (staging slot, pool block) to dequantize at start_load_kv, before the forward;
+    # every worker acknowledges fp4_token once both have retired.
+    fp4_quant: list[tuple[int, int]] = field(default_factory=list)
+    fp4_dequant: list[tuple[int, int]] = field(default_factory=list)
+    fp4_token: int = -1
 
 
 @dataclass
@@ -224,6 +230,8 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
     fenced_jobs: dict[int, int] = field(default_factory=dict)
     # Staged offload: per-rank acks of retired unpacks, by part id.
     unpacked_jobs: dict[int, int] = field(default_factory=dict)
+    # VLLM_TPU_OFFLOAD_FP4: fp4_token -> ranks whose transcode for it has retired.
+    fp4_done: dict[int, int] = field(default_factory=dict)
 
     def aggregate(self, other):
         assert isinstance(other, RaidenOffloadingWorkerMetadata)
@@ -236,6 +244,9 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         merged_unpacked = dict(self.unpacked_jobs)
         for job_id, v in other.unpacked_jobs.items():
             merged_unpacked[job_id] = merged_unpacked.get(job_id, 0) + v
+        merged_fp4 = dict(self.fp4_done)
+        for token, v in other.fp4_done.items():
+            merged_fp4[token] = merged_fp4.get(token, 0) + v
         # completed_jobs and transfer_stats are inherited from vLLM base dataclass.
         return RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
@@ -244,6 +255,7 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             fenced_jobs=merged_fenced,
             unpacked_jobs=merged_unpacked,
+            fp4_done=merged_fp4,
         )
 
 
@@ -301,6 +313,95 @@ def _planned_region_storages(
         for group in kv_cache_config.kv_cache_groups
     ]
     return {r: by_region[r] for r in sorted(by_region)}, group_regions
+
+
+def _region_tensor(kv_caches, storage) -> torch.Tensor:
+    """The model's own typed tensor spanning the whole of ``storage`` (the raw region
+    tensor the cache kernels write in place), not a view of another dtype."""
+    for layer_kv_cache in kv_caches.values():
+        tensors = (
+            [layer_kv_cache]
+            if isinstance(layer_kv_cache, torch.Tensor)
+            else layer_kv_cache
+        )
+        for t in tensors:
+            if (
+                t.untyped_storage().data_ptr() == storage.data_ptr()
+                and t.storage_offset() == 0
+                and t.numel() * t.element_size() == storage.nbytes()
+                and t.is_contiguous()
+            ):
+                return t
+    raise ValueError(
+        "VLLM_TPU_OFFLOAD_FP4: no layer tensor spans a whole main-KV region storage"
+    )
+
+
+def _build_fp4_transcoder(
+    kv_cache_config, kv_caches, pool_storages, group_regions, num_blocks, kind="main"
+):
+    """VLLM_TPU_OFFLOAD_FP4: this worker's regions of the groups the plan calls
+    ``kind`` (``main``; ``gdn`` with VLLM_TPU_OFFLOAD_FP4_GDN) as the model's typed
+    region tensors, with one staging buffer each; registered for
+    raiden_store._tier_worker."""
+    from vllm_torchtpu.offload import fp4
+    from vllm_torchtpu.offload.model_hooks import get_default_offload_hooks
+
+    hooks = get_default_offload_hooks()
+    if hooks is None:
+        raise ValueError("VLLM_TPU_OFFLOAD_FP4: no model offload hooks registered")
+    tier_group_kind = hooks.tier_group_kind
+
+    regions: set[int] = set()
+    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+        names = list(group.layer_names)
+        if not names:
+            continue  # a group with no layers on this pipeline stage
+        if tier_group_kind(group.kv_cache_spec, names) == kind:
+            regions.update(group_regions[gid])
+            if kind == "gdn":
+                # The GDN transform reads every row as FP32 words
+                # (fp4.quantize_gdn_pages).
+                gdn_conv_dtype = hooks.gdn_conv_state_dtype
+
+                dtypes = tuple(getattr(group.kv_cache_spec, "dtypes", ()))
+                if (
+                    gdn_conv_dtype != torch.float32
+                    or len(dtypes) < 2
+                    or dtypes[1] != torch.float32
+                ):
+                    raise ValueError(
+                        "VLLM_TPU_OFFLOAD_FP4_GDN needs FP32 GDN state (conv "
+                        f"{gdn_conv_dtype}, spec dtypes {dtypes})"
+                    )
+    pools: dict[int, torch.Tensor] = {}
+    page = None
+    for r in sorted(regions):
+        storage, _ = pool_storages[r]
+        page = storage.nbytes() // num_blocks
+        fp4.page_rows(page)  # validates the page geometry
+        pools[r] = _region_tensor(kv_caches, storage)
+    if page is None:
+        page = kv_cache_config.kv_cache_groups[0].kv_cache_spec.page_size_bytes
+    first, slots = fp4.configured_slot_layout()[kind]
+    t = fp4.Fp4Transcoder(pools, page, slots, kind=kind, offset=first)
+    fp4.set_transcoder(t, kind)
+    logger.info(
+        "offload fp4 %s: regions %s, %d staging slots each (ids %d..%d, %.2f GB), FP4 "
+        "page %d B of a %d B page, pools %s",
+        kind,
+        sorted(regions),
+        t.slots,
+        first,
+        first + t.slots - 1,
+        t.staging_bytes / 1e9,
+        t.row_bytes,
+        page,
+        {r: f"{tuple(p.shape)} {p.dtype}" for r, p in pools.items()},
+    )
+    return t
+
+
 def divergent_hits_restore_state(
     kv_cache_config: KVCacheConfig, offloaded_group_ids: Iterable[int]
 ) -> bool:
@@ -670,6 +771,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 "enabled (VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED=1, victim=%s)",
                 bool(self.__dict__.get("_victim", False)),
             )
+        # VLLM_TPU_OFFLOAD_FP4 (offload/fp4.py): per step a token; the step's victim
+        # main-class stores (saved once every worker acknowledged their quantize) and
+        # the slots its dequantizes free.
+        self._fp4 = bool(tpu_envs.VLLM_TPU_OFFLOAD_FP4) and isinstance(
+            self.manager, TieredOffloadingManager
+        )
+        self._fp4_token = 0
+        self._fp4_pending: dict[int, dict] = {}
+        self._fp4_victim_jobs: set[int] = set()
+        self._fp4_step_quant: list[tuple[int, int]] = []
+        self._fp4_step_victims: list[tuple[int, list[OffloadKey], list[int]]] = []
+        # Pool blocks with a quantize not yet acknowledged by every worker. A load
+        # into one of them waits (the load's DMA is not ordered with the stream and
+        # would land before the quantize reads the victim's main KV; the classes
+        # share pool regions).
+        self._fp4_busy: Counter[int] = Counter()
+        self._fp4_deferred_loads: list[tuple] = []
         self._lru_refresh_on_finish = self._host_store.lru_refresh >= 2
         if self._host_store.lru_refresh:
             logger.info(
@@ -786,6 +904,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         manager = self.__dict__.get("_raiden_manager")
         if isinstance(manager, TieredOffloadingManager):
             line += " " + manager.telemetry_line()
+            if manager.fp4_class is not None:
+                counts = " ".join(f"{k}={v}" for k, v in manager.fp4_counts.items())
+                free = " ".join(
+                    f"free_slots{'' if k == 'main' else '_' + k}={v}"
+                    for k, v in manager.fp4_free_by_kind().items()
+                )
+                line += (
+                    f" fp4[{counts} {free} "
+                    f"pending_tokens={len(self.__dict__.get('_fp4_pending', {}))}]"
+                )
         if self.__dict__.get("_excl", False) and manager is not None:
             stats = manager.excl_stats()
             if isinstance(stats, dict):
@@ -898,6 +1026,36 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tel["victim_resident"] = (
                 tel.get("victim_resident", 0) + len(keep) - len(keys)
             )
+            if keys and self.__dict__.get("_fp4", False):
+                # The FP4 classes go through staging: quantized by the workers at
+                # this step's start_load_kv (before the new owners' forward), saved
+                # from the slots once acknowledged; no drain for them. One job a
+                # kind (main; gdn with VLLM_TPU_OFFLOAD_FP4_GDN), each with its own
+                # slot pool.
+                assert isinstance(manager, TieredOffloadingManager)
+                by_kind: dict[str, list[OffloadKey]] = {}
+                rest = []
+                for k in keys:
+                    kind = manager.fp4_kind_of(k)
+                    if kind is None:
+                        rest.append(k)
+                    else:
+                        by_kind.setdefault(kind, []).append(k)
+                keys = rest
+                for kind, ks4 in by_kind.items():
+                    sfx = "" if kind == "main" else f"_{kind}"
+                    job4 = self._generate_job_id()
+                    blocks4 = [source[k] for k in ks4]
+                    slots = manager.fp4_bind_store(job4, ks4)
+                    if slots is None:
+                        manager.on_store_job_cancelled(ks4)
+                        name = "fp4_victim_no_slot" + sfx
+                        tel[name] = tel.get(name, 0) + len(ks4)
+                    else:
+                        self._fp4_step_quant.extend(zip(blocks4, slots))
+                        self._fp4_step_victims.append((job4, ks4, blocks4))
+                        name = "fp4_victim_keys" + sfx
+                        tel[name] = tel.get(name, 0) + len(ks4)
             if keys:
                 job_id = self._generate_job_id()
                 t0 = time.perf_counter()
@@ -1103,6 +1261,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             meta = write_back.build(scheduler_output, super().build_connector_meta)
             urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
+        fp4 = self.__dict__.get("_fp4", False)
+        if fp4:
+            self._fp4_step_quant = []
+            self._fp4_step_victims = []
         if self.__dict__.get("_victim", False):
             # Before anything else ships: this step's allocations may reuse
             # the victims' blocks.
@@ -1151,6 +1313,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         failed_load_req_ids: set[str] = set()
         drained: list = []
 
+        step_quant_blocks = {b for b, _ in self._fp4_step_quant} if fp4 else set()
+
         def submit_loads() -> None:
             # Submit load jobs immediately: destination HBM blocks are freshly
             # allocated and safe to write into.
@@ -1163,6 +1327,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     len(device_block_ids),
                     len(src_spec.keys),
                 )
+                if fp4 and (
+                    any(
+                        b in self._fp4_busy or b in step_quant_blocks
+                        for b in device_block_ids
+                    )
+                    # Earlier waiters go first (FIFO), so a big load is not starved.
+                    or self._fp4_deferred_loads
+                    or not self._fp4_slots_fit(src_spec.keys)
+                ):
+                    self._fp4_deferred_loads.append(
+                        (
+                            job_id,
+                            src_spec.keys,
+                            device_block_ids,
+                            job.req_id,
+                            src_spec.pinned,
+                        )
+                    )
+                    self.telemetry["fp4_loads_deferred"] = (
+                        self.telemetry.get("fp4_loads_deferred", 0) + 1
+                    )
+                    continue
                 manager.submit_load_job(
                     job_id,
                     src_spec.keys,
@@ -1207,6 +1393,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                         "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
                     )
 
+        if fp4:
+            # Loads parked for staging slots: slots freed since the last step (store
+            # saves that finished) take them before this step's new loads.
+            self._submit_fp4_deferred_loads()
         if self.__dict__.get("_fatal_drain", False):
             # Tier classes: a launched store whose source block this step
             # reallocates finishes before any load is submitted, so a load
@@ -1219,6 +1409,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
         # Collect completed/drained jobs for the worker echo channel.
         for finished_job in [*late_drained, *drained, *manager.poll_finished_jobs()]:
+            if finished_job.op == AdmissionOp.STORE and (
+                finished_job.job_id in self.__dict__.get("_fp4_victim_jobs", ())
+            ):
+                # An FP4 victim save: the scheduler's base knows no such job.
+                self._fp4_victim_jobs.discard(finished_job.job_id)
+                name = (
+                    "fp4_victim_saved"
+                    if finished_job.success
+                    else "fp4_victim_save_failed"
+                )
+                self.telemetry[name] = self.telemetry.get(name, 0) + 1
+                continue
             if finished_job.op == AdmissionOp.STORE:
                 finished_store_ids.append(finished_job.job_id)
             else:
@@ -1226,6 +1428,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 finished_loads[finished_job.job_id] = finished_job.req_id
                 if not finished_job.success:
                     failed_load_req_ids.add(finished_job.req_id)
+
+        fp4_quant: list[tuple[int, int]] = []
+        fp4_dequant: list[tuple[int, int]] = []
+        fp4_token = -1
+        if fp4:
+            assert isinstance(manager, TieredOffloadingManager)
+            fp4_dequant, release = manager.take_fp4_dequant()
+            fp4_quant = self._fp4_step_quant
+            if fp4_quant or fp4_dequant:
+                fp4_token = self._fp4_token
+                self._fp4_token += 1
+                self._fp4_pending[fp4_token] = {
+                    "victims": self._fp4_step_victims,
+                    "release": release,
+                    "blocks": [b for b, _ in fp4_quant],
+                    "acks": 0,
+                }
+                self._fp4_busy.update(b for b, _ in fp4_quant)
+            self._fp4_step_quant, self._fp4_step_victims = [], []
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -1237,7 +1458,59 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
+            fp4_quant=fp4_quant,
+            fp4_dequant=fp4_dequant,
+            fp4_token=fp4_token,
         )
+
+    def _fp4_slots_fit(self, keys) -> bool:
+        """Whether a load's FP4 keys find staging slots now, in every FP4 kind's pool
+        (main, gdn). A load needing more slots of a kind than its pool holds is let
+        through (it fails, as before) rather than waiting forever."""
+        manager = self._raiden_manager
+        kinds = getattr(manager, "fp4_kinds", None)
+        if not kinds:
+            return True
+        assert isinstance(manager, TieredOffloadingManager)
+        need: dict[str, int] = {}
+        for k in keys:
+            kind = kinds.get(manager.class_of(k))
+            if kind is not None:
+                need[kind] = need.get(kind, 0) + 1
+        if not need:
+            return True
+        free = manager.fp4_free_by_kind()
+        pools = getattr(manager, "_fp4_pools", {})
+        for kind, n in need.items():
+            total = getattr(pools.get(kind), "total", None)
+            if n > free.get(kind, 0) and not (total is not None and n > total):
+                return False
+        return True
+
+    def _submit_fp4_deferred_loads(self) -> None:
+        """Submits, in arrival order, the loads that waited for a quantize of one of
+        their blocks or for staging slots. Stops at the first load whose slots do not
+        fit yet (FIFO), so a big load is not starved by later small ones."""
+        deferred = self.__dict__.get("_fp4_deferred_loads")
+        if not deferred:
+            return
+        keep = []
+        blocked = False
+        for job_id, keys, block_ids, req_id, pinned in deferred:
+            if blocked or any(b in self._fp4_busy for b in block_ids):
+                keep.append((job_id, keys, block_ids, req_id, pinned))
+                continue
+            if not self._fp4_slots_fit(keys):
+                blocked = True
+                keep.append((job_id, keys, block_ids, req_id, pinned))
+                self.telemetry["fp4_loads_slot_wait"] = (
+                    self.telemetry.get("fp4_loads_slot_wait", 0) + 1
+                )
+                continue
+            self._raiden_manager.submit_load_job(
+                job_id, keys, block_ids, req_id, pinned=pinned
+            )
+        self._fp4_deferred_loads = keep
 
     def request_finished(self, request: Request, *args, **kwargs):
         tracker = self.__dict__.get("_superseded_tracker")
@@ -1449,6 +1722,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fp4_done:
+            assert isinstance(self._raiden_manager, TieredOffloadingManager)
+            for token, count in meta.fp4_done.items():
+                pending = self._fp4_pending.get(token)
+                if pending is None:
+                    continue
+                pending["acks"] += count
+                assert pending["acks"] <= self.config.num_workers
+                if pending["acks"] == self.config.num_workers:
+                    del self._fp4_pending[token]
+                    for job4, keys4, blocks4 in pending["victims"]:
+                        self._fp4_victim_jobs.add(job4)
+                        self._raiden_manager.submit_store_job(job4, keys4, blocks4)
+                    self._raiden_manager.fp4_give(pending["release"])
+                    self._fp4_busy.subtract(pending["blocks"])
+                    self._fp4_busy += Counter()  # drops the zero counts
+            self._submit_fp4_deferred_loads()
         if self._staged is not None and isinstance(
             meta, RaidenOffloadingWorkerMetadata
         ):
@@ -1497,6 +1787,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         KV cache does not use; these pages are opaque bytes to this connector.
         """
         return None
+
+    @classmethod
+    def estimate_hbm_reserve_bytes(cls, vllm_config: VllmConfig) -> int:
+        if not tpu_envs.VLLM_TPU_OFFLOAD_FP4:
+            return 0
+        from vllm_torchtpu.offload import fp4
+
+        return fp4.estimate_staging_hbm_bytes(vllm_config)
 
     @property
     def prefer_cross_layer_blocks(self) -> bool:
@@ -1800,9 +2098,30 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             )
         ]
 
+        fp4_ts = []
+        if tpu_envs.VLLM_TPU_OFFLOAD_FP4:
+            # Before the class workers register: the FP4 classes register the
+            # transcoders' staging buffers (raiden_store._tier_worker).
+            assert group_regions is not None, (
+                "VLLM_TPU_OFFLOAD_FP4 needs the tier classes"
+            )
+            kinds = ["main"] + (["gdn"] if tpu_envs.VLLM_TPU_OFFLOAD_FP4_GDN else [])
+            fp4_ts = [
+                _build_fp4_transcoder(
+                    kv_cache_config,
+                    kv_caches,
+                    pool_storages,
+                    group_regions,
+                    num_blocks,
+                    kind=kind,
+                )
+                for kind in kinds
+            ]
         self.connector_worker._init_worker(
             CanonicalKVCaches(tensors=pool_tensors, group_data_refs=group_data_refs)
         )
+        for fp4_t in fp4_ts:
+            fp4_t.warmup_and_selftest()
 
     def _init_staging(
         self, pools: list[torch.Tensor], num_blocks: int
@@ -1914,6 +2233,38 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 rows.extend(part_rows)
             self._staging.pack(blocks, rows)
             _enqueue_pool_writes([self._staging.tensor])
+        self._run_fp4()
+
+    def _run_fp4(self) -> None:
+        """VLLM_TPU_OFFLOAD_FP4: this step's quantizes (victim blocks -> staging slots)
+        then dequantizes (finished loads' slots -> their pool blocks), ahead of the
+        forward on the same stream, then an event for the acknowledgement. Quantizing
+        first keeps a victim's bytes even when a load of this step reuses its block."""
+        meta = self._get_connector_metadata()
+        if (
+            not isinstance(meta, RaidenOffloadingConnectorMetadata)
+            or meta.fp4_token < 0
+        ):
+            return
+        from vllm_torchtpu.offload.fp4 import dequantize_all, quantize_all, transcoders
+
+        # Pairs carry global slot ids: each kind's transcoder takes its own.
+        quantize_all(meta.fp4_quant)
+        dequantize_all(meta.fp4_dequant)
+        # Dispatch deferred writes before recording the fence event: staging buffers
+        # are never read by the forward pass, so an undispatched quantize write would
+        # let fp4_done acknowledge before the staging DMA source is populated.
+        to_sync: list[torch.Tensor] = []
+        for t in transcoders():
+            if any(t.owns(slot) for _, slot in meta.fp4_quant):
+                to_sync.extend(t.staging.values())
+            if any(t.owns(slot) for slot, _ in meta.fp4_dequant):
+                to_sync.extend(t.pools.values())
+        if to_sync:
+            _enqueue_pool_writes(to_sync)
+        self.__dict__.setdefault("_fp4_pending", []).append(
+            (meta.fp4_token, _record_fence_event())
+        )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         # Load failures only travel in get_transfer_results().failed_recving.
@@ -1996,6 +2347,17 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                     still_pending.append((job_ids, event))
             self._pending_fences = still_pending
 
+        fp4_pending = self.__dict__.get("_fp4_pending")
+        if fp4_pending:
+            keep = []
+            done = self.__dict__.setdefault("_fp4_done", {})
+            for token, event in fp4_pending:
+                if _event_is_retired(event):
+                    done[token] = 1
+                else:
+                    keep.append((token, event))
+            self._fp4_pending = keep
+
         finished_recving: set[str] = set()
         for job_id in meta.finished_store_job_ids:
             self._completed_jobs[job_id] = 1
@@ -2012,8 +2374,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         unpacked_jobs = self._unpacked_jobs
-        if not (self._fenced_jobs or self._completed_jobs or unpacked_jobs):
+        fp4_done = self.__dict__.get("_fp4_done") or {}
+        if not (self._fenced_jobs or self._completed_jobs or unpacked_jobs or fp4_done):
             return None
+        self.__dict__["_fp4_done"] = {}
         # completed_jobs is inherited from vLLM base dataclass.
         meta = RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
@@ -2021,6 +2385,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             fenced_jobs=self._fenced_jobs,
             # pyrefly: ignore[bad-argument-type]  # a dict once staging is on
             unpacked_jobs=unpacked_jobs,
+            fp4_done=fp4_done,
         )
         self._completed_jobs = {}
         self._fenced_jobs = {}
