@@ -254,6 +254,7 @@ class TestBootstrapUnits(unittest.TestCase):
         had_bp = "bootstrap" in sys.modules
         had_cap = "cap_pr_tpu_concurrency" in sys.modules
         had_gens = "tpu_generations" in sys.modules
+        had_select = "select_pr_tests" in sys.modules
         with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
             cls.bp = importlib.import_module("bootstrap")
         cls.pinned = cls.bp.parse_pinned_vllm_commit(
@@ -267,6 +268,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 sys.modules.pop("cap_pr_tpu_concurrency", None)
             if not had_gens:
                 sys.modules.pop("tpu_generations", None)
+            if not had_select:
+                sys.modules.pop("select_pr_tests", None)
 
         cls.addClassCleanup(_cleanup_modules)
 
@@ -310,8 +313,17 @@ class TestBootstrapUnits(unittest.TestCase):
         return rec
 
     def _run_next_stage(
-        self, prev: _RunRecorder, *, expected_key: str = "upload_stage_1"
+        self,
+        prev: _RunRecorder,
+        *,
+        expected_key: str = "upload_stage_1",
+        inherited_env: Mapping[str, str] | None = None,
     ) -> _RunRecorder:
+        """Run the next stage's uploader as Buildkite would.
+
+        `inherited_env` is what the uploader job gets from the build or
+        pipeline env; the step's own env is applied over it.
+        """
         bp = self.bp
         self.assertEqual(prev.uploads[0][0], "upload_stages")
         uploader = json.loads(prev.uploads[0][1])
@@ -344,7 +356,11 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertEqual(
                 bp.upload_stages(
                     stages,
-                    {**step["env"], "BUILDKITE_STEP_KEY": step["key"]},
+                    {
+                        **(inherited_env or {}),
+                        **step["env"],
+                        "BUILDKITE_STEP_KEY": step["key"],
+                    },
                     repo_root=_REPO_ROOT,
                 ),
                 0,
@@ -2365,8 +2381,17 @@ class TestBootstrapUnits(unittest.TestCase):
             ("info", "diff-aware"), [(a[0], a[1]) for a in shadow.annotations]
         )
         uploader = json.loads(shadow.uploads[0][1])["steps"][1]
-        self.assertNotIn("CI_DIFF_AWARE_SKIP", uploader["env"])
+        self.assertEqual(uploader["env"]["CI_DIFF_AWARE_SKIP"], "")
         self.assertEqual(skipped_keys(self._run_next_stage(shadow)), {})
+        # A CI_DIFF_AWARE_SKIP inherited from the build env does not reach
+        # the stage-2 uploads: the step's empty value replaces it.
+        inherited = self._run_next_stage(
+            shadow,
+            inherited_env={"CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}'},
+        )
+        self.assertEqual(skipped_keys(inherited), {})
+        for _, content, _ in inherited.uploads:
+            self.assertNotIn('"skip": "r"', content)
 
         # phase1: the other selectable steps are skipped in the stage-2
         # uploads, and the script's step runs.
@@ -2414,6 +2439,27 @@ class TestBootstrapUnits(unittest.TestCase):
             files=[script],
         )
         self.assertNotIn("diff-aware", dict(post_merge.meta))
+        # Merge-queue builds are the merge gate and never select, on main or a
+        # release branch.
+        for base in ("main", "releases/v0.32.0"):
+            mq = self._run_bootstrap(
+                {
+                    "BUILDKITE_BRANCH": f"gh-readonly-queue/{base}/pr-42-deadbeef",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": base,
+                    "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+                    "CI_DIFF_AWARE_MODE": "phase1",
+                },
+                files=[script],
+            )
+            self.assertNotIn("diff-aware", dict(mq.meta), base)
+            if mq.uploads and mq.uploads[0][0] == "upload_stages":
+                self.assertEqual(skipped_keys(self._run_next_stage(mq)), {}, base)
+        # Nor does a PR build with NIGHTLY=1 set on it.
+        nightly_env = self._run_bootstrap(
+            {**pr_env, "NIGHTLY": "1", "CI_DIFF_AWARE_MODE": "phase1"},
+            files=[script],
+        )
+        self.assertNotIn("diff-aware", dict(nightly_env.meta))
 
         # A selector failure is annotated and runs every step.
         with mock.patch.object(

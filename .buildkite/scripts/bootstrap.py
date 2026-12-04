@@ -1137,6 +1137,7 @@ def upload_with_priority(
     # the file goes up without the skips rather than failing the build.
     if skips:
         marked = None
+        skip_problem = problem
         if pipeline is not None:
             # On a copy: a mark that fails part-way leaves `pipeline` as it was.
             candidate = json.loads(json.dumps(pipeline))
@@ -1145,15 +1146,18 @@ def upload_with_priority(
                     candidate.get("steps") or [], skips
                 )
             except Exception as exc:
-                problem = str(exc)
+                skip_problem = str(exc)
             else:
                 pipeline = candidate
         if marked is None:
-            print(
-                f"WARNING: could not apply diff-aware skips to {upload} "
-                f"({problem}); uploading it without them",
-                file=sys.stderr,
-            )
+            # A per-generation file that could not be read is not uploaded
+            # at all (below), so only warn about the skips when it will be.
+            if tpu_generation is None or pipeline is not None:
+                print(
+                    f"WARNING: could not apply diff-aware skips to {upload} "
+                    f"({skip_problem}); uploading it without them",
+                    file=sys.stderr,
+                )
         else:
             print(f"Diff-aware selection skipped {marked} step(s) of {upload}")
 
@@ -1299,10 +1303,13 @@ def upload_stages(
                 "JOB_PRIORITY",
                 "NIGHTLY",
                 "PR_TPU_CONCURRENCY_GROUP",
-                _DIFF_AWARE_SKIP_ENV,
             )
             if child_env.get(k)
         }
+        # Always set, empty when nothing is skipped, so the step's value
+        # replaces any CI_DIFF_AWARE_SKIP the uploader job inherits from the
+        # build or pipeline env.
+        step_env[_DIFF_AWARE_SKIP_ENV] = child_env.get(_DIFF_AWARE_SKIP_ENV, "")
         stage_args = " ".join(",".join(s) for s in rest)
         uploader = {
             "priority": job_priority,
@@ -1374,15 +1381,16 @@ def _diff_aware_selection(
     env: Mapping[str, str],
     repo_root: pathlib.Path,
 ) -> select_pr_tests.Selection | None:
-    """Run diff-aware test selection for a plain PR or main merge-queue build.
+    """Run diff-aware test selection for a plain PR build.
 
     Records the result (meta-data `diff-aware`, plus an annotation when
     anything would be skipped) and returns it; returns None when the build is
     not eligible, the mode is off, or selection fails (every step then runs).
+    Merge-queue builds never select: the queue is the merge gate.
     """
     if suite is not _PR_SUITES["pr"] or not changed_files:
         return None
-    if not (ctx.is_pr or ctx.is_merge_queue):
+    if not ctx.is_pr or ctx.is_merge_queue or ctx.nightly_env:
         return None
     raw_mode = env.get("CI_DIFF_AWARE_MODE", "")
     mode = select_pr_tests.parse_mode(raw_mode)
