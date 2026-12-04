@@ -71,6 +71,8 @@ from .config import (
     pd_transfer_enabled,
     use_unified_pool,
 )
+from .fp4ck_load import fp4_per_channel_config, is_remote_expert_channel_scale
+from .fp4ck_load import rewrite as fp4_rewrite
 from .gdn import Qwen4ExpGatedDeltaNetAttention
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .kernels.hc_prefill_policy import HcPrefillMode
@@ -1922,6 +1924,8 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
             shared_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT  # experimental-env-read: layout
         )
         self.config = vllm_config.model_config.hf_text_config
+        # The per-output-channel FP4 checkpoint (fp4ck_load), or None.
+        self.fp4_checkpoint = fp4_per_channel_config(vllm_config.model_config.hf_config)
         self.model = Qwen4ExpBackbone(vllm_config)
         self.model_sp = None
         self.model_rp = None
@@ -2168,7 +2172,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
         """
         if getattr(self, "_pd_weight_identity_enabled", False):
             return False
-        if not weight_name.endswith(".weight_scale_inv"):
+        if not weight_name.endswith((".weight_scale_inv", ".weight_scale")):
             return False
         # Called once per checkpoint tensor: resolve this rank's experts once.
         if "_unused_check_local_ids" not in self.__dict__:
@@ -2177,9 +2181,39 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
             self._unused_check_local_ids = (
                 local_expert_ids(layers[stage.start].mlp) if len(stage) else None
             )
-        return is_remote_expert_block_scale(weight_name, self._unused_check_local_ids)
+        return is_remote_expert_block_scale(
+            weight_name, self._unused_check_local_ids
+        ) or is_remote_expert_channel_scale(weight_name, self._unused_check_local_ids)
+
+    def _fp4ck_resolve_expert(self, base: str):
+        """(routed experts, local index) of an FP4 checkpoint expert this rank
+        loads, else None (fp4ck_load.rewrite)."""
+        mapped = self.hf_to_vllm_mapper._map_name(base + ".weight")
+        name = base + ".weight" if mapped is None else mapped
+        if not name.startswith("model.layers.") or is_pp_missing_parameter(name, self):
+            return None
+        idx = int(name.split(".", 3)[2])
+        if idx not in self.model.stage:
+            return None
+        experts = cast(Any, self.model.layers[idx]).mlp.experts.routed_experts
+        expert_id = parse_expert_id(name)
+        if expert_id is None:
+            return None
+        if getattr(experts, "use_ep", False):
+            local = experts._map_global_expert_id_to_local_expert_id(expert_id)
+            return None if local < 0 else (experts, local)
+        return experts, expert_id
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.fp4_checkpoint is not None:
+            weights = fp4_rewrite(
+                (
+                    (n, w)
+                    for n, w in weights
+                    if not n.startswith(("model.visual.", "mtp."))
+                ),
+                self._fp4ck_resolve_expert,
+            )
         self.pd_loaded_weight_identity = None
         self.pd_loaded_ple_identity = None
         self.pd_loaded_weight_records = None

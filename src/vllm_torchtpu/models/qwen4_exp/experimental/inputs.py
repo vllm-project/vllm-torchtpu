@@ -376,9 +376,15 @@ class Qwen4ExpAdapter(ModelAdapter):
         draft = getattr(drafter, "draft_model", None)
         if isinstance(draft, torch.nn.Module):
             # pyrefly: ignore[missing-import]
-            from .moe_decode import arm_model
+            from .moe_decode import arm_model, fp4_experts_requested
 
-            arm_model(draft, "draft model")
+            # QWEN4_EXP_FP4_DENSE: the draft's routed experts are FP4 too (FP4D);
+            # otherwise the draft keeps its FP8 experts as before.
+            arm_model(
+                draft,
+                "draft model",
+                fp4_experts=envs.QWEN4_EXP_FP4_DENSE and fp4_experts_requested(),
+            )
 
     def _compressed_owner(self, attention: str) -> str:
         """Cache group name addressing a QSA layer's compressed keys.
