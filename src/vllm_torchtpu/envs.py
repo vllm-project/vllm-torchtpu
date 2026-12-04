@@ -339,6 +339,11 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
+    VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
+    VLLM_TPU_RPA_SCHEDULE_HBM_O1S: bool = False
+    VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
 
 
 def env_with_choices(
@@ -2075,6 +2080,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE": env_bool(
         "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE", default=False
     ),
+    # Request-sharded decode indexer selection under main-KV DCP (O1s).
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
+    ),
+    # Minimum token rows for O1s request-sharded decode selection (0 = no gate).
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS", 0
+    ),
+    # Union KV tile in tokens for O1s target decode RPA (0 = off).
+    "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S", 0
+    ),
+    # Type RPA schedule arrays as HBM on the O1s target attend path.
+    "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool(
+        "VLLM_TPU_RPA_SCHEDULE_HBM_O1S", default=False
+    ),
+    # Batched RPA KV fetch mode with compact schedule ("" default, "fast").
+    "VLLM_TPU_QSA_DECODE_RPA_FETCH": env_str("VLLM_TPU_QSA_DECODE_RPA_FETCH", ""),
 }
 
 

@@ -2570,3 +2570,273 @@ def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
         ), selected
 
     return run
+
+
+@functools.cache
+def _request_dcp_ops():
+    """O1s (VLLM_TPU_QSA_DECODE_REQUEST_SHARD): the request-shard select
+    and the attend over the gathered shards, both under main-KV DCP."""
+    from ..kernels.pooled_qsa import (
+        pooled_qsa_request_attend_dcp_step,
+        pooled_qsa_request_select_dcp_step,
+    )
+
+    select = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_request_select_dcp",
+        pooled_qsa_request_select_dcp_step,
+        donate_argnums=(10,),
+    )
+
+    @select.register_fake
+    def select_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        shard_size,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens, head_dim = qgate.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim)),
+            qgate.new_empty((tokens, heads, head_dim)),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((starts.shape[0],), dtype=torch.int32),
+            positions.new_empty(
+                (tokens // shard_size, token_topk // compress_ratio), dtype=torch.int32
+            ),
+        )
+
+    attend = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_request_attend_dcp",
+        pooled_qsa_request_attend_dcp_step,
+        donate_argnums=(7,),
+    )
+
+    @attend.register_fake
+    def attend_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        gathered,
+        dcp_rank,
+        kv_heads,
+        compress_ratio,
+        token_topk,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens = q.shape[0]
+        return (
+            torch.empty_like(pool),
+            q.new_empty((tokens, q.shape[1], q.shape[2]), dtype=torch.float32),
+            q.new_empty((tokens, q.shape[1]), dtype=torch.float32),
+            lengths.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    return select, attend
+
+
+@functools.cache
+def _request_plain_dcp_op():
+    """O1s: the DCP step of a request-sharded module's non-request-sharded
+    graphs, ``pooled_qsa_dcp`` plus an unused ``shard_index`` operand."""
+    from ..kernels.pooled_qsa import pooled_qsa_request_plain_dcp_step
+
+    plain = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_request_plain_dcp",
+        pooled_qsa_request_plain_dcp_step,
+        donate_argnums=(10,),
+    )
+
+    @plain.register_fake
+    def plain_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens, head_dim = qgate.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim), dtype=torch.float32),
+            qgate.new_empty((tokens, heads), dtype=torch.float32),
+            positions.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    return plain
+
+
+def build_pooled_qsa_request_plain_dcp_op(pair_group, size: int):
+    """O1s: ``build_pooled_qsa_dcp_op`` for graphs of a request-sharded module
+    that do not take the request shard. Shares the input order with
+    ``build_pooled_qsa_request_shard_dcp_op`` so compile ranges share one input
+    list."""
+    step = _request_plain_dcp_op()
+    _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+
+    def run(*args, shard_index, dcp_rank, kv_heads, **kwargs):
+        del kv_heads
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            pair_major=False,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
+        pool = args[10]
+        updated, out, lse, selected = step(
+            *args, shard_index, dcp_rank, dcp_size=size, **kwargs
+        )
+        pool.copy_(updated)
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
+        ), selected
+
+    return run
+
+
+def request_shard_applies(
+    tokens: int, slots: int, world: int, max_query_len: int, min_rows: int = 0
+) -> bool:
+    """Whether a graph of ``tokens`` rows over ``slots`` request slots takes
+    the O1s request-sharded selection: decode-shaped (at most
+    ``max_query_len`` rows per slot), ``tokens`` divisible by TP ``world``, and
+    at least ``min_rows`` (0 = no gate). Static per graph."""
+    return (
+        world > 1
+        and tokens % world == 0
+        and tokens <= slots * max_query_len
+        and tokens >= min_rows
+    )
+
+
+def build_pooled_qsa_request_shard_dcp_op(tp_group, pair_group, size: int):
+    """O1s: ``build_pooled_qsa_dcp_op`` with the decode indexer split by request
+    over ``tp_group`` (VLLM_TPU_QSA_DECODE_REQUEST_SHARD)."""
+    world = int(tp_group.world_size)
+    select, attend = _request_dcp_ops()
+    _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+
+    def run(*args, shard_index, dcp_rank, kv_heads, **kwargs):
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            pair_major=False,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, blocks = select(
+            *args, shard_index, dcp_rank, shard_size=world, dcp_size=size, **kwargs
+        )
+        pool.copy_(updated)
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, out, lse, selected = attend(
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            _all_gather_ranks(blocks, tp_group),
+            dcp_rank,
+            kv_heads=kv_heads,
+            compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"],
+            dcp_size=size,
+            **attend_kwargs,
+        )
+        pool.copy_(updated)
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
+        ), selected
+
+    return run
