@@ -11,9 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from vllm.model_executor.models.config import VerifyAndUpdateConfig
+from vllm.model_executor.models.config import Gemma4Config, VerifyAndUpdateConfig
 
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _KIMI_MODEL = "vllm_torchtpu.models.vllm.kimi_k3:KimiLinearForCausalLM"
 _KIMI_K3_MODEL = "vllm_torchtpu.models.vllm.kimi_k3:KimiK3ForConditionalGeneration"
@@ -24,7 +27,7 @@ _DSV4_DSPARK_MODEL = (
 )
 _QWEN35_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MTP"
 _QWEN35_MOE_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MoeMTP"
-_QWEN4_EXP_MODEL = "vllm_torchtpu.models.vllm.qwen4_exp.model:Qwen4ExpForCausalLM"
+_QWEN4_EXP_MODEL = "vllm_torchtpu.models.qwen4_exp.model:Qwen4ExpForCausalLM"
 
 
 class _TPUKimiK3Config(VerifyAndUpdateConfig):
@@ -42,11 +45,38 @@ class _TPUQwen2Config(VerifyAndUpdateConfig):
         )
 
 
+class _TPUGemma4Config(Gemma4Config):
+    """Run Gemma 4's vision encoder with `--mm-encoder-tp-mode weights`.
+
+    In the data mode, Gemma 4 encodes with vLLM's eager
+    `_dp_execute_and_gather`, whose all-gather fails on TPU. vLLM v0.33.0 ran
+    Gemma 4 with the weights mode, before it supported the data mode.
+    """
+
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        Gemma4Config.verify_and_update_config(vllm_config)
+        multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
+        if multimodal_config.mm_encoder_tp_mode != "data":
+            return
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4004):
+        # Remove once Gemma 4's data-parallel encoding works on TPU, on both
+        # paths: the eager `_dp_execute_and_gather` (with `cudagraph_mm_encoder`
+        # off, vLLM's default) and `MMEncoderManager`, which needs encoder
+        # capture axes support.
+        logger.warning_once(
+            "Gemma 4's data-parallel vision encoder does not run on TPU yet. "
+            "Falling back to `--mm-encoder-tp-mode weights`."
+        )
+        multimodal_config.mm_encoder_tp_mode = "weights"
+
+
 def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from vllm_torchtpu.models.vllm.qwen4_exp.config import TPUQwen4ExpConfig
+    from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -64,3 +94,12 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["Qwen4ExpForCausalLM"] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen4ExpForConditionalGeneration"] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
+    MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
+
+    # The released checkpoints declare MuseSparkForConditionalGeneration; TPU
+    # serves their text model.
+    for architecture in ("MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"):
+        ModelRegistry.register_model(
+            architecture,
+            "vllm_torchtpu.models.vllm.muse_spark.model:MuseSparkForCausalLM",
+        )

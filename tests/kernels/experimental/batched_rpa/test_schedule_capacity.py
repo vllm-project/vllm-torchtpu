@@ -52,7 +52,13 @@ def _mult(
         attention_scope=scope,
     )
     cfgs = SimpleNamespace(
-        serve=serve, mode=mode, bq_sz=bq, bkv_sz=bkv, batch_size=batch, max_steps_ub=ub
+        serve=serve,
+        model=SimpleNamespace(causal=True),
+        mode=mode,
+        bq_sz=bq,
+        bkv_sz=bkv,
+        batch_size=batch,
+        max_steps_ub=ub,
     )
     return _MULT.fget(cfgs)
 
