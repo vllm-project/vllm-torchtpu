@@ -169,6 +169,36 @@ def test_draft_layer_stays_off(monkeypatch):
     assert not module.compressed_row_shard and not hasattr(module, "row_shard_index")
 
 
+
+@pytest.mark.parametrize("rank", [0, 5, 6])
+def test_shared_rank_operand_carries_the_per_layer_values(monkeypatch, rank):
+    # VLLM_TPU_QSA_SHARED_RANK_OPERAND: every target layer (and the DCP draft)
+    # holds one tensor per rank operand, equal in value, dtype and shape to the
+    # buffer each layer builds for itself with the switch off.
+    extra = [("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION", "1")]
+    prefixes = (TARGET, "model.layers.7.self_attn", DRAFT)
+    monkeypatch.setattr(qsa_mod, "_RANK_OPERANDS", {})
+    _env(monkeypatch, on=True, extra=extra)
+    monkeypatch.delenv("VLLM_TPU_QSA_SHARED_RANK_OPERAND", raising=False)
+    own = [_module(monkeypatch, rank=rank, prefix=p, bind=False) for p in prefixes]
+    monkeypatch.setenv("VLLM_TPU_QSA_SHARED_RANK_OPERAND", "1")
+    shared = [_module(monkeypatch, rank=rank, prefix=p, bind=False) for p in prefixes]
+    for name, layers in (("dcp_rank", 3), ("row_shard_index", 2)):
+        for a, b in zip(own[:layers], shared[:layers]):
+            got, want = getattr(b, name), getattr(a, name)
+            assert got.dtype == want.dtype == torch.int32
+            assert got.shape == want.shape == (1,)
+            assert torch.equal(got, want), (name, got, want)
+        assert getattr(own[0], name) is not getattr(own[1], name)
+        first = getattr(shared[0], name)
+        assert all(getattr(m, name) is first for m in shared[:layers])
+    assert shared[0].dcp_rank.tolist() == [rank % 4]
+    assert shared[0].row_shard_index.tolist() == [rank]
+    n_shared = len(list(torch.nn.ModuleList(shared[:2]).named_buffers()))
+    n_own = len(list(torch.nn.ModuleList(own[:2]).named_buffers()))
+    assert n_shared == n_own - 2
+
+
 def _identity_projections(module):
     """The ops are recorders, so the projections only need to run: identity
     stand-ins (the CPU linear needs loaded weights)."""

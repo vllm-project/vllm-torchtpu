@@ -40,6 +40,20 @@ logger = init_logger(__name__)
 # q38 BLSTACK-IDX: one row-shard bind line per process (every TP rank logs its own).
 _Q38_ROWSHARD_LOGGED = False
 
+# VLLM_TPU_QSA_SHARED_RANK_OPERAND: the rank operands of this process's QSA
+# layers by (kind, value, device). Every layer of a kind holds the same value on
+# a device, so one tensor serves them all: the traced graph takes it as one
+# parameter, and XLA can merge the per-layer metadata computed from it.
+_RANK_OPERANDS: dict[tuple[str, int, str], torch.Tensor] = {}
+
+
+def rank_operand(kind: str, value: int, device) -> torch.Tensor:
+    """Makes the s32[1] rank operand a QSA layer registers as a buffer."""
+    t = torch.full((1,), value, dtype=torch.int32, device=device)
+    if not envs.VLLM_TPU_QSA_SHARED_RANK_OPERAND:
+        return t
+    return _RANK_OPERANDS.setdefault((kind, int(value), str(t.device)), t)
+
 
 def _log_row_shard_bind(tp_rank: int, tp_size: int, dcp: int, min_rows: int) -> None:
     global _Q38_ROWSHARD_LOGGED
@@ -442,7 +456,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.dcp_interleave = pcp_interleave()
             self.register_buffer(
                 "dcp_rank",
-                torch.full((1,), get_pcp_rank(), dtype=torch.int32, device=device),
+                rank_operand("pcp_rank", get_pcp_rank(), device),
                 persistent=False,
             )
         elif dcp > 1 and pooled and ("mtp" not in prefix or envs.VLLM_TPU_QSA_MTP_KV_DCP):
@@ -450,7 +464,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.main_kv_dcp = dcp
             self.register_buffer(
                 "dcp_rank",
-                torch.full((1,), tp_rank % dcp, dtype=torch.int32, device=device),
+                rank_operand("dcp_rank", tp_rank % dcp, device),
                 persistent=False,
             )
             if envs.VLLM_TPU_QSA_DCP_LOCAL_QGATE:
@@ -488,7 +502,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # rank traces the same program.
             self.register_buffer(
                 "token_shard_index",
-                torch.full((1,), tp_rank, dtype=torch.int32, device=device),
+                rank_operand("tp_rank", tp_rank, device),
                 persistent=False,
             )
         # q38 BLSTACK-IDX (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): target layers
@@ -501,7 +515,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # rank traces the same program; read once here, never in forward.
             self.register_buffer(
                 "row_shard_index",
-                torch.full((1,), tp_rank, dtype=torch.int32, device=device),
+                rank_operand("tp_rank", tp_rank, device),
                 persistent=False,
             )
             self.row_shard_min_rows = int(

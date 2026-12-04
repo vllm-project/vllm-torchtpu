@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_COMPRESSED_DCP_PACKED_GATHER: bool = False
     VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD: bool = False
     VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS: int = 0
+    VLLM_TPU_QSA_SHARED_RANK_OPERAND: bool = False
     VLLM_TPU_QSA_DCP_MERGE_SCORES: bool = False
     VLLM_TPU_RPA_SCHEDULE_HBM: bool = False
     VLLM_TPU_QSA_UNION_LEAN_GLUE: bool = False
@@ -1365,6 +1366,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep the unsharded owned-group indexer (0 = every decode-shaped graph).
     "VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS": env_nonnegative_int(
         "VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS", 0
+    ),
+    # QSA layers take one shared tensor per rank operand (dcp_rank, and the TP
+    # rank of row_shard_index / token_shard_index) instead of a buffer each.
+    # Same values; the per-layer shard and indexer metadata built from them
+    # becomes common subexpressions XLA can merge across layers.
+    "VLLM_TPU_QSA_SHARED_RANK_OPERAND": env_bool(
+        "VLLM_TPU_QSA_SHARED_RANK_OPERAND", default=False
     ),
     # With VLLM_TPU_QSA_COMPRESSED_DCP: the pair merge's boundary key comes
     # from the bits the merge top-k returns with its slots, instead of a
