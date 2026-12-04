@@ -269,6 +269,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+    from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41KVCacheAllocator
+
 
 @dataclass
 class ExecuteModelState:
@@ -795,6 +797,7 @@ class TPUModelRunner(GPUModelRunner):
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
+    ds_v41_zero_owner: "DsV41KVCacheAllocator | None" = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -2690,6 +2693,16 @@ class TPUModelRunner(GPUModelRunner):
         (pool,) = raws
         copy_mamba_state_rows(pool, src, dst, layout.num_pools, layout.split)
 
+    def _zero_block_ids(self, block_ids: list[int]) -> None:
+        if self.ds_v41_zero_owner is not None:
+            self.ds_v41_zero_owner.zero_blocks(
+                block_ids,
+                split=self._pool_block_split,
+                copy_blocks_fn=self._copy_mamba_state_blocks,
+            )
+            return
+        super()._zero_block_ids(block_ids)
+
     def is_unified_pool_used(self) -> bool:
         """Whether the attention-shaped unified KV block pool is active
         and allocated.
@@ -3149,11 +3162,12 @@ class TPUModelRunner(GPUModelRunner):
         )
         # The base implementation uses an advanced-index assignment which
         # TorchTPU functionalizes into a full raw-storage result. Hide only
-        # the copy field from it; state updates stay intact. The base never
-        # zeroes `new_block_ids_to_zero` on TPU (`_zero_block_ids` needs a
-        # `_kv_block_zeroer`, which only GPU workers build), and none is
-        # needed. A request with no history: the GDN kernels read its state
-        # only when `has_initial_state = (seq_lens - query_lens) > 0`
+        # the copy field from it; state updates stay intact. For DeepSeek-V4.1,
+        # our `_zero_block_ids` override zeroes `new_block_ids_to_zero` on word
+        # pools via `ds_v41_zero_owner`. Other models do not need block zeroing
+        # on TPU (only GPU workers build a `_kv_block_zeroer`): for a request
+        # with no history, GDN kernels read state only when
+        # `has_initial_state = (seq_lens - query_lens) > 0`
         # (kernels/gdn/v3/metadata.py) and use zeros otherwise
         # (kernels/gdn/v3/vmem_ldst.py). A request with history that moves
         # to a new state block (mamba align mode):

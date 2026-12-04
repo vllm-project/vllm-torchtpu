@@ -1224,9 +1224,9 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
@@ -1820,13 +1820,18 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: each manager is only used when the runner opts a model's
+        # specs into it (core/runner_slot_mamba.py for GDN/KDA state slots,
+        # core/zeroing_circular_buffer.py for DSv4.1 ring state blocks).
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
+        from vllm_torchtpu.core.zeroing_circular_buffer import (
+            register_zeroing_circular_buffer_spec,
+        )
 
         register_runner_slot_mamba_spec()
+        register_zeroing_circular_buffer_spec()
 
 
 def _get_exponential_token_paddings(

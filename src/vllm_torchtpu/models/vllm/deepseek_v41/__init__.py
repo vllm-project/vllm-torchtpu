@@ -13,6 +13,17 @@
 # limitations under the License.
 """DeepSeek-V4.1 model modules for TPU."""
 
+from .cache import (
+    ROPE_COMPANION_DIVISOR,
+    ROPE_WORDS,
+    ROW_BYTES,
+    ROW_WORDS,
+    WORD_BYTES,
+    DsV41CacheMixin,
+    PagedCacheRows,
+    RawCachePool,
+    write_cache,
+)
 from .engram import (
     Engram,
     NgramHashState,
@@ -22,9 +33,18 @@ from .engram import (
 )
 
 __all__ = [
+    "ROPE_COMPANION_DIVISOR",
+    "ROPE_WORDS",
+    "ROW_BYTES",
+    "ROW_WORDS",
+    "WORD_BYTES",
+    "DsV41CacheMixin",
     "Engram",
     "NgramHashState",
+    "PagedCacheRows",
     "ParallelEngramEmbedding",
+    "RawCachePool",
     "TpuDPSharedEngramStorage",
     "dequant_fp8_rows",
+    "write_cache",
 ]
