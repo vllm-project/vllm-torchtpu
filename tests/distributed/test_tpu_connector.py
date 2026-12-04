@@ -5165,6 +5165,36 @@ class TestTPURaidenConnectorWorker:
 
         assert worker.get_block_ids_with_load_errors() == {51, 53}
 
+    def test_v4_stage3_accepted_load_times_out_on_pull_timeout(self, monkeypatch):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], [])]
+        worker._raiden_transfer_engine = engine
+        worker._bind_stage3_request_ids("stalled-load", "stalled-source")
+        worker._stage3_controller_accepted.add("stalled-load")
+        worker._stage3_submitted_loads["stalled-load"] = 777
+        worker._stage3_load_start_times["stalled-load"] = 100.0
+        worker._stage3_load_deadlines["stalled-load"] = 110.0
+        worker._load_block_ids["stalled-load"] = [71, 73]
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.tpu_connector.time.perf_counter",
+            lambda: 105.0,
+        )
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_block_ids_with_load_errors() == set()
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.tpu_connector.time.perf_counter",
+            lambda: 110.5,
+        )
+        assert worker.get_finished() == (set(), {"stalled-load"})
+        assert worker.get_block_ids_with_load_errors() == {71, 73}
+        assert "stalled-load" in worker._stage3_terminal_loads
+        assert "stalled-load" not in worker._stage3_load_deadlines
+
     @pytest.mark.parametrize(
         ("terminal_poll", "expected_errors"),
         [
