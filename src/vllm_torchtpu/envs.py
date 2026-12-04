@@ -328,6 +328,7 @@ if TYPE_CHECKING:
     TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY: bool = False
     TPU_SPEC_WARMUP_FULL_GRID: bool = False
     TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS: str = ""
+    TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS: bool = False
     TPU_RAIDEN_OFFLOAD_STATS: bool = False
     TPU_RAIDEN_FLUSH_REAL_REUSE: bool = False
     TPU_RAIDEN_LOSS_TRACE: bool = False
@@ -2391,6 +2392,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unchanged.
     "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS": env_str(
         "TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", ""
+    ),
+    # With TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS set: the full-row verify's
+    # non-greedy sampler programs (the rejection sampler, and
+    # TPU_SAMPLER_KEYED_RNG's keyed verify on the gathered logits and on
+    # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's row block) also warm only those
+    # variants, not all four, at each rejection-sampler bucket. With the
+    # keyed verify on, the unkeyed rejection sampler (never called then) is
+    # not warmed at all. A step that picks a variant not warmed compiles it
+    # on first use (logged once). Host memory only; outputs unchanged.
+    "TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS": env_bool(
+        "TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS", default=False
     ),
     # Drop JAX's tracing / lowering caches once warm-up has compiled every
     # bucket. The Pallas kernels are already lowered into the compiled

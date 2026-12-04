@@ -28,6 +28,15 @@ from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 FLAG = "TPU_PARALLEL_PRECOMPILE"
+# Runner methods the sweep calls on every shape (the row split and keyed
+# verify warm-ups return early when their flags are off).
+_SWEEP_METHODS = (
+    "_verify_rows_split",
+    "_precompile_split_verify",
+    "_keyed_real_verify",
+    "_real_verify_variants",
+    "_precompile_synthetic_verify_heads",
+)
 K = 3
 
 
@@ -70,6 +79,8 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    for name in _SWEEP_METHODS:
+        setattr(runner, name, functools.partial(getattr(TPUModelRunner, name), runner))
     return runner, runner.rejection_sampler.calls
 
 
@@ -201,6 +212,8 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    for name in _SWEEP_METHODS:
+        setattr(runner, name, functools.partial(getattr(TPUModelRunner, name), runner))
     candidate_calls = []
 
     def topk_candidate_blocks():
