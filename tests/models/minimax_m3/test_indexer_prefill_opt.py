@@ -26,6 +26,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
 ENV = "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT"
 BQ = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
+K20 = "TPU_MINIMAX_M3_INDEXER_K20"
 
 
 def test_parse(monkeypatch):
@@ -59,6 +60,48 @@ def test_candidates_bitwise(dcp, g, opt, monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     ref_caches, ref = t._full(layer, meta, dcp)
     monkeypatch.setenv(ENV, opt)
+    caches, cands = t._full(layer, meta, dcp)
+    assert np.isfinite(np.asarray(ref)).any()
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
+    for r in range(dcp):
+        for a, b in zip(caches[r], ref_caches[r]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_split_query_maxima():
+    """fp8 queries split into hi + lo against exact 4-bit keys, token scales
+    after the dot: each page's maxima of its own scaled scores, to well under
+    the error of one fp8 query (3 mantissa bits)."""
+    rng = np.random.default_rng(0)
+    pages, S, D, bq = 8, 128, 128, 64
+    keys = rng.integers(-8, 8, (pages, S, D)).astype(np.float32)
+    q = rng.standard_normal((bq, D)).astype(np.float32) * 64
+    scales = rng.uniform(0.05, 0.2, (S, pages)).astype(np.float32)
+    got = msa_indexer._chunk_maxima_split(
+        msa_indexer._split_query(jnp.asarray(q)),
+        lambda j: jnp.asarray(keys[j]).astype(jnp.float8_e4m3fn),
+        pages,
+        jnp.asarray(scales),
+    )
+    want = (np.einsum("psd,qd->psq", keys, q) * scales.T[:, :, None]).max(axis=1)
+    err = np.abs(np.asarray(got) - want).max() / np.abs(want).max()
+    assert err < 2e-3, err
+
+
+@pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
+def test_fp8_queries_k20_bitwise(dcp, g, monkeypatch):
+    """TPU_MINIMAX_M3_INDEXER_V2=1 (split fp8 queries): the large class takes
+    the K20 levers; same candidates and caches with K20 on and off."""
+    monkeypatch.setattr(t, "Q_LENS", [300, 1, 3])
+    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    rng, num_tokens, meta = t._setup(50 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(BQ, "128")
+    monkeypatch.setenv(msa_indexer.INDEXER_V2_ENV, "1")
+    monkeypatch.setenv(ENV, "unpair+chunk16")
+    monkeypatch.delenv(K20, raising=False)
+    ref_caches, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(K20, "ds+fb")
     caches, cands = t._full(layer, meta, dcp)
     assert np.isfinite(np.asarray(ref)).any()
     np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))

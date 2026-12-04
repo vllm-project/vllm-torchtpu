@@ -86,13 +86,16 @@ _GROUP_MASK = (1 << _TILE_SHIFT) - 1
 
 logger = init_logger(__name__)
 
-# TPU_MINIMAX_M3_INDEXER_V2=1: kernel v3 scores with fp8 queries as well as
-# fp8 keys, so the MXU runs fp8 x fp8 (twice the bf16 rate) instead of
+# TPU_MINIMAX_M3_INDEXER_V2=1: kernel v3 scores the prefill tiles of fp8 and
+# 4-bit pages on the MXU in fp8 x fp8 (twice the bf16 rate) instead of
 # widening the keys to bf16. Each query row is scaled so its largest |q| is
-# _FP8_Q_MAX before the cast, and its maxima are scaled back: a positive
-# per-row scale keeps the order of the row's page scores, and the scaled-back
-# scores stay comparable across rows and heads (`merge_head_candidates`).
-# Not bit-identical to the bf16 queries: the query rounds to 3 mantissa bits.
+# _FP8_Q_MAX and split into two fp8 terms, hi + lo, which fill the contraction
+# depth paired pages spend on zeros (`_chunk_maxima_split`): the same MXU work
+# as a paired bf16 tile at half the rate, with ~8 significant bits per query
+# element. The maxima are scaled back per row: a positive per-row scale keeps
+# the order of the row's page scores, and the scaled-back scores stay
+# comparable across rows and heads (`merge_head_candidates`). Not
+# bit-identical to bf16 queries.
 INDEXER_V2_ENV = "TPU_MINIMAX_M3_INDEXER_V2"
 _FP8_Q_MAX = 256.0
 
@@ -359,7 +362,7 @@ def prefill_opt() -> PrefillOpt:
     return opt
 
 
-# TPU_MINIMAX_M3_INDEXER_K20 items (unpaired prefill tiles of kernel v3, all
+# TPU_MINIMAX_M3_INDEXER_K20 items (unpaired and fp8 prefill tiles of kernel v3, all
 # bitwise): "ds" = one kernel body for all ring slots (traced slot index)
 # instead of one per slot; "fb" = bodies specialised on a full ahead group,
 # which start its page copies without a per-page predicate. "fb" alone
@@ -519,8 +522,8 @@ def _chunk_maxima(q_pair, page_keys, num_pages, scale_cols=None) -> jax.Array:
 
     Pages ``j`` and ``h + j`` (``h = num_pages / 2``) share one MXU row,
     ``[k_j | k_h+j] @ q_pair^T``: both are scored with one contraction of
-    ``2 D``, the MXU depth at D = 128. `page_keys(j)` is page ``j``'s bf16
-    ``[S, D]`` keys (or fp8 keys with an fp8 `q_pair`). `scale_cols`
+    ``2 D``, the MXU depth at D = 128. `page_keys(j)` is page ``j``'s
+    ``[S, D]`` keys. `scale_cols`
     (``[S, num_pages]`` f32, unscaled 4-bit keys) scales each key's score
     after the dot.
     """
@@ -546,6 +549,44 @@ def _chunk_maxima(q_pair, page_keys, num_pages, scale_cols=None) -> jax.Array:
         s = s * jnp.where(col < block_q, left, right)
     m = jnp.max(s.reshape(half, page_size, 2 * block_q), axis=1)
     return jnp.concatenate([m[:, :block_q], m[:, block_q:]], axis=0)
+
+
+def _split_query(q: jax.Array) -> jax.Array:
+    """f32 ``[Bq, D]`` -> fp8 ``[Bq, 2 D]``: ``[hi, lo]`` with ``hi + lo ~ q``."""
+    hi = q.astype(jnp.float8_e4m3fn)
+    lo = (q - hi.astype(jnp.float32)).astype(jnp.float8_e4m3fn)
+    return jnp.concatenate([hi, lo], axis=1)
+
+
+def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.Array:
+    """`_chunk_maxima` for a query tile given as `_split_query`: one page per
+    MXU row, ``[k_j | k_j] @ [hi | lo]^T`` (fp8 keys), a contraction of ``2 D``
+    and ``Bq`` result columns per page, as paired pages have. `scale_cols`
+    (``[S, num_pages]`` f32, unscaled 4-bit keys) scales each key's score
+    after the dot, one page's rows at a time: one multiply over the whole
+    product made Mosaic store and reload it before the maxima.
+    """
+    keys = [page_keys(j) for j in range(num_pages)]
+    page_size = keys[0].shape[0]
+    s = jax.lax.dot_general(
+        jnp.concatenate([jnp.concatenate([k, k], axis=1) for k in keys], axis=0),
+        q_split,
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )  # [num_pages * S, Bq]
+    if scale_cols is None:
+        return jnp.max(s.reshape(num_pages, page_size, q_split.shape[0]), axis=1)
+    return jnp.concatenate(
+        [
+            jnp.max(
+                s[j * page_size : (j + 1) * page_size] * scale_cols[:, j : j + 1],
+                axis=0,
+                keepdims=True,
+            )
+            for j in range(num_pages)
+        ],
+        axis=0,
+    )
 
 
 def _chunk_maxima_unpaired(q, page_keys, num_pages, scale_cols=None) -> jax.Array:
@@ -941,7 +982,7 @@ def _kernel_v3(
         q = q_ref[...].astype(jnp.float32)
         amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
         amax = jnp.where(amax > 0, amax, 1.0)
-        q_pair = _paired_query((q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn))
+        q_pair = _split_query(q * (_FP8_Q_MAX / amax))  # [Bq, 2 D]
         row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
     elif unpaired:
         q_pair = q_ref[...].astype(jnp.bfloat16)  # [Bq, D]
@@ -1059,7 +1100,11 @@ def _kernel_v3(
             k = pltpu.bitcast(w, cache_ref.dtype)
             return k if fp8_q else k.astype(jnp.bfloat16)
 
-        m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
+        if fp8_q:
+            maxima = _chunk_maxima_split
+        else:
+            maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
+        m = maxima(
             q_pair,
             page_keys,
             chunk,
@@ -1493,11 +1538,14 @@ def _class_scores(
                 "kernel v3 reads 4-bit pages with folded scales only"
             )
         popt = PrefillOpt()
-        v3_fp8_q = fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8)
+        # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8), on the
+        # token-major-reduced (prefill) tiles.
+        v3_fp8_q = False
         if not token_major and not _scores_transposed(
             block_q, rows_per_page, index_cache.dtype
         ):
             popt = prefill_opt()
+            v3_fp8_q = fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8)
             if v3_fp8_q:
                 popt = popt._replace(unpair=False)
         chunk = _v3_chunk(pages_per_step, block_q, page_size, popt.chunk)
@@ -1522,8 +1570,9 @@ def _class_scores(
                 or out_shape.shape[0] * out_shape.shape[1] * 4 > _DEFER_MAX_OUT_BYTES
             ):
                 dopt = dopt._replace(defer=False)
-        # K20 levers on the unpaired prefill tiles (default DecodeOpt there).
-        k20 = k20_opt() if popt.unpair else ()
+        # K20 levers on the unpaired and the fp8 prefill tiles (default
+        # DecodeOpt there).
+        k20 = k20_opt() if popt.unpair or v3_fp8_q else ()
         if "fb" in k20:
             dopt = dopt._replace(full=True)
         defer_scratch = []
@@ -1544,8 +1593,7 @@ def _class_scores(
             )
         v3_options = dict(
             transposed=token_major,
-            # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8).
-            fp8_q=fp8_q and index_cache.dtype in (jnp.float8_e4m3fn, jnp.uint8),
+            fp8_q=v3_fp8_q,
             fast_issue=dopt.issue,
             quad=dopt.quad,
             noclamp=dopt.noclamp,
@@ -1557,7 +1605,7 @@ def _class_scores(
             defer=dopt.defer,
             lane_maxima=dopt.lanes
             and token_major
-            and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
+            and not (dopt.tail or dopt.quad or dopt.token_scores),
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20 or dopt.dyn_slot,
