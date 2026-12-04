@@ -311,7 +311,16 @@ def main() -> None:
         if worker:
             server_command += ["--data-parallel-start-rank", "8"]
     # Serving flags under test (scheduler, speculative config); later flags win.
-    server_command += shlex.split(os.environ.get("DSV41_SERVE_EXTRA_ARGS", ""))
+    extra_args = shlex.split(os.environ.get("DSV41_SERVE_EXTRA_ARGS", ""))
+    if worker:
+        # A headless worker starts no API servers, and vLLM rejects the flag.
+        extra_args = [
+            a
+            for i, a in enumerate(extra_args)
+            if not a.startswith("--api-server-count")
+            and (i == 0 or extra_args[i - 1] != "--api-server-count")
+        ]
+    server_command += extra_args
     if args.profile:
         server_command += [
             "--profiler-config",
