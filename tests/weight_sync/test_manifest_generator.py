@@ -705,8 +705,53 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     )
     assert generate_manifest_dict(m_q35_stacked)["schema_version"] == "weight_mapping"
 
-    # Uncovered, reordered, partial, fan-out, non-contiguous, or multi-segment
-    # orig_to_new_stacked entries still fail closed.
+    # Qwen3MoeForCausalLM-style same-parent scoped orig_to_new_stacked passes.
+    m_q3moe_stacked = Qwen3_5MoeForCausalLM()
+    m_q3moe_stacked.hf_to_vllm_mapper = SimpleNamespace(
+        orig_to_new_stacked={
+            ".q_proj": (".qkv_proj", "q"),
+            ".k_proj": (".qkv_proj", "k"),
+            ".v_proj": (".qkv_proj", "v"),
+            ".mlp.gate_proj": (".mlp.gate_up_proj", 0),
+            ".mlp.up_proj": (".mlp.gate_up_proj", 1),
+            ".shared_expert.gate_proj": (".shared_expert.gate_up_proj", 0),
+            ".shared_expert.up_proj": (".shared_expert.gate_up_proj", 1),
+        }
+    )
+    assert generate_manifest_dict(m_q3moe_stacked)["schema_version"] == "weight_mapping"
+
+    # TpuGateLinear (bf16, UnquantizedLinearMethod) passes; fp32 _TpuGateLinearMethod
+    # or cached _bf16x3_weight buffer fails closed.
+    class TpuGateLinear(ReplicatedLinear):
+        def __init__(self, out_dim: int, in_dim: int) -> None:
+            super().__init__(out_dim, in_dim)
+            self.allow_tpu_bf16x3_router_gemm = False
+            self._bf16x3_weight = None
+
+    class _TpuGateLinearMethod:
+        pass
+
+    m_tpu_gate = Qwen3_5MoeForCausalLM()
+    gate = m_tpu_gate.model.layers[0].mlp.gate
+    tpu_gate = TpuGateLinear(gate.weight.shape[0], gate.weight.shape[1])
+    tpu_gate.weight.data.copy_(gate.weight.data)
+    m_tpu_gate.model.layers[0].mlp.gate = tpu_gate
+    assert generate_manifest_dict(m_tpu_gate)["schema_version"] == "weight_mapping"
+
+    tpu_gate.quant_method = _TpuGateLinearMethod()
+    with pytest.raises(NotImplementedError, match="_TpuGateLinearMethod"):
+        generate_manifest(m_tpu_gate)
+
+    tpu_gate.quant_method = None
+    tpu_gate.allow_tpu_bf16x3_router_gemm = True
+    tpu_gate._bf16x3_weight = torch.zeros(
+        3, gate.weight.shape[0], gate.weight.shape[1], dtype=torch.bfloat16
+    )
+    with pytest.raises(NotImplementedError, match="_bf16x3_weight"):
+        generate_manifest(m_tpu_gate)
+
+    # Uncovered, reordered, partial, fan-out, non-contiguous, cross-module, or
+    # malformed orig_to_new_stacked entries still fail closed.
     for bad_stacked in (
         {".foo_proj": (".unknown_fused", 0)},
         {".gate_proj": (".gate_up_proj", 1), ".up_proj": (".gate_up_proj", 0)},
@@ -714,6 +759,11 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
         {".gate_proj": (".gate_up_proj", [0, 1])},
         {".in_proj_qkv": (".in_proj_qkvz", (0, 2)), ".in_proj_z": (".in_proj_qkvz", 1)},
         {"layers.0.self_attn.q_proj.": ("layers.0.self_attn.qkv_proj.", "q")},
+        {
+            ".mlp.gate_proj": (".other.gate_up_proj", 0),
+            ".mlp.up_proj": (".other.gate_up_proj", 1),
+        },
+        {"..gate_proj": ("..gate_up_proj", 0), "..up_proj": ("..gate_up_proj", 1)},
     ):
         m_bad_stacked = Qwen3_5MoeForCausalLM()
         m_bad_stacked.hf_to_vllm_mapper = SimpleNamespace(
