@@ -581,6 +581,7 @@ def calculate_block_sizes(
         "kv_slot",
         "compact_kv_schedule",
         "kv_skip_group",
+        "kv_fetch_mode",
         "read_only_cache",
         "schedule_in_hbm",
         "selection_word_rows",
@@ -636,6 +637,7 @@ def ragged_paged_attention(
     kv_slot: int | None = None,
     compact_kv_schedule: bool = False,
     kv_skip_group: int = 0,
+    kv_fetch_mode: str = "",
     selection_bits: jax.Array | None = None,
     read_only_cache: bool = False,
     schedule_in_hbm: bool = False,
@@ -828,6 +830,7 @@ def ragged_paged_attention(
         kv_slot=kv_slot,
         compact_kv_schedule=compact_kv_schedule,
         kv_skip_group=kv_skip_group,
+        kv_fetch_mode=kv_fetch_mode,
         selection_mask=selection_bits is not None,
         selection_word_rows=selection_word_rows and selection_bits is not None,
         read_only_cache=read_only_cache,
@@ -851,6 +854,10 @@ def ragged_paged_attention(
         )
     if kv_skip_group and not compact_kv_schedule:
         raise ValueError("kv_skip_group needs compact_kv_schedule")
+    if kv_fetch_mode not in configs.KV_FETCH_MODES:
+        raise ValueError(f"unknown kv_fetch_mode {kv_fetch_mode!r}")
+    if kv_fetch_mode and not (compact_kv_schedule and lean_kv_fetch):
+        raise ValueError("kv_fetch_mode needs compact_kv_schedule and lean_kv_fetch")
     if compact_kv_schedule and not (
         kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE and skip_kv_update
     ):
@@ -1034,6 +1041,7 @@ def ragged_paged_attention(
                     cfgs.serve,
                     kv_slot=None,
                     kv_skip_group=0,
+                    kv_fetch_mode="",
                     selection_mask=False,
                     selection_word_rows=False,
                     read_only_cache=False,

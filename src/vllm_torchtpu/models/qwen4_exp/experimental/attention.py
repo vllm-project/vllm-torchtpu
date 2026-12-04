@@ -52,7 +52,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 
 from . import envs, plan
-from .ops.qsa_op import build_qsa_op
+from .ops.qsa_op import build_qsa_op, request_shard_applies
 from .ops.rows_update_op import (
     update_rows_,
 )
@@ -64,6 +64,35 @@ logger = init_logger(__name__)
 _ROWSHARD_LOGGED = False
 _NO_EXIT_LOGGED = False
 _DRAFT_NO_INDEX_LOGGED = False
+_O1S_LOGGED = False
+_O1S_GATE_LOGGED = False
+
+
+def _log_o1s_bind(tp_rank: int, tp_size: int, dcp: int, rows: int) -> None:
+    global _O1S_LOGGED
+    if _O1S_LOGGED:
+        return
+    _O1S_LOGGED = True
+    logger.info(
+        "QSA O1s request-sharded decode selection: on (TP rank %d of %d, "
+        "main-KV DCP %d, max_query_len %d; VLLM_TPU_QSA_DECODE_REQUEST_SHARD)",
+        tp_rank,
+        tp_size,
+        dcp,
+        rows,
+    )
+
+
+def _log_o1s_gate(min_rows: int) -> None:
+    global _O1S_GATE_LOGGED
+    if _O1S_GATE_LOGGED or min_rows <= 0:
+        return
+    _O1S_GATE_LOGGED = True
+    logger.info(
+        "QSA O1s min-rows gate: request-sharded selection only on graphs of >= %d "
+        "rows (VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS)",
+        min_rows,
+    )
 
 
 def _log_no_early_exit() -> None:
@@ -572,6 +601,20 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.row_shard_min_rows = int(
                 envs.VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS
             )
+        # VLLM_TPU_QSA_DECODE_REQUEST_SHARD (O1s): under main-KV DCP each TP
+        # rank indexes its share of a decode step's requests. Target layers only.
+        self.decode_request_shard = self._decode_request_shard_mode(
+            self.main_kv_dcp, tp_size, self.pcp, prefix
+        )
+        if self.decode_request_shard:
+            self.register_buffer(
+                "request_shard_index",
+                rank_operand("request_shard_index", tp_rank, device),
+                persistent=False,
+            )
+            self.request_shard_min_rows = int(
+                envs.VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS
+            )
         with torch.device(device or "cpu"):
             set_default_quant_scales(self, register_buffer=True)
         self.cache_owners: tuple[torch.Tensor, ...] = ()
@@ -594,6 +637,18 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             envs.VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE
             and plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION")
             and "mtp" in prefix
+        )
+
+    @staticmethod
+    def _decode_request_shard_mode(main_kv_dcp, tp_size, pcp, prefix):
+        """O1s: whether this layer takes the request-sharded decode selection.
+        Target QSA layers under main-KV DCP with TP > 1 (non-PCP) only."""
+        return bool(
+            envs.VLLM_TPU_QSA_DECODE_REQUEST_SHARD
+            and pcp == 1
+            and main_kv_dcp > 1
+            and tp_size > 1
+            and "mtp" not in prefix
         )
 
     @staticmethod
@@ -824,6 +879,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._decode_token_shard_dcp_op = None
         self._row_shard_dcp_op = None
         self._row_plain_dcp_op = None
+        self._request_shard_dcp_op = None
+        self._request_plain_dcp_op = None
         # The pair-merge ops (not the PCP one) take `global_selection`.
         self._compressed_dcp = False
         if getattr(self, "pcp", 1) > 1:
@@ -975,6 +1032,38 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     self.main_kv_dcp,
                     int(getattr(self, "row_shard_min_rows", 0)),
                 )
+            if getattr(self, "decode_request_shard", False):
+                from .ops.qsa_op import (
+                    build_pooled_qsa_request_plain_dcp_op,
+                    build_pooled_qsa_request_shard_dcp_op,
+                )
+
+                assert not compressed, (
+                    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD and VLLM_TPU_QSA_COMPRESSED_DCP "
+                    "are exclusive"
+                )
+                group = get_tp_group()
+                assert int(group.world_size) == self.tp_size
+                assert int(group.rank_in_group) == self.tp_rank
+                self._request_shard_dcp_op = partial(
+                    build_pooled_qsa_request_shard_dcp_op(
+                        group, pair, self.main_kv_dcp
+                    ),
+                    kv_heads=self.num_kv_heads,
+                    **keywords,
+                )
+                self._request_plain_dcp_op = partial(
+                    build_pooled_qsa_request_plain_dcp_op(pair, self.main_kv_dcp),
+                    kv_heads=self.num_kv_heads,
+                    **keywords,
+                )
+                _log_o1s_bind(
+                    self.tp_rank,
+                    self.tp_size,
+                    self.main_kv_dcp,
+                    self.max_query_len,
+                )
+                _log_o1s_gate(int(getattr(self, "request_shard_min_rows", 0)))
             if envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
                 self._attach_union_probe(pool)
 
@@ -1208,11 +1297,22 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 output = tensor_model_parallel_all_reduce(output)
         return output, selected
 
-    def attend(self, hidden, positions, metadata: QSAMetadata, main_kv_only=False):
+    def attend(
+        self,
+        hidden,
+        positions,
+        metadata: QSAMetadata,
+        main_kv_only=False,
+        request_shard: bool = True,
+    ):
         """Gated attention output before ``o_proj`` (this rank's heads).
-        ``main_kv_only``: see ``attend_with_indices``."""
+        ``main_kv_only`` / ``request_shard``: see ``attend_with_indices``."""
         return self.attend_with_indices(
-            hidden, positions, metadata, main_kv_only=main_kv_only
+            hidden,
+            positions,
+            metadata,
+            main_kv_only=main_kv_only,
+            request_shard=request_shard,
         )[0]
 
     def attend_with_indices(
@@ -1228,6 +1328,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         main_kv_only=False,
         replicated_indexer=False,
         project_shares=False,
+        request_shard=True,
     ):
         """``forward_with_indices`` without the output projection and all-reduce.
 
@@ -1310,6 +1411,18 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     if self._row_shard_applies(hidden, metadata)
                     else row_plain_op,
                     shard_index=self.row_shard_index,
+                    dcp_rank=self.dcp_rank,
+                )
+            elif self._request_shard_applies(hidden, metadata, request_shard):
+                op = partial(
+                    self._request_shard_dcp_op,
+                    shard_index=self.request_shard_index,
+                    dcp_rank=self.dcp_rank,
+                )
+            elif getattr(self, "_request_plain_dcp_op", None) is not None:
+                op = partial(
+                    self._request_plain_dcp_op,
+                    shard_index=self.request_shard_index,
                     dcp_rank=self.dcp_rank,
                 )
             else:
@@ -1419,6 +1532,24 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.tp_size // self.main_kv_dcp,
             self.max_query_len,
             int(getattr(self, "row_shard_min_rows", 0)),
+        )
+
+    def _request_shard_applies(
+        self, hidden, metadata: QSAMetadata, request_shard: bool = True
+    ) -> bool:
+        """O1s: whether this graph takes the request-sharded selection
+        (static per graph: decode-shaped, tokens divisible by TP, >= min_rows).
+        ``request_shard=False`` returns False before reading ``hidden.shape``."""
+        if getattr(self, "_request_shard_dcp_op", None) is None:
+            return False
+        if not request_shard:
+            return False
+        return request_shard_applies(
+            int(hidden.shape[0]),
+            int(metadata.context_lens.shape[0]),
+            self.tp_size,
+            self.max_query_len,
+            int(getattr(self, "request_shard_min_rows", 0)),
         )
 
     def write_selection_sink(self, selected):

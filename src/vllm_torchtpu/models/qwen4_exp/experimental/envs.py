@@ -606,9 +606,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_QUERY_BLOCK": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 0
     ),
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS", 0
+    ),
     "VLLM_TPU_QSA_DECODE_RPA_BKV": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_RPA_BKV", 256
     ),
+    "VLLM_TPU_QSA_DECODE_RPA_FETCH": env_str("VLLM_TPU_QSA_DECODE_RPA_FETCH", ""),
     "VLLM_TPU_QSA_DECODE_RPA_LANES": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_RPA_LANES", 8
     ),
@@ -620,6 +627,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_QSA_DECODE_RPA_UNION": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_RPA_UNION", 0
+    ),
+    "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S", 0
     ),
     "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE": env_bool(
         "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", default=False
@@ -873,6 +883,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", ""
     ),
     "VLLM_TPU_RPA_SCHEDULE_HBM": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM"),
+    "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool("VLLM_TPU_RPA_SCHEDULE_HBM_O1S"),
     "VLLM_TPU_SAMPLER_CANDIDATES_ONLY": env_bool("VLLM_TPU_SAMPLER_CANDIDATES_ONLY"),
     "VLLM_TPU_SAMPLING_COPIES_WHOLE": env_bool("VLLM_TPU_SAMPLING_COPIES_WHOLE"),
     "VLLM_TPU_SAMPLING_PARAMS_MEMO": env_bool("VLLM_TPU_SAMPLING_PARAMS_MEMO"),

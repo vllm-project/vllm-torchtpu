@@ -343,6 +343,7 @@ def _rpa_attention_batch(
     return_lse=False,
     ascending=False,
     read_only=False,
+    schedule_hbm=False,
 ):
     """With ``return_lse`` returns ``(out, lse, cache)``: ``out`` f32 normalized
     over the attended keys and not gated, ``lse`` [rows, heads] (natural log);
@@ -418,10 +419,15 @@ def _rpa_attention_batch(
         fast_kv_fetch=fast_fetch,
         kv_slot=kv_slot,
         compact_kv_schedule=compact,
+        kv_fetch_mode=envs.VLLM_TPU_QSA_DECODE_RPA_FETCH if compact else "",
         # VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY / VLLM_TPU_RPA_SCHEDULE_HBM: same
         # results; passed only when set so the default call is unchanged.
         **({"kv_skip_group": skip_empty} if compact and skip_empty else {}),
-        **({"schedule_in_hbm": True} if envs.VLLM_TPU_RPA_SCHEDULE_HBM else {}),
+        **(
+            {"schedule_in_hbm": True}
+            if schedule_hbm or envs.VLLM_TPU_RPA_SCHEDULE_HBM
+            else {}
+        ),
         **({"return_lse": True} if return_lse else {}),
         **({"read_only_cache": True} if read_only else {}),
     )
@@ -486,6 +492,7 @@ def rpa_attention(
     return_lse=False,
     ascending=False,
     read_only=False,
+    schedule_hbm=False,
 ):
     """With ``return_lse`` returns ``(out, lse, cache)`` (see
     ``_rpa_attention_batch``); ``dcp`` attends this DCP rank's owned keys.
@@ -535,6 +542,7 @@ def rpa_attention(
         **({"return_lse": True} if return_lse else {}),
         **({"ascending": True} if ascending else {}),
         **({"read_only": True} if read_only else {}),
+        **({"schedule_hbm": True} if schedule_hbm else {}),
     )
     if len(q) <= batch_size:
         return attend(q, gate, blocks, lengths, table, cache)
@@ -610,16 +618,27 @@ def union_request_slots(rows, requests, max_query_len):
     return min(calls * UNION_REQUESTS, -(-requests // UNION_REQUESTS) * UNION_REQUESTS)
 
 
-def union_decode_applies(cache, *, kv_heads, ratio, kv_head_offset, max_query_len, dcp):
-    """VLLM_TPU_QSA_DECODE_RPA_UNION covers a verify step's decode branch:
+def union_decode_applies(
+    cache,
+    *,
+    kv_heads,
+    ratio,
+    kv_head_offset,
+    max_query_len,
+    dcp,
+    tile: int | None = None,
+):
+    """VLLM_TPU_QSA_DECODE_RPA_UNION (or VLLM_TPU_QSA_DECODE_RPA_UNION_O1S
+    when ``tile`` is given) covers a verify step's decode branch:
     main-KV DCP in the decode layout, the compact schedule and slot reads,
     1 < max_query_len <= 4, 512-token pages of 4-token groups."""
-    tile = envs.VLLM_TPU_QSA_DECODE_RPA_UNION
+    if tile is None:
+        tile = envs.VLLM_TPU_QSA_DECODE_RPA_UNION
     if not tile:
         return False
     if tile % 128:
         raise ValueError(
-            f"VLLM_TPU_QSA_DECODE_RPA_UNION={tile} must be a multiple of 128"
+            f"VLLM_TPU_QSA_DECODE_RPA_UNION(_O1S)={tile} must be a multiple of 128"
         )
     return bool(
         1 < max_query_len <= 4
@@ -633,7 +652,18 @@ def union_decode_applies(cache, *, kv_heads, ratio, kv_head_offset, max_query_le
     )
 
 
-def union_metadata(blocks, lengths, table, starts, *, rows, ratio, max_query_len, dcp):
+def union_metadata(
+    blocks,
+    lengths,
+    table,
+    starts,
+    *,
+    rows,
+    ratio,
+    max_query_len,
+    dcp,
+    tile: int | None = None,
+):
     """``(starts, pages, sel, meta, live)`` for ``union_decode_attention``: the
     covered requests' starts, and their union pages, per-token row words and
     meta from the SparseCore kernel (qsa_union_meta), with each row's
@@ -643,7 +673,9 @@ def union_metadata(blocks, lengths, table, starts, *, rows, ratio, max_query_len
         union_sc_metadata,
     )
 
-    slots = union_page_slots(blocks.shape[1], ratio, envs.VLLM_TPU_QSA_DECODE_RPA_UNION)
+    if tile is None:
+        tile = envs.VLLM_TPU_QSA_DECODE_RPA_UNION
+    slots = union_page_slots(blocks.shape[1], ratio, tile)
     starts = starts.astype(jnp.int32)
     covered = union_request_slots(rows, len(starts) - 1, max_query_len)
     if covered < len(starts) - 1:
@@ -682,6 +714,8 @@ def union_decode_attention(
     dcp,
     read_only=False,
     metadata=None,
+    tile: int | None = None,
+    schedule_hbm=False,
 ):
     """Verify-step attention on this DCP rank's owned keys, one RPA sequence
     per request over the union of its rows' owned pages.
@@ -705,7 +739,8 @@ def union_decode_attention(
         wrapper,
     )
 
-    tile = envs.VLLM_TPU_QSA_DECODE_RPA_UNION
+    if tile is None:
+        tile = envs.VLLM_TPU_QSA_DECODE_RPA_UNION
     if metadata is None:
         metadata = union_metadata(
             blocks,
@@ -716,6 +751,7 @@ def union_decode_attention(
             ratio=ratio,
             max_query_len=max_query_len,
             dcp=dcp,
+            tile=tile,
         )
     from . import qsa_fused_union_keys
 
@@ -828,7 +864,11 @@ def union_decode_attention(
             decode_query_size=max_query_len,
             selection_bits=sel[part],
             **({"read_only_cache": True} if read_only else {}),
-            **({"schedule_in_hbm": True} if envs.VLLM_TPU_RPA_SCHEDULE_HBM else {}),
+            **(
+                {"schedule_in_hbm": True}
+                if schedule_hbm or envs.VLLM_TPU_RPA_SCHEDULE_HBM
+                else {}
+            ),
             **({"selection_word_rows": True} if lean else {}),
             **({"carry": carry, "return_carry": True} if chained else {}),
         )
@@ -870,6 +910,7 @@ def decode_attention(
     return_lse=False,
     ascending=False,
     read_only=False,
+    schedule_hbm=False,
 ):
     """Per-row decode attention via batched RPA.
 
@@ -920,6 +961,7 @@ def decode_attention(
         **({"return_lse": True} if return_lse else {}),
         **({"ascending": True} if ascending else {}),
         **({"read_only": True} if read_only else {}),
+        **({"schedule_hbm": True} if schedule_hbm else {}),
     )
     *outs, cache = result
     outs = [x[:, : q.shape[1]] if trailing else x for x in outs]
@@ -944,6 +986,7 @@ def _decode_attention(
     return_lse=False,
     ascending=False,
     read_only=False,
+    schedule_hbm=False,
 ):
     options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
     if kv_head_offset:
@@ -966,6 +1009,8 @@ def _decode_attention(
         options["ascending"] = True
     if read_only:
         options["read_only"] = True
+    if schedule_hbm:
+        options["schedule_hbm"] = True
 
     return rpa_attention(q, gate, blocks, lengths, table, cache, **options)
 
@@ -1479,6 +1524,7 @@ def qsa_attention(
     dcp=None,
     ascending=False,
     union=False,
+    o1s_target=False,
 ) -> Any:
     """Route a decode prefix to per-row decode and the remaining rows to prefill.
 
@@ -1545,13 +1591,21 @@ def qsa_attention(
         )
         return split(output, lengths, cache)
     if len(query) <= (len(starts) - 1) * max_query_len:
-        if union and union_decode_applies(
+        if o1s_target and envs.VLLM_TPU_RPA_SCHEDULE_HBM_O1S:
+            options = dict(options, schedule_hbm=True)
+        active_union_tile = (
+            envs.VLLM_TPU_QSA_DECODE_RPA_UNION_O1S
+            if o1s_target and envs.VLLM_TPU_QSA_DECODE_RPA_UNION_O1S
+            else (envs.VLLM_TPU_QSA_DECODE_RPA_UNION if union else 0)
+        )
+        if active_union_tile and union_decode_applies(
             cache,
             kv_heads=kv_heads,
             ratio=ratio,
             kv_head_offset=kv_head_offset,
             max_query_len=max_query_len,
             dcp=dcp,
+            tile=active_union_tile,
         ):
             first = None
             if _UNION_META_FIRST:
@@ -1564,6 +1618,7 @@ def qsa_attention(
                     ratio=ratio,
                     max_query_len=max_query_len,
                     dcp=dcp,
+                    tile=active_union_tile,
                 )
 
             def by_union(operands):
@@ -1583,6 +1638,8 @@ def qsa_attention(
                     dcp=dcp,
                     read_only=True,
                     metadata=meta,
+                    tile=active_union_tile,
+                    schedule_hbm=bool(options.get("schedule_hbm")),
                 )
                 return out, lse
 
@@ -1612,7 +1669,7 @@ def qsa_attention(
             logger.info_once(
                 "QSA decode RPA union: %d-token tile, %d rows, %d request slots, "
                 "%d covered, own lists %s",
-                envs.VLLM_TPU_QSA_DECODE_RPA_UNION,
+                active_union_tile,
                 len(query),
                 len(starts) - 1,
                 covered,
