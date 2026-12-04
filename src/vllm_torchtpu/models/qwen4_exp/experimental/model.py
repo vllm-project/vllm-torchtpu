@@ -878,14 +878,13 @@ class Qwen4ExpBackbone(nn.Module):
         for attention in attentions[1:]:
             attention.rope_cache = attentions[0].rope_cache
         # VLLM_TPU_QSA_STEP_PLAN (default off): index of the first target QSA
-        # layer that builds the step plan for row-shard graphs.
+        # layer in this PP stage that builds the step plan for row-shard graphs.
         self._step_plan_layer = next(
             (
                 i
-                for i, layer in enumerate(
-                    cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
-                )
-                if layer.layer_type == "full_attention"
+                for i in self.stage
+                for layer in (cast(Qwen4ExpDecoderLayer, self.layers[i]),)
+                if getattr(layer, "layer_type", None) == "full_attention"
                 and getattr(layer.self_attn, "step_plan_enabled", False)
             ),
             None,
