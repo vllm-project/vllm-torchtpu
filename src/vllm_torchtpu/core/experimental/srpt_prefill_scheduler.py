@@ -71,6 +71,31 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+SCHEDULER_CLS = (
+    "vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler"
+)
+
+
+def load_levels_apply(vllm_config) -> bool:
+    """Whether the scheduler picks its step budget from the load: EP-DP
+    lockstep with every rank on one host (the shared load board), not off."""
+    pc = vllm_config.parallel_config
+    return (
+        envs.VLLM_TPU_SRPT_LOAD_BUDGET
+        and pc.data_parallel_size > 1
+        and pc.enable_expert_parallel
+        and pc.data_parallel_size_local == pc.data_parallel_size
+    )
+
+
+def decode_rows(vllm_config) -> int:
+    """Token slots one running request takes in a decode step."""
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return 1
+    return 1 + spec.num_speculative_tokens + spec.max_num_new_slots_for_drafting
+
+
 _MAX_BACKOFF_SHIFT = 6
 _BUDGET_LOG_INTERVAL_S = 60.0
 
@@ -98,16 +123,18 @@ class SrptPrefillScheduler(AsyncScheduler):
 
     def _make_load_budget(self) -> dp_load_budget.LoadBudget | None:
         pc = self.vllm_config.parallel_config
-        lockstep = pc.data_parallel_size > 1 and pc.enable_expert_parallel
-        if not (envs.VLLM_TPU_SRPT_LOAD_BUDGET and lockstep):
-            return None
-        if pc.data_parallel_size_local != pc.data_parallel_size:
-            logger.warning(
-                "SrptPrefillScheduler: step budget by load is off: its load "
-                "board needs every DP rank on one host (%d of %d here)",
-                pc.data_parallel_size_local,
-                pc.data_parallel_size,
-            )
+        if not load_levels_apply(self.vllm_config):
+            if (
+                envs.VLLM_TPU_SRPT_LOAD_BUDGET
+                and pc.data_parallel_size > 1
+                and pc.enable_expert_parallel
+            ):
+                logger.warning(
+                    "SrptPrefillScheduler: step budget by load is off: its load "
+                    "board needs every DP rank on one host (%d of %d here)",
+                    pc.data_parallel_size_local,
+                    pc.data_parallel_size,
+                )
             return None
         rank = pc.data_parallel_rank_local
         logger.info(
@@ -136,11 +163,8 @@ class SrptPrefillScheduler(AsyncScheduler):
         budget = self._load_budget.budget()
         if budget is None or budget >= self.scheduler_config.max_num_batched_tokens:
             return None
-        spec = self.vllm_config.speculative_config
-        rows = 1 + (spec.num_speculative_tokens if spec is not None else 0)
-        rows += spec.max_num_new_slots_for_drafting if spec is not None else 0
         decodes = sum(1 for r in self.running if not r.is_prefill_chunk)
-        return max(budget, decodes * rows)
+        return max(budget, decodes * decode_rows(self.vllm_config))
 
     def _log_budget(self, tokens: int) -> None:
         self._budget_steps[tokens] += 1

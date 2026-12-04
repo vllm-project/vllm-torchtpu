@@ -30,8 +30,9 @@ rank has attached; the mappings keep it alive.
 
 Levels are (load, tokens) pairs: from a smoothed load of ``load`` requests
 the step budget is ``tokens``. A level is left once the load falls below
-``HYSTERESIS`` times its threshold. Below the first level the scheduler keeps
-its configured ``max_num_batched_tokens``.
+``HYSTERESIS`` times its threshold. Below the first level the step budget is
+``max_num_batched_tokens``, which the TPU platform lowers to ``BASE_TOKENS``
+when larger (never below a decode step of ``max_num_seqs`` requests).
 """
 
 from __future__ import annotations
@@ -52,9 +53,10 @@ class Level(NamedTuple):
 
 
 # Calibrated on one configuration only: DeepSeek-V4.1-Flash AgentX, DP8
-# lockstep on one 2x2x1 host with max_num_batched_tokens=1024. There client
+# lockstep on one 2x2x1 host with a base budget of 1024 tokens. There client
 # concurrency 4 and 32 stay below 8 requests, 64 crosses it ~2.5 % of the
 # time, 128-256 sit between 8 and 48 and 320 mostly above 48.
+BASE_TOKENS = 1024
 LEVELS = (Level(8.0, 256), Level(48.0, 512))
 TAU_S = 20.0
 HYSTERESIS = 0.75
