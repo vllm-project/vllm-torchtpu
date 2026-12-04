@@ -136,6 +136,8 @@ def _kernel(
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
 ):
+    # NoPE-only gather (`rope_hbm_ref is None`): no RoPE inputs or output.
+    nope_only = rope_hbm_ref is None
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     live_batches = owner_batches = None
     if live_hbm_ref is not None:
@@ -160,8 +162,6 @@ def _kernel(
         def body(*refs):
             atom = pl.program_id(0)
             nope_inputs = refs[:ROPE_PACKING]
-            rope_inputs = refs[ROPE_PACKING : 2 * ROPE_PACKING]
-            rope_output = refs[-1]
 
             nope_copies = []
             for stream in range(ROPE_PACKING):
@@ -172,6 +172,12 @@ def _kernel(
                 )
                 copy.start()
                 nope_copies.append(copy)
+            if nope_only:
+                for copy in nope_copies:
+                    copy.wait()
+                return
+            rope_inputs = refs[ROPE_PACKING : 2 * ROPE_PACKING]
+            rope_output = refs[-1]
             if wait_mode == "before_rope":
                 for copy in nope_copies:
                     copy.wait()
@@ -208,6 +214,15 @@ def _kernel(
         )
 
         def run_inner():
+            if nope_only:
+                pltpu.emit_pipeline(
+                    body,
+                    grid=(atoms_per_batch,),
+                    in_specs=nope_specs,
+                    out_specs=(),
+                    no_pipelining=not serve_pipelined,
+                )(*([nope_hbm_ref] * ROPE_PACKING))
+                return
             pltpu.emit_pipeline(
                 body,
                 grid=(atoms_per_batch,),
@@ -429,6 +444,23 @@ def _ring_kernel(
             rope_write(num_atoms - 2).wait()
 
 
+def gather_atoms_per_batch(max_possible_atoms: int, requested: int) -> int:
+    """Largest divisor of ``max_possible_atoms`` that is at most ``requested``.
+
+    Every owner serves whole logical batches of ``atoms * OCCURRENCES_PER_ATOM``
+    rows, so the atom count must divide the total atoms of ``out_size``. A
+    request that already divides it (or exceeds it) is kept (or clamped), so
+    only otherwise indivisible sizes change. Returns ``requested`` when it is
+    not positive.
+    """
+    if requested <= 0 or max_possible_atoms <= 0:
+        return requested
+    for atoms in range(min(requested, max_possible_atoms), 0, -1):
+        if max_possible_atoms % atoms == 0:
+            return atoms
+    return 1
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -479,13 +511,83 @@ def dsa_gather_native_sc(
     exceeds 80% of subcore VMEM, the ``emit_pipeline`` path is used (logging a
     one-time warning for unexpected fallbacks).
     """
+    nope, rope = _gather(
+        nope_cache,
+        rope_cache,
+        indices,
+        out_size=out_size,
+        atoms_per_batch=atoms_per_batch,
+        wait_mode=wait_mode,
+        serve_pipelined=serve_pipelined,
+        num_live_indices=num_live_indices,
+        live_multiple=live_multiple,
+        ring_slots=ring_slots,
+    )
+    assert rope is not None
+    return nope, rope
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "out_size",
+        "atoms_per_batch",
+        "serve_pipelined",
+        "live_multiple",
+    ),
+)
+def dsa_gather_native_sc_nope(
+    nope_cache: jax.Array,
+    indices: jax.Array,
+    *,
+    out_size: int,
+    atoms_per_batch: int = 16,
+    serve_pipelined: bool = True,
+    num_live_indices: jax.Array | None = None,
+    live_multiple: int = 1,
+) -> jax.Array:
+    """``dsa_gather_native_sc`` for a NoPE-only cache (``qk_rope_head_dim=0``).
+
+    Gathers only the 128-word NOPE rows: no RoPE cache, no RoPE output and no
+    register transpose. Same indices, live bound and atom stepping.
+    """
+    nope, rope = _gather(
+        nope_cache,
+        None,
+        indices,
+        out_size=out_size,
+        atoms_per_batch=atoms_per_batch,
+        wait_mode="before_rope",
+        serve_pipelined=serve_pipelined,
+        num_live_indices=num_live_indices,
+        live_multiple=live_multiple,
+    )
+    assert rope is None
+    return nope
+
+
+def _gather(
+    nope_cache: jax.Array,
+    rope_cache: jax.Array | None,
+    indices: jax.Array,
+    *,
+    out_size: int,
+    atoms_per_batch: int,
+    wait_mode: str,
+    serve_pipelined: bool,
+    num_live_indices: jax.Array | None,
+    live_multiple: int,
+    ring_slots: int = 0,
+) -> tuple[jax.Array, jax.Array | None]:
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
     if ring_slots != 0 and (ring_slots < 2 or (ring_slots & (ring_slots - 1)) != 0):
         raise ValueError(f"ring_slots ({ring_slots}) must be 0 or a power of two >= 2")
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:
         raise ValueError("native-SC NOPE must be explicit uint32[...,128]")
-    if rope_cache.dtype != jnp.uint32 or rope_cache.shape[-1] != 128:
+    if rope_cache is not None and (
+        rope_cache.dtype != jnp.uint32 or rope_cache.shape[-1] != 128
+    ):
         raise ValueError("native-SC ROPE must be banded uint32[...,128]")
     if indices.dtype != jnp.int32 or indices.ndim != 2:
         raise ValueError("indices must be int32[query, topk]")
@@ -494,13 +596,17 @@ def dsa_gather_native_sc(
 
     nope_rows_view = nope_cache.reshape(-1, 128)
     num_tokens = nope_rows_view.shape[0]
-    if num_tokens <= 0 or rope_cache.size % num_tokens != 0:
+    nope_only = rope_cache is None
+    if nope_only:
+        rope_words = 0
+    elif num_tokens <= 0 or rope_cache.size % num_tokens != 0:
         raise ValueError(
             f"ROPE cache ({rope_cache.size} words) must divide evenly across "
             f"NOPE tokens ({num_tokens})"
         )
-    rope_words = rope_cache.size // num_tokens
-    if (
+    else:
+        rope_words = rope_cache.size // num_tokens
+    if not nope_only and (
         rope_words <= 0
         or rope_words % NUM_LANES != 0
         or ROPE_PACKING * rope_words > 128
@@ -510,7 +616,7 @@ def dsa_gather_native_sc(
             f"derived rope_words ({rope_words}) must be a positive multiple of "
             f"{NUM_LANES} dividing 128 with {ROPE_PACKING} * rope_words <= 128"
         )
-    rope_rows_view = rope_cache.reshape(-1, rope_words)
+    rope_rows_view = None if rope_cache is None else rope_cache.reshape(-1, rope_words)
 
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
@@ -524,8 +630,8 @@ def dsa_gather_native_sc(
     num_owners = num_cores * num_subcores
 
     max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
-    if atoms_per_batch > max_possible_atoms > 0:
-        atoms_per_batch = max_possible_atoms
+    if max_possible_atoms > 0:
+        atoms_per_batch = gather_atoms_per_batch(max_possible_atoms, atoms_per_batch)
     if atoms_per_batch <= 0:
         raise ValueError(
             f"atoms_per_batch ({atoms_per_batch}) must be > 0 "
@@ -551,7 +657,7 @@ def dsa_gather_native_sc(
         int(sc_info.vmem_capacity_bytes * 0.8) if sc_info is not None else None
     )
     use_ring = False
-    if ring_slots >= 2 and atoms_per_batch > ring_slots:
+    if not nope_only and ring_slots >= 2 and atoms_per_batch > ring_slots:
         if atoms_per_batch & (atoms_per_batch - 1) != 0:
             logger.warning_once(
                 "dsa_gather_native_sc falling back to emit_pipeline: "
@@ -615,7 +721,7 @@ def dsa_gather_native_sc(
         scratch_types = {"sem_ref": pltpu.SemaphoreType.DMA((ROPE_PACKING,))}
         operands = [
             nope_rows_view,
-            rope_rows_view,
+            *(() if nope_only else (rope_rows_view,)),
             indices.reshape(num_batches, atoms_per_batch, ROPE_PACKING, NUM_LANES),
         ]
     guard_tail = False
@@ -675,6 +781,20 @@ def dsa_gather_native_sc(
             guard_tail=guard_tail,
             rope_words=rope_words,
         )
+    if nope_only:
+        return (
+            _nope_only_call(
+                body,
+                live,
+                out_size,
+                scratch_types,
+                mesh,
+                atoms_per_batch,
+                serve_pipelined,
+                operands,
+            ),
+            None,
+        )
     if live:
         inner = body
 
@@ -702,5 +822,44 @@ def dsa_gather_native_sc(
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
             f"{'_live' if live else ''}"
+        ),
+    )(*operands)
+
+
+def _nope_only_call(
+    body,
+    live,
+    out_size,
+    scratch_types,
+    mesh,
+    atoms_per_batch,
+    serve_pipelined,
+    operands,
+):
+    """Run the gather kernel without RoPE refs (``_kernel`` with None slots)."""
+    inner = body
+    if live:
+
+        def body(nope, idx, live_hbm, nope_o, **scr):
+            return inner(nope, None, idx, nope_o, None, live_hbm_ref=live_hbm, **scr)
+
+    else:
+
+        def body(nope, idx, nope_o, **scr):
+            return inner(nope, None, idx, nope_o, None, **scr)
+
+    return core_map_helper.kernel(
+        body,
+        out_type=jax.ShapeDtypeStruct((out_size, 128), jnp.uint32),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=False,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        scratch_types=scratch_types,
+        mesh=mesh,
+        name=(
+            f"sc_native_sc_gather_nope_a{atoms_per_batch}_"
+            f"{'pipe' if serve_pipelined else 'nopipe'}{'_live' if live else ''}"
         ),
     )(*operands)

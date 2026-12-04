@@ -14,7 +14,8 @@
 """TPU-Friendly MLA Ragged Paged Attention kernel - GLM5.2 DeepSeek Sparse Attention."""
 
 import functools
-from typing import cast
+from collections.abc import Callable
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -455,6 +456,9 @@ def _attention_kernel(
     # exactly like the uncapped path. Tokens with more than `bkv_sz` live rows
     # are recomputed over all their windows by an online-softmax fix-up with
     # double-buffered window DMAs (two-slot scratch trails the usual scratch).
+    # NoPE-only (`cache_kv_rope_hbm_ref is None`, qk_rope_head_dim=0): no RoPE
+    # input, VMEM buffers or DMAs; the key is the 512-wide latent alone.
+    nope_only = cache_kv_rope_hbm_ref is None
     q_pe_hbm_ref = None
     bq_pe_x2_ref = None
     if split_q:
@@ -589,7 +593,7 @@ def _attention_kernel(
         sem_rope = sems.at[3, bkv_sem_idx]
 
         bkv_nope_vmem_ref = bkv_nope_x2_ref.at[bkv_sem_idx, :]
-        bkv_rope_vmem_ref = bkv_rope_x2_ref.at[bkv_sem_idx, :]
+        bkv_rope_vmem_ref = None if nope_only else bkv_rope_x2_ref.at[bkv_sem_idx, :]
 
         # The index into cache_kv_hbm_ref should be relative to the current
         # chunk.
@@ -601,17 +605,19 @@ def _attention_kernel(
                 sem_nope,
                 wait,
             )
-            _async_copy(
-                cache_kv_rope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
-                bkv_rope_vmem_ref,
-                sem_rope,
-                wait,
-            )
+            if not nope_only:
+                _async_copy(
+                    cache_kv_rope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
+                    bkv_rope_vmem_ref,
+                    sem_rope,
+                    wait,
+                )
         else:
             dst_nope = bkv_nope_vmem_ref
             _async_copy(src=dst_nope, dst=dst_nope, sem=sem_nope, wait=True)
-            dst_rope = bkv_rope_vmem_ref
-            _async_copy(src=dst_rope, dst=dst_rope, sem=sem_rope, wait=True)
+            if not nope_only:
+                dst_rope = bkv_rope_vmem_ref
+                _async_copy(src=dst_rope, dst=dst_rope, sem=sem_rope, wait=True)
 
     def _fetch_bq_batch(seq_idx_start, bq_sem_idx, *, wait=False):
         sem = sems.at[1, bq_sem_idx]
@@ -731,10 +737,15 @@ def _attention_kernel(
             pick = lax.broadcasted_iota(jnp.int32, tile_ref.shape, 0) == batch_idx
             tile_ref[...] = jnp.where(pick, row, tile_ref[...])
 
+    def rope_rows(bkv_sem_idx, batch_idx):
+        if nope_only:
+            return None
+        return bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx]
+
     def load_bkv(bkv_sem_idx, batch_idx):
         return unpack_bkv(
             bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx],
-            bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
+            rope_rows(bkv_sem_idx, batch_idx),
             lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
         )
 
@@ -748,15 +759,19 @@ def _attention_kernel(
         bkv_nope = bkv_nope.reshape(bkv_sz, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
 
-        bkv_rope = bkv_rope_ref[...]
-        if sparsecore_layout:
-            # The native gather's delta-swap produces four-token grouped
-            # uint32[128] rows. Expanding their byte lanes recovers one
-            # contiguous 128-byte row per selected token.
-            bkv_rope = pltpu.bitcast(bkv_rope, jnp.uint8)
-            bkv_rope = bkv_rope.reshape(bkv_sz, 128)
-        bkv_rope = pltpu.bitcast(bkv_rope, jnp.float8_e4m3fn)
-        bkv = jnp.concatenate([bkv_nope, bkv_rope], axis=-1)
+        if bkv_rope_ref is None:
+            # NoPE-only (qk_rope_head_dim=0): the key is the latent alone.
+            bkv = bkv_nope
+        else:
+            bkv_rope = bkv_rope_ref[...]
+            if sparsecore_layout:
+                # The native gather's delta-swap produces four-token grouped
+                # uint32[128] rows. Expanding their byte lanes recovers one
+                # contiguous 128-byte row per selected token.
+                bkv_rope = pltpu.bitcast(bkv_rope, jnp.uint8)
+                bkv_rope = bkv_rope.reshape(bkv_sz, 128)
+            bkv_rope = pltpu.bitcast(bkv_rope, jnp.float8_e4m3fn)
+            bkv = jnp.concatenate([bkv_nope, bkv_rope], axis=-1)
 
         # Pad kv (576) to q's 128-aligned head_dim (640); the padded dims are
         # no-ops in the einsums since q's padded dims are also zero.
@@ -791,12 +806,15 @@ def _attention_kernel(
 
         def window_copies(local_idx, j, slot):
             row = j * chunk_rows + local_idx
+            nope_copy = pltpu.make_async_copy(
+                cache_kv_nope_hbm_ref.at[row],
+                fix_nope_ref.at[slot],
+                fix_sems.at[0, slot],
+            )
+            if nope_only:
+                return (nope_copy,)
             return (
-                pltpu.make_async_copy(
-                    cache_kv_nope_hbm_ref.at[row],
-                    fix_nope_ref.at[slot],
-                    fix_sems.at[0, slot],
-                ),
+                nope_copy,
                 pltpu.make_async_copy(
                     cache_kv_rope_hbm_ref.at[row],
                     fix_rope_ref.at[slot],
@@ -839,7 +857,7 @@ def _attention_kernel(
                     q,
                     unpack_bkv(
                         bkv_nope_x2_ref.at[bi_sem_idx, batch_idx],
-                        bkv_rope_x2_ref.at[bi_sem_idx, batch_idx],
+                        rope_rows(bi_sem_idx, batch_idx),
                         lambda: kv_len,
                     ),
                     kv_len,
@@ -857,7 +875,9 @@ def _attention_kernel(
                         cp.wait()
                     rem = kv_len - j * bkv_sz
                     kv = unpack_bkv(
-                        fix_nope_ref.at[slot], fix_rope_ref.at[slot], lambda: rem
+                        fix_nope_ref.at[slot],
+                        None if nope_only else fix_rope_ref.at[slot],
+                        lambda: rem,
                     )
                     accumulate(q, kv, rem)
                     return window_carry
@@ -999,6 +1019,59 @@ def _attention_kernel(
     ### ------- Kernel end ------- ###
 
 
+def _native_sc_gather(
+    cache_kv_nope: jax.Array,
+    cache_kv_rope: jax.Array | None,
+    indices: jax.Array,
+    *,
+    wait_mode: str,
+    ring_slots: int = 0,
+    **kwargs: Any,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Native-SC gather of (nope, rope) rows, or nope rows alone (rope None)."""
+    if cache_kv_rope is None:
+        return native_sc_gather.dsa_gather_native_sc_nope(
+            cache_kv_nope, indices, **kwargs
+        ), None
+    return native_sc_gather.dsa_gather_native_sc(
+        cache_kv_nope,
+        cache_kv_rope,
+        indices,
+        wait_mode=wait_mode,
+        ring_slots=ring_slots,
+        **kwargs,
+    )
+
+
+def _nope_only_kernel_body(
+    kernel_body: Callable[..., None],
+    *,
+    num_prefetch: int,
+    return_lse: bool,
+    capped: bool,
+) -> Callable[..., None]:
+    """Adapt `_attention_kernel` to a call without RoPE operand and scratch.
+
+    The pallas_call passes no RoPE cache, RoPE VMEM double buffer or RoPE
+    fix-up slot; this puts None in their positional slots.
+    """
+    # lse (in) + o + lse (out), or o alone, precede the scratch refs.
+    num_io = 3 if return_lse else 1
+
+    def body(*refs):
+        refs = list(refs)
+        head = refs[: num_prefetch + 2]  # prefetches, q, cache_kv_nope
+        rest = refs[num_prefetch + 2 :]
+        # bkv_nope double buffer, then the (absent) bkv_rope one.
+        rest = rest[: num_io + 1] + [None] + rest[num_io + 1 :]
+        if capped:
+            # Fix-up refs: nope slot, (absent) rope slot, m, l, acc, sems.
+            rest = rest[:-4] + [None] + rest[-4:]
+        return kernel_body(*head, None, *rest)
+
+    return body
+
+
 def _chunk_kernel_batch_size(
     chunk_size: int,
     attention_kernel_batch_size: int,
@@ -1086,7 +1159,8 @@ def sparse_ragged_paged_attention(
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
     # SparseCore: u32[pages, page_size/tokens_per_row, 128].
-    cache_kv_rope: jax.Array,
+    # None: NoPE-only attention (qk_rope_head_dim=0, SparseCore layout).
+    cache_kv_rope: jax.Array | None,
     topk_indices: jax.Array,  # i32[max_num_tokens, csa_topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -1118,7 +1192,10 @@ def sparse_ragged_paged_attention(
     Args:
       q: concatenated all sequences' queries.
       cache_kv_nope: the current kv cache for nope.
-      cache_kv_rope: the current kv cache for rope.
+      cache_kv_rope: the current kv cache for rope, or None for NoPE-only
+        attention (`qk_rope_head_dim=0`): `q` is then the latent query alone
+        (no rope part, no `q_pe`) and keys are the NoPE rows alone. SparseCore
+        layout only.
       topk_indices: for each query token, the indices of the top k key tokens to
         attend to.
       page_indices: flattened page indices look-up table by (seq_id, page_id).
@@ -1193,15 +1270,22 @@ def sparse_ragged_paged_attention(
             f"{SPARSECORE_CACHE_LAYOUT!r}, got {cache_layout!r}"
         )
     sparsecore_layout = cache_layout == SPARSECORE_CACHE_LAYOUT
-    if sparsecore_layout:
-        if (
-            cache_kv_nope.dtype != jnp.uint32
-            or cache_kv_nope.ndim != 3
-            or cache_kv_nope.shape[-1] != 128
-        ):
-            raise ValueError(
-                "sparsecore NOPE cache must be uint32[pages,page_size,128]"
-            )
+    nope_only = cache_kv_rope is None
+    if nope_only and not sparsecore_layout:
+        raise NotImplementedError(
+            "NoPE-only sparse MLA (no rope cache) needs the sparsecore layout"
+        )
+    if nope_only and q_pe is not None:
+        raise ValueError("NoPE-only sparse MLA takes no q_pe")
+    if sparsecore_layout and (
+        cache_kv_nope.dtype != jnp.uint32
+        or cache_kv_nope.ndim != 3
+        or cache_kv_nope.shape[-1] != 128
+    ):
+        raise ValueError("sparsecore NOPE cache must be uint32[pages,page_size,128]")
+    # Rope tokens packed per 128-word rope row; unused without a rope cache.
+    rope_tokens_per_row = 0
+    if sparsecore_layout and cache_kv_rope is not None:
         if (
             cache_kv_rope.dtype != jnp.uint32
             or cache_kv_rope.ndim != 3
@@ -1228,7 +1312,8 @@ def sparse_ragged_paged_attention(
                 f"sparsecore ROPE cache packs {rope_tokens_per_row} tokens per "
                 "128-word row, which is incompatible with SparseCore gather"
             )
-    else:
+    elif cache_kv_rope is not None:
+        # Tensorcore layout (NoPE-only was rejected above).
         rope_tokens_per_row = 4
         if (
             cache_kv_nope.dtype != jnp.uint8
@@ -1246,20 +1331,26 @@ def sparse_ragged_paged_attention(
             raise ValueError(
                 "tensorcore ROPE cache must be uint8[pages,page_size/4,4,128]"
             )
-    if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
-        raise ValueError(
-            f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
-            f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
-        )
-    if (
-        cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
-        or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
-    ):
-        raise ValueError(
-            "NOPE and ROPE caches must have matching page counts and page geometry"
-        )
+    if cache_kv_rope is not None:
+        if cache_kv_nope.size != rope_tokens_per_row * cache_kv_rope.size:
+            raise ValueError(
+                f"NOPE cache size ({cache_kv_nope.size}) must be exactly "
+                f"{rope_tokens_per_row} * ROPE cache size ({cache_kv_rope.size})"
+            )
+        if (
+            cache_kv_nope.shape[0] != cache_kv_rope.shape[0]
+            or cache_kv_nope.shape[1] != rope_tokens_per_row * cache_kv_rope.shape[1]
+        ):
+            raise ValueError(
+                "NOPE and ROPE caches must have matching page counts and page geometry"
+            )
 
     _, actual_num_q_heads, actual_head_dim = q.shape
+    latent_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
+    if nope_only and actual_head_dim != latent_dim:
+        raise ValueError(
+            f"NoPE-only q must be the {latent_dim}-wide latent, got {actual_head_dim}"
+        )
 
     if q_pe is not None:
         if q_pe.ndim != 3 or q_pe.shape[:2] != q.shape[:2] or q_pe.dtype != q.dtype:
@@ -1477,7 +1568,8 @@ def sparse_attention_chunk(
     cache_kv_nope: jax.Array,
     # TensorCore: u8[pages, page_size/4, 4, 128].
     # SparseCore: u32[pages, page_size / tokens_per_row, 128].
-    cache_kv_rope: jax.Array,
+    # None: NoPE-only (SparseCore layout).
+    cache_kv_rope: jax.Array | None,
     kv_lens: jax.Array,  # i32[max_num_tokens]
     physical_indices: jax.Array | None,  # i32[max_num_tokens, csa_topk]
     lse: jax.Array | None,  # f32[max_num_tokens, num_q_heads, 1]
@@ -1555,7 +1647,8 @@ def sparse_attention_chunk(
         q: jax.Array,  # [max_num_tokens, num_q_heads, head_dim]
         # [num_tokens, topk * WORD_BYTES, TILE_LANE_BYTES] (gathered raw tiles)
         cache_kv_nope: jax.Array,
-        cache_kv_rope: jax.Array,  # [num_tokens, topk, rope_dim] (gathered)
+        # [num_tokens, topk, rope_dim] (gathered); None when NoPE-only.
+        cache_kv_rope: jax.Array | None,
         kv_lens: jax.Array,  # i32[max_num_tokens]
         start_seq_idx: int,
         end_seq_idx: jax.Array,  # i32
@@ -1565,11 +1658,13 @@ def sparse_attention_chunk(
         batch_size = kernel_batch_size
         end_seq_idx = jnp.maximum(start_seq_idx, end_seq_idx)
         grid = (cdiv(end_seq_idx - start_seq_idx, batch_size),)
+        nope_only = cache_kv_rope is None
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),  # q
             pl.BlockSpec(memory_space=pltpu.HBM),  # cache_kv_nope
-            pl.BlockSpec(memory_space=pltpu.HBM),  # cache_kv_rope
         ]
+        if not nope_only:
+            in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # cache_kv_rope
         if split_q:
             in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # q_pe
 
@@ -1583,15 +1678,20 @@ def sparse_attention_chunk(
 
         # One batch entry's worth of gathered top-k rows, per cache.
         nope_tile = cache_kv_nope.shape[1:]
-        rope_tile = cache_kv_rope.shape[1:]
         bkv_nope_double_buf = pltpu.VMEM(
             (2, batch_size, *nope_tile),
             cache_kv_nope.dtype,
         )
-        bkv_rope_double_buf = pltpu.VMEM(
-            (2, batch_size, *rope_tile),
-            cache_kv_rope.dtype,
-        )
+        rope_scratch = []
+        rope_tile: tuple[int, ...] = ()
+        if cache_kv_rope is not None:
+            rope_tile = cache_kv_rope.shape[1:]
+            rope_scratch.append(
+                pltpu.VMEM(
+                    (2, batch_size, *rope_tile),
+                    cache_kv_rope.dtype,
+                )
+            )
 
         bq_double_buf = pltpu.VMEM(
             (2, batch_size, num_q_heads, q.shape[-1]),
@@ -1602,7 +1702,7 @@ def sparse_attention_chunk(
 
         scratch_shapes = [
             bkv_nope_double_buf,
-            bkv_rope_double_buf,
+            *rope_scratch,
             bq_double_buf,
             bo_double_buf,  # Double buffering for output block.
         ]
@@ -1623,7 +1723,11 @@ def sparse_attention_chunk(
             # accumulator, and a semaphore per (cache, slot).
             scratch_shapes += [
                 pltpu.VMEM((2, *nope_tile), cache_kv_nope.dtype),
-                pltpu.VMEM((2, *rope_tile), cache_kv_rope.dtype),
+                *(
+                    []
+                    if cache_kv_rope is None
+                    else [pltpu.VMEM((2, *rope_tile), cache_kv_rope.dtype)]
+                ),
                 pltpu.VMEM((num_q_heads, 1), jnp.float32),
                 pltpu.VMEM((num_q_heads, 1), jnp.float32),
                 pltpu.VMEM((num_q_heads, head_dim), jnp.float32),
@@ -1656,9 +1760,17 @@ def sparse_attention_chunk(
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
         )
+        if nope_only:
+            kernel_body = _nope_only_kernel_body(
+                kernel_body,
+                num_prefetch=len(scalar_prefetches),
+                return_lse=return_lse,
+                capped=capped_windows is not None,
+            )
 
         scope_name = (
-            f"MLA-{cache_layout}-p_{cache_kv_rope.shape[1]}-"
+            f"MLA-{cache_layout}-p_"
+            f"{'nope' if nope_only else cache_kv_rope.shape[1]}-"
             f"bz_{batch_size}-gcz_{cache_kv_nope.shape[0]}"
         )
         if capped_windows is not None:
@@ -1693,7 +1805,7 @@ def sparse_attention_chunk(
                 input_output_aliases=(
                     {
                         num_prefetch: 0,
-                        num_prefetch + 3 + int(split_q): 1,
+                        num_prefetch + 3 + int(split_q) - int(nope_only): 1,
                     }
                     if return_lse
                     else {
@@ -1705,7 +1817,9 @@ def sparse_attention_chunk(
                 name=scope_name,
             )
         )
-        operands = [q, cache_kv_nope, cache_kv_rope]
+        operands = [q, cache_kv_nope]
+        if cache_kv_rope is not None:
+            operands.append(cache_kv_rope)
         if split_q:
             operands.append(q_pe)
         if return_lse:
@@ -1765,27 +1879,29 @@ def sparse_attention_chunk(
                 .transpose(1, 0, 2)
                 .reshape(capped_windows * chunk_size, topk_cap)
             )
-        gathered_nope_buffer, gathered_rope_buffer = (
-            native_sc_gather.dsa_gather_native_sc(
-                cache_kv_nope,
-                cache_kv_rope,
-                window_indices,
-                out_size=chunk_size * topk,
-                atoms_per_batch=gather_atoms,
-                wait_mode=sparsecore_gather_wait_mode,
-                serve_pipelined=sparsecore_gather_pipelined,
-                ring_slots=sparsecore_gather_ring_slots,
-                num_live_indices=num_live_capped,
-                live_multiple=kernel_batch_size * topk_cap,
-            )
+        gathered_nope_buffer, gathered_rope_buffer = _native_sc_gather(
+            cache_kv_nope,
+            cache_kv_rope,
+            window_indices,
+            out_size=chunk_size * topk,
+            atoms_per_batch=gather_atoms,
+            wait_mode=sparsecore_gather_wait_mode,
+            serve_pipelined=sparsecore_gather_pipelined,
+            ring_slots=sparsecore_gather_ring_slots,
+            num_live_indices=num_live_capped,
+            live_multiple=kernel_batch_size * topk_cap,
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(
             capped_windows * chunk_size, topk_cap, 128
         )
-        gathered_rope_buffer = gathered_rope_buffer.reshape(
-            capped_windows * chunk_size, topk_cap // native_sc_gather.ROPE_PACKING, 128
-        )
+        if gathered_rope_buffer is not None:
+            gathered_rope_buffer = gathered_rope_buffer.reshape(
+                capped_windows * chunk_size,
+                topk_cap // native_sc_gather.ROPE_PACKING,
+                128,
+            )
     elif sparsecore_layout:
+        assert indices is not None
         live_kwargs = {}
         gather_atoms = sparsecore_atoms_per_batch
         if small_chunk and small_chunk_live_gather:
@@ -1799,25 +1915,24 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
-        gathered_nope_buffer, gathered_rope_buffer = (
-            native_sc_gather.dsa_gather_native_sc(
-                cache_kv_nope,
-                cache_kv_rope,
-                indices,
-                out_size=chunk_size * topk,
-                atoms_per_batch=gather_atoms,
-                wait_mode=sparsecore_gather_wait_mode,
-                serve_pipelined=sparsecore_gather_pipelined,
-                ring_slots=sparsecore_gather_ring_slots,
-                **live_kwargs,
-            )
+        gathered_nope_buffer, gathered_rope_buffer = _native_sc_gather(
+            cache_kv_nope,
+            cache_kv_rope,
+            indices,
+            out_size=chunk_size * topk,
+            atoms_per_batch=gather_atoms,
+            wait_mode=sparsecore_gather_wait_mode,
+            serve_pipelined=sparsecore_gather_pipelined,
+            ring_slots=sparsecore_gather_ring_slots,
+            **live_kwargs,
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
-        gathered_rope_buffer = gathered_rope_buffer.reshape(
-            chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
-        )
+        if gathered_rope_buffer is not None:
+            gathered_rope_buffer = gathered_rope_buffer.reshape(
+                chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
+            )
     else:
-        assert indices is not None
+        assert indices is not None and cache_kv_rope is not None
         gathered_nope_buffer, gathered_rope_buffer = dsa_gather.dsa_gather(
             cache_kv_nope,
             cache_kv_rope,
