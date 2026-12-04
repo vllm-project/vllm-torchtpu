@@ -87,7 +87,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -129,6 +129,7 @@ from vllm_torchtpu.offload.block_major_layout import (
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
 from vllm_torchtpu.offload.raiden_staging import (
     STAGING_BLOCKS_KEY,
+    parse_extra_config_int,
     parse_staging_blocks,
 )
 
@@ -152,6 +153,45 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+@dataclass(frozen=True)
+class HostStoreTuning:
+    """Host-store tuning of the Raiden offload connector: optional
+    `kv_connector_extra_config` keys of the same names, all off by default.
+    """
+
+    @classmethod
+    def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
+        values: dict[str, Any] = {}
+        for f in fields(cls):
+            what = f"kv_connector_extra_config.{f.name}"
+            raw = extra_config.get(f.name)
+            default = f.default
+            if isinstance(default, bool):
+                values[f.name] = _parse_storage_flag(raw, default=default, what=what)
+            else:
+                assert isinstance(default, int), f
+                values[f.name] = parse_extra_config_int(raw, default=default, what=what)
+        return cls(**values)
+
+    def non_default(self) -> dict[str, bool | int]:
+        """The keys set away from their defaults (for the startup log)."""
+        return {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if getattr(self, f.name) != f.default
+        }
+
+    def __post_init__(self) -> None:
+        """An explicit value that cannot take effect raises, naming its key."""
+        where = "TPURaidenOffloadingConnector: kv_connector_extra_config"
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if not isinstance(value, bool) and value < 0:
+                raise ValueError(f"{where}.{f.name} must be >= 0, got {value}")
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -3029,6 +3069,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
         self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Optional host-store tuning keys (`HostStoreTuning`), all off by default.
+        self.host_store = HostStoreTuning.from_extra_config(self.extra_config)
         if self.staging_blocks:
             if not is_multi_shapes_geometry(per_block_shape):
                 raise ValueError(
