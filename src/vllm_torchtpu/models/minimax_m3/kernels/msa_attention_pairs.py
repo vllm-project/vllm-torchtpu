@@ -120,8 +120,10 @@ def _kernel(
     #   slots last
     kv_buf,  # [ring, 1, S / 8, 4, 2D] uint8
     scale_tab,  # [2, pages, S] f32: every page's K, then V scale row, from the
-    #   first window on
-    sem_ref,  # DMA [2]: the page copies of each ring half
+    #   first window on; with `scales_per_block`, [ring, 1, R, S] f32: each
+    #   ring slot's scale page
+    sem_ref,  # DMA [2]: the page copies of each ring half ([2, 2]: page and
+    #   scale page copies with `scales_per_block`)
     order_ref,  # SMEM [P]: the window's blocks' first pairs, by width
     place_ref,  # SMEM [widths]: each width's next place in order_ref
     q_ref,  # [W, H, D]: the window's queries
@@ -135,6 +137,7 @@ def _kernel(
     v_row: int,
     sm_scale: float,
     last_rows: int,
+    scales_per_block: bool = False,
 ):
     window, _, head_dim = q_ref.shape
     first_token = pl.multiple_of(pl.program_id(0) * window, window)
@@ -194,22 +197,39 @@ def _kernel(
         for r, row in enumerate((k_row, v_row))
     ]
 
-    @pl.when(pl.program_id(0) == 0)
-    def _scales():
-        for copy in scale_copies:
-            copy.start()
+    if not scales_per_block:
+
+        @pl.when(pl.program_id(0) == 0)
+        def _scales():
+            for copy in scale_copies:
+                copy.start()
 
     jax.lax.while_loop(lambda i: i < num_pairs, place, jnp.int32(0))
 
-    @pl.when(pl.program_id(0) == 0)
-    def _scales_landed():
-        for copy in scale_copies:
-            copy.wait()
+    if not scales_per_block:
+
+        @pl.when(pl.program_id(0) == 0)
+        def _scales_landed():
+            for copy in scale_copies:
+                copy.wait()
 
     def copies(slot, word):
         page = page_table_ref[word & _KEY_MASK]
         src = kv_hbm_ref.at[pl.ds(page, 1), :, :, pl.ds(head * row_width, row_width)]
-        return (pltpu.make_async_copy(src, kv_buf.at[slot], sem_ref.at[slot // _UNIT]),)
+        if not scales_per_block:
+            return (
+                pltpu.make_async_copy(src, kv_buf.at[slot], sem_ref.at[slot // _UNIT]),
+            )
+        # The block's scale page beside its 4-bit page (a second descriptor
+        # per block, on its own semaphore).
+        return (
+            pltpu.make_async_copy(src, kv_buf.at[slot], sem_ref.at[0, slot // _UNIT]),
+            pltpu.make_async_copy(
+                scale_hbm_ref.at[pl.ds(page, 1)],
+                scale_tab.at[slot],
+                sem_ref.at[1, slot // _UNIT],
+            ),
+        )
 
     def issue(k, slot):
         """Block k's copies into ring slot ``slot``; past the last block, the
@@ -221,7 +241,13 @@ def _kernel(
     def wait(half):
         """The copies of a ring half's `_UNIT` slots, in one wait."""
         at = pl.ds(half * _UNIT, _UNIT)
-        pltpu.make_async_copy(kv_buf.at[at], kv_buf.at[at], sem_ref.at[half]).wait()
+        if not scales_per_block:
+            pltpu.make_async_copy(kv_buf.at[at], kv_buf.at[at], sem_ref.at[half]).wait()
+            return
+        pltpu.make_async_copy(kv_buf.at[at], kv_buf.at[at], sem_ref.at[0, half]).wait()
+        pltpu.make_async_copy(
+            scale_tab.at[at], scale_tab.at[at], sem_ref.at[1, half]
+        ).wait()
 
     sums_ref[...] = jnp.zeros_like(sums_ref)
 
@@ -255,10 +281,16 @@ def _kernel(
         onehot = jnp.where(col == row // num_heads, 1.0, 0.0).astype(jnp.bfloat16)
         q = jnp.concatenate([jnp.concatenate(rows, axis=0), onehot], axis=1)
         page = msa_attention_lse._fp4_rows(kv_buf.at[slot])
-        sk, sv = (
-            _finite_scales(scale_tab[r, pl.ds(page_id, 1)])
-            for r in (0, 1)
-        )
+        if scales_per_block:
+            sk, sv = (
+                _finite_scales(scale_tab[slot, 0, pl.ds(row, 1), :])
+                for row in (k_row, v_row)
+            )
+        else:
+            sk, sv = (
+                _finite_scales(scale_tab[r, pl.ds(page_id, 1)])
+                for r in (0, 1)
+            )
         k_col = (sk * (sm_scale * msa_attention_lse._LOG2_E)).reshape(page_size, 1)
         keys = (page[:, :head_dim] * k_col).astype(jnp.bfloat16)
         values = (page[:, head_dim:] * sv.reshape(page_size, 1)).astype(jnp.bfloat16)
@@ -669,6 +701,8 @@ def _max_window(
     window=WINDOW,
     num_pages=None,
     return_lse: bool = False,
+    scales_per_block: bool = False,
+    scale_rows: int = 8,
 ) -> int:
     """`window`, or fewer tokens (a multiple of 8, or 128 with `return_lse`):
     halved while the sort key's fields would not hold its pairs, and cut where
@@ -679,7 +713,11 @@ def _max_window(
     # The ring's 4-bit pages of [K | V] rows, and every page's two f32 scale
     # rows.
     num_pages = num_keys if num_pages is None else num_pages
-    ring_bytes = _RING * page_size * head_dim + num_pages * 2 * page_size * 4
+    if scales_per_block:  # a scale page per ring slot, no per-page table
+        scale_bytes = _RING * scale_rows * page_size * 4
+    else:
+        scale_bytes = num_pages * 2 * page_size * 4
+    ring_bytes = _RING * page_size * head_dim + scale_bytes
     out_bytes = 2 * num_heads * 256 * head_dim * 2  # chunks of at most 256 tokens
     if return_lse:
         out_bytes += 2 * num_heads * 256 * 4
@@ -708,13 +746,23 @@ def supports(
     window=WINDOW,
     num_pages=None,
     return_lse: bool = False,
+    scales_per_block: bool = False,
+    scale_rows: int = 8,
 ) -> bool:
     """Whether `msa_sparse_attention_pairs` takes calls of this shape: whole
     sublane tiles of query rows per token, a page's slots and a block's
     tokens within the D mask columns, a token's heads' l in one row, the pair
     and block words' fields, and a window of tokens in VMEM."""
     window = _max_window(
-        num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
+        num_heads,
+        head_dim,
+        page_size,
+        num_keys,
+        window,
+        num_pages,
+        return_lse,
+        scales_per_block,
+        scale_rows,
     )
     min_window = 128 if return_lse else 8
     return (
@@ -741,6 +789,7 @@ def supports(
         "window",
         "split_heads",
         "return_lse",
+        "scales_per_block",
         "interpret",
     ),
 )
@@ -760,6 +809,7 @@ def msa_sparse_attention_pairs(
     window: int = WINDOW,
     split_heads: int = 0,
     return_lse: bool = False,
+    scales_per_block: bool = False,
     interpret: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse`'s head-major output
@@ -773,15 +823,32 @@ def msa_sparse_attention_pairs(
     page_size = msa_attention.page_tokens(kv_cache)
     num_keys = page_table.shape[0]
     num_pages = scale_cache.shape[0]
+    scale_rows = scale_cache.shape[1]
     align = 128 if return_lse else 8
     window = min(
         _max_window(
-            num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
+            num_heads,
+            head_dim,
+            page_size,
+            num_keys,
+            window,
+            num_pages,
+            return_lse,
+            scales_per_block,
+            scale_rows,
         ),
         -(-num_tokens // align) * align,
     )
     if not supports(
-        num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
+        num_heads,
+        head_dim,
+        page_size,
+        num_keys,
+        window,
+        num_pages,
+        return_lse,
+        scales_per_block,
+        scale_rows,
     ):
         raise ValueError(
             f"{num_heads} heads, D {head_dim}, {page_size}-slot pages, "
@@ -827,8 +894,12 @@ def msa_sparse_attention_pairs(
     scratch_shapes = [
         pltpu.VMEM((window + _WIDTHS[-1], num_heads + 8, head_dim), jnp.float32),
         pltpu.VMEM((_RING, 1, rows_per_page, packing, 2 * head_dim), kv_cache.dtype),
-        pltpu.VMEM((2, num_pages, scale_cache.shape[-1]), jnp.float32),
-        pltpu.SemaphoreType.DMA((2,)),
+        (
+            pltpu.VMEM((_RING,) + (1,) + scale_cache.shape[1:], jnp.float32)
+            if scales_per_block
+            else pltpu.VMEM((2, num_pages, scale_cache.shape[-1]), jnp.float32)
+        ),
+        pltpu.SemaphoreType.DMA((2, 2) if scales_per_block else (2,)),
         pltpu.SMEM((blocks.shape[0] // windows,), jnp.int32),
         pltpu.SMEM((len(_WIDTHS),), jnp.int32),
         pltpu.VMEM((window, num_heads, head_dim), q.dtype),
@@ -851,6 +922,7 @@ def msa_sparse_attention_pairs(
             v_row=v_scale_row + row0,
             sm_scale=sm_scale,
             last_rows=q.shape[0] - (windows - 1) * window,
+            scales_per_block=scales_per_block,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,

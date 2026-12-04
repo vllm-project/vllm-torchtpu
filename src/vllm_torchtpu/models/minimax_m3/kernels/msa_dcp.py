@@ -55,6 +55,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention,
     msa_attention_lse,
+    msa_attention_pairs,
     msa_fp4,
     msa_indexer,
     msa_prefill_pairs,
@@ -1246,7 +1247,9 @@ def candidates_dcp(
         dcp=dcp,
         interpret=interpret,
     )
-    if msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs):
+    if msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs) or (
+        _prefill_class_route(num_tokens)
+    ):
         packed = _class_candidates(
             index_q,
             index_cache,
@@ -1654,18 +1657,148 @@ def _attend_selected(
     )
 
 
+_V2_LOGGED: set = set()
+
+
+def _log_v2_once(key: str, message: str) -> None:
+    """One line per process and `key` (a call shape and outcome): which
+    pairs kernel a traced DCP prefill program took."""
+    if key not in _V2_LOGGED:
+        _V2_LOGGED.add(key)
+        init_logger(__name__).warning("%s", message)
+        print(message, flush=True)  # workers may log nowhere
+
+
+def _prefill_class_route(num_tokens: int) -> bool:
+    """`TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE` (read when traced): a
+    prefill-sized step (at least `_MIN_CANDIDATE_TOKENS` tokens, as
+    `_attend_selected` counts them) scores its candidates by tile class
+    whatever the heads x tokens vs max_num_seqs test says."""
+    if not envs.TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE:
+        return False
+    if num_tokens < _MIN_CANDIDATE_TOKENS:
+        return False
+    _log_v2_once(
+        f"class_route:{num_tokens}",
+        f"TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE=1: T={num_tokens} "
+        "candidates by tile class (_class_candidates)",
+    )
+    return True
+
+
+def pairs_v2_mode() -> str | None:
+    """`TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP` (read when traced): None
+    (off), "table" or "spb" (`msa_attention_pairs` scales_per_block)."""
+    mode = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP.strip().lower()
+    if mode in ("", "0", "off", "false"):
+        return None
+    if mode in ("1", "on", "true", "table"):
+        return "table"
+    if mode == "spb":
+        return "spb"
+    raise ValueError(
+        f"TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP={mode!r}: want '', 1, table or spb"
+    )
+
+
+def _v2_physical_keys(keys, local_key, table):
+    """Page keys (``seq * pages_per_seq + local block``, ``-1`` for none) ->
+    the physical pages `table` (`page_table_lib.prefetch`) maps them to,
+    ``-1`` kept. A token's keys are one sequence's blocks, so they stay
+    distinct; tokens of different sequences may share a page (a pair each)."""
+    flat = page_table_lib.unpack(table) if page_table_lib.is_packed(table) else table
+    flat = flat.astype(jnp.int32)
+
+    def phys(k):
+        return jnp.where(k >= 0, jnp.take(flat, jnp.maximum(k, 0), axis=0), -1)
+
+    return phys(keys), phys(local_key)
+
+
+def _v2_start_window(num_pages: int) -> int:
+    """The widest power-of-two token window, at most
+    `msa_attention_pairs.WINDOW`, whose (physical page, token) sort keys fit
+    beside the visible-slot bits (`msa_attention_pairs._max_window` stops
+    halving at 512 tokens; a cache of more than 32,767 pages needs 256)."""
+    window = msa_attention_pairs.WINDOW
+    limit = msa_attention_pairs._NO_PAIR >> msa_attention_pairs._LIMIT_BITS
+    while window > 128 and (
+        num_pages << msa_attention_pairs._token_bits(window) >= limit
+    ):
+        window //= 2
+    return window
+
+
 def _attend_pairs(
     q, kv_cache, keys, scale_cache, args, *, num_heads, sm_scale, q_head_major,
     interpret,
 ):
-    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
+    """`_attend_selected` page-major (`msa_prefill_pairs`, or with
+    `TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP` `msa_attention_pairs` over
+    physical page keys when it takes the shape), KV head by KV head."""
     q_per_head = q.shape[0 if q_head_major else 1] // num_heads
+    num_tokens = q.shape[1 if q_head_major else 0]
+    mode = pairs_v2_mode()
+    use_v2 = False
+    if mode is not None:
+        pages, _ = msa_fp4.split_scales(scale_cache)
+        num_pages = pages.shape[0]
+        page_size = msa_attention.page_tokens(kv_cache)
+        head_dim = q.shape[-1]
+        spb = mode == "spb"
+        start = _v2_start_window(num_pages)
+        shape = dict(
+            window=start, num_pages=num_pages, return_lse=True,
+            scales_per_block=spb, scale_rows=pages.shape[1],
+        )
+        use_v2 = msa_attention_pairs.supports(
+            q_per_head, head_dim, page_size, num_pages, **shape
+        )
+        window = min(
+            msa_attention_pairs._max_window(
+                q_per_head, head_dim, page_size, num_pages, **shape
+            ),
+            -(-num_tokens // 128) * 128,
+        )
+        _log_v2_once(
+            f"v2:{num_tokens}:{num_pages}:{mode}:{use_v2}",
+            f"TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP={mode}: "
+            + ("msa_attention_pairs" if use_v2 else "fallback msa_prefill_pairs v1")
+            + f" T={num_tokens} heads={q_per_head} pages={num_pages} "
+            f"window={window} kv_heads={num_heads}",
+        )
+    if use_v2:
+        local_key, local_limit, table = args
+        keys, local_key = _v2_physical_keys(keys, local_key, table)
+        identity = jnp.arange(num_pages, dtype=jnp.int32)
     outs = []
     for h in range(num_heads):  # KV head h owns query heads [h * Hg, (h + 1) * Hg)
         heads = slice(h * q_per_head, (h + 1) * q_per_head)
+        q_h = q[heads] if q_head_major else q[:, heads]
+        if use_v2:
+            outs.append(
+                msa_attention_pairs.msa_sparse_attention_pairs(
+                    jnp.swapaxes(q_h, 0, 1) if q_head_major else q_h,
+                    kv_cache,
+                    keys[:, h],
+                    local_key,
+                    local_limit,
+                    identity,
+                    sm_scale=sm_scale,
+                    scale_cache=scale_cache,
+                    head=h,
+                    k_scale_row=2 * h,
+                    v_scale_row=2 * h + 1,
+                    window=start,
+                    return_lse=True,
+                    scales_per_block=spb,
+                    interpret=interpret,
+                )
+            )
+            continue
         outs.append(
             msa_prefill_pairs.msa_sparse_attention_lse_pairs(
-                q[heads] if q_head_major else q[:, heads],
+                q_h,
                 kv_cache,
                 keys[:, h],
                 *args,

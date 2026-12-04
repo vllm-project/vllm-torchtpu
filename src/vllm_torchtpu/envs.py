@@ -389,6 +389,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP: str = ""
+    TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE: bool = False
     TPU_MINIMAX_M3_DCP_LOCAL_KV: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
@@ -2747,6 +2749,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # head-parallel prefill pairs dispatch when supported (default off).
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2", default=False
+    ),
+    # Use the work-list msa_attention_pairs kernel (v2) in the classic DCP
+    # prefill pairs dispatch (`msa_dcp._attend_pairs`, DCP 2 without head
+    # parallelism) when it supports the call, else msa_prefill_pairs (v1).
+    # The page keys are translated to physical pages first, so the 24-bit
+    # (page, token) sort field holds the cache's pages, not max_num_seqs x
+    # pages_per_seq keys. "" / "0": off; "1" / "table": every page's scale
+    # rows copied once a call (v2's default); "spb": each block copies its
+    # scale page beside its 4-bit page (no per-page VMEM table).
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP": env_str(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2_DCP", ""
+    ),
+    # Route DCP candidate scoring of prefill-sized steps (at least
+    # msa_dcp._MIN_CANDIDATE_TOKENS tokens) to the tile-class scorer
+    # (`msa_dcp._class_candidates`) even when heads x tokens does not exceed
+    # max_num_seqs x the small tile (1K / 2K chunks at DCP 2), instead of
+    # the decode scorer's dense [G * T, pages] scores (default off).
+    "TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE": env_bool(
+        "TPU_MINIMAX_M3_MSA_DCP_PREFILL_CLASS_ROUTE", default=False
     ),
     # Project the DCP group's K/V/index_q heads locally in decode-sized steps
     # instead of all-gathering them across the DCP group (default off).
