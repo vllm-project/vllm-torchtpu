@@ -345,6 +345,7 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
+    VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
     VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
@@ -2136,6 +2137,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE", default=False
     ),
     # Request-sharded decode indexer selection under main-KV DCP (O1s).
+    # Qwen4-exp QSA: round to BF16 with lax.reduce_precision instead of the
+    # integer bit trick so XLA fuses the rounding into neighbouring ops.
+    "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": env_bool(
+        "VLLM_TPU_QSA_BF16_REDUCE_PRECISION", default=False
+    ),
     "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
         "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
     ),

@@ -612,6 +612,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_QUERY_BLOCK": env_nonnegative_int(
         "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 0
     ),
+    "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": env_bool(
+        "VLLM_TPU_QSA_BF16_REDUCE_PRECISION", default=False
+    ),
     "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
         "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
     ),
