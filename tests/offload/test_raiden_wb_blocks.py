@@ -382,7 +382,7 @@ def test_late_store_job_skips_the_fence():
         OffloadingConnectorScheduler, "build_connector_meta", lambda self, o: meta
     ):
         s.build_connector_meta(_output())
-    mgr.submit_store_job.assert_called_once_with(7, [keys[1]], [6])
+    mgr.submit_store_job.assert_called_once_with(7, [keys[1]], [6], paced=False)
     assert 7 not in s._fence_pending
     # The late store drains once, before the load that lands in its block.
     assert order == [("drain", {7}), ("load", 8)]
