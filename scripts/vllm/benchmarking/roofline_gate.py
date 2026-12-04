@@ -52,14 +52,16 @@ def add_roofline_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--config-name",
-        help="The config to look up in --roofline-targets.",
+        help="The config to look up in --roofline-targets, or the label for "
+        "--agentx-gpu-reference.",
     )
     parser.add_argument(
         "--chips",
         type=int,
         default=None,
-        help="Physical chips serving the run, for --roofline-targets. "
-        "Default: the config's num_chips in that file.",
+        help="Physical chips serving the run, for --roofline-targets or "
+        "--agentx-gpu-reference. Default for roofline: the config's num_chips "
+        "in that file.",
     )
     parser.add_argument(
         "--min-roofline-ratio",

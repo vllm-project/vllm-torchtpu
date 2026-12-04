@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -35,6 +36,9 @@ FLOAT_EPSILON = 1e-9
 
 # Minimum fraction of requests that must complete for a gated perf cell to pass.
 COMPLETION_FLOOR_RATIO = 0.95
+
+# One perf benchmark cell's result file: isl<I>_osl<O>_c<C>.json.
+RESULT_FILENAME_RE = re.compile(r"^isl(\d+)_osl(\d+)_c(\d+)\.json$")
 
 POLICY_KEY = "_policy"
 DEVELOPMENT = "development"
