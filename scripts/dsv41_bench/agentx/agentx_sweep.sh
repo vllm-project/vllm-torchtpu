@@ -57,8 +57,10 @@ trace() {
   local dir=$1/trace start
   mkdir -p "$dir"; sleep "$AGENTX_TRACE_AT"
   # Start ~300 steps (~8 s) past the furthest rank, so every rank is armed first.
-  start=$(rpc step_index | python3 -c 'import json, re, sys; print(max(map(int, re.findall(r"\d+", json.dumps(json.load(sys.stdin)["results"])))) + 300)') \
-    || { echo "step_index failed" > "$dir/error"; return; }
+  # Keep the raw reply and curl's exit code: a bare "failed" cannot tell a timeout from an HTTP error.
+  rpc step_index > "$dir/step_index.json"; local rc=$?
+  start=$(python3 -c 'import json, re, sys; print(max(map(int, re.findall(r"\d+", json.dumps(json.load(sys.stdin)["results"])))) + 300)' < "$dir/step_index.json") \
+    || { echo "step_index failed (curl exit $rc)" > "$dir/error"; return; }
   rpc step_profile_arm "{\"output_dir\": \"$dir\", \"start_step\": $start, \"steps\": ${AGENTX_TRACE_STEPS:-20}}" > "$dir/arm.json" \
     || echo "arm failed" > "$dir/error"
 }
