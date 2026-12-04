@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
     TPU_MOE_TP_DECODE_AR_SMALL_FOLD: bool = False
     TPU_MOE_TP_DECODE_AR_FP_PIECES: int = 0
+    TPU_MOE_TP_DECODE_NVFP4_OPT: bool = False
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1561,6 +1562,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DECODE_AR_FP_PIECES": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_AR_FP_PIECES", 0
     ),
+    # moe_tp_decode_nvfp4: the kernel's optimized schedule (kernel docstring):
+    # local-expert routing table, ring primed before the shared expert, one x
+    # quantization for routed and shared experts, combine staged chunk by
+    # chunk for TPU_MOE_TP_DECODE_RS_PAIRS, and a 1024-column w2 tile at 16
+    # rows with one expert per ring slot. Fast routing sums the picked scores
+    # in one reduction, so weights can differ in the last bit. Kernel names
+    # gain -opt. Default off.
+    "TPU_MOE_TP_DECODE_NVFP4_OPT": env_bool("TPU_MOE_TP_DECODE_NVFP4_OPT", False),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering
