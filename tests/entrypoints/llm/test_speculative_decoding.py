@@ -1959,9 +1959,10 @@ def _pick_free_port() -> int:
 class _ServedEngine:
     """Engine behind an out-of-process `vllm serve`."""
 
-    def __init__(self, base: str, model_name: str):
+    def __init__(self, base: str, model_name: str, log_path: str):
         self._base = base
         self._model = model_name
+        self.log_path = log_path
 
     def generate(
         self, prompts: list[str], sampling_config: SamplingParams
@@ -1998,6 +1999,36 @@ class _ServedEngine:
 
         with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
             return list(pool.map(one, prompts))
+
+    def prompt_top1_logprobs(self, prompt: str) -> list[tuple[int, float]]:
+        """(top-1 token id, its logprob) at each prompt position after the first."""
+        payload = json.dumps(
+            {
+                "model": self._model,
+                "prompt": prompt,
+                "max_tokens": 1,
+                "temperature": 0,
+                "prompt_logprobs": 1,
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"{self._base}/v1/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=DP_REQUEST_TIMEOUT_S) as response:
+            body = json.loads(response.read().decode())
+        rows = []
+        # The first position has no context and comes back as None.
+        for entry in body["choices"][0]["prompt_logprobs"][1:]:
+            token_id, top1 = next(
+                (token_id, value)
+                for token_id, value in entry.items()
+                if value["rank"] == 1
+            )
+            rows.append((int(token_id), float(top1["logprob"])))
+        return rows
 
     def spec_counters(self) -> tuple[float, float, dict[str, float]]:
         """Sum the counters, keeping the per-engine draft breakdown.
@@ -2075,8 +2106,10 @@ def _stop_server(server: subprocess.Popen) -> None:
 
 def _start_server(
     model_name: str, speculative_config: dict | None, kwargs: dict
-) -> tuple[subprocess.Popen, str]:
-    """Launch `vllm serve` and wait for /health; return the server and its URL.
+) -> tuple[subprocess.Popen, str, str]:
+    """Launch `vllm serve` and wait for /health.
+
+    Returns the server, its URL and the path of its log.
 
     A server that fails to come up is stopped before the error is raised.
     """
@@ -2152,7 +2185,7 @@ def _start_server(
         _stop_server(server)
         raise
     print(f"vllm serve ready at {base}; log: {log.name}")
-    return server, base
+    return server, base, log.name
 
 
 @contextlib.contextmanager
@@ -2161,7 +2194,9 @@ def _serve(model_name: str, speculative_config: dict | None, kwargs: dict):
     attempt = 1
     while True:
         try:
-            server, base = _start_server(model_name, speculative_config, kwargs)
+            server, base, log_path = _start_server(
+                model_name, speculative_config, kwargs
+            )
             break
         except _ServeStartupError as e:
             if not e.retryable or attempt == DP_SERVER_START_ATTEMPTS:
@@ -2169,7 +2204,7 @@ def _serve(model_name: str, speculative_config: dict | None, kwargs: dict):
             print(f"vllm serve attempt {attempt} hit the TPU init race:\n{e}")
             attempt += 1
     try:
-        yield _ServedEngine(base, model_name)
+        yield _ServedEngine(base, model_name, log_path)
     finally:
         _stop_server(server)
 
@@ -2273,6 +2308,90 @@ def test_qwen35_dflash_dp_performance_greedy(
         async_scheduling=False,
         extra_kwargs=_qwen35_dflash_dp_kwargs(),
     )
+
+
+# Sequence-parallel MoE with the collection chunked, against the same engine
+# unchunked. tp=8 with expert parallelism is the geometry the chunk pipeline
+# runs over the EP group.
+SP_MOE_TP_SIZE = 8
+SP_MOE_CHUNK_SIZE = 256
+SP_MOE_PIPELINE_LOG = "MoE multi-chunk pipeline branch active: group=EP"
+
+
+def _sp_moe_prompt(num_items: int) -> str:
+    items = " ".join(f"Item {i} has value {i * 7 % 101}." for i in range(num_items))
+    return items + " The largest value above is"
+
+
+def _sp_moe_prompt_logprobs(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int, prompts: list[str]
+) -> tuple[list[list[tuple[int, float]]], str]:
+    """Top-1 prompt logprobs of each prompt, and the server log."""
+    kwargs = {
+        **QWEN35_KWARGS,
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 1024,
+        # One sequence per step, so a difference is the chunking and not the
+        # batch a request happened to share.
+        "max_num_seqs": 1,
+        "tensor_parallel_size": SP_MOE_TP_SIZE,
+        "enable_expert_parallel": True,
+        "kv_cache_dtype": "fp8",
+    }
+    with monkeypatch.context() as mp:
+        # `vllm serve` reads these when it starts, so each chunk size gets its
+        # own server.
+        mp.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+        mp.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        mp.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", str(chunk_size))
+        with _serve(QWEN35_MTP_DP_MODEL, _qwen35_mtp_speculative_config(), kwargs) as (
+            served
+        ):
+            rows = [served.prompt_top1_logprobs(prompt) for prompt in prompts]
+            return rows, _read_log(served.log_path)
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_sequence_parallel_moe_chunked_prompt_logprobs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Chunking the sequence-parallel MoE collection must not change the model.
+
+    Prompt logprobs are teacher-forced, so every position lines up between the
+    two servers. The short prompt pads to a 128-token step, which gathers 128
+    rows and stays in one chunk at either setting: its logprobs must be
+    identical. The long prompt pads to 1024 and runs in four chunks. Chunked
+    and unchunked MoE round differently there, by as much as sequence-parallel
+    and replicated MoE do: measured on 8 v7x chips, the top-1 logprob moved by
+    0.36 at most, by more than 0.125 at 4 of 585 positions, and the top-1
+    token changed at 1.
+    """
+    _require_chips_for_dp(1, SP_MOE_TP_SIZE)
+    prompts = [_sp_moe_prompt(12), _sp_moe_prompt(60)]
+
+    (ref_short, ref_long), ref_log = _sp_moe_prompt_logprobs(monkeypatch, 0, prompts)
+    (short, long), log = _sp_moe_prompt_logprobs(
+        monkeypatch, SP_MOE_CHUNK_SIZE, prompts
+    )
+
+    assert SP_MOE_PIPELINE_LOG not in ref_log
+    assert SP_MOE_PIPELINE_LOG in log
+
+    assert 0 < len(short) <= SP_MOE_CHUNK_SIZE
+    assert short == ref_short
+
+    # More than 512 tokens, so the step pads to the 1024 bucket.
+    assert len(long) == len(ref_long) > 512
+    same_top1 = [
+        abs(lp - ref_lp)
+        for (token, lp), (ref_token, ref_lp) in zip(long, ref_long)
+        if token == ref_token
+    ]
+    assert len(same_top1) >= 0.98 * len(ref_long), (len(same_top1), len(ref_long))
+    assert max(same_top1) <= 0.75, max(same_top1)
+    within_one_step = sum(diff <= 0.125 for diff in same_top1)
+    assert within_one_step >= 0.97 * len(same_top1), (within_one_step, len(same_top1))
 
 
 # DeepSeek-V4-Flash ships its DSpark draft (three decoder layers, combiner,
