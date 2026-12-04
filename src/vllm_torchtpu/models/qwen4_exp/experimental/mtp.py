@@ -56,6 +56,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.ep_weight_filter import parse_expert_id
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
@@ -66,6 +67,8 @@ from vllm_torchtpu.logger import init_logger
 from . import envs, plan
 from .attention import QSAMetadata
 from .config import mtp_layer_prefixes
+from .fp4ck_load import fp4_per_channel_config, is_remote_expert_channel_scale
+from .fp4ck_load import rewrite as fp4_rewrite
 from .hyperconnection import GatedResidual, legacy_prefill_policy
 from .model import (
     Qwen4ExpDecoderLayer,
@@ -737,6 +740,8 @@ class Qwen4ExpMTP(nn.Module):
         )
         cfg.additional_config = draft_additional_config(vllm_config.additional_config)
         self.config = t
+        # The per-output-channel FP4 checkpoint (fp4ck_load), or None.
+        self.fp4_checkpoint = fp4_per_channel_config(vllm_config.model_config.hf_config)
         self.has_own_embed_tokens = draft_needs_own_embedding(vllm_config)
         self.kv_producer = draft_kv_producer(vllm_config)
         self.model = Qwen4ExpMultiTokenPredictor(cfg, prefixes)
@@ -964,7 +969,7 @@ class Qwen4ExpMTP(nn.Module):
             return False
         if mtp_checkpoint_name(weight_name) is None:
             return True
-        if not weight_name.endswith(".weight_scale_inv"):
+        if not weight_name.endswith((".weight_scale_inv", ".weight_scale")):
             return False
         # Called once per checkpoint tensor: resolve this rank's experts once.
         if "_unused_check_local_ids" not in self.__dict__:
@@ -972,9 +977,41 @@ class Qwen4ExpMTP(nn.Module):
             self._unused_check_local_ids = (
                 local_expert_ids(layers[0].mlp) if len(layers) else None
             )
-        return is_remote_expert_block_scale(weight_name, self._unused_check_local_ids)
+        return is_remote_expert_block_scale(
+            weight_name, self._unused_check_local_ids
+        ) or is_remote_expert_channel_scale(weight_name, self._unused_check_local_ids)
+
+    def _fp4ck_resolve_expert(self, base: str):
+        """(routed experts, local index) of an FP4 checkpoint draft expert this
+        rank loads, else None (fp4ck_load.rewrite)."""
+        name = mtp_checkpoint_name(base + ".weight")
+        if name is None or not name.startswith("model.layers."):
+            return None
+        idx = int(name.split(".", 3)[2])
+        layers = cast(nn.ModuleList, self.model.layers)
+        if idx >= len(layers):
+            return None
+        experts = cast(Any, layers[idx]).mlp.experts.routed_experts
+        expert_id = parse_expert_id(name)
+        if expert_id is None:
+            return None
+        if getattr(experts, "use_ep", False):
+            local = experts._map_global_expert_id_to_local_expert_id(expert_id)
+            return None if local < 0 else (experts, local)
+        return experts, expert_id
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.fp4_checkpoint is not None:
+            own_embed = bool(self.has_own_embed_tokens)
+            weights = fp4_rewrite(
+                (
+                    (n, w)
+                    for n, w in weights
+                    if mtp_checkpoint_name(n) is not None
+                    or (own_embed and n in TARGET_EMBED_CHECKPOINT_NAMES)
+                ),
+                self._fp4ck_resolve_expert,
+            )
         parameters = dict(self.named_parameters())
         moe_mapper = moe_weights_mapper()
         layers = cast(nn.ModuleList, self.model.layers)

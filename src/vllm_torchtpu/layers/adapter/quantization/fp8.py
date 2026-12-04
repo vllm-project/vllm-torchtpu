@@ -1067,6 +1067,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     requant_override=self.moe_requant_override,
                 )
             )
+            if hasattr(layer, "_fp4ck_channel_scale"):
+                # Qwen3.8 per-output-channel FP4 checkpoint: fold its scales in
+                # (models/qwen4_exp/experimental/fp4ck_load.py).
+                from vllm_torchtpu.models.qwen4_exp.experimental.fp4ck_load import (
+                    apply_stashed_scale,
+                )
+
+                w13_scale, w2_scale = apply_stashed_scale(
+                    layer, w13_scale, w2_scale, requant_dtype_name, requant_block_size
+                )
         else:
             (w13, w13_scale, w2, w2_scale, requant_dtype_name, requant_block_size) = (
                 _quantize_bf16_moe_weights(
