@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_DCP_MLA_SMALL_CHUNK_BATCH: int = 4
+    TPU_DCP_MLA_MIXED_BATCH: int = 0
     TPU_DCP_MLA_UV_BEFORE_MERGE: bool = False
     TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS: int = 0
     TPU_DCP_MERGE_VSPACE_FUSED: bool = False
@@ -1035,6 +1036,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # grids `cdiv(real tokens, step)` steps, so up to N-1 padding rows are
     # attended (outputs don't-care). 1 = one token per step.
     "TPU_DCP_MLA_SMALL_CHUNK_BATCH": env_int("TPU_DCP_MLA_SMALL_CHUNK_BATCH", 4),
+    # DCP sparse MLA, buckets of at least one TPU_DCP_MLA_TOPK_CAP_CHUNK chunk:
+    # query tokens per attention grid step (= the live-group size of the window
+    # prep and the SparseCore gather). 0 = the kernel default (16); a value
+    # that does not divide the chunk keeps the default. GLM-5.2 prefill
+    # (4096-token buckets, 512-token chunks): 32 cut the attention call ~5 us
+    # (of ~107-113 us).
+    "TPU_DCP_MLA_MIXED_BATCH": env_int("TPU_DCP_MLA_MIXED_BATCH", 0),
     # Under qrep, apply W_UV before the DCP merge, so the reduce-scatter carries
     # v_head_dim (256) instead of kv_lora_rank (512). Replicates W_UV per rank.
     "TPU_DCP_MLA_UV_BEFORE_MERGE": env_bool(

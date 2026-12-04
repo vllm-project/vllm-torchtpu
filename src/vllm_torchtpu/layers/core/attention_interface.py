@@ -1362,8 +1362,24 @@ def one_capped_gather(num_tokens: int, topk_cap: int | None) -> bool:
             envs.TPU_DCP_MLA_TOPK_CAP_CHUNK,
             envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS,
             envs.TPU_DCP_MLA_SMALL_CHUNK_BATCH,
+            **dcp_mixed_batch_kwargs(num_tokens),
         )
     )
+
+
+def dcp_mixed_batch_kwargs(num_tokens: int) -> dict[str, int]:
+    """TPU_DCP_MLA_MIXED_BATCH: the attention grid step (and live-group size)
+    of a DCP sparse MLA bucket of at least one whole TPU_DCP_MLA_TOPK_CAP_CHUNK
+    chunk, as kernel kwargs. Empty (the kernel default) when unset, on smaller
+    (decode-leg) buckets, or when it does not divide the chunk: a step the
+    kernel would shrink to a divisor can leave the live-group path."""
+    batch = envs.TPU_DCP_MLA_MIXED_BATCH
+    if batch < 0:
+        raise ValueError(f"TPU_DCP_MLA_MIXED_BATCH must be >= 0, got {batch}")
+    chunk = envs.TPU_DCP_MLA_TOPK_CAP_CHUNK
+    if not batch or num_tokens < chunk or chunk % batch:
+        return {}
+    return {"attention_kernel_batch_size": batch}
 
 
 def fused_small_a2a_bucket_config(
@@ -1844,6 +1860,7 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            **dcp_mixed_batch_kwargs(topk_idx.shape[0]),
             # Decode chunks: tokens per grid step (1 = kernel default).
             small_chunk_batch_size=small_chunk_batch,
             # Largest chunk (tokens) that takes the small-chunk path (16 =
