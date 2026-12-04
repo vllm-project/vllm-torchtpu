@@ -72,10 +72,10 @@ CI image target built from `--target ci`.
 Use this image for CI and test infrastructure. It includes extra tooling on top of the base runtime, such as:
 
 * C/C++ build toolchain (`build-essential`, `cmake`, `ninja-build`) and `git`
+* `openssh-client` (for SSH git remotes) and `less`
 * `google-cloud-cli`
 * `gcsfuse`
-* `lsof`
-* `procps` (`ps`, `pkill`) and `psmisc` (`fuser`)
+* `lsof` and `psmisc` (`fuser`)
 
 > [!NOTE]
 > This image does not install the `vllm-torchtpu` project itself, only the dependencies and tools needed for CI.
@@ -103,7 +103,7 @@ Example build using the standard helper script:
 ### `prod:latest`
 Production image target built from `--target prod`.
 
-This image is intended for regular runtime usage. It builds directly on the minimal runtime `base` stage, performs a standard install of the project, and omits `git`, C/C++ build tools (`build-essential`, `cmake`, `ninja-build`), `procps` (`ps`, `pkill`), `psmisc`, `lsof`, `google-cloud-cli`, and `gcsfuse`. Use `--target dev` (or `:nightly`) if you need compilers, `git`, or debugging and process utilities.
+This image is intended for regular runtime usage. It builds directly on the minimal runtime `base` stage (which retains `procps` for `ps`/`top`/`free` pod debugging), performs a standard install of the project, and omits `git`, `openssh-client`, `less`, C/C++ build tools (`build-essential`, `cmake`, `ninja-build`), `psmisc`, `lsof`, `google-cloud-cli`, and `gcsfuse`. Use `--target dev` (or `:nightly`) if you need compilers, `git`, or additional debugging and process utilities.
 
 Example build using the standard helper script:
 

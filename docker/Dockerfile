@@ -186,7 +186,8 @@ FROM python:3.12-slim-trixie AS base
 
 # curl for health checks, libgoogle-perftools4t64 for the tcmalloc allocator
 # enabled below, libgomp1 for OpenMP runtime support in compiled Python wheels,
-# numactl for vLLM's --numa-bind, which launches each worker under it, and
+# numactl for vLLM's --numa-bind, which launches each worker under it,
+# procps (ps, free, top) for basic serving pod debugging, and
 # libibverbs1 + ibverbs-providers for the tpu-sync-torch extension's Peregrine
 # RDMA transport (libibverbs1 is linked at import even without RDMA;
 # ibverbs-providers supplies the user-space provider drivers loaded via dlopen
@@ -199,7 +200,8 @@ RUN apt-get update && \
       libgoogle-perftools4t64 \
       libgomp1 \
       libibverbs1 \
-      numactl && \
+      numactl \
+      procps && \
     rm -rf /var/lib/apt/lists/*
 
 # tcmalloc for every derived image. Set after the install above, so that
@@ -256,16 +258,17 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
 ARG BUILD_TOOLCHAIN_PKGS
-# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, lsof, procps, psmisc)
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, openssh-client, psmisc)
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ${BUILD_TOOLCHAIN_PKGS} \
       apt-transport-https \
       ca-certificates \
       gnupg \
+      less \
       lsof \
       lsb-release \
-      procps \
+      openssh-client \
       psmisc && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" | tee -a /etc/apt/sources.list.d/google-cloud-sdk.list && \
