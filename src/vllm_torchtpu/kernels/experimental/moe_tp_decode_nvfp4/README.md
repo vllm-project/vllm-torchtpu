@@ -117,6 +117,8 @@ first.
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS` | `0` | From this padded row count, layers with one expert per ring slot (`g = 1`, e.g. `I_rank >= 512` at `EP2xTP4`) run the compact schedule (bitwise identical to the dense schedule). |
 | `TPU_MOE_TP_DECODE_RS_PAIRS` | `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows reduce-scatter in two stages by chip pairs and all-gather by chip pairs. Each chip's sum is rounded to `bf16` once more than the flat sum, so the output is not bitwise equal to the flat all-reduce's. Needs mesh indices `2i` and `2i + 1` on one chip (checked at arming). |
+| `TPU_MOE_TP_DECODE_AR_FLAT_OPT` | `0` | The all-reduce's flat exchange sums each rank's own chunk where it lies, adding the other ranks' chunks as they arrive (a different `f32` summation order). |
+| `TPU_MOE_TP_DECODE_AR_HOP_OPT` | `0` | On 8 cores over 4 chips forming a 2x2 torus (detected at arming), the chip-paired and `TPU_MOE_TP_DECODE_AR_FLAT_OPT` exchanges send to the diagonal chip first and add the neighbour chips' data first (a different `f32` summation order). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
 ## Compact schedule

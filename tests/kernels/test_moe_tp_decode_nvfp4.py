@@ -730,6 +730,10 @@ def test_kept_levers_tpu7x_lowering(monkeypatch):
         assert "-m_96-" in lower_case(cfg, 96, fast=True)
         hlo = lower_case(cfg, 32, fast=True, ag_pairs=32, rs_pairs=32)
         assert "-pairs_32-rspairs_32-fast" in hlo
+        hlo = lower_case(
+            cfg, 32, fast=True, rs_pairs=32, ar_flat_opt=True, ar_hop_xor=3
+        )
+        assert "-rspairs_32-flo-hop3-fast" in hlo
 
 
 def test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants(monkeypatch):
@@ -4359,6 +4363,40 @@ def test_arm_runs_the_chip_pair_reduce_scatter(monkeypatch):
     assert calls == [((0, 0), {"rs_pair_rows": 32})]
     assert (16, 2048, 0, 0, ("rs_pair_rows", 32)) in h.pm.fp8_decode._SELFTESTED_BUCKETS
     assert h.nvfp4_statics[-1].rs_pairs == 32
+
+
+def test_arm_finds_the_hop_order(monkeypatch):
+    """TPU_MOE_TP_DECODE_AR_HOP_OPT: arming finds the 2x2 chip torus's diagonal
+    and puts it in the op's statics and self-test, with
+    TPU_MOE_TP_DECODE_AR_FLAT_OPT."""
+    h = _build_precedence_harness(monkeypatch)
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+        "TPU_MOE_TP_DECODE_AR_FLAT_OPT": "1",
+        "TPU_MOE_TP_DECODE_AR_HOP_OPT": "1",
+    }.items():
+        monkeypatch.setenv(k, v)
+    devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
+    mesh = SimpleNamespace(size=N_RANKS, axis_names=("d",), devices=devices)
+    monkeypatch.setattr(
+        h.pm.fp8_decode, "_topology", lambda: SimpleNamespace(mesh=mesh, mesh_index=0)
+    )
+    places = [((d // 2 % 2, d // 4, 0), d % 2) for d in range(N_RANKS)]
+    monkeypatch.setattr(h.pm.fp8_decode, "_chip_places", lambda _topo: places)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        h.pm.fp8_decode,
+        "_selftest",
+        lambda _topo, _buckets, _dev, *_rest, **kw: calls.append(kw) or [],
+    )
+
+    h.arm_in_runner_order(h.Model(h.make_runner("model.layers.0.mlp", "nvfp4")))
+    assert calls == [{"flat_opt": 1, "hop_xor": 3}]
+    statics = h.nvfp4_statics[-1]
+    assert statics.flat_opt and statics.hop_xor == 3
 
 
 def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypatch):

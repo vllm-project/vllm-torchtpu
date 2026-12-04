@@ -138,6 +138,8 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 0
     TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1524,6 +1526,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rounding than the flat sum. Needs mesh indices 2i and 2i + 1 on one chip
     # (checked at arming). Kernel names gain -rspairs_<rows>.
     "TPU_MOE_TP_DECODE_RS_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_RS_PAIRS", 0),
+    # moe_tp_decode_nvfp4: the in-kernel all-reduce's flat exchange (paths
+    # below TPU_MOE_TP_DECODE_RS_PAIRS, _AG_PAIRS and _EXCHANGE_PIECES) sums
+    # its own chunk where it lies instead of copying it to a receive slot,
+    # adding the other ranks' slots as they arrive. A different f32 summation
+    # order than the default (rank order). Kernel names gain -flo. Default off.
+    "TPU_MOE_TP_DECODE_AR_FLAT_OPT": env_bool("TPU_MOE_TP_DECODE_AR_FLAT_OPT", False),
+    # moe_tp_decode_nvfp4: on 8 cores over 4 chips forming a 2x2 torus
+    # (detected at arming), the in-kernel all-reduce's chip-paired
+    # reduce-scatter (TPU_MOE_TP_DECODE_RS_PAIRS) and
+    # TPU_MOE_TP_DECODE_AR_FLAT_OPT exchanges send to the diagonal chip (two
+    # hops) first and wait for the neighbour chips (one hop) first. Changes
+    # the f32 summation order. Kernel names gain -hop<xor>. Default off.
+    "TPU_MOE_TP_DECODE_AR_HOP_OPT": env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT", False),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering
