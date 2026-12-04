@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
+    TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S: float = 0.05
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -2121,6 +2122,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seconds, bounded by TPU_P2P_WAIT_PULL_TIMEOUT downstream.
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(
         "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0
+    ),
+    # Seconds between deferred submits of one parked Stage-3 load; 0 re-attempts
+    # every step. Clamped to [0, the registration wait] with a warning.
+    "TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S": env_float(
+        "TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", 0.05
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

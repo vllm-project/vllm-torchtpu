@@ -4325,7 +4325,9 @@ class TestTPURaidenConnectorWorker:
             assert worker.get_block_ids_with_load_errors() == set()
             # Re-attempts are paced by the interval; once it has elapsed the
             # next step re-dispatches the prepared call to a submit worker.
-            with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
+            with patch(
+                f"{_MOD}.dist_utils.get_stage3_reattempt_interval_s", return_value=0.0
+            ):
                 assert worker.get_finished() == (set(), set())
             assert "dst-late" not in worker._stage3_pending_submits
             assert "dst-late" in worker._stage3_inflight_submits
@@ -4335,6 +4337,56 @@ class TestTPURaidenConnectorWorker:
             assert worker._stage3_inflight_submits == set()
         assert facade.start_transfer.call_count == 2
         assert worker.get_block_ids_with_load_errors() == set()
+
+    @pytest.mark.parametrize("interval_s, redispatched", [("0.005", True), ("", False)])
+    def test_stage3_parked_submit_reattempt_interval(
+        self, monkeypatch, interval_s, redispatched
+    ):
+        worker = _make_raiden_worker(
+            is_producer=False, tp_rank=0, tp_size=1, block_size=1024
+        )
+        self._park_missing_registration_load(
+            worker,
+            [RuntimeError("Missing producer block registration for rank 3"), True],
+            registration_wait_s=30.0,
+        )
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", interval_s)
+        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
+            assert worker.get_finished() == (set(), set())
+            pending = worker._stage3_pending_submits["dst-late"]
+            now = time.time()
+            pending.last_attempt_s = now - 0.01
+            # A frozen clock keeps the 10 ms since the last attempt exact.
+            with patch(f"{_MOD}.time.time", return_value=now):
+                assert worker.get_finished() == (set(), set())
+            assert ("dst-late" in worker._stage3_inflight_submits) == redispatched
+            _flush_stage3_submits(worker)
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("0.005", 0.005),
+            ("0", 0.0),
+            ("-1", 0.0),
+            ("nan", 0.0),
+            ("inf", 30.0),
+            ("45", 30.0),
+        ],
+    )
+    def test_stage3_reattempt_interval_is_clamped_with_one_warning(
+        self, monkeypatch, value, expected
+    ):
+        from vllm_torchtpu.distributed import utils as dist_utils_mod
+
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", value)
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", "30")
+        monkeypatch.setenv("TPU_P2P_WAIT_PULL_TIMEOUT", "120")
+        warnings = []
+        monkeypatch.setattr(
+            dist_utils_mod.logger, "warning_once", lambda *a: warnings.append(a)
+        )
+        assert dist_utils_mod.get_stage3_reattempt_interval_s() == expected
+        assert len(warnings) == (float(value) != expected)
 
     @pytest.mark.parametrize(
         "error_text, terminal",
@@ -4439,7 +4491,9 @@ class TestTPURaidenConnectorWorker:
         with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
             worker._drain_stage3_submit_outcomes()
             assert "dst-late" in worker._stage3_pending_submits
-            with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
+            with patch(
+                f"{_MOD}.dist_utils.get_stage3_reattempt_interval_s", return_value=0.0
+            ):
                 worker._drain_stage3_pending_submits(None)
             _flush_stage3_submits(worker)
             assert worker.get_finished() == (set(), {"dst-late"})
