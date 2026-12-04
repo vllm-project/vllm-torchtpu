@@ -54,7 +54,10 @@ Core mechanisms:
   are stored as the HBM prefix cache holds them, so a tier hit serves what an
   HBM hit on the same block would. A lookup refreshes only the tier's copies
   past the request's HBM hit, so the tier's LRU order follows what HBM
-  dropped.
+  dropped. A block the tier already holds is skipped by the scan, so its copy
+  keeps the age of its first store; with
+  `TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE=1` the scan moves that copy to the
+  Most Recently Used end instead, as HBM is about to drop its own.
 
 - Partial blocks (`VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS=1`, lazy offload
   only): a finished request frees its blocks last block first, so its partly
@@ -111,6 +114,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    PrepareStoreOutput,
     make_offload_key,
 )
 from vllm.v1.outputs import KVConnectorOutput
@@ -255,8 +259,15 @@ class _LazyOffload:
     # Keys whose store failed, not offered again while their block waits in
     # the window (a retry would most likely fail the same way).
     failed_keys: set[OffloadKey] = field(default_factory=set)
+    # TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: a scanned block whose key the
+    # tier already holds has its tier copy moved to the Most Recently Used end.
+    refresh_resident: bool = False
+    # Block id -> key of every block the previous scan saw, so a block that
+    # waits in the window across steps is refreshed once, not every step.
+    refreshed: dict[int, OffloadKey] = field(default_factory=dict)
     # stored: jobs created; cancelled: flushed before launch (the block was
-    # reused first); drained: flushed in flight (waited for); failed.
+    # reused first); drained: flushed in flight (waited for); failed;
+    # refreshed: tier-resident keys moved to the Most Recently Used end.
     stats: Counter = field(default_factory=Counter)
     logged_stats: Counter = field(default_factory=Counter)
     last_log: float = 0.0
@@ -343,6 +354,32 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._lazy = self._init_lazy_offload(spec, vllm_config, kv_cache_config)
         if tpu_envs.VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS:
             self._enable_partial_blocks()
+        if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
+            self._enable_refresh_resident()
+
+    def _enable_refresh_resident(self) -> None:
+        """Refresh the tier's copy of a block HBM is about to evict.
+
+        The lazy scan skips a block the tier already holds, and a lookup
+        refreshes only the chunks past the HBM hit, so the tier's copy of a
+        prefix HBM keeps serving ages from its first store. When HBM finally
+        drops the block, that stale copy is among the tier's next victims; for
+        a conversation's head that strands the whole chain. With the refresh,
+        the tier's LRU order follows HBM's eviction order for every block it
+        holds, not only for the blocks it stores anew.
+        """
+        if self._lazy is None:
+            logger.warning(
+                "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE has no effect without "
+                "lazy_offload: only the lazy scan sees blocks leave HBM"
+            )
+            return
+        self._lazy.refresh_resident = True
+        logger.info(
+            "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: blocks nearing HBM eviction "
+            "that the tier already holds are moved to the tier's Most Recently "
+            "Used end."
+        )
 
     def _enable_partial_blocks(self) -> None:
         """Turn on vLLM's partial-tail lookup and load for lazily stored
@@ -529,8 +566,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if is_partial:
                 partial_keys.add(key)
         if not keys:
+            lazy.refreshed = {}
             return set()
         store_output = self._raiden_manager.prepare_evicting_store(keys)
+        if lazy.refresh_resident:
+            self._refresh_resident_keys(keys, block_ids, store_output)
         if store_output is None or not store_output.keys_to_store:
             return set()
         accepted = set(store_output.keys_to_store)
@@ -556,6 +596,34 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             job_ids.add(job_id)
         lazy.stats["stored"] += len(job_ids)
         return job_ids
+
+    def _refresh_resident_keys(
+        self,
+        keys: list[OffloadKey],
+        block_ids: list[int],
+        store_output: PrepareStoreOutput | None,
+    ) -> None:
+        """Move the tier's copies of scanned blocks it already holds to its
+        Most Recently Used end (TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE).
+
+        `prepare_evicting_store` skips a key the tier holds or is saving; the
+        keys it skips are refreshed here, in scan order, which is eviction
+        order, so the block HBM drops last ends up most recent in the tier. A
+        block that sat in the window at the previous scan under the same key
+        was refreshed then; it is not refreshed again on every step.
+        """
+        lazy = self._lazy
+        assert lazy is not None
+        accepted = set(store_output.keys_to_store) if store_output else set()
+        previous = lazy.refreshed
+        lazy.refreshed = dict(zip(block_ids, keys))
+        candidates = [
+            key
+            for key, block_id in zip(keys, block_ids)
+            if key not in accepted and previous.get(block_id) != key
+        ]
+        if candidates:
+            lazy.stats["refreshed"] += self._raiden_manager.refresh_resident(candidates)
 
     def _complete_lazy_jobs(
         self, connector_output: KVConnectorOutput, meta: OffloadingWorkerMetadata
@@ -600,13 +668,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         lazy.logged_stats = Counter(lazy.stats)
         logger.info(
             "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
-            "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d",
+            "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
+            "refreshed=%d",
             lazy.stats["stored"],
             lazy.stats["partial"],
             lazy.stats["cancelled"],
             lazy.stats["drained"],
             lazy.stats["failed"],
             len(lazy.jobs),
+            lazy.stats["refreshed"],
         )
 
     def build_connector_meta(
