@@ -315,6 +315,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY: bool = False
     VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
     VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
     VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
@@ -1958,6 +1959,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # take the tiled writer kernels instead of the XLA scatter fallback.
     "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
         "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
+    ),
+    # QSA prefill: inside run_aligned, dispatch active prefix tiers
+    # (0, T//4, T//2, T) guarded by starts[-1] without changing the cache
+    # (bit-identical, default off).
+    "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX", default=False
     ),
     "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
         "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
