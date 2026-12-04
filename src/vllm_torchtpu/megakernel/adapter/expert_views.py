@@ -200,11 +200,22 @@ def pack_expert_views_layer(
     experts = get_routed_experts(mlp)
     fp4mk = pool_alias.fp4_decode_experts()
     if fp4mk:
-        _need(
-            experts.w13_weight.dtype != torch.float4_e2m1fn_x2,
-            "VLLM_TPU_FP4_DECODE_EXPERTS requantizes fp8 experts; these are already "
-            "block-128 fp4 (QWEN4_EXP_MOE_FP4): enable one of the two",
-        )
+        if experts.w13_weight.dtype == torch.float4_e2m1fn_x2:
+            # Already FP4: either the fused MoE decode kernel's FP4D arming
+            # (moe_decode._requantize_fp4, the same per-output-channel absmax/6
+            # format, scales [EW, 1, 1, N]) got here first, which FP4MK reads
+            # as is, or QWEN4_EXP_MOE_FP4's block-128 layout, which it cannot.
+            scales = []
+            for name in ("w13", "w2"):
+                s = getattr(experts, f"{name}_weight_scale_inv", None)
+                if s is None:
+                    s = getattr(experts, f"{name}_weight_scale", None)
+                scales.append(s)
+            _need(
+                all(s is not None and s.dim() == 4 and int(s.shape[1]) == 1 for s in scales),
+                "VLLM_TPU_FP4_DECODE_EXPERTS requantizes fp8 experts; these are already "
+                "block-128 fp4 (QWEN4_EXP_MOE_FP4): enable one of the two",
+            )
         _fp4mk_requant_experts(experts)
     w13 = experts.w13_weight
     w2 = experts.w2_weight
