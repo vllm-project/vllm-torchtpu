@@ -111,6 +111,8 @@ def _vllm_config(
             prefix_match_unit=prefix_match_unit,
             prefix_cache_retention_interval=0,
             mamba_ssm_cache_dtype="auto",
+            # vLLM resolves the layout after the config hooks run.
+            kv_cache_layout=None,
             # vLLM's CacheConfig: the default block size unless --block-size.
             block_size=16 if block_size is None else block_size,
             user_specified_block_size=block_size is not None,
