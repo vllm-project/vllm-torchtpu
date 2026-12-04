@@ -552,10 +552,13 @@ class TPUWorker(WorkerBase):
         # rank order and a permuted group no longer reaches it. What a permuted
         # group would still do is make rank_in_group differ from the rank the
         # kernels index by, while the host splits tokens by rank_in_group --
-        # the mismatch this path exists to avoid. The ring stays good because
-        # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
-        # devices in ascending PCI order, and consecutive ranks land on
-        # ICI-adjacent chips.
+        # the mismatch this path exists to avoid. The ring is then only as good
+        # as the rank -> chip binding, which has put consecutive ranks on
+        # ICI-adjacent chips on the topologies measured (tpu_rank_binding.py).
+        # That binding is libtpu's chip index order, which need not be the PCI
+        # address order; an engine on part of a v6e host takes its chips in PCI
+        # address order instead (tpu_info.pci_ordered_device), where the ring
+        # has not been measured. RANK_DEVICE_MAP logs the placement.
         with (
             set_current_vllm_config(self.vllm_config),
             pcp_topology_order(

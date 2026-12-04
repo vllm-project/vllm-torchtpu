@@ -22,9 +22,11 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm.v1.executor import multiproc_executor
 
 import vllm_torchtpu
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.executors import worker_spawn
 from vllm_torchtpu.executors.worker_spawn import (
     _LargePipeOs,
@@ -181,7 +183,7 @@ def patched_spawn(monkeypatch):
     """Install the worker-spawn wrapper over a fake make_worker_process."""
     calls = []
 
-    def install(make_worker_process):
+    def install(make_worker_process, local_rank_offset=0):
         monkeypatch.setattr(
             multiproc_executor.WorkerProc,
             "make_worker_process",
@@ -195,15 +197,17 @@ def patched_spawn(monkeypatch):
         )
 
         def binding(pc, rank, local_rank, env):
+            # As the real binding: its local rank and local world size both
+            # include the offset.
             return SimpleNamespace(
                 as_env=lambda: {"RANK": str(rank)},
                 rank=rank,
-                local_rank=local_rank,
+                local_rank=local_rank_offset + local_rank,
                 world_size=8,
-                local_world_size=pc.local_world_size,
+                local_world_size=local_rank_offset + pc.local_world_size,
                 dp_rank=0,
                 dp_size=1,
-                local_rank_offset=0,
+                local_rank_offset=local_rank_offset,
                 init_local_rank=local_rank,
             )
 
@@ -325,3 +329,80 @@ def test_the_spawn_env_is_restored_after_the_spawn(
 
     assert seen == ["3"]
     assert os.environ.get("RANK") == before
+
+
+# libtpu's chips in PCI address order on a ct6e-standard-8t (2x4) pod, with the
+# second tray out of index order too so an offset shows.
+_V6E_8T_ORDER = (2, 1, 3, 0, 7, 5, 6, 4)
+_CHIP_ENV = ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+
+
+@pytest.fixture
+def v6e_8_chip_host(monkeypatch):
+    """A v6e host whose chips are not in PCI address order."""
+    for name in _CHIP_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_ORDER)
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+
+def _spawn_chip_env(install, local_world_size, **install_kwargs):
+    """What each local rank's child sees in the chip env vars."""
+    seen = []
+
+    def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+        seen.append(tuple(os.environ.get(name) for name in _CHIP_ENV))
+        return "handle"
+
+    spawn = install(make_worker_process, **install_kwargs)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(local_world_size=local_world_size)
+    )
+    for local_rank in range(local_world_size):
+        spawn(config, local_rank, local_rank)
+    return seen
+
+
+def test_a_partial_host_spawn_binds_each_rank_in_pci_order(
+    patched_spawn, v6e_8_chip_host
+):
+    install, _ = patched_spawn
+
+    assert _spawn_chip_env(install, 4) == [(d, d) for d in ("2", "1", "3", "0")]
+    assert all(name not in os.environ for name in _CHIP_ENV)
+
+
+def test_a_partial_host_spawn_at_an_offset_binds_the_other_tray(
+    patched_spawn, v6e_8_chip_host
+):
+    install, _ = patched_spawn
+
+    assert _spawn_chip_env(install, 4, local_rank_offset=4) == [
+        (d, d) for d in ("7", "5", "6", "4")
+    ]
+
+
+def test_a_whole_host_spawn_leaves_the_chip_env_alone(patched_spawn, v6e_8_chip_host):
+    install, _ = patched_spawn
+
+    assert _spawn_chip_env(install, 8) == [(None, None)] * 8
+
+
+def test_a_set_device_order_wins_over_the_pci_order(
+    patched_spawn, v6e_8_chip_host, monkeypatch
+):
+    install, _ = patched_spawn
+    seen = []
+
+    def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+        seen.append(tuple(os.environ.get(name) for name in _CHIP_ENV))
+        return "handle"
+
+    spawn = install(make_worker_process)
+    # After install, which clears the variable.
+    monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "3,2,1,0")
+    config = SimpleNamespace(parallel_config=SimpleNamespace(local_world_size=4))
+    for local_rank in range(4):
+        spawn(config, local_rank, local_rank)
+
+    assert seen == [(d, d) for d in ("3", "2", "1", "0")]

@@ -720,6 +720,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
+    from vllm_torchtpu.tpu_info import pci_ordered_device
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
     if getattr(WorkerProc, "_tpu_global_rank_env_patch", False):
@@ -742,14 +743,26 @@ def _patch_multiproc_worker_global_rank_env() -> None:
             order = envs.VLLM_TPU_DEVICE_ORDER
             if order:
                 device = [int(x) for x in order.split(",")][binding.local_rank]
+                source = f"VLLM_TPU_DEVICE_ORDER={order}"
+            else:
+                # Unset: an engine on part of a v6e host takes its chips in
+                # PCI address order (see tpu_info.py); otherwise chip r.
+                device = pci_ordered_device(
+                    local_rank=binding.local_rank,
+                    local_world_size=binding.local_world_size,
+                    local_rank_offset=binding.local_rank_offset,
+                    dp_size=binding.dp_size,
+                )
+                source = "PCI address order"
+            if device is not None:
                 env["TPU_VISIBLE_CHIPS"] = str(device)
                 env["TPU_VISIBLE_DEVICES"] = str(device)
                 logger.info(
                     "Applied TPU patch: worker spawn env local rank %d -> device %d "
-                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    "(%s)",
                     binding.local_rank,
                     device,
-                    order,
+                    source,
                 )
             logger.info(
                 "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
