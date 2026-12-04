@@ -25,7 +25,6 @@ from vllm.v1.worker.encoder_cudagraph import (
 )
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-from vllm_torchtpu.distributed.collectives import synchronized_all_gather
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
@@ -538,8 +537,10 @@ class MMEncoderManager(EncoderCudaGraphManager):
         for output in local_outputs:
             padded[offset : offset + len(output)].copy_(output)
             offset += len(output)
+        synchronize_tensors(padded, wait=True)
+        gathered = get_tp_group().all_gather(padded, dim=0)
         # Empty engines must materialize the collective before discarding its output.
-        gathered = synchronized_all_gather(padded, get_tp_group(), dim=0)
+        synchronize_tensors(gathered, wait=True)
         outputs: dict[int, torch.Tensor] = {}
         start = 0
         for rank, count in enumerate(images_per_rank):

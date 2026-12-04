@@ -17,12 +17,13 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from typing import cast
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models import vision as vision_utils
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
@@ -72,9 +74,11 @@ from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.kda_attention import kda_state_dtype, kda_state_shape
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
-from .attention import KimiDeltaAttention, MultiHeadLatentAttention, kda_state_dtype
+from .attention import KimiDeltaAttention, MultiHeadLatentAttention
 from .collective_ops import TokenShardCollectives
 from .kimi_vit import KimiK3MoonViT3dPretrainedModel
 from .layers import AttentionResidual, KimiMLP
@@ -422,16 +426,14 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         config = cast(KimiLinearConfig, vllm_config.model_config.hf_text_config)
         kda_config = config.linear_attn_config
         assert kda_config is not None
-        local_heads = (
-            kda_config["num_heads"] // vllm_config.parallel_config.tensor_parallel_size
-        )
-        return (
-            (
-                kda_config["short_conv_kernel_size"] - 1,
-                1,
-                3 * local_heads * kda_config["head_dim"],
+        return kda_state_shape(
+            num_heads=(
+                kda_config["num_heads"]
+                // vllm_config.parallel_config.tensor_parallel_size
             ),
-            (local_heads, kda_config["head_dim"], kda_config["head_dim"]),
+            head_k_dim=kda_config["head_dim"],
+            head_v_dim=kda_config["head_dim"],
+            conv_kernel_size=kda_config["short_conv_kernel_size"],
         )
 
     @classmethod
@@ -521,6 +523,15 @@ class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # loaded_experts is complete when the union is taken.
         ordinary_loaded = loader.load_weights(_ordinary_weights(), mapper=skip_mapper)
         return loaded_experts | ordinary_loaded
+
+
+def _tpu_tp_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Gather a materialized encoder output without leaving the TPU."""
+    materialized = fresh_buffer(input_)
+    synchronize_tensors(materialized)
+    gathered = tensor_model_parallel_all_gather(materialized, dim=dim)
+    synchronize_tensors(gathered)
+    return gathered
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -658,12 +669,27 @@ class KimiK3ForConditionalGeneration(
         media_input = self._parse_and_validate_media_input(**kwargs)
         if media_input is None:
             return None
+        if self.use_data_parallel:
+            # Keep upstream's DP sharding/reassembly, but isolate its TPU
+            # collective from the rank-local lazy encoder graphs.
+            with patch.object(
+                vision_utils,
+                "tensor_model_parallel_all_gather",
+                _tpu_tp_all_gather,
+            ):
+                return vision_tower_forward(
+                    self.vision_tower,
+                    media_input["pixel_values"],
+                    media_input["grid_thws"],
+                    mm_projector=self.mm_projector,
+                    use_data_parallel=True,
+                )
         return vision_tower_forward(
             self.vision_tower,
             media_input["pixel_values"],
             media_input["grid_thws"],
             mm_projector=self.mm_projector,
-            use_data_parallel=self.use_data_parallel,
+            use_data_parallel=False,
         )
 
     # -- SupportsEncoderCudaGraph protocol methods --

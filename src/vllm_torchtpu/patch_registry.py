@@ -82,6 +82,9 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
+    # After compile_all_ranges: wraps the compile_all_ranges it installs under
+    # TPU_PARALLEL_PRECOMPILE.
+    Patch("vllm_torchtpu.compilation.bucket_filter:patch_bucket_filter", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
@@ -150,18 +153,6 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
-    # TODO(google-pytorch/torch_tpu#7267): Remove this patch once eager
-    # collectives stay paired with TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS
-    # off (sitecustomize.py turns it off for fullgraph compiles), or once it can
-    # stay on. vLLM's other data-parallel vision gathers bind the all-gather
-    # themselves and keep the plain one: run_dp_sharded_vision_tower in
-    # vllm/models/deepseek_v4/common/vision.py, _run_dp_sharded_navit in
-    # vllm/models/muse_spark/common/omni.py, and Gemma 4's _dp_execute_and_gather
-    # in vllm/model_executor/models/gemma4_mm.py.
-    Patch(
-        "vllm_torchtpu.distributed.collectives:_patch_vllm_dp_vision_all_gather",
-        _ACTIVE,
-    ),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),

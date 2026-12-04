@@ -21,7 +21,6 @@ from vllm.distributed import parallel_state
 from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-from vllm_torchtpu import utils
 from vllm_torchtpu.runner import mm_encoder_manager as mm
 
 
@@ -402,9 +401,7 @@ def coordinated_manager(manager, monkeypatch):
     manager.path_token_budgets = {"default": [4, 8]}
     manager.budget_templates = {"default": manager.budget_templates["global"]}
     manager.config.out_hidden_size = 2
-    synchronize = Mock()
-    monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
-    monkeypatch.setattr(utils, "synchronize_tensors", synchronize)
+    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
     manager.model.get_encoder_cudagraph_item_specs.side_effect = lambda kwargs: [
         EncoderItemSpec(input_size=4 * count, output_tokens=count)
         for count in kwargs["tokens"]
