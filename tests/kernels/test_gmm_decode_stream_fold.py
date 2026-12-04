@@ -316,10 +316,19 @@ def test_fold_plan_any_t_gate(monkeypatch):
     assert plan(40) is None  # below FOLD_MIN_TOKENS (48)
     assert plan(48) == (1536, 3, 256)
     assert plan(96) == (1536, 3, 384)
+    # Capped (cond) buckets: dense fallback from COND_MIN_TOKENS (288) only;
+    # never over the bounded kernels (here T > 256 lays out bounded).
     for t in (160, 192, 224, 288, 320, 352, 448, 480):
-        assert plan(t) == (1536, 3, 512), t
+        assert plan(t) is None, t
     for t in (128, 256, 384):
         assert plan(t) == off[t]
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda t, *a: t % 128 == 0)
+    for t in (288, 320, 352, 448, 480):
+        assert plan(t) == (1536, 3, 512), t
+    assert plan(224) is None
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS", "0")
+    for t in (160, 192, 224):
+        assert plan(t) == (1536, 3, 512), t
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS", "100")
     assert plan(96) is None and plan(160) == (1536, 3, 512)
 
@@ -376,6 +385,7 @@ def test_fused_moe_func_fold_any_t_bitwise(monkeypatch):
     # 128-row cap < valid rows (~192 at EP2): the step takes the dense
     # fallback branch, same values.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "128")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS", "0")
     np.testing.assert_array_equal(run(), ref)
 
 
