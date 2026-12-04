@@ -782,6 +782,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": env_bool(
         "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY", default=False
     ),
+    "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_TAIL_ALIGN": env_bool(
         "VLLM_TPU_QSA_PREFILL_TAIL_ALIGN", default=False
     ),
