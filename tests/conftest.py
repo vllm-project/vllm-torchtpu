@@ -30,6 +30,8 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -84,6 +86,85 @@ def _reset_warning_once():
     vllm.logger._print_warning_once.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _empty_shared_mamba_ops():
+    """Isolate the shared recurrent `pallas.jax_op` cache across tests."""
+    mod_name = "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils"
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        mod._shared_mamba_ops.clear()
+    yield
+    mod_after = sys.modules.get(mod_name)
+    if mod_after is not None:
+        mod_after._shared_mamba_ops.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ep_device_placement():
+    """Any compile hash marks the EP placement key as read for the rest of the
+    process, and `ep_device_ids` then raises on a placement it has not seen.
+    Start every test with no placement recorded and the key unread.
+
+    Resets directly instead of through `monkeypatch`: an autouse fixture that
+    requests `monkeypatch` sets it up before every module fixture, so its undo
+    would run after their teardown, while their patches are still in place."""
+
+    def reset():
+        ep_mesh = sys.modules.get("vllm_torchtpu.distributed.ep_mesh")
+        if ep_mesh is not None:
+            ep_mesh._GATHERED_DEVICE_IDS.clear()
+            ep_mesh._PLACEMENT_KEY_READ = False
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture
+def raiden_pd_env(monkeypatch):
+    """Isolate Raiden P/D env vars and enable GLM admission by default.
+
+    Defaults to ``TPU_RAIDEN_GLM_ADMISSION="1"`` so minimal single-chip unit
+    tests pass startup validation without needing a multi-chip Qwen3.5
+    topology. Returns a helper ``configure(**overrides)`` that clears all
+    Raiden P/D and removed legacy KV env vars (plus cached ``envs``
+    attributes) and applies ``overrides`` on top of
+    ``TPU_USE_RAIDEN_KV_CACHE_MANAGER="1"``. Pass ``None`` as a value to leave
+    a variable unset.
+    """
+    from vllm_torchtpu import envs as tpu_envs
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        _REMOVED_KV_TRANSFER_ENVS,
+        RAIDEN_PD_ADMISSION_FLAGS,
+    )
+
+    managed = (
+        "TPU_KV_RESHARD_TRANSPORT",
+        "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
+        "TPU_RAIDEN_POOL_TAGS_PER_LAYER",
+        *RAIDEN_PD_ADMISSION_FLAGS,
+        *_REMOVED_KV_TRANSFER_ENVS,
+    )
+
+    def _configure(**overrides: str | None) -> None:
+        for name in managed:
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delitem(vars(tpu_envs), name, raising=False)
+        env: dict[str, str | None] = {
+            "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "1",
+            **overrides,
+        }
+        for name, value in env.items():
+            monkeypatch.delitem(vars(tpu_envs), name, raising=False)
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
+
+    _configure(TPU_RAIDEN_GLM_ADMISSION="1")
+    return _configure
+
+
 @pytest.fixture
 def vllm_config_context():
     """Run backend helpers with the same resolved layout as worker startup."""
@@ -94,6 +175,25 @@ def vllm_config_context():
     resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
     with set_current_vllm_config(config):
         yield
+
+
+@pytest.fixture
+def tensor_parallel_group(monkeypatch):
+    """A one-rank tensor-parallel group for building vLLM layers on the host."""
+    from vllm.distributed import parallel_state
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_rank", lambda: 0)
+    return group
 
 
 @pytest.fixture(scope="module")
@@ -146,11 +246,34 @@ def dist_ctx():
 
 
 @pytest.fixture
+def cpu_model_tests(monkeypatch):
+    """Keep CPU-only model tests from opening the TPU.
+
+    `import torch` loads torch_tpu through its backend entry point, so
+    `torch.tpu` can be registered even on a host without chips. Each stub
+    guards one way these tests would otherwise open the TPU:
+
+    - `torch.accelerator`: Dynamo queries the current device while it traces
+      CPU code; report no accelerator so it does not open a TPU client.
+    - `torch.tpu.manual_seed_all`: `torch.manual_seed` also seeds every
+      registered device backend, and torch_tpu's `manual_seed_all` opens the
+      TPU.
+    """
+    tpu = getattr(torch, "tpu", None)
+    if tpu is not None:
+        monkeypatch.setattr(tpu, "manual_seed_all", lambda seed: None)
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 0)
+
+
+@pytest.fixture
 def make_fp8_experts(monkeypatch):
     """CPU `RoutedExperts` under `quant`, holding TP rank `tp_rank` of the experts."""
     # Here rather than in tests/layers/adapter/quantization/: see dist_ctx.
 
-    def make(quant, shard_size, *, tp_size=2, tp_rank=1):
+    def make(quant, shard_size, *, tp_size=2, tp_rank=1, load_format=None):
         from types import SimpleNamespace
 
         from vllm.config import set_current_vllm_config
@@ -214,6 +337,7 @@ def make_fp8_experts(monkeypatch):
         quant.vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(enable_expert_parallel=False),
             model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
+            load_config=SimpleNamespace(load_format=load_format),
         )
         with set_current_vllm_config(quant.vllm_config):
             return RoutedExperts(
@@ -225,6 +349,26 @@ def make_fp8_experts(monkeypatch):
             )
 
     return make
+
+
+@pytest.fixture
+def aliasing_clone(monkeypatch):
+    """Returns a function that makes `Tensor.clone` alias as torch_tpu may.
+
+    torch_tpu may satisfy a clone of a view that covers its whole base by
+    aliasing the base's buffer; CPU torch always copies. After the call, and
+    for the rest of the test, such a clone returns a view of the same buffer;
+    other clones still copy. Take expected values before the call.
+    """
+    real_clone = torch.Tensor.clone
+
+    def clone(self, *args, **kwargs):
+        base = self._base if self._base is not None else self
+        if self.is_contiguous() and self.numel() == base.numel():
+            return self.view(self.shape)
+        return real_clone(self, *args, **kwargs)
+
+    return lambda: monkeypatch.setattr(torch.Tensor, "clone", clone)
 
 
 @pytest.fixture
@@ -246,6 +390,184 @@ def device(request):
         except Exception as e:
             pytest.fail(f"TPU requested but failed to initialize: {e}")
     return torch.device("cpu")
+
+
+@pytest.fixture
+def fp8_moe_runner_kit(monkeypatch):
+    """CPU harness for vLLM `MoERunner`s over `VllmFp8MoEMethodTPU`.
+
+    It patches the MoERunner module's forward-context, layer-registry and
+    all-reduce hooks, the DP group, and `get_tpu_info` (a tpu7x chip). It
+    returns a kit that builds the MoE config, quant method, stand-in routed
+    experts and runner. Shared by the fused MoE decode and MoE TP decode tests,
+    so a vLLM `MoERunner` change needs one edit here.
+    """
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from jax.experimental.pallas import tpu as pltpu
+    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+        FusedMoEMethodBase,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner import (
+        moe_runner as moe_runner_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+
+    class _StandInRoutedExperts(torch.nn.Module):
+        forward_monolithic = RoutedExperts.forward_monolithic
+
+        def __init__(
+            self,
+            moe_config,
+            quant_method,
+            *,
+            local_experts,
+            global_experts,
+            hidden,
+            inter,
+            scoring_func,
+            use_grouped_topk,
+            random_weights,
+        ):
+            super().__init__()
+            self.moe_config = moe_config
+            self.quant_method = quant_method
+            self.global_num_experts = global_experts
+            self.scoring_func = scoring_func
+            self.renormalize = True
+            self.use_grouped_topk = use_grouped_topk
+            self.num_expert_group = 1
+            self.topk_group = 1
+            self.custom_routing_function = None
+            self.routed_scaling_factor = 1.0
+            self.expert_placement_strategy = "linear"
+            f8 = torch.float8_e4m3fn
+
+            def param(t):
+                return torch.nn.Parameter(t, requires_grad=False)
+
+            e = local_experts
+            if random_weights:
+                self.w13_weight = param(torch.randn(e, hidden, 2 * inter).to(f8))
+                self.w2_weight = param(torch.randn(e, inter, hidden).to(f8))
+                self.w13_weight_scale_inv = param(torch.rand(e, 1, 1, 2 * inter))
+                self.w2_weight_scale_inv = param(torch.rand(e, 1, 1, hidden))
+                self.e_score_correction_bias = param(torch.rand(global_experts) * 0.1)
+            else:
+                self.w13_weight = param(torch.zeros((e, hidden, 2 * inter), dtype=f8))
+                self.w2_weight = param(torch.zeros((e, inter, hidden), dtype=f8))
+                self.w13_weight_scale_inv = param(torch.ones((e, 1, 1, 2 * inter)))
+                self.w2_weight_scale_inv = param(torch.ones((e, 1, 1, hidden)))
+                self.e_score_correction_bias = None
+            moe_routing.register_experts_start_buffer(self, device=torch.device("cpu"))
+
+        def _ensure_moe_quant_config_init(self):
+            pass
+
+    class Kit:
+        def __init__(self):
+            self.layers = {}
+            self.all_reduces = 0
+
+        def all_reduce(self, t):
+            self.all_reduces += 1
+            return t
+
+        @staticmethod
+        def moe_config(
+            *, use_ep, n_ranks, topk, hidden, in_dtype=None, skip_final_all_reduce=False
+        ):
+            par = SimpleNamespace(
+                use_ep=use_ep,
+                ep_size=n_ranks if use_ep else 1,
+                ep_rank=0,
+                tp_size=1 if use_ep else n_ranks,
+                dp_size=1,
+                pcp_size=1,
+                enable_eplb=False,
+                is_sequence_parallel=False,
+                all2all_backend="allgather_reducescatter",
+                use_fi_nvl_two_sided_kernels=False,
+                use_all2all_kernels=False,
+            )
+            return SimpleNamespace(
+                moe_parallel_config=par,
+                experts_per_token=topk,
+                in_dtype=in_dtype,
+                is_sequence_parallel=False,
+                skip_final_all_reduce=skip_final_all_reduce,
+                tp_size=par.tp_size,
+                ep_size=par.ep_size,
+                ep_rank=0,
+                dp_size=1,
+                pcp_size=1,
+                sp_size=1,
+                hidden_dim=hidden,
+                hidden_dim_unpadded=hidden,
+            )
+
+        @staticmethod
+        def fp8_method(moe_config):
+            qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
+            FusedMoEMethodBase.__init__(qm, moe_config)
+            qm._tpu_activation_str = "silu"
+            return qm
+
+        @staticmethod
+        def routed_experts(moe_config, quant_method, **kw):
+            return _StandInRoutedExperts(moe_config, quant_method, **kw)
+
+        def runner(
+            self,
+            name,
+            moe_config,
+            routed_experts,
+            *,
+            gate=None,
+            shared_experts=None,
+            routed_scaling_factor=1.0,
+        ):
+            runner = MoERunner(
+                layer_name=name,
+                moe_config=moe_config,
+                router=SimpleNamespace(prepare_monolithic_logits=lambda logits: logits),
+                routed_experts=routed_experts,
+                gate=gate,
+                shared_experts=shared_experts,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            self.layers[name] = runner
+            return runner
+
+    kit = Kit()
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    monkeypatch.setattr(moe_runner_mod, "get_current_vllm_config", lambda: None)
+    monkeypatch.setattr(
+        moe_runner_mod, "register_layer_for_moe_forward_op", lambda config, layer: None
+    )
+    monkeypatch.setattr(moe_runner_mod, "get_layer_from_name", kit.layers.__getitem__)
+    monkeypatch.setattr(
+        moe_runner_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=None, all_moe_layers=None),
+    )
+    monkeypatch.setattr(moe_runner_mod, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(
+        moe_runner_mod, "tensor_model_parallel_all_reduce", kit.all_reduce
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    return kit
 
 
 def pytest_collection_finish(session):
