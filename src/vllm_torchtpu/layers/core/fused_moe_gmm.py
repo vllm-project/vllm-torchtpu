@@ -77,6 +77,18 @@ def _get_topk_weights_dtype(default_dtype: jnp.dtype) -> jnp.dtype:
 
 logger = init_logger(__name__)
 
+# Log once at module import (eager) for env flags
+if envs.TPU_MOE_DECODE_STREAM_ROW_MASK:
+    logger.info_once(
+        "fused_moe_gmm: TPU_MOE_DECODE_STREAM_ROW_MASK=1: row mask output ON for"
+        " decode-stream gmm_v2_mlp (fp4 MoE, stream applies, not zero_tail)"
+    )
+if envs.TPU_MOE_ROUTE_PREP:
+    logger.info_once(
+        "fused_moe_gmm: TPU_MOE_ROUTE_PREP=1: one-kernel routing prep (remap, sort,"
+        " one-hot perm/comb) ON for EP one-hot decode steps with T*topk <= 512"
+    )
+
 
 def _select_ragged_gather_reduce(version: str):
     return {
