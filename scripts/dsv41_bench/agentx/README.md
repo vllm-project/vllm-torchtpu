@@ -46,10 +46,11 @@ Compare against GPUs only at 3600 s.
 
 | Recipe | Seconds | tokens per $ (M) | x (1/p90 TPOT) |
 |---|---|---|---|
-| without the last two variables | 3600 | 922.6 | 119.7 |
-| without the last two variables | 900 | 686.2 | 120.4 |
+| before the last three changes (vocabulary-parallel heads on but inert) | 3600 | 922.6 | 119.7 |
+| before the last three changes | 900 | 686.2 | 120.4 |
 | + `VLLM_TPU_SRPT_ORDER_WAITING=1` | 900 | 701.3 | 122.0 |
-| + `VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET=1` (the full recipe) | 900 | 752.4 | 115.3 |
+| + `VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET=1` | 900 | 752.4 | 115.3 |
+| + `DSV41_EXTRA_COMPILE_SIZES=160`, heads off (the full recipe) | 900 | 773.3 | 117.1 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
