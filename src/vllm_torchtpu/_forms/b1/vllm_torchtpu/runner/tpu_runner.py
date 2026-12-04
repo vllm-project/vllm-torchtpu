@@ -685,6 +685,17 @@ def _suspend_kv_transfer_group() -> Iterator[None]:
         kv_transfer_state._KV_CONNECTOR_AGENT = connector
 
 
+@contextmanager
+def _spec_warmup_steps(runner: Any) -> Iterator[None]:
+    """Marks the spec-decode warmup's synthetic steps for the debug dumps'
+    schedules (selection_dump.after_forward), which count from serving."""
+    runner.in_spec_warmup = True
+    try:
+        yield
+    finally:
+        runner.in_spec_warmup = False
+
+
 _KV_CONNECTOR_OUTPUT_SUPPORTS_INVALID_BLOCK_GROUP = (
     "invalid_block_group_index"
     in getattr(KVConnectorOutput, "__dataclass_fields__", {})
@@ -8674,6 +8685,7 @@ class TPUModelRunner(GPUModelRunner):
         with (
             _suspend_kv_transfer_group(),
             self._precompile_timed("spec-decode real warmup"),
+            _spec_warmup_steps(self),
         ):
             # (1) First-pass / first-decode shapes depend on the prompt length:
             # sweep one synthetic request per prompt-token bucket at nr=1. Each

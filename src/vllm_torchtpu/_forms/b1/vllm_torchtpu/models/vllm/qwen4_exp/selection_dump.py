@@ -88,6 +88,10 @@ def after_forward(runner, num_reqs: int, chunk_index: int) -> None:
     """Saves the selection buffers when this step is a sampled verify step."""
     if not envs.VLLM_TPU_QSA_SEL_DUMP or chunk_index != 0:
         return
+    if getattr(runner, "in_spec_warmup", False):
+        # The spec-decode warmup runs verify steps of 16 synthetic requests,
+        # which would start the schedule before the engine serves.
+        return
     t0, dt, n = _schedule()
     if _state["taken"] >= n or _state["busy"]:
         return
