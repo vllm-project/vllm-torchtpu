@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY: bool = False
     VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS: int = 0
     VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS: int = 0
+    VLLM_TPU_SPEC_TAIL_COMPILED: bool = False
     VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
     VLLM_TPU_DRAFT_ASM_FOLD: bool = False
     VLLM_TPU_DRAFT_ASM_CHECK_STEPS: int = 0
@@ -1904,6 +1905,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # N requests beyond VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS (0=off). Host-only.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS": env_nonnegative_int(
         "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS", 0
+    ),
+    # Compile the async spec-decode substitution tail into one steady-decode
+    # program (read by spec_decode/draft_asm.py and Qwen38Runner).
+    "VLLM_TPU_SPEC_TAIL_COMPILED": env_bool(
+        "VLLM_TPU_SPEC_TAIL_COMPILED", default=False
     ),
     # Pad async spec_num_rejected to max_num_reqs so downstream substitution
     # sees a fixed rejected-count shape across request counts.
