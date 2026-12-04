@@ -94,6 +94,16 @@ _COMPACT_LANES = 128
 # expert loop hides it. bf16 on the wire, FP32 sum of the slots.
 
 
+def _shared_tag(shared_dtype, act_dtype) -> str:
+    """Kernel-name tag of the shared expert's storage: '' when it runs in the
+    routed experts' activation dtype (W8A8), '_s4' for FP4 (W4A16), else '_bf16'."""
+    if jnp.dtype(shared_dtype) == jnp.dtype(act_dtype):
+        return ""
+    if jnp.dtype(shared_dtype) == jnp.dtype(jnp.float4_e2m1fn):
+        return "_s4"
+    return "_bf16"
+
+
 def _kernel(
     active_ref,
     rank_ref,
@@ -279,8 +289,10 @@ def _kernel(
         pltpu.make_async_copy(shared_w2_hbm, shared_w2_vmem, shared_sem.at[1]),
     ]
     # The folded call hands a BF16 shared expert's unused scales over as
-    # stored (1-D), so they are not copied.
-    if not (folded and shared_w1_vmem.dtype != qdt):
+    # stored (1-D), so they are not copied. FP4 shared weights
+    # (QWEN4_EXP_FP4_DENSE) carry real [1, N] scales.
+    shared_fp4 = jnp.dtype(shared_w1_vmem.dtype) == jnp.dtype(jnp.float4_e2m1fn)
+    if not (folded and shared_w1_vmem.dtype != qdt and not shared_fp4):
         shared_copies += [
             pltpu.make_async_copy(
                 shared_w1_scale_hbm, shared_w1_scale_vmem, shared_sem.at[2]
@@ -541,19 +553,32 @@ def _kernel(
         """A shared expert left unquantized (BF16 in the checkpoint, as
         Qwen3.8-Flash's): BF16 x BF16 matmuls with f32 accumulation, rounded to
         BF16 where vLLM's linears and SiluAndMul round, then gated by coeff
-        [m, 1]. Its scale operands are unused."""
+        [m, 1]. Its scale operands are unused, except for FP4 shared weights
+        (QWEN4_EXP_FP4_DENSE): W4A16, the e2m1 tile widened exactly to the
+        activation dtype in VMEM and the f32 per-output-channel scale applied
+        to the f32 product before the BF16 rounding."""
         i_s = shared_w2_vmem.shape[0]
+
+        def wide(w):
+            if not shared_fp4:
+                return w
+            return w.astype(jnp.float8_e4m3fn).astype(x_ref.dtype)
+
         gate_up = jnp.matmul(
-            x_ref[...], shared_w1_vmem[...], preferred_element_type=jnp.float32
+            x_ref[...], wide(shared_w1_vmem[...]), preferred_element_type=jnp.float32
         )
+        if shared_fp4:
+            gate_up = gate_up * shared_w1_scale_vmem[...]
         gate_up = gate_up.astype(x_ref.dtype).astype(jnp.float32)
         mid = (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x_ref.dtype)
         for n in range(0, h, _N_CHUNK):
             down = jnp.matmul(
                 mid,
-                shared_w2_vmem[:, n : n + _N_CHUNK],
+                wide(shared_w2_vmem[:, n : n + _N_CHUNK]),
                 preferred_element_type=jnp.float32,
             )
+            if shared_fp4:
+                down = down * shared_w2_scale_vmem[:, n : n + _N_CHUNK]
             term = down.astype(x_ref.dtype).astype(jnp.float32) * coeff
             if keep is not None:
                 # A zero row's term is a signed zero, and acc holds +0 there
@@ -2234,7 +2259,7 @@ def fused_moe_decode(
         name=f"qwen38_fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
         f"{'_ps' if partial_sum else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
-        f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == act_dtype else '_bf16'}"
+        f"-i_{i}-is_{i_s}{_shared_tag(shared_w1.dtype, act_dtype)}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
         f"{routed_tag}{f'-cr_{compact_rows}' if compact_rows else ''}"
         f"{'p' if compact_pipe else ''}{'-ar2d' if ar2d else ''}"

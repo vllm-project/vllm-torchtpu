@@ -344,6 +344,11 @@ class Qwen4ExpAdapter(ModelAdapter):
             self.cache = Qwen4ExpPooledCache(self.runner, model)
         else:
             self.cache = Qwen4ExpCache(self.runner, model)
+        # QWEN4_EXP_FP4_DENSE: FP4 copies of the decode linears, before the fused
+        # MoE decode arming (which takes the FP4 shared expert).
+        from .fp4_dense import arm_model as arm_fp4_dense
+
+        arm_fp4_dense(model, "target model")
         # Deferred: the fused decode adapter loads its kernel copy.
         # pyrefly: ignore[missing-import]
         from .moe_decode import arm_model, fp4_experts_requested
@@ -379,6 +384,9 @@ class Qwen4ExpAdapter(ModelAdapter):
         draft = getattr(drafter, "draft_model", None)
         if isinstance(draft, torch.nn.Module):
             # pyrefly: ignore[missing-import]
+            from .fp4_dense import arm_model as arm_fp4_dense
+
+            arm_fp4_dense(draft, "draft model")
             from .moe_decode import arm_model, fp4_experts_requested, mark_lean_draft
 
             # QWEN4_EXP_FP4_DENSE: the draft's routed experts are FP4 too (FP4D);
