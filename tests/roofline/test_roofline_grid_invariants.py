@@ -936,6 +936,7 @@ def test_text_output_prints_recommended_and_hbm_setting(
     ]
     assert cli.main(argv) == 0
     text = capsys.readouterr().out
+    assert ", act=" in text
     assert "# Settings: hbm_utilization=0.9, hbm_reserve_gb=" in text
     assert "# Recommended: " in text
     assert any(fragment in text for fragment in expected_lines), text

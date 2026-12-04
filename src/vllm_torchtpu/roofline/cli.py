@@ -100,13 +100,19 @@ def _add_dtype_override_args(parser: argparse.ArgumentParser) -> None:
         "--weight-dtype",
         default=None,
         choices=tuple(sorted(WEIGHT_DTYPE_BYTES)),
-        help="Override dense projection weight dtype (default: from HF config).",
+        help=(
+            "Override dense projection weight dtype (default: from HF config; "
+            "narrowing keeps the config activation mode unless --act is passed)."
+        ),
     )
     parser.add_argument(
         "--expert-weight-dtype",
         default=None,
         choices=tuple(sorted(EXPERT_DTYPE_BYTES)),
-        help="Override routed MoE expert weight dtype (default: from HF config).",
+        help=(
+            "Override routed MoE expert weight dtype (default: from HF config; "
+            "narrowing keeps the config activation mode unless --act is passed)."
+        ),
     )
     parser.add_argument(
         "--aux-dtype",
@@ -643,7 +649,7 @@ def _write_solve_text_output(
             f"# Dtypes: w_dense={dtypes.w_dense_dtype} ({dtypes.w_dense_source}), "
             f"w_expert={dtypes.w_expert_dtype} ({dtypes.w_expert_source}), "
             f"kv={dtypes.kv_dtype} ({dtypes.kv_source}), "
-            f"state={dtypes.state_dtype} ({dtypes.state_source})\n"
+            f"state={dtypes.state_dtype} ({dtypes.state_source}), act={dtypes.act}\n"
         )
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
