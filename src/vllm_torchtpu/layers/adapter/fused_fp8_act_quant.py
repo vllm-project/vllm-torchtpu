@@ -1003,7 +1003,7 @@ def _make_neox_swap_128(rotary_dim: int) -> np.ndarray:
     return p
 
 
-def _gqa_qk_norm_rope_5d_jax(
+def _gqa_qk_norm_rope_5d_impl(
     qkv: jax.Array,
     cos_128: jax.Array,
     sin_128: jax.Array,
@@ -1015,6 +1015,8 @@ def _gqa_qk_norm_rope_5d_jax(
     head_dim: int,
     rotary_dim: int,
     is_gemma: bool,
+    *,
+    pack_kv: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """1-pass 128-lane Pallas GQA Q/K RMSNorm + partial NeoX RoPE -> 5-D Q.
 
@@ -1095,7 +1097,7 @@ def _gqa_qk_norm_rope_5d_jax(
         qwf = refs[n_q + 3][...].astype(jnp.float32)[None, :]
         kwf = refs[n_q + 4][...].astype(jnp.float32)[None, :]
         ps = refs[n_q + 5][...]
-        q_out, k_out, v_out = refs[n_q + 6], refs[n_q + 7], refs[n_q + 8]
+        q_out = refs[n_q + 6]
         if is_gemma:
             qwf = qwf + 1.0
             kwf = kwf + 1.0
@@ -1118,21 +1120,37 @@ def _gqa_qk_norm_rope_5d_jax(
                     ps,
                     rot_mask,
                 )
-        k_heads = [
-            _norm_rope_head(
-                kv_v[:, ki * head_dim : (ki + 1) * head_dim],
-                kwf,
-                c128,
-                s128,
-                ps,
-                rot_mask,
+        if pack_kv:
+            kv_out = refs[n_q + 7]
+            for ki in range(num_kv_heads):
+                kv_out[:, ki, 0, :] = _norm_rope_head(
+                    kv_v[:, ki * head_dim : (ki + 1) * head_dim],
+                    kwf,
+                    c128,
+                    s128,
+                    ps,
+                    rot_mask,
+                )
+                kv_out[:, ki, 1, :] = kv_v[
+                    :, kv_size + ki * head_dim : kv_size + (ki + 1) * head_dim
+                ]
+        else:
+            k_out, v_out = refs[n_q + 7], refs[n_q + 8]
+            k_heads = [
+                _norm_rope_head(
+                    kv_v[:, ki * head_dim : (ki + 1) * head_dim],
+                    kwf,
+                    c128,
+                    s128,
+                    ps,
+                    rot_mask,
+                )
+                for ki in range(num_kv_heads)
+            ]
+            k_out[...] = (
+                jnp.concatenate(k_heads, axis=-1) if num_kv_heads > 1 else k_heads[0]
             )
-            for ki in range(num_kv_heads)
-        ]
-        k_out[...] = (
-            jnp.concatenate(k_heads, axis=-1) if num_kv_heads > 1 else k_heads[0]
-        )
-        v_out[...] = kv_v[:, kv_size:kv_total]
+            v_out[...] = kv_v[:, kv_size:kv_total]
 
     in_specs = [pl.BlockSpec((bm, g_q), lambda i, b=b: (i, b)) for b in range(n_q)] + [
         pl.BlockSpec((bm, kv_total), lambda i: (i, kv_blk_idx)),
@@ -1142,27 +1160,114 @@ def _gqa_qk_norm_rope_5d_jax(
         pl.BlockSpec((head_dim,), lambda i: (0,)),
         pl.BlockSpec((_COL_ALIGN, _COL_ALIGN), lambda i: (0, 0)),
     ]
+    q_shape = jax.ShapeDtypeStruct(
+        (num_kv_heads, num_rows, g_cnt, pack, head_dim), jnp.bfloat16
+    )
+    q_spec = pl.BlockSpec(
+        (num_kv_heads, bm, g_cnt, pack, head_dim), lambda i: (0, i, 0, 0, 0)
+    )
+    if pack_kv:
+        # Emit RPAv3-native packed [M, nkv, 2, head_dim] (T(2,128)(2,1)) so XLA
+        # cancels merge_kv(k, v) and eliminates both 2D->4D copies and the
+        # interleave fusion without changing attention APIs (0-ULP bit-exact).
+        q_5d, kv_4d = pl.pallas_call(
+            _kernel,
+            out_shape=(
+                q_shape,
+                jax.ShapeDtypeStruct(
+                    (num_rows, num_kv_heads, pack, head_dim), jnp.bfloat16
+                ),
+            ),
+            grid=(num_rows // bm,),
+            in_specs=in_specs,
+            out_specs=[
+                q_spec,
+                pl.BlockSpec(
+                    (bm, num_kv_heads, pack, head_dim), lambda i: (i, 0, 0, 0)
+                ),
+            ],
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        )(*([qkv] * n_q), qkv, cos_128, sin_128, q_weight, k_weight, p_swap)
+        return (
+            q_5d.swapaxes(0, 1).reshape(num_rows, q_size),
+            kv_4d[:, :, 0, :].reshape(num_rows, kv_size),
+            kv_4d[:, :, 1, :].reshape(num_rows, kv_size),
+        )
     q_5d, k_out, v_out = pl.pallas_call(
         _kernel,
         out_shape=(
-            jax.ShapeDtypeStruct(
-                (num_kv_heads, num_rows, g_cnt, pack, head_dim), jnp.bfloat16
-            ),
+            q_shape,
             jax.ShapeDtypeStruct((num_rows, kv_size), jnp.bfloat16),
             jax.ShapeDtypeStruct((num_rows, kv_size), jnp.bfloat16),
         ),
         grid=(num_rows // bm,),
         in_specs=in_specs,
         out_specs=[
-            pl.BlockSpec(
-                (num_kv_heads, bm, g_cnt, pack, head_dim), lambda i: (0, i, 0, 0, 0)
-            ),
+            q_spec,
             pl.BlockSpec((bm, kv_size), lambda i: (i, 0)),
             pl.BlockSpec((bm, kv_size), lambda i: (i, 0)),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(*([qkv] * n_q), qkv, cos_128, sin_128, q_weight, k_weight, p_swap)
     return q_5d.swapaxes(0, 1).reshape(num_rows, q_size), k_out, v_out
+
+
+def _gqa_qk_norm_rope_5d_jax(
+    qkv: jax.Array,
+    cos_128: jax.Array,
+    sin_128: jax.Array,
+    q_weight: jax.Array,
+    k_weight: jax.Array,
+    eps: float,
+    num_kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    rotary_dim: int,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return _gqa_qk_norm_rope_5d_impl(
+        qkv,
+        cos_128,
+        sin_128,
+        q_weight,
+        k_weight,
+        eps,
+        num_kv_heads,
+        q_per_kv,
+        head_dim,
+        rotary_dim,
+        is_gemma,
+        pack_kv=False,
+    )
+
+
+def _gqa_qk_norm_rope_5d_kv_packed_jax(
+    qkv: jax.Array,
+    cos_128: jax.Array,
+    sin_128: jax.Array,
+    q_weight: jax.Array,
+    k_weight: jax.Array,
+    eps: float,
+    num_kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    rotary_dim: int,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return _gqa_qk_norm_rope_5d_impl(
+        qkv,
+        cos_128,
+        sin_128,
+        q_weight,
+        k_weight,
+        eps,
+        num_kv_heads,
+        q_per_kv,
+        head_dim,
+        rotary_dim,
+        is_gemma,
+        pack_kv=True,
+    )
 
 
 def _fp8_dot_prequant_jax(
@@ -1217,6 +1322,7 @@ _sigmoid_gate_5d_slice_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_contig_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_contig_slice_op: Callable[..., Any] | None = None
 _gqa_qk_norm_rope_5d_op: Callable[..., Any] | None = None
+_gqa_qk_norm_rope_5d_kv_packed_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
 _concat_rows_inplace_op: Callable[..., Any] | None = None
 _add_rmsnorm_pure_bf16_op: Callable[..., Any] | None = None
@@ -1717,6 +1823,47 @@ def _get_gqa_qk_norm_rope_5d_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _gqa_qk_norm_rope_5d_op = op
+        return op
+
+
+def _get_gqa_qk_norm_rope_5d_kv_packed_op() -> Callable[..., Any]:
+    global _gqa_qk_norm_rope_5d_kv_packed_op
+    if _gqa_qk_norm_rope_5d_kv_packed_op is not None:
+        return _gqa_qk_norm_rope_5d_kv_packed_op
+    with _op_lock:
+        if _gqa_qk_norm_rope_5d_kv_packed_op is not None:
+            return _gqa_qk_norm_rope_5d_kv_packed_op
+
+        op = pallas.jax_op(
+            "pallas::fused_gqa_qk_norm_rope_5d_kv_packed",
+            _gqa_qk_norm_rope_5d_kv_packed_jax,
+        )
+
+        def _fake(
+            qkv: torch.Tensor,
+            cos_128: torch.Tensor,
+            sin_128: torch.Tensor,
+            q_weight: torch.Tensor,
+            k_weight: torch.Tensor,
+            eps: float,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+            rotary_dim: int,
+            is_gemma: bool,
+        ):
+            del cos_128, sin_128, q_weight, k_weight, eps, rotary_dim, is_gemma
+            m = qkv.shape[0]
+            q_size = num_kv_heads * q_per_kv * head_dim
+            kv_size = num_kv_heads * head_dim
+            return (
+                torch.empty((m, q_size), dtype=torch.bfloat16, device=qkv.device),
+                torch.empty((m, kv_size), dtype=torch.bfloat16, device=qkv.device),
+                torch.empty((m, kv_size), dtype=torch.bfloat16, device=qkv.device),
+            )
+
+        op.register_fake(_fake)
+        _gqa_qk_norm_rope_5d_kv_packed_op = op
         return op
 
 
@@ -3589,7 +3736,7 @@ def _wrap_bf16_gqa_attention(
             qk_eps = q_eps
             qk_is_gemma = q_is_gemma
             rotary_dim = r_dim
-            gqa_pre_attn_op = _get_gqa_qk_norm_rope_5d_op()
+            gqa_pre_attn_op = _get_gqa_qk_norm_rope_5d_kv_packed_op()
             if _pick_bm(_ROW_ALIGN, o_in_dim, 12) > 0:
                 sigmoid_gate_5d_op = _get_sigmoid_gate_bf16_5d_contig_slice_op()
 
@@ -3711,6 +3858,7 @@ def _wrap_bf16_gqa_attention(
     attn_m._tpu_split_m_in_slot = split_in_slot
     attn_m._tpu_split_m_out_ready = reduce_results
     attn_m._tpu_gqa_fused_pre_attn_enabled = bool(gqa_pre_attn_op is not None)
+    attn_m._tpu_bf16_gqa_kv_packed_enabled = bool(gqa_pre_attn_op is not None)
     attn_m._tpu_bf16_gqa_fused_post_attn_enabled = bool(sigmoid_gate_5d_op is not None)
     return True
 
@@ -4412,6 +4560,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
         )
 
     bf16_gqa_pre_patched = 0
+    bf16_gqa_kv_packed = 0
     if want_gqa_pre:
         for module in model.modules():
             if _wrap_bf16_gqa_attention(
@@ -4421,6 +4570,8 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
                 enable_split_m=False,
             ):
                 bf16_gqa_pre_patched += 1
+                if getattr(module, "_tpu_bf16_gqa_kv_packed_enabled", False):
+                    bf16_gqa_kv_packed += 1
 
     bf16_post_norm_patched = 0
     if want_bf16_addnorm:
@@ -4470,10 +4621,11 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
         or bf16_split_m_patched > 0
     ):
         logger.info(
-            "BF16 prefill opts: patched gqa_pre=%d, post_norm=%d "
+            "BF16 prefill opts: patched gqa_pre=%d (kv_packed=%d), post_norm=%d "
             "(M >= %d, M %% %d == 0), split_m_ar_overlap=%d "
             "(split_min_rows=%d, split_first_pct=%d, split_in_ba=%d).",
             bf16_gqa_pre_patched,
+            bf16_gqa_kv_packed,
             bf16_post_norm_patched,
             min_rows,
             _ROW_ALIGN,

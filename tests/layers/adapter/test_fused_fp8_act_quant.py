@@ -933,7 +933,9 @@ def test_bf16_gqa_pre_attn_patch_parity_and_guards(monkeypatch):
         kvs = nkv * hd
         return qkv[:, :qs], qkv[:, 2 * qs : 2 * qs + kvs], qkv[:, 2 * qs + kvs :]
 
-    monkeypatch.setattr(mod, "_get_gqa_qk_norm_rope_5d_op", lambda: _fake_pre_op)
+    monkeypatch.setattr(
+        mod, "_get_gqa_qk_norm_rope_5d_kv_packed_op", lambda: _fake_pre_op
+    )
     post_calls = []
 
     def _fake_post_op(attn_out, qkv, nkv, qpk, hd, row_offset, out_rows):
@@ -1240,8 +1242,31 @@ def test_bf16_gqa_sigmoid_gate_5d_asymmetric_and_guards(monkeypatch):
     assert torch.equal(gr64, rr64)
     assert calls == []
 
-    # TPU_GQA_FUSED_PRE_ATTN=0 does NOT attach BF16 5D post-attn op
+    # TPU_GQA_FUSED_PRE_ATTN=0 does NOT attach BF16 5D post-attn or kv-packed op
     monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
     no_gqa = _make_bf16_stack()
     mod.patch_fused_fp8_mlp(no_gqa)
     assert not no_gqa.layers[1].self_attn._tpu_bf16_gqa_fused_post_attn_enabled
+    assert not getattr(
+        no_gqa.layers[1].self_attn, "_tpu_bf16_gqa_kv_packed_enabled", False
+    )
+
+    # TPU_GQA_FUSED_PRE_ATTN=1 wires packed-KV pre-attn op on BF16 GQA only
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "1")
+    with_gqa = _make_bf16_stack()
+    called_packed = []
+    monkeypatch.setattr(
+        mod,
+        "_get_gqa_qk_norm_rope_5d_kv_packed_op",
+        lambda: called_packed.append(1) or (lambda *a: None),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_gqa_qk_norm_rope_5d_op",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("BF16 must use kv_packed pre-attn op")
+        ),
+    )
+    mod.patch_fused_fp8_mlp(with_gqa)
+    assert with_gqa.layers[1].self_attn._tpu_bf16_gqa_kv_packed_enabled
+    assert len(called_packed) == 1
