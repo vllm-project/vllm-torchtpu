@@ -92,9 +92,11 @@ from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    quantize_to_native_fp4_kmajor,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
 
 from . import envs
 from .kernels.fused_moe_decode import fused_moe_decode as _kernel_body
@@ -142,6 +144,26 @@ def prime_early_enabled() -> bool:
     if v == "1":
         return True
     raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
+
+
+# VLLM_TPU_FP4_DECODE_EXPERTS=1 requantizes the target model's armed experts
+# at arming from FP8 to FP4 e2m1 (per-output-channel f32 scales = absmax / 6).
+# The kernel streams fp4 weights at half the bytes and widens to e4m3 at the
+# MXU feed (W4A8); above the token cap the GMM path widens to e4m3.
+FP4_EXPERTS_ENV = "VLLM_TPU_FP4_DECODE_EXPERTS"
+FP4_ENGAGED = "Fused MoE decode FP4_DECODE_EXPERTS engaged"
+_FP4_OPS: dict[tuple, Any] = {}
+
+
+def fp4_experts_requested() -> bool:
+    """VLLM_TPU_FP4_DECODE_EXPERTS: unset / '' / '0' -> False, '1' -> True,
+    else ValueError."""
+    value = os.environ.get(FP4_EXPERTS_ENV, "").strip()
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
 # Token cap of the kernel path (served 256); larger steps run the GMM MoE.
 MAX_TOKENS = 256
 # Minimum token count for non-pipelined routed-row compaction.
@@ -287,6 +309,9 @@ def _layer(
             keep = (jnp.arange(x.shape[0]) < rank[0, 2])[:, None]
             x = jnp.where(keep, x, jnp.zeros_like(x))
             tw = jnp.where(keep, tw, jnp.zeros_like(tw))
+        if w1.dtype == jnp.float4_e2m1fn:
+            # GMM path runs the fp4 values widened to e4m3 (exact) with same scales.
+            w1, w2 = w1.astype(jnp.float8_e4m3fn), w2.astype(jnp.float8_e4m3fn)
         return _gmm_layer(
             x,
             w1,
@@ -430,6 +455,7 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
     padding_mask: bool = False,
+    fp4: bool = False,
 ):
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
@@ -462,6 +488,7 @@ def _build_op(
         ar2d_min,
         exact_width,
         padding_mask,
+        fp4,
     )
     if compact_rows:
         key = key + (("compact_rows", compact_rows),)
@@ -882,8 +909,73 @@ def _padding_mask_declined() -> str | None:
     return None
 
 
+def _fp4_requant_local(w, s):
+    """One rank's FP8 experts [e, K, N] with per-output-channel f32 scales
+    [e, 1, 1, N] -> FP4 e2m1 [e, K, N] and fresh per-output-channel scales
+    [e, 1, 1, N] = absmax / 6 of the float32 dequantization."""
+    f = w.astype(jnp.float32) * s.astype(jnp.float32).reshape(
+        s.shape[0], 1, s.shape[-1]
+    )
+    return quantize_to_native_fp4_kmajor(f, block=w.shape[1], pack=False)
+
+
+def _fp4_requant_fn(mesh):
+    """Requantization over the EP mesh: every rank converts its own experts."""
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def fn(w: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return jax.shard_map(
+            _fp4_requant_local,
+            mesh=mesh,
+            in_specs=(spec, spec),
+            out_specs=(spec, spec),
+            check_vma=False,
+        )(w, s)
+
+    return fn
+
+
+def _requantize_fp4(layer, mesh) -> None:
+    """Replace an armed layer's FP8 experts and scales by FP4 ones."""
+    spec = PartitionSpec(EP_AXIS_NAME)
+    out = {}
+    for name in ("w13", "w2"):
+        key = (id(mesh), name)
+        op = _FP4_OPS.get(key)
+        if op is None:
+            # pyrefly: ignore[no-matching-overload]
+            op = jax_op(
+                f"pallas::q38_fp4d_requant_{name}"
+                + (f"_{len(_FP4_OPS)}" if _FP4_OPS else ""),
+                _fp4_requant_fn(mesh),
+                mesh=mesh,
+                input_partition_specs=(spec, spec),
+                output_partition_specs=(spec, spec),
+            )
+            _FP4_OPS[key] = op
+        out[name] = op(
+            getattr(layer, f"{name}_weight"), getattr(layer, f"{name}_weight_scale_inv")
+        )
+    layer.w13_weight = torch.nn.Parameter(out["w13"][0], requires_grad=False)
+    layer.w13_weight_scale_inv = torch.nn.Parameter(out["w13"][1], requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(out["w2"][0], requires_grad=False)
+    layer.w2_weight_scale_inv = torch.nn.Parameter(out["w2"][1], requires_grad=False)
+    if layer.w13_weight.device.type == "tpu":
+        synchronize_tensors(
+            [
+                layer.w13_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight,
+                layer.w2_weight_scale_inv,
+            ]
+        )
+
+
 def arm_model(
-    model: torch.nn.Module, what: str = "model", padding_mask: bool = False
+    model: torch.nn.Module,
+    what: str = "model",
+    padding_mask: bool = False,
+    fp4_experts: bool = False,
 ) -> int:
     """Arm every eligible MoE layer of `model` (target or draft); returns how
     many were armed. padding_mask: the layers also mask padded rows themselves
@@ -952,10 +1044,15 @@ def arm_model(
             )
             padding_mask = False
     armed = 0
+    fp4_layers = 0
     for runner, shared, expert_parallel, routed_scale in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
+        if fp4_experts:
+            _requantize_fp4(layer, mesh)
+            w13_weight = cast(torch.Tensor, layer.w13_weight)
+            fp4_layers += 1
         start = moe_routing.get_experts_start(layer) or 0
         if _RANK_BUFFER is None:
             _RANK_BUFFER_INDEX = ep_mesh_index()
@@ -994,6 +1091,7 @@ def arm_model(
                 shared_gated,
                 routed_scale,
                 padding_mask,
+                fp4=fp4_experts,
             ),
         )
         setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
@@ -1023,6 +1121,16 @@ def arm_model(
         max_tokens,
         "in the op" if padding_mask and armed else "outside",
     )
+    if fp4_experts:
+        logger.info(
+            "%s: %d of %d armed MoE layers of the %s requantized FP8 -> FP4 e2m1 "
+            "(per-output-channel f32 scales; W4A8 in the kernel; pid %d)",
+            FP4_ENGAGED,
+            fp4_layers,
+            armed,
+            what,
+            os.getpid(),
+        )
     return armed
 
 
