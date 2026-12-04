@@ -260,6 +260,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS", 0
     ),
     "VLLM_TPU_MK_GDN_VEC_REC": env_bool("VLLM_TPU_MK_GDN_VEC_REC"),
+    # HIX-KERN (K3 route_vec, K8 rec_skip; default off, hashed).
+    "VLLM_TPU_MK_KERN_ROUTE_VEC": env_bool("VLLM_TPU_MK_KERN_ROUTE_VEC"),
+    "VLLM_TPU_MK_KERN_REC_SKIP": env_bool("VLLM_TPU_MK_KERN_REC_SKIP"),
+    # HIX-GLUE (SL sink_layout, GM gdn_meta, PF0 ple_one; default "0", hashed).
+    "VLLM_TPU_HXG_SINK_LAYOUT": env_with_choices(
+        "VLLM_TPU_HXG_SINK_LAYOUT", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_HXG_GDN_META": env_with_choices(
+        "VLLM_TPU_HXG_GDN_META", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_HXG_PLE_ONE": env_with_choices(
+        "VLLM_TPU_HXG_PLE_ONE", "0", ["0", "1"]
+    ),
     "VLLM_TPU_MK_HC_MOE_FUSED": env_bool("VLLM_TPU_MK_HC_MOE_FUSED"),
     "VLLM_TPU_MK_MOE_E7": env_bool("VLLM_TPU_MK_MOE_E7"),
     "VLLM_TPU_MK_MOE_AR2D": env_bool("VLLM_TPU_MK_MOE_AR2D"),

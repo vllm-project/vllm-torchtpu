@@ -180,6 +180,13 @@ class ResidentPLETable(Qwen4ExpPLETable):
             dtype=torch.int32,
             device=self.table.device,
         )
+        from vllm_torchtpu.models.qwen4_exp.experimental import hixglue as _hxg
+
+        _hxg.ple_min_rows(
+            int(getattr(envs, "VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS", 0)),
+            envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
+            _hxg.rank_of(self),
+        )
         self._raw_lookup = build_raw_lookup_op(
             self.shard_indices.num_org_elements,
             self.embedding_dim,

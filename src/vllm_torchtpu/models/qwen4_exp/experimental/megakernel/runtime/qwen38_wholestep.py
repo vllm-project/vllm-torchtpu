@@ -329,6 +329,12 @@ class Qwen38WholeStep(nn.Module):
         )
         self.pool: torch.Tensor | None = None
         self.kind: _WholeKind | None = None
+        _rank = int(getattr(attn0, "tp_rank", -1))
+        from .qwen38_k8 import k8_bind_line
+        from .qwen38_kern import kern_bind_line
+
+        kern_bind_line(_rank)
+        k8_bind_line(_rank)
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool
@@ -342,6 +348,17 @@ class Qwen38WholeStep(nn.Module):
                 len(self.gdn_ids),
                 2 * len(self.gdn_ids),
                 5 * len(self.gdn_ids),
+            )
+        from vllm_torchtpu.models.qwen4_exp.experimental import hixglue as _hxg
+
+        if _hxg.on("VLLM_TPU_HXG_GDN_META"):
+            from .qwen38_wholestep_call import gm_bind_line
+
+            gm_bind_line(
+                int(getattr(self.layers[self.qsa_ids[0]].self_attn, "tp_rank", -1)),
+                self.tag,
+                self.gdn_shared,
+                self.buckets,
             )
         # Union stats land here inside the compiled call (in place, like the pool); the
         # driver
