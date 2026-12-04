@@ -766,6 +766,9 @@ class TpuPlatform(Platform):
             patch_executor_for_pp_wave(vllm_config)
             _configure_pipeline_chunks(vllm_config)
 
+        # Before the compile sizes, which follow max_num_batched_tokens.
+        _configure_srpt_load_levels(vllm_config)
+
         from vllm.config import CompilationMode
 
         compilation_config = vllm_config.compilation_config
@@ -1243,6 +1246,44 @@ def _get_exponential_token_paddings(
         num *= 2
     paddings.append(max_token_size)
     return paddings
+
+
+def _configure_srpt_load_levels(vllm_config: VllmConfig) -> None:
+    """Give SrptPrefillScheduler the base step budget its load levels
+    (core/dp_load_budget.py) were calibrated with: a larger
+    max_num_batched_tokens, given on the command line or vLLM's default, is
+    lowered to it. Without chunked prefill a prompt must fit one step, so the
+    budget is left as configured."""
+    scheduler_config = vllm_config.scheduler_config
+    cls = scheduler_config.scheduler_cls
+    if not getattr(cls, "__name__", str(cls)).endswith("SrptPrefillScheduler"):
+        return
+    from vllm_torchtpu.core import dp_load_budget
+    from vllm_torchtpu.core.experimental import srpt_prefill_scheduler as srpt
+
+    if cls not in (srpt.SCHEDULER_CLS, srpt.SrptPrefillScheduler):
+        return
+    if not srpt.load_levels_apply(vllm_config):
+        return
+    if not scheduler_config.enable_chunked_prefill:
+        return
+    # Never below a step of every running request decoding.
+    base = max(
+        dp_load_budget.BASE_TOKENS,
+        scheduler_config.max_num_seqs * srpt.decode_rows(vllm_config),
+    )
+    if scheduler_config.max_num_batched_tokens > base:
+        logger.warning(
+            "SrptPrefillScheduler load levels: max_num_batched_tokens %d -> %d "
+            "(VLLM_TPU_SRPT_LOAD_BUDGET=0 keeps it)",
+            scheduler_config.max_num_batched_tokens,
+            base,
+        )
+        scheduler_config.max_num_batched_tokens = base
+        scheduler_config.max_num_encoder_input_tokens = base
+        scheduler_config.encoder_cache_size = base
+    if (scheduler_config.max_num_scheduled_tokens or 0) > base:
+        scheduler_config.max_num_scheduled_tokens = base
 
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:

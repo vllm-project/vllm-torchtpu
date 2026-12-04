@@ -1475,8 +1475,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
     ),
     # SrptPrefillScheduler: cap each step's token budget by the smoothed
-    # server-wide request load (core/dp_load_budget.py). 0 keeps
-    # max_num_batched_tokens at every load.
+    # server-wide request load (core/dp_load_budget.py); the TPU platform also
+    # lowers a larger max_num_batched_tokens, given or default, to the base
+    # budget the levels were calibrated with. 0 keeps max_num_batched_tokens
+    # as configured, at every load.
     "VLLM_TPU_SRPT_LOAD_BUDGET": env_bool("VLLM_TPU_SRPT_LOAD_BUDGET", default=True),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
