@@ -1098,12 +1098,19 @@ def _head_mismatch(
     vocab_size = scores.logits.shape[-1]
     rows = np.flatnonzero(got != want)
     if rows.size:
+        # A token outside the vocabulary has no score to tie on. Report its
+        # row before checking the others, which may be ties.
         outside = rows[(got[rows] < 0) | (got[rows] >= vocab_size)]
-        row_scores = scores.score_rows(rows) if not outside.size else None
+        if outside.size:
+            row = int(outside[0])
+            return (
+                f"request row {row} sampled token {int(got[row])} on the "
+                f"device and {int(want[row])} on the stock path, not a tie",
+                True,
+            )
+        row_scores = scores.score_rows(rows)
         for i, row in enumerate(rows.tolist()):
-            if row_scores is None or not _is_tie(
-                row_scores[i], int(got[row]), int(want[row])
-            ):
+            if not _is_tie(row_scores[i], int(got[row]), int(want[row])):
                 return (
                     f"request row {row} sampled token {int(got[row])} on the "
                     f"device and {int(want[row])} on the stock path, not a tie",

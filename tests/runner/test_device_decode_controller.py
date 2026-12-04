@@ -1367,6 +1367,32 @@ def test_a_sampled_row_is_a_tie_only_where_its_scores_tie(monkeypatch):
     assert "not a tie" in mismatch
 
 
+def test_a_token_outside_the_vocabulary_is_reported_on_its_own_row(monkeypatch):
+    """Row 0 differs from the stock token by a tie and row 1 sampled a token
+    outside the vocabulary: the mismatch names row 1, not the tied row 0."""
+    vocab = 16
+    logits = torch.zeros((8, vocab), dtype=torch.bfloat16)
+    logits[0, [5, 7]] = 4.0
+    scores = _random_scores(logits)
+    u = torch.full((1, vocab), 0.5)
+    u[0, [5, 7]] = 0.999
+    monkeypatch.setattr(scores, "noise_rows", lambda rows, vocab_size: u)
+    stock = torch.tensor([[7], [3]])
+    # Row 0 alone is a tie.
+    assert controller_mod._head_mismatch(_copied([5, 3]), stock, None, scores) == (
+        None,
+        True,
+    )
+    mismatch, differs = controller_mod._head_mismatch(
+        _copied([5, -1]), stock, None, scores
+    )
+    assert differs
+    assert mismatch == (
+        "request row 1 sampled token -1 on the device and 3 on the stock path, "
+        "not a tie"
+    )
+
+
 def _logprob_lists(ids, values, ranks):
     return LogprobsLists(
         logprob_token_ids=np.array(ids, dtype=np.int32),
