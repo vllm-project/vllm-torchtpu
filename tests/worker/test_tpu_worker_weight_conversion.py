@@ -24,9 +24,12 @@ import pytest
 import torch
 from torch import nn
 
-from tests.rl._fakes import Qwen2ForCausalLM
-from vllm_torchtpu.rl.weight_conversion import SCHEMA_VERSION, validate_manifest
-from vllm_torchtpu.rl.weight_installer import (
+from tests.weight_sync._fakes import Qwen2ForCausalLM
+from vllm_torchtpu.weight_sync.weight_conversion import (
+    SCHEMA_VERSION,
+    validate_manifest,
+)
+from vllm_torchtpu.weight_sync.weight_installer import (
     ShardingCoords,
     extract_sharding_map,
     slice_tensor_for_shard,
@@ -359,7 +362,7 @@ def test_apply_converted_weights_tpu_sync_and_fresh_buffer() -> None:
     with (
         _mock_parallel_state(),
         patch(
-            "vllm_torchtpu.rl.weight_installer.stage_converted_weights",
+            "vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights",
             return_value=[(fake_param, fake_shard)],
         ),
         patch.object(_TW_MOD.utils, "fresh_buffer", return_value=fresh) as mock_fb,
@@ -380,7 +383,7 @@ def test_apply_converted_weights_tpu_sync_and_fresh_buffer() -> None:
     with (
         _mock_parallel_state(),
         patch(
-            "vllm_torchtpu.rl.weight_installer.stage_converted_weights",
+            "vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights",
             return_value=[(fake_tpu_param, cpu_shard)],
         ),
         patch.object(_TW_MOD.utils, "fresh_buffer") as mock_fb,
