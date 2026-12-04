@@ -1556,6 +1556,21 @@ def _stream_fold_plan(
     )
     if rcap is None:
         return None
+    if (
+        any_t
+        and rcap < rows
+        and not gmm_decode_stream.fold_rcap(
+            num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
+            max_rcap,
+        )
+        and (bounded or num_tokens < envs.TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS)
+    ):
+        # An any-T bucket whose valid rows can exceed the cap needs the
+        # 2-branch cond (~13 us/layer on the c64 twin, device time): it loses
+        # against the bounded kernels and wins over the dense one-hot path
+        # only from T=288 (twin T160 -1, T192 -7, T224 +4.5, T288 -15,
+        # T352 -16 us/layer). Those buckets keep the unfolded path.
+        return None
     if any_t and (num_tokens, -1) not in _fold_logged:
         _fold_logged.add((num_tokens, -1))
         logger.info(
