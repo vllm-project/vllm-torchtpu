@@ -236,6 +236,7 @@ def _verify_runner(step, synthetic, vocab):
         _sampler_applies_topk_topp=lambda: True,
         _sampler_applies_top_k=lambda: True,
         _note_sampler_variant=lambda *a: None,
+        _note_real_verify_variant=lambda *a: None,
     )
     for name in (
         "_build_padded_sampling_params",
@@ -449,7 +450,9 @@ def _sweep_runner(conc, coarse):
         sample_from_logits_func=lambda *a, **k: torch.zeros((a[0].shape[0], 1)),
     )
     for name in ("_spec_verify_bucket_reachable", "_build_padded_sampling_params",
-                 "_padded_sampling_params", "_greedy_sample"):  # fmt: skip
+                 "_padded_sampling_params", "_greedy_sample",
+                 "_verify_rows_split", "_precompile_split_verify",
+                 "_keyed_real_verify", "_real_verify_variants"):  # fmt: skip
         if hasattr(TPUModelRunner, name):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
