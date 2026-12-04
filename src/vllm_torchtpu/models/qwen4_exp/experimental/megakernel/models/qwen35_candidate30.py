@@ -96,13 +96,13 @@ CANDIDATE30_BASELINE = Baseline(
     commit="8743659cdfcfbb0d77d7fc454f519520d223e785",
     job="c8, c16 and c32 served TPU runs",
     config=(
-        "image vllm-torchtpu-caojx_google_com:infx-qwen35-agentx-candidate30; "
+        "the candidate30 serving image; "
         "VLLM_TPU_QWEN35_MEGAKERNEL=1 VLLM_TPU_QWEN35_MK_MODE=ep, MTP=3; "
         "kernel: verify buckets 4..64, fused pool I/O for B<=24 or B>=56, "
         "GPR on the 3-stage buckets, e_slots=72"
     ),
     bench=(
-        "cdk recipe infx-qwen35-agentx CLIENT_CONCURRENCIES={8,16,32} "
+        "the Qwen3.5 agentic serving benchmark, CLIENT_CONCURRENCIES={8,16,32} "
         "MAX_NUM_SEQS={16,16,32} DURATION=3600 SYNTHETIC_ACCEPTANCE_LENGTH=3.39 "
         "MTP=true MTP_NUM_SPECULATIVE_TOKENS=3 (job parameters of the jobs above)"
     ),
