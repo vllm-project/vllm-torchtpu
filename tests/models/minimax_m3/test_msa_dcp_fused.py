@@ -173,6 +173,12 @@ def test_fused_opt_g32_close_to_unfused():
     _run("fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+g32")
 
 
+def test_fused_opt_pv1_close_to_unfused():
+    """"pv1" (p @ v one dot a page, chained in the MXU): f32 rounding apart,
+    within bf16 rounding of the unfused call."""
+    _run("fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+pv1+g32")
+
+
 def test_fused_opt_g32_bitwise_below_24_pages():
     """With every union under 25 pages "g32" runs the same groups and widths:
     bit for bit."""
@@ -189,7 +195,7 @@ def test_fused_opt_parse():
     assert msa_dcp_fused.fused_opt("") == frozenset()
     assert msa_dcp_fused.fused_opt("pair+rows") == {"pair", "rows"}
     assert msa_dcp_fused.fused_opt("pair+rows+mt") == {"pair", "rows", "mt"}
-    assert msa_dcp_fused.fused_opt("pair+rls+one+g32") == {"pair", "rls", "one", "g32"}
+    assert msa_dcp_fused.fused_opt("pair+rls+one+pv1+g32") == {"pair", "rls", "one", "pv1", "g32"}
     with pytest.raises(ValueError):
         msa_dcp_fused.fused_opt("bogus")
 
