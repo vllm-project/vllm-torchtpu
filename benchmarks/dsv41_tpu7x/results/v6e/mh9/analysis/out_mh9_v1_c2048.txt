@@ -1,0 +1,169 @@
+=== per-rank steps (ms). period = main start to next main start; busy = all modules in the period;
+    barrier = barrier-cores at the head of the main module; work = busy - barrier; idle = period - busy
+rank   n period med     p10     p90  main med  busy med barrier med  work med  idle med  idle p90  main-module program ids
+   0  41      178.5   171.6   189.6     158.6     170.3        6.49     163.8       8.2      19.3  {'736955': 41}
+   1  41      178.9   176.1   186.0     153.0     164.6        1.02     163.8      13.0      18.0  {'736955': 41}
+   2  41      178.4   173.1   188.4     157.8     169.5        5.69     163.8       8.4      13.7  {'736955': 41}
+   3  41      179.0   177.0   184.9     160.8     172.5        8.69     163.8       6.2       9.0  {'736955': 41}
+  16  40      179.2   176.7   183.1     159.6     171.2        7.46     163.8       7.7      10.6  {'736955': 40}
+  17  40      179.0   176.2   185.0     159.1     170.8        7.08     163.8       8.2      11.4  {'736955': 40}
+  18  40      178.9   177.0   185.9     159.3     171.0        7.26     163.8       7.3      12.2  {'736955': 40}
+  19  40      178.3   177.0   188.0     160.7     172.4        8.46     163.8       5.8      14.5  {'736955': 40}
+
+=== rank 0: every step: period, main, busy, barrier, idle (ms)
+     5041.0    147.6    159.3    0.00   4881.7  prog ..736955
+      180.9    163.2    174.9   11.27      6.0  prog ..736955
+      180.5    162.7    174.5   10.70      6.0  prog ..736955
+      177.8    160.3    171.9    8.02      5.9  prog ..736955
+      186.8    160.8    172.6    8.32     14.3  prog ..736955
+      170.6    152.3    164.1    0.00      6.6  prog ..736955
+      178.5    159.4    171.1    7.35      7.5  prog ..736955
+      189.5    158.6    170.3    6.49     19.3  prog ..736955
+      171.7    152.4    164.1    0.00      7.5  prog ..736955
+      194.1    158.1    169.9    5.87     24.2  prog ..736955
+      171.9    151.9    163.7    0.00      8.2  prog ..736955
+      193.1    158.8    170.5    6.55     22.6  prog ..736955
+      171.8    152.6    164.4    0.00      7.4  prog ..736955
+      197.1    162.7    174.4   10.58     22.7  prog ..736955
+      171.5    152.4    164.1    0.00      7.4  prog ..736955
+      189.6    162.7    174.4   10.71     15.2  prog ..736955
+      172.2    152.3    163.9    0.00      8.3  prog ..736955
+      188.8    161.8    173.5    9.64     15.3  prog ..736955
+      171.8    152.7    164.3    0.00      7.4  prog ..736955
+      187.3    162.3    174.0   10.48     13.4  prog ..736955
+      171.7    152.6    164.3    0.00      7.5  prog ..736955
+      188.0    162.8    174.4   10.48     13.6  prog ..736955
+      174.5    154.7    166.3    2.38      8.2  prog ..736955
+      187.9    162.8    174.5   10.90     13.4  prog ..736955
+      171.0    152.0    163.6    0.00      7.4  prog ..736955
+      188.6    163.5    175.1   11.67     13.5  prog ..736955
+      171.0    151.9    163.5    0.00      7.4  prog ..736955
+      184.8    159.7    171.3    8.35     13.5  prog ..736955
+      171.6    152.4    164.1    0.31      7.6  prog ..736955
+      184.7    160.6    172.3    8.39     12.4  prog ..736955
+      172.8    153.7    165.3    1.71      7.5  prog ..736955
+      184.7    159.6    171.2    7.64     13.5  prog ..736955
+      172.1    152.8    164.5    0.89      7.6  prog ..736955
+      181.6    158.0    169.7    6.46     11.9  prog ..736955
+      173.4    154.4    166.0    2.32      7.3  prog ..736955
+      184.0    160.2    171.8    7.95     12.1  prog ..736955
+      174.6    155.6    167.2    2.97      7.4  prog ..736955
+      183.6    159.9    171.6    7.82     12.1  prog ..736955
+      172.5    154.5    166.1    2.17      6.4  prog ..736955
+      178.5    160.3    172.0    8.55      6.6  prog ..736955
+      177.8    159.6    171.3    7.68      6.6  prog ..736955
+
+=== rank 0 device budget over 41 steps of the dominant program _kernel(5391078318269736955)
+   MOD  158.586  tt_jit_pallas_L1350C0___call___call_custom_kernel_custom_kernel
+   MOD    7.956  tt_jit_dspark_L843C0_sample_draft_tokens_stack
+   MOD    0.964  tt_jit_utils_L90C0_default_unquantized_gemm_mm
+   MOD    0.552  tt_jit_tpu_runner_L10747C0_spec_bonus_and_target_logits_index_select
+   MOD    0.430  tt_jit_min_tokens_L249C0__mask_stop_tokens_scatter
+   CMP   90.669  1 MoE fused kernel
+   CMP   16.644  2 MoE all-gather (layer.py q_g/exchange)
+   CMP    4.941  3 MoE glue (routing/slab/combine)
+   CMP    0.112  4 linear matmuls (linear_common.py)
+   CMP    9.617  5 quantized_matmul/util.py
+   CMP    2.134  6 unquantized gemm (utils.py:90)
+   CMP   32.975  7 attention kernels
+   CMP    5.607  8 mhc
+   CMP    0.026  9 draft/spec glue
+   CMP    6.814  z other
+   SRC   90.669 x   43.0  kernels/fused_moe/v2/kernel.py:2661
+   SRC   15.374 x   43.0  kernels/fused_moe/v2/layer.py:985
+   SRC    9.279 x   38.0  kernels/deepseek_v41/sparse_mla.py:1634
+   SRC    7.240 x   43.0  kernels/deepseek_v4/o_projection.py:1467
+   SRC    5.381 x 6765.6  <nosrc>
+   SRC    4.333 x    3.0  kernels/quantized_matmul/util.py:225
+   SRC    4.056 x  138.0  kernels/quantized_matmul/util.py:155
+   SRC    3.987 x   43.0  kernels/deepseek_v4/core_attention/mla_swa.py:2611
+   SRC    3.175 x  160.9  kernels/deepseek_v41/mhc.py:619
+   SRC    2.653 x   43.0  kernels/deepseek_v4/core_attention/mla_swa.py:2114
+   SRC    2.134 x    7.0  vllm/model_executor/layers/utils.py:90
+   SRC    2.103 x    8.0  kernels/deepseek_v41/streamindex_topk.py:858
+   SRC    2.035 x   35.0  kernels/deepseek_v4/o_projection.py:989
+   SRC    1.678 x    4.0  kernels/deepseek_v41/compressor.py:2650
+   SRC    1.273 x   86.0  kernels/fused_moe/v2/layer.py:989
+   SRC    1.118 x   86.0  kernels/fused_moe/v2/host.py:726
+   SRC    1.110 x   86.0  kernels/fused_moe/v2/kernel.py:2996
+   SRC    1.069 x   32.0  kernels/deepseek_v41/sparsecore_topk.py:473
+   SRC    1.061 x   56.0  kernels/quantized_matmul/util.py:431
+   SRC    1.047 x 4985.2  kernels/deepseek_v4/mhc/utils.py:159
+   SRC    0.712 x 4899.2  kernels/deepseek_v4/mhc/utils.py:156
+   SRC    0.585 x   20.0  kernels/deepseek_v4/core_attention/csa_gather.py:369
+   SRC    0.559 x    8.0  kernels/deepseek_v4/o_projection.py:912
+   SRC    0.498 x  128.9  kernels/fused_moe/v2/layer.py:877
+   SRC    0.494 x   86.0  kernels/fused_moe/v2/layer.py:881
+   SRC    0.445 x   43.0  vllm/model_executor/layers/fused_moe/runner/moe_runner.py:791
+   MoE kernel variants (calls per step): {'%fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g12_c512_nb3': 40.0, '%fused_ep_moe_v2_fp4w_silu_and_mul_with_clamp_g4_c512_nb3': 3.0}
+
+=== rank 0 fused MoE kernel per main layer over 41 steps: mean / min / max ms
+   L00  1.967  1.933  2.133
+   L01  2.146  1.830  2.231
+   L02  1.832  1.829  1.837
+   L03  1.949  1.836  2.616
+   L04  2.589  2.226  2.618
+   L05  2.255  2.151  2.328
+   L06  2.182  2.150  2.717
+   L07  2.688  2.317  2.818
+   L08  2.406  2.215  2.619
+   L09  2.178  2.127  2.322
+   L10  2.256  2.032  2.327
+   L11  2.051  2.031  2.228
+   L12  2.117  1.934  2.148
+   L13  2.037  1.934  2.424
+   L14  2.432  1.846  2.620
+   L15  1.851  1.843  2.028
+   L16  2.070  1.924  2.227
+   L17  2.001  1.928  2.030
+   L18  1.928  1.638  1.978
+   L19  1.658  1.543  2.221
+   L20  2.206  1.942  2.319
+   L21  1.944  1.840  2.233
+   L22  2.178  2.030  2.233
+   L23  2.015  1.929  2.227
+   L24  2.242  2.224  2.812
+   L25  2.798  2.152  2.911
+   L26  2.164  2.028  2.524
+   L27  2.444  2.231  2.525
+   L28  2.528  2.518  2.756
+   L29  2.747  2.053  2.856
+   L30  2.013  1.929  2.060
+   L31  1.949  1.879  2.625
+   L32  2.571  1.772  2.628
+   L33  1.878  1.770  2.119
+   L34  2.208  2.019  2.521
+   L35  2.562  1.934  2.621
+   L36  1.914  1.831  2.175
+   L37  2.138  2.073  2.277
+   L38  2.078  1.641  2.172
+   L39  1.647  1.534  1.742
+   layers=40 mean of layer means=2.170 min layer=1.647 max layer=2.798; sum per step=86.81
+
+=== cross-rank: sum of main-layer MoE kernel time in the LAST full step, and main duration
+   rank  0: main   159.65 ms, MoE layers 40, MoE sum   86.665 ms, first 4 layers [1.934, 2.132, 1.833, 1.929]
+   rank  1: main   154.22 ms, MoE layers 40, MoE sum   86.644 ms, first 4 layers [1.933, 2.133, 1.833, 1.929]
+   rank  2: main   160.41 ms, MoE layers 40, MoE sum   86.682 ms, first 4 layers [1.935, 2.134, 1.834, 1.93]
+   rank  3: main   159.66 ms, MoE layers 40, MoE sum   86.659 ms, first 4 layers [1.934, 2.133, 1.832, 1.928]
+   rank 16: main   158.42 ms, MoE layers 40, MoE sum   86.628 ms, first 4 layers [1.932, 2.13, 1.83, 1.927]
+   rank 17: main   158.87 ms, MoE layers 40, MoE sum   86.651 ms, first 4 layers [1.932, 2.13, 1.832, 1.929]
+   rank 18: main   159.51 ms, MoE layers 40, MoE sum   86.656 ms, first 4 layers [1.933, 2.132, 1.832, 1.929]
+   rank 19: main   160.35 ms, MoE layers 40, MoE sum   86.666 ms, first 4 layers [1.931, 2.131, 1.832, 1.928]
+
+=== host: named events per rank (count, median ms, p90 ms)
+   rank  0: gloo:all_reduce: n=82 med=9.0 p90=13.2 | tpu::engram_cpu_lookup_all: n=82 med=156.4 p90=157.1 | H2D Dispatch: n=123 med=1.6 p90=9.3 | D2H Dispatch: n=83 med=0.2 p90=0.3
+            host lines: 14, events: 59790
+   rank  1: gloo:all_reduce: n=82 med=5.9 p90=10.3 | tpu::engram_cpu_lookup_all: n=82 med=155.5 p90=156.8 | H2D Dispatch: n=123 med=4.2 p90=10.0 | D2H Dispatch: n=83 med=0.2 p90=0.3
+            host lines: 15, events: 59522
+   rank  2: gloo:all_reduce: n=82 med=10.0 p90=14.7 | tpu::engram_cpu_lookup_all: n=82 med=154.7 p90=156.4 | H2D Dispatch: n=123 med=1.2 p90=8.8 | D2H Dispatch: n=83 med=0.2 p90=0.3
+            host lines: 14, events: 59514
+   rank  3: gloo:all_reduce: n=82 med=12.7 p90=17.2 | tpu::engram_cpu_lookup_all: n=82 med=154.2 p90=155.0 | H2D Dispatch: n=123 med=0.6 p90=4.2 | D2H Dispatch: n=83 med=0.2 p90=0.3
+            host lines: 15, events: 59478
+   rank 16: gloo:all_reduce: n=82 med=11.1 p90=14.9 | tpu::engram_cpu_lookup_all: n=82 med=155.3 p90=156.1 | H2D Dispatch: n=123 med=0.5 p90=4.5 | D2H Dispatch: n=82 med=0.2 p90=0.3
+            host lines: 15, events: 59352
+   rank 17: gloo:all_reduce: n=82 med=11.1 p90=15.0 | tpu::engram_cpu_lookup_all: n=82 med=155.3 p90=155.9 | H2D Dispatch: n=123 med=0.7 p90=5.3 | D2H Dispatch: n=82 med=0.2 p90=0.3
+            host lines: 14, events: 59409
+   rank 18: gloo:all_reduce: n=82 med=10.5 p90=14.5 | tpu::engram_cpu_lookup_all: n=82 med=155.4 p90=156.2 | H2D Dispatch: n=123 med=0.7 p90=6.2 | D2H Dispatch: n=82 med=0.2 p90=0.3
+            host lines: 15, events: 59209
+   rank 19: gloo:all_reduce: n=82 med=11.2 p90=16.5 | tpu::engram_cpu_lookup_all: n=82 med=155.5 p90=156.2 | H2D Dispatch: n=123 med=0.4 p90=4.5 | D2H Dispatch: n=82 med=0.2 p90=0.3
+            host lines: 13, events: 59495

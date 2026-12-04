@@ -1,0 +1,4 @@
+[SANITY] 2+2 x4 -> ['4', '4', '4', '4'] (16.5s)
+[SANITY] USA states=50/50 chars=1926 time=8.4s drafts=118 accepted=393 tau=4.331
+[SANITY] USA head: 'The **United States of America (USA)**, commonly known as the **United States** or simply **America**, is a federal republic made up of 50 states. It is located mainly in North America, with Alaska in'
+[SANITY] USA tail: 'abama\n2. Alaska\n3. Arizona\n4. Arkansas\n5. California\n6. Colorado\n7. Connecticut\n8. Delaware\n9. Florida\n10. Georgia\n11. Hawaii\n12. Idaho\n13. Illinois\n14. Indiana'

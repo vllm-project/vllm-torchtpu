@@ -1,86 +1,65 @@
 # DeepSeek-V4.1-Flash decode on TPU v6e: status and performance work
 
-Status as of 2026-12-03 (after 32-chip optimization series `mh8_l1`–`mh8_l5`). All numbers are decode-only, greedy, DSpark `K=5`, on **32 v6e chips** (eight `ct6e-standard-4t` hosts forming one 4x8 block of a 16x16 slice), one engine at DP32/TP1/EP32 (`max_num_batched_tokens=384`, `max_num_seqs=64`, compiled sizes `[16, 48, 96, 192, 256, 384]`, tile-height ladder off). Throughput is labelled engine total / per chip / per user.
+Status as of 2026-12-04 (after Wave 2 independently verified optimization series `mh9_v1`–`mh9_v4`). All numbers are decode-only, greedy, DSpark `K=5`, on **32 v6e chips** (eight `ct6e-standard-4t` hosts forming one 4x8 block of a 16x16 slice), one engine at DP32/TP1/EP32 (`tile-height ladder off`). Throughput is labelled engine total / per chip (`/32`) / per user.
 
 > [!IMPORTANT]
-> Combining 256-row MoE tiles (`b38482baf9` + env flags) and the single-block Pallas `fp8_dot` linear fix (`9a228cdf6e`) cuts 32 seqs/rank step time from **185.4 ms to 133.0 ms** (**+39.3%**, `22,719` engine tok/s same-text; **118.6 ms**, `28,057` tok/s varied-text) and brings 8 seqs/rank per-user speed (**43.6 tok/s**) slightly above TPU7x (`42.4 tok/s`). At 64 seqs/rank (2,048 concurrent), same-text sustained decode reaches **45,450 tok/s** (`1,420` tok/s per chip, `195.9 ms` step). End-to-end 1P1D prefill-to-decode has not yet been run on v6e.
+> **Wave 1 + Wave 2 combined (`mh9_v4`: `cap=512`, `MNBT=768`, tiled `fp8_dot`, opt-in zero-copy `e4m3b11fnuz` MoE)** cuts 32 seqs/rank step time from **185.4 ms (`mh8_l1`) to 108.4 ms** (**+78.6%**, `29,129` tok/s same-text; **103.9 ms**, **`31,925` tok/s** varied-text, `998/chip`, `31.2/user`), pushes 8 seqs/rank per-user speed to **46.1 tok/s** (`64.7 ms/step`, exceeding TPU7x's `42.4 tok/s`), and scales to **54,709 tok/s** (`1,710/chip`, `162.7 ms/step`) at 64 seqs/rank and **55,136 tok/s** (`1,723/chip`, `249.7 ms/step`) at 96 seqs/rank with 0 preemptions.
+>
+> **Quality gate note:** Tiled `fp8_dot` (`90ce397835`) and `cap=512` are **bit-exact** end-to-end (`sha256 3735fbc3e252`, 50/50 states). `VLLM_TPU_MOE_FP4_B11=1` (`c2557692ee` + `e02966268f`) passes 50/50 states and `2+2` with equal per-layer error vs FP32 (`rel_l2 0.0532` vs `0.0533`), but diverges from `e4m3fn` greedy text (`sha256 4dd1dca1d336`) and remains **opt-in (default OFF)** pending a formal accuracy eval (GSM8K/KL).
 
-## Where it stands (Launch 5 combined vs Launch 1 baseline)
+## Where it stands (Wave 1 baseline -> Wave 1 peak -> Wave 2 verified peak)
 
-| Load | Baseline (`mh8_l1`) | Combined (`mh8_l5`: `256` tiles + `fp8_dot`) | Speedup / Delta |
-|---|---|---|---|
-| 8 seqs/rank (256 conc, 768 out) | 8,480 tok/s (265/chip, 33.1/user, 91.2 ms) | **11,165 tok/s** (349/chip, **43.6/user**, **68.6 ms**) | **+31.7%**, -22.6 ms |
-| 16 seqs/rank (512 conc, 768 out) | 12,284 tok/s (384/chip, 24.0/user, 124.2 ms) | **17,057 tok/s** (533/chip, 33.3/user, **89.9 ms**) | **+38.9%**, -34.3 ms |
-| 32 seqs/rank (1,024 conc, 768 out) | 16,307 tok/s (510/chip, 15.9/user, 185.4 ms) | **22,719 tok/s** (710/chip, 22.2/user, **133.0 ms**) | **+39.3%**, -52.4 ms |
-| 32 seqs/rank varied-text (2,560 out, pre-cap) | 19,297 tok/s on `l2` (`161.6 ms`, tau `3.14`) | **28,057 tok/s** (877/chip, **27.4/user**, **118.6 ms**, tau `3.22`) | -43.0 ms vs `l2` varied |
-| 64 seqs/rank (2,048 conc, 6,144 out, all-live) | 33,838 tok/s (1,057/chip, 16.5/user, 262.3 ms, tau `4.34`) | **45,450 tok/s** (**1,420/chip**, 22.2/user, **195.9 ms**, tau `4.35`) | **+34.3%**, -66.4 ms |
-| Linear step-time fit (`ctx=1000`, 768 out) | `60.6 + 0.652 * tokens/rank` | **`47.0 + 0.447 * tokens/rank`** | Intercept -13.6 ms, slope -31% |
+| Load | Wave 1 Baseline (`mh8_l1`) | Wave 1 Peak (`mh8_l5`: `cap=256`, `fp8_dot`) | Wave 2 Bit-Exact (`mh9_v2`: `cap=512`, `MNBT=768`, tiled `fp8_dot`) | Wave 2 Peak (`mh9_v4`: `+ B11=1` zero-copy, opt-in) |
+|---|---|---|---|---|
+| **8 same (256, 768 out)** | 8,480 (265/chip, 33.1/u, 91.2 ms) | 11,165 (349/chip, 43.6/u, 68.6 ms) | 10,592 (331/chip, 41.4/u, 72.8 ms) | **11,803** (369/chip, **46.1/u**, **64.7 ms**) |
+| **16 same (512, 768 out)** | 12,284 (384/chip, 24.0/u, 124.2 ms) | 17,057 (533/chip, 33.3/u, 89.9 ms) | 17,354 (542/chip, 33.9/u, 88.3 ms) | **19,319** (604/chip, **37.7/u**, **79.4 ms**) |
+| **32 same (1,024, 768 out)** | 16,307 (510/chip, 15.9/u, 185.4 ms) | 22,719 (710/chip, 22.2/u, 133.0 ms) | 25,417 (794/chip, 24.8/u, 121.0 ms) | **29,129** (910/chip, **28.4/u**, **108.4 ms**) |
+| **32 varied (1,024, 2,560 out)** | — (`l2`: 19,297, 161.6 ms) | 28,057 (877/chip, 27.4/u, 118.6 ms) | 28,948 (905/chip, 28.3/u, 116.1 ms) | **31,925** (**998/chip**, **31.2/u**, **103.9 ms**) |
+| **64 same (2,048, 6,144 out)** | 33,838 (1,057/chip, 16.5/u, 262.3 ms) | 45,450 (1,420/chip, 22.2/u, 195.9 ms) | `mh9_v1`: 51,024 (1,594/chip, 177.1 ms) | **54,709** (**1,710/chip**, **26.7/u**, **162.7 ms**) |
+| **96 same (3,072, 4,096 out)** | — | — | `mh9_v1`: 52,616 (1,644/chip, 252.3 ms) | **55,136** (**1,723/chip**, 18.0/u, **249.7 ms**) |
+| **Step fit (`ctx=1000`, 768 out)** | `60.6 + 0.652 * tok/rank` | `47.0 + 0.447 * tok/rank` | `56.4 + 0.336 * tok/rank` | **`50.2 + 0.303 * tok/rank`** |
 
 Reference, TPU7x (4 chips, DP8/TP1/EP8): `21,715 tok/s`, `5,430` per chip, `42.4` per user, `73 ms` step.
 First working v6e run (`mh3`), for comparison: `2,657 tok/s` at 8 seqs/rank (`252 ms` step, `ctx=2000`).
 
-**Correctness & compiler health:** All 5 launches returned **50/50 US states in 1,205 chars**, byte-identical (`sha256 3735fbc3e252...`), with zero Pallas/VMEM compiler errors across all 48 built programs on `d0` (`capacity=256, coalesce_peer_push=False` in Launches 3 & 5). Launches 4 & 5 also standalone-verified 45 + 21 compiled `fp8_dot` cases (`tol=0`) plus 11/11 fp4 MoE tests.
+## Wave 2 Optimizations & Independent Verification (`mh9_v1`–`mh9_v4`)
 
-## Full Launch 1–5 Ablation Matrix (`mh8`)
+1. **`capacity=512` MoE tiles + `MNBT=768` / `MAX_NUM_SEQS=128` (`mh9_v1`, bit-exact `3735fbc3e252`):**
+   - Fits in v6e's `125.4 MiB` per-kernel VMEM (`95.8 MiB` est., `prefetch_distance=2 nbuf=3`) with no scoped-VMEM flag change; requires `VLLM_TPU_MOE_MAX_CAPACITY=512 VLLM_DSV41_MOE_V2_CAPACITY=512` and `VLLM_DSV41_CSA_FUSED_MAX_TOKENS=768`.
+   - Cuts 64 seqs/rank step from `195.9 -> 177.1 ms` (`51,024 tok/s`, `+12.3%` tau-matched) and scales cleanly to 96 seqs/rank (`52,616 tok/s`, `1,644/chip`, `max KV 94.7%`, 0 preemptions). At 128 seqs/rank (`4,096` concurrent, `ctx=1000, out=3072`), requests exceed the `786K/rank` KV ceiling (`666` preemptions).
+2. **Tiled Pallas `fp8_dot` for `>64 MiB` dense FP8 linears (`90ce397835`, `mh9_v2`, bit-exact `3735fbc3e252`):**
+   - 1-D N-tiled Pallas grid (`<=48 MiB` VMEM, full-K resident, K never split) covers the 3 remaining `>64 MiB` projections (`[M,6144]@[6144,25600]` x2 + `[M,15360]@[15360,5120]`), leaving TPU7x (`gen >= 7`) untouched.
+   - Trace-verified: `util.py:225` drops from **`3.79 -> 0.296 ms` (`-3.50 ms/step`)** at 32 varied (`mh9_v2`) and **`4.33 -> 0.446 ms` (`-3.89 ms/step`)** at 64 same (`mh9_v3`).
+3. **Zero-copy v6e-native `float8_e4m3b11fnuz` MoE widening (`c2557692ee` + `e02966268f`, `mh9_v3` -> `mh9_v4`, opt-in `VLLM_TPU_MOE_FP4_B11=1`, `gen >= 7` guarded):**
+   - Eliminates Mosaic's emulated `e4m3fn` negative-zero & scale fix-ups by building `e4m3b11fnuz` bytes directly (`base=(t&128)|80; k>=2 ? base+4k : base*k`, 0 extra VALU ops).
+   - Initial `mh9_v3` trace caught an un-elided HBM `bitcast-convert` (`layer.py:659`) costing `9.9 ms` @ 32 and `19.7 ms` @ 64. Commit `e02966268f` passed `uint8` `q_g` straight into the Pallas kernel via ref-level `lhs_hbm.bitcast(FP8_B11)` (**0 `bitcast-convert` ops** in optimized HLO & XPlane; byte-identical to V3 `4dd1dca1d336`).
+   - Trace-verified net gain (`mh9_v4` vs `mh9_v2`/`mh9_v1`): MoE kernel **`65.2 -> 54.1 ms`** (`-11.1 ms`, `1.300 ms/layer`) at 32 varied (`104.7 ms` period) and **`90.7 -> 77.2 ms`** (`-13.5 ms`) at 64 same (`162.4 ms` period).
+4. **Prefix-cache root cause (`be496328d4`) verified 12/12 on 32 chips (`prefix_cache_probe.py`):**
+   - `cached_tokens: 0` at `ctx=1000` is expected behavior, not an engine bug: DSv4.1 hybrid KV group sizes `(128, 128, 128, 1024, 64)` give `lcm = 1024`, and the engine never caches the final prompt token (`max_hit = round_down(len - 1, 1024)`). Verified `1000 -> 0`, `1100 -> 1024`, `2100 -> 2048`, `3100 -> 3072` (repeat) / `2048` (other salt). Also added opt-in `MH_TCMALLOC=1` to `launch_dsv41_mh_decode.sh`.
 
-All launches ran on branch `cpk/dsv41-v6e` (`00bd040074` base; `9a228cdf6e` overlay for Launches 4 & 5).
+## Wave 2 Step Budget (`mh9_v4` vs Launch 5, 32 varied-text, Python off)
 
-| Launch | Configuration | 8 / 16 / 32 (768 out, step ms) | 32 same / varied (tau ~3.0 / 3.2) | 64 same (6,144 out, tau ~4.3) |
-|---|---|---|---|---|
-| **L1** Baseline | `cap=128`, coalesced push off | 8,480 / 12,284 / 16,307 (91.2 / 124.2 / 185.4) | 16,954 (`188.2 ms`) / — | 33,838 (`262.3 ms`) |
-| **L2** Coalesced push | `VLLM_DSV41_MOE_V2_COALESCED_PUSH=1` | 8,302 / 12,033 / 15,776 (92.0 / 127.3 / 191.6) | 16,337 (`188.5 ms`) / 19,297 (`161.6 ms`) | 32,371 (`270.4 ms`) |
-| **L3** 256-row MoE tiles | `VLLM_TPU_MOE_MAX_CAPACITY=256`, `VLLM_DSV41_MOE_V2_CAPACITY=256` | 8,566 / 13,426 / 18,818 (90.1 / 114.2 / 160.3) | 19,954 (`156.5 ms`) / 23,009 (`142.7 ms`) | 39,731 (`222.7 ms`) |
-| **L4** Pallas `fp8_dot` linears | `9a228cdf6e` (`fp8_dot`, `cap=128`) | 10,825 / 15,232 / 19,031 (70.8 / 100.5 / 158.9) | 19,416 (`159.8 ms`) / 24,607 (`132.2 ms`) | 37,446 (`237.0 ms`) |
-| **L5** Combined | `9a228cdf6e` + `cap=256` | **11,165 / 17,057 / 22,719 (68.6 / 89.9 / 133.0)** | — / **28,057 (`118.6 ms`)** | **45,450 (`195.9 ms`)** |
+From `results/v6e/mh9/analysis/out_mh9_v4_varied.txt` (rank 0, `104.7 ms` period, `93.8 ms` device work, `10.6 ms` host+skew):
 
-## Key Optimizations & Findings
+| Component | `mh8_l5` (`cap=256`, `e4m3fn`) | `mh9_v4` (`cap=512`, `fp8-tile`, `B11=1`) | Delta |
+|---|---|---|---|
+| **Step period (median)** | **118.9 ms** | **104.7 ms** | **-14.2 ms** |
+| **Device work** | **106.9 ms** | **93.8 ms** | **-13.1 ms** |
+| Fused MoE kernel (`40+3` layers) | 63.1 ms (`1.504 ms`/layer) | **54.1 ms** (`1.300 ms`/layer) | **-9.0 ms** (vs V2 `65.2`: **-11.1 ms**) |
+| Attention kernels | 17.8 ms | 17.8 ms | flat |
+| MoE all-gathers | 9.4 ms | 9.4 ms | flat |
+| `quantized_matmul/util.py` | 6.45 ms (`3.79` XLA fallback) | **~2.9 ms** (`0.30` tiled `fp8_dot`) | **-3.5 ms** |
+| MoE glue + `linear_common` + mhc + other | ~10.2 ms | ~9.6 ms | flat (glue `5.18 ms`, 0 bitcast copies) |
+| Host + launch skew | 11.9 ms | 10.6 ms | -1.3 ms |
 
-1. **Pallas single-block `fp8_dot` for dense FP8 linear matmuls (`9a228cdf6e`):**
-   - *Root cause:* `torch_tpu` defaults `torch.tpu.allow_excess_precision` to `False` (unlike JAX's default `True`), forcing XLA `dot_general` on `f8e4m3fn` weights down a slow path (`~90 GB/s`, `240–274 us` per `[64, 5120] @ [5120, 4608]` call vs `30.6 us` with `allow_excess_precision=True`).
-   - *Fix:* `fp8_dot` in `src/vllm_torchtpu/kernels/quantized_matmul/util.py` routes dense FP8 dots on TPU gen `< 7` (`<=64 MiB` weight footprint) into a single-block Pallas kernel (`linear_common.py:209`), achieving **`13.7 us/call`** in the engine without changing global numerics (`23.79 ms -> 0.07 ms` in `linear_common.py`; `138` calls in `fp8_dot` cost `1.89 ms`). Disables with `VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0`.
-2. **256-row MoE tiles (`b38482baf9` + env flags):**
-   - *Root cause:* Earlier 256-tile attempt failed because two clamps (`kernel.py` + `layer.py`) and the 3-D scale-mirror layout above 128 rows were inconsistent.
-   - *Fix:* Parameterized all clamps + scale-mirror layout behind `VLLM_TPU_MOE_MAX_CAPACITY` and `VLLM_DSV41_MOE_V2_CAPACITY` (`128` default unchanged; `256` on v6e). Cuts MoE kernel time at 32 seqs/rank from `100.2 -> 74.4 ms` same-text (`62.6 ms` varied-text) and at 64 seqs/rank from `141.3 -> 99.7 ms`.
-3. **Why coalesced peer push did not help (`mh8_l2`):**
-   - `VLLM_DSV41_MOE_V2_COALESCED_PUSH=1` regressed `1–3%` across all batch sizes (`185.4 -> 191.6 ms` at 32 seqs/rank); keep disabled.
-4. **Three measurement & benchmark artifacts identified:**
-   - **Prompt similarity concentrates MoE routing:** Same-text prompts with a short trailing salt + greedy decode cause streams to route identically across ranks, adding **14–27 ms/step** to MoE kernel time compared to varied multi-topic prompts (`142.7 vs 156.5 ms` in `l3`; `132.2 vs 159.8 ms` in `l4`).
-   - **Speculative acceptance (`tau`) grows with output length:** `tau` rises from `~2.95–3.22` at 768–2,560 tokens to `~4.31–4.35` over 6,144 tokens, inflating long-output tok/s unless normalized by `step_ms`.
-   - **Zero prefix-cache hits (`cached_tokens: 0`):** Every request currently prefills its 1,000-token context individually through the 384-token/rank step budget, explaining why 2,048 requests took `200–284 s` to admit (breaking `pd_gates` short runs at 64 seqs/rank).
-
-## Launch 5 Step Budget & Remaining Gaps (32 seqs/rank varied-text, Python off)
-
-From `results/v6e/mh8/analysis/out_mh8_l5_varied.txt` (rank 0, 60 steady steps, `118.9 ms` period, `106.9 ms` device work, `~11.9 ms` barrier/idle/host+skew):
-
-| Component | ms / step | Notes / Remaining Opportunity |
-|---|---|---|
-| Fused MoE kernel (`40 + 3` layers) | **63.1** | `1.504 ms`/main layer vs `0.96–1.08 ms` on one host -> **`~16–21 ms` remaining** (EP32 rank-sync tail / routing skew) |
-| Attention kernels | **17.8** | In line with TPU7x per-weight cost |
-| MoE all-gathers (`layer.py:985/989`) | **9.4** | Cross-rank token exchange |
-| `quantized_matmul/util.py` | **6.45** | `1.89 ms` = 138 `fp8_dot` calls; **`3.79 ms` = 3 `>64 MiB` calls still hitting XLA fallback** (`util.py:225`) |
-| MoE glue (routing/slab/combine) | **5.3** | Routing & buffers |
-| `linear_common.py`, `mhc`, `gemm`, other | **~4.9** | `linear_common.py` reduced from `23.8 -> 0.07 ms`; draft/unquantized gemm + mhc |
-
-**Next optimization targets:**
-1. **Prefix caching (`cached_tokens: 0`):** Fix why `dp` workers report `0` prefix hits (eliminates 200+ s admission bottleneck at 2,048 concurrent requests and 20s+ idle startup latency).
-2. **Tile `>64 MiB` `fp8_dot` shapes in `util.py:225`:** Covers the remaining 3 large dense projections (`[192,6144]@[6144,25600]` x2 + `[192,15360]@[15360,5120]`), worth **~3.3–3.5 ms/step** (inferred).
-3. **EP32 tail skew / expert load balancing (`~16–21 ms`):** MoE kernel stays synchronized across all 32 ranks on every layer (slowest rank dictates layer time).
-4. **End-to-end 1P1D recipe on v6e:** Validate prefill-to-decode transfer and combined gates cleanly on v6e.
-
-## Why the TPU7x shape does not carry over
-
-| | tpu7x | v6e |
-|---|---|---|
-| Memory per rank | ~95 GiB per core | 31.2 GiB per chip |
-| Decode ranks needed for the weights | 8 (one host) | 32 (eight hosts) |
-| Weights + programs per rank | 45.4 GiB | 20.6 GiB, leaving 8.2 GiB for KV cache |
-| Native 4-bit float (MXFP4) weights in kernels | yes | no |
-| SparseCore vector width / tile memory | 16 lanes / 512 KB | 8 lanes / 256 KB |
+**Remaining next items:**
+1. **Formal accuracy eval for `VLLM_TPU_MOE_FP4_B11=1`** (GSM8K / teacher-forced KL vs `e4m3fn`) before considering making `B11=1` default on v6e.
+2. **Host-path A/Bs (`10.6–17 ms`):** `MH_TCMALLOC=1` and `VLLM_DSV41_ENGRAM_H2D_PREFIX=1` (separate A/B launches with token-equality checks).
+3. **End-to-end 1P1D prefill-to-decode gates on v6e** and publishing a v6e section in `public/README.md`.
 
 ## Evidence
 
 In `results/v6e/` next to this file:
-- `mh8/l1..l5/`: raw `pd_gates` sweeps, sanity checksums, `bench_long.py` varied-text & 64-seqs/rank summaries.
-- `mh8/analysis/trace_analysis.md` & `mh8/analysis/out_*.txt`: xplane step budgets across Launches 1–5 (`pass 1`–`pass 9` + `l5_varied`).
-- `mh8/research_v6e_optimizations.md`: v6e optimization survey.
-- `mh3_first_correct/` through `mh7_ladder_off/`, `single_host/`, `tools/test_sc_topk.py`: earlier bringup, single-host sweeps, and SparseCore tests.
+- `mh9/v1..v4/` & `mh9/analysis/out_mh9_*.txt`: Wave 2 32-chip sweeps, prefix-cache probe, sanity checks, and independently parsed XPlane budgets.
+- `mh8/l1..l5/` & `mh8/analysis/`: Wave 1 32-chip sweeps and XPlane budgets (`pass 1`–`pass 9` + `l5_varied`).
+- `single_host/fp8_tile/` & `single_host/moe_b11/`: single-host microbenchmarks, HLO checks, and exactness suites.
