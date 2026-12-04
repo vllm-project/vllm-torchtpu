@@ -1022,9 +1022,12 @@ class ProgramOp:
             t0 = time.monotonic()
             self._weights_host = {n: digest_host(v) for n, v in host.items()}
             split["digest_s"] = round(time.monotonic() - t0, 1)
+        lays = kernel_layouts(sv)
         t0 = time.monotonic()
         if shared is None:
-            out = {n: _torch(v).to(self.device) for n, v in host.items()}
+            out = {
+                n: _laid(_torch(v), self.device, lays.get(n)) for n, v in host.items()
+            }
         else:
             out = {}
             reused = laid = 0
@@ -1038,7 +1041,7 @@ class ProgramOp:
                     out[n] = shared[key]
                     reused += a.nbytes
                 else:
-                    out[n] = shared[key] = _torch(a).to(self.device)
+                    out[n] = shared[key] = _laid(_torch(a), self.device, lays.get(n))
                     laid += a.nbytes
             self.info["weights_bytes_shared"] = int(reused)
             self.info["weights_bytes_laid"] = int(laid)
@@ -1601,6 +1604,8 @@ class CutOp(ProgramOp):
         scratch: dict[str, torch.Tensor] = {}
         viewed: list[str] = []
         engine_pos: list[int] = []
+        lays = kernel_layouts(sv)
+        self.info["kernel_layouts"] = sorted(lays)
         for i, n in enumerate(sv.order):
             role, det, shp, dt = sv.source(n, tabs)
             tdt = torch_dtype(dt) if dt is not None else None
@@ -1655,8 +1660,12 @@ class CutOp(ProgramOp):
                 x = None
             else:
                 # (scratch, staging, slots, plant, zero: buffers the step
-                # writes before it reads, allocated once)
-                x = _zeros(shp, tdt, dev)
+                # writes before it reads, allocated once; one the builder
+                # declares a layout for, in that layout)
+                if n in lays:
+                    x = _laid(torch.zeros(shp, dtype=tdt), dev, lays[n])
+                else:
+                    x = _zeros(shp, tdt, dev)
                 scratch[n] = x
             if (
                 role in ("pool", "index", "expert", "engine")
@@ -3018,6 +3027,12 @@ class CutOp(ProgramOp):
         # is the hash of the inputs above).
         if form is not None:
             inputs["arith_form"] = form
+        # The layouts the bind lays operands in (`kernel_layouts`): a caller
+        # of the stored module lays those operands so (the module itself is
+        # the same); none declared adds nothing.
+        lays = kernel_layouts(sv)
+        if lays:
+            inputs["layouts"] = lays
         if envs.TPU_MK_CUT_WRITER == "stock":
             from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
                 kv_cache_append as KA,
@@ -5231,6 +5246,43 @@ def _zeros(shp, dt: torch.dtype, dev) -> torch.Tensor:
     if dt in (torch.uint32, torch.float8_e4m3fn):
         return torch.zeros(shp, dtype=dt).to(dev)
     return torch.zeros(shp, dtype=dt, device=dev)
+
+
+def kernel_layouts(sv) -> dict:
+    """{operand: [minor_to_major, tiles]}: the layouts the builder declares
+    for the operands the bind lays (`CutServe.kernel_layouts`, one rank's
+    buffer), {} for a builder that declares none."""
+    of = getattr(sv, "kernel_layouts", None)
+    return dict(of()) if of is not None else {}
+
+
+def _laid(t: torch.Tensor, dev, lay) -> torch.Tensor:
+    """Host tensor `t` on device `dev`; with `lay` ([minor_to_major, tiles])
+    on a TPU, in that layout and with it pinned on the compiled entry
+    (`utils._PINNED_ENTRY_LAYOUTS`, by dtype and shape), so XLA copies the
+    operand into no other layout before the kernels read it. LayoutContext
+    acts on host-to-device transfers only, so `t` comes from the host."""
+    if lay is None or dev.type == "cpu":
+        return t.to(dev)
+    from torch_tpu._internal.device_utils.annotations import (
+        LayoutContext,
+        TpuLayout,
+    )
+
+    from vllm_torchtpu.runner import utils as RU
+
+    m2m, tiles = [int(v) for v in lay[0]], [[int(v) for v in x] for x in lay[1]]
+    key = (t.dtype, tuple(t.shape))
+    pin = RU._PINNED_ENTRY_LAYOUTS.get(key)
+    if pin is not None and list(pin) != m2m:
+        raise ValueError(
+            f"entry layout of {key} pinned as {pin}; the kernels read it as {m2m}"
+        )
+    with LayoutContext(TpuLayout(minor_to_major=m2m, tiles=tiles)):
+        out = t.to(dev)
+    RU._PINNED_ENTRY_LAYOUTS[key] = m2m
+    RU._install_entry_layout_pin()
+    return out
 
 
 def _not_base(t: torch.Tensor) -> str | None:
