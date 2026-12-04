@@ -465,6 +465,48 @@ def test_slot_temperature_follows_the_logits_dtype_the_warmup_records(
     )
 
 
+def test_sampling_warmups_compile_for_the_logits_dtype_the_warmup_records(
+    monkeypatch,
+):
+    """The sampler programs warm after compute_selected_logits, on
+    `_dummy_logits`. With float32 logits from bfloat16 hidden states their
+    dummy logits and temperatures are float32, the dtypes of a served step's
+    logits and of the temperatures `_build_padded_sampling_params` stages,
+    so the first step finds the programs the warmup compiled."""
+    runner = make_runner(monkeypatch, hidden_dtype=torch.bfloat16, logits_dtype=None)
+    # Before the warmup records a dtype: the hidden states' dtype.
+    assert runner._dummy_logits(8).dtype == torch.bfloat16
+    runner.model = Float32LogitsModel()
+    runner.model_config.get_hidden_size = lambda: Float32LogitsModel.hidden_size
+    runner.num_tokens_paddings = [16]
+    runner._precompile_timed = lambda *_args: contextlib.nullcontext()
+    hidden = torch.zeros((16, Float32LogitsModel.hidden_size), dtype=torch.bfloat16)
+    indices = torch.zeros(num_reqs_padding(runner, 1), dtype=torch.int32)
+    with torch.compiler.set_stance("force_eager"):
+        runner._precompile_compute_selected_logits()
+        logits = runner.compute_selected_logits(hidden, indices)
+    assert runner._dummy_logits(8).dtype == runner._logits_dtype == torch.float32
+    temperatures, _, _ = runner._build_padded_sampling_params(0, 0, logits)
+    served = (logits.dtype, temperatures.dtype)
+    assert served == (torch.float32, torch.float32)
+    warmed, gathered = set(), set()
+
+    def sample(dummy_logits, dummy_temperatures, *_args, **_kwargs):
+        warmed.add((dummy_logits.dtype, dummy_temperatures.dtype))
+        return torch.zeros((dummy_logits.shape[0], 1), dtype=torch.int64)
+
+    def gather(dummy_logits, _tokens):
+        gathered.add(dummy_logits.dtype)
+        return SimpleNamespace(logprobs=torch.zeros(1))
+
+    runner.sample_from_logits_func = sample
+    runner.gather_logprobs = gather
+    runner._precompile_sample_from_logits()
+    runner._precompile_gather_logprobs()
+    assert warmed == {served}
+    assert gathered == {logits.dtype}
+
+
 def test_a_new_slot_needs_the_recorded_logits_dtype(monkeypatch):
     runner = make_runner(monkeypatch, logits_dtype=None)
     sched = Scheduler(runner)

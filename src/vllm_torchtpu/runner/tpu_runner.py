@@ -721,6 +721,7 @@ class TPUModelRunner(GPUModelRunner):
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
     # Default for a runner built without __init__.
+    _logits_dtype: torch.dtype | None = None
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
@@ -7502,9 +7503,12 @@ class TPUModelRunner(GPUModelRunner):
         self._update_num_xla_graphs(name)
 
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
+        """Zero logits in the dtype the samplers see: the one
+        _precompile_compute_selected_logits recorded, else the hidden
+        states' dtype."""
         return torch.zeros(
             (num_reqs, self.vocab_size),
-            dtype=self._hidden_states_dtype,
+            dtype=self._logits_dtype or self._hidden_states_dtype,
         ).to(self.device)
 
     def _precompile_compute_selected_logits(self) -> None:
@@ -7749,8 +7753,10 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_paddings, "sample_from_logits"
             ):
                 dummy_logits = self._dummy_logits(num_reqs)
+                # In the logits' dtype, as _build_padded_sampling_params
+                # stages a step's temperatures.
                 dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
+                    (num_reqs, 1), dtype=dummy_logits.dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
