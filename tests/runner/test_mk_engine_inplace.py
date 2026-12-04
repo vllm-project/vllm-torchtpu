@@ -178,15 +178,23 @@ def test_an_engine_tensor_the_module_may_write_is_refused(
     assert why in msg
 
 
-def test_an_engine_tensor_replaced_after_bind_is_caught(monkeypatch, tmp_path):
+@pytest.mark.parametrize("which", ["wqb:t0#0", "wuk:t0#0"])
+def test_an_engine_tensor_replaced_after_bind_is_caught(monkeypatch, tmp_path, which):
     """Control: an engine that replaces a tensor after the bind (the same
-    values in a new buffer) no longer reads what the step reads: the live
-    check names it and the first call is refused."""
+    values in a new buffer: a new parameter, a re-made module tensor) no
+    longer reads what the step reads: the live check names it and the first
+    call is refused."""
     model, want = engine()
     op = bind(monkeypatch, tmp_path, model, want)
-    mla = model.model.layers[0].self_attn.mla_attn.mla_attn
-    mla.W_UK_T_dcp_qrep = mla.W_UK_T_dcp_qrep.clone()
-    assert op.engine_live()["first"] == ["wuk:t0#0"]
+    attn = model.model.layers[0].self_attn
+    if which == "wqb:t0#0":
+        attn.q_b_proj.weight = torch.nn.Parameter(
+            attn.q_b_proj.weight.clone(), requires_grad=False
+        )
+    else:
+        mla = attn.mla_attn.mla_attn
+        mla.W_UK_T_dcp_qrep = mla.W_UK_T_dcp_qrep.clone()
+    assert op.engine_live()["first"] == [which]
     with pytest.raises(ValueError, match="no longer the engine's"):
         mk_alias.first_call(op, operands(op))
 

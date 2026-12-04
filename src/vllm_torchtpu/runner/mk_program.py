@@ -3558,18 +3558,17 @@ class CutOp(ProgramOp):
     )
 
     def _engine_source(self, src: str) -> torch.Tensor | None:
-        """The engine's tensor `src` (Serve.role "engine": a parameter's or
-        buffer's name, or a module path and attribute such as the attention
-        module's W_UK_T_dcp_qrep, which is neither), or None."""
-        t = self.named.get(src)
-        if t is not None:
-            return t
+        """The engine's tensor `src` as the engine's model holds it now
+        (Serve.role "engine": a module path and attribute, a parameter's or
+        the attention module's W_UK_T_dcp_qrep, which is no parameter), else
+        the parameter of that name at bind; None where neither holds one."""
         path, _, attr = src.rpartition(".")
         try:
-            mod = self.engine_model.get_submodule(path)
+            t = getattr(self.engine_model.get_submodule(path), attr, None)
         except AttributeError:
-            return None
-        t = getattr(mod, attr, None)
+            t = None
+        if t is None:
+            t = self.named.get(src)
         return t if isinstance(t, torch.Tensor) else None
 
     def _engine_content(self) -> None:
