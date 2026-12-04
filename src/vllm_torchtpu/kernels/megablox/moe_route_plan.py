@@ -63,12 +63,11 @@ def supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
     )
 
 
-def _kernel(
-    start_ref, ids_ref, w_ref, sizes_ref, dispatch_ref, combine_ref, computed_ref,
-    *, num_experts, skip_padded,
-):
+def _routes(start_ref, ids_ref, w_ref, *, num_experts, skip_padded):
+    """Per route (t, k): its sorted row ``pos[k]`` ``[T, 1]`` (f32, exact),
+    its weight ``w`` ``[T, K]`` (f32, zero on invalid routes) and the routes
+    per slot ``counts`` ``[1, E]`` (slot ``num_experts`` holds the invalid ones)."""
     t, topk = ids_ref.shape
-    m = t * topk
     f32 = jnp.float32
     lane = lax.broadcasted_iota(jnp.int32, (t, _LANES), 1)
 
@@ -105,24 +104,61 @@ def _kernel(
     base = jnp.sum(lower_slots, axis=0, keepdims=True)  # [1, E]
     counts = jnp.sum(row, axis=0, keepdims=True)  # [1, E]
     first = base + earlier_tokens  # [T, E]
+    pos = [
+        jnp.sum(onehot[k] * (first + before[k]), axis=1, keepdims=True)
+        for k in range(topk)
+    ]
+    return pos, w, counts
+
+
+def _kernel(
+    start_ref, ids_ref, w_ref, sizes_ref, dispatch_ref, combine_ref, computed_ref,
+    *, num_experts, skip_padded,
+):
+    t, topk = ids_ref.shape
+    m = t * topk
+    f32 = jnp.float32
+    pos, w, counts = _routes(
+        start_ref, ids_ref, w_ref, num_experts=num_experts, skip_padded=skip_padded
+    )
 
     p_lane = lax.broadcasted_iota(jnp.int32, (t, m), 1).astype(f32)
     dispatch = jnp.zeros((t, m), f32)
     combine = jnp.zeros((t, m), f32)
     for k in range(topk):
-        pos = jnp.sum(onehot[k] * (first + before[k]), axis=1, keepdims=True)
-        hit = (pos == p_lane).astype(f32)
+        hit = (pos[k] == p_lane).astype(f32)
         dispatch = dispatch + hit
         combine = combine + hit * w[:, k : k + 1]
 
     sizes_ref[...] = counts[:, :num_experts].astype(jnp.int32)
     dispatch_ref[...] = dispatch.astype(dispatch_ref.dtype)
     combine_ref[...] = combine.astype(combine_ref.dtype)
+    lane = lax.broadcasted_iota(jnp.int32, (1, _LANES), 1)
     valid_routes = jnp.sum(
-        jnp.where(lane[:1] < num_experts, counts, 0.0), axis=1, keepdims=True
+        jnp.where(lane < num_experts, counts, 0.0), axis=1, keepdims=True
     )
     rows = lax.broadcasted_iota(jnp.int32, (m,), 0).astype(f32)
     computed_ref[...] = (rows < valid_routes.reshape(1)).astype(jnp.int32)
+
+
+def _fold_kernel(
+    start_ref, ids_ref, w_ref, sizes_ref, revert_t_ref, weights_ref, valid_ref,
+    *, num_experts, skip_padded,
+):
+    t, topk = ids_ref.shape
+    pos, w, counts = _routes(
+        start_ref, ids_ref, w_ref, num_experts=num_experts, skip_padded=skip_padded
+    )
+    lane = lax.broadcasted_iota(jnp.int32, (t, _LANES), 1)
+    # Route k's rows in lane k, then one transpose puts tokens on lanes.
+    cols = jnp.zeros((t, _LANES), jnp.float32)
+    for k in range(topk):
+        cols = jnp.where(lane == k, pos[k], cols)
+    revert_t_ref[...] = cols.T[:topk].astype(jnp.int32)
+    weights_ref[...] = w.astype(weights_ref.dtype)
+    sizes_ref[...] = counts[:, :num_experts].astype(jnp.int32)
+    valid = jnp.sum(jnp.where(lane[:1] < num_experts, counts, 0.0))
+    valid_ref[0] = valid.astype(jnp.int32)
 
 
 @functools.partial(
@@ -171,3 +207,62 @@ def route_plan(
         topk_weights,
     )
     return sizes.reshape(num_experts), dispatch, combine, computed
+
+
+# `fold_plan` builds no [T, T * K] matrices: its largest values are the
+# [T, T] prefix operand and a few f32 [T, 128], under 2 MiB at this cap.
+FOLD_MAX_TOKENS = 512
+
+
+def fold_supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
+    """`fold_plan`'s shapes: tokens filling whole lanes (the transposed row
+    table), every slot plus the invalid bucket on lanes."""
+    return (
+        0 < num_tokens <= FOLD_MAX_TOKENS
+        and num_tokens % _LANES == 0
+        and 1 <= topk <= _LANES
+        and local_num_experts + 1 <= _LANES
+    )
+
+
+@functools.partial(
+    jax.jit, static_argnames=("num_experts", "skip_padded", "interpret")
+)
+def fold_plan(
+    topk_ids: jax.Array,
+    topk_weights: jax.Array,
+    experts_start: jax.Array,
+    *,
+    num_experts: int,
+    skip_padded: bool,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``(group_sizes [G], revert_t [K, T], weights [T, K], valid_count [1])``
+    for the folded decode MoE kernel (``gmm_decode_stream_fold``), from the
+    same inputs as `route_plan`: ``revert_t[k, t]`` is route (t, k)'s row in
+    the expert-sorted order (the counting sort's ``argsort_revert_indices``,
+    transposed), ``weights`` the routing weights with invalid routes zeroed
+    (in ``topk_weights``' dtype) and ``valid_count`` the valid routes."""
+    t, topk = topk_ids.shape
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    sizes, revert_t, weights, valid = pl.pallas_call(
+        functools.partial(
+            _fold_kernel, num_experts=num_experts, skip_padded=skip_padded
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((1, num_experts), jnp.int32),
+            jax.ShapeDtypeStruct((topk, t), jnp.int32),
+            jax.ShapeDtypeStruct((t, topk), topk_weights.dtype),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        ),
+        in_specs=[smem, vmem, vmem],
+        out_specs=(vmem, vmem, vmem, smem),
+        interpret=interpret,
+        name="moe_route_plan_fold",
+    )(
+        jnp.reshape(experts_start, (1,)).astype(jnp.int32),
+        topk_ids.astype(jnp.int32),
+        topk_weights,
+    )
+    return sizes.reshape(num_experts), revert_t, weights, valid

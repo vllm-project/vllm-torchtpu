@@ -101,3 +101,55 @@ def test_fault_is_caught():
 )
 def test_supported(t, topk, ok):
     assert mrp.supported(t, topk, SLOTS) is ok
+
+
+def _fold_reference(ids, w, start, skip_padded):
+    """fused_moe_gmm's inputs to the folded decode kernel: the counting sort's
+    revert indices (transposed to [K, T]), the masked weights, group sizes and
+    valid route count."""
+    t, topk = ids.shape
+    w = np.where(np.isfinite(w), w, 0.0)
+    local = ids - start
+    valid = (local >= 0) & (local < SLOTS)
+    w = np.where(valid, w, 0.0)
+    if skip_padded:
+        valid &= w != 0
+    keys = np.where(valid, local, SLOTS).reshape(-1)
+    pos = np.empty(t * topk, np.int64)
+    pos[np.argsort(keys, kind="stable")] = np.arange(t * topk)
+    sizes = np.bincount(keys, minlength=SLOTS + 1)[:SLOTS]
+    return sizes, pos.reshape(t, topk).T, np.where(valid, w, 0.0), [valid.sum()]
+
+
+@pytest.mark.parametrize("t", [128, 256, 512])
+@pytest.mark.parametrize("skip_padded", [True, False])
+@pytest.mark.parametrize("rank", [0, 5])
+def test_fold_plan_matches_reference(t, skip_padded, rank):
+    ids, w = _inputs(t, seed=3 * t + rank, pad_rows=t // 4, nonfinite=True)
+    start = rank * SLOTS
+    got = mrp.fold_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(start),
+        num_experts=SLOTS, skip_padded=skip_padded, interpret=True,
+    )
+    assert got[2].dtype == jnp.bfloat16
+    want = _fold_reference(ids, w, start, skip_padded)
+    for g, r in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g).astype(np.float32), np.asarray(r))
+
+
+def test_fold_plan_fault_is_caught():
+    ids, w = _inputs(128, seed=2)
+    got = mrp.fold_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(SLOTS),
+        num_experts=SLOTS, skip_padded=True, interpret=True,
+    )
+    want = _fold_reference(ids, w, 0, True)
+    assert not np.array_equal(np.asarray(got[1]), want[1])
+
+
+@pytest.mark.parametrize(
+    "t,ok",
+    [(128, True), (256, True), (512, True), (96, False), (384, True), (1024, False)],
+)
+def test_fold_supported(t, ok):
+    assert mrp.fold_supported(t, TOPK, SLOTS) is ok
