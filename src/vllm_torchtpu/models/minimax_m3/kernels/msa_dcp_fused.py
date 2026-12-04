@@ -121,8 +121,12 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     against the unfused call: f32 rounding apart.
 #   g32: groups of `_G32_PAGES` pages, at widths `_G32_WIDTHS` below: a tile
 #     whose union holds 25-32 pages runs one group, not a full 24-page group
-#     and a second one. Not bitwise against the unfused call (whose 24-page
-#     groups add two partial sums): f32 rounding apart.
+#     and a second one, and the call's code stays below the 24-page groups'
+#     (two widths, not three: AOT at T128 with rls+one+pv1, 12.9k bundles
+#     against 14.3k; widths 8/16/24 below 32 pages, 19.1k, gave back the
+#     rls+one gain of the served-program twin, j-f41a8297 vs j-b9d46049).
+#     Not bitwise against the unfused call (whose 24-page groups add two
+#     partial sums): f32 rounding apart.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
@@ -137,7 +141,7 @@ _FUSED_OPT_ITEMS = (
 _NOT_WITH_PAIR = ("es", "et", "rp", "cs")
 CS_MAX_TOKENS = 128
 _G32_PAGES = 32
-_G32_WIDTHS = (8, 16, 24)
+_G32_WIDTHS = (16,)
 
 
 def effective_opt(num_tokens: int, spec: str | None = None) -> frozenset:
