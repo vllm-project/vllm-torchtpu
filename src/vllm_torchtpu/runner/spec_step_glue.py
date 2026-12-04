@@ -283,7 +283,10 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     if not runner._is_async_drafter:
         return
     assert runner.speculative_config is not None
-    span = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
+    # The length `_park_async_spec_source` parks the source at (#3172).
+    span = runner._async_spec_source_rows() * (
+        1 + runner.speculative_config.num_speculative_tokens
+    )
     extract = model_features.current().subst_extract_fused
     with runner._precompile_timed("subst_fresh_ids"):
         for num_tokens in runner.num_tokens_paddings:
