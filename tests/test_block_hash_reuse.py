@@ -3,6 +3,7 @@
 
 import random
 
+import numpy as np
 import pytest
 from vllm import SamplingParams
 from vllm.lora.request import LoRARequest
@@ -11,7 +12,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.request import Request
 
-from vllm_torchtpu.core import block_hash_reuse
+from vllm_torchtpu.core import block_hash_reuse, prompt_token_array
 from vllm_torchtpu.core.block_hash_reuse import (
     HashedPrompt,
     RecentHashedPrompts,
@@ -218,6 +219,33 @@ def test_the_check_fails_when_tokens_are_not_compared(monkeypatch):
         for request_id, prompt in _conversation_prompts(random.Random(1))
     )
     assert differing > 0
+
+
+def test_prompt_token_array_takes_the_hashers_int32_copy(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_PROMPT_TOKEN_ARRAY", "1")
+    upstream, reusing = _hashers()
+    for request_id, prompt in _conversation_prompts(random.Random(1)):
+        request = _request(request_id, prompt, reusing)
+        assert request.block_hashes == (
+            _request(request_id, prompt, upstream).block_hashes
+        )
+        _, stashed = request.__dict__[block_hash_reuse.PREPACKED_INT32_ATTR]
+        prompt_token_array.attach(request)
+        arr = request.__dict__[prompt_token_array.ATTR]
+        assert arr.tolist() == prompt
+        assert np.shares_memory(arr, np.frombuffer(stashed, dtype=np.int32))
+        assert block_hash_reuse.PREPACKED_INT32_ATTR not in request.__dict__
+    assert reusing.counts.reused_blocks > 0.6 * reusing.counts.blocks
+
+
+def test_an_id_outside_int32_hashes_as_upstream_and_keeps_no_int32_copy(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_PROMPT_TOKEN_ARRAY", "1")
+    upstream, reusing = _hashers()
+    prompt = [1000 + i for i in range(3 * BLOCK_SIZE)]
+    prompt[BLOCK_SIZE + 1] = 2**31
+    request = _request("big", prompt, reusing)
+    assert request.block_hashes == _request("big", prompt, upstream).block_hashes
+    assert block_hash_reuse.PREPACKED_INT32_ATTR not in request.__dict__
 
 
 def test_patch_installs_only_when_enabled(monkeypatch):
