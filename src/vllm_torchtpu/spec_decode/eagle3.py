@@ -40,7 +40,6 @@ from vllm_torchtpu.spec_decode.utils import (
     maybe_share_embeddings,
     maybe_share_lm_head,
     shard_draft_eh_proj,
-    vocab_parallel_argmax,
     with_device_vocab_start,
 )
 from vllm_torchtpu.utils import synchronize_tensors
@@ -744,9 +743,7 @@ class Eagle3Proposer:
                     vllm_config=fused_vllm_config,
                     # The variants trace different graphs: keep their compile
                     # caches apart.
-                    prefix=(
-                        f"{base_prefix}_s0" if include_step0_head else base_prefix
-                    ),
+                    prefix=(f"{base_prefix}_s0" if include_step0_head else base_prefix),
                     mtp=draft_model,
                     num_steps=K - 1,
                     dynamic_arg_dims=draft_dims,
@@ -1050,9 +1047,7 @@ class Eagle3Proposer:
                     ),
                 }
                 uncovered = [
-                    p
-                    for p in self._loop_bucket_sizes()
-                    if p not in warmed_loop_buckets
+                    p for p in self._loop_bucket_sizes() if p not in warmed_loop_buckets
                 ]
                 clamp_floor = max(uncovered) if uncovered else 0
             else:
@@ -2721,9 +2716,7 @@ class Eagle3Proposer:
                 )
                 for ci, chunk in enumerate(chunks):
                     chunk_saved_topk = (
-                        saved_topk_per_chunk[ci]
-                        if self._mtp_fused_indexshare
-                        else None
+                        saved_topk_per_chunk[ci] if self._mtp_fused_indexshare else None
                     )
                     if fused_include_step0:
                         assert loop_last_hidden is not None
@@ -2743,8 +2736,7 @@ class Eagle3Proposer:
                                 else None
                             ),
                             topk_already_installed=(
-                                self._mtp_fused_indexshare
-                                and chunk_saved_topk is None
+                                self._mtp_fused_indexshare and chunk_saved_topk is None
                             ),
                             step0_seq_lens=step0_seq_lens_per_chunk[ci],
                         )
@@ -2765,8 +2757,7 @@ class Eagle3Proposer:
                                 else None
                             ),
                             topk_already_installed=(
-                                self._mtp_fused_indexshare
-                                and chunk_saved_topk is None
+                                self._mtp_fused_indexshare and chunk_saved_topk is None
                             ),
                         )
                     if fused is not None:
@@ -2929,7 +2920,9 @@ class Eagle3Proposer:
         if (
             next_tokens_device is not None
             and chunk.draft_lengths is not None
-            and not (discard_set and any(start + i in discard_set for i in range(num_reqs)))
+            and not (
+                discard_set and any(start + i in discard_set for i in range(num_reqs))
+            )
             and chunk.input_ids.device.type == "tpu"
             and next_tokens_device.shape[0] == chunk.draft_lengths.shape[0]
             and chunk.attn_ctx.query_start_loc.shape[0]
@@ -3672,12 +3665,10 @@ class Eagle3Proposer:
                     p_set = sorted(
                         {self._loop_bucket(n) for n in range(lo_req, hi_req + 1)}
                     )
-                    t_set = sorted(
-                        t for t in runner.num_tokens_paddings if t >= lo_req
+                    t_set = sorted(t for t in runner.num_tokens_paddings if t >= lo_req)
+                    nt = torch.full((R, 1 + K), INVALID_TOKEN_ID, dtype=torch.int32).to(
+                        runner.device
                     )
-                    nt = torch.full(
-                        (R, 1 + K), INVALID_TOKEN_ID, dtype=torch.int32
-                    ).to(runner.device)
                     nt[:, 0] = 0
                     dl = torch.zeros(R, dtype=torch.int32).to(runner.device)
                     for knr in knr_vals:
@@ -3806,7 +3797,9 @@ class Eagle3Proposer:
                     p
                     for p in idx_sizes
                     if p <= num_tokens
-                    and not (two_pass_active and num_tokens >= min_tokens and num_tokens > p)
+                    and not (
+                        two_pass_active and num_tokens >= min_tokens and num_tokens > p
+                    )
                 ]
                 if not reachable_p:
                     continue
