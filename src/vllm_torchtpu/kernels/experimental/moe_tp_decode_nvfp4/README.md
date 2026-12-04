@@ -119,6 +119,7 @@ first.
 | `TPU_MOE_TP_DECODE_RS_PAIRS` | `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows reduce-scatter in two stages by chip pairs and all-gather by chip pairs. Each chip's sum is rounded to `bf16` once more than the flat sum, so the output is not bitwise equal to the flat all-reduce's. Needs mesh indices `2i` and `2i + 1` on one chip (checked at arming). |
 | `TPU_MOE_TP_DECODE_AR_FLAT_OPT` | `0` | The all-reduce's flat exchange sums each rank's own chunk where it lies, adding the other ranks' chunks as they arrive (a different `f32` summation order). |
 | `TPU_MOE_TP_DECODE_AR_HOP_OPT` | `0` | On 8 cores over 4 chips forming a 2x2 torus (detected at arming), the chip-paired and `TPU_MOE_TP_DECODE_AR_FLAT_OPT` exchanges send to the diagonal chip first and add the neighbour chips' data first (a different `f32` summation order). |
+| `TPU_MOE_TP_DECODE_AR_SMALL_FOLD` | `0` | A call with few valid rows (up to a third or a half of a 16-row tile) is folded in place into a third or a half of the columns and all-reduced that way (the folded exchange is flat: bitwise identical to the flat all-reduce). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
 ## Compact schedule

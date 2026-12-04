@@ -31,7 +31,8 @@ chip pairs as well (``all_reduce._exchange_rs_pairs``; one more bf16 rounding
 of each chip's sum), and the kernel name gains ``-rspairs_<rows>``.
 ``ar_flat_opt`` sums the flat exchange in place
 (``all_reduce._exchange_in_place``) and ``ar_hop_xor`` orders the copies by chip
-distance; names gain ``-flo`` / ``-hop<xor>``.
+distance; names gain ``-flo`` / ``-hop<xor>``. ``ar_small_fold`` adds the
+all-reduce's in-place third and half fold paths (``-sfold``).
 
 Compact schedule (``compact``; one expert per ring slot): with top-8 of 256
 experts a local expert holds about ``M / 32`` routed rows, so the dense
@@ -236,6 +237,7 @@ def kernel_name(
     rs_pair_rows: int = 0,
     flat_opt: bool = False,
     hop_xor: int = 0,
+    small_fold: bool = False,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -258,6 +260,8 @@ def kernel_name(
         name += "-flo"
     if hop_xor:
         name += f"-hop{hop_xor}"
+    if small_fold:
+        name += "-sfold"
     if fast:
         name += "-fast"
     if compact:
@@ -287,6 +291,7 @@ def can_use_moe_tp_decode_nvfp4(
     rs_pairs: int = 0,
     ar_flat_opt: bool = False,
     ar_hop_xor: int = 0,
+    ar_small_fold: bool = False,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
     (``compact``: its compact schedule, which needs one expert per ring
@@ -356,6 +361,7 @@ def can_use_moe_tp_decode_nvfp4(
             rs_pairs,
             flat_opt=ar_flat_opt,
             hop_xor=ar_hop_xor,
+            small_fold=ar_small_fold,
         )
     except ValueError:
         return False
@@ -1107,6 +1113,7 @@ def _kernel(
         "rs_pairs",
         "ar_flat_opt",
         "ar_hop_xor",
+        "ar_small_fold",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -1138,6 +1145,7 @@ def moe_tp_decode_nvfp4(
     rs_pairs: int = 0,
     ar_flat_opt: bool = False,
     ar_hop_xor: int = 0,
+    ar_small_fold: bool = False,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -1175,7 +1183,8 @@ def moe_tp_decode_nvfp4(
       rs_pairs: the all-reduce's trim and full paths that exchange at least
         this many rows reduce-scatter and all-gather by chip pairs (0: none);
         needs mesh indices 2i and 2i + 1 on one chip.
-      ar_flat_opt, ar_hop_xor: all_reduce.make_spec's flat_opt and hop_xor.
+      ar_flat_opt, ar_hop_xor, ar_small_fold: all_reduce.make_spec's flat_opt,
+        hop_xor and small_fold.
 
     Returns:
       bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
@@ -1205,6 +1214,7 @@ def moe_tp_decode_nvfp4(
         rs_pairs,
         flat_opt=ar_flat_opt,
         hop_xor=ar_hop_xor,
+        small_fold=ar_small_fold,
     )
     g = group_size(i, experts)
     if compact and (g != 1 or b13 > info.num_lanes):
@@ -1368,6 +1378,7 @@ def moe_tp_decode_nvfp4(
             ar_spec.rs_pair_rows,
             ar_spec.flat_opt,
             ar_spec.hop_xor,
+            ar_spec.small_fold,
         ),
     )(
         *metas,
