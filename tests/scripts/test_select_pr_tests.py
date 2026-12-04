@@ -41,6 +41,7 @@ _SCRIPTS_DIR = _REPO_ROOT / ".buildkite" / "scripts"
 
 with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
     sp: Any = importlib.import_module("select_pr_tests")
+    tpu_generations: Any = importlib.import_module("tpu_generations")
 
 _INTEGRATION_SCRIPT_RE = re.compile(
     r"(?:scripts/vllm/integration|examples/disagg)/[\w.\-]+"
@@ -74,6 +75,13 @@ def _runs_on_prs(step: dict[str, Any]) -> bool:
 def _commands(step: dict[str, Any]) -> str:
     cmds = step.get("commands", step.get("command", []))
     return " ".join([cmds] if isinstance(cmds, str) else cmds)
+
+
+def _dep_names(step: dict[str, Any]) -> set[str]:
+    """The step keys in `depends_on`, in any of its forms."""
+    deps = step.get("depends_on") or []
+    deps = [deps] if isinstance(deps, (str, dict)) else deps
+    return {d if isinstance(d, str) else d.get("step") for d in deps}
 
 
 class _TempRepo:
@@ -119,8 +127,6 @@ _EARLY_COMPONENT = """\
     paths:
       - src/pkg/early/
       - tests_early/
-    modules:
-      - pkg.early
     run_steps:
       - unit_tests_omni_pr
 """
@@ -149,6 +155,12 @@ class SelectPrTestsTest(unittest.TestCase):
                     "pytestmark = [pytest.mark.tpu_test, pytest.mark.multichip]\n"
                 ),
                 "tests/foo/helpers.py": "X = 1\n",
+                # A test module another test imports a helper from.
+                "tests/foo/test_base.py": "TOL = 1e-3\n\ndef test_x(): ...\n",
+                "tests/foo/test_user.py": (
+                    "from tests.foo.test_base import TOL\n"
+                    "@pytest.mark.multichip\ndef test_y(): ...\n"
+                ),
             }
         )
         self.addCleanup(self.repo.close)
@@ -169,6 +181,8 @@ class SelectPrTestsTest(unittest.TestCase):
             "a: [b, c]\n",  # flow list
             "a: {b: c}\n",  # flow mapping
             "a: &x b\n",  # anchor
+            "a:\n  - [b, c]\n",  # flow list as a list item
+            "a:\n  - &x b\n",  # anchor on a list item
             "a:\n",  # no value
             "a: b\na: c\n",  # duplicate key
             "a:\n  - b\n   - c\n",  # odd indentation
@@ -203,6 +217,7 @@ class SelectPrTestsTest(unittest.TestCase):
                 "run_a.sh:\n        - integration_a",
                 "run_a.sh:\n        - unit_tests_general_pr",
             ),
+            "unknown top-level key": _TEMP_CONFIG + "    cpu_onl:\n      - x\n",
         }
         for name, text in bad_cases.items():
             repo = _TempRepo(
@@ -219,6 +234,7 @@ class SelectPrTestsTest(unittest.TestCase):
             "bad phase": _LATE_COMPONENT.replace("phase2", "phase3"),
             "unknown run step": _LATE_COMPONENT.replace("integration_b", "nope"),
             "unknown key": _LATE_COMPONENT + "    owners:\n      - x\n",
+            "unchecked import fields": _LATE_COMPONENT + "    modules:\n      - x\n",
             "no paths": _LATE_COMPONENT.replace(
                 "paths:\n      - src/pkg/late/\n", "paths: []\n"
             ),
@@ -250,10 +266,12 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
         # Anything else needs the full build: shared source, test helpers,
-        # unmapped integration helpers, and the selector's own files.
+        # test modules other tests import from, unmapped integration helpers,
+        # and the selector's own files.
         for path in (
             "src/vllm_torchtpu/envs.py",
             "tests/foo/helpers.py",
+            "tests/foo/test_base.py",
             "tests/conftest.py",
             "examples/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",
@@ -282,6 +300,14 @@ class SelectPrTestsTest(unittest.TestCase):
         # CPU-only changes need no TPU step at all.
         sel = self._select(["mkdocs.yml", ".github/CODEOWNERS"])
         self.assertEqual(set(sel.skipped), self.config.selectable)
+
+        # No changed files (or only blank lines) runs every step.
+        for files in ([], ["", "  "]):
+            sel = self._select(files)
+            self.assertIsNone(sel.needed, files)
+            self.assertEqual(sel.skipped, (), files)
+            self.assertEqual(sel.would_skip, (), files)
+            self.assertEqual(sel.full_build_file, "(no changed files)", files)
 
     def test_modes(self) -> None:
         files = ["src/pkg/late/x.py"]
@@ -333,6 +359,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertTrue(all(len(r) <= 70 for r in enforced.skip_reasons().values()))
         full = self._select(["src/x.py"], "phase2")
         self.assertIn("`src/x.py` needs the full build", full.summary())
+        off = self._select(["src/pkg/late/x.py"], "off")
+        self.assertIn("is off", off.summary())
+        self.assertNotIn("would also skip", off.summary())
 
     def test_mark_skipped(self) -> None:
         steps: list[Any] = [
@@ -385,6 +414,16 @@ class SelectPrTestsTest(unittest.TestCase):
             ["git", "diff", "--name-only", "--no-renames", "origin/main...HEAD"],
         )
         self.assertEqual(result["needed"], [])
+        # An empty diff runs every step.
+        with mock.patch.object(
+            sp.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=""),
+        ):
+            result = json.loads(run(["--json", "--base", "origin/main"]))
+        self.assertIsNone(result["needed"])
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(result["full_build_file"], "(no changed files)")
         with (
             self.assertRaises(SystemExit),
             contextlib.redirect_stderr(io.StringIO()),
@@ -421,13 +460,17 @@ class SelectPrTestsTest(unittest.TestCase):
 
     def test_no_kept_step_depends_on_a_selectable_step(self) -> None:
         selectable = sp.load_config(_REPO_ROOT).selectable
+        # Other lanes name tests and integration steps by their stamped keys
+        # (v7x_..., tpu_generations.stamp_tpu_generation).
+        banned = selectable | {
+            gen.key_prefix + key
+            for gen in tpu_generations.TPU_GENERATIONS_BY_NAME.values()
+            for key in selectable
+        }
         for lane in ("build", "cpu", "tests", "integration", "verify"):
             for step in _pipeline_steps(lane):
-                deps = step.get("depends_on") or []
-                deps = [deps] if isinstance(deps, str) else deps
-                names = {d if isinstance(d, str) else d.get("step") for d in deps}
                 if step.get("key") not in selectable:
-                    self.assertFalse(names & selectable, step.get("key"))
+                    self.assertFalse(_dep_names(step) & banned, step.get("key"))
 
     def test_only_the_omni_test_step_uses_the_omni_image(self) -> None:
         users = {
@@ -436,7 +479,7 @@ class SelectPrTestsTest(unittest.TestCase):
             for s in _pipeline_steps(lane)
             if _runs_on_prs(s)
             and (
-                s.get("depends_on") == "build_docker_omni"
+                "build_docker_omni" in _dep_names(s)
                 or "-omni" in str(s.get("env", {}).get("DOCKER_IMAGE_SUFFIX", ""))
             )
         }
@@ -451,6 +494,22 @@ class SelectPrTestsTest(unittest.TestCase):
                     continue
                 for script in _INTEGRATION_SCRIPT_RE.findall(_commands(step)):
                     refs.setdefault(script, set()).add(step.get("key"))
+        # A listed script that another script calls (exec, source, bash) also
+        # runs in that script's steps; follow the calls until nothing changes.
+        changed = True
+        while changed:
+            changed = False
+            for caller, steps in list(refs.items()):
+                caller_path = _REPO_ROOT / caller
+                if not caller_path.is_file():
+                    continue
+                text = caller_path.read_text(encoding="utf-8")
+                for callee in config.integration_scripts:
+                    if callee == caller or pathlib.PurePath(callee).name not in text:
+                        continue
+                    if not steps <= refs.setdefault(callee, set()):
+                        refs[callee] |= steps
+                        changed = True
         for script, steps in config.integration_scripts.items():
             self.assertTrue((_REPO_ROOT / script).is_file(), script)
             self.assertEqual(refs.get(script), set(steps), script)

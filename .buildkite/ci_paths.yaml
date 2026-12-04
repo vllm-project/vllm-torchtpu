@@ -61,11 +61,13 @@ cpu_only:
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
 
-# Integration scripts run by exactly these steps. The scripts and manifests
-# they call are not listed, so a change to those runs the full build.
+# Integration scripts run by exactly these steps, including through another
+# listed script (the 2tp2dp script execs the p4d2 one). The scripts and
+# manifests they call are not listed, so a change to those runs the full build.
 integration_scripts:
   scripts/vllm/integration/run_qwen35_p4d2_disagg_correctness.sh:
     - integration_qwen35_pcp4_dp4_disagg_correctness
+    - integration_qwen35_pcp4_2tp2dp_disagg_correctness
   scripts/vllm/integration/run_qwen35_pcp4_2tp2dp_disagg_correctness.sh:
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
   scripts/vllm/integration/run_qwen35_pcp_tp_dcp_disagg_correctness.sh:
