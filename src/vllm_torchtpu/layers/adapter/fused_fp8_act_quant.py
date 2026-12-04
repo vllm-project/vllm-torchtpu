@@ -407,6 +407,131 @@ def _add_rmsnorm_ba_and_fp8_quant_jax(
     return res_out, xq, sc, ba
 
 
+def _add_rmsnorm_pure_bf16_jax(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    eps: float,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse residual add + FP32 RMSNorm -> (y_bf16, res_new) in 1 VMEM pass."""
+    num_rows, hidden = x.shape
+    # Double-buffered: x(2B) + res(2B) + y_out(2B) + res_out(2B) = 8B * 2 = 16B.
+    bm = _pick_bm(num_rows, hidden, 16)
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported shape {x.shape} for fused_add_rmsnorm_bf16."
+        )
+    inv_hidden = 1.0 / float(hidden)
+
+    def _kernel(x_ref, r_ref, w_ref, yo_ref, ro_ref):
+        res_new = (
+            x_ref[...].astype(jnp.float32) + r_ref[...].astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        ro_ref[...] = res_new
+        rf = res_new.astype(jnp.float32)
+        mean_sq = jnp.sum(rf * rf, axis=-1, keepdims=True) * inv_hidden
+        inv_rms = jax.lax.rsqrt(mean_sq + eps)
+        wf = w_ref[...].astype(jnp.float32)
+        if is_gemma:
+            wf = wf + 1.0
+        yo_ref[...] = (rf * inv_rms * wf[None, :]).astype(jnp.bfloat16)
+
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((hidden,), lambda i: (0,)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x, residual, weight)
+
+
+def _add_rmsnorm_ba_pure_bf16_jax(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    w_ba: jax.Array,
+    eps: float,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fuse residual add + RMSNorm + small BF16 in_proj_ba -> (y_bf16, res_new, ba)."""
+    num_rows, hidden = x.shape
+    out_dim = w_ba.shape[1]
+    if out_dim <= 0 or out_dim > _COL_ALIGN or w_ba.shape[0] != hidden:
+        raise ValueError(
+            f"Unsupported w_ba shape {w_ba.shape} for x shape {x.shape} in "
+            "fused_add_rmsnorm_ba_bf16."
+        )
+    # 16B/elem = 20.0 MiB at bm=256, H=5120; w_ba_pad [H, 128] adds 1.25 MiB
+    # (1x invariant) and double-buffered ba_ref [256, 128] adds 0.125 MiB.
+    bm = _pick_bm(num_rows, hidden, 16)
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported shape {x.shape} for fused_add_rmsnorm_ba_bf16."
+        )
+    w_ba_pad = (
+        jnp.pad(w_ba, ((0, 0), (0, _COL_ALIGN - out_dim)))
+        if out_dim < _COL_ALIGN
+        else w_ba
+    )
+    inv_hidden = 1.0 / float(hidden)
+
+    def _kernel(x_ref, r_ref, w_ref, wba_ref, yo_ref, ro_ref, ba_ref):
+        res_new = (
+            x_ref[...].astype(jnp.float32) + r_ref[...].astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        ro_ref[...] = res_new
+        rf = res_new.astype(jnp.float32)
+        mean_sq = jnp.sum(rf * rf, axis=-1, keepdims=True) * inv_hidden
+        inv_rms = jax.lax.rsqrt(mean_sq + eps)
+        wf = w_ref[...].astype(jnp.float32)
+        if is_gemma:
+            wf = wf + 1.0
+        y_bf = (rf * inv_rms * wf[None, :]).astype(jnp.bfloat16)
+        yo_ref[...] = y_bf
+        ba_ref[...] = jax.lax.dot_general(
+            y_bf,
+            wba_ref[...],
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+
+    y_out, res_out, ba_pad = pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_rows, _COL_ALIGN), jnp.bfloat16),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((hidden,), lambda i: (0,)),
+            pl.BlockSpec((hidden, _COL_ALIGN), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, _COL_ALIGN), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x, residual, weight, w_ba_pad)
+    ba = ba_pad[:, :out_dim] if out_dim < _COL_ALIGN else ba_pad
+    return y_out, res_out, ba
+
+
 def _rmsnorm_gated_fp8_quant_jax(
     x: jax.Array,
     z: jax.Array,
@@ -1007,6 +1132,8 @@ _sigmoid_gate_5d_contig_slice_op: Callable[..., Any] | None = None
 _gqa_qk_norm_rope_5d_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
 _concat_rows_inplace_op: Callable[..., Any] | None = None
+_add_rmsnorm_pure_bf16_op: Callable[..., Any] | None = None
+_add_rmsnorm_ba_pure_bf16_op: Callable[..., Any] | None = None
 
 
 def _get_silu_mul_op() -> Callable[..., Any]:
@@ -1550,6 +1677,70 @@ def _get_concat_rows_inplace_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _concat_rows_inplace_op = op
+        return op
+
+
+def _get_add_rmsnorm_pure_bf16_op() -> Callable[..., Any]:
+    global _add_rmsnorm_pure_bf16_op
+    if _add_rmsnorm_pure_bf16_op is not None:
+        return _add_rmsnorm_pure_bf16_op
+    with _op_lock:
+        if _add_rmsnorm_pure_bf16_op is not None:
+            return _add_rmsnorm_pure_bf16_op
+        op = pallas.jax_op(
+            "pallas::fused_add_rmsnorm_bf16",
+            _add_rmsnorm_pure_bf16_jax,
+        )
+
+        def _fake(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            is_gemma: bool,
+        ):
+            del residual, weight, eps, is_gemma
+            return (
+                torch.empty_like(x),
+                torch.empty_like(x),
+            )
+
+        op.register_fake(_fake)
+        _add_rmsnorm_pure_bf16_op = op
+        return op
+
+
+def _get_add_rmsnorm_ba_pure_bf16_op() -> Callable[..., Any]:
+    global _add_rmsnorm_ba_pure_bf16_op
+    if _add_rmsnorm_ba_pure_bf16_op is not None:
+        return _add_rmsnorm_ba_pure_bf16_op
+    with _op_lock:
+        if _add_rmsnorm_ba_pure_bf16_op is not None:
+            return _add_rmsnorm_ba_pure_bf16_op
+        op = pallas.jax_op(
+            "pallas::fused_add_rmsnorm_ba_bf16",
+            _add_rmsnorm_ba_pure_bf16_jax,
+        )
+
+        def _fake(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor,
+            w_ba: torch.Tensor,
+            eps: float,
+            is_gemma: bool,
+        ):
+            del residual, weight, eps, is_gemma
+            return (
+                torch.empty_like(x),
+                torch.empty_like(x),
+                torch.empty(
+                    (x.shape[0], w_ba.shape[1]), dtype=torch.bfloat16, device=x.device
+                ),
+            )
+
+        op.register_fake(_fake)
+        _add_rmsnorm_ba_pure_bf16_op = op
         return op
 
 
@@ -3483,9 +3674,61 @@ def _wrap_bf16_gdn_split_m(
     return split_out_slot, split_in_slot
 
 
+def _wrap_bf16_post_attention_layernorm(
+    layer: torch.nn.Module, min_rows: int
+) -> bool:
+    """Wrap post_attention_layernorm with 1-pass Pallas BF16 Add+RMSNorm.
+
+    Standalone input_layernorm is intentionally left unwrapped outside split-M
+    because XLA already fuses its rsqrt*w into qkvz/qkv/ba projections; inside
+    split-M Stage 4, optimization_barrier forces materialization so both norms
+    (plus K4a in_proj_ba on GDN layers) are fused directly.
+    """
+    if getattr(layer, "_tpu_fused_fp8_wrapped", False):
+        return False
+    if getattr(layer, "layer_type", None) not in ("linear_attention", "full_attention"):
+        return False
+    if not _is_eligible_bf16_mlp(getattr(layer, "mlp", None)):
+        return False
+    post_norm = getattr(layer, "post_attention_layernorm", None)
+    if post_norm is None or getattr(post_norm, "_tpu_bf16_addnorm_wrapped", False):
+        return False
+    ok_post, post_is_gemma = _is_eligible_norm(post_norm)
+    if not ok_post:
+        return False
+    post_norm_m = cast(Any, post_norm)
+    width = int(cast(torch.Tensor, post_norm_m.weight).shape[0])
+    if _pick_bm(_ROW_ALIGN, width, 16) == 0:
+        return False
+    post_eps = float(post_norm_m.variance_epsilon)
+    orig_forward = post_norm_m.forward
+    add_rmsnorm_op = _get_add_rmsnorm_pure_bf16_op()
+
+    def _fused_post_norm_forward(
+        x: torch.Tensor, residual: torch.Tensor | None = None
+    ):
+        if (
+            residual is not None
+            and _can_run_fused_rows(x, min_rows)
+            and residual.shape == x.shape
+            and residual.dtype == torch.bfloat16
+        ):
+            return add_rmsnorm_op(
+                x, residual, post_norm_m.weight.view(-1), post_eps, post_is_gemma
+            )
+        return orig_forward(x, residual) if residual is not None else orig_forward(x)
+
+    post_norm_m.forward = _fused_post_norm_forward
+    post_norm_m._tpu_bf16_addnorm_wrapped = True
+    return True
+
+
 def _patch_bf16_split_m_ar_overlap(
-    model: torch.nn.Module, min_rows: int
-) -> tuple[int, int]:
+    model: torch.nn.Module,
+    min_rows: int,
+    *,
+    fuse_input_norm: bool = False,
+) -> tuple[int, int, int]:
     """Wrap unquantized BF16 decoder stack for 2-wave split-M async SC AR overlap.
 
     Bit-exact (0 ULP) sibling of ``_patch_split_m_ar_overlap`` for BF16 linear
@@ -3518,22 +3761,22 @@ def _patch_bf16_split_m_ar_overlap(
             seen_ids.add(id(layers_attr))
             candidates.append((module, layers_attr))
     if len(candidates) != 1:
-        return 0, split_min_rows
+        return 0, split_min_rows, 0
 
     container, layers = candidates[0]
     if getattr(container, "use_sequence_parallel", False):
-        return 0, split_min_rows
+        return 0, split_min_rows, 0
     if getattr(container, "start_layer", 0) != 0 or getattr(
         container, "end_layer", len(layers)
     ) != len(layers):
-        return 0, split_min_rows
+        return 0, split_min_rows, 0
 
     layer_specs: list[dict[str, Any]] = []
     for lyr in layers:
         if getattr(lyr, "layer_scale", False) or getattr(
             lyr, "use_attn_reduce_scatter_for_moe", False
         ):
-            return 0, split_min_rows
+            return 0, split_min_rows, 0
         layer_type = getattr(lyr, "layer_type", None)
         attn = getattr(
             lyr,
@@ -3541,33 +3784,36 @@ def _patch_bf16_split_m_ar_overlap(
             None,
         )
         if attn is None or getattr(attn, "_tpu_fused_fp8_out_wrapped", False):
-            return 0, split_min_rows
+            return 0, split_min_rows, 0
         in_norm = getattr(lyr, "input_layernorm", None)
         post_norm = getattr(lyr, "post_attention_layernorm", None)
-        if not _is_eligible_norm(in_norm)[0] or not _is_eligible_norm(post_norm)[0]:
-            return 0, split_min_rows
+        ok_in, in_is_gemma = _is_eligible_norm(in_norm)
+        if not ok_in or not _is_eligible_norm(post_norm)[0]:
+            return 0, split_min_rows, 0
         in_width = int(cast(torch.Tensor, cast(Any, in_norm).weight).shape[0])
         mlp = cast(Any, getattr(lyr, "mlp", None))
         if mlp is None or not _is_eligible_bf16_mlp(mlp):
-            return 0, split_min_rows
+            return 0, split_min_rows, 0
         if _bf16_linear_dims(mlp.gate_up_proj)[0] != in_width:
-            return 0, split_min_rows
+            return 0, split_min_rows, 0
         down_proj = cast(Any, mlp.down_proj)
         if not (down_proj.reduce_results and down_proj.tp_size > 1):
-            return 0, split_min_rows
+            return 0, split_min_rows, 0
 
         gdn_geom: tuple[int, int, int] | None = None
         in_proj_ba_m: Any = None
+        ok_ba = False
+        ba_flipped = False
         if layer_type == "linear_attention":
             gdn_geom = _validate_bf16_gdn_split_m(attn)
             if gdn_geom is None:
-                return 0, split_min_rows
+                return 0, split_min_rows, 0
             qkvz = getattr(attn, "in_proj_qkvz", None)
             in_proj_ba = getattr(attn, "in_proj_ba", None)
             if not _is_eligible_bf16_linear(qkvz) or not _is_eligible_bf16_linear(
                 in_proj_ba
             ):
-                return 0, split_min_rows
+                return 0, split_min_rows, 0
             qkvz_in, qkvz_out = _bf16_linear_dims(qkvz)
             ba_in, _ = _bf16_linear_dims(in_proj_ba)
             local_nv, hvd, qkv_size = gdn_geom
@@ -3576,27 +3822,32 @@ def _patch_bf16_split_m_ar_overlap(
                 or qkvz_out != qkv_size + local_nv * hvd
                 or ba_in != in_width
             ):
-                return 0, split_min_rows
+                return 0, split_min_rows, 0
             in_proj_m = cast(Any, qkvz)
             in_proj_ba_m = cast(Any, in_proj_ba)
+            if fuse_input_norm and _pick_bm(_ROW_ALIGN, in_width, 16) > 0:
+                ok_ba, ba_flipped = _is_eligible_bf16_ba_linear(in_proj_ba, in_width)
         else:
             if getattr(attn, "_tpu_bf16_attn_wrapped", False):
                 if not getattr(attn, "_tpu_split_m_out_ready", False):
-                    return 0, split_min_rows
+                    return 0, split_min_rows, 0
             else:
                 if not _is_eligible_bf16_gqa_base(attn):
-                    return 0, split_min_rows
+                    return 0, split_min_rows, 0
                 o_proj_m = cast(Any, getattr(attn, "o_proj"))
                 if not (o_proj_m.reduce_results and o_proj_m.tp_size > 1):
-                    return 0, split_min_rows
+                    return 0, split_min_rows, 0
             qkv = getattr(attn, "qkv_proj", None)
             if (
                 not _is_eligible_bf16_linear(qkv)
                 or _bf16_linear_dims(qkv)[0] != in_width
             ):
-                return 0, split_min_rows
+                return 0, split_min_rows, 0
             in_proj_m = cast(Any, qkv)
 
+        in_use_linear = bool(getattr(in_proj_m, KEEP_VLLM_LAYOUT_ATTR, False)) or not (
+            bool(getattr(in_proj_m, WEIGHT_FLIPPED_ATTR, False))
+        )
         layer_specs.append(
             {
                 "layer": cast(Any, lyr),
@@ -3604,6 +3855,14 @@ def _patch_bf16_split_m_ar_overlap(
                 "attn": attn,
                 "gdn_geom": gdn_geom,
                 "in_norm": cast(Any, in_norm),
+                "in_eps": float(cast(Any, in_norm).variance_epsilon),
+                "in_is_gemma": in_is_gemma,
+                "in_fuse": bool(
+                    fuse_input_norm and _pick_bm(_ROW_ALIGN, in_width, 16) > 0
+                ),
+                "in_use_linear": in_use_linear,
+                "ok_ba": ok_ba,
+                "ba_flipped": ba_flipped,
                 "post_norm": cast(Any, post_norm),
                 "mlp": mlp,
                 "gate_up_proj": cast(Any, mlp.gate_up_proj),
@@ -3633,9 +3892,20 @@ def _patch_bf16_split_m_ar_overlap(
         spec["out_slot"] = out_slot
         spec["in_slot"] = in_slot
 
+    add_rmsnorm_pure_op = (
+        _get_add_rmsnorm_pure_bf16_op()
+        if any(s["in_fuse"] for s in layer_specs)
+        else None
+    )
+    add_rmsnorm_ba_pure_op = (
+        _get_add_rmsnorm_ba_pure_bf16_op()
+        if any(s["ok_ba"] for s in layer_specs)
+        else None
+    )
     barrier_pair_op = optimization_barrier_pair_op()
     concat_rows_op = _get_concat_rows_inplace_op()
     n_layers = len(layer_specs)
+    ba_fused_count = sum(1 for i, s in enumerate(layer_specs) if i > 0 and s["ok_ba"])
     carry: list[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
     ] = [None]
@@ -3654,6 +3924,12 @@ def _patch_bf16_split_m_ar_overlap(
             _out_slot: list[Any] = spec["out_slot"],
             _in_slot: list[Any] = spec["in_slot"],
             _in_norm_m: Any = spec["in_norm"],
+            _in_eps: float = spec["in_eps"],
+            _in_is_gemma: bool = spec["in_is_gemma"],
+            _in_fuse: bool = spec["in_fuse"],
+            _in_use_linear: bool = spec["in_use_linear"],
+            _ok_ba: bool = spec["ok_ba"],
+            _ba_flipped: bool = spec["ba_flipped"],
             _post_norm_m: Any = spec["post_norm"],
             _mlp: Any = spec["mlp"],
             _gate_up_proj: Any = spec["gate_up_proj"],
@@ -3805,25 +4081,90 @@ def _patch_bf16_split_m_ar_overlap(
                     )
 
                 # Stage 4: consume m0, fence (h0_norm, d1), overlap AR #4 with proj(h0).
-                h0_norm, res_h0 = _in_norm_m(m0, res_h0)
-                h0_norm, d1 = barrier_pair_op(h0_norm, d1)
-                m1 = tensor_model_parallel_all_reduce(d1)
-                if _layer_type == "linear_attention":
-                    p0, _ = _in_proj_m(h0_norm)
-                    ba0, _ = _in_proj_ba_m(h0_norm)
-                    h1_norm, res_h1 = _in_norm_m(m1, res_h1)
-                    p1, _ = _in_proj_m(h1_norm)
-                    ba1, _ = _in_proj_ba_m(h1_norm)
+                if (
+                    _layer_type == "linear_attention"
+                    and _ok_ba
+                    and add_rmsnorm_ba_pure_op is not None
+                ):
+                    # Preserve canonical FX placeholder lift order:
+                    # (input_layernorm.weight, in_proj_qkvz.weight, in_proj_ba.weight).
+                    in_w = _in_norm_m.weight.view(-1)
+                    w_in = _in_proj_m.weight.view(_in_proj_m.weight.shape)
+                    w_ba = (
+                        _in_proj_ba_m.weight
+                        if _ba_flipped
+                        else _in_proj_ba_m.weight.transpose(0, 1)
+                    )
+                    h0_norm, res_h0, ba0 = add_rmsnorm_ba_pure_op(
+                        m0, res_h0, in_w, w_ba, _in_eps, _in_is_gemma
+                    )
+                    h0_norm, d1 = barrier_pair_op(h0_norm, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    p0 = (
+                        F.linear(h0_norm, w_in)
+                        if _in_use_linear
+                        else torch.matmul(h0_norm, w_in)
+                    )
+                    h1_norm, res_h1, ba1 = add_rmsnorm_ba_pure_op(
+                        m1, res_h1, in_w, w_ba, _in_eps, _in_is_gemma
+                    )
+                    p1 = (
+                        F.linear(h1_norm, w_in)
+                        if _in_use_linear
+                        else torch.matmul(h1_norm, w_in)
+                    )
                     _in_slot[0] = (
                         res_h0,
                         concat_rows_op(p0, p1),
                         concat_rows_op(ba0, ba1),
                     )
+                elif _in_fuse and add_rmsnorm_pure_op is not None:
+                    in_w = _in_norm_m.weight.view(-1)
+                    h0_norm, res_h0 = add_rmsnorm_pure_op(
+                        m0, res_h0, in_w, _in_eps, _in_is_gemma
+                    )
+                    h0_norm, d1 = barrier_pair_op(h0_norm, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    if _layer_type == "linear_attention":
+                        p0, _ = _in_proj_m(h0_norm)
+                        ba0, _ = _in_proj_ba_m(h0_norm)
+                        h1_norm, res_h1 = add_rmsnorm_pure_op(
+                            m1, res_h1, in_w, _in_eps, _in_is_gemma
+                        )
+                        p1, _ = _in_proj_m(h1_norm)
+                        ba1, _ = _in_proj_ba_m(h1_norm)
+                        _in_slot[0] = (
+                            res_h0,
+                            concat_rows_op(p0, p1),
+                            concat_rows_op(ba0, ba1),
+                        )
+                    else:
+                        p0, _ = _in_proj_m(h0_norm)
+                        h1_norm, res_h1 = add_rmsnorm_pure_op(
+                            m1, res_h1, in_w, _in_eps, _in_is_gemma
+                        )
+                        p1, _ = _in_proj_m(h1_norm)
+                        _in_slot[0] = (res_h0, concat_rows_op(p0, p1))
                 else:
-                    p0, _ = _in_proj_m(h0_norm)
-                    h1_norm, res_h1 = _in_norm_m(m1, res_h1)
-                    p1, _ = _in_proj_m(h1_norm)
-                    _in_slot[0] = (res_h0, concat_rows_op(p0, p1))
+                    h0_norm, res_h0 = _in_norm_m(m0, res_h0)
+                    h0_norm, d1 = barrier_pair_op(h0_norm, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    if _layer_type == "linear_attention":
+                        p0, _ = _in_proj_m(h0_norm)
+                        ba0, _ = _in_proj_ba_m(h0_norm)
+                        h1_norm, res_h1 = _in_norm_m(m1, res_h1)
+                        p1, _ = _in_proj_m(h1_norm)
+                        ba1, _ = _in_proj_ba_m(h1_norm)
+                        _in_slot[0] = (
+                            res_h0,
+                            concat_rows_op(p0, p1),
+                            concat_rows_op(ba0, ba1),
+                        )
+                    else:
+                        p0, _ = _in_proj_m(h0_norm)
+                        h1_norm, res_h1 = _in_norm_m(m1, res_h1)
+                        p1, _ = _in_proj_m(h1_norm)
+                        _in_slot[0] = (res_h0, concat_rows_op(p0, p1))
 
                 return _run_attn_and_mlp(res_h0, res_h0, res_h1, None, positions)
 
@@ -3832,7 +4173,7 @@ def _patch_bf16_split_m_ar_overlap(
         layer_m.forward = _make_forward()
         layer_m._tpu_split_m_ar_wrapped = True
 
-    return n_layers, split_min_rows
+    return n_layers, split_min_rows, ba_fused_count
 
 
 def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
@@ -3840,7 +4181,13 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     mode = get_fused_fp8_mlp_mode()
     want_gqa_pre = bool(envs.TPU_GQA_FUSED_PRE_ATTN)
     want_split_m = bool(envs.TPU_PREFILL_SPLIT_M_AR_OVERLAP)
-    if mode == "off" and not want_gqa_pre and not want_split_m:
+    want_bf16_addnorm = bool(envs.TPU_BF16_FUSED_ADD_RMSNORM)
+    if (
+        mode == "off"
+        and not want_gqa_pre
+        and not want_split_m
+        and not want_bf16_addnorm
+    ):
         return 0
     # Draft heads (MTP / Eagle) are not re-traced per bucket group by
     # shape_variants (_precompile_backbone only), so branching on token count
@@ -3914,11 +4261,22 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             ):
                 bf16_gqa_pre_patched += 1
 
+    bf16_post_norm_patched = 0
+    if want_bf16_addnorm:
+        for module in model.modules():
+            if _wrap_bf16_post_attention_layernorm(module, min_rows=min_rows):
+                bf16_post_norm_patched += 1
+
     bf16_split_m_patched = 0
     bf16_split_m_min_rows = 0
+    bf16_split_m_ba_patched = 0
     if want_split_m and split_m_patched == 0:
-        bf16_split_m_patched, bf16_split_m_min_rows = _patch_bf16_split_m_ar_overlap(
-            model, min_rows=min_rows
+        (
+            bf16_split_m_patched,
+            bf16_split_m_min_rows,
+            bf16_split_m_ba_patched,
+        ) = _patch_bf16_split_m_ar_overlap(
+            model, min_rows=min_rows, fuse_input_norm=want_bf16_addnorm
         )
 
     total = patched_layers + patched_silu_only + gdn_out_patched + gqa_out_patched
@@ -3945,16 +4303,23 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             split_m_min_rows,
             int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT),
         )
-    if bf16_gqa_pre_patched > 0 or bf16_split_m_patched > 0:
+    if (
+        bf16_gqa_pre_patched > 0
+        or bf16_post_norm_patched > 0
+        or bf16_split_m_patched > 0
+    ):
         logger.info(
-            "BF16 prefill opts: patched gqa_pre=%d (M >= %d, M %% %d == 0), "
-            "split_m_ar_overlap=%d (split_min_rows=%d, split_first_pct=%d).",
+            "BF16 prefill opts: patched gqa_pre=%d, post_norm=%d "
+            "(M >= %d, M %% %d == 0), split_m_ar_overlap=%d "
+            "(split_min_rows=%d, split_first_pct=%d, split_in_ba=%d).",
             bf16_gqa_pre_patched,
+            bf16_post_norm_patched,
             min_rows,
             _ROW_ALIGN,
             bf16_split_m_patched,
             bf16_split_m_min_rows,
             int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT),
+            bf16_split_m_ba_patched,
         )
-        total += bf16_gqa_pre_patched + bf16_split_m_patched
+        total += bf16_gqa_pre_patched + bf16_post_norm_patched + bf16_split_m_patched
     return total

@@ -1071,3 +1071,86 @@ def test_bf16_split_m_ar_overlap_parity_aux_and_guards(monkeypatch):
     fp8_root = torch.nn.Module()
     fp8_root.mlp = _fake_mlp()
     assert mod.patch_fused_fp8_mlp(fp8_root) == 0
+
+
+def test_bf16_fused_add_rmsnorm_and_k4a_ba_parity(monkeypatch):
+    norm_calls = []
+    ba_calls = []
+
+    def _fake_addnorm(x, residual, weight, eps, is_gemma):
+        norm_calls.append((tuple(x.shape), bool(is_gemma)))
+        rn = (x.float() + residual.float()).to(x.dtype)
+        xf = rn.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        wf = weight.float() + 1.0 if is_gemma else weight.float()
+        return (xf * inv * wf).to(x.dtype), rn
+
+    def _fake_addnorm_ba(x, residual, weight, w_ba, eps, is_gemma):
+        ba_calls.append((tuple(x.shape), tuple(w_ba.shape), bool(is_gemma)))
+        y, rn = _fake_addnorm(x, residual, weight, eps, is_gemma)
+        ba = torch.matmul(y, w_ba)
+        return y, rn, ba
+
+    monkeypatch.setattr(mod, "tensor_model_parallel_all_reduce", lambda x: x * 0.5)
+    monkeypatch.setattr(mod, "optimization_barrier_pair_op", lambda: (lambda a, b: (a, b)))
+    monkeypatch.setattr(
+        mod, "_get_concat_rows_inplace_op", lambda: (lambda a, b: torch.cat([a, b], dim=0))
+    )
+    monkeypatch.setattr(mod, "_get_add_rmsnorm_pure_bf16_op", lambda: _fake_addnorm)
+    monkeypatch.setattr(mod, "_get_add_rmsnorm_ba_pure_bf16_op", lambda: _fake_addnorm_ba)
+
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "off")
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_MIN_ROWS", "256")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_FIRST_PCT", "50")
+    monkeypatch.setenv("TPU_BF16_FUSED_ADD_RMSNORM", "1")
+
+    gen = torch.Generator().manual_seed(77)
+    x512 = torch.randn((512, 256), generator=gen).to(torch.bfloat16)
+    pos512 = torch.arange(512)
+    ref = _make_bf16_stack()
+    ref_h, ref_res, _ = _run_stack(ref, x512, pos512)
+
+    cand = _make_bf16_stack()
+    # 3 post_norm wraps + 3 split-M layers = 6; idempotent on 2nd call
+    assert mod.patch_fused_fp8_mlp(cand) == 6
+    assert mod.patch_fused_fp8_mlp(cand) == 0
+    # Standalone input_layernorm stays unwrapped outside split-M
+    assert not getattr(cand.layers[0].input_layernorm, "_tpu_bf16_addnorm_wrapped", False)
+    assert getattr(cand.layers[0].post_attention_layernorm, "_tpu_bf16_addnorm_wrapped", False)
+
+    # M=512 split-M: 0-ULP parity; layer 1 (GQA) uses addnorm x2, layer 2 (GDN) uses K4a addnorm_ba x2
+    got_h, got_res, _ = _run_stack(cand, x512, pos512)
+    assert torch.equal(got_h, ref_h)
+    assert torch.equal(got_res, ref_res)
+    assert len(ba_calls) == 2
+    assert all(c == ((256, 256), (256, 4), True) for c in ba_calls)
+    # 3 layers x 2 post_norm waves + 1 GQA x 2 input_norm waves + 2 nested inside _fake_addnorm_ba = 10
+    assert len(norm_calls) == 10
+
+    # Non-split M=128: post_norm runs fused (3 calls), input_norm stays native (0 K4a calls)
+    norm_calls.clear()
+    ba_calls.clear()
+    x128 = x512[:128]
+    rh128, rr128, _ = _run_stack(ref, x128, torch.arange(128))
+    gh128, gr128, _ = _run_stack(cand, x128, torch.arange(128))
+    assert torch.equal(gh128, rh128)
+    assert torch.equal(gr128, rr128)
+    assert len(norm_calls) == 3
+    assert len(ba_calls) == 0
+
+    # Small M=64 < min_rows: 0 fused calls, falls back cleanly
+    norm_calls.clear()
+    x64 = x512[:64]
+    rh64, rr64, _ = _run_stack(ref, x64, torch.arange(64))
+    gh64, gr64, _ = _run_stack(cand, x64, torch.arange(64))
+    assert torch.equal(gh64, rh64)
+    assert torch.equal(gr64, rr64)
+    assert len(norm_calls) == 0
+
+    # Default OFF leaves stack untouched
+    monkeypatch.setenv("TPU_BF16_FUSED_ADD_RMSNORM", "0")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "0")
+    off_m = _make_bf16_stack()
+    assert mod.patch_fused_fp8_mlp(off_m) == 0

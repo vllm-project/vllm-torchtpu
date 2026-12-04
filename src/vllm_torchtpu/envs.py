@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_SPLIT_M_FIRST_PCT: int = 50
     TPU_FP32_PREPROMOTE_NORM_CONV_WEIGHTS: bool = False
     TPU_GQA_FUSED_PRE_ATTN: bool = False
+    TPU_BF16_FUSED_ADD_RMSNORM: bool = False
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -695,6 +696,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gate reads in fused_sigmoid_gate_fp8_quant_5d (zero dead Q bytes read).
     # Requires TPU_FUSED_FP8_MLP=outproj or full.
     "TPU_GQA_FUSED_PRE_ATTN": env_bool("TPU_GQA_FUSED_PRE_ATTN", default=False),
+    # Opt in to 1-pass Pallas BF16 Add+RMSNorm (post-attention norm for
+    # M >= TPU_FUSED_FP8_MLP_MIN_ROWS, and split-M Stage-4 input norm plus
+    # fused K4a in_proj_ba on GDN layers when TPU_PREFILL_SPLIT_M_AR_OVERLAP=1).
+    "TPU_BF16_FUSED_ADD_RMSNORM": env_bool(
+        "TPU_BF16_FUSED_ADD_RMSNORM", default=False
+    ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
