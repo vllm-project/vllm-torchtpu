@@ -135,7 +135,9 @@ def _vllm_config_for_checks(
             multimodal_config=None,
             max_model_len=max_model_len,
             is_hybrid=True,
+            quantization=None,
         ),
+        additional_config={},
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
