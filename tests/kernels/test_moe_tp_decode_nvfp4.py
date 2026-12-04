@@ -597,6 +597,26 @@ def test_refuses_misaligned_w2_n_chunk(monkeypatch):
     )
 
 
+def test_all_reduce_chip_pairs_and_pieces(monkeypatch):
+    """ag_pairs / exchange_pieces reach the all-reduce spec and the kernel
+    name; a setting the all-reduce refuses refuses the call."""
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    shapes = _shapes(32, GLM52_TP8)
+    assert kernel.can_use_moe_tp_decode_nvfp4(
+        *shapes, topk=8, n_ranks=N_RANKS, ag_pairs=32, exchange_pieces=16
+    )
+    name = kernel.kernel_name(
+        256, 32, 6144, 256, 256, N_RANKS, fast=True, pair_rows=32, piece_rows=16
+    )
+    assert name.endswith("-sm-pairs_32-pieces_16-fast")
+    # 6144 / 2 = 24 lane groups per chunk: more than the 2 ranks the piece
+    # exchange can interleave.
+    assert kernel.can_use_moe_tp_decode_nvfp4(*shapes, topk=8, n_ranks=2)
+    assert not kernel.can_use_moe_tp_decode_nvfp4(
+        *shapes, topk=8, n_ranks=2, exchange_pieces=16
+    )
+
+
 def test_default_vmem_headroom_and_kernel_name(monkeypatch):
     info = _tpu7x()
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
@@ -696,6 +716,8 @@ def test_kept_levers_tpu7x_lowering(monkeypatch):
         ):
             hlo = lower_case(cfg, 16, **kw)
             assert "tpu_custom_call" in hlo
+        hlo = lower_case(cfg, 32, fast=True, ag_pairs=32, exchange_pieces=16)
+        assert "-pairs_32-pieces_16-fast" in hlo
 
 
 def test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants(monkeypatch):
@@ -4128,6 +4150,101 @@ def test_selftest_covers_only_untested_buckets(monkeypatch):
     nvfp4_runner2 = h.make_runner("model.layers.1.mlp", "nvfp4")
     h.arm_in_runner_order(h.Model(nvfp4_runner2))
     assert len(tested) == 1
+
+
+def test_arm_runs_the_chip_pair_and_piece_settings(monkeypatch):
+    """TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES reach the NVFP4 op's
+    statics, the chip-pair check and the arm-time all-reduce self-test."""
+    h = _build_precedence_harness(monkeypatch)
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+        "TPU_MOE_TP_DECODE_AG_PAIRS": "16",
+        "TPU_MOE_TP_DECODE_EXCHANGE_PIECES": "32",
+    }.items():
+        monkeypatch.setenv(k, v)
+    devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
+    mesh = SimpleNamespace(size=N_RANKS, axis_names=("d",), devices=devices)
+    monkeypatch.setattr(
+        h.pm.fp8_decode, "_topology", lambda: SimpleNamespace(mesh=mesh, mesh_index=0)
+    )
+    places = [((d // 2, 0, 0), d % 2) for d in range(N_RANKS)]
+    monkeypatch.setattr(h.pm.fp8_decode, "_chip_places", lambda _topo: places)
+    checked: list[Any] = []
+    monkeypatch.setattr(h.pm.fp8_decode.all_reduce, "check_chip_pairs", checked.append)
+    settings: list[tuple] = []
+    monkeypatch.setattr(
+        h.pm.fp8_decode,
+        "_selftest",
+        lambda _topo, _buckets, _dev, *rest: settings.append(rest) or [],
+    )
+    can_use = h.pm.adapter.kernel.can_use_moe_tp_decode_nvfp4
+    admitted: set[tuple[int, int]] = set()
+
+    def spy_can_use(*a, **k):
+        admitted.add((k["ag_pairs"], k["exchange_pieces"]))
+        return can_use(*a, **k)
+
+    monkeypatch.setattr(h.pm.adapter.kernel, "can_use_moe_tp_decode_nvfp4", spy_can_use)
+
+    h.arm_in_runner_order(h.Model(h.make_runner("model.layers.0.mlp", "nvfp4")))
+    assert admitted == {(16, 32)}
+    assert checked == [places]
+    assert settings == [(16, 32)]
+    statics = h.nvfp4_statics[-1]
+    assert (statics.ag_pairs, statics.exchange_pieces) == (16, 32)
+
+
+def test_op_body_passes_the_chip_pair_and_piece_settings(monkeypatch):
+    """The op's statics carry TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES
+    into the trace-time admission and into the kernel call."""
+    pm = _load_precedence_modules(monkeypatch)
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    seen: list[tuple[str, int, int]] = []
+
+    def can_use(*_a, **k):
+        seen.append(("can_use", k["ag_pairs"], k["exchange_pieces"]))
+        return True
+
+    def decode(x_in, *_a, **k):
+        seen.append(("kernel", k["ag_pairs"], k["exchange_pieces"]))
+        return jnp.zeros_like(x_in)
+
+    monkeypatch.setattr(pm.adapter.kernel, "can_use_moe_tp_decode_nvfp4", can_use)
+    monkeypatch.setattr(pm.adapter.kernel, "moe_tp_decode_nvfp4", decode)
+    body = pm.adapter._op_body(
+        pm.adapter._OpStatics(
+            topk=4,
+            routed_scale=ROUTED_SCALE,
+            activation="silu",
+            use_sparse_core=False,
+            onehot_threshold=0,
+            ag_pairs=16,
+            exchange_pieces=32,
+        ),
+        n_ranks=N_RANKS,
+        axis="d",
+    )
+    ops = (
+        jnp.zeros((32, 2048), BF16),
+        jnp.zeros((32, 16), F32),
+        jnp.zeros((16,), F32),
+        jnp.zeros((128,), jnp.bool_),
+        jnp.zeros((16, 2048, 512), FP4),
+        jnp.zeros((16, 256, 2048), FP4),
+        jnp.ones((16, 4, 1, 512), F32),
+        jnp.ones((16, 1, 1, 2048), F32),
+        jnp.zeros((2048, 256), FP8),
+        jnp.ones((256,), F32),
+        jnp.zeros((128, 2048), FP8),
+        jnp.ones((2048,), F32),
+        jnp.zeros((1, 1), jnp.int32),
+        jnp.zeros((1, 1), jnp.int32),
+    )
+    jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
+    assert set(seen) == {("can_use", 16, 32), ("kernel", 16, 32)}
 
 
 def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypatch):

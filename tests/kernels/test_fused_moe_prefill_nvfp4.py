@@ -2697,7 +2697,8 @@ def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
     )
     # moe_tp_decode imports small_all_reduce_op for the chip-pair check and the
     # rotated collectives (TPU_MOE_TP_DECODE_AG_PAIRS,
-    # TPU_MOE_PREFILL_ROTATED_COLLECTIVES); the NVFP4 adapter arms neither.
+    # TPU_MOE_PREFILL_ROTATED_COLLECTIVES); the NVFP4 adapter needs the check
+    # only with TPU_MOE_TP_DECODE_AG_PAIRS, which this test leaves unset.
     small_all_reduce_stub = _put_mod("vllm_torchtpu.layers.adapter.small_all_reduce_op")
     monkeypatch.setattr(
         sys.modules["vllm_torchtpu.layers.adapter"],

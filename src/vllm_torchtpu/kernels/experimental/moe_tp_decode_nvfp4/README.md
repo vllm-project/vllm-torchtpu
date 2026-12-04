@@ -108,6 +108,7 @@ first.
 | `TPU_MOE_SKIP_PADDED_TOKENS` | `0` | Required (`=1`) so `token_padding` provides the valid-token mask consumed as `n_valid`. |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `512` (when kernel flag is `1`) | Target K-block size; clamped per matrix to `min(block, K_matrix)` when the fused EP W4A8 kernel is not used. For FP8 checkpoints requantized to FP4, on admitted layers a `K_matrix` narrower than the block is one block when the block is a multiple of it and it is a multiple of `128` (w2 is padded to a multiple of `128` first); refused layers are packed for GMM, where narrower widths raise at load. |
 | `TPU_MOE_TP_DECODE_FAST` | `1` | Uses packed-key top-k routing, vector active-expert compaction, and peeled 4-slot ring scheduling (bitwise identical to `0`). |
+| `TPU_MOE_TP_DECODE_AG_PAIRS` / `TPU_MOE_TP_DECODE_EXCHANGE_PIECES` | `0` / `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows all-gather by chip pairs / exchange in lane-group pieces, as in `moe_tp_decode` (bitwise identical; kernel names gain `-pairs_<rows>` / `-pieces_<rows>`). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
