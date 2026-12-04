@@ -3860,8 +3860,19 @@ class TPURaidenConnectorWorker:
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
+            peer_package_versions,
         )
 
+        package_version = peer_package_versions(
+            tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS
+        )
+        if package_version is not None:
+            logger.warning(
+                "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS=%r: the GLM layout "
+                "fingerprint reports these torch_tpu / libtpu versions instead "
+                "of the installed ones; the page geometry is still compared.",
+                tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS,
+            )
         # Pipeline stage may hold no indexer layer, so under per-layer tags the
         # measured indexer class stays out of the fingerprint on both sides; a
         # SEQ_ALONG_LANE indexer is then declared instead, so a packed-row peer
@@ -3872,15 +3883,24 @@ class TPURaidenConnectorWorker:
         stage_tags: dict[str, Any] = {}
         if pool_tag_layers is not None:
             stage_tags["pool_tag_layers"] = pool_tag_layers
-        return measured_glm_layout_fingerprint(
+        fingerprint, payload = measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
+            package_version=package_version,
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
             mla_rope_half_split=rope_half_split[0],
             indexer_rope_half_split=rope_half_split[1],
             **stage_tags,
         )
+        if package_version is not None:
+            # A mismatch reply carries no payloads; log ours to compare.
+            logger.info(
+                "GLM layout fingerprint %s payload: %s",
+                fingerprint,
+                json.dumps(payload, sort_keys=True),
+            )
+        return fingerprint, payload
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""

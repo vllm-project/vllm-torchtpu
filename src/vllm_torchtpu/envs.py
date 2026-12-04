@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_TAGS_PER_LAYER: bool = False
     TPU_RAIDEN_POOL_TAGS_PER_STAGE: bool = False
     TPU_RAIDEN_PRODUCER_STAGE_LAYERS: str = ""
+    TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS: str = ""
     TPU_RAIDEN_MAX_TRANSFER_TOKENS: int | None = None
     TPU_RAIDEN_RESHARD_IMPL: str = "controller"
     TPU_RAIDEN_ADVERTISE_HOST: str = ""
@@ -1442,6 +1443,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # from its own layer split and refuses a different value here.
     "TPU_RAIDEN_PRODUCER_STAGE_LAYERS": env_str("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", ""),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
+    # Stand-in torch_tpu / libtpu versions for the GLM layout fingerprint, as
+    # "torch_tpu=<version>;libtpu=<version>", for pairing peers that run
+    # different wheels. Give the peer's exact strings: torch_tpu's full local
+    # version (e.g. 0.1.1+release.2026.9.22.20261003154636) and the libtpu
+    # value its fingerprint uses (the pip version on trees without
+    # libtpu_key). Only those two entries change; the measured page geometry
+    # is still compared. Empty: the installed versions.
+    "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS": env_str(
+        "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", ""
+    ),
     # GLM Stage-3 from a TP/DCP producer to a TP/DCP decode with the same TP =
     # DCP size, interleave and block size: each producer rank ships its whole
     # pages to the decode rank with the same index. Both peers must set it.

@@ -733,6 +733,12 @@ def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
             per_layer_tags,
             create=True,
         ),
+        # No stand-in wheel versions: the installed ones are hashed.
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS",
+            "",
+            create=True,
+        ),
         patch.object(
             rlf, "measured_glm_layout_fingerprint", return_value=("fp", {})
         ) as measured,
@@ -743,6 +749,7 @@ def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
     measured.assert_called_once_with(
         "manifest",
         page_tokens=PAGE,
+        package_version=None,
         hash_indexer=not per_layer_tags,
         indexer_seq_along_lane=sal,
         # No rope order passed: the interleaved order, which declares nothing.
