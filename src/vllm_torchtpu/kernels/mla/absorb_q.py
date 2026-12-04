@@ -37,6 +37,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.mla.q_rope import rope_q_rows
+
 # Tokens per grid step, measured fastest at 64 heads x 512; 256 does not fit
 # VMEM beside W_UK.
 MAX_BLOCK_TOKENS = 128
@@ -321,6 +323,7 @@ def _fused_qb_vmem_bytes(
     rank: int,
     *,
     flat_out: bool = False,
+    rope: bool = False,
 ) -> int:
     """Estimated double-buffered + live VMEM bytes for one `fused_qb_absorb` block."""
     grp = _FUSED_QB_HEAD_GROUP
@@ -339,6 +342,7 @@ def _fused_qb_vmem_bytes(
         + out_mult * grp * rank * 2  # double-buffered o_ref (+ stacked out_g if 3D)
         + out_mult * grp * pe_lanes * 2  # double-buffered pe_ref (+ stacked pe_g if 3D)
         + (rank * 2 if flat_out else 0)  # single-head dot product temporary
+        + (2 * 2 * 128 * 4 if rope else 0)  # double-buffered rope (C, S) rows
     )
     return fixed + block_t * per_tok
 
@@ -352,6 +356,7 @@ def _fused_qb_block_t(
     vmem_limit: int,
     *,
     flat_out: bool = False,
+    rope: bool = False,
 ) -> int:
     """Block token height for `fused_qb_absorb`: 512 (flat 2D), 256, or 128 when
     evenly divisible and VMEM fits, else `tokens` directly for smaller buckets."""
@@ -359,14 +364,18 @@ def _fused_qb_block_t(
         flat_out
         and tokens >= 512
         and tokens % 512 == 0
-        and _fused_qb_vmem_bytes(512, k_dim, head_dim, nope, rank, flat_out=True)
+        and _fused_qb_vmem_bytes(
+            512, k_dim, head_dim, nope, rank, flat_out=True, rope=rope
+        )
         <= vmem_limit
     ):
         return 512
     if (
         tokens >= 256
         and tokens % 256 == 0
-        and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank, flat_out=flat_out)
+        and _fused_qb_vmem_bytes(
+            256, k_dim, head_dim, nope, rank, flat_out=flat_out, rope=rope
+        )
         <= vmem_limit
     ):
         return 256
@@ -384,8 +393,12 @@ def can_use_fused_qb_absorb(
     *,
     min_tokens: int = MIN_TOKENS,
     flat_out: bool = False,
+    rope: bool = False,
 ) -> bool:
-    """Whether `fused_qb_absorb` serves these shapes and dtypes."""
+    """Whether `fused_qb_absorb` serves these shapes and dtypes (`rope`: with
+    the q rope in its epilogue, flat outputs only)."""
+    if rope and not flat_out:
+        return False
     if q_q.ndim != 2 or w_qb.ndim != 2 or s_qb.ndim != 1 or w_uk_t.ndim != 3:
         return False
     tokens, k_dim = q_q.shape
@@ -420,19 +433,21 @@ def can_use_fused_qb_absorb(
         return False
     vmem_limit = info.vmem_capacity_bytes * 3 // 4
     check_bt = _fused_qb_block_t(
-        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out
+        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out, rope=rope
     )
     if check_bt < _FUSED_QB_LANES:
         check_bt = tokens
     elif (
         _fused_qb_vmem_bytes(
-            _FUSED_QB_LANES, k_dim, head_dim, nope, rank, flat_out=flat_out
+            _FUSED_QB_LANES, k_dim, head_dim, nope, rank, flat_out=flat_out, rope=rope
         )
         > vmem_limit
     ):
         return False
     if (
-        _fused_qb_vmem_bytes(check_bt, k_dim, head_dim, nope, rank, flat_out=flat_out)
+        _fused_qb_vmem_bytes(
+            check_bt, k_dim, head_dim, nope, rank, flat_out=flat_out, rope=rope
+        )
         > vmem_limit
     ):
         return False
@@ -449,6 +464,7 @@ def fused_qb_absorb(
     w_uk_t: jax.Array,
     *,
     flat_out: bool = False,
+    rope_cs: tuple[jax.Array, jax.Array] | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused `q_b_proj` + `absorb_q_head` in one Pallas kernel:
@@ -459,7 +475,15 @@ def fused_qb_absorb(
     When `flat_out=True`, writes flat 2D outputs `([T, H * rank], [T, H * 128])`
     directly in token-sublane order without in-kernel 3D `einshape("htd->thd")`
     transposes, for direct consumption by flat-Q `sparse_ragged_paged_attention`.
+
+    `rope_cs` (flat outputs only): per-token f32 `(C, S)` `[T, 128]` rows (the
+    attention kernel's q rope table rows); each head's tail is then written
+    roped as `[q_pe | 0]` (`rope_q_rows`, the attention kernel's own rope, so
+    the same bits) for split q without the in-kernel rope.
     """
+    rope = rope_cs is not None
+    if rope and not flat_out:
+        raise ValueError("fused_qb_absorb: rope_cs needs flat_out")
     tokens, k_dim = q_q.shape
     heads, nope, rank = w_uk_t.shape
     head_dim = w_qb.shape[1] // heads
@@ -472,7 +496,7 @@ def fused_qb_absorb(
         else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
     )
     block_t = _fused_qb_block_t(
-        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out
+        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out, rope=rope
     )
     q_s_b = jnp.broadcast_to(q_scale.reshape(tokens, 1), (tokens, lanes))
     s_qb_2d = s_qb.reshape(1, heads * head_dim)
@@ -505,18 +529,19 @@ def fused_qb_absorb(
             + 2 * v2_bt * (v2_grp * rank + v2_grp * pe_lanes) * 2
             + v2_st * (v2_hs * head_dim) * 6
             + v2_st * rank * 4
+            + (2 * 2 * v2_bt * 128 * 4 if rope else 0)
         )
         if v2_need <= vmem_limit_v2:
             q_s_2d = q_scale.reshape(tokens, 1).astype(f32)
             s_qb_f32 = s_qb_2d.astype(f32)
 
-            def _kern_flat_v2(
-                qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref
-            ):
+            def _kern_flat_v2(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, *refs):
+                *rope_refs, o_ref, pe_ref = refs
                 for t0 in range(0, v2_bt, v2_st):
                     ts = pl.ds(t0, v2_st)
                     qq_t = qq_ref[ts, :]
                     qs_t = qs_ref[ts, :]
+                    rope_t = [r[ts, :] for r in rope_refs]
                     for h0 in range(0, v2_grp, v2_hs):
                         cs = pl.ds(h0 * head_dim, v2_hs * head_dim)
                         q_f32 = jnp.dot(
@@ -531,10 +556,14 @@ def fused_qb_absorb(
                                 wuk_ref[h],
                                 preferred_element_type=f32,
                             ).astype(bf16)
-                            pe_ref[ts, pl.ds(h * pe_lanes, pe_lanes)] = q_g[
-                                :, hc + head_dim - pe_lanes : hc + head_dim
-                            ]
+                            tail = q_g[:, hc + head_dim - pe_lanes : hc + head_dim]
+                            if rope:
+                                tail = rope_q_rows(tail, *rope_t)
+                            pe_ref[ts, pl.ds(h * pe_lanes, pe_lanes)] = tail
 
+            rope_specs = (
+                [pl.BlockSpec((v2_bt, 128), lambda g, t: (t, 0))] * 2 if rope else []
+            )
             return pl.pallas_call(
                 _kern_flat_v2,
                 grid=(heads // v2_grp, tokens // v2_bt),
@@ -544,6 +573,7 @@ def fused_qb_absorb(
                     pl.BlockSpec((k_dim, v2_grp_cols), lambda g, t: (0, g)),
                     pl.BlockSpec((1, v2_grp_cols), lambda g, t: (0, g)),
                     pl.BlockSpec((v2_grp, nope, rank), lambda g, t: (g, 0, 0)),
+                    *rope_specs,
                 ],
                 out_specs=[
                     pl.BlockSpec((v2_bt, v2_grp * rank), lambda g, t: (t, g)),
@@ -558,7 +588,7 @@ def fused_qb_absorb(
                     vmem_limit_bytes=vmem_limit_v2,
                 ),
                 name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
-            )(q_q, q_s_2d, w_qb, s_qb_f32, w_uk_t)
+            )(q_q, q_s_2d, w_qb, s_qb_f32, w_uk_t, *(rope_cs or ()))
 
     def _kern_3d(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
         qs = qs_ref[:, 0:1]
@@ -579,7 +609,9 @@ def fused_qb_absorb(
         ]
         pe_ref[...] = pltpu.einshape("htd->thd", jnp.stack(pe_g))
 
-    def _kern_flat(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
+    def _kern_flat(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, *refs):
+        *rope_refs, o_ref, pe_ref = refs
+        rope_rows = [r[...] for r in rope_refs]
         qs = qs_ref[:, 0:1]
         q_f32 = jnp.dot(qq_ref[...], wqb_ref[...], preferred_element_type=f32)
         q_g = (q_f32 * qs * sqb_ref[...]).astype(bf16)
@@ -589,9 +621,10 @@ def fused_qb_absorb(
                 wuk_ref[h],
                 preferred_element_type=f32,
             ).astype(bf16)
-            pe_ref[:, h * pe_lanes : (h + 1) * pe_lanes] = q_g[
-                :, (h + 1) * head_dim - pe_lanes : (h + 1) * head_dim
-            ]
+            tail = q_g[:, (h + 1) * head_dim - pe_lanes : (h + 1) * head_dim]
+            if rope:
+                tail = rope_q_rows(tail, *rope_rows)
+            pe_ref[:, h * pe_lanes : (h + 1) * pe_lanes] = tail
 
     grp_cols = grp * head_dim
     out_specs = (
@@ -625,6 +658,7 @@ def fused_qb_absorb(
             pl.BlockSpec((k_dim, grp_cols), lambda g, t: (0, g)),
             pl.BlockSpec((1, grp_cols), lambda g, t: (0, g)),
             pl.BlockSpec((grp, nope, rank), lambda g, t: (g, 0, 0)),
+            *([pl.BlockSpec((block_t, 128), lambda g, t: (t, 0))] * 2 if rope else []),
         ],
         out_specs=out_specs,
         out_shape=out_shape,
@@ -638,7 +672,7 @@ def fused_qb_absorb(
             else {}
         ),
         name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
-    )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t)
+    )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t, *(rope_cs or ()))
 
 
 # Free barrier collective ID (distinct from small_collectives / moe_tp_decode).

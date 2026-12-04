@@ -3090,6 +3090,17 @@ def rope_half_split(rotary_emb, positions, query, key):
     )
 
 
+def _q_pe_preroped(token_split, ql_nope_absorbed) -> bool:
+    """Whether `_norm_and_gather_latents` (with positions) returned a roped
+    flat q_pe: TPU_PREFILL_FUSED_QB_ABSORB_ROPE takes exactly its flat (2-D)
+    fused outputs."""
+    return (
+        ql_nope_absorbed is not None
+        and ql_nope_absorbed.dim() == 2
+        and bool(getattr(token_split, "fused_qb_absorb_rope", False))
+    )
+
+
 def mla_q_rope_table(rotary_emb, positions: torch.Tensor, query: torch.Tensor):
     """Per-token f32 `[T, 2, 128]` table for the in-kernel q rope
     (TPU_MLA_DECODE_PROLOGUE): row 0 C = [cos, cos, cos, cos], row 1
@@ -3729,14 +3740,22 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
 
     def _norm_and_gather_latents(
-        self, qkv_lora, hidden_states, tokens, token_split, llama_4_scaling=None
+        self,
+        qkv_lora,
+        hidden_states,
+        tokens,
+        token_split,
+        llama_4_scaling=None,
+        positions=None,
     ):
         """TPU_PREFILL_LATENT_NORMS_LOCAL: the q and kv latent RMSNorms on this
         core's rows, before the all-gather (they work on each row alone), then
         one all-gather of the normed q latent, the normed kv latent, k_pe and
         the indexer keys. Returns q_c, kv_c_normed, k_pe, the indexer's
         keyword arguments, q, and ql_nope_absorbed (non-None only when
-        TPU_PREFILL_FUSED_QB_ABSORB runs fused q_b_proj + absorb_q_head)."""
+        TPU_PREFILL_FUSED_QB_ABSORB runs fused q_b_proj + absorb_q_head). With
+        `positions` and TPU_PREFILL_FUSED_QB_ABSORB_ROPE, a flat q comes back
+        roped (`_q_pe_preroped`)."""
         q_c, kv_c, k_pe = qkv_lora.split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -3772,6 +3791,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 )
                 else {}
             )
+            if (
+                flat_kw
+                and positions is not None
+                and getattr(token_split, "fused_qb_absorb_rope", False)
+            ):
+                # hidden_states only picks the cos/sin cache dtype (q's, bf16).
+                tab = mla_q_rope_table(self.rotary_emb, positions, hidden_states)
+                flat_kw["rope_cs"] = (tab[:, 0].contiguous(), tab[:, 1].contiguous())
             if count == 1:
                 if w_uk_t is not None:
                     ql_nope, q_pe, kv_c_normed, k_pe = (
@@ -4002,6 +4029,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_gate = None
         early_topk = None
         ql_nope_absorbed = None
+        q_pe_preroped = False
         used_standalone_prequant_qb = False
         index_kw: dict[str, torch.Tensor] = {}
         # TPU_FUSED_NORM_QKVA: at decode buckets the input norm already ran
@@ -4077,7 +4105,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         positions.shape[0],
                         token_split,
                         llama_4_scaling=llama_4_scaling,
+                        positions=positions,
                     )
+                    q_pe_preroped = _q_pe_preroped(token_split, ql_nope_absorbed)
                     qkv_lora = None
                 elif token_split is not None and self._reads_indexer_keys():
                     assert self.indexer is not None
@@ -4138,6 +4168,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             qb_slot.value = q_c_fp8
                         q = self.q_b_proj(q_c)[0]
                         ql_nope_absorbed = None
+                        q_pe_preroped = False
                 elif q is None and (
                     getattr(self, "qb_overlap", False)
                     and self.kimi_preprocess is None
@@ -4286,7 +4317,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             )
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
-            q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
+            # TPU_PREFILL_FUSED_QB_ABSORB_ROPE: q_pe already roped; no table.
+            q_rope_table = (
+                None
+                if q_pe_preroped
+                else mla_q_rope_table(self.rotary_emb, positions, q)
+            )
         elif self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype

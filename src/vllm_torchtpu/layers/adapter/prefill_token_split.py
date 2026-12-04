@@ -40,6 +40,7 @@ moe_tp_decode and its prequant pairing) has checked the model and given it a
 ``TokenSplit``.
 """
 
+import inspect
 from typing import Any, cast
 
 import jax
@@ -318,6 +319,7 @@ def quantized_gather_absorb_fn(
     *,
     prequant_gather: bool = True,
     flat_out: bool = False,
+    q_rope: bool = False,
 ):
     """TPU_PREFILL_FUSED_QB_ABSORB: gather the split latents and fuse the first
     projection (`q_b_proj`) into `absorb_q_head` (`fused_qb_absorb`), returning
@@ -327,7 +329,12 @@ def quantized_gather_absorb_fn(
     Supports both rotated all-gather (`places` provided) and XLA `gather_rows`
     (`places is None`), and both pre-gather FP8 quantization (`prequant_gather`
     True, `TPU_PREFILL_LATENT_GATHER_FP8=1`) and post-gather quantization
-    (`prequant_gather` False, `TPU_PREFILL_FUSED_QB_ABSORB=1` standalone)."""
+    (`prequant_gather` False, `TPU_PREFILL_FUSED_QB_ABSORB=1` standalone).
+
+    `q_rope` (TPU_PREFILL_FUSED_QB_ABSORB_ROPE, flat outputs): two more
+    operands, the replicated per-token f32 rope rows (C, S) `[T, 128]`, and the
+    returned q_pe is each head's roped `[q_pe | 0]` (the fused kernel's
+    epilogue); shapes the fused kernel does not take raise."""
     from vllm_torchtpu.kernels.mla.absorb_q import (
         HEAD_TAIL_LANES,
         absorb_q_head,
@@ -355,6 +362,10 @@ def quantized_gather_absorb_fn(
         return jnp.concatenate(columns, axis=1)
 
     def local(q, rest, *operands):
+        rope_cs = None
+        if q_rope:
+            *operands, rope_c, rope_s = operands
+            rope_cs = (rope_c, rope_s)
         if table is not None:
             weights = list(zip(operands[:-2:2], operands[1:-2:2]))
             w_uk_t, rank = operands[-2].astype(jnp.bfloat16), operands[-1]
@@ -404,11 +415,32 @@ def quantized_gather_absorb_fn(
                 q_full = joined[:, :width]
                 rest_out = joined[:, width : width + rest_width]
             gathered_q, scale = quantize_tensor(q_full, w_qb.dtype)
+        if rope_cs is not None:
+            # Rows past the real tokens (the split's padding) are dropped by
+            # the caller; give them zero rope rows.
+            pad = gathered_q.shape[0] - rope_cs[0].shape[0]
+            if pad < 0:
+                raise ValueError(
+                    f"rope rows {rope_cs[0].shape[0]} exceed the gathered rows "
+                    f"{gathered_q.shape[0]}"
+                )
+            rope_cs = tuple(jnp.pad(r, ((0, pad), (0, 0))) for r in rope_cs)
         if can_use_fused_qb_absorb(
-            gathered_q, scale, w_qb, s_qb, w_uk_t, flat_out=flat_out
+            gathered_q, scale, w_qb, s_qb, w_uk_t, flat_out=flat_out, rope=q_rope
         ):
             ql_nope, q_pe = fused_qb_absorb(
-                gathered_q, scale, w_qb, s_qb, w_uk_t, flat_out=flat_out
+                gathered_q,
+                scale,
+                w_qb,
+                s_qb,
+                w_uk_t,
+                flat_out=flat_out,
+                rope_cs=rope_cs,
+            )
+        elif q_rope:
+            raise ValueError(
+                "TPU_PREFILL_FUSED_QB_ABSORB_ROPE: fused_qb_absorb does not take "
+                f"q {gathered_q.shape} / w_qb {w_qb.shape}; turn the flag off"
             )
         else:
             q_proj = xla_prequantized_matmul(
@@ -429,6 +461,8 @@ def quantized_gather_absorb_fn(
         )
 
     specs = (P(axis),) * ((4 if table is not None else 3) + 2 * projections)
+    if q_rope:
+        specs += (P(), P())
     out_specs = (P(axis),) * (projections + 2)
     sharded = jax.shard_map(
         local,
@@ -446,6 +480,23 @@ def quantized_gather_absorb_fn(
     return fn, specs, out_specs, lambda n: n * ranks, HEAD_TAIL_LANES
 
 
+def _with_trailing_operands(fn, run, names: tuple[str, ...]):
+    """`run` as a torch-op function with `fn`'s parameters and then `names`
+    (jax.Array operands). The op schema is read from the signature (no
+    varargs), and every variant above only forwards its operands to `run`."""
+    base = inspect.signature(fn)
+    kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    params = [inspect.Parameter(n, kind, annotation=jax.Array) for n in names]
+
+    def call(*args: jax.Array) -> Any:
+        return run(*args)
+
+    cast(Any, call).__signature__ = base.replace(
+        parameters=[*base.parameters.values(), *params]
+    )
+    return call
+
+
 def _quantized_gather_absorb_op(
     mesh,
     places,
@@ -453,6 +504,7 @@ def _quantized_gather_absorb_op(
     *,
     prequant_gather: bool = True,
     flat_out: bool = False,
+    q_rope: bool = False,
 ):
     """The torch op of `quantized_gather_absorb_fn`."""
     run, specs, out_specs, rows, pe_lanes = quantized_gather_absorb_fn(
@@ -461,12 +513,14 @@ def _quantized_gather_absorb_op(
         projections,
         prequant_gather=prequant_gather,
         flat_out=flat_out,
+        q_rope=q_rope,
     )
     has_rank = places is not None
     suffix = (
         ("" if has_rank else "_xla")
         + ("" if prequant_gather else "_bf16ag")
         + ("_flat" if flat_out else "")
+        + ("_rope" if q_rope else "")
     )
     if projections == 1 and has_rank:
 
@@ -537,6 +591,9 @@ def _quantized_gather_absorb_op(
 
         name = f"pallas::prefill_token_split_quantized_gather_absorb_2{suffix}"
 
+    if q_rope:
+        fn = _with_trailing_operands(fn, run, ("rope_c", "rope_s"))
+
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         name,
@@ -547,6 +604,8 @@ def _quantized_gather_absorb_op(
     )
 
     def _fake(q, rest, *operands):
+        if q_rope:
+            operands = operands[:-2]
         w_uk_idx = -2 if has_rank else -1
         w_uk_t = operands[w_uk_idx]
         t = rows(q.shape[0])
@@ -771,6 +830,10 @@ class TokenSplit:
         self.fused_qb_absorb_flat = (
             self.fused_qb_absorb and bool(envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q)
         )
+        # TPU_PREFILL_FUSED_QB_ABSORB_ROPE: the flat q_pe comes out roped.
+        self.fused_qb_absorb_rope = self.fused_qb_absorb_flat and bool(
+            envs.TPU_PREFILL_FUSED_QB_ABSORB_ROPE
+        )
         if self.quantized_gather:
             self._quantized_gather = {
                 n: _quantized_gather_op(mesh, places, n) for n in (1, 2)
@@ -791,6 +854,18 @@ class TokenSplit:
                         n,
                         prequant_gather=prequant_gather,
                         flat_out=True,
+                    )
+                    for n in (1, 2)
+                }
+            if self.fused_qb_absorb_rope:
+                self._quantized_gather_absorb_flat_rope = {
+                    n: _quantized_gather_absorb_op(
+                        mesh,
+                        places,
+                        n,
+                        prequant_gather=prequant_gather,
+                        flat_out=True,
+                        q_rope=True,
                     )
                     for n in (1, 2)
                 }
@@ -855,24 +930,30 @@ class TokenSplit:
         q: torch.Tensor,
         *parts,
         flat_out: bool = False,
+        rope_cs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """`gather_quantized_columns` with the first projection (`q_b_proj`)
-        fused into `absorb_q_head`, returning `(ql_nope, q_pe, [q_index,] *parts)`."""
+        fused into `absorb_q_head`, returning `(ql_nope, q_pe, [q_index,] *parts)`.
+        `rope_cs` (flat, TPU_PREFILL_FUSED_QB_ABSORB_ROPE): every token's rope
+        rows (C, S) f32 `[T, 128]`; q_pe then comes back roped as `[q_pe | 0]`."""
         widths = [part.shape[-1] for part in parts]
         rank_args = (
             (small_all_reduce_op._RANK,) if getattr(self, "rotated", True) else ()
         )
-        ops = (
-            self._quantized_gather_absorb_flat
-            if flat_out
-            else self._quantized_gather_absorb
-        )
+        if rope_cs is not None:
+            assert flat_out and self.fused_qb_absorb_rope
+            ops = self._quantized_gather_absorb_flat_rope
+        elif flat_out:
+            ops = self._quantized_gather_absorb_flat
+        else:
+            ops = self._quantized_gather_absorb
         *projected, rest = ops[len(projections)](
             q,
             torch.cat(parts, dim=-1),
             *(w for p in projections for w in (p.weight, p.weight_scale)),
             w_uk_t,
             *rank_args,
+            *(rope_cs or ()),
         )
         rest = rest.narrow(0, 0, tokens)
         return (

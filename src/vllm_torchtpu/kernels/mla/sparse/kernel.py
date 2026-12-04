@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
     all_to_all as small_all_to_all,
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.mla.q_rope import rope_q_rows
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
@@ -1601,37 +1602,10 @@ PROLOGUE_FAULTS = (
 
 
 def rope_q_block(x: jax.Array, tab: jax.Array, fault: str | None = None) -> jax.Array:
-    """NeoX rope of the q_pe lanes of one raw head block, as `[q_pe | 0]`.
-
-    `x` is `[heads, 128]` = lanes 128:256 of the raw q head (q_nope[128:192]
-    at lanes 0:64, q_pe at 64:128), `tab` f32 `[2, 128]` = (C, S) with
-    C[64:128] = [cos, cos] and S[64:128] = [-sin, sin]. Returns `[heads, 128]`
-    in x's dtype: the roped q_pe in lanes 0:64 and zeros in 64:128 -- exactly
-    `pad(concat(o1, o2))` with o1 = x1*cos - x2*sin, o2 = x2*cos + x1*sin.
-    XLA on TPU evaluates that bf16 expression op by op -- each product is
-    rounded to bf16 before the add (measured: 0 of 131k elements differ, vs
-    32 % for a single rounding of the f32 sum) -- so the kernel does the same.
-    """
-    xf = x.astype(jnp.float32)
-    lane = lax.broadcasted_iota(jnp.int32, xf.shape, 1)
-    # rot(x)[64:96] = x2 = x[96:128] (roll by 96 == by -32);
-    # rot(x)[96:128] = x1 = x[64:96] (roll by 32).
-    lo, hi = (32, 96) if fault == "rope_swap" else (96, 32)
-    rot = jnp.where(lane < 96, pltpu.roll(xf, lo, 1), pltpu.roll(xf, hi, 1))
-    c = tab[0:1, :]
-    s = tab[1:2, :]
-    if fault == "skip_q_rope":
-        r = xf
-    elif fault == "rope_f32":
-        # Positive control: one rounding of the f32 sum (excess precision).
-        r = xf * c + rot * s
-    else:
-        # Each product rounded to x's dtype, then the add (rounded below).
-        a = (xf * c).astype(x.dtype).astype(jnp.float32)
-        b = (rot * s).astype(x.dtype).astype(jnp.float32)
-        r = a + b
-    r = pltpu.roll(r, 64, 1)
-    return jnp.where(lane < 64, r, 0.0).astype(x.dtype)
+    """NeoX rope of the q_pe lanes of one raw head block, as `[q_pe | 0]`:
+    `rope_q_rows` of a token's `[heads, 128]` raw tails with its `tab` f32
+    `[2, 128]` = (C, S) rows."""
+    return rope_q_rows(x, tab[0:1, :], tab[1:2, :], fault)
 
 
 MIXED_BODY_LEVERS = (
@@ -2147,7 +2121,13 @@ def _attention_kernel(
     o_dim = head_dim
     if split_q:
         assert q_pe_hbm_ref is not None
-        pe_dim = Q_ROPE_DIM if q_rope else q_pe_hbm_ref.shape[-1]
+        pe_dim = (
+            Q_ROPE_DIM
+            if q_rope
+            else q_pe_hbm_ref.shape[-1] // num_q_heads
+            if q_pe_hbm_ref.ndim == 2
+            else q_pe_hbm_ref.shape[-1]
+        )
         head_dim = align_to(head_dim + pe_dim, 128)
     # A 128-lane q_pe with the in-kernel rope is the tail of each raw head
     # (lanes 128:256), handed over already narrowed: read as "q128" reads.
@@ -2750,6 +2730,8 @@ def _attention_kernel(
                 raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             return rope_q_block(raw, tab, fault)
+        if bq_pe_stage_ref is not None:
+            return bq_pe_stage_ref.at[batch_idx][...]
         q_pe_raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
         if q_pe_raw.shape[-1] < 128:
             return jnp.pad(q_pe_raw, ((0, 0), (0, 128 - q_pe_raw.shape[-1])))
@@ -2774,7 +2756,12 @@ def _attention_kernel(
             q = jnp.concatenate([q, rope_q_block(raw, tab, fault)], -1)
         elif split_q:
             # The caller's concat + zero pad, rebuilt in VMEM.
-            q = jnp.concatenate([q, bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]], -1)
+            pe = (
+                bq_pe_stage_ref.at[batch_idx][...]
+                if bq_pe_stage_ref is not None
+                else bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+            )
+            q = jnp.concatenate([q, pe], -1)
             if q.shape[-1] < head_dim:
                 q = jnp.pad(q, ((0, 0), (0, head_dim - q.shape[-1])))
         return q
@@ -4586,15 +4573,20 @@ def sparse_ragged_paged_attention(
             "NOPE and ROPE caches must have matching page counts and page geometry"
         )
 
+    nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
+    # 2-D split q: with the rope table, or with a flat pre-roped q_pe of one
+    # 128-lane `[q_pe | 0]` block per head of q.
     q_flat_input = (
         q.ndim == 2
-        and q_rope_table is not None
         and q_pe is not None
         and send_world == 0
         and send_exchange is None
+        and (
+            q_rope_table is not None
+            or (q_pe.ndim == 2 and q_pe.shape[1] * nope_dim == q.shape[1] * 128)
+        )
     )
     if q_flat_input:
-        nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
         if q.shape[1] == 0 or q.shape[1] % nope_dim != 0:
             raise ValueError(
                 f"2D split q {q.shape} width must be a positive multiple of {nope_dim}"
@@ -4605,7 +4597,7 @@ def sparse_ragged_paged_attention(
         if q.ndim != 3:
             raise ValueError(
                 "q must be 3D [tokens, heads, dim] (or 2D split q with "
-                f"q_rope_table), got {q.shape}"
+                f"q_rope_table or a flat pre-roped q_pe), got {q.shape}"
             )
         _, actual_num_q_heads, actual_head_dim = q.shape
 
@@ -4620,14 +4612,19 @@ def sparse_ragged_paged_attention(
             "send_exchange = (axis, lane_axis) needs send_world and send_peer "
             "(int32 [2]: rank, lane)"
         )
+    # A flat 2-D q_pe: the raw head (or its 128-lane tail) with the rope
+    # table, or without it the pre-roped `[q_pe | 0]` 128-lane block.
     q_pe_flat_ok = (
-        q_rope_table is not None
-        and q_pe is not None
+        q_pe is not None
         and q_pe.ndim == 2
         and q_pe.shape
         in (
-            (q.shape[0], actual_num_q_heads * Q_ROPE_HEAD_DIM),
-            (q.shape[0], actual_num_q_heads * 128),
+            (
+                (q.shape[0], actual_num_q_heads * Q_ROPE_HEAD_DIM),
+                (q.shape[0], actual_num_q_heads * 128),
+            )
+            if q_rope_table is not None
+            else ((q.shape[0], actual_num_q_heads * 128),)
         )
     )
     if q_rope_table is not None:
@@ -5468,10 +5465,16 @@ def sparse_attention_chunk(
         _, num_q_heads, out_head_dim = q.shape
     head_dim = out_head_dim
     split_q = q_pe is not None
+    # Per-head width of a flat 2-D q_pe (its pre-roped `[q_pe | 0]` block).
+    pe_width = (
+        None
+        if q_pe is None
+        else q_pe.shape[-1] // num_q_heads
+        if q_pe.ndim == 2
+        else q_pe.shape[-1]
+    )
     if split_q:
-        head_dim = align_to(
-            out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128
-        )
+        head_dim = align_to(out_head_dim + (Q_ROPE_DIM if q_rope else pe_width), 128)
     chunk_size = end_pos - start_pos
     capped_windows = None if topk_cap is None else topk // topk_cap
 
@@ -5699,7 +5702,8 @@ def sparse_attention_chunk(
         q_pe_arg = q_pe
         q_pe_flat = False
         if split_q and q_pe_arg.ndim == 2:
-            assert q_rope, "2D flat q_pe requires q_rope_table"
+            # Without q_rope a flat q_pe is the pre-roped `[q_pe | 0]` block.
+            assert q_rope or q_pe_arg.shape[-1] == 128 * num_q_heads, q_pe_arg.shape
             pe_sublane_tile = 8 * get_dtype_packing(q_pe_arg.dtype)
             pe_stride = q_pe_arg.shape[-1] // num_q_heads
             if (
@@ -5742,7 +5746,7 @@ def sparse_attention_chunk(
             # ("quad": one slot of the whole step's tokens).
             pair_head_dim = (
                 align_to(
-                    out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128
+                    out_head_dim + (Q_ROPE_DIM if q_rope else pe_width), 128
                 )
                 if split_q
                 else out_head_dim

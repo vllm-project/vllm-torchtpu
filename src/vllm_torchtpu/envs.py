@@ -419,6 +419,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
+    TPU_PREFILL_FUSED_QB_ABSORB_ROPE: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
@@ -3169,6 +3170,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 2D->3D relayout copies. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q": env_bool(
         "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", default=False
+    ),
+    # With TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q and TPU_MLA_DECODE_PROLOGUE on the
+    # sequence-parallel prefill path: the fused q_b_proj + absorb kernel writes
+    # each head's q_pe tail already roped as `[q_pe | 0]` (the attention
+    # kernel's own rope arithmetic, so the same bits), and the sparse attention
+    # kernel runs without its per-token in-kernel q rope.
+    "TPU_PREFILL_FUSED_QB_ABSORB_ROPE": env_bool(
+        "TPU_PREFILL_FUSED_QB_ABSORB_ROPE", default=False
     ),
     # With TPU_FUSED_NORM_QKVA on standalone (e.g. skip_topk) decode/mixed
     # backbone buckets > bucket_gate_edge(m) when > 0: fuse prequantized

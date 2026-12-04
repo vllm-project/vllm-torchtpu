@@ -3162,11 +3162,19 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             or str(getattr(layer, "kv_cache_dtype", "")).lower().strip()
             in turboquant.MLA_TURBOQUANT_PRESETS
         )
+        # TPU_PREFILL_FUSED_QB_ABSORB_ROPE: the fused flat q_pe comes roped,
+        # with no table, and stays flat as with the in-kernel rope.
+        preroped_flat_q = (
+            not q_rope_table
+            and ql_nope_absorbed is not None
+            and ql_nope_absorbed.ndim == 2
+            and q_pe.ndim == 2
+        )
         keep_flat_q = (
             topk_indices is not None
             and self.dcp_size > 1
             and use_qrep
-            and bool(q_rope_table)
+            and (bool(q_rope_table) or preroped_flat_q)
             and envs.TPU_MLA_SPARSE_SPLIT_Q
             and tq_mla_ok
         )
