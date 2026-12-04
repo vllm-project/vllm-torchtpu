@@ -286,7 +286,7 @@ class RejectionSampler:
             # (one row per rank is slower than the whole program). The row
             # count is the bucket's static shape, so every rank and the
             # precompile decide alike.
-            or target_logits.shape[0] < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+            or rows < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         ):
             if target_logits.shape[0] != rows:
                 raise ValueError(
@@ -298,13 +298,13 @@ class RejectionSampler:
             # Compliance proof: every verify row (requests x (K + 1), the full
             # vocabulary each) is computed; only the rows are divided. Eager
             # only: int() of a traced size would specialize it.
-            rows, tp = int(target_logits.shape[0]), int(split[1])
-            if (rows, tp) not in _ROW_SPLIT_LOGGED:
-                _ROW_SPLIT_LOGGED.add((rows, tp))
+            n, tp = int(rows), int(split[1])
+            if (n, tp) not in _ROW_SPLIT_LOGGED:
+                _ROW_SPLIT_LOGGED.add((n, tp))
                 logger.warning(
                     "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d split over %d TP "
                     "ranks (%d rows each, total computed rows %d)",
-                    rows, int(target_logits.shape[-1]), tp, rows // tp, rows,
+                    n, int(target_logits.shape[-1]), tp, n // tp, n,
                 )
         return split
 
