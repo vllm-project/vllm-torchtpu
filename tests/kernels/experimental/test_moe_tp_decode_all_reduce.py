@@ -12,6 +12,7 @@ protocols and the arithmetic, not Mosaic lowering, VMEM limits or TPU timing.
 """
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -44,6 +45,15 @@ CASES = {
     "rs_pairs_16_rows_lazy": (16, {"rs_pair_rows": 16}, "lazy"),
     # Chip pairs on the trim path too, staged chunk by chunk.
     "rs_pairs_trim_lazy": (32, {"rs_pair_rows": 16}, "lazy"),
+    # The flat exchange in place, in rank or hop order (every path, fold too).
+    "flat_opt": (32, {"flat_opt": True}, "epilogue"),
+    "flat_opt_hop": (32, {"flat_opt": True, "hop_xor": 3}, "staged"),
+    # Chip pairs in hop order on the full path; trim and fold flat in place.
+    "rs_pairs_flat_opt_hop": (
+        32,
+        {"rs_pair_rows": 32, "flat_opt": True, "hop_xor": 2},
+        "lazy",
+    ),
 }
 
 
@@ -51,22 +61,62 @@ def _bf16(a):
     return np.asarray(jnp.asarray(a, jnp.bfloat16).astype(jnp.float32))
 
 
-def _rs_pairs_sum(x):
+def _near(spec):
+    return [d for d in (1, 2, 3) if d != spec.hop_xor]
+
+
+def _rs_pairs_sum(spec, x):
     """The chip-paired all-reduce's arithmetic on x [n, m, h] (f32 holding
     bf16 values): per owner chunk, its chip's sum, rounded to bf16, plus the
-    other chips' rounded sums in chip-slot order, rounded to bf16."""
+    other chips' rounded sums (in chip-slot order, or with hop_xor one at a
+    time, the neighbour chips first), rounded to bf16."""
     n, _, h = x.shape
     chips, cw = n // 2, h // n
     out = np.zeros(x.shape[1:], np.float32)
     for r in range(n):
         parity, chip, cols = r % 2, r // 2, slice(r * cw, (r + 1) * cw)
-        acc = _bf16(x[r][:, cols] + x[r ^ 1][:, cols])
-        slices = None
-        for slot in range(chips - 1):
-            c = (chip - slot - 1) % chips
-            v = _bf16(x[2 * c + parity][:, cols] + x[2 * c + 1 - parity][:, cols])
-            slices = v if slices is None else slices + v
-        out[:, cols] = _bf16(acc if slices is None else acc + slices)
+
+        def chip_sum(c, cols=cols, parity=parity):
+            return _bf16(x[2 * c + parity][:, cols] + x[2 * c + 1 - parity][:, cols])
+
+        acc = chip_sum(chip)
+        if spec.hop_xor:
+            for d in _near(spec) + [spec.hop_xor]:
+                acc = acc + chip_sum(chip ^ d)
+        else:
+            others = [chip_sum((chip - k) % chips) for k in range(1, chips)]
+            if others:
+                total = others[0]
+                for v in others[1:]:
+                    total = total + v
+                acc = acc + total
+        out[:, cols] = _bf16(acc)
+    return out
+
+
+def _in_place_sum(spec, x, folded):
+    """_exchange_in_place's arithmetic: per owner, its own value plus the
+    other ranks' in receive order, rounded to bf16. folded: the fold path,
+    whose chunk r holds column block r of each lane-group block."""
+    n, _, h = x.shape
+    hk = h // spec.lane_groups if folded else h
+    owner = (np.arange(h) % hk) // (hk // n)
+    out = np.zeros(x.shape[1:], np.float32)
+    for r in range(n):
+        if spec.hop_xor:
+            masks = [
+                mask
+                for d in (spec.hop_xor, *_near(spec))
+                for mask in (2 * d ^ 1, 2 * d)
+            ] + [1]
+            order = [r ^ mask for mask in reversed(masks)]
+        else:
+            order = [(r - step) % n for step in range(1, n)]
+        cols = owner == r
+        acc = x[r][:, cols]
+        for q in order:
+            acc = acc + x[q][:, cols]
+        out[:, cols] = _bf16(acc)
     return out
 
 
@@ -79,11 +129,20 @@ def _path_rows(spec, nv):
 
 def _expected(spec, x, nv, flat_out):
     """What every rank's output must equal: the flat all-reduce's output, or
-    on a chip-paired path the chip-paired arithmetic."""
+    the arithmetic of the chip-paired or in-place exchange the path runs."""
     rows = _path_rows(spec, nv)
-    if rows is None or not spec.rs_pairs(rows):
+    x = np.asarray(x, np.float32).copy()
+    x[:, nv:] = 0
+    if rows is not None and spec.rs_pairs(rows):
+        want = _rs_pairs_sum(spec, x)
+    elif (
+        spec.flat_opt
+        and nv > 0
+        and not (rows and (spec.pairs(rows) or spec.pieced(rows)))
+    ):
+        want = _in_place_sum(spec, x, folded=rows is None)
+    else:
         return flat_out
-    want = _rs_pairs_sum(np.asarray(x, np.float32))
     want[nv:] = 0
     return want.astype(jnp.bfloat16)
 
@@ -191,14 +250,33 @@ def _worker():
             else _staged_standalone(spec, lazy=how == "lazy")
         )
         partials = all_reduce.selftest_inputs(spec)
-        noise = jax.random.normal(key, partials.shape).astype(jnp.bfloat16)
+        # Chip c's noise is scaled by 2 ** (8 * c), so that the f32 sums, of
+        # the 8 values and of the 4 chip sums, depend on their order.
+        scale = 2.0 ** (8 * (np.arange(N_RANKS) // 2))
+        noise = jax.random.normal(key, partials.shape) * scale[:, None, None]
+        noise = noise.astype(jnp.bfloat16)
+        # The same spec without the order under test, whose expected output
+        # must differ somewhere for the case to check that order.
+        plain = (
+            dataclasses.replace(spec, hop_xor=0)
+            if spec.hop_xor
+            else dataclasses.replace(spec, flat_opt=False)
+            if spec.flat_opt
+            else None
+        )
         # Plus one count with padding rows on the trim path.
         counts = sorted(
             set(all_reduce.selftest_row_counts(spec))
             | set(all_reduce.selftest_row_counts(flat))
             | {spec.fold_rows + 1}
         )
-        case = dict(exact=True, bitwise=True, races_found=False, counts=counts)
+        case = dict(
+            exact=True,
+            bitwise=True,
+            races_found=False,
+            counts=counts,
+            order_matters=plain is None,
+        )
         for n_valid in counts:
             for x in (jnp.asarray(partials, jnp.bfloat16), noise):
                 operands = (
@@ -209,7 +287,13 @@ def _worker():
                 flat_out, _ = flat_run(*operands)
                 got, races = run_case(*operands)
                 got = got.reshape(N_RANKS, m, -1)
-                want = _expected(spec, x, n_valid, flat_out.reshape(N_RANKS, m, -1)[0])
+                flat0 = flat_out.reshape(N_RANKS, m, -1)[0]
+                want = _expected(spec, x, n_valid, flat0)
+                if plain is not None and x is noise:
+                    case["order_matters"] |= not np.array_equal(
+                        np.asarray(want),
+                        np.asarray(_expected(plain, x, n_valid, flat0)),
+                    )
                 case["bitwise"] &= all(
                     np.array_equal(np.asarray(want).view(np.uint16), g.view(np.uint16))
                     for g in got
@@ -250,6 +334,8 @@ def test_schedule_is_bitwise_on_8_devices(on_8_devices, name):
     assert case["exact"], case
     assert case["bitwise"], case
     assert not case["races_found"], case
+    # A case for a summation order has inputs on which that order matters.
+    assert case["order_matters"], case
 
 
 if __name__ == "__main__":
@@ -277,3 +363,31 @@ def test_rs_pairs_spec(monkeypatch):
     assert len(all_reduce.scratch_shapes(no_fold)) == len(
         all_reduce._scratch_names(no_fold)
     )
+
+
+def test_detect_2x2_diag_xor():
+    def places(chip_coords):
+        return [(chip_coords[d // 2], d % 2) for d in range(2 * len(chip_coords))]
+
+    # Chips c at (c % 2, c // 2): c and c ^ 3 are diagonal.
+    assert all_reduce.detect_2x2_diag_xor(places([(0, 0), (1, 0), (0, 1), (1, 1)])) == 3
+    assert all_reduce.detect_2x2_diag_xor(places([(0, 0), (1, 1), (0, 1), (1, 0)])) == 1
+    # A row of 4 chips, 16 cores, or no chip pairs: none.
+    assert all_reduce.detect_2x2_diag_xor(places([(0, 0), (1, 0), (2, 0), (3, 0)])) == 0
+    assert all_reduce.detect_2x2_diag_xor(places([(0, 0), (1, 0)] * 4)) == 0
+    swapped = places([(0, 0), (1, 0), (0, 1), (1, 1)])
+    swapped[1], swapped[2] = swapped[2], swapped[1]
+    assert all_reduce.detect_2x2_diag_xor(swapped) == 0
+    # Mesh indices 1 and 3 on each other's chips: a 2x2 torus of chips, but
+    # 2i and 2i + 1 are not one chip's cores.
+    crossed = places([(0, 0), (1, 0), (0, 1), (1, 1)])
+    crossed[1], crossed[3] = crossed[3], crossed[1]
+    assert all_reduce.detect_2x2_diag_xor(crossed) == 0
+
+
+def test_hop_order_needs_8_ranks_and_a_flat_or_paired_exchange(monkeypatch):
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    spec = all_reduce.make_spec(N_RANKS, 32, H, flat_opt=True, hop_xor=3)
+    assert all_reduce.kernel_name(spec).endswith("-flo-hop3")
+    assert all_reduce.make_spec(N_RANKS, 32, H, hop_xor=3).hop_xor == 0
+    assert all_reduce.make_spec(16, 32, H, flat_opt=True, hop_xor=3).hop_xor == 0

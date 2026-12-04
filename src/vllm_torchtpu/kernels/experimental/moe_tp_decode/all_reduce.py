@@ -66,6 +66,14 @@ chip pairs as above. The chip sums are rounded to bf16 once more than the flat
 sum, so the output bits differ from the flat all-reduce's (exact on integer
 inputs such as the self-test's). Needs mesh indices 2i and 2i + 1 on one chip.
 
+Peer order (spec.flat_opt, spec.hop_xor): flat_opt sums the own chunk where
+it lies (no local copy) and the received slots in the order they arrive
+(_exchange_in_place). hop_xor, on 8 ranks over 4 chips in a 2x2 torus
+(detect_2x2_diag_xor), orders the flat_opt and chip-paired copies by
+distance: sends to the diagonal chip (two hops) first, waits and sums for the
+neighbour chips (one hop) first. Both change the f32 summation order, so the
+output bits differ from the flat all-reduce's (exact on integer inputs).
+
 n_valid must be the same on every rank (one replicated value). The barrier
 semaphore gets one signal from every rank at entry and is waited for n
 signals before each path's first remote copy, so every peer's buffers are
@@ -127,6 +135,8 @@ class AllReduceSpec:
     pair_rows: int = 0  # 0, tile_rows or m: fewest rows gathered by chip pairs
     piece_rows: int = 0  # 0 or fewest rows exchanged by lane-group piece
     rs_pair_rows: int = 0  # 0, tile_rows or m: fewest rows RS'd by chip pairs
+    flat_opt: bool = False  # flat exchange: own chunk in place, arrival order
+    hop_xor: int = 0  # 0, or the diagonal chip's index XOR (8 ranks, 2x2 chips)
 
     @property
     def chunk(self) -> int:
@@ -167,13 +177,18 @@ def make_spec(
     pair_rows: int = 0,
     piece_rows: int = 0,
     rs_pair_rows: int = 0,
+    flat_opt: bool = False,
+    hop_xor: int = 0,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
     paths that exchange at least this many rows exchange by lane-group piece
     (0: none; none when a chunk is one lane group). rs_pair_rows: the trim
     and full paths that exchange at least this many rows reduce-scatter and
-    all-gather by chip pairs (_exchange_rs_pairs; 0: none)."""
+    all-gather by chip pairs (_exchange_rs_pairs; 0: none). flat_opt: the flat
+    exchange reads the own chunk in place and sums in arrival order
+    (_exchange_in_place). hop_xor: detect_2x2_diag_xor's result, which orders
+    the flat_opt and chip-paired copies by distance (only on 8 ranks)."""
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
         raise ValueError(
@@ -204,8 +219,19 @@ def make_spec(
             f"the piece exchange needs at most {n} lane groups per chunk, not "
             f"{lane_groups}"
         )
+    if not (rs_pair_rows or flat_opt) or n != 8 or hop_xor not in (1, 2, 3):
+        hop_xor = 0
     return AllReduceSpec(
-        n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows, rs_pair_rows
+        n,
+        m,
+        h,
+        tile_rows,
+        info.num_lanes,
+        pair_rows,
+        piece_rows,
+        rs_pair_rows,
+        bool(flat_opt),
+        hop_xor,
     )
 
 
@@ -217,6 +243,10 @@ def kernel_name(spec: AllReduceSpec) -> str:
         name += f"-pieces_{spec.piece_rows}"
     if spec.rs_pair_rows:
         name += f"-rspairs_{spec.rs_pair_rows}"
+    if spec.flat_opt:
+        name += "-flo"
+    if spec.hop_xor:
+        name += f"-hop{spec.hop_xor}"
     return name
 
 
@@ -259,6 +289,54 @@ def _recv_shape(spec: AllReduceSpec) -> tuple[int, int, int] | None:
     if not (fold or trim_full):
         return None
     return (spec.n, spec.tile_rows, spec.chunk if trim_full else spec.lanes)
+
+
+def detect_2x2_diag_xor(places) -> int:
+    """The XOR of chip indices (1, 2 or 3) that reaches the diagonal chip of
+    an 8-rank, 4-chip mesh whose chips form a 2x2 torus (two hops away, the
+    other two chips one hop), with places as for check_chip_pairs; 0 for any
+    other topology."""
+    if not places or len(places) != 8:
+        return 0
+    try:
+        check_chip_pairs(places)
+    except ValueError:
+        return 0
+    chips = [tuple(int(v) for v in places[2 * c][0]) for c in range(4)]
+
+    def hops(a, b):
+        return sum(abs(x - y) for x, y in zip(a, b, strict=True))
+
+    if len(chips[0]) < 2 or any(len(c) != len(chips[0]) for c in chips):
+        return 0
+    for diag in (3, 2, 1):
+        near = [d for d in (1, 2, 3) if d != diag]
+        if all(
+            hops(chips[c], chips[c ^ diag]) == 2
+            and all(hops(chips[c], chips[c ^ d]) == 1 for d in near)
+            for c in range(4)
+        ):
+            return diag
+    return 0
+
+
+def _flat_order(spec, me):
+    """(send peers, receive peers) of the flat_opt exchange: with hop_xor the
+    diagonal chip's cores first and the chip-mate last for sends, the reverse
+    for receives; else rank order from me."""
+    n = spec.n
+    if not spec.hop_xor:
+        return (
+            [lax.rem(me + step, n) for step in range(1, n)],
+            [lax.rem(me + (n - step), n) for step in range(1, n)],
+        )
+    diag = spec.hop_xor
+    near = [d for d in (1, 2, 3) if d != diag]
+    masks = [mask for d in (diag, *near) for mask in (2 * d ^ 1, 2 * d)] + [1]
+    return (
+        [lax.bitwise_xor(me, mask) for mask in masks],
+        [lax.bitwise_xor(me, mask) for mask in reversed(masks)],
+    )
 
 
 def _scratch_names(spec: AllReduceSpec) -> tuple[str, ...]:
@@ -468,6 +546,51 @@ def _exchange(spec, me, buf, rows, cols, s):
         copy.wait_send()
 
 
+def _exchange_in_place(spec, me, buf, rows, cols, s):
+    """_exchange (spec.flat_opt) with my own chunk summed where it lies (no
+    local copy), the received slots added in receive order, and the sum
+    written back into it, the all-gather's source."""
+    cw = cols // spec.n
+    send_peers, recv_peers = _flat_order(spec, me)
+
+    def slot(q):
+        return s["recv"].at[q, pl.ds(0, rows), pl.ds(0, cw)]
+
+    def chunk(t):
+        return _cols(buf, t, cw)
+
+    def put(src, dst, t, k, send_sem, recv_sem):
+        copy = pltpu.make_async_remote_copy(
+            src,
+            dst,
+            send_sem.at[k],
+            recv_sem.at[me],
+            device_id=(t,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        return copy
+
+    rs = [
+        put(chunk(t), slot(me), t, k, s["rs_send"], s["rs_recv"])
+        for k, t in enumerate(send_peers, 1)
+    ]
+    acc = chunk(me)[...].astype(F32)
+    for t in recv_peers:
+        landed = slot(t)
+        pltpu.make_async_copy(landed, landed, s["rs_recv"].at[t]).wait_recv()
+        acc = acc + landed[...].astype(F32)
+    chunk(me)[...] = acc.astype(buf.dtype)
+    ag = [
+        put(chunk(me), chunk(me), t, k, s["ag_send"], s["ag_recv"])
+        for k, t in enumerate(send_peers, 1)
+    ]
+    for t in recv_peers:
+        pltpu.make_async_copy(chunk(t), chunk(t), s["ag_recv"].at[t]).wait_recv()
+    for copy in (*rs, *ag):
+        copy.wait_send()
+
+
 def _exchange_pairs(spec, me, buf, rows, cols, s):
     """_exchange with the all-gather by chip pairs: my sum to the ranks of my
     parity (k-th to (me + 2k) % n) and to my mate, then each chunk of my
@@ -539,14 +662,27 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
        mate as it lands.
     mates.at[slot] holds the mate's copy of my chunk on remote chip
     (chip + slot + 1) % chips, its last slot the mate's copy of my own;
-    slices.at[slot] the chip sum from chip (chip - slot - 1) % chips."""
+    slices.at[slot] the chip sum from chip (chip - slot - 1) % chips. With
+    spec.hop_xor the remote chips are chip ^ d for d = (diagonal, then the
+    two neighbours), each chip sum has its own semaphore, the sums are added
+    neighbours first, and the mate's sends are waited at the end (they
+    landed before any chunk they read is gathered over)."""
     n, cw = spec.n, cols // spec.n
     chips = n // 2
     parity = lax.rem(me, 2)
     chip = lax.div(me, 2)
     mate = lax.bitwise_xor(me, 1)
     rr = pl.ds(0, rows)
-    remote_chips = [lax.rem(chip + step, chips) for step in range(1, chips)]
+    hop = spec.hop_xor
+    if hop:
+        near = [d for d in (1, 2, 3) if d != hop]
+        remote_chips = [lax.bitwise_xor(chip, d) for d in (hop, *near)]
+        # Chips in all-gather landing order: the neighbours first.
+        gather_chips = [lax.bitwise_xor(chip, d) for d in (*near, hop)]
+        sum_slots = (1, 2, 0)
+    else:
+        remote_chips = [lax.rem(chip + step, chips) for step in range(1, chips)]
+        gather_chips = [lax.rem(chip + (chips - k), chips) for k in range(1, chips)]
 
     def chunk(t):
         return _cols(buf, t, cw)
@@ -603,7 +739,13 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
             BF16
         )
         rs.append(
-            put(chip_sum, slice_view(slot), col, s["rs_send"].at[0], s["rs_recv"].at[0])
+            put(
+                chip_sum,
+                slice_view(slot),
+                col,
+                s["rs_send"].at[0],
+                s["rs_recv"].at[slot if hop else 0],
+            )
         )
 
     stage(me)
@@ -611,18 +753,27 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
     pltpu.make_async_copy(own_mate, own_mate, s["mate_recv"].at[chips - 1]).wait_recv()
     acc = chunk(me)[...].astype(F32) + own_mate[...].astype(F32)
     acc = acc.astype(BF16).astype(F32)
-    # The mate's sends read chunks of buf, which the all-gather overwrites.
-    for copy in mate_sends:
-        copy.wait_send()
-    if chips > 1:
+    if not hop:
+        # The mate's sends read chunks of buf, which the all-gather overwrites.
+        for copy in mate_sends:
+            copy.wait_send()
+    if hop:
+        for slot in sum_slots:
+            landed = slice_view(slot)
+            pltpu.make_async_copy(landed, landed, s["rs_recv"].at[slot]).wait_recv()
+            acc = acc + landed[...].astype(F32)
+    elif chips > 1:
         # One wait for every chip sum: they share rs_recv.at[0], and their
         # bytes add up to the [chips - 1, rows, cw] view.
         landed = s["slices"].at[:, rr, pl.ds(0, cw)]
         pltpu.make_async_copy(landed, landed, s["rs_recv"].at[0]).wait_recv()
         acc = acc + _sum_slots(lambda q: s["slices"][q, rr, pl.ds(0, cw)], chips - 1)
-    red = s["red"].at[rr, pl.ds(0, cw)]
-    red[...] = acc.astype(BF16)
-    chunk(me)[...] = red[...]
+    chunk(me)[...] = acc.astype(BF16)
+    if hop:
+        ag_src = chunk(me)
+    else:
+        ag_src = s["red"].at[rr, pl.ds(0, cw)]
+        ag_src[...] = chunk(me)[...]
 
     def put_ag(src, t, owner):
         return put(src, chunk(owner), t, s["ag_send"].at[0], s["ag_recv"].at[owner])
@@ -630,16 +781,16 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
     def land(q):
         pltpu.make_async_copy(chunk(q), chunk(q), s["ag_recv"].at[q]).wait_recv()
 
-    ag = [put_ag(red, 2 * to + parity, me) for to in remote_chips]
-    ag.append(put_ag(red, mate, me))
-    for k in range(1, chips):
-        q = lax.rem(me + (n - 2 * k), n)
+    ag = [put_ag(ag_src, 2 * to + parity, me) for to in remote_chips]
+    ag.append(put_ag(ag_src, mate, me))
+    for c in gather_chips:
+        q = 2 * c + parity
         land(q)
         ag.append(put_ag(chunk(q), mate, q))
     land(mate)
-    for k in range(1, chips):
-        land(lax.rem(mate + (n - 2 * k), n))
-    for copy in (*rs, *ag):
+    for c in gather_chips:
+        land(2 * c + 1 - parity)
+    for copy in (*rs, *ag, *(mate_sends if hop else ())):
         copy.wait_send()
 
 
@@ -867,7 +1018,7 @@ def _run_path(
     elif kind != "fold" and spec.pieced(rows):
         exchange = _exchange_pieces
     else:
-        exchange = _exchange
+        exchange = _exchange_in_place if spec.flat_opt else _exchange
     exchange(spec, me, buf, rows, cols, s)
     if kind == "fold":
         _unfold(spec, s["q"][...].astype(F32), nv, out_ref)

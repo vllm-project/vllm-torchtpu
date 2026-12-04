@@ -169,6 +169,9 @@ class _OpStatics:
     # TPU_MOE_TP_DECODE_PAD_ROWS: a token count between two kernel row counts
     # runs the kernel on the next one (see _kernel_rows). Same bits per row.
     pad_rows: bool = False
+    # TPU_MOE_TP_DECODE_AR_HOP_OPT: the diagonal chip's index XOR on a 2x2
+    # chip torus, found at arming (all_reduce.detect_2x2_diag_xor; 0: none).
+    hop_xor: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1231,6 +1234,7 @@ def _arm_layers(
     ag_pairs: int = 0,
     pieces: int = 0,
     rotated: bool = False,
+    hop: bool = False,
     **ar_options: int,
 ) -> int:
     """Shared arm loop across TP decode MoE adapters. `ag_pairs` / `pieces`:
@@ -1238,7 +1242,9 @@ def _arm_layers(
     runs with (TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES), as with
     `ar_options`, its other all_reduce.make_spec settings (rs_pair_rows:
     TPU_MOE_TP_DECODE_RS_PAIRS); `rotated`: resolve the rotated collectives'
-    places for the split op (TPU_MOE_PREFILL_ROTATED_COLLECTIVES)."""
+    places for the split op (TPU_MOE_PREFILL_ROTATED_COLLECTIVES); `hop`:
+    order the all-reduce's copies by chip distance where the chips form a
+    2x2 torus (TPU_MOE_TP_DECODE_AR_HOP_OPT; statics.hop_xor)."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     topo = _topology()  # collective: first, on every rank
@@ -1271,20 +1277,27 @@ def _arm_layers(
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
     ar_options = {k: v for k, v in ar_options.items() if v}
-    if plan and (ag_pairs > 0 or ar_options.get("rs_pair_rows", 0) > 0):
+    paired = ag_pairs > 0 or ar_options.get("rs_pair_rows", 0) > 0
+    hop_xor = 0
+    if plan and (paired or hop):
         assert not isinstance(topo, str)
         places = _chip_places(topo)
-        all_reduce.check_chip_pairs(places)
-        ids = [int(d.id) for d in topo.mesh.devices.flat]
-        log_obj.info(
-            "%s: chip-pair all-gather pairs (mesh indices: device ids @ chip "
-            "coords): %s",
-            log_tag,
-            "; ".join(
-                f"{i},{i + 1}: {ids[i]},{ids[i + 1]} @ {places[i][0]}"
-                for i in range(0, len(ids), 2)
-            ),
-        )
+        if paired:
+            all_reduce.check_chip_pairs(places)
+            ids = [int(d.id) for d in topo.mesh.devices.flat]
+            log_obj.info(
+                "%s: chip-pair all-gather pairs (mesh indices: device ids @ chip "
+                "coords): %s",
+                log_tag,
+                "; ".join(
+                    f"{i},{i + 1}: {ids[i]},{ids[i + 1]} @ {places[i][0]}"
+                    for i in range(0, len(ids), 2)
+                ),
+            )
+        if hop:
+            hop_xor = all_reduce.detect_2x2_diag_xor(places)
+            if hop_xor:
+                ar_options["hop_xor"] = hop_xor
     if plan and rotated:
         assert not isinstance(topo, str)
         if topo.mesh not in _ROTATED_PLACES:
@@ -1321,6 +1334,8 @@ def _arm_layers(
             )
         if mode == "all" or (mode == "drafter" and id(runner) not in known):
             statics = dataclasses.replace(statics, hbm_operands=True)
+        if hop_xor:
+            statics = dataclasses.replace(statics, hop_xor=hop_xor)
         setattr(layer.quant_method, op_attr, get_op_fn(topo.mesh, statics))
         runner._shared_experts = None
         runner._forward_entry = runner._select_forward()
