@@ -345,6 +345,9 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_GC_GEN0: int = 50000
     VLLM_TPU_L6_STEADY_STEP: bool = False
     VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
+    VLLM_TPU_L6_DECODE_CARRY: bool = False
+    VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_CHECK_STEPS: int = 0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
@@ -2120,6 +2123,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_STEADY_STEP_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_STEADY_STEP_CHECK", 0
     ),
+    # q38 L6 lever carry (RBPAR port, runner/decode_carry.py): on a steady
+    # async-spec decode chunk (same requests, order and scheduled tokens as the
+    # previous step, every request mapped, POSTFWD_FUSED) skip the input_ids /
+    # positions / seq_lens uploads and feed the previous step's corrected
+    # device tensors + (1 + K) to the post-forward program instead. Bit-exact
+    # by the host check. Default off. Host-only.
+    "VLLM_TPU_L6_DECODE_CARRY": env_bool("VLLM_TPU_L6_DECODE_CARRY", default=False),
+    # Diagnostic: every N carried chunks also run the upload path and compare
+    # on the host (synchronizes). 0 (default) never.
+    "VLLM_TPU_L6_DECODE_CARRY_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_DECODE_CARRY_CHECK", 0
+    ),
+    # Bounds every q38 L6 carry-family CHECK mode to the first N worker steps
+    # (counted by runner/decode_carry.py). 0 (default) leaves them unbounded.
+    "VLLM_TPU_L6_CHECK_STEPS": env_nonnegative_int("VLLM_TPU_L6_CHECK_STEPS", 0),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False

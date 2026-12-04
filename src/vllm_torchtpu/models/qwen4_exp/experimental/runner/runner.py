@@ -130,6 +130,7 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
 )
 from vllm_torchtpu.core import host_knobs as _host_knobs
+from vllm_torchtpu.runner import decode_carry as _decode_carry
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import seedfix as _seedfix
@@ -2855,32 +2856,54 @@ class Qwen38Runner(TPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
+        # q38 L6 lever carry (runner/decode_carry.py): a steady async-spec chunk
+        # skips the three uploads below and carries the previous step's
+        # corrected device tensors into the post-forward program instead.
+        l6 = (
+            _decode_carry.begin(
+                self,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                nsched=num_scheduled_tokens_per_req,
+                total=int(total_num_scheduled_tokens),
+                padded_total=int(padded_total_num_scheduled_tokens),
+                target=target_num_reqs,
+                layout_plan=layout_plan,
+            )
+            if _decode_carry.ENABLED
+            else None
         )
-        if self.uses_mrope:
-            if zero_pad_tail:
-                self.mrope_positions.cpu[
-                    :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
-                ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
+        if l6 is not None and l6.carry is not None:
+            self.input_ids = l6.carry.input_ids
+            self.position_ids = l6.carry.positions
+            seq_lens = l6.carry.seq_lens
         else:
-            self.position_ids = self.positions_cpu[local_token_slice].to(
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
                 self.device, non_blocking=True
             )
-        if use_max_model_len:
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_max_model_len
-        else:
-            assert self.num_reqs_most_model_len is not None
-            seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
-                self.device, non_blocking=True
-            )
-            target_num_reqs = self.num_reqs_most_model_len
+            if self.uses_mrope:
+                if zero_pad_tail:
+                    self.mrope_positions.cpu[
+                        :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
+                    ] = 0
+                self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            else:
+                self.position_ids = self.positions_cpu[local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+            if use_max_model_len:
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_max_model_len
+            else:
+                assert self.num_reqs_most_model_len is not None
+                seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
+                    self.device, non_blocking=True
+                )
+                target_num_reqs = self.num_reqs_most_model_len
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -2899,7 +2922,14 @@ class Qwen38Runner(TPUModelRunner):
         ):
             subtract_idx = None
             subtract_key = None
-            if steady is not None:
+            if l6 is not None and l6.carry is not None and l6.carry.map_same:
+                # q38 L6 lever carry: the recorded step had this step's requests,
+                # tokens and source positions, so its index uploads hold these
+                # values (the carry check implies the deferred path below). The
+                # steady entry is left as it is: its indices stay valid for its
+                # own key.
+                subtract_idx = (l6.carry.seq_idx_dev, l6.carry.pos_idx_dev)
+            elif steady is not None:
                 # The indices depend only on the token counts (in the key) and
                 # on where these requests sat in the previous step's results.
                 index_of = self._pre_async_results.req_id_to_index_copy
@@ -3073,6 +3103,15 @@ class Qwen38Runner(TPUModelRunner):
                 else None
             )
             if (
+                l6 is not None
+                and l6.carry is not None
+                and l6.carry.qsl_dev is not None
+                and spec_decode_metadata is not None
+            ):
+                # q38 L6 lever carry: same scheduled tokens and request bucket
+                # as the recorded step, so the same query_start_loc values.
+                query_start_loc = l6.carry.qsl_dev
+            elif (
                 steady_hit
                 and steady.query_start_loc is not None
                 and steady.layout_key == steady_layout
@@ -3123,12 +3162,20 @@ class Qwen38Runner(TPUModelRunner):
                 self._cached_logits_indices = logits_indices
                 self._cached_request_distribution = request_distribution
 
+        if l6 is not None:
+            l6.qsl_dev = query_start_loc
         # Compact-mamba: per-request recurrent-slot ids for this chunk. Only
         # built for hybrid models (slot pool initialized in
         # initialize_kv_cache); None otherwise so non-mamba models are
-        # unaffected.
+        # unaffected. q38 L6 lever carry: reuse the previous upload while
+        # unchanged.
         mamba_state_indices = (
-            self._build_mamba_state_indices(start_index, num_reqs, target_num_reqs)
+            self._build_mamba_state_indices(
+                start_index,
+                num_reqs,
+                target_num_reqs,
+                reuse_slot="l6_mamba_state_indices" if l6 is not None else None,
+            )
             if self._has_mamba_state
             else None
         )
@@ -3170,7 +3217,14 @@ class Qwen38Runner(TPUModelRunner):
                     self._cached_comb_views
                 )
             else:
-                combined_device = combined.to(self.device, non_blocking=True)
+                if l6 is not None:
+                    # q38 L6 lever carry: reuse the previous upload while
+                    # unchanged.
+                    combined_device = _decode_carry.reuse_upload(
+                        self, "l6_comb_request_distribution", combined, "comb"
+                    )
+                else:
+                    combined_device = combined.to(self.device, non_blocking=True)
                 request_distribution = combined_device[0:3]
                 mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
@@ -3182,7 +3236,10 @@ class Qwen38Runner(TPUModelRunner):
                 num_reqs,
                 num_scheduled_tokens_per_req,
                 spec_decode_metadata,
+                l6=l6,
             )
+        elif l6 is not None and l6.carry is not None:
+            seq_lens = _decode_carry.late_upload(self, l6)
 
         prefill_ckpt_offsets = None
         if self._prefill_ckpt_units is not None:
@@ -3260,16 +3317,23 @@ class Qwen38Runner(TPUModelRunner):
             )
 
         # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
+        if l6 is not None and l6.subst_out is not None:
+            # q38 L6 lever carry: the post-forward program's own (equal by
+            # construction).
+            cur_input_indices, pre_next_tokens_indices = l6.subst_out
+        else:
+            cur_input_indices, pre_next_tokens_indices = (
+                self._prepare_async_token_substitution_indices(
+                    start_index, num_reqs, num_scheduled_tokens_per_req
+                )
             )
-        )
 
         if not envs.VLLM_TPU_SEED_COPIES_LATE:
             self._collect_mamba_state_seed_copies(
                 scheduler_output, start_index, num_reqs
             )
+        if l6 is not None:
+            _decode_carry.end(self, l6)
 
         return (
             per_layer_attn_metadata,
@@ -3304,6 +3368,8 @@ class Qwen38Runner(TPUModelRunner):
             _agree.tick(self)
         if hostdiet.any_enabled():
             hostdiet.step()
+        if _decode_carry.ENABLED:
+            _decode_carry.begin_step(self)  # q38 L6 lever carry: the step counter
         if _host_knobs.ENABLED:
             _host_knobs.on_step("worker")  # q38 D1e VLLM_TPU_HOST_GC
         _d98_tick = self.__dict__.get("_d98_step_tick")
@@ -4229,6 +4295,9 @@ class Qwen38Runner(TPUModelRunner):
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
 
+        # q38 L6 lever carry: the per-request rejected count, for the next
+        # step's host check (runner/decode_carry.py).
+        carry_rej: dict[str, int] | None = {} if _decode_carry.ENABLED else None
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
             if not sampled_ids:
@@ -4243,6 +4312,8 @@ class Qwen38Runner(TPUModelRunner):
                 if pre_num_draft_per_req
                 else 0
             )
+            if carry_rej is not None:
+                carry_rej[req_id] = n_placeholder - len(sampled_ids)
             # At most (1 bonus + num_draft) tokens can commit this step, so the
             # optimistic placeholder count must cover the real sampled count.
             # num_sampled_tokens <= pre_num_placeholder_tokens guard.
@@ -4283,6 +4354,8 @@ class Qwen38Runner(TPUModelRunner):
             self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
         if hd_commit and hd_rows:
             self.input_batch.token_ids_cpu[hd_rows, hd_cols] = hd_vals
+        if carry_rej is not None:
+            _decode_carry.record_rejected(self, self._pre_async_results, carry_rej)
 
     def _stage_seed_copies_late(
         self, scheduler_output: "SchedulerOutput", start_index: int, num_reqs: int
