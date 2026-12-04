@@ -45,7 +45,9 @@ def tiles(m: int, k: int, n: int) -> tuple[int, int, int]:
     """(tm, tk, tn): one M block for decode sizes, K whole up to 4096, N <= 512."""
     tm = m if m <= 1024 else 512
     tk = k if k <= 4096 else _pick(k, (2048, 1024, 512))
-    tn = _pick(n, (512, 256, 128)) if n % 128 == 0 else n
+    # Timed on tpu7x (j-6a14c469-eb83-4905-8f69): N tiles of 2048 where they divide
+    # (qkvz, PLE key), else 512.
+    tn = _pick(n, (2048, 512, 256, 128)) if n % 128 == 0 else n
     return tm, tk, tn
 
 
