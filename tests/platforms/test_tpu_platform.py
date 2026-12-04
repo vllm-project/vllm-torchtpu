@@ -926,6 +926,26 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     assert events == ["engine_core", (("engine",), {"rank": 2})]
 
 
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("TPU_PP_HANDOFF", "buffered"),
+        ("TPU_PP_EARLY_LOAD_COMPLETION", "1"),
+        ("TPU_RAIDEN_SCHEDULER_COMPLETION", "1"),
+    ],
+)
+def test_engine_core_without_config_refuses_engine_side_flags(monkeypatch, flag, value):
+    monkeypatch.setattr(patch_registry, "apply", lambda stage: None)
+    run = Mock()
+    monkeypatch.setattr(
+        EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
+    )
+    monkeypatch.setenv(flag, value)
+    with pytest.raises(NotImplementedError, match=flag):
+        plugin._run_engine_core_with_tpu_patches("engine")
+    run.assert_not_called()
+
+
 def test_multimodal_stage_refreshes_direct_imports(isolated_registry, monkeypatch):
     import sys
     from types import ModuleType
