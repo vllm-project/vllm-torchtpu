@@ -58,6 +58,12 @@ def _host_vllm_config(tensor_parallel_group):
         yield
 
 
+@pytest.fixture(autouse=True)
+def _fp32_accum_router_flag(monkeypatch):
+    """The bf16-weight tier is opt-in; these tests cover it switched on."""
+    monkeypatch.setenv("TPU_MOE_ROUTER_FP32_ACCUM", "1")
+
+
 def _router_weight(seed=0):
     generator = torch.Generator().manual_seed(seed)
     return (
@@ -247,6 +253,28 @@ def test_tier_is_off_with_the_tpu_linear_method(
     )
     bf16_gate(x)
     assert not fp32_accumulated_calls
+    assert warnings[-1][0].startswith("TPU fp32-accumulated router GEMM is off")
+    assert warnings[-1][1] == "VllmUnquantizedLinearMethod"
+
+
+@torch.no_grad()
+def test_bf16_weight_tier_is_off_by_default(fp32_accumulated_calls, monkeypatch):
+    """Without TPU_MOE_ROUTER_FP32_ACCUM, bf16 gates keep upstream's logits."""
+    monkeypatch.delenv("TPU_MOE_ROUTER_FP32_ACCUM")
+    warnings = []
+    monkeypatch.setattr(
+        tpu_gate_linear.logger, "warning_once", lambda *args: warnings.append(args)
+    )
+    weight, x = _router_inputs(4)
+    gate = _loaded_gate(weight, params_dtype=BF16)
+    other_gate = _loaded_gate(
+        weight, params_dtype=BF16, quant_config=VllmUnquantizedConfig()
+    )
+    logits, _ = gate(x)
+    other_gate(x)
+    assert not fp32_accumulated_calls
+    assert not warnings
+    assert torch.equal(logits, logits.to(BF16).float())
 
 
 def test_reload_rebuilds_the_split():

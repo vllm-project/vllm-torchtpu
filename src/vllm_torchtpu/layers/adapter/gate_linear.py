@@ -20,9 +20,9 @@ adds upstream's ROCm bf16x3 design: the weight is split once after loading
 into three bf16 terms that sum back to it exactly.
 
 A bf16 router weight with fp32 logits falls back the same way, to a bf16
-``F.linear`` whose bf16 output is then cast to fp32. ``TpuGateLinear`` runs it
-with fp32 operands instead, which accumulates in fp32 as upstream's cuBLAS
-tier does on CUDA.
+``F.linear`` whose bf16 output is then cast to fp32. With
+``TPU_MOE_ROUTER_FP32_ACCUM=1``, ``TpuGateLinear`` runs it with fp32 operands
+instead, which accumulates in fp32 as upstream's cuBLAS tier does on CUDA.
 """
 
 from typing import cast
@@ -35,6 +35,7 @@ from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import 
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -128,18 +129,28 @@ class TpuGateLinear(GateLinear):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.allow_tpu_bf16x3_router_gemm = False
-        # out_dtype may still be None here (set_out_dtype), so forward checks it.
-        self._tpu_fp32_accumulated_router_gemm_capable = (
-            self.bias is None
-            and self.weight.dtype == torch.bfloat16
-            and type(self.quant_method) is UnquantizedLinearMethod
-        )
         # Exactly the plain method: a TPU or quantized one may change the
         # weight's layout or dtype. Unlike upstream's tiers, VLLM_BATCH_INVARIANT
-        # does not turn this one off: it never picks a kernel by token count.
+        # turns neither TPU tier off: neither picks a kernel by token count.
+        plain_method = type(self.quant_method) is UnquantizedLinearMethod
+        # out_dtype may still be None here (set_out_dtype), so forward checks it.
+        self._tpu_fp32_accumulated_router_gemm_capable = False
+        if (
+            envs.TPU_MOE_ROUTER_FP32_ACCUM
+            and self.bias is None
+            and self.weight.dtype == torch.bfloat16
+        ):
+            if plain_method:
+                self._tpu_fp32_accumulated_router_gemm_capable = True
+            elif self.out_dtype in (None, torch.float32):
+                logger.warning_once(
+                    "TPU fp32-accumulated router GEMM is off for bf16 router "
+                    "gates using %s; they keep upstream GateLinear's precision.",
+                    type(self.quant_method).__name__,
+                )
         if self.bias is not None or self.weight.dtype != torch.float32:
             return
-        if type(self.quant_method) is UnquantizedLinearMethod:
+        if plain_method:
             # Safe: UnquantizedLinearMethod holds no per-layer state.
             # pyrefly: ignore[bad-assignment]
             self.quant_method = _TpuGateLinearMethod()
