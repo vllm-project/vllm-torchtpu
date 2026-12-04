@@ -132,9 +132,14 @@ class TestTpuCompilerCache:
             different_kv = compute_tpu_compilation_hash(
                 self._config(num_gpu_blocks=2048)
             )
+            no_kv_base = compute_tpu_compilation_hash(self._config(), include_kv=False)
+            no_kv_diff = compute_tpu_compilation_hash(
+                self._config(num_gpu_blocks=2048), include_kv=False
+            )
 
         assert base != different_batch
         assert base != different_kv
+        assert no_kv_base == no_kv_diff
 
     def test_tpu_hash_covers_vllm_kv_cache_layout(self, monkeypatch):
         """vLLM resolves HND and LBHNC to one layout (one config hash), but the
@@ -528,6 +533,9 @@ class TestTpuCompilerCache:
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
             "TPU_LIBRARY_PATH",
+            "TPU_VISIBLE_DEVICE_PATHS",
+            "LWS_WORKER_INDEX",
+            "LWS_LEADER_ADDRESS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
@@ -1228,7 +1236,7 @@ class TestTpuCompilerCache:
         assert path == os.path.join(b.cache_dir, key)
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
         assert sorted(os.listdir(tmp_path / "hash")) == ["rank_0_0", "rank_1_0"]
-        assert os.listdir(b.cache_dir) == [key]
+        assert sorted(os.listdir(b.cache_dir)) == [key, f"{key}.fp"]
 
     def test_a_compiled_bucket_runs_from_its_saved_artifact(
         self, tmp_path, monkeypatch
@@ -1575,6 +1583,150 @@ class TestTpuCompilerCache:
         assert a.cache_dir is not None
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
 
+    def test_replay_from_peer_tries_later_candidates_and_honors_allowed_dirs(
+        self, tmp_path, monkeypatch
+    ):
+        """When the first peer's artifact belongs to another graph (or is
+        excluded by allowed_dirs), _replay_from_peer skips it without
+        unpickling and replays a matching peer's artifact instead."""
+        import pickle
+
+        import torch
+
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (r0, r1, r2, r3), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=4
+        )
+        other_graph = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
+        same_graph = torch.fx.symbolic_trace(lambda x: x + 1)
+
+        compile(r0, graph=other_graph)
+        compile(r1, graph=same_graph)
+
+        real_load = pickle.load
+        loaded_paths = []
+
+        def spy_load(f, *a, **kw):
+            loaded_paths.append(getattr(f, "name", None))
+            return real_load(f, *a, **kw)
+
+        monkeypatch.setattr(pickle, "load", spy_load)
+        fn, _ = compile(r2, graph=same_graph)
+        assert compiled == [0, 1]
+        assert fn() == "entry-from-rank-1"
+        # r0's mismatched artifact was rejected by its .fp sidecar before pickle.load.
+        assert len(loaded_paths) == 1
+        assert "rank_1_0" in (loaded_paths[0] or "")
+
+        # With allowed_dirs={"rank_0_0"}, r3 ignores r1's matching artifact
+        # and skips r0's non-matching artifact, so r3 compiles locally.
+        with wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
+            compile(r3, graph=same_graph)
+        assert compiled == [0, 1, 3]
+        assert replayed == [
+            "entry-from-rank-0",
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+            "entry-from-rank-3",
+        ]
+
+    def test_peer_replay_sidecar_ordering_and_missing_or_stale_fp(
+        self, tmp_path, monkeypatch
+    ):
+        """Sidecar `.fp` is written/linked before the artifact, removed when
+        fingerprint is None, and missing `.fp` skips unpickling."""
+        import os
+        import pickle
+
+        import torch
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (r0, r1), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=2
+        )
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+
+        order: list[str] = []
+        orig_replace = os.replace
+
+        def spy_replace(src, dst):
+            order.append(os.path.basename(dst))
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        compile(r0, graph=graph)
+        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+
+        order.clear()
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            compile(r1, graph=graph)
+        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
+
+        # Removing .fp causes a fresh peer to skip the artifact without unpickling.
+        fp_path = tmp_path / "hash" / "rank_0_0" / "backbone" / "artifact_bucket.fp"
+        fp_path.unlink()
+        (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket").unlink()
+        (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket.fp").unlink()
+        unpickled = []
+        orig_load = pickle.load
+        monkeypatch.setattr(
+            pickle, "load", lambda f: unpickled.append(f.name) or orig_load(f)
+        )
+        fp = tpu_compiler._graph_fingerprint(graph)
+        assert fp is not None
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            assert r1._replay_from_peer("artifact_bucket", graph, False, fp) is None
+        assert unpickled == []
+
+        # _save_handle removes any stale .fp when fingerprint is None.
+        fp_path.write_text("stale_fp")
+        r0._save_handle(
+            "artifact_bucket", str(fp_path.with_suffix("")), "e", graph, False, None
+        )
+        assert not fp_path.exists()
+
+        # Hard-linked peers sharing an inode are only unpickled once if _replay refuses.
+        r2 = self._peer_compilers(tmp_path, monkeypatch, n=3)[0][2]
+        r0._save_handle(
+            "shared_inode",
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
+            "e",
+            graph,
+            False,
+            fp,
+        )
+        assert r1._link_artifact(
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
+            str(tmp_path / "hash" / "rank_1_0" / "backbone" / "shared_inode"),
+        )
+        replay_calls = []
+        monkeypatch.setattr(
+            r2, "_replay", lambda *args, **kwargs: replay_calls.append(args[0]) or None
+        )
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            assert r2._replay_from_peer("shared_inode", graph, False, fp) is None
+        assert len(replay_calls) == 1
+
+        # Failed .fp replace cleans up fp_tmp instead of leaving it behind.
+        def fail_fp_replace(src, dst):
+            if dst.endswith(".fp"):
+                raise OSError("disk full")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_fp_replace)
+        r0._save_handle(
+            "fp_cleanup",
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "fp_cleanup"),
+            "e",
+            graph,
+            False,
+            fp,
+        )
+        assert not list((tmp_path / "hash" / "rank_0_0" / "backbone").glob("*.tmp"))
+
 
 class TestTpuArtifactStore:
     """additional_config["tpu_artifact_store"]: a bucket compiled under one
@@ -1659,7 +1811,7 @@ class TestTpuArtifactStore:
         assert fn() == "entry-from-rank-0"
         # vLLM's new directory gets the artifact too, as the same file.
         assert os.path.samefile(handle[1], first[1])
-        (entry,) = os.listdir(t.store)
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
         assert os.path.samefile(t.store / entry, first[1])
 
     @pytest.mark.parametrize(
@@ -1846,7 +1998,7 @@ class TestTpuArtifactStore:
     ):
         t = self._setup(tmp_path, monkeypatch)
         t.compile(vllm_hash="hashA")
-        (entry,) = os.listdir(t.store)
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
         # A damaged entry, as a new file: the vLLM directory keeps its own.
         os.remove(t.store / entry)
         (t.store / entry).write_bytes(b"corrupt")
@@ -1886,7 +2038,7 @@ class TestTpuArtifactStore:
 
         t = self._setup(tmp_path, monkeypatch)
         _, _, handle = t.compile(vllm_hash="hashA")
-        (entry,) = os.listdir(t.store)
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
         # Damage the shared file: both names now hold the stale artifact.
         with open(handle[1], "wb") as f:
             f.write(b"corrupt")
@@ -1915,7 +2067,7 @@ class TestTpuArtifactStore:
 
         t.compile(rank="rank_0_0")
         assert t.fb.compiled == [1]
-        (entry,) = os.listdir(t.store)
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
         assert os.path.samefile(t.store / entry, peer[1])
 
         t.compile(vllm_hash="hashB", rank="rank_0_0")

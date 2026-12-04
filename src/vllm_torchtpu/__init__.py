@@ -180,12 +180,15 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""
+    import functools
+
     from vllm.compilation import caching
 
     original = caching.aot_compile_hash_factors
     if getattr(original, "_tpu_compiler_hash_patch", False):
         return
 
+    @functools.wraps(original)
     def tpu_aot_compile_hash_factors(vllm_config):
         from vllm_torchtpu.compilation import shape_variants
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -536,6 +539,30 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+
+        scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
+        if scheduler == "claims":
+            cc = (
+                getattr(pairs[0][0].vllm_config, "compilation_config", None)
+                if pairs
+                else None
+            )
+            cache_dir = getattr(cc, "cache_dir", None)
+            if (
+                cache_dir
+                and os.path.basename(os.path.dirname(cache_dir)) == "profile_cache"
+            ):
+                compile_rotated(pairs, local_rank)
+                return
+
+            from vllm_torchtpu.compilation.peer_replay import compile_claimed
+
+            # Without claims, fall back to the rotated order, which never waits
+            # on a peer: the static deal below can hang a pipeline leg.
+            if not compile_claimed(pairs, compile_entry):
+                compile_rotated(pairs, local_rank)
+            return
 
         host = host_slot()
         if host is None:
@@ -620,12 +647,20 @@ def _patch_vllm_compile_all_ranges() -> None:
         if to_compile:
             compile_ranges(to_compile)
 
-        # Only the last trace stays live (shape_variants.retrace replaced the
-        # earlier ones), so only its refused buckets are handed over; an
-        # earlier trace's would be checked against a graph that never runs.
-        live = max((getattr(b, "_tpu_trace", 0) for b in backends), default=0)
+        # Only the last trace of each compiled module stays live
+        # (shape_variants.retrace replaced the earlier ones), so only its
+        # refused buckets are handed over; an earlier trace's would be checked
+        # against a graph that never runs. Modules are told apart by the
+        # compiled module whose routed call traced them
+        # (compilation/bucket_filter; None for a model that does not route
+        # buckets): a partial retrace keeps the other module's older trace live.
+        live: dict[object, int] = {}
+        for b in backends:
+            module = getattr(b, "_tpu_serves", None)
+            live[module] = max(live.get(module, 0), getattr(b, "_tpu_trace", 0))
         for backend, range_entry in to_hand_over:
-            if getattr(backend, "_tpu_trace", 0) == live:
+            module = getattr(backend, "_tpu_serves", None)
+            if getattr(backend, "_tpu_trace", 0) == live[module]:
                 compile_entry(backend, range_entry)
             else:
                 range_entry.runnable = shape_variants.refusing_runnable(
