@@ -1,0 +1,705 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""DeepSeek-V4.1 single-bank word-pool KV-cache planning, allocation, and overlay."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from collections import defaultdict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    KVCacheConfig,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
+
+from vllm_torchtpu.core.zeroing_circular_buffer import (
+    to_zeroing_circular_buffer_spec,
+)
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+logger = init_logger(__name__)
+
+type RawCachePool = Tensor
+
+ROW_WORDS: int = 128
+ROPE_WORDS: int = 32
+WORD_BYTES: int = torch.int32.itemsize
+ROW_BYTES: int = ROW_WORDS * WORD_BYTES
+ROPE_COMPANION_DIVISOR: int = ROW_WORDS // ROPE_WORDS
+SPARSECORE_MAX_TENSOR_BYTES: int = 16 << 30
+
+# Both MLA and Indexer layers emit MLAAttentionSpec; suffix matching separates
+# TensorCore-only Indexer caches (no 1:4 companion RoPE pool) without coupling
+# to a specific cache dtype.
+_INDEXER_SUFFIX: str = ".indexer.k_cache"
+_MIN_MOSAIC_SUBLANES: int = 8
+_MIN_MLA_STATES_FOR_ROPE_SUBLANES: int = _MIN_MOSAIC_SUBLANES * ROPE_COMPANION_DIVISOR
+_TARGET_ROWS_PER_BLOCK: int = 64
+_MAX_AUTO_MLA_BLOCK_SIZE: int = 256
+
+
+class DsV41CacheLayer(nn.Module):
+    """Base marker class for DeepSeek-V4.1 layers bound to word-pool caches."""
+
+    def bind_kv_cache(
+        self,
+        kv_cache: Any,
+        *,
+        raw_cache: RawCachePool | None = None,
+        layout: tuple[tuple[int, ...], torch.dtype, int, int] | None = None,
+        rope_pool: RawCachePool | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class _PendingLayerBinding:
+    bound_cache: Tensor | tuple[Tensor, Tensor]
+    raw_pool: RawCachePool
+    layout: tuple[tuple[int, ...], torch.dtype, int, int]
+    rope_pool: RawCachePool | None = None
+
+
+def is_cache_for_ds_v41(module: object) -> bool:
+    return isinstance(module, DsV41CacheLayer)
+
+
+def _mla_nope_rows(spec: MLAAttentionSpec, block_size: int | None = None) -> int:
+    bs = spec.block_size if block_size is None else block_size
+    num_states = bs // int(spec.tokens_per_state)
+    # Use `head_size` (512B NoPE-only, uint8), not `state_content_size_bytes`
+    # (640B = NoPE + 128B RoPE), since RoPE lives in a separate 1:4 pool.
+    return (num_states * spec.head_size) // ROW_BYTES
+
+
+def _indexer_rows(spec: MLAAttentionSpec, block_size: int | None = None) -> int:
+    bs = spec.block_size if block_size is None else block_size
+    num_states = bs // int(spec.tokens_per_state)
+    return (num_states * spec.state_content_size_bytes) // ROW_BYTES
+
+
+def _pack_homogeneous_bins(
+    items: list[tuple[str, int]],
+    max_rows_per_block: int,
+) -> list[tuple[int, list[tuple[str, int, int]]]]:
+    by_rows: dict[int, list[str]] = defaultdict(list)
+    for name, item_rows in items:
+        by_rows[item_rows].append(name)
+
+    bins: list[tuple[int, list[tuple[str, int, int]]]] = []
+    for item_rows in sorted(by_rows.keys(), reverse=True):
+        names = by_rows[item_rows]
+        max_items = max(1, max_rows_per_block // item_rows)
+        cursor = 0
+        while cursor < len(names):
+            remaining = len(names) - cursor
+            chunk_count = prev_power_of_2(min(remaining, max_items))
+            placements = [
+                (names[cursor + idx], item_rows, idx * item_rows)
+                for idx in range(chunk_count)
+            ]
+            bins.append((chunk_count * item_rows, placements))
+            cursor += chunk_count
+    return bins
+
+
+def _count_overlay_slots(pool_rows_per_block: list[int], req_rows: int) -> int:
+    if req_rows <= 0:
+        return 0
+    return sum(
+        rows // req_rows
+        for rows in pool_rows_per_block
+        if rows >= req_rows and rows % req_rows == 0
+    )
+
+
+def _collect_overlay_slots(
+    non_rope_raw_pools: list[Tensor],
+    req_rows: int,
+) -> list[tuple[Tensor, int, int]]:
+    slots: list[tuple[Tensor, int, int]] = []
+    for raw_pool in non_rope_raw_pools:
+        rows_per_block = int(raw_pool.shape[1])
+        if rows_per_block >= req_rows and rows_per_block % req_rows == 0:
+            for sub_idx in range(rows_per_block // req_rows):
+                slots.append((raw_pool, rows_per_block, sub_idx * req_rows))
+    return slots
+
+
+def _min_non_rope_rows_per_block(
+    mla_specs: list[tuple[str, MLAAttentionSpec]],
+    idx_specs: list[tuple[str, MLAAttentionSpec]],
+    mla_block_size: int,
+    max_indexer_rows_per_block: int,
+) -> list[int]:
+    idx_items = [
+        (name, _indexer_rows(spec, mla_block_size)) for name, spec in idx_specs
+    ]
+    idx_rows = [
+        bin_rows
+        for bin_rows, _ in _pack_homogeneous_bins(idx_items, max_indexer_rows_per_block)
+    ]
+    mla_items = [
+        (name, _mla_nope_rows(spec, mla_block_size)) for name, spec in mla_specs
+    ]
+    # `num_blocks` is unknown here, so the 16 GiB SparseCore cap may prevent MLA
+    # layers from merging up to 64 rows at allocation time. Assume the worst case
+    # (cap = widest single MLA layer) so we never overestimate overlay slots.
+    min_mla_cap = min(
+        _TARGET_ROWS_PER_BLOCK,
+        max((r for _, r in mla_items), default=_MIN_MOSAIC_SUBLANES),
+    )
+    mla_rows = [
+        bin_rows for bin_rows, _ in _pack_homogeneous_bins(mla_items, min_mla_cap)
+    ]
+    return [*mla_rows, *idx_rows]
+
+
+def _pad_group_specs_to_slot_cap(
+    updated: dict[str, KVCacheSpec],
+    specs: list[tuple[str, Any]],
+    slots: int,
+    target_block_bytes: int,
+) -> None:
+    if not specs:
+        return
+    unpadded_bytes = specs[0][1].real_page_size_bytes
+    if slots <= 0:
+        for name, spec in specs:
+            updated[name] = dataclasses.replace(
+                spec, page_size_padded=max(target_block_bytes, unpadded_bytes)
+            )
+        return
+    if len(specs) > slots and target_block_bytes // unpadded_bytes > slots:
+        min_padded_bytes = (target_block_bytes // (slots + 1)) + 1
+        padded_bytes = min(
+            target_block_bytes,
+            ((min_padded_bytes + ROW_BYTES - 1) // ROW_BYTES) * ROW_BYTES,
+        )
+        for name, spec in specs:
+            updated[name] = dataclasses.replace(spec, page_size_padded=padded_bytes)
+
+
+class DsV41KVCacheAllocator:
+    """Plans and materializes single-bank ``int32[N, R, 128]`` KV pools for DSv4.1."""
+
+    def __init__(self, runner: TPUModelRunner) -> None:
+        self.runner = runner
+        self._pending_bindings: dict[str, _PendingLayerBinding] = {}
+        self._zero_src_by_bucket: dict[int, Tensor] = {}
+
+    @staticmethod
+    def prepare_kv_cache_specs(
+        kv_cache_specs: dict[str, KVCacheSpec],
+        default_block_size: int,
+    ) -> dict[str, KVCacheSpec]:
+        mla_specs: list[tuple[str, MLAAttentionSpec]] = []
+        idx_specs: list[tuple[str, MLAAttentionSpec]] = []
+        swa_specs: list[tuple[str, SlidingWindowMLASpec]] = []
+        state_specs: list[tuple[str, CircularBufferSpec]] = []
+
+        for name, spec in kv_cache_specs.items():
+            if isinstance(spec, SlidingWindowMLASpec):
+                swa_specs.append((name, spec))
+            elif isinstance(spec, MLAAttentionSpec):
+                if name.endswith(_INDEXER_SUFFIX):
+                    idx_specs.append((name, spec))
+                else:
+                    mla_specs.append((name, spec))
+            elif isinstance(spec, CircularBufferSpec):
+                state_specs.append((name, spec))
+
+        if not mla_specs and not idx_specs:
+            return kv_cache_specs
+
+        lcm_ratio = math.lcm(
+            *(int(spec.tokens_per_state) for _, spec in (*mla_specs, *idx_specs))
+        )
+        # Keep mla_block_size a multiple of 32 * lcm_ratio so compressed RoPE
+        # (1/4-row) and Indexer (1/2-row) pages each span at least
+        # _MIN_MOSAIC_SUBLANES (8) rows, matching the paged cache kernel tile height.
+        min_mla_bs = _MIN_MLA_STATES_FOR_ROPE_SUBLANES * lcm_ratio
+        mla_bs = math.lcm(max(1, default_block_size), min_mla_bs)
+
+        swa_rows = (
+            max(spec.real_page_size_bytes // ROW_BYTES for _, spec in swa_specs)
+            if swa_specs
+            else 0
+        )
+        state_rows = (
+            max(spec.real_page_size_bytes // ROW_BYTES for _, spec in state_specs)
+            if state_specs
+            else 0
+        )
+        # Cap Indexer bin height at 64 rows, or larger to fit one SWA/State page.
+        max_indexer_rows_per_block = next_power_of_2(
+            max(_TARGET_ROWS_PER_BLOCK, swa_rows, state_rows)
+        )
+
+        # Widen `mla_bs` on tiny configs until non-RoPE raw pools fit >= 1
+        # SWA/State overlay slot. Here, "overlay" means SWA/State pages are
+        # co-located inside the physical NoPE and Indexer pools rather than
+        # allocating separate HBM tensors.
+        initial_mla_bs = mla_bs
+        while True:
+            non_rope_rows = _min_non_rope_rows_per_block(
+                mla_specs, idx_specs, mla_bs, max_indexer_rows_per_block
+            )
+            swa_slots = _count_overlay_slots(non_rope_rows, swa_rows)
+            state_slots = _count_overlay_slots(non_rope_rows, state_rows)
+            if (
+                (swa_rows == 0 or swa_slots > 0)
+                and (state_rows == 0 or state_slots > 0)
+            ) or mla_bs * 2 > _MAX_AUTO_MLA_BLOCK_SIZE:
+                break
+            mla_bs *= 2
+
+        if mla_bs != default_block_size:
+            reasons: list[str] = []
+            if initial_mla_bs != default_block_size:
+                reasons.append("sublane/ratio alignment")
+            if mla_bs != initial_mla_bs:
+                reasons.append("SWA/State overlay-slot widening")
+            logger.info_once(
+                "DeepSeek-V4.1 MLA/Indexer block_size adjusted from %d to %d (%s).",
+                default_block_size,
+                mla_bs,
+                " and ".join(reasons),
+            )
+
+        updated = dict(kv_cache_specs)
+        for name, spec in (*mla_specs, *idx_specs):
+            updated[name] = dataclasses.replace(
+                spec, block_size=mla_bs, page_size_padded=None
+            )
+        # Opt DSv4.1 compressor ring specs into ZeroingCircularBufferManager so
+        # newly claimed mixed-dtype state blocks are zeroed before first use.
+        zeroing_state_specs: list[tuple[str, CircularBufferSpec]] = []
+        for name, spec in state_specs:
+            zeroing_spec = to_zeroing_circular_buffer_spec(spec)
+            updated[name] = zeroing_spec
+            zeroing_state_specs.append((name, zeroing_spec))
+
+        # `anchor_bytes` sums MLA NoPE + separate RoPE banks and Indexer pages,
+        # so `anchor_bytes // real_page_size_bytes` overcounts usable overlay
+        # slots. Using `swa_slots` / `state_slots` computed from
+        # `_min_non_rope_rows_per_block`, pad `page_size_padded` below so
+        # vLLM's `get_kv_cache_groups` caps each SWA/State group to fit.
+        anchor_bytes = sum(
+            updated[name].page_size_bytes for name, _ in (*mla_specs, *idx_specs)
+        )
+        # If non-RoPE pools still cannot fit SWA/State, budget dedicated overflow
+        # rows into `target_block_bytes` so vLLM accounts for their HBM.
+        extra_swa_rows = swa_rows if (swa_rows > 0 and swa_slots == 0) else 0
+        # If state did not fit in MLA/Indexer pools, first try overlaying it onto
+        # the SWA overflow pool (matching initialize_kv_cache); only budget a
+        # separate state overflow pool if it still does not fit.
+        if (
+            state_rows > 0
+            and state_slots == 0
+            and extra_swa_rows >= state_rows
+            and extra_swa_rows % state_rows == 0
+        ):
+            state_slots = extra_swa_rows // state_rows
+        extra_state_rows = state_rows if (state_rows > 0 and state_slots == 0) else 0
+        target_block_bytes = (
+            anchor_bytes + (extra_swa_rows + extra_state_rows) * ROW_BYTES
+        )
+
+        # Avoid > available slots per BLHNC group: excess same-group SWA/State
+        # layers cannot share non-RoPE pools and would allocate unbudgeted HBM.
+        _pad_group_specs_to_slot_cap(updated, swa_specs, swa_slots, target_block_bytes)
+        _pad_group_specs_to_slot_cap(
+            updated, zeroing_state_specs, state_slots, target_block_bytes
+        )
+
+        return updated
+
+    def _classify_layers(
+        self,
+        kv_cache_config: KVCacheConfig,
+        per_layer_spec: Callable[[str], KVCacheSpec],
+    ) -> tuple[
+        list[tuple[str, MLAAttentionSpec]],
+        list[tuple[str, MLAAttentionSpec]],
+        list[list[tuple[str, SlidingWindowMLASpec]]],
+        list[list[tuple[str, CircularBufferSpec]]],
+    ]:
+        mla_layers: list[tuple[str, MLAAttentionSpec]] = []
+        idx_layers: list[tuple[str, MLAAttentionSpec]] = []
+        swa_groups: list[list[tuple[str, SlidingWindowMLASpec]]] = []
+        state_groups: list[list[tuple[str, CircularBufferSpec]]] = []
+
+        for group in kv_cache_config.kv_cache_groups:
+            swa_in_group: list[tuple[str, SlidingWindowMLASpec]] = []
+            state_in_group: list[tuple[str, CircularBufferSpec]] = []
+            for name in group.layer_names:
+                if name in self.runner.shared_kv_cache_layers:
+                    continue
+                spec = per_layer_spec(name)
+                if isinstance(spec, SlidingWindowMLASpec):
+                    swa_in_group.append((name, spec))
+                elif isinstance(spec, MLAAttentionSpec):
+                    if name.endswith(_INDEXER_SUFFIX):
+                        idx_layers.append((name, spec))
+                    else:
+                        mla_layers.append((name, spec))
+                elif isinstance(spec, CircularBufferSpec):
+                    state_in_group.append((name, spec))
+                else:
+                    raise ValueError(
+                        f"Unsupported DeepSeek-V4.1 KV cache layer {name!r}: {spec!r}"
+                    )
+            if swa_in_group:
+                swa_groups.append(swa_in_group)
+            if state_in_group:
+                state_groups.append(state_in_group)
+
+        return mla_layers, idx_layers, swa_groups, state_groups
+
+    def initialize_kv_cache(
+        self,
+        kv_cache_config: KVCacheConfig,
+        per_layer_spec: Callable[[str], KVCacheSpec],
+        kv_caches: dict[str, Any],
+    ) -> None:
+        self._pending_bindings.clear()
+        num_blocks = kv_cache_config.num_blocks
+        device = self.runner.device
+        mla_layers, idx_layers, swa_groups, state_groups = self._classify_layers(
+            kv_cache_config, per_layer_spec
+        )
+
+        raw_tensors: list[Tensor] = []
+        non_rope_raw_pools: list[Tensor] = []
+
+        def _alloc_pool(rows_per_block: int) -> Tensor:
+            pool = torch.zeros(
+                (num_blocks, rows_per_block, ROW_WORDS),
+                dtype=torch.int32,
+                device=device,
+            )
+            raw_tensors.append(pool)
+            return pool
+
+        raw_max_sc_rows = SPARSECORE_MAX_TENSOR_BYTES // (
+            max(num_blocks, 1) * ROW_BYTES
+        )
+        max_mla_rows_per_block = min(
+            _TARGET_ROWS_PER_BLOCK, max(_MIN_MOSAIC_SUBLANES, raw_max_sc_rows)
+        )
+
+        max_swa_rows = max(
+            (
+                spec.real_page_size_bytes // ROW_BYTES
+                for group in swa_groups
+                for _, spec in group
+            ),
+            default=0,
+        )
+        max_state_rows = max(
+            (
+                spec.real_page_size_bytes // ROW_BYTES
+                for group in state_groups
+                for _, spec in group
+            ),
+            default=0,
+        )
+        max_indexer_rows_per_block = next_power_of_2(
+            max(_TARGET_ROWS_PER_BLOCK, max_swa_rows, max_state_rows)
+        )
+
+        mla_packable: list[tuple[str, int]] = []
+        mla_spec_by_name = dict(mla_layers)
+        for name, spec in mla_layers:
+            nope_rows = _mla_nope_rows(spec)
+            if nope_rows > raw_max_sc_rows:
+                req_gib = (num_blocks * nope_rows * ROW_BYTES) / (1 << 30)
+                raise ValueError(
+                    f"MLA layer {name!r} requires {req_gib:.2f} GiB "
+                    f"({num_blocks} blocks x {nope_rows} rows), exceeding the "
+                    f"16 GiB single-bank SparseCore limit "
+                    f"(max_sc_rows={raw_max_sc_rows})"
+                )
+            mla_packable.append((name, nope_rows))
+
+        mla_bins = _pack_homogeneous_bins(mla_packable, max_mla_rows_per_block)
+        idx_spec_by_name = dict(idx_layers)
+        idx_items = [(name, _indexer_rows(spec)) for name, spec in idx_layers]
+        idx_bins = _pack_homogeneous_bins(idx_items, max_indexer_rows_per_block)
+
+        # Defer RoPE allocation so `raw_tensors` groups all non-RoPE pools
+        # before their companion RoPE pools.
+        pending_rope_allocs: list[tuple[int, Tensor, list[tuple[str, int, int]]]] = []
+        for rows_per_block, placements in mla_bins:
+            nope_pool = _alloc_pool(rows_per_block)
+            non_rope_raw_pools.append(nope_pool)
+            pending_rope_allocs.append((rows_per_block, nope_pool, placements))
+
+        for rows_per_block, placements in idx_bins:
+            idx_pool = _alloc_pool(rows_per_block)
+            non_rope_raw_pools.append(idx_pool)
+            for name, _item_rows, row_offset in placements:
+                spec = idx_spec_by_name[name]
+                kv_caches[name] = idx_pool
+                self._pending_bindings[name] = _PendingLayerBinding(
+                    bound_cache=idx_pool,
+                    raw_pool=idx_pool,
+                    layout=(
+                        (num_blocks, spec.num_states, spec.head_size),
+                        torch.bfloat16,
+                        rows_per_block * ROW_BYTES,
+                        row_offset * ROW_BYTES,
+                    ),
+                )
+
+        # Avoid pairing heterogeneous RoPE layers into one pool: csa_gather shares
+        # one physical page table across NoPE and RoPE banks.
+        for rows_per_block, nope_pool, placements in pending_rope_allocs:
+            rope_pool = _alloc_pool(rows_per_block // ROPE_COMPANION_DIVISOR)
+            for name, item_rows, row_offset in placements:
+                spec = mla_spec_by_name[name]
+                assert item_rows == _mla_nope_rows(spec)
+                bound_pair = (nope_pool, rope_pool)
+                kv_caches[name] = bound_pair
+                self._pending_bindings[name] = _PendingLayerBinding(
+                    bound_cache=bound_pair,
+                    raw_pool=nope_pool,
+                    layout=(
+                        (num_blocks, spec.num_states, spec.head_size),
+                        torch.uint8,
+                        rows_per_block * ROW_BYTES,
+                        row_offset * ROW_BYTES,
+                    ),
+                    rope_pool=rope_pool,
+                )
+
+        non_rope_raw_pools.sort(key=lambda t: t.shape[1], reverse=True)
+
+        if swa_groups:
+            first_swa_spec = swa_groups[0][0][1]
+            swa_rows = first_swa_spec.real_page_size_bytes // ROW_BYTES
+            swa_slots = _collect_overlay_slots(non_rope_raw_pools, swa_rows)
+
+            for group_layers in swa_groups:
+                for pos, (name, spec) in enumerate(group_layers):
+                    page_rows = spec.real_page_size_bytes // ROW_BYTES
+                    if page_rows == swa_rows:
+                        # Fallback when non-RoPE pools have 0 slots (oversized
+                        # block_size or SWA-only tests); not hit on standard
+                        # DSv4.1 configs where non-RoPE pools fit every group.
+                        while pos >= len(swa_slots):
+                            overflow = _alloc_pool(page_rows)
+                            non_rope_raw_pools.append(overflow)
+                            swa_slots.append((overflow, page_rows, 0))
+                        raw_pool, rows_per_block, row_offset = swa_slots[pos]
+                    else:
+                        # Fallback for heterogeneous SWA page sizes; not hit on
+                        # DSv4.1 where all SWA layers share one spec.
+                        overflow = _alloc_pool(page_rows)
+                        non_rope_raw_pools.append(overflow)
+                        raw_pool, rows_per_block, row_offset = overflow, page_rows, 0
+
+                    # Expose a 4D [num_blocks, *, block_size, *] view with
+                    # shape[0] == num_blocks (read by NgramHashState.ensure_cache
+                    # and block-coverage checks).
+                    view_rows = int(raw_pool.shape[1])
+                    swa_view = raw_pool.view(
+                        num_blocks,
+                        max(1, view_rows // spec.block_size),
+                        spec.block_size,
+                        (view_rows * ROW_WORDS)
+                        // (max(1, view_rows // spec.block_size) * spec.block_size),
+                    )
+                    kv_caches[name] = swa_view
+                    self._pending_bindings[name] = _PendingLayerBinding(
+                        bound_cache=swa_view,
+                        raw_pool=raw_pool,
+                        layout=(
+                            (num_blocks, spec.block_size, spec.head_size),
+                            torch.bfloat16,
+                            rows_per_block * ROW_BYTES,
+                            row_offset * ROW_BYTES,
+                        ),
+                    )
+
+        if state_groups:
+            first_state_spec = state_groups[0][0][1]
+            state_rows = first_state_spec.real_page_size_bytes // ROW_BYTES
+            state_slots = _collect_overlay_slots(non_rope_raw_pools, state_rows)
+
+            for group_layers in state_groups:
+                for pos, (name, spec) in enumerate(group_layers):
+                    req_rows = spec.real_page_size_bytes // ROW_BYTES
+                    if req_rows == state_rows:
+                        # Same 0-slot / heterogeneous fallbacks as SWA above
+                        # (not hit on standard DSv4.1 configs).
+                        while pos >= len(state_slots):
+                            overflow = _alloc_pool(req_rows)
+                            non_rope_raw_pools.append(overflow)
+                            state_slots.append((overflow, req_rows, 0))
+                        raw_pool, rows_per_block, row_offset = state_slots[pos]
+                    else:
+                        overflow = _alloc_pool(req_rows)
+                        non_rope_raw_pools.append(overflow)
+                        raw_pool, rows_per_block, row_offset = overflow, req_rows, 0
+
+                    kv_caches[name] = raw_pool
+                    self._pending_bindings[name] = _PendingLayerBinding(
+                        bound_cache=raw_pool,
+                        raw_pool=raw_pool,
+                        layout=(
+                            (num_blocks, spec.block_size, spec.head_size),
+                            spec.dtype,
+                            rows_per_block * ROW_BYTES,
+                            row_offset * ROW_BYTES,
+                        ),
+                    )
+
+        self._validate_group_disjointness(kv_cache_config)
+        self.runner.kv_cache_raw_tensors = raw_tensors
+        self.runner.ds_v41_zero_owner = self
+        if raw_tensors:
+            synchronize_tensors(raw_tensors)
+        if raw_tensors and not self.runner.enforce_eager:
+            self.runner._precompile_mamba_state_seed_copies()
+
+        logger.info(
+            "DeepSeek-V4.1 KV cache: %d contiguous root pools (%s rows/block) "
+            "for %d layers (mla=%d, indexer=%d, swa=%d in %d group(s), "
+            "state=%d in %d group(s)), num_blocks=%d",
+            len(raw_tensors),
+            [int(t.shape[1]) for t in raw_tensors],
+            len(kv_caches),
+            len(mla_layers),
+            len(idx_layers),
+            sum(len(g) for g in swa_groups),
+            len(swa_groups),
+            sum(len(g) for g in state_groups),
+            len(state_groups),
+            num_blocks,
+        )
+
+    def bind_paged_caches(self, forward_context: Mapping[str, Any]) -> None:
+        if not self._pending_bindings:
+            return
+        for name, target in self.runner.shared_kv_cache_layers.items():
+            if target in self._pending_bindings and name not in self._pending_bindings:
+                self._pending_bindings[name] = self._pending_bindings[target]
+
+        for name, binding in self._pending_bindings.items():
+            layer = forward_context.get(name)
+            if isinstance(layer, DsV41CacheLayer):
+                layer.bind_kv_cache(
+                    binding.bound_cache,
+                    raw_cache=binding.raw_pool,
+                    layout=binding.layout,
+                    rope_pool=binding.rope_pool,
+                )
+
+    def zero_blocks(
+        self,
+        block_ids: list[int],
+        *,
+        split: int = 1,
+        copy_blocks_fn: Callable[[list[Tensor], Tensor, Tensor], Any] | None = None,
+    ) -> None:
+        raws = self.runner.kv_cache_raw_tensors
+        if not block_ids or not raws:
+            return
+        num_pool_blocks = int(raws[0].shape[0])
+        dst_ids = [
+            bid * split + sub
+            for bid in block_ids
+            if bid > 0
+            for sub in range(split)
+            if bid * split + sub < num_pool_blocks
+        ]
+        if not dst_ids:
+            return
+        if raws[0].device.type == "cpu":
+            idx = torch.tensor(dst_ids, dtype=torch.long)
+            for raw in raws:
+                if int(raw[0].abs().max().item()) != 0:
+                    raise RuntimeError(
+                        "DSv4.1 KV pool null_block=0 must remain all-zero for "
+                        "null-block seed zeroing"
+                    )
+                raw[idx] = raw[0].clone()
+            return
+        if copy_blocks_fn is None:
+            raise ValueError("copy_blocks_fn is required for non-CPU DSv4.1 pools")
+        num_groups = (
+            len(self.runner.kv_cache_config.kv_cache_groups)
+            if self.runner.kv_cache_config is not None
+            else 1
+        )
+        raw_cap = max(1, num_groups) * max(1, self.runner.max_num_reqs) * split
+        # Reuse runner's layout-agnostic block-copy program (named after Mamba
+        # but valid on any `(num_blocks, ...)` pool list) at precompiled 4^k
+        # bucket sizes: copy all-zero `null_block=0` onto `dst_ids`, padding
+        # tail lanes with `0` (`block 0 -> block 0` is a harmless no-op).
+        chunk_cap = self.runner._bucket_len(raw_cap)
+        for offset in range(0, len(dst_ids), chunk_cap):
+            padded = self.runner._pad_to_bucket(
+                dst_ids[offset : offset + chunk_cap], pad=0
+            )
+            bucket_len = len(padded)
+            src_t = self._zero_src_by_bucket.get(bucket_len)
+            if src_t is None or src_t.device != self.runner.device:
+                src_t = stage_h2d_upload(
+                    self.runner, torch.zeros(bucket_len, dtype=torch.int32)
+                )
+                self._zero_src_by_bucket[bucket_len] = src_t
+            dst_t = stage_h2d_upload(
+                self.runner, torch.tensor(padded, dtype=torch.int32)
+            )
+            copy_blocks_fn(raws, src_t, dst_t)
+
+    def _validate_group_disjointness(self, kv_cache_config: KVCacheConfig) -> None:
+        for group in kv_cache_config.kv_cache_groups:
+            intervals_by_pool: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+            for name in group.layer_names:
+                if name in self.runner.shared_kv_cache_layers:
+                    continue
+                binding = self._pending_bindings[name]
+                shape, dtype, _, offset_bytes = binding.layout
+                page_bytes = shape[1] * shape[2] * dtype.itemsize
+                pool_id = id(binding.raw_pool)
+                start = offset_bytes
+                end = offset_bytes + page_bytes
+                for prev_start, prev_end, prev_name in intervals_by_pool[pool_id]:
+                    if start < prev_end and prev_start < end:
+                        raise ValueError(
+                            f"DeepSeek-V4.1 KV overlay collision in group "
+                            f"{group.layer_names}: {name!r} [{start}, {end}) "
+                            f"overlaps {prev_name!r} [{prev_start}, {prev_end})"
+                        )
+                intervals_by_pool[pool_id].append((start, end, name))
