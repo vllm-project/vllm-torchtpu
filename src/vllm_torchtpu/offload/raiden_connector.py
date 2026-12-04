@@ -36,7 +36,9 @@ Core mechanisms:
 - Completion echoes: Terminal jobs discovered by the scheduler manager ship
   down to workers, which echo them back as `completed_jobs` / `finished_recving`
   to unblock waiting requests and maintain reference counting. Failed loads
-  report their destination blocks for automatic recomputation.
+  report their destination blocks for automatic recomputation. With
+  `TPU_RAIDEN_SCHEDULER_COMPLETION` successful jobs complete on the scheduler
+  instead (`core/raiden_scheduler_completion.py`); failed loads keep the echo.
 
 - Memory reuse (jobs_to_flush): Handled entirely scheduler-side. Fence-pending
   stores are cancelled before launching, while active transfers are drained
@@ -79,7 +81,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
@@ -124,6 +126,7 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    FinishedJob,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
@@ -329,6 +332,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     # None unless kv_connector_extra_config sets lazy_offload.
     _lazy: _LazyOffload | None = None
+    # The vLLM scheduler, once poll_and_complete_transfers has attached it:
+    # from then on finished jobs complete on it instead of through the worker
+    # echo. None keeps the echo.
+    _scheduler: Any = None
 
     def __init__(
         self,
@@ -355,6 +362,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        # Failed loads polled for direct completion, left for the worker echo
+        # of the next connector metadata.
+        self._pending_failed_jobs: list[FinishedJob] = []
         if _as_bool(spec.extra_config.get("lazy_offload", False)):
             self._lazy = self._init_lazy_offload(spec, vllm_config, kv_cache_config)
         if tpu_envs.VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS:
@@ -712,6 +722,94 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             lazy.stats["refreshed"],
         )
 
+    def _note_lazy_store_failure(self, finished_job: FinishedJob) -> None:
+        """Count a failed lazy store and keep its keys out of the next scans.
+        Called before the job completes, while its keys are still known."""
+        lazy = self._lazy
+        if (
+            lazy is None
+            or finished_job.op != AdmissionOp.STORE
+            or finished_job.success
+            or finished_job.job_id not in lazy.jobs
+        ):
+            return
+        lazy.stats["failed"] += 1
+        job = self._jobs.get(finished_job.job_id)
+        if job is not None:
+            if len(lazy.failed_keys) > 4096:
+                lazy.failed_keys.clear()
+            lazy.failed_keys.update(job.keys)
+
+    def _complete_jobs_directly(
+        self,
+        scheduler: Any,
+        finished_jobs: Iterable[FinishedJob],
+        extra_store_job_ids: Iterable[int] = (),
+    ) -> int:
+        """Complete finished Raiden jobs on the scheduler, without the worker
+        echo: each job as if every worker had reported it, and each request
+        whose loads have all finished as done receiving. A failed load is kept
+        for the next connector metadata, whose echo reports its destination
+        blocks as load errors. Returns the number of requests released."""
+        completed_jobs: dict[int, int] = {}
+        load_req_ids: list[str] = []
+        num_workers = self.config.num_workers
+        for job_id in extra_store_job_ids:
+            if job_id in self._jobs:
+                completed_jobs[job_id] = num_workers
+        for finished_job in finished_jobs:
+            if finished_job.op == AdmissionOp.LOAD and not finished_job.success:
+                self._pending_failed_jobs.append(finished_job)
+                continue
+            self._note_lazy_store_failure(finished_job)
+            if finished_job.job_id in self._jobs:
+                completed_jobs[finished_job.job_id] = num_workers
+            if finished_job.op == AdmissionOp.LOAD and finished_job.req_id is not None:
+                load_req_ids.append(finished_job.req_id)
+
+        finished_recving: set[str] = set()
+        for req_id in load_req_ids:
+            if req_id not in scheduler.requests:
+                continue
+            req_status = self._req_status.get(req_id)
+            has_other_loads = req_status is not None and any(
+                job_id not in completed_jobs
+                and job_id in self._jobs
+                and not self._jobs[job_id].is_store
+                for job_id in req_status.transfer_jobs
+            )
+            if not has_other_loads:
+                finished_recving.add(req_id)
+
+        if completed_jobs or finished_recving:
+            self.update_connector_output(
+                KVConnectorOutput(
+                    finished_recving=finished_recving,
+                    kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                        # pyrefly: ignore[unexpected-keyword]
+                        completed_jobs=completed_jobs,
+                        fenced_jobs={},
+                    ),
+                )
+            )
+            if finished_recving:
+                scheduler._update_from_kv_xfer_finished(
+                    KVConnectorOutput(finished_recving=finished_recving)
+                )
+        return len(finished_recving)
+
+    def poll_and_complete_transfers(self, scheduler: Any) -> int:
+        """Poll Raiden for finished jobs at the start of ``schedule()`` and
+        complete them on ``scheduler``, so a request whose load has landed is
+        scheduled in this step instead of after the worker echo. Attaches
+        ``scheduler``: build_connector_meta then completes the jobs it polls
+        the same way. Returns the number of requests released."""
+        self._scheduler = scheduler
+        finished_jobs = self._raiden_manager.poll_finished_jobs()
+        if not finished_jobs:
+            return 0
+        return self._complete_jobs_directly(scheduler, finished_jobs)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -784,26 +882,29 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["drained"] += 1
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        finished_jobs = list(drained) + manager.poll_finished_jobs()
 
-        # Collect completed/drained jobs for the worker echo channel.
-        for finished_job in list(drained) + manager.poll_finished_jobs():
-            if finished_job.op == AdmissionOp.STORE:
-                finished_store_ids.append(finished_job.job_id)
-                if (
-                    lazy is not None
-                    and not finished_job.success
-                    and finished_job.job_id in lazy.jobs
-                ):
-                    lazy.stats["failed"] += 1
-                    job = self._jobs.get(finished_job.job_id)
-                    if job is not None:
-                        if len(lazy.failed_keys) > 4096:
-                            lazy.failed_keys.clear()
-                        lazy.failed_keys.update(job.keys)
-            else:
-                assert finished_job.req_id is not None
-                finished_loads[finished_job.job_id] = finished_job.req_id
-                failed_load_block_ids.extend(finished_job.failed_device_block_ids)
+        if self._scheduler is not None:
+            # Complete on the scheduler; only failed loads ride the echo.
+            self._complete_jobs_directly(
+                self._scheduler, finished_jobs, extra_store_job_ids=finished_store_ids
+            )
+            finished_store_ids = []
+            for failed_job in self._pending_failed_jobs:
+                assert failed_job.req_id is not None
+                finished_loads[failed_job.job_id] = failed_job.req_id
+                failed_load_block_ids.extend(failed_job.failed_device_block_ids)
+            self._pending_failed_jobs.clear()
+        else:
+            # Collect completed/drained jobs for the worker echo channel.
+            for finished_job in finished_jobs:
+                if finished_job.op == AdmissionOp.STORE:
+                    finished_store_ids.append(finished_job.job_id)
+                    self._note_lazy_store_failure(finished_job)
+                else:
+                    assert finished_job.req_id is not None
+                    finished_loads[finished_job.job_id] = finished_job.req_id
+                    failed_load_block_ids.extend(finished_job.failed_device_block_ids)
 
         if lazy is not None:
             # After the flush above: every block this step allocated has left
@@ -942,6 +1043,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def poll_and_complete_transfers(self, scheduler: Any) -> int:
+        """See TPURaidenOffloadingScheduler.poll_and_complete_transfers."""
+        if self.connector_scheduler is None:
+            return 0
+        return self.connector_scheduler.poll_and_complete_transfers(scheduler)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(

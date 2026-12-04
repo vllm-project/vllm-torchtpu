@@ -744,6 +744,13 @@ class TpuPlatform(Platform):
                 "represented as a JAX mesh axis."
             )
         validate_pipeline_parallel_config(vllm_config)
+        # Engines built in this process get the schedule-start load completion
+        # here; engine-core processes install it again on their side.
+        from vllm_torchtpu.core.raiden_scheduler_completion import (
+            patch_engine_core_for_scheduler_completion,
+        )
+
+        patch_engine_core_for_scheduler_completion(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
             # get the hand-off push here; engine-core processes install it
