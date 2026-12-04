@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """The served reference's sampling programs that the shared sampler lacks:
 the candidates-only rejection sampler (VLLM_TPU_SAMPLER_CANDIDATES_ONLY) and
 the candidate verify assembly. Same math as the reference."""

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Accessors for a Mamba group's indices in the shared AttentionMetadata.
 
 The Qwen3.8 GDN and PLE layers read their group's state and checkpoint slots

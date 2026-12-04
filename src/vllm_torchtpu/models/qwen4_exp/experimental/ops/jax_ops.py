@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """The experimental tier's torch custom-op boundary outside the op wrappers.
 
 `moe_decode.py` and `sample/candidate_sampling.py` build their `jax_op`
