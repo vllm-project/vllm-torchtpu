@@ -35,6 +35,16 @@ import sys
 
 import pytest
 
+# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code the
+# child's test_wholestep import needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608 (not on main yet)",
+        allow_module_level=True,
+    )
+
 CASES = ("plain_b8", "plain_b32", "plain_b48", "served_b8", "served_b8_long")
 # io_chunk 8: two or more row chunks at every case (MB >= 16).
 CUTS = dict(hbm_io=True, io_chunk=8, acc_fit=True, lean_scratch=True)

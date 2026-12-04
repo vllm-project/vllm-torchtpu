@@ -33,7 +33,7 @@ import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-# TODO(DRZDONG): drop this guard once #2608, #2627 are on main. Until then the shared
+# TODO(DRZDONG): drop this guard once #2608, #4212 are on main. Until then the shared
 # code this module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.compilation.graph_fingerprint import (
@@ -42,7 +42,7 @@ try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
 except ImportError:
     pytest.skip(
-        "needs #2608, #2627 (not on main yet)",
+        "needs #2608, #4212 (not on main yet)",
         allow_module_level=True,
     )
 
