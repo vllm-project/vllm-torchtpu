@@ -871,6 +871,27 @@ class TestTpuPlatform:
                 id="non_kimi_flag_on_kimi_model",
             ),
             pytest.param(
+                "TPURaidenConnector",
+                {},
+                {
+                    "TPU_RAIDEN_DSV4_ADMISSION": "1",
+                    "TPU_RAIDEN_TRANSFER_PARALLELISM": "1",
+                },
+                None,
+                4,
+                r"Raiden DSv4 admission supports DP attention only",
+                id="dsv4_with_context_parallel_prefill",
+            ),
+            pytest.param(
+                "TPURaidenConnector",
+                {},
+                {"TPU_RAIDEN_DSV4_ADMISSION": "1"},
+                None,
+                1,
+                r"TPU_RAIDEN_TRANSFER_PARALLELISM=1",
+                id="dsv4_with_default_transfer_parallelism",
+            ),
+            pytest.param(
                 "TPUMultiConnector",
                 {
                     "connectors": [
