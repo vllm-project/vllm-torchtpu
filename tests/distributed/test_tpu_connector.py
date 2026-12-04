@@ -7819,6 +7819,271 @@ class TestContextParallelRegisterAheadWorker:
         assert not registration.finish_pending
         assert registration.expiration_time == 1e20
 
+    @pytest.mark.parametrize("glm_flag", [False, True])
+    def test_v3_stage3_pcp_done_before_the_finish(self, glm_flag):
+        """With TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD off, a done that arrives
+        before the finish is reported at once, as before; with it on, it is
+        held until the finish, and a release of the uuid drops it."""
+        worker, facade = self._pcp_worker()
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(
+            1234, registered_ahead=True, expiration_time=time.time() - 1.0
+        )
+        with (
+            _stage3_worker_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_glm_register_ahead_enabled",
+                return_value=glm_flag,
+            ),
+            patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=0.0),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        ):
+            worker.process_send_load(meta)
+            assert worker._stage3_registered_sends["early"].finish_pending
+            worker._stage3_send_outcomes["early"] = "done"
+            if not glm_flag:
+                # A release leaves the outcome, which is reported as before.
+                release = TPUConnectorMetadata()
+                release.reqs_to_release["early"] = 1234
+                worker.process_send_load(release)
+                assert worker._stage3_send_outcomes == {"early": "done"}
+                assert worker.get_finished() == ({"early"}, set())
+                return
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_send_outcomes == {"early": "done"}
+            release = TPUConnectorMetadata()
+            release.reqs_to_release["early"] = 1234
+            worker.process_send_load(release)
+            assert worker._stage3_send_outcomes == {}
+            assert worker.get_finished({"early"}) == (set(), set())
+        assert facade.release_request_blocks_calls == [
+            {"req_id": "early", "uuid": 1234}
+        ]
+
+
+class TestGlmRegisterAhead:
+    """TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: a GLM producer publishes its send
+    in the prompt-completing step; each DCP identity rank's registration
+    starts finish_pending, and its done is held until the scheduler finishes
+    the request."""
+
+    @pytest.mark.parametrize("glm", [False, True])
+    @pytest.mark.parametrize("pipeline", [False, True])
+    @pytest.mark.parametrize("register_ahead", [False, True])
+    @pytest.mark.parametrize("tp_source", [False, True])
+    def test_gate_with_the_flag_off_is_unchanged(
+        self, glm, pipeline, register_ahead, tp_source
+    ):
+        producer = _make_raiden_scheduler(is_producer=True, tp_size=8)
+        with (
+            _stage3_producer_env(),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=glm),
+            patch(f"{_MOD}._engine_is_pipeline", return_value=pipeline),
+            patch(f"{_MOD}._uses_tp_stage3_source", return_value=tp_source),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=register_ahead,
+            ),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_glm_register_ahead_enabled",
+                return_value=False,
+            ),
+        ):
+            # The gate before TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD existed.
+            assert producer._stage3_register_ahead_enabled() == (
+                not glm and not tp_source and (pipeline or register_ahead)
+            )
+
+    def test_gate(self):
+        producer = _make_raiden_scheduler(is_producer=True, tp_size=8)
+        flag = f"{_MOD}.dist_utils.get_stage3_glm_register_ahead_enabled"
+        with (
+            _stage3_producer_env(),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        ):
+            assert not producer._stage3_register_ahead_enabled()
+            with patch(flag, return_value=True):
+                assert producer._stage3_register_ahead_enabled()
+                with patch(
+                    f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                    return_value=False,
+                ):
+                    assert not producer._stage3_register_ahead_enabled()
+                    # Without the runner fence a GLM pipeline producer does
+                    # not register ahead either.
+                    with patch(f"{_MOD}._engine_is_pipeline", return_value=True):
+                        assert not producer._stage3_register_ahead_enabled()
+                with patch(f"{_MOD}._engine_is_pipeline", return_value=True):
+                    assert producer._stage3_register_ahead_enabled()
+                with patch(f"{_MOD}._is_kimi", return_value=True):
+                    assert not producer._stage3_register_ahead_enabled()
+                producer.vllm_config.speculative_config = SimpleNamespace(
+                    draft_tensor_parallel_size=8
+                )
+                assert producer._stage3_register_ahead_enabled()
+                # A replicated drafter syncs its proposals after the fence.
+                producer.vllm_config.speculative_config = SimpleNamespace(
+                    draft_tensor_parallel_size=1
+                )
+                assert not producer._stage3_register_ahead_enabled()
+
+    @staticmethod
+    def _identity_worker(tp_rank):
+        worker = _make_raiden_worker(tp_rank=tp_rank, tp_size=8, block_size=256)
+        worker._raiden_transfer_engine = engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        worker._raiden_controller_facade = facade = _FakeRaidenControllerFacade()
+        worker._raiden_controller_address = _STAGE3_CONTROLLER
+        worker._raiden_work_unit = SimpleNamespace(rank=tp_rank)
+        worker._local_raiden_transfer_rank = MagicMock(return_value=tp_rank)
+        worker._stage3_row_geometry = {"mla.nope": (256 * 576, 576)}
+        return worker, facade
+
+    @contextlib.contextmanager
+    def _identity_env(self, identity=True, dst_dcp_size=8, flag=True):
+        with (
+            _stage3_worker_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_glm_register_ahead_enabled",
+                return_value=flag,
+            ),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=identity),
+            patch(f"{_MOD}._raiden_dst_dcp_size", return_value=dst_dcp_size),
+            patch(f"{_MOD}._raiden_dst_interleave_tokens", return_value=1),
+            patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=0.0),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        ):
+            yield
+
+    @staticmethod
+    def _send(num_tokens, registered_ahead=True):
+        return SendMeta(
+            uuid=1234,
+            local_block_ids=[100],
+            num_tokens=num_tokens,
+            expiration_time=time.time() - 1.0,
+            registered_ahead=registered_ahead,
+        )
+
+    def test_done_before_the_finish_is_reported_after_it(self):
+        worker, facade = self._identity_worker(tp_rank=5)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(num_tokens=2048)
+        with self._identity_env():
+            worker.process_send_load(meta)
+            registration = worker._stage3_registered_sends["early"]
+            assert registration.finish_pending
+            assert registration.expiration_time == float("inf")
+            # The consumer's pull completes before the scheduler finishes the
+            # request.
+            worker._stage3_send_outcomes["early"] = "done"
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_finished({"early"}) == ({"early"}, set())
+        (call,) = facade.register_request_blocks_calls
+        assert call["block_ids"] == [100]
+
+    def test_rank_without_pages_reports_done_after_the_finish(self):
+        # On the row-span path to a consumer without DCP, a one-page request
+        # leaves TP ranks 1-7 with no page: their done is immediate, and it is
+        # held until the scheduler finishes the request.
+        worker, _ = self._identity_worker(tp_rank=5)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(num_tokens=10)
+        with self._identity_env(identity=False, dst_dcp_size=1):
+            worker.process_send_load(meta)
+            assert worker._stage3_send_outcomes == {"early": "done"}
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_finished({"early"}) == ({"early"}, set())
+
+    @pytest.mark.parametrize(
+        "pipeline, published_ahead, register_ahead, draft_tp, finish_pending",
+        [
+            # Every send of a GLM pipeline stage, as on the block path.
+            (True, False, True, None, True),
+            (False, True, True, None, True),
+            (False, False, True, None, False),
+            # _glm_registers_ahead refuses: no runner fence, or a replicated
+            # drafter.
+            (True, True, False, None, False),
+            (False, True, True, 1, False),
+        ],
+    )
+    def test_row_span_registration_follows_the_gate(
+        self, pipeline, published_ahead, register_ahead, draft_tp, finish_pending
+    ):
+        worker, _ = self._identity_worker(tp_rank=5)
+        if draft_tp is not None:
+            worker.vllm_config.speculative_config = SimpleNamespace(
+                draft_tensor_parallel_size=draft_tp
+            )
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(
+            num_tokens=10, registered_ahead=published_ahead
+        )
+        with (
+            self._identity_env(identity=False, dst_dcp_size=1),
+            patch(f"{_MOD}._engine_is_pipeline", return_value=pipeline),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=register_ahead,
+            ),
+        ):
+            worker.process_send_load(meta)
+        registration = worker._stage3_registered_sends["early"]
+        assert registration.finish_pending is finish_pending
+        assert (registration.expiration_time == float("inf")) is finish_pending
+
+    def test_with_the_flag_off_the_row_span_path_is_unchanged(self):
+        # Finish-time registration with its TTL, no release handling and an
+        # immediate done, as before the flag existed.
+        worker, facade = self._identity_worker(tp_rank=5)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(num_tokens=10)
+        with self._identity_env(identity=False, dst_dcp_size=1, flag=False):
+            worker.process_send_load(meta)
+            registration = worker._stage3_registered_sends["early"]
+            assert not registration.finish_pending
+            assert registration.expiration_time < float("inf")
+            release = TPUConnectorMetadata()
+            release.reqs_to_release["early"] = registration.uuid
+            worker.process_send_load(release)
+            assert "early" in worker._stage3_registered_sends
+            assert worker.get_finished() == ({"early"}, set())
+        assert facade.release_request_blocks_calls == []
+
+    def test_released_registration_drops_its_held_done(self):
+        # A no-page rank's held done belongs to the registration: once the
+        # scheduler releases the uuid, it is never reported.
+        worker, _ = self._identity_worker(tp_rank=5)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(num_tokens=10)
+        with self._identity_env(identity=False, dst_dcp_size=1):
+            worker.process_send_load(meta)
+            assert worker._stage3_send_outcomes == {"early": "done"}
+            release = TPUConnectorMetadata()
+            release.reqs_to_release["early"] = worker._stage3_registered_sends[
+                "early"
+            ].uuid
+            worker.process_send_load(release)
+            assert "early" not in worker._stage3_registered_sends
+            assert worker.get_finished() == (set(), set())
+
+    def test_unadopted_registration_is_released(self):
+        worker, facade = self._identity_worker(tp_rank=0)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["early"] = self._send(num_tokens=2048)
+        with self._identity_env():
+            worker.process_send_load(meta)
+            assert worker._stage3_registered_sends["early"].finish_pending
+            release = TPUConnectorMetadata()
+            release.reqs_to_release["early"] = 1234
+            worker.process_send_load(release)
+        assert facade.release_request_blocks_calls == [
+            {"req_id": "early", "uuid": 1234}
+        ]
+        assert "early" not in worker._stage3_registered_sends
+
 
 class TestSpecSourceFenceRegisterAhead:
     """A send published ahead of the finish is registered before its own

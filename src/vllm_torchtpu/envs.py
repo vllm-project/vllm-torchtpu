@@ -261,6 +261,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
+    TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
@@ -2110,6 +2111,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # after its finish response (pipeline producers always do).
     "TPU_RAIDEN_STAGE3_REGISTER_AHEAD": env_bool(
         "TPU_RAIDEN_STAGE3_REGISTER_AHEAD", default=True
+    ),
+    # Producer: a GLM Stage-3 producer registers ahead of the finish too
+    # (with TPU_RAIDEN_STAGE3_REGISTER_AHEAD); off keeps GLM's finish-time
+    # registration. Host-only.
+    "TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD": env_bool(
+        "TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD"
     ),
     # Seconds, bounded by TPU_P2P_WAIT_PULL_TIMEOUT downstream.
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(

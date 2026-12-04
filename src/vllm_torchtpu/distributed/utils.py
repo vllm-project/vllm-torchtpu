@@ -114,6 +114,14 @@ def get_stage3_register_ahead_enabled() -> bool:
     return bool(envs.TPU_RAIDEN_STAGE3_REGISTER_AHEAD)
 
 
+def get_stage3_glm_register_ahead_enabled() -> bool:
+    """Whether a GLM Stage-3 producer registers ahead of the finish like a
+    PCP, TP or DP producer (default off). A GLM producer registers ahead
+    only with TPU_RAIDEN_STAGE3_REGISTER_AHEAD on; the hold of a
+    finish_pending registration's outcome applies whenever this is on."""
+    return bool(envs.TPU_RAIDEN_STAGE3_GLM_REGISTER_AHEAD)
+
+
 def get_stage3_deferred_submit_enabled() -> bool:
     """Per-step deferred re-attempt for Stage-3 loads whose producer
     request-block registrations have not arrived yet (default on; the
