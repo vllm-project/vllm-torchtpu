@@ -78,6 +78,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
@@ -105,7 +106,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
-from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    get_block_hash,
+    get_group_id,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
 from vllm.v1.kv_offload.base import (
@@ -145,6 +150,8 @@ logger = init_logger(__name__)
 _DEFAULT_LAZY_WINDOW_BLOCKS = 64
 # Lazy store jobs belong to no request; this stands in for the owner.
 _LAZY_JOB_OWNER = "raiden-lazy-offload"
+# Entries of the lazy scan's key cache before it starts over.
+_LAZY_KEY_CACHE_MAX = 8192
 _LAZY_STATS_INTERVAL_S = 30.0
 
 
@@ -265,6 +272,11 @@ class _LazyOffload:
     # Block id -> key of every block the previous scan saw, so a block that
     # waits in the window across steps is refreshed once, not every step.
     refreshed: dict[int, OffloadKey] = field(default_factory=dict)
+    # Block hash -> (tokens per chunk, offload key) of the blocks the scan saw,
+    # so a block that waits in the window is not keyed again every step.
+    key_cache: dict[BlockHashWithGroupId, tuple[int | None, OffloadKey | None]] = field(
+        default_factory=dict
+    )
     # stored: jobs created; cancelled: flushed before launch (the block was
     # reused first); drained: flushed in flight (waited for); failed;
     # refreshed: tier-resident keys moved to the Most Recently Used end.
@@ -538,26 +550,40 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block_ids: list[int] = []
         seen: set[OffloadKey] = set()
         partial_keys: set[OffloadKey] = set()
-        for position, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if position >= lazy.window_blocks:
-                break
+        pending_by_block = self._block_id_to_pending_jobs
+        key_cache = lazy.key_cache
+        if len(key_cache) > _LAZY_KEY_CACHE_MAX:
+            key_cache.clear()
+        for block in islice(
+            pool.free_block_queue.iter_blocks_after(None), lazy.window_blocks
+        ):
             block_hash = block.block_hash
             if (
                 block_hash is None
                 or block.is_null
-                or block.block_id in self._block_id_to_pending_jobs
+                or block.block_id in pending_by_block
             ):
                 continue
-            chunk_tokens = lazy.chunk_tokens.get(get_group_id(block_hash))
+            cached = key_cache.get(block_hash)
+            if cached is None:
+                group_id = get_group_id(block_hash)
+                chunk_tokens = lazy.chunk_tokens.get(group_id)
+                key = (
+                    None
+                    if chunk_tokens is None
+                    else make_offload_key(get_block_hash(block_hash), group_id)
+                )
+                key_cache[block_hash] = (chunk_tokens, key)
+            else:
+                chunk_tokens, key = cached
             num_tokens = block.block_hash_num_tokens
-            if chunk_tokens is None or not num_tokens:
+            if chunk_tokens is None or key is None or not num_tokens:
                 continue
             is_partial = bool(num_tokens % chunk_tokens)
             if is_partial and not (
                 lazy.partial_blocks and num_tokens % self.config.tokens_per_hash == 0
             ):
                 continue
-            key = make_offload_key(get_block_hash(block_hash), get_group_id(block_hash))
             if key in lazy.failed_keys or key in seen:
                 continue
             seen.add(key)

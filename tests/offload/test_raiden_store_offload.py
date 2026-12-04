@@ -740,6 +740,18 @@ class TestStoreJobLifecycle(unittest.TestCase):
         (save_call,) = self.store.calls_named("save")
         self.assertEqual(save_call.args[0], hashes)
 
+    def test_submit_at_factor_one_keeps_device_blocks(self):
+        manager = make_manager(self.store, device_block_size_factor=1)
+        keys = [_key(0), _key(1)]
+        out = manager.prepare_store(keys, _ctx())
+        self.assertEqual(out.keys_to_store, keys)
+        manager.submit_store_job(7, keys, [5, 9])
+
+        (call,) = self.store.calls_named("insert")
+        hashes, slices, _ = call.args
+        self.assertEqual(hashes, sub_hashes(_key(0), 1) + sub_hashes(_key(1), 1))
+        self.assertEqual([s.device_block_id for s in slices], [5, 9])
+
     def test_success_spends_every_pin_and_marks_stored(self):
         self._admit([_key(0)], [5])
         self.assertTrue(self.manager.has_pending_work())
@@ -882,6 +894,17 @@ class TestLoadJobLifecycle(unittest.TestCase):
         self.assertEqual(finished_job.failed_device_block_ids, [])
         for h in batch:
             self.assertEqual(self.store.entries[h].pin_count, 0)
+
+    def test_load_at_factor_one_reads_the_given_blocks(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1)
+        seed_host_entries(store, _key(0), 1)
+        seed_host_entries(store, _key(1), 1)
+        manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        (load,) = store.calls_named("load")
+        self.assertEqual(load.args[0], sub_hashes(_key(0), 1) + sub_hashes(_key(1), 1))
+        self.assertEqual(load.args[1], [10, 11])
 
     def test_load_failure_reports_dst_device_blocks_and_keeps_host(self):
         self.manager.prepare_load([_key(0)], _ctx("r1"))
@@ -4170,6 +4193,62 @@ class TestLazyOffload(unittest.TestCase):
         self.queue.append(self.blocks[1])
         self._step(sched)
         self.assertEqual(self._refreshed(), [sub_hashes(self._okey(b"h1"))])
+
+    def test_lazy_scan_keys_a_waiting_block_once(self):
+        from vllm_torchtpu.offload import raiden_connector
+
+        sched = self._make(num_blocks=5, window=8)
+        names = (b"h1", b"h2", b"h3")
+        for block_id, name in enumerate(names, start=1):
+            self._cache(block_id, name, self.TPC)
+            seed_host_entries(self.store, self._okey(name))
+        with patch.object(
+            raiden_connector,
+            "make_offload_key",
+            side_effect=raiden_connector.make_offload_key,
+        ) as make_key:
+            self._step(sched)
+            self._step(sched)
+        self.assertEqual(make_key.call_count, len(names))
+
+    def test_lazy_scan_keys_a_rehashed_block_by_its_new_hash(self):
+        # The tier holds the block's first content, so the first scan parks
+        # nothing. HBM then reuses the block for a whole block of another
+        # prompt while it waits in the window: the scan keys it by the new
+        # hash, not by the key it cached for the old one.
+        sched = self._make(
+            num_blocks=5, window=8, config=self._config(hashes_per_chunk=4)
+        )
+        sched._enable_partial_blocks()
+        self._cache(1, b"old", 2)
+        seed_host_entries(self.store, self._okey(b"old"))
+        self._step(sched)
+        self.assertEqual(sched._fence_pending, {})
+
+        self.blocks[1].reset_hash()
+        self._cache(1, b"new", self.TPC)
+        self._step(sched)
+
+        self.assertEqual(
+            [p.keys[0] for p in sched._fence_pending.values()], [self._okey(b"new")]
+        )
+
+    def test_lazy_scan_key_cache_stays_bounded(self):
+        from vllm_torchtpu.offload import raiden_connector
+
+        window = 2
+        sched = self._make(num_blocks=8, window=window)
+        with patch.object(raiden_connector, "_LAZY_KEY_CACHE_MAX", 2):
+            for step in range(4):
+                for block_id in (1, 2):
+                    block = self.blocks[block_id]
+                    if block.block_hash is not None:
+                        block.reset_hash()
+                    name = b"h%d-%d" % (step, block_id)
+                    self._cache(block_id, name, self.TPC)
+                    seed_host_entries(self.store, self._okey(name))
+                self._step(sched)
+                self.assertLessEqual(len(sched._lazy.key_cache), 2 + window)
 
     def test_enable_refresh_resident_needs_lazy_offload(self):
         sched = self._make()
