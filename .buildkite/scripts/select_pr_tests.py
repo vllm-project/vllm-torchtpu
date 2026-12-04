@@ -41,6 +41,9 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONFIG_PATH = ".buildkite/ci_paths.yaml"
+_CONFIG_KEYS = frozenset(
+    {"selectable_steps", "cpu_only", "integration_scripts", "component_configs"}
+)
 
 # off: select nothing. shadow: record what would be skipped, skip nothing.
 # phase1: skip using the built-in rules and phase1 folders. phase2: all rules.
@@ -123,6 +126,8 @@ def _parse_block(
             item = body[2:]
             if ": " in item or item.rstrip().endswith(":"):
                 raise ConfigError(f"line {line_no}: list items must be strings")
+            if item.strip()[:1] in ("[", "{", "&", "*", "|", ">"):
+                raise ConfigError(f"line {line_no}: unsupported value {item!r}")
             items.append(_scalar(item, line_no))
             index += 1
         return items, index
@@ -160,10 +165,6 @@ class Component:
     phase: str
     paths: tuple[str, ...]
     run_steps: frozenset[str]
-    # Checked by tests/scripts/test_select_pr_tests.py: only files under
-    # `paths` or `allowed_importers` may import `modules`.
-    modules: tuple[str, ...]
-    allowed_importers: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -190,14 +191,7 @@ def _load_component(
     data: dict[str, Any], config_path: str, selectable: frozenset[str]
 ) -> Component:
     where = config_path
-    unknown = set(data) - {
-        "name",
-        "phase",
-        "paths",
-        "run_steps",
-        "modules",
-        "allowed_importers",
-    }
+    unknown = set(data) - {"name", "phase", "paths", "run_steps"}
     if unknown:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
     name, phase = data.get("name"), data.get("phase")
@@ -217,14 +211,14 @@ def _load_component(
         phase=phase,
         paths=paths,
         run_steps=run_steps,
-        modules=_str_list(data, "modules", where),
-        allowed_importers=_str_list(data, "allowed_importers", where),
     )
 
 
 def load_config(repo_root: pathlib.Path = REPO_ROOT) -> Config:
     """Load .buildkite/ci_paths.yaml and the component files it lists."""
     raw = parse_yaml_subset((repo_root / CONFIG_PATH).read_text(encoding="utf-8"))
+    if unknown := sorted(set(raw) - _CONFIG_KEYS):
+        raise ConfigError(f"{CONFIG_PATH}: unknown keys {unknown}")
     steps = raw.get("selectable_steps")
     if not isinstance(steps, dict):
         raise ConfigError(f"{CONFIG_PATH}: 'selectable_steps' must be a mapping")
@@ -291,6 +285,29 @@ def _unit_test_steps(path: str, repo_root: pathlib.Path) -> frozenset[str]:
     return frozenset(steps)  # neither marker: only the CPU unit tests run it
 
 
+def _imported_by_other_tests(path: str, repo_root: pathlib.Path) -> bool:
+    """True if another file under tests/ imports the test module at `path`.
+
+    Its markers then say nothing about the steps that run the importers, so
+    the change needs the full build.
+    """
+    stem = re.escape(pathlib.PurePath(path).stem)
+    imports = re.compile(
+        rf"^\s*(?:from\s+[\w.]*\b{stem}\b[\w.]*\s+import\b"
+        rf"|import\s+[\w.]*\b{stem}\b)",
+        re.MULTILINE,
+    )
+    tests_dir = repo_root / "tests"
+    if not tests_dir.is_dir():
+        return False
+    for other in tests_dir.rglob("*.py"):
+        if other.relative_to(repo_root).as_posix() == path:
+            continue
+        if imports.search(other.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
+
+
 def classify(
     path: str, config: Config, repo_root: pathlib.Path = REPO_ROOT
 ) -> tuple[frozenset[str] | None, str, str]:
@@ -306,6 +323,8 @@ def classify(
         if any(matches(path, entry) for entry in component.paths):
             return component.run_steps, f"{component.name} folder", component.phase
     if path.startswith("tests/") and _TEST_FILE_RE.match(pathlib.PurePath(path).name):
+        if _imported_by_other_tests(path, repo_root):
+            return None, "test module other tests import", "phase1"
         return _unit_test_steps(path, repo_root), "unit test file", "phase1"
     return None, "full build", "phase1"
 
@@ -360,6 +379,8 @@ class Selection:
 
     def summary(self) -> str:
         total = len(self.selectable)
+        if self.mode == "off":
+            return "Diff-aware test selection is off: every PR TPU step runs."
         if self.full_build_file:
             return (
                 f"Diff-aware test selection ({self.mode}): every PR TPU step "
