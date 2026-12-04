@@ -145,6 +145,76 @@ selected task or lacks an accuracy metric that another run has. A run may lack
 a standard error. The baseline then takes the median of the standard errors
 that the other runs reported.
 
+### Baseline freeze policy (`--mode update`)
+
+A baseline file is in one of two states, recorded in a top-level `_policy`
+block. A file without the block, or with a block that has no `state`, is in
+`development`.
+
+- `development`: the setup is still below its target. Anyone may update the
+  baseline.
+- `frozen`: the setup met its target. The gated values, the state, the owner,
+  and the existing `approval` record change only when the same change adds a
+  new `approval` record whose `approver` is the `owner` named in the file
+  before the change.
+
+```json
+{
+  "_policy": {
+    "state": "frozen",
+    "owner": "<GitHub handle>",
+    "approval": {
+      "approver": "<GitHub handle>",
+      "reference": "<URL of the PR or issue where the owner approved>"
+    }
+  },
+  "mmlu_pro": {"exact_match,custom-extract": 0.7664}
+}
+```
+
+The rule in detail:
+
+- The gated values are all top-level keys that do not start with `_`, compared
+  with JSON type equality (`1` and `true` are distinct). Other `_` keys, such
+  as `_source`, change freely.
+- A `frozen` block must name an `owner`. `approval` is optional and needs both
+  `approver` and `reference`. Each of the three is a non-empty string with
+  leading and trailing whitespace stripped before comparison; `owner` and
+  `approver` also strip leading `@` and ignore case, matching GitHub handles
+  (a bare `@` or whitespace inside the handle is rejected). Explicit `"_policy": null` and unknown keys inside
+  `_policy` or `_policy.approval` are rejected.
+- An `approval` record cannot be reused from the previous file. A record that
+  the file already carried before the change does not approve the change, and
+  removing or mutating it on a `frozen` baseline requires a new approval from
+  the owner.
+- A new baseline file and a `development` baseline need no approval, also to
+  become `frozen`. Deleting a `development` baseline needs no approval, while
+  deleting a `frozen` baseline is rejected until it is unfrozen with owner
+  approval first.
+
+`--mode update` checks a change to a baseline file against this rule. Pass the
+file before the change as `--previous-baseline`, omit `--previous-baseline` for
+a new baseline file, or omit `--baseline` for a deleted baseline file. The
+check compares the files and does not open `reference`, so a reviewer confirms
+the approval there. No CI step runs the check yet.
+
+It exits `0` when the change follows the policy and `1` when a frozen baseline
+changed or was deleted without owner approval. It exits `2` when a file cannot
+be read, is not a standard JSON object (including `NaN` or `Infinity`), or has
+a malformed `_policy` block.
+
+`--mode update` accepts only `--baseline` and `--previous-baseline` (requiring
+at least one of them), and `--previous-baseline` is only valid in update mode.
+Any other combination is a usage error (exit `2`).
+
+```bash
+git show origin/main:<baseline path> > /tmp/previous.baseline.json
+python3 scripts/vllm/benchmarking/check_regression.py \
+  --mode update \
+  --previous-baseline /tmp/previous.baseline.json \
+  --baseline <baseline path>
+```
+
 ## Accuracy Evaluation (`lm_eval`)
 
 ### Tasks
@@ -201,8 +271,8 @@ A generation cap goes in `LM_EVAL_GEN_KWARGS` as `max_gen_toks`: the
 
 `run_benchmarks.sh` supports two runner modes via `--mode serving|spec_bench`
 (or `BENCHMARK_MODE=serving|spec_bench`; distinct from `check_regression.py
---mode perf|eval` above). In `spec_bench` mode, the runner sweeps batch size
-(`SPEC_BS_LIST`) × speculative draft tokens (`SPEC_K_LIST`) on the
+--mode perf|eval|update` above). In `spec_bench` mode, the runner sweeps batch
+size (`SPEC_BS_LIST`) × speculative draft tokens (`SPEC_K_LIST`) on the
 [Spec-Bench](https://github.com/hemingkx/Spec-Bench) dataset:
 
 1. Restarts `vllm serve` per `(BS, K)` cell with `--max-num-seqs <BS>` and
@@ -255,6 +325,61 @@ A perf step opts in with `UPLOAD_TO_VLLM_CI: "1"` in its `env`;
 `run_eval_flow.sh` then publishes that step's own results after the database
 upload, and skips it on PRs and non-main branches like that upload. `--dry-run`
 prints the rows without posting them.
+
+`upload_results.py --results-dir <DIR>` writes one BigQuery row for each
+measured point in a results directory. `--skip-db-upload` prints the
+statements without running them.
+
+| In the directory | Row |
+|------------------|-----|
+| `isl<N>_osl<N>_c<N>.json` | One per cell: the `vllm_bench` metrics, with the run's accuracy scores as `lm_eval`. Also written to Spanner unless `--skip-spanner` is set |
+| `conc_<N>/.../profile_export_aiperf.json` (discovered via `agentx_points.py`) | One per AgentX replay point, at concurrency N, uploaded strictly from `profile_export_aiperf.json` (preserving all 25 aiperf fields, `end_time`, `workload`, and `model`, plus `"hard_timeout": true` when a `HARD_TIMEOUT` marker covers the point), and interactivity only (`median_intvty`, `p90_intvty`, `p99_intvty`) as `derived` (`inter_token_latency` must report `"unit": "ms"`; `upload_results.py` does not yet take chip-count flags, so per-chip throughput is not computed) |
+| `results_*.json` and no cell | One for the run: the accuracy scores as `lm_eval`. Resolves `model_id` from `config.json`, falling back to a consistent `model_name` in `results_*.json` or the run's AgentX exports |
+
+A directory with none of these (and no unreadable `results_*.json`) uploads
+nothing and exits `0`.
+
+`agentx_points.py` owns shared AgentX point discovery for benchmark tooling
+(`N` is a positive integer with no leading zero):
+
+- Top-level `<label>_c<N>.json` aggregates (excluding `isl*_osl*_c*.json` and
+  `results_*.json`), `profile_export_aiperf.json` files under any `conc_<N>/`
+  directory (nested `conc_<N>/` paths resolve to the innermost `conc_<N>/`
+  scope), and `conc_<N>/HARD_TIMEOUT` markers each identify a point on their
+  `(parent_dir, concurrency)` scope.
+- When both `<label>_c<N>.json` and `conc_<N>/.../profile_export_aiperf.json`
+  exist in the same scope, they pair into one point. `upload_results.py`
+  uploads strictly from `profile_export_aiperf.json` (preserving all 25 aiperf
+  fields, `end_time`, `workload`, and `model`); it never synthesizes a row from
+  a `<label>_c<N>.json` aggregate alone.
+- An export outside any `conc_<N>/` directory, such as top-level
+  `profile_export_aiperf.json`, `conc_abc/`, or `conc_16_old/`, is not a point.
+  It is named on stderr and skipped.
+- Two aggregates or two exports in the same `(parent_dir, concurrency)` scope,
+  or two discovered points sharing the same concurrency across subtrees (for
+  example `run_a/conc_16` and `run_b/conc_16`), stop the upload before any row
+  is written because a BigQuery row has no subtree column.
+
+`upload_results.py` exit status:
+
+- Exits `0` when all rows upload (or are printed under `--skip-db-upload`), or
+  when `<DIR>` has nothing to upload and no unreadable `results_*.json`.
+- Exits `1` before writing any row when `--results-dir` does not exist,
+  `config.json` exists but is unreadable or not a JSON object,
+  `BUILDKITE_COMMIT` is unset, AgentX point discovery finds duplicate points in
+  one scope or duplicate concurrencies across subtrees, or a standalone
+  accuracy row cannot resolve a single `model_id`.
+- Exits `1` after still uploading the remaining healthy rows when any
+  `results_*.json`, speed-grid cell, or AgentX `profile_export_aiperf.json` is
+  unreadable, malformed, missing a model name, or missing recognized
+  statistics, when an AgentX point hit `HARD_TIMEOUT` with no
+  `profile_export_aiperf.json` or has only a `<label>_c<N>.json` aggregate
+  without `profile_export_aiperf.json`, or when a Spanner or BigQuery insert
+  fails. Readable exports covered by `HARD_TIMEOUT` are uploaded with
+  `"hard_timeout": true`.
+- `run_eval_flow.sh` runs `upload_results.py ... || echo "Warning: results
+  upload failed"`, so a non-zero exit logs a warning and keeps the CI step
+  green; callers invoking `upload_results.py` directly receive exit status `1`.
 
 ## Environment Variables
 
