@@ -26,8 +26,11 @@ into FP32 VMEM with SparseCore vector scatter-add, and emitted as full 16-row
 BF16 tiles.
 """
 
+from __future__ import annotations
+
 import functools
 import math
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -57,7 +60,9 @@ def normalize_dense_mode(mode: str = "") -> str:
     return normalized
 
 
-def dense_runs(topk: int, lanes: int = _TOKEN_SUBCHUNK):
+def dense_runs(
+    topk: int, lanes: int = _TOKEN_SUBCHUNK
+) -> tuple[int, int, tuple[tuple[tuple[int, int, int], ...], ...]]:
     """Run table of an all-valid destination block.
 
     With every route valid, the stable compaction keeps routes in order, so
@@ -67,9 +72,10 @@ def dense_runs(topk: int, lanes: int = _TOKEN_SUBCHUNK):
     runs (token offset in the period, first lane, length) of chunk phase k.
     """
     period = math.lcm(topk, lanes)
-    table = []
+    table: list[tuple[tuple[int, int, int], ...]] = []
     for k in range(period // lanes):
-        runs, lane = [], 0
+        runs: list[tuple[int, int, int]] = []
+        lane = 0
         while lane < lanes:
             tok = (k * lanes + lane) // topk
             end = min(lanes, (tok + 1) * topk - k * lanes)
@@ -121,7 +127,7 @@ def _calculate_num_column_partitions(
 
 
 def partition_counts(
-    hidden_size: int, tpu_info, packed: bool = False
+    hidden_size: int, tpu_info: pltpu.TpuInfo, packed: bool = False
 ) -> tuple[int, int]:
     """Column and row partition counts of the SparseCore subcores for a width.
 
@@ -139,12 +145,14 @@ def partition_counts(
     return num_column_partitions, num_cores // num_column_partitions
 
 
-def packed_gather_words(hidden_size: int, tpu_info) -> int:
+def packed_gather_words(hidden_size: int, tpu_info: pltpu.TpuInfo) -> int:
     """32-bit words a packed route gathers per column partition."""
     return hidden_size // 2 // partition_counts(hidden_size, tpu_info, packed=True)[0]
 
 
-def token_block_alignment(hidden_size: int, tpu_info, packed: bool = False) -> int:
+def token_block_alignment(
+    hidden_size: int, tpu_info: pltpu.TpuInfo, packed: bool = False
+) -> int:
     """Destination-token granularity: one 64-token block per row partition."""
     return partition_counts(hidden_size, tpu_info, packed)[1] * _TOKEN_BLOCK
 
@@ -167,7 +175,7 @@ def _main_kernel(
     topk: int,
     dense_mode: str = "",
     x_packed: bool = False,
-):
+) -> None:
     sc_info = pltpu.get_tpu_info().sparse_core
     assert sc_info is not None
     num_simd_lanes = sc_info.num_lanes
@@ -186,12 +194,10 @@ def _main_kernel(
     gather_cols = col_size // 2 if x_packed else col_size
     half_hidden = out_hbm_ref.shape[-1] // 2
     metadata_block_size = topk * _TOKEN_BLOCK
-    # pyrefly: ignore[missing-attribute]
     x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
-    # pyrefly: ignore[missing-attribute]
     out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
 
-    def metadata_block_index(block_id):
+    def metadata_block_index(block_id: jax.Array) -> tuple[jax.Array]:
         return (row_partition_id * blocks_per_row_partition + block_id,)
 
     @functools.partial(
@@ -205,8 +211,11 @@ def _main_kernel(
         out_specs=(),
     )
     def token_block_pipeline(
-        route_metadata_ref, route_weights_ref, route_counts_ref, output_sem_ref
-    ):
+        route_metadata_ref: jax.Ref,
+        route_weights_ref: jax.Ref,
+        route_counts_ref: jax.Ref,
+        output_sem_ref: jax.Ref,
+    ) -> None:
         block_id = pl.program_id(0)
         global_block_id = row_partition_id * blocks_per_row_partition + block_id
         valid_route_count = route_counts_ref[...][0]
@@ -220,7 +229,7 @@ def _main_kernel(
         # Scatter-add below reads the previous accumulator value, so initialize
         # the complete dense destination block first.  This also supplies zeros
         # for tokens with no local route.
-        def zero_column(col_offset):
+        def zero_column(col_offset: jax.Array) -> None:
             col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
             zero = jnp.zeros((_TOKEN_SUBCHUNK,), jnp.float32)
             for token_row in range(_TOKEN_BLOCK):
@@ -228,29 +237,34 @@ def _main_kernel(
 
         plsc.parallel_loop(0, col_size, step=_TOKEN_SUBCHUNK)(zero_column)
 
-        def route_indices_slice(route_chunk):
+        def route_indices_slice(route_chunk: jax.Array) -> jax.Array:
             start = route_chunk * _TOKEN_SUBCHUNK
             metadata = route_metadata_ref[pl.ds(start, _TOKEN_SUBCHUNK)]
             return jnp.bitwise_and(metadata, _ROUTE_INDEX_MASK)
+
+        def _route_in_index_map(
+            route_chunk: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return (
+                route_indices_slice(route_chunk)
+                if x_packed
+                else jnp.bitwise_right_shift(
+                    route_indices_slice(route_chunk),
+                    1,
+                ),
+                col_partition_id,
+            )
 
         @functools.partial(
             pltpu.emit_pipeline,
             grid=(num_route_chunks,),
             in_specs=pl.BlockSpec(
                 (pl.Indirect(_TOKEN_SUBCHUNK), gather_cols),
-                lambda route_chunk: (
-                    route_indices_slice(route_chunk)
-                    if x_packed
-                    else jnp.bitwise_right_shift(
-                        route_indices_slice(route_chunk),
-                        1,
-                    ),
-                    col_partition_id,
-                ),
+                _route_in_index_map,
             ),
             out_specs=(),
         )
-        def route_pipeline(gather_ref):
+        def route_pipeline(gather_ref: jax.Ref) -> None:
             route_chunk = pl.program_id(0)
             metadata_start = route_chunk * _TOKEN_SUBCHUNK
             metadata_slice = pl.ds(metadata_start, _TOKEN_SUBCHUNK)
@@ -261,7 +275,7 @@ def _main_kernel(
             )
             route_weights = route_weights_ref[metadata_slice]
 
-            def fixed_two_route_column_loop(col_offset):
+            def fixed_two_route_column_loop(col_offset: jax.Array) -> None:
                 col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
                 feature_indices = col_offset + jnp.arange(
                     _TOKEN_SUBCHUNK, dtype=jnp.int32
@@ -292,14 +306,15 @@ def _main_kernel(
                             feature_indices, route_destinations[route_lane]
                         )
                         plsc.addupdate_scatter(
-                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[pair_start]
                             + weighted_values[pair_start + 1],
                         )
 
-            def packed_halves(route_lane, col_slice):
+            def packed_halves(
+                route_lane: int, col_slice: pl.Slice
+            ) -> tuple[jax.Array, jax.Array]:
                 # word = bits(col j) << 16 | bits(col j + hidden / 2); weight both
                 value_i32 = gather_ref[route_lane, col_slice]
                 high = plsc.bitcast(
@@ -310,7 +325,7 @@ def _main_kernel(
                 low *= route_weights[route_lane]
                 return high, low
 
-            def packed_generic_column_loop(col_offset):
+            def packed_generic_column_loop(col_offset: jax.Array) -> None:
                 col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
                 feature_hi = col_offset + jnp.arange(_TOKEN_SUBCHUNK, dtype=jnp.int32)
                 feature_lo = feature_hi + gather_cols
@@ -322,21 +337,19 @@ def _main_kernel(
                     route_valid = metadata_start + route_lane < valid_route_count
                     scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                     plsc.addupdate_scatter(
-                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_hi),
                         high,
                         mask=scatter_mask,
                     )
                     plsc.addupdate_scatter(
-                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_lo),
                         low,
                         mask=scatter_mask,
                     )
 
-            def generic_column_loop(col_offset):
+            def generic_column_loop(col_offset: jax.Array) -> None:
                 col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
                 feature_indices = col_offset + jnp.arange(
                     _TOKEN_SUBCHUNK, dtype=jnp.int32
@@ -369,7 +382,6 @@ def _main_kernel(
                         route_valid = metadata_start + route_lane < valid_route_count
                         scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                         plsc.addupdate_scatter(
-                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[route_batch_lane],
@@ -377,7 +389,7 @@ def _main_kernel(
                         )
 
             @pl.when(fixed_two_routes)
-            def run_fixed_two_route_path():
+            def run_fixed_two_route_path() -> None:
                 plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                     fixed_two_route_column_loop
                 )
@@ -396,7 +408,7 @@ def _main_kernel(
                 phase = route_chunk - period * n_phase
                 base_token = period * tok_per_period
 
-                def weighted(route_lane, col_slice):
+                def weighted(route_lane: int, col_slice: pl.Slice) -> jax.Array:
                     value_i32 = gather_ref[route_lane, col_slice]
                     shift = jnp.where(
                         jnp.bitwise_and(source_indices[route_lane], 1) == 0, 16, 0
@@ -408,8 +420,10 @@ def _main_kernel(
                     value_f32 *= route_weights[route_lane]
                     return value_f32
 
-                def dense_column_loop(runs):
-                    def body(col_offset):
+                def dense_column_loop(
+                    runs: tuple[tuple[int, int, int], ...],
+                ) -> Callable[[jax.Array], None]:
+                    def body(col_offset: jax.Array) -> None:
                         col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
                         if x_packed:
                             lo_slice = pl.ds(col_offset + gather_cols, _TOKEN_SUBCHUNK)
@@ -436,7 +450,9 @@ def _main_kernel(
                 for k, runs in enumerate(table):
 
                     @pl.when(jnp.logical_and(dense, phase == k))
-                    def run_dense_path(runs=runs):
+                    def run_dense_path(
+                        runs: tuple[tuple[int, int, int], ...] = runs,
+                    ) -> None:
                         plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                             dense_column_loop(runs)
                         )
@@ -446,7 +462,7 @@ def _main_kernel(
                     jnp.logical_not(fixed_two_routes), jnp.logical_not(dense)
                 )
             )
-            def run_generic_path():
+            def run_generic_path() -> None:
                 plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                     packed_generic_column_loop if x_packed else generic_column_loop
                 )
@@ -462,11 +478,11 @@ def _main_kernel(
                 accum_row_start = token_subchunk * _TOKEN_SUBCHUNK
 
                 def cast_column(
-                    col_offset,
+                    col_offset: jax.Array,
                     *,
-                    _accum_row_start=accum_row_start,
-                    _output_buffer=output_buffer,
-                ):
+                    _accum_row_start: int = accum_row_start,
+                    _output_buffer: int = output_buffer,
+                ) -> None:
                     col_slice = pl.ds(col_offset, _TOKEN_SUBCHUNK)
                     for token_lane in range(0, _TOKEN_SUBCHUNK, 2):
                         accum_row = _accum_row_start + token_lane
@@ -571,19 +587,34 @@ def build_route_metadata(
 
     # A stable boolean partition keeps routes for each destination adjacent
     # while placing the exact valid prefix first in every destination block.
-    def partition(valid_b, indices_b, destinations_b, weights_b):
+    def partition(
+        valid_b: jax.Array,
+        indices_b: jax.Array,
+        destinations_b: jax.Array,
+        weights_b: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         route_order = jnp.argsort(~valid_b, axis=1, stable=True)
-        return tuple(
-            jnp.take_along_axis(a, route_order, axis=1)
-            for a in (valid_b, indices_b, destinations_b, weights_b)
+        return (
+            jnp.take_along_axis(valid_b, route_order, axis=1),
+            jnp.take_along_axis(indices_b, route_order, axis=1),
+            jnp.take_along_axis(destinations_b, route_order, axis=1),
+            jnp.take_along_axis(weights_b, route_order, axis=1),
         )
+
+    def _identity_operands(
+        valid_b: jax.Array,
+        indices_b: jax.Array,
+        destinations_b: jax.Array,
+        weights_b: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return (valid_b, indices_b, destinations_b, weights_b)
 
     operands = (valid_blocks, indices_blocks, destination_blocks, weights_blocks)
     if presorted == "static":
         compact_valid, route_indices, route_destinations, route_weights = operands
     elif presorted == "check":
         compact_valid, route_indices, route_destinations, route_weights = jax.lax.cond(
-            blocks_presorted(valid_blocks), lambda *a: tuple(a), partition, *operands
+            blocks_presorted(valid_blocks), _identity_operands, partition, *operands
         )
     elif presorted:
         raise ValueError(f"presorted={presorted!r}: expected '', 'static', or 'check'")

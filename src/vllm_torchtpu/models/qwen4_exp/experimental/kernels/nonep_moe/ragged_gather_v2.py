@@ -17,6 +17,8 @@
 #   static trim_rows (keep padded row blocks without trimming copy) and
 #   copy_mode="dma" (DMA-only gather for 32-bit packed FP8 rows).
 
+from __future__ import annotations
+
 import functools
 
 import jax
@@ -68,7 +70,7 @@ def main_kernel_v2(
     subcore_axis_name: str,
     num_row_subchunks: int,
     copy_mode: str = "vector",
-):
+) -> None:
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
@@ -114,9 +116,7 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    # pyrefly: ignore[missing-attribute]
     in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
-    # pyrefly: ignore[missing-attribute]
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
     num_phys_cols = col_size
@@ -132,7 +132,13 @@ def main_kernel_v2(
     # monitor the bubble's impact on E2E performance and, if needed, manually
     # reimplement this using primitive operations to eliminate the bubble entirely.
 
-    def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
+    def col_loop(
+        col_base: jax.Array,
+        gather_ref: jax.Ref,
+        out_ref: jax.Ref,
+        idx_rem: jax.Array,
+        unpack_col_chunk: int,
+    ) -> None:
         col_slice = pl.ds(col_base, unpack_col_chunk)
         if packing == 1:
             gather_dt = gather_ref.bitcast(dtype)
@@ -159,7 +165,12 @@ def main_kernel_v2(
                     )
                 out_ref[pl.ds(i, 1), col_slice] = packed_row
 
-    def inner_pipeline(gather_ref, out_ref, idx_ref, unpack_col_chunk):
+    def inner_pipeline(
+        gather_ref: jax.Ref,
+        out_ref: jax.Ref,
+        idx_ref: jax.Ref,
+        unpack_col_chunk: int,
+    ) -> None:
         row_slice = pl.ds(pl.program_id(0) * row_subchunk_size, row_subchunk_size)
         subchunk_idxs = idx_ref[row_slice]
         if packing > 1:
@@ -177,7 +188,7 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
-    def inner_dma(gather_ref, b_global):
+    def inner_dma(gather_ref: jax.Ref, b_global: jax.Array) -> None:
         # copy_mode="dma": write gathered 32-bit rows from VMEM to HBM directly
         # with no vector copy/unpack (used for 32-bit packed FP8 rows).
         # Wait synchronously so HBM drain completes before emit_pipeline reuses
@@ -198,27 +209,53 @@ def main_kernel_v2(
         copy.start()
         copy.wait()
 
-    def outer_pipeline_dma(idx_ref):
+    def outer_pipeline_dma(idx_ref: jax.Ref) -> None:
         b_global = pl.program_id(0) + block_start
+
+        def _dma_in_index_map(
+            r: jax.Array, col_id: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return (
+                idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                col_id,
+            )
+
         pltpu.emit_pipeline(
             functools.partial(inner_dma, b_global=b_global),
             grid=(num_row_subchunks, num_cols),
             in_specs=pl.BlockSpec(
                 (pl.Indirect(row_subchunk_size), num_phys_cols),
-                lambda r, col_id: (
-                    idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
-                    col_id,
-                ),
+                _dma_in_index_map,
             ),
         )(in_hbm_i32)
 
-    def outer_pipeline(idx_ref):
+    def outer_pipeline(idx_ref: jax.Ref) -> None:
         b = pl.program_id(0)
         b_global = b + block_start
 
         unpack_col_chunk = 128
         assert num_phys_cols % unpack_col_chunk == 0
         shift_amount = packing.bit_length() - 1
+
+        def _in_index_map(
+            r: jax.Array, col_id: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return (
+                jnp.bitwise_right_shift(
+                    idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                    shift_amount,
+                ),
+                col_id,
+            )
+
+        def _out_index_map(
+            r: jax.Array, col_id: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return (
+                (b_global * num_cores + core_index) * num_row_subchunks + r,
+                col_id,
+            )
+
         pltpu.emit_pipeline(
             functools.partial(
                 inner_pipeline, idx_ref=idx_ref, unpack_col_chunk=unpack_col_chunk
@@ -226,34 +263,28 @@ def main_kernel_v2(
             grid=(num_row_subchunks, num_cols),
             in_specs=pl.BlockSpec(
                 (pl.Indirect(row_subchunk_size), num_phys_cols),
-                lambda r, col_id: (
-                    jnp.bitwise_right_shift(
-                        idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
-                        shift_amount,
-                    ),
-                    col_id,
-                ),
+                _in_index_map,
             ),
             out_specs=pl.BlockSpec(
                 (row_subchunk_size // packing, num_phys_cols),
-                lambda r, col_id: (
-                    (b_global * num_cores + core_index) * num_row_subchunks + r,
-                    col_id,
-                ),
+                _out_index_map,
             ),
         )(in_hbm_i32, out_hbm_i32)
+
+    def _outer_index_map(b: jax.Array) -> tuple[jax.Array]:
+        return ((b + block_start) * num_cores + core_index,)
 
     pltpu.emit_pipeline(
         outer_pipeline_dma if copy_mode == "dma" else outer_pipeline,
         grid=(num_blocks,),
         in_specs=pl.BlockSpec(
             (row_chunk_size,),
-            lambda b: ((b + block_start) * num_cores + core_index,),
+            _outer_index_map,
         ),
     )(indices_hbm_ref)
 
 
-def _gather_blocking(out_size: int, sc_info) -> tuple[int, int]:
+def _gather_blocking(out_size: int, sc_info: pltpu.SparseCoreInfo) -> tuple[int, int]:
     """Return ``(num_row_subchunks, block_size)`` for ``ragged_gather_v2``."""
     base_block_size = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
     # Calculate ideal num_row_subchunks to avoid too much padding overhead.

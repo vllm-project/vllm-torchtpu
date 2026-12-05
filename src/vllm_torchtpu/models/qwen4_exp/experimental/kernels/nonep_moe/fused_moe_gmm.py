@@ -21,6 +21,8 @@
 
 import dataclasses
 import functools
+from collections.abc import Callable
+from typing import Required, TypedDict
 
 import jax
 from jax import numpy as jnp
@@ -41,6 +43,10 @@ from vllm_torchtpu.logger import init_logger
 
 from .gmm_v2 import (
     LHS_QUANT_BLOCK,
+    Dimensions,
+    InputConfigs,
+    TileFn,
+    TileSizes,
     calculate_tiling,
     get_packing_factor,
     gmm_mlp_v2,
@@ -59,7 +65,7 @@ from .ragged_gather_v2 import padded_gather_rows, ragged_gather_v2
 logger = init_logger(__name__)
 
 
-def _select_ragged_gather_reduce(version: str):
+def _select_ragged_gather_reduce(version: str) -> Callable[..., jax.Array]:
     return {
         "v1": ragged_gather_reduce_v1,
         "v2": ragged_gather_reduce_v2,
@@ -212,12 +218,36 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+class _MlpKwargs(TypedDict, total=False):
+    fuse_act: Required[str]
+    rhs_quant_dtype: jnp.dtype | None
+    bucket: int
+    experts_per_visit: int
+    pack_out: bool
+    lhs_packed_dtype: jnp.dtype | None
+
+
+class _CombineEligibilityKwargs(TypedDict):
+    use_sparse_core: bool
+    use_ep: bool
+    topk: int
+    num_routes: int
+    onehot_moe_permute_threshold: int
+    num_tokens: int
+
+
 @functools.cache
-def tiling_with_bucket(bucket: int):
+def tiling_with_bucket(bucket: int) -> TileFn:
     """Default ``gmm_v2`` tiling with a row-bucket base of ``bucket`` rows when
     single-K, finer than the default, and dividing ``tile_m``."""
 
-    def tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
+    def tiling(
+        dims: Dimensions,
+        lhs_cfgs: InputConfigs,
+        rhs_cfgs: InputConfigs,
+        vmem_limit_bytes: int,
+        fuse_act: str | None = None,
+    ) -> TileSizes:
         t = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
         if (
             not bucket
@@ -232,21 +262,21 @@ def tiling_with_bucket(bucket: int):
 
 
 def gmm_wrapper(
-    lhs,
-    rhs,
-    rhs_scale,
-    rhs_bias,
-    group_sizes,
-    group_offset,
-    zero_initialize=False,
-    fuse_act=None,
-    preferred_element_type=None,
-    rhs_quant_dtype=None,
-    experts_per_visit=1,
-    pack_out=False,
-    bucket=0,
-    lhs_packed_dtype=None,
-):
+    lhs: jax.Array,
+    rhs: jax.Array,
+    rhs_scale: jax.Array | None,
+    rhs_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    zero_initialize: bool = False,
+    fuse_act: str | None = None,
+    preferred_element_type: jnp.dtype | None = None,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    experts_per_visit: int = 1,
+    pack_out: bool = False,
+    bucket: int = 0,
+    lhs_packed_dtype: jnp.dtype | None = None,
+) -> jax.Array:
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
     # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
@@ -278,22 +308,22 @@ def gmm_wrapper(
 
 
 def mlp_wrapper(
-    x,
-    w1,
-    w1_scale,
-    w2,
-    w2_scale,
-    group_sizes,
+    x: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    group_sizes: jax.Array,
     *,
-    fuse_act,
-    rhs_quant_dtype=None,
-    bucket=0,
-    experts_per_visit=1,
-    pack_out=False,
-    lhs_packed_dtype=None,
-    out_buffer=None,
-    out_row_offset=None,
-):
+    fuse_act: str,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    bucket: int = 0,
+    experts_per_visit: int = 1,
+    pack_out: bool = False,
+    lhs_packed_dtype: jnp.dtype | None = None,
+    out_buffer: jax.Array | None = None,
+    out_row_offset: jax.Array | int | None = None,
+) -> jax.Array:
     """Both non-EP GMMs as one fused expert-MLP kernel (``gmm_v2.gmm_mlp_v2``,
     ``nonep_fused_mlp``): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
     fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
@@ -337,7 +367,7 @@ def nonep_chunked_mlp(
     *,
     chunks: int,
     copy_mode: str,
-    mlp_kw: dict,
+    mlp_kw: _MlpKwargs,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather and run the fused expert MLP in ``chunks`` expert-range chunks so
     SparseCore gathers chunk k+1 while TensorCore runs chunk k's GMMs.
@@ -379,7 +409,20 @@ def nonep_chunked_mlp(
         in_chunk = (experts >= bounds[k]) & (experts < bounds[k + 1])
         sizes_k = jnp.where(in_chunk, group_sizes, 0)
         if out is None:
-            out = mlp_wrapper(x_k, w1, w1_scale, w2, w2_scale, sizes_k, **mlp_kw)
+            out = mlp_wrapper(
+                x_k,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                sizes_k,
+                fuse_act=mlp_kw["fuse_act"],
+                rhs_quant_dtype=mlp_kw.get("rhs_quant_dtype"),
+                bucket=mlp_kw.get("bucket", 0),
+                experts_per_visit=mlp_kw.get("experts_per_visit", 1),
+                pack_out=mlp_kw.get("pack_out", False),
+                lhs_packed_dtype=mlp_kw.get("lhs_packed_dtype"),
+            )
         else:
             out = mlp_wrapper(
                 x_k,
@@ -390,7 +433,12 @@ def nonep_chunked_mlp(
                 sizes_k,
                 out_buffer=out,
                 out_row_offset=offs[k],
-                **mlp_kw,
+                fuse_act=mlp_kw["fuse_act"],
+                rhs_quant_dtype=mlp_kw.get("rhs_quant_dtype"),
+                bucket=mlp_kw.get("bucket", 0),
+                experts_per_visit=mlp_kw.get("experts_per_visit", 1),
+                pack_out=mlp_kw.get("pack_out", False),
+                lhs_packed_dtype=mlp_kw.get("lhs_packed_dtype"),
             )
     assert out is not None
     chunk_of = jnp.searchsorted(
@@ -890,14 +938,14 @@ def moe_gmm(
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    combine_kw = dict(
-        use_sparse_core=use_sparse_core,
-        use_ep=use_ep,
-        topk=topk,
-        num_routes=argsort_revert_indices.size,
-        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-        num_tokens=num_tokens,
-    )
+    combine_kw: _CombineEligibilityKwargs = {
+        "use_sparse_core": use_sparse_core,
+        "use_ep": use_ep,
+        "topk": topk,
+        "num_routes": argsort_revert_indices.size,
+        "onehot_moe_permute_threshold": onehot_moe_permute_threshold,
+        "num_tokens": num_tokens,
+    }
     combine_extra_kw: dict[str, str] = {}
     if sc_combine_dense:
         combine_extra_kw["dense_mode"] = sc_combine_dense
@@ -916,7 +964,16 @@ def moe_gmm(
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
         and size_n % 2 == 0
         and _local_ragged_combine_eligible(
-            num_rows, size_n, act_dtype, packed=True, **combine_kw
+            num_rows,
+            size_n,
+            act_dtype,
+            use_sparse_core=combine_kw["use_sparse_core"],
+            use_ep=combine_kw["use_ep"],
+            topk=combine_kw["topk"],
+            num_routes=combine_kw["num_routes"],
+            onehot_moe_permute_threshold=combine_kw["onehot_moe_permute_threshold"],
+            num_tokens=combine_kw["num_tokens"],
+            packed=True,
         )
     )
     fused_mlp = (
@@ -1036,7 +1093,15 @@ def moe_gmm(
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     if _local_ragged_combine_eligible(
-        gmm2_res.shape[0], gmm2_res.shape[-1], gmm2_res.dtype, **combine_kw
+        gmm2_res.shape[0],
+        gmm2_res.shape[-1],
+        gmm2_res.dtype,
+        use_sparse_core=combine_kw["use_sparse_core"],
+        use_ep=combine_kw["use_ep"],
+        topk=combine_kw["topk"],
+        num_routes=combine_kw["num_routes"],
+        onehot_moe_permute_threshold=combine_kw["onehot_moe_permute_threshold"],
+        num_tokens=combine_kw["num_tokens"],
     ):
         return ragged_gather_reduce_v3(
             gmm2_res,

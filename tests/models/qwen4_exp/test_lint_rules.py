@@ -139,23 +139,3 @@ def test_q4l006_bare_pyrefly_ignore_and_rationale(tmp_path: Path) -> None:
         "b = 2  # noqa: SLF001\n"
     )
     assert _lint_src(tmp_path, "ops/reason_ok.py", with_reason) == []
-
-
-def test_check_types_excludes_experimental_and_alibaba(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[list[str]] = []
-
-    def fake_run(
-        name: str, args: list[str], cwd: Path, env: dict[str, str] | None = None
-    ) -> int:
-        del cwd, env
-        assert name == "pyrefly"
-        seen.append(args)
-        return 0
-
-    monkeypatch.setattr(_LINT, "_run_tool", fake_run)
-    assert _LINT.main(["--check-types"]) == 0
-    assert len(seen) == 1
-    assert not any("/experimental/" in arg or "/alibaba/" in arg for arg in seen[0])
-    assert any(arg.endswith("/model.py") for arg in seen[0])
