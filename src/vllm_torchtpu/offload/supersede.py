@@ -149,6 +149,28 @@ class SupersedeTracker:
         self.counts["ck_demote_superseded"] += demoted
         return recorded, demoted
 
+    def supersede_by(self, block_hash: bytes, later: bytes) -> int:
+        """L3-b: a tail record hanging off ``later`` supersedes ``block_hash``.
+
+        While HBM holds ``block_hash``'s state, its victim store is skipped as
+        long as the tail record's state is resident; tier copies of it are
+        demoted. Returns keys demoted.
+        """
+        block_hash, later = bytes(block_hash), bytes(later)
+        if any(self.hbm_has(block_hash, group) for group in self._groups):
+            self._later[block_hash] = later
+            self._later.move_to_end(block_hash)
+            while len(self._later) > self._cap:
+                self._later.popitem(last=False)
+        stale = [
+            key
+            for key in (self._make_key(block_hash, g) for g in self._groups)
+            if self._tier_holds(key)
+        ]
+        demoted = self._demote(stale) if stale else 0
+        self.counts["ck_demote_superseded"] += demoted
+        return demoted
+
     def superseded_by(self, block_hash: bytes, batch: frozenset) -> bytes | None:
         """The resident later boundary of this boundary's chain, or None (store
         it)."""
