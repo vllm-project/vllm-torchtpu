@@ -1555,11 +1555,16 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            return _fused_reuse(am_given_op, fused_given_op, k.shape[0])(
+            given_op = _fused_reuse(am_given_op, fused_given_op, k.shape[0])
+            # The fused op also takes the Full layer's work list.
+            fused = given_op is fused_given_op
+            work = (index_reuse["work_list"],) if fused else ()
+            return given_op(
                 dcp_rank,
                 q,
                 kv_cache,
                 index_reuse["selected"],
+                *work,
                 metadata.seq_lens,
                 metadata.block_tables,
                 metadata.query_start_loc,
@@ -1780,7 +1785,7 @@ def _get_msa_dcp_fp4_op(
         index_cache.copy_(new_index_cache)
         scale_cache.copy_(new_scale_cache)
         if index_reuse is not None and am_select_op is not None:
-            out, index_reuse["selected"] = _fused_reuse(
+            out, index_reuse["selected"], *work = _fused_reuse(
                 am_select_op, fused_select_op, k.shape[0]
             )(
                 dcp_rank,
@@ -1793,6 +1798,8 @@ def _get_msa_dcp_fp4_op(
                 scale_cache,
                 hadamard,
             )
+            if work:  # the fused op's work list, for the Shared layer's call
+                index_reuse["work_list"] = work[0]
             return out
         if q_dec is not None:
             return early_dec_op(
@@ -2065,16 +2072,24 @@ def _get_msa_dcp_attend_merge_op(
     returns this rank's copy of the merged selection ``[T, 1, topk]`` int32
     (two outputs: the JAX return annotation, from which torch_tpu derives
     the op schema, is a pair); "given" takes that selection in place of the
-    candidates."""
+    candidates. The `fused` "return" op also returns this rank's work list
+    over the selection (`msa_dcp_fused.work_list_length`), which the fused
+    "given" op takes after the selection: the op's outputs after the first
+    are the next Shared layer's selection arguments."""
     if selection not in msa_dcp.SELECTIONS:
         raise ValueError(
             f"selection must be one of {msa_dcp.SELECTIONS}, got {selection!r}"
         )
     two = selection == "return"
+    work = fused and selection != "candidates"
     if fused and selection != "candidates" and not envs.TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE:
         raise ValueError(
             "the fused DCP attention takes a selection only with "
             "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE=1"
+        )
+    if work and not fp4:
+        raise ValueError(
+            "the fused DCP attention reuses a selection on 4-bit caches only"
         )
     from jax.sharding import NamedSharding, PartitionSpec
 
@@ -2082,18 +2097,29 @@ def _get_msa_dcp_attend_merge_op(
 
     mesh = get_or_create_dcp_mesh()
     sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
-    # rank, q, kv_cache, candidates | seq_lens, block_tables, query_start_loc
-    # | (scale_cache, hadamard)
-    specs = (sharded,) * 4 + (replicated,) * 3 + ((sharded, replicated) if fp4 else ())
+    # rank, q, kv_cache, candidates, (work: fused "given") | seq_lens,
+    # block_tables, query_start_loc | (scale_cache, hadamard)
+    given_work = work and selection == "given"
+    specs = (
+        (sharded,) * (4 + given_work)
+        + (replicated,) * 3
+        + ((sharded, replicated) if fp4 else ())
+    )
+
+    def fused_given(rank, q, kv_cache, selected, work_list, *args, **kwargs):
+        return msa_dcp_fused.fused_attend_and_merge(
+            rank, q, kv_cache, selected, *args, work=work_list, **kwargs
+        )
+
+    if given_work:
+        attend = fused_given
+    elif fused:
+        attend = msa_dcp_fused.fused_attend_and_merge
+    else:
+        attend = msa_dcp.attend_and_merge
     body = jax.shard_map(
         functools.partial(
-            _at_scale_row(  # scale_cache: argument 7
-                msa_dcp_fused.fused_attend_and_merge
-                if fused
-                else msa_dcp.attend_and_merge,
-                7,
-                scale_row0,
-            ),
+            _at_scale_row(attend, 7 + given_work, scale_row0),  # scale_cache
             axis=DCP_AXIS_NAME,
             dcp=dcp,
             sm_scale=sm_scale,
@@ -2102,7 +2128,7 @@ def _get_msa_dcp_attend_merge_op(
         ),
         mesh=mesh,
         in_specs=specs,
-        out_specs=(sharded, sharded) if two else sharded,
+        out_specs=(sharded,) * (2 + work) if two else sharded,
         check_vma=False,
     )
 
@@ -2185,12 +2211,62 @@ def _get_msa_dcp_attend_merge_op(
             hadamard,
         )
 
+    def _attend_fp4_three_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        candidates: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        scale_cache: jax.Array,
+        hadamard: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return run(
+            dcp_rank,
+            q,
+            kv_cache,
+            candidates,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            scale_cache,
+            hadamard,
+        )
+
+    def _attend_fp4_given_work_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        selected: jax.Array,
+        work_list: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        scale_cache: jax.Array,
+        hadamard: jax.Array,
+    ) -> jax.Array:
+        return run(
+            dcp_rank,
+            q,
+            kv_cache,
+            selected,
+            work_list,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            scale_cache,
+            hadamard,
+        )
+
     name = f"pallas::minimax_m3_msa_dcp_attend_merge_{suffix}_fp4{int(fp4)}"
     if fused:
         name += "_fused"
     if selection != "candidates":
         name += f"_sel_{selection}"
-    if two:
+    if work:
+        fn = _attend_fp4_three_jax if two else _attend_fp4_given_work_jax
+    elif two:
         fn = _attend_fp4_two_jax if fp4 else _attend_two_jax
     else:
         fn = _attend_fp4_jax if fp4 else _attend_jax
@@ -2201,16 +2277,19 @@ def _get_msa_dcp_attend_merge_op(
         mesh=mesh,
         input_partition_specs=specs,
         # A sequence, one spec per output (a bare spec reads as its axes).
-        output_partition_specs=(sharded, sharded) if two else (sharded,),
+        output_partition_specs=(sharded,) * (2 + work) if two else (sharded,),
     )
 
     def _fake(dcp_rank, q, *args):
         num_heads, num_tokens, head_dim = q.shape
         out = q.new_empty((num_tokens, num_heads * head_dim))
         if two:
-            return out, torch.empty(
-                (num_tokens, 1, topk), dtype=torch.int32, device=q.device
-            )
+            sel = torch.empty((num_tokens, 1, topk), dtype=torch.int32, device=q.device)
+            if not work:
+                return out, sel
+            length = msa_dcp_fused.work_list_length(num_tokens, topk)
+            work_list = torch.empty((1, length), dtype=torch.int32, device=q.device)
+            return out, sel, work_list
         return out
 
     op.register_fake(_fake)

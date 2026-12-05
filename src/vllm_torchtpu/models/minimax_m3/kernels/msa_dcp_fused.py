@@ -204,34 +204,42 @@ def _kernel(
     *refs, fp4: bool, selection: str = "candidates", rows: bool = False, **kwargs
 ):
     """`_body` with the 4-bit-only refs (scale pages, hadamard, scale page
-    buffers) absent for 8/16-bit caches, and the selection output present
-    only for selection "return". `rows`: the page table is the input after
+    buffers) absent for 8/16-bit caches, the selection and work-list outputs
+    present only for selection "return" and the work-list input (after the
+    selection) only for "given". `rows`: the page table is the input after
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
     are the table-row ring (rows, semaphores, windows)."""
+    given = selection == "given"
     if rows:
         kwargs["table_rows"] = refs[-3:]
         refs = refs[:-3]
         rank_ref, head_ref, offset_ref, scale_row_ref = refs[:4]
         ins = refs[4:]
+        at = 5 + given  # after q, the selection (and work list), the token rows
         refs = (
             rank_ref,
-            ins[5],
+            ins[at],
             head_ref,
             offset_ref,
             scale_row_ref,
-            *ins[:5],
-            *ins[6:],
+            *ins[:at],
+            *ins[at + 1 :],
         )
-    n_in = 8 if fp4 else 6
-    n_out = 2 if selection == "return" else 1
+    n_in = (8 if fp4 else 6) + given
+    n_out = 3 if selection == "return" else 1
     prefetch, inputs = refs[:5], refs[5 : 5 + n_in]
     outs, scratch = refs[5 + n_in : 5 + n_in + n_out], refs[5 + n_in + n_out :]
+    work_in = None
+    if given:
+        work_in = inputs[2]
+        inputs = (*inputs[:2], *inputs[3:])
     if not fp4:
         inputs = (*inputs, None, None)
         scratch = (*scratch[:16], None, None, *scratch[16:])
-    sel_out = outs[1] if n_out == 2 else None
+    sel_out, work_out = outs[1:] if n_out == 3 else (None, None)
     return _body(*prefetch, *inputs, outs[0], *scratch, sel_out_ref=sel_out,
-                 selection=selection, **kwargs)
+                 work_out_ref=work_out, work_in_ref=work_in, selection=selection,
+                 **kwargs)
 
 
 def _body(
@@ -281,6 +289,8 @@ def _body(
     interpret: bool,
     selection: str = "candidates",
     sel_out_ref=None,  # [T, topk] i32, selection "return"
+    work_out_ref=None,  # [1, L] i32 the work list, selection "return"
+    work_in_ref=None,  # [1, L] i32 the "return" call's work list, "given"
     table_rows=None,
     pair: bool = False,
     merge_t: bool = False,
@@ -291,8 +301,9 @@ def _body(
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
     (a Full layer); "given": `cand_ref` is the merged selection ``[T, topk]``
-    int32, the same on both ranks, attended as it is (a Shared layer: no
-    candidate exchange, no merge)."""
+    int32, the same on both ranks, attended as it is, with the work list the
+    "return" call built from it (a Shared layer: no candidate exchange, no
+    merge, no work list)."""
     given = selection == "given"
     num_heads, num_tokens, head_dim = q_ref.shape
     tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk, pages_per_step)
@@ -353,19 +364,24 @@ def _body(
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)
     keys = jnp.where(mine, base + (sel >> 1), -1)
     keys_ref[...] = keys
-    for t in range(num_tokens):
-        tile, slot = divmod(t, _BLOCK_Q)
-        rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
-            t : t + 1, :
-        ]
-    msa_attention_lse._work_list_kernel(
-        rows_ref,
-        work_v,
-        block_q=_BLOCK_Q,
-        pages_per_step=pages_per_step,
-        tiles_per_step=tiles,
-        offsets=offsets,
-    )
+    if given:  # the same keys as the "return" call's: its work list
+        work_v = work_in_ref
+    else:
+        if work_out_ref is not None:
+            work_v = work_out_ref
+        for t in range(num_tokens):
+            tile, slot = divmod(t, _BLOCK_Q)
+            rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
+                t : t + 1, :
+            ]
+        msa_attention_lse._work_list_kernel(
+            rows_ref,
+            work_v,
+            block_q=_BLOCK_Q,
+            pages_per_step=pages_per_step,
+            tiles_per_step=tiles,
+            offsets=offsets,
+        )
     to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
     to_smem.start()
     to_smem.wait()
@@ -527,10 +543,13 @@ def fused_attend_and_merge(
     topk: int,
     interpret: bool = False,
     selection: str = "candidates",
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    work: jax.Array | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """`msa_dcp.attend_and_merge` (DCP 2, one KV head; any of
     `msa_dcp.SELECTIONS`: "return" also returns the merged selection
-    ``[T, 1, topk]`` int32, "given" takes it as `candidates`) in one Pallas call: the same arguments inside a ``shard_map`` over
+    ``[T, 1, topk]`` int32 and this rank's work list over it ``[1,
+    work_list_length(T, topk)]`` int32; "given" takes them as `candidates`
+    and `work`) in one Pallas call: the same arguments inside a ``shard_map`` over
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
     [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
@@ -540,6 +559,8 @@ def fused_attend_and_merge(
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
     if selection not in msa_dcp.SELECTIONS:
         raise ValueError(f"selection must be one of {msa_dcp.SELECTIONS}, got {selection!r}")
+    if (work is not None) != (selection == "given"):
+        raise ValueError("a work list comes with (and only with) selection 'given'")
     num_heads, num_tokens, head_dim = q.shape
     if num_tokens % _BLOCK_Q or num_tokens > MAX_TOKENS:
         raise ValueError(
@@ -599,13 +620,14 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
+    given = selection == "given"
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=4 if stream_rows else 5,
         grid=(1,),
-        in_specs=[vmem] * 5
+        in_specs=[vmem] * (5 + given)
         + ([hbm] if stream_rows else [])
         + ([hbm, hbm, vmem] if fp4 else [hbm]),
-        out_specs=(vmem, vmem) if selection == "return" else vmem,
+        out_specs=(vmem, vmem, vmem) if selection == "return" else vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
             pltpu.VMEM((2, num_tokens, 2 * topk), jnp.float32),
@@ -639,8 +661,12 @@ def fused_attend_and_merge(
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
     if selection == "return":
-        out_shape = (out_shape, jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32))
-    if selection == "given":
+        out_shape = (
+            out_shape,
+            jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32),
+            jax.ShapeDtypeStruct((1, length), jnp.int32),
+        )
+    if given:
         cand_in = candidates.reshape(num_tokens, topk).astype(jnp.int32)
     else:
         cand_in = candidates.astype(jnp.float32)
@@ -677,6 +703,7 @@ def fused_attend_and_merge(
         jnp.full((1,), scale_row0, jnp.int32),
         q,
         cand_in,
+        *((work,) if given else ()),
         local_page[:, None],
         local_limit[:, None],
         base[:, None],
@@ -685,6 +712,12 @@ def fused_attend_and_merge(
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )
     if selection == "return":
-        out, sel = res
-        return out, sel[:, None, :]
+        out, sel, work_list = res
+        return out, sel[:, None, :], work_list
     return res
+
+
+def work_list_length(num_tokens: int, topk: int) -> int:
+    """The length of the work list a "return" call returns (`fused_opt` as
+    a program traced now reads it)."""
+    return _layout(num_tokens, topk, _groups(fused_opt())[0])[3]

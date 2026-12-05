@@ -131,10 +131,14 @@ def main():
         extra, extra_specs = (jnp.concatenate(scale), hadamard), (sh, rep)
     base = (jnp.arange(DCP, dtype=jnp.int32), qh, jnp.concatenate(kv))
 
-    def run(fn, cand, row0=0, selection=None):
+    def run(fn, cand, row0=0, selection=None, work=None):
         kw = {} if selection is None else {"selection": selection}
+        fused = fn is msa_dcp_fused.fused_attend_and_merge
+        fused_return = fused and selection == "return"
 
         def body(*a):
+            if work is not None:  # the fused "given" call's work list
+                kw["work"], a = a[-1], a[:-1]
             if row0:
                 a = (*a[:7], msa_fp4.with_row0(a[7], row0), *a[8:])
             return fn(
@@ -143,15 +147,17 @@ def main():
             )
 
         two = selection == "return"
+        works = () if work is None else (work,)
         out = jax.shard_map(
             body,
             mesh=mesh,
-            in_specs=(sh,) * 4 + (rep,) * 3 + extra_specs,
-            out_specs=(sh, sh) if two else sh,
+            in_specs=(sh,) * 4 + (rep,) * 3 + extra_specs + (sh,) * len(works),
+            out_specs=(sh,) * (2 + fused_return) if two else sh,
             check_vma=False,
-        )(*base, cand, *meta, *extra)
+        )(*base, cand, *meta, *extra, *works)
         if two:
-            return np.asarray(out[0].astype(jnp.float32)), np.asarray(out[1])
+            res = np.asarray(out[0].astype(jnp.float32)), np.asarray(out[1])
+            return (*res, out[2]) if fused_return else res
         return np.asarray(out.astype(jnp.float32))
 
     cand = jnp.concatenate(cands)
@@ -160,7 +166,9 @@ def main():
         # returns the merged selection, a Shared layer attends a given one;
         # the fused call matches the unfused one in both, selection included.
         want, want_sel = run(msa_dcp.attend_and_merge, cand, selection="return")
-        got, got_sel = run(msa_dcp_fused.fused_attend_and_merge, cand, selection="return")
+        got, got_sel, work = run(
+            msa_dcp_fused.fused_attend_and_merge, cand, selection="return"
+        )
         assert np.array_equal(want_sel, got_sel), "selection differs"
         assert int((want != got).sum()) == 0, "return: output differs"
         assert np.isfinite(want).all() and np.abs(want).max() > 0
@@ -168,14 +176,28 @@ def main():
         # A Shared layer of the next step: other queries over the same selection.
         base = (base[0], base[1][:, ::-1], base[2])
         want_g = run(msa_dcp.attend_and_merge, sel, selection="given")
-        got_g = run(msa_dcp_fused.fused_attend_and_merge, sel, selection="given")
+        got_g = run(
+            msa_dcp_fused.fused_attend_and_merge, sel, selection="given", work=work
+        )
         assert int((want_g != got_g).sum()) == 0, "given: output differs"
         assert not np.array_equal(want_g, want), "given: control"
         # Control: a different selection changes the fused given output.
         alt_sel = np.asarray(sel).copy()
         alt_sel[: num_tokens // 2] = -1
-        alt = run(msa_dcp_fused.fused_attend_and_merge, jnp.asarray(alt_sel), selection="given")
+        alt = run(
+            msa_dcp_fused.fused_attend_and_merge,
+            jnp.asarray(alt_sel),
+            selection="given",
+            work=work,
+        )
         assert not np.array_equal(alt, got_g), "given: selection ignored"
+        # Control: the work list decides which pages the fused given call
+        # attends (each rank given its partner's).
+        alt = run(
+            msa_dcp_fused.fused_attend_and_merge, sel, selection="given",
+            work=jnp.asarray(np.asarray(work)[::-1]),
+        )
+        assert not np.array_equal(alt, got_g), "given: work list ignored"
         print("OK")
         return
     want = run(msa_dcp.attend_and_merge, cand)

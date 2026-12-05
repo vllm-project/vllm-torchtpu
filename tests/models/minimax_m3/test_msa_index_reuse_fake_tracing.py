@@ -226,6 +226,50 @@ def test_attend_merge_dynamo(name, selection):
     assert flat[0].shape == (TOKENS, shape["heads"] * HEAD_DIM)
 
 
+# ------------------------------- fused attend+merge with index reuse (c4/c16/c32)
+def _fused_reuse(selection):
+    return _keep(
+        ("fused_reuse", selection),
+        lambda: _ops()._get_msa_dcp_attend_merge_op(
+            SCALE * 1.25,
+            TOPK,
+            2,
+            True,
+            f"fake_fused_{selection}",
+            selection,
+            fused=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("selection", ["return", "given"])
+def test_fused_reuse_fake_symbolic(selection, monkeypatch):
+    """The fused ops of MSA index reuse (TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE):
+    a Full layer's "return" call also yields this rank's work list ``[1, L]``
+    (L from the symbolic token count), which a Shared layer's "given" call
+    takes after the selection."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE", "1")
+    shape = SERVED["c48"]  # DCP 2, one KV head a pair, 4-bit caches
+    op = _fused_reuse(selection)
+
+    def make(num):
+        args = list(_am_args(shape, selection)(num))
+        if selection == "given":
+            work = _empty((1, msa_dcp_fused.work_list_length(num, TOPK)), I32)
+            args.insert(4, work)
+        return tuple(args)
+
+    num, flat = _fake_call(op, make)
+    assert len(flat) == _schema_outputs(op) == (3 if selection == "return" else 1)
+    assert flat[0].shape == (num, shape["heads"] * HEAD_DIM) and flat[0].dtype == BF16
+    if selection == "return":
+        assert flat[1].shape == (num, 1, TOPK) and flat[1].dtype == I32
+        length = msa_dcp_fused.work_list_length(num, TOPK)
+        assert flat[2].shape == (1, length) and flat[2].dtype == I32
+
+
 # ------------------------------------------------------ Shared-layer writes
 @pytest.mark.parametrize("name", sorted(SERVED))
 def test_write_op_fake_symbolic(name):
