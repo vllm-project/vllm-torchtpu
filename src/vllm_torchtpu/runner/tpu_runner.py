@@ -8334,12 +8334,14 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_synthetic_verify_heads(
         self, pairs: list[tuple[int, int]]
     ) -> None:
-        """synthetic_verify_head at every (padded_logits_length,
+        """synthetic_verify_head (synthetic_verify_head_rows at the shapes
+        whose rows split over the TP ranks) at every (padded_logits_length,
         padded_num_reqs) pair of the rejection-sampler sweep, on
         padded_logits_length hidden rows (a decode-only chunk), in every
-        sampler variant. The LM head inside holds the vocab all-gather, so
-        unlike the rejection-sampler sweep this one is not rotated: every
-        rank compiles and runs the shapes in the same order."""
+        sampler variant. Both hold collectives (the vocab all-gather; the
+        all-to-all and the tokens' all-gather), so unlike the
+        rejection-sampler sweep this one is not rotated: every rank compiles
+        and runs the shapes in the same order."""
         if not (
             envs.TPU_SPEC_SYNTHETIC_HEAD_FUSION
             and envs.TPU_SPEC_SYNTHETIC_INGRAPH_RNG
