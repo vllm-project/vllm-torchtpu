@@ -421,6 +421,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GC_WORKER: int = 0
     VLLM_TPU_GC_WORKER_LOG: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
+    VLLM_TPU_KVL_OFFTHREAD: bool = False
     VLLM_TPU_HD_MARKS: bool = False
     VLLM_TPU_HD_STAGE_CPU: bool = False
     VLLM_TPU_HD_REQVEC: bool = False
@@ -2986,6 +2987,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # programs, their order and every scheduler decision are the same.
     # Host-only.
     "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
+    # PD consumer workers with VLLM_TPU_KVL_INWAIT (q38 r3 LANDOFF,
+    # runner/kvl_offthread.py): each rank plans a load's repack in a planner
+    # process from the inputs snapshotted when the load is reserved; the named
+    # step's repack takes that plan (inline if it is missing or no longer
+    # valid). With QWEN4_EXP_PD_EARLY_POLL a rank whose previous-results copy
+    # has landed skips that step's Raiden poll, for at most 4 steps in a row.
+    # Every program and its inputs are the same. Host-only.
+    "VLLM_TPU_KVL_OFFTHREAD": env_bool("VLLM_TPU_KVL_OFFTHREAD", default=False),
     # Decode host-cycle diet (q38 SV-HOSTDIET, runner/hostdiet.py). MARKS: extra
     # host_phases marks splitting existing phases (log only; needs
     # VLLM_TPU_HOST_PHASES). STAGE_CPU: runner stage timings keep CPU samples

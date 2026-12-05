@@ -3075,12 +3075,25 @@ class StagedConsumer:
         which ``repack_planned`` updates when the load lands. ``last_draft_rows`` is
         left as it was. Host only, like ``plan_repack``: numpy, no device work and
         no collective."""
+        skip, first = self.skips.get(uuid, (0, None))
+        return self.plan_snapshot(
+            self.reservations[uuid], skip, first, self.draft_zero_end(uuid, num_tokens),
+            dst_tables, num_tokens,
+        )
+
+    def plan_snapshot(
+        self, pages, skip: int, first, zero_end: int, dst_tables, num_tokens: int
+    ) -> PlannedRepack:
+        """``plan_repack_ahead`` from inputs read when the load was reserved (q38 r3
+        LANDOFF, runner/kvl_offthread.py): ``pages`` is its reservation, ``skip`` and
+        ``first`` its ``skips`` entry, ``zero_end`` its ``draft_zero_end``. Reads no
+        per-load state of this consumer (reservations, skips, tokens, draft_zero),
+        so a planner process holding a copy of the static geometry gets the plan
+        ``plan_repack`` makes from the same inputs. ``last_draft_rows`` is left as
+        it was. Host only: numpy, no device work and no collective."""
         state = self.__dict__
         saved = state.pop("last_draft_rows", _ROWS_UNSET)
         try:
-            pages = self.reservations[uuid]
-            skip, first = self.skips.get(uuid, (0, None))
-            zero_end = self.draft_zero_end(uuid, num_tokens)
             idx = self.indices(pages, dst_tables, num_tokens, skip, first, draft_zero_until=zero_end)
             rows = state.get("last_draft_rows", _ROWS_UNSET)
             passes = (

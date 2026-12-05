@@ -155,6 +155,7 @@ from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner import host_phases
 from vllm_torchtpu.runner import gc_worker  # q38 SV-KVGC WORKER-GC (VLLM_TPU_GC_WORKER, default off)
 from vllm_torchtpu.runner import hostdiet  # q38 SV-HOSTDIET (VLLM_TPU_HD_*, default off)
+from vllm_torchtpu.runner.gc_at_waits import event_pending
 from vllm_torchtpu.runner import pam_incr
 from vllm_torchtpu.runner import inbuild_seed  # q38 ix-r3 INBUILD (VLLM_TPU_INBUILD)
 from vllm_torchtpu.runner import newreq_refresh
@@ -200,6 +201,7 @@ from vllm_torchtpu.tracing.utils import (
     extract_request_ids_for_tracing,
 )
 from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
+from . import kvl_inwait  # q38 r3 LANDOFF poll defer
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
@@ -1674,6 +1676,15 @@ class TPUModelRunner(GPUModelRunner):
             type(get_kv_transfer_group()).__name__,
         )
         return True
+
+    def _prev_copy_landed(self) -> bool:
+        """Whether the previous step's sampled-token copy has completed (no
+        copy pending counts as landed)."""
+        prev = self._pre_async_results
+        state = getattr(prev, "copy_state", None) if prev is not None else None
+        if state is None or state.completed:
+            return True
+        return not event_pending(state.copy_ready_event)
 
     def _early_poll_kv_connector(self, scheduler_output) -> None:
         """QWEN4_EXP_PD_EARLY_POLL: sample_tokens' save and poll, run right
@@ -6276,6 +6287,9 @@ class TPUModelRunner(GPUModelRunner):
             # connector here, while the device still runs the previous step,
             # off the host chain that starts when the wait below returns and
             # ends at the next forward's dispatch.
+            if kvl_inwait.ACTIVE and kvl_inwait.poll_defer_on():
+                # q38 r3 LANDOFF: a rank whose copy has landed defers its poll.
+                kvl_inwait.poll_point(self._prev_copy_landed())
             self._early_poll_kv_connector(scheduler_output)
             host_phases.mark("kv_poll_early")
         if self.scheduler_config.async_scheduling and not defer_prev_wait:

@@ -398,6 +398,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_WORKER",
     "VLLM_TPU_GC_WORKER_LOG",
     "VLLM_TPU_KVL_INWAIT",
+    # Repack planning in a planner process and the late rank's poll defer
+    # (q38 r3 LANDOFF, runner/kvl_offthread.py): host only, every program and
+    # input is the same.
+    "VLLM_TPU_KVL_OFFTHREAD",
     # Decode host-cycle diet (q38 SV-HOSTDIET, runner/hostdiet.py): host only,
     # every program and input is the same.
     "VLLM_TPU_HD_MARKS",

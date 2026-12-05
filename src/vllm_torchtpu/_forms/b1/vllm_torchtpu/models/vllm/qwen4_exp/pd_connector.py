@@ -684,6 +684,18 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             )
         return sending, recving
 
+    def _poll_finished(self, engine) -> None:
+        if (
+            kvl_inwait.ACTIVE
+            and kvl_inwait.poll_skipped()
+            and self._stage3_sharded_consumer()
+        ):
+            # q38 r3 LANDOFF poll defer: this rank's copy had landed at the early
+            # poll. On a sharded consumer the Raiden poll is rank-local (the
+            # outcome drain and its broadcast run in get_finished before it).
+            return
+        super()._poll_finished(engine)
+
     def register_runner(self, runner) -> None:
         from .inputs import Qwen4ExpAdapter
         from .pooled_cache import Qwen4ExpPooledCache
@@ -846,7 +858,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         QWEN4_EXP_PD_SHARED_COMPRESSED: also compile the landing gather for the
         staging carrier's shape (read-only). Collective, like the self-test:
         every TP worker reaches the end of register_runner at the same point."""
-        if kvl_inwait.ENABLED:
+        if kvl_inwait.ENABLED or kvl_inwait.OFFTHREAD:
             # q38 SV-KVGC KVL-INWAIT: engage (or refuse) and print this rank's line.
             kvl_inwait.engage(self)
         staging = getattr(self, "_staging", None)
@@ -955,6 +967,9 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
         )
+        if ok and kvl_inwait.ACTIVE:
+            # q38 r3 LANDOFF: snapshot the plan's inputs for the planner process.
+            kvl_inwait.reserved(req_meta)
         if not ok:
             # The load parks and is re-attempted each step until room frees
             # (or the wait budget ends; the connector logs that fallback).
@@ -1011,13 +1026,17 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging = getattr(self, "_staging", None)
         if staging is None:
             return True
-        return staging.reserve(
+        ok = staging.reserve(
             int(req_meta.uuid),
             int(req_meta.num_tokens),
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             reduced_free=reduced_free,
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
         )
+        if ok and kvl_inwait.ACTIVE:
+            # q38 r3 LANDOFF: snapshot the plan's inputs for the planner process.
+            kvl_inwait.reserved(req_meta)
+        return ok
 
     def _stage3_destination_pages_needed(self, req_meta) -> int:
         staging = getattr(self, "_staging", None)
