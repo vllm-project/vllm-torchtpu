@@ -35,16 +35,28 @@ def test_is_prefill_step_decode_rows():
     assert not msa_indexer.is_prefill_step(2048, 32, 1000)
 
 
+@pytest.mark.parametrize("slots", [0, 6])
 @pytest.mark.parametrize(
     "dcp,q_lens",
     [
         (2, [200, 8, 8, 8]),  # a large request (> block_q rows)
         (2, [100, 20, 8, 8]),  # none
+        (2, [40, 20, 8, 8]),  # none, and no room for one (max_large 0)
         (4, [100, 8, 8, 8]),  # two folded heads: 200 rows, large
         (4, [40, 20, 8, 8]),  # none
     ],
 )
-def test_decode_rows_gate_matches_conditional(dcp, q_lens):
+def test_decode_rows_gate_matches_conditional(monkeypatch, dcp, q_lens, slots):
+    """`slots`: TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS, the conditional form's
+    pick (`decode_candidates_packed` when > 0, as served)."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", str(slots))
+    picks = []
+    slot_picks = msa_dcp.decode_candidates_packed
+    monkeypatch.setattr(
+        msa_dcp,
+        "decode_candidates_packed",
+        lambda *a, **kw: picks.append(1) or slot_picks(*a, **kw),
+    )
     page, d, topk = 128, 128, 16
     rng = np.random.default_rng(dcp + q_lens[0])
     q_lens = np.array(q_lens)
@@ -70,11 +82,15 @@ def test_decode_rows_gate_matches_conditional(dcp, q_lens):
     cu = np.full(max_seqs + 1, t, np.int32)
     cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
     dist = np.array([0, 0, reqs], np.int32)
-    kv = jnp.asarray(rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8))
+    kv = jnp.asarray(
+        rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8)
+    )
     nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
     scale = rng.uniform(0.05, 0.2, (num_pages, page)).astype(np.float32)
     idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
-    sc = jnp.asarray(rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32)
+    sc = jnp.asarray(
+        rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32
+    )
     iq = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
     k = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
     ik = jnp.asarray(rng.standard_normal((t, d)), jnp.bfloat16)
@@ -86,5 +102,6 @@ def test_decode_rows_gate_matches_conditional(dcp, q_lens):
             rank=1, dcp=dcp, scale_cache=sc, interpret=True, decode_rows=decode_rows,
         )  # fmt: skip
         outs.append(np.asarray(out[-1]))
+    assert len(picks) == (1 if slots else 0)
     assert outs[0].shape == (t, g * 2 * topk)
     np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
