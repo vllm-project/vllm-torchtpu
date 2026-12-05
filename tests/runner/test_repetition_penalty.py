@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """``repetition_penalty`` on the TPU sampler: request tracking, packed bitmask
-scaling math, sync decode integration, and TPU compilation."""
+scaling math, decode integration, and TPU compilation."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from vllm_torchtpu.layers.adapter.sample import repetition_penalty as penalty_op
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens
 from vllm_torchtpu.runner import repetition_penalty as rep_pen
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncPreResults
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
     CachedRequestState,
@@ -74,18 +75,9 @@ def _batch(rows: dict[str, tuple[float, list[int]]], order: list[str]):
     )
 
 
-def _tracker_in_mode(vocab_size: int, async_scheduling: bool, spec):
-    return rep_pen.RepetitionPenaltyTracker(
-        vocab_size,
-        8,
-        async_scheduling=async_scheduling,
-        speculative_decoding=spec is not None,
-    )
-
-
 def _tracker(vocab_size: int, max_num_reqs: int = 8):
     return rep_pen.RepetitionPenaltyTracker(
-        vocab_size, max_num_reqs, async_scheduling=False, speculative_decoding=False
+        vocab_size, max_num_reqs, speculative_decoding=False
     )
 
 
@@ -211,6 +203,13 @@ class TestTracker:
         assert not tracker.begin_step(_batch({"b": (1.0, [])}, ["b"]))
         assert tracker._seen == {}
 
+    def test_has_placeholder_in_prev_async_step_counts_penalized_requests_only(self):
+        tracker = _tracker(vocab_size=8)
+        batch = _batch({"a": (1.5, []), "b": (1.0, [])}, ["a", "b"])
+        assert tracker.has_placeholder_in_prev_async_step(batch, {"a": 0})
+        assert not tracker.has_placeholder_in_prev_async_step(batch, {"b": 1})
+        assert not tracker.has_placeholder_in_prev_async_step(batch, {})
+
 
 @pytest.mark.usefixtures("eager")
 class TestScalingMath:
@@ -275,6 +274,30 @@ def _penalized_runner(logits: torch.Tensor, penalty: float = 1.5):
     runner.input_batch.repetition_penalties_reqs.add("r0")
     runner.input_batch.repetition_penalties_cpu[0] = penalty
     return runner
+
+
+def _async_penalized_runner(logits: torch.Tensor):
+    """`_penalized_runner` with async scheduling, the runner's own
+    `_modify_prev_results`, and sampled tokens of shape `[num_reqs, 1]`, which
+    is the shape that `TPUModelRunner.sample_from_logits` returns and
+    `_modify_prev_results` reads."""
+    runner = _penalized_runner(logits)
+    runner.scheduler_config.async_scheduling = True
+    runner._greedy_sample = lambda x: torch.argmax(x, dim=-1, keepdim=True)
+    runner._modify_prev_results = TPUModelRunner._modify_prev_results.__get__(runner)
+    return runner
+
+
+def _run_next_async_step(runner, state, logits: torch.Tensor):
+    """`run_sample_tokens` for the step after the one that `runner` ran with
+    `state`. Each request has computed its scheduled token. A request that got
+    a placeholder has one more token."""
+    for request in runner.requests.values():
+        request.num_computed_tokens += 1
+        request.num_tokens = max(request.num_tokens, request.num_computed_tokens + 1)
+    state.logits_list = [logits]
+    runner.execute_model_state = state
+    return run_sample_tokens(runner)
 
 
 @pytest.mark.usefixtures("eager")
@@ -425,7 +448,6 @@ class TestRunnerIntegration:
         runner._repetition_penalty = rep_pen.RepetitionPenaltyTracker(
             vocab_size=16,
             max_num_reqs=4,
-            async_scheduling=False,
             speculative_decoding=False,
         )
 
@@ -440,44 +462,121 @@ class TestRunnerIntegration:
         assert out[1, 5].item() == pytest.approx(1.0)
         assert out[1, 0].item() == pytest.approx(2.0)
 
-    @pytest.mark.parametrize(
-        ("async_scheduling", "spec"), [(True, None), (False, object())]
-    )
-    def test_unsupported_modes_skip_penalty_with_warning(self, async_scheduling, spec):
-        """An unsupported mode logs warning_once, applies nothing and keeps the
-        greedy top-tokens fast path open."""
+    def test_async_step_reads_the_previous_token_not_its_placeholder(self):
+        """Async scheduling, two steps of `r0`. Step 1 samples token 5 and
+        leaves the placeholder (0) in the output. When step 2 samples, the
+        runner puts token 5 in first, so token 5 (3.0) is seen and drops to
+        2.0, and token 0 (2.8) is not seen and wins. Reading the placeholder
+        would scale token 0 and pick 5."""
+        logits = torch.zeros(1, 8)
+        logits[0, 5], logits[0, 0], logits[0, 2] = 3.0, 2.8, 2.5
+        runner = _async_penalized_runner(logits)
+        state = runner.execute_model_state
+        request = runner.requests["r0"]
+        run_sample_tokens(runner)
+        assert request.output_token_ids == [0]
+        previous = runner._pre_async_results
+        assert previous.req_id_to_index_copy == {"r0": 0}
+
+        modify_prev_results = runner._modify_prev_results
+        rollbacks: list[AsyncPreResults] = []
+
+        def counting_modify_prev_results():
+            if runner._pre_async_results is not None:
+                rollbacks.append(runner._pre_async_results)
+            modify_prev_results()
+
+        runner._modify_prev_results = counting_modify_prev_results
+        out = _run_next_async_step(runner, state, logits.clone()).get_output()
+        assert out.sampled_token_ids == [[0]]
+        # The token of step 1, then the placeholder of step 2.
+        assert request.output_token_ids == [5, 0]
+        # The step's later _modify_prev_results call does not roll back again.
+        assert rollbacks == [previous]
+
+    def test_async_step_samples_before_the_wait_when_no_penalized_token_is_in_flight(
+        self,
+    ):
+        """Async scheduling, two steps of `r0` (penalty) and `r1` (no
+        penalty). Step 1 samples `r1` and discards the token of `r0`, whose
+        prefill is not complete. Thus `r1` gets a placeholder and `r0` gets
+        none. Step 2 applies the penalty to `r0` before it waits for the copy
+        of step 1."""
+        logits = torch.zeros(2, 8)
+        logits[0, 4], logits[0, 2] = 3.0, 2.5
+        logits[1, 5] = 3.0
+        runner = _async_penalized_runner(logits)
+        state = runner.execute_model_state
+        r0 = runner.requests["r0"]
+        r0.num_tokens = 2  # Step 1 does not schedule the second prompt token.
+        r1 = SimpleNamespace(
+            req_id="r1", num_computed_tokens=0, num_tokens=1, output_token_ids=[]
+        )
+        runner.requests["r1"] = r1
+        state.num_reqs_list = [2]
+        state.scheduler_output.num_scheduled_tokens["r1"] = 1
+        batch = runner.input_batch
+        batch.num_reqs, batch.req_ids = 2, ["r0", "r1"]
+        batch.req_id_to_index = {"r0": 0, "r1": 1}
+        batch.num_tokens_no_spec = [1, 1]
+        batch.token_ids_cpu = np.zeros((2, 8), dtype=np.int32)
+        batch.repetition_penalties_cpu = np.array([1.5, 1.0], dtype=np.float32)
+        batch.req_output_token_ids = [r0.output_token_ids, r1.output_token_ids]
+
+        run_sample_tokens(runner)
+        previous = runner._pre_async_results
+        assert previous.req_ids == ["r0", "r1"]
+        assert list(previous.req_id_to_index_copy) == ["r1"]
+        assert (r0.output_token_ids, r1.output_token_ids) == ([], [0])
+
+        events: list[str] = []
+        previous.copy_state.copy_ready_event.synchronize.side_effect = lambda: (
+            events.append("wait")
+        )
+        apply_penalty = runner._repetition_penalty.apply
+
+        def recording_apply(*args, **kwargs):
+            events.append("penalty")
+            return apply_penalty(*args, **kwargs)
+
+        runner._repetition_penalty.apply = recording_apply
+        out = _run_next_async_step(runner, state, logits.clone()).get_output()
+        assert out.sampled_token_ids == [[2], [5]]
+        assert events == ["penalty", "wait"]
+        assert (r0.output_token_ids, r1.output_token_ids) == ([0], [5, 0])
+
+    def test_speculative_decoding_skips_penalty_with_warning(self):
+        """Speculative decoding logs warning_once, applies nothing and keeps
+        the greedy top-tokens fast path open."""
         runner = _penalized_runner(torch.zeros(1, 8))
-        runner._repetition_penalty = _tracker_in_mode(8, async_scheduling, spec)
+        runner._repetition_penalty = rep_pen.RepetitionPenaltyTracker(
+            8, 8, speculative_decoding=True
+        )
         with patch.object(rep_pen, "logger") as log:
             assert not runner._repetition_penalty.begin_step(runner.input_batch)
         log.warning_once.assert_called_once()
-        assert "async_scheduling=False" in log.warning_once.call_args.args[0]
+        assert "speculative_config" in log.warning_once.call_args.args[0]
         runner.input_batch.all_greedy = True
         runner._greedy_head_owner = object()
         with patch.object(greedy_top_tokens, "step_eligible", return_value=True):
             assert TPUModelRunner._greedy_top_tokens_this_step(runner)
 
     @pytest.mark.parametrize(
-        ("async_scheduling", "spec", "expected"),
+        ("spec", "expected"),
         [
             (
-                False,
                 None,
                 [(8, 12, torch.bfloat16, (8, 1)), (16, 12, torch.bfloat16, (16, 1))],
             ),
-            (True, None, []),
-            (False, object(), []),
+            (object(), []),
         ],
     )
-    def test_precompile_covers_supported_buckets_only(
-        self, async_scheduling, spec, expected
-    ):
+    def test_precompile_covers_supported_buckets_only(self, spec, expected):
         runner = object.__new__(TPUModelRunner)
         runner.num_reqs_paddings = [8, 16]
         runner._repetition_penalty = rep_pen.RepetitionPenaltyTracker(
             vocab_size=12,
             max_num_reqs=16,
-            async_scheduling=async_scheduling,
             speculative_decoding=spec is not None,
         )
         runner.device = torch.device("cpu")

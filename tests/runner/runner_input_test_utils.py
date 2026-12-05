@@ -400,7 +400,6 @@ def _make_sample_runner(
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             vocab_size,
             max_num_reqs,
-            async_scheduling=async_scheduling,
             speculative_decoding=spec_k is not None,
         ),
         _routed_experts=None,
@@ -454,6 +453,7 @@ def _make_sample_runner(
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
+        TPUModelRunner._settle_prev_async_results,
         TPUModelRunner._update_placeholder,
         TPUModelRunner._sync_replicated_drafts_across_tp,
         TPUModelRunner._sync_one_replicated_draft,
