@@ -710,6 +710,32 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
     return next(iter(found.values()))
 
 
+def _group_uses_rpa_smem_page_table(vllm_config: Any, group: Any) -> bool:
+    """Whether any attention layer in `group` stages full page tables in SMEM.
+
+    Backends whose kernels never copy full block tables into TPU RPA SMEM
+    (e.g., custom compressed or paged-window kernels) opt out by setting
+    ``uses_rpa_smem_page_table = False`` on the backend class. Defaults to
+    ``True`` when layers or backend metadata are unavailable.
+    """
+    layer_names = getattr(group, "layer_names", None)
+    if not layer_names:
+        return True
+    comp_cfg = getattr(vllm_config, "compilation_config", None)
+    if comp_cfg is None or not getattr(comp_cfg, "static_forward_context", None):
+        return True
+    layers = get_layers_from_vllm_config(
+        vllm_config, cast(type[Any], AttentionLayerBase), layer_names
+    )
+    resolved = [layers[name] for name in layer_names if name in layers]
+    if not resolved:
+        return True
+    return any(
+        getattr(layer.get_attn_backend(), "uses_rpa_smem_page_table", True)
+        for layer in resolved
+    )
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
@@ -9720,9 +9746,9 @@ class TPUModelRunner(GPUModelRunner):
             if kv_cache_config is not None
             else getattr(self, "kv_cache_config", None)
         )
-        attention_groups = (
+        all_attention_groups = (
             [
-                (gid, group.kv_cache_spec)
+                (gid, group, group.kv_cache_spec)
                 for gid, group in enumerate(groups.kv_cache_groups)
                 if isinstance(
                     group.kv_cache_spec.first_spec
@@ -9734,15 +9760,26 @@ class TPUModelRunner(GPUModelRunner):
             if groups is not None
             else []
         )
+        vllm_config = getattr(self, "vllm_config", None)
+        attention_groups = [
+            (gid, spec)
+            for gid, group, spec in all_attention_groups
+            if _group_uses_rpa_smem_page_table(vllm_config, group)
+        ]
+        all_opted_out = bool(all_attention_groups) and not attention_groups
         # Before the final cache groups exist, `max_num_blocks_per_req` is the
         # placeholder block table's width (synced in `__init__`). Re-derive it
         # only when the block size moved, so an unchanged size keeps the width
         # the table and `block_table_cpu` were actually allocated with.
-        if not attention_groups and block_size_changed:
+        if not all_attention_groups and block_size_changed:
             self.max_num_blocks_per_req = cdiv(self.max_model_len, self.block_size)
 
-        def widest_table(model_len: int | None) -> int:
-            if attention_groups:
+        def widest_table(
+            model_len: int | None,
+            target_groups: list[tuple[int, KVCacheSpec]] | None = None,
+        ) -> int:
+            active_groups = attention_groups if target_groups is None else target_groups
+            if active_groups:
                 return max(
                     attention_block_table_width(
                         self.input_batch.block_table[gid],
@@ -9750,7 +9787,7 @@ class TPUModelRunner(GPUModelRunner):
                         self.vllm_config,
                         model_len,
                     )
-                    for gid, spec in attention_groups
+                    for gid, spec in active_groups
                 )
             # Before final specs are available, retain the conservative budget.
             if model_len is None:
@@ -9758,19 +9795,31 @@ class TPUModelRunner(GPUModelRunner):
             return cdiv(model_len, self.block_size)
 
         max_num_local_reqs = self.max_num_local_reqs
-        self.num_reqs_max_model_len = min(
-            PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),
-            max_num_local_reqs,
-            self.max_num_tokens,
-        )
-        self.num_reqs_most_model_len = None
-        if self.most_model_len is not None:
-            pages = widest_table(self.most_model_len)
-            self.num_reqs_most_model_len = min(
-                PallasAttentionBackend.get_max_num_seqs_for_pages(pages),
+        if all_opted_out:
+            self.num_reqs_max_model_len = min(max_num_local_reqs, self.max_num_tokens)
+        else:
+            self.num_reqs_max_model_len = min(
+                PallasAttentionBackend.get_max_num_seqs_for_pages(widest_table(None)),
                 max_num_local_reqs,
                 self.max_num_tokens,
             )
+        self.num_reqs_most_model_len = None
+        if self.most_model_len is not None:
+            if all_opted_out:
+                pages = widest_table(
+                    self.most_model_len,
+                    [(gid, spec) for gid, _group, spec in all_attention_groups],
+                )
+                self.num_reqs_most_model_len = min(
+                    max_num_local_reqs, self.max_num_tokens
+                )
+            else:
+                pages = widest_table(self.most_model_len)
+                self.num_reqs_most_model_len = min(
+                    PallasAttentionBackend.get_max_num_seqs_for_pages(pages),
+                    max_num_local_reqs,
+                    self.max_num_tokens,
+                )
             self.num_blocks_per_most_len_req = pages
         self._attention_capacity.clear()
         self._decode_device_cache_key = None
