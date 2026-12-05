@@ -130,6 +130,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     spec_boundary_state,
 )
+from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 from vllm_torchtpu.runner import decode_carry as _decode_carry
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
@@ -3219,6 +3220,18 @@ class Qwen38Runner(TPUModelRunner):
                 request_distribution = combined_device[0:3]
                 mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
+        adc = (
+            _adapt_carry.begin(
+                self,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                nsched=num_scheduled_tokens_per_req,
+                query_start_loc=query_start_loc,
+                state_indices=mamba_state_indices,
+            )
+            if _adapt_carry.on()
+            else None
+        )
         if postfwd_pending is not None:
             seq_lens = self._postfwd_fused_prepare(
                 seq_lens,
@@ -3228,6 +3241,7 @@ class Qwen38Runner(TPUModelRunner):
                 num_scheduled_tokens_per_req,
                 spec_decode_metadata,
                 l6=l6,
+                adc=adc,
             )
         elif l6 is not None and l6.carry is not None:
             seq_lens = _decode_carry.late_upload(self, l6)
