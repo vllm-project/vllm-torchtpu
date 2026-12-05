@@ -349,6 +349,7 @@ if TYPE_CHECKING:
     VLLM_TPU_LAND_PACE: str = ""
     VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_PD_CONSUMER_DEFER: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -2206,6 +2207,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launching this step's draft rather than before it (sample_tokens).
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
         "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
+    ),
+    # Qwen38Runner on a pure KV consumer whose Raiden PD connector has no save
+    # path (kv_role kv_consumer; TPURaidenConnector's no-op wait_for_save and
+    # save_kv_layer): wait for the previous step's sampled tokens after the
+    # draft launch, as without a KV connector, instead of before it. A
+    # producer, kv_both or a connector with a save path keeps the early wait
+    # (logged once). Host order only: the same programs with the same inputs.
+    "VLLM_TPU_PD_CONSUMER_DEFER": env_bool(
+        "VLLM_TPU_PD_CONSUMER_DEFER", default=False
     ),
     # Spec decode on hybrid models: scatter post-verify mamba read offsets of
     # all groups in one compiled program.
