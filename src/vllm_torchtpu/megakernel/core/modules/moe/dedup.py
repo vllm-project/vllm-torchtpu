@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
+from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import I32
 from .context import MoEEmit
 
@@ -264,6 +265,9 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
     ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, WIDE = ex.B, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
+    live = live_on(ctx)
+    if live:
+        log_moe_live(ex)
 
     def pick(b, k, n):
         e = scr["hits"][b, k]
@@ -272,8 +276,10 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
         new = seen != stamp
         if not mp.moe_tp:
             new = jnp.logical_and(new, lax.div(e, ER) == me)
-        if m.dbg.row_mask:
-            on = ctx.extra["moe_rows"][b] != 0
+        if m.dbg.row_mask or live:
+            # A masked row adds no expert and leaves `seen` unchanged, so the
+            # expert still enters at its first unmasked pick.
+            on = row_live(ctx, b) if live else ctx.extra["moe_rows"][b] != 0
             new = jnp.logical_and(new, on)
             scr["seen"][hi, lo] = jnp.where(on, stamp, seen)
         else:

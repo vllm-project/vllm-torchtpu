@@ -34,11 +34,16 @@ Chunk gather (`VLLM_TPU_MK_GDN_CHUNK_GATHER`, auto above 32 rows): on the chunke
 `recb` slot is filled, through per-slot FP8 staging, instead of from a `pg_rec`
 holding every request's state (NS * 384 KiB f32: 12 MiB at 128 rows). Same values
 (typed f32 view, zero without a prior state, cast to `REC`); scheduling only.
+
+With the live-row mask (`ExecSpec.live_rows`, X-K-LIVE) a pad request's pool
+copies are skipped; its staged state reads as zeros (pad requests have no prior
+state), so the values are unchanged.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 from typing import Any
 
@@ -48,6 +53,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.dma import pool_alias
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.live_rows import live_on, req_live
 from vllm_torchtpu.megakernel.core.modules.gdn.params import GDNParams
 from vllm_torchtpu.megakernel.core.ops import (
     BF16 as REC,
@@ -165,6 +171,36 @@ def _pool_state(raws: list[Any], interp: bool, vh: int, KD: int, VD: int) -> Any
     ].reshape(vh, KD, VD)
 
 
+def _if_live(ctx: Any, s: Any, fn: Any) -> None:
+    """`fn()`; with the live-row mask, only when request `s` is live.
+
+    A pad request's pool copies are neither started nor waited; its unpacking
+    still runs with `_keep` false (zeros, as for a request without a state).
+    """
+    if live_on(ctx):
+        pl.when(req_live(ctx, s))(fn)
+    else:
+        fn()
+
+
+def _start(cps: list[Any]) -> None:
+    for c in cps:
+        c.start()
+
+
+def _wait(cps: list[Any]) -> None:
+    for c in cps:
+        c.wait()
+
+
+def _keep(ctx: Any, o: Any, s: Any) -> Any:
+    """Request `s` of layer `o` starts from its pool state (else zeros)."""
+    keep = ctx.extra[HAS_STATE][o, s] != 0
+    if live_on(ctx):
+        keep = jnp.logical_and(keep, req_live(ctx, s))
+    return keep
+
+
 class _ChunkIn:
     """`rec_chunk` read handle of the chunk gather: row chunk `j`'s requests' pool
     states -> the tail of `recb` slot `s` (where the stock chunk read puts them).
@@ -192,27 +228,26 @@ class _ChunkIn:
             def _(sv=sv):
                 body(sv)
 
-    def _copies(self, sv: int) -> list[Any]:
+    def _copies(self, sv: int, q: int, sq: Any) -> list[Any]:
+        """Request `sq`'s (chunk position `q`) pool-row copies into slot `sv`."""
         ctx, gp = self.ctx, self.gp
         ssm_blocks, _, _, mgr_rows = gdn_slot_geometry(gp.vh, gp.KD, gp.VD, gp.QKV)
         pool, scr = ctx.extra[POOL], ctx.scr
-        cps = []
-        for q, sq in enumerate(self.seqs):
-            m = ctx.extra[READ_BLOCKS][self.o, sq]
-            for j in range(ssm_blocks):
-                cps.append(
-                    pltpu.make_async_copy(
-                        pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS, mgr_rows),
-                        scr[f"pg_cs{sv}{q}{j}"],
-                        scr["pg_csem"].at[sv, q, j],
-                    )
-                )
-        return cps
+        m = ctx.extra[READ_BLOCKS][self.o, sq]
+        return [
+            pltpu.make_async_copy(
+                pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS, mgr_rows),
+                scr[f"pg_cs{sv}{q}{j}"],
+                scr["pg_csem"].at[sv, q, j],
+            )
+            for j in range(ssm_blocks)
+        ]
 
     def start(self) -> None:
         def body(sv: int) -> None:
-            for c in self._copies(sv):
-                c.start()
+            for q, sq in enumerate(self.seqs):
+                cps = self._copies(sv, q, sq)
+                _if_live(self.ctx, sq, functools.partial(_start, cps))
 
         self._slots(body)
 
@@ -224,10 +259,11 @@ class _ChunkIn:
 
         def body(sv: int) -> None:
             ssm_blocks, _, _, _ = gdn_slot_geometry(gp.vh, gp.KD, gp.VD, gp.QKV)
-            for c in self._copies(sv):
-                c.wait()
             for q, sq in enumerate(self.seqs):
-                keep = ctx.extra[HAS_STATE][self.o, sq] != 0
+                cps = self._copies(sv, q, sq)
+                _if_live(ctx, sq, functools.partial(_wait, cps))
+            for q, sq in enumerate(self.seqs):
+                keep = _keep(ctx, self.o, sq)
                 state = _pool_state(
                     [scr[f"pg_cs{sv}{q}{j}"] for j in range(ssm_blocks)],
                     interp,
@@ -476,14 +512,23 @@ class Qwen38PoolGDN(Qwen38GDN):
         NS = ctx.ex.NS
         k_ep = self._ep_slots(ctx, ssm, ssm_blocks, conv_rows)
         n_pre = min(NS, 2 + k_ep)
+        geom = (ssm_blocks, conv_rows, mgr_rows)
         for s in range(min(NS, 2)):
-            for c in self._copies(ctx, o, s, s, ssm):
-                c.start()
+            self._io(ctx, o, s, s, ssm, _start)
         for s in range(2, n_pre):
-            for c in self._ep_copies(
-                ctx, o, s, s - 2, ssm, ssm_blocks, conv_rows, mgr_rows
-            ):
-                c.start()
+            self._ep_io(ctx, o, s, s - 2, ssm, geom, _start)
+
+    def _io(self, ctx: Any, o: Any, s: int, buf: int, ssm: bool, op: Any) -> None:
+        """`op` (`_start` / `_wait`) on request `s`'s staging copies (live only)."""
+        cps = self._copies(ctx, o, s, buf, ssm)
+        _if_live(ctx, s, functools.partial(op, cps))
+
+    def _ep_io(
+        self, ctx: Any, o: Any, s: int, k: int, ssm: bool, geom: Any, op: Any
+    ) -> None:
+        """`op` on request `s`'s expert-pool staging copies (slot `k`; live only)."""
+        cps = self._ep_copies(ctx, o, s, k, ssm, *geom)
+        _if_live(ctx, s, functools.partial(op, cps))
 
     def _unpack_seq(
         self,
@@ -500,7 +545,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         lay = self.lin_in_layout(ctx.g, ex)
         vh, KD, VD, QKV = lay.vh, lay.KD, lay.VD, lay.QKV
         interp = bool(ex.interpret)
-        keep = ctx.extra[HAS_STATE][o, s] != 0
+        keep = _keep(ctx, o, s)
         if ssm:
             state = _pool_state(raws, interp, vh, KD, VD)
             rec_dst[s * rec_stride : s * rec_stride + vh] = jnp.where(
@@ -541,8 +586,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         o, nb = ctx.stream.sp.module_ord(l, self.name), self._staged(ctx.scr)
         self._inflight = min(ctx.ex.NS, nb)
         for s in range(self._inflight):
-            for c in self._copies(ctx, o, s, s % nb, ssm):
-                c.start()
+            self._io(ctx, o, s, s % nb, ssm, _start)
 
     def _gather(
         self,
@@ -578,46 +622,36 @@ class Qwen38PoolGDN(Qwen38GDN):
         if getattr(ctx, "xlayer_prefetch", None) is not None:
             k_ep = self._ep_slots(ctx, ssm, ssm_blocks, conv_rows)
             n_pre = min(NS, 2 + k_ep)
+            geom = (ssm_blocks, conv_rows, mgr_rows)
 
             @pl.when(l == 0)
             def _():
                 for s0 in range(min(NS, 2)):
-                    for c in self._copies(ctx, o, s0, s0, ssm):
-                        c.start()
+                    self._io(ctx, o, s0, s0, ssm, _start)
                 for s0 in range(2, n_pre):
-                    for c in self._ep_copies(
-                        ctx, o, s0, s0 - 2, ssm, ssm_blocks, conv_rows, mgr_rows
-                    ):
-                        c.start()
+                    self._ep_io(ctx, o, s0, s0 - 2, ssm, geom, _start)
 
             for s in range(min(NS, 2)):
-                for c in self._copies(ctx, o, s, s, ssm):
-                    c.wait()
+                self._io(ctx, o, s, s, ssm, _wait)
                 raws = [scr[f"pg_raw{s}{j}"] for j in range(ssm_blocks if ssm else 0)]
                 self._unpack_seq(
                     ctx, o, s, raws, scr[f"pg_craw{s}"], ssm, rec_dst, rec_stride
                 )
                 if n_pre + s < NS:
-                    for c in self._copies(ctx, o, n_pre + s, s, ssm):
-                        c.start()
+                    self._io(ctx, o, n_pre + s, s, ssm, _start)
             for s in range(2, n_pre):
-                for c in self._ep_copies(
-                    ctx, o, s, s - 2, ssm, ssm_blocks, conv_rows, mgr_rows
-                ):
-                    c.wait()
+                self._ep_io(ctx, o, s, s - 2, ssm, geom, _wait)
                 raws, craw = self._ep_views(ctx, s - 2, ssm, ssm_blocks, conv_rows)
                 self._unpack_seq(ctx, o, s, raws, craw, ssm, rec_dst, rec_stride)
             for s in range(n_pre, NS):
                 buf = (s - n_pre) % 2
-                for c in self._copies(ctx, o, s, buf, ssm):
-                    c.wait()
+                self._io(ctx, o, s, buf, ssm, _wait)
                 raws = [scr[f"pg_raw{buf}{j}"] for j in range(ssm_blocks if ssm else 0)]
                 self._unpack_seq(
                     ctx, o, s, raws, scr[f"pg_craw{buf}"], ssm, rec_dst, rec_stride
                 )
                 if s + 2 < NS:
-                    for c in self._copies(ctx, o, s + 2, buf, ssm):
-                        c.start()
+                    self._io(ctx, o, s + 2, buf, ssm, _start)
             return
 
         started, self._inflight = self._inflight, 0
@@ -626,19 +660,16 @@ class Qwen38PoolGDN(Qwen38GDN):
         # buffer
         # `s % nb` once request `s` has been read out of it.
         for s in range(started, min(NS, nb)):
-            for c in self._copies(ctx, o, s, s % nb, ssm):
-                c.start()
+            self._io(ctx, o, s, s % nb, ssm, _start)
         for s in range(NS):
             buf = s % nb
-            for c in self._copies(ctx, o, s, buf, ssm):
-                c.wait()
+            self._io(ctx, o, s, buf, ssm, _wait)
             raws = [scr[f"pg_raw{buf}{j}"] for j in range(ssm_blocks if ssm else 0)]
             self._unpack_seq(
                 ctx, o, s, raws, scr[f"pg_craw{buf}"], ssm, rec_dst, rec_stride
             )
             if s + nb < NS:
-                for c in self._copies(ctx, o, s + nb, buf, ssm):
-                    c.start()
+                self._io(ctx, o, s + nb, buf, ssm, _start)
 
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
         o = ctx.stream.sp.module_ord(l, self.name)
