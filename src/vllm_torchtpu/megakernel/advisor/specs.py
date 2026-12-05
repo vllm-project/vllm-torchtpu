@@ -62,10 +62,14 @@ DispatchRegime = Literal["auto", "zero_floor", "compiled_xla", "unfused_eager"]
 SupportStatus = Literal["baseline", "within_core_limits", "outside_core_limits"]
 StepUnit = Literal["", "per_stage", "e2e"]
 StepFloorKind = Literal["single", "pipeline", "microbatch"]
+ScopeUiStatus = Literal["ok", "infeasible", "invalid_config", "overflow"]
 VALID_SOURCE_SCOPES: frozenset[str] = frozenset(
     {"", "megakernel", *get_args(FusionScope)}
 )
 VALID_STEP_UNITS: frozenset[str] = frozenset(get_args(StepUnit))
+VALID_SCOPE_UI_STATUSES: frozenset[str] = frozenset(get_args(ScopeUiStatus))
+BUCKET_SCHEDULE_SCHEMA = "advisor.bucket_schedule.v1"
+BUCKET_CONSUMER_STATUS = "advisory_offline_v1"
 MEASUREMENTS_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "schema",
@@ -123,15 +127,20 @@ MEASUREMENTS_COLLECTIVE_KEYS: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "BUCKET_CONSUMER_STATUS",
+    "BUCKET_SCHEDULE_SCHEMA",
     "CORE_MODULE_FAMILIES",
     "CORE_SUPPORTED_DTYPES",
     "DTYPE_BYTES",
     "STRUCTURAL_LAYER_TAGS",
     "SUPPORTED_ONCHIP_FAMILIES",
+    "VALID_SCOPE_UI_STATUSES",
     "VALID_SOURCE_SCOPES",
     "VALID_STEP_UNITS",
     "AdvisorReport",
     "AdvisorSweepReport",
+    "BucketScheduleEntry",
+    "BucketScheduleReport",
     "CollectiveCall",
     "DisaggHandoffSpec",
     "DispatchRegime",
@@ -151,6 +160,7 @@ __all__ = [
     "RegimeEntry",
     "RingPlan",
     "ScopeEstimate",
+    "ScopeUiStatus",
     "StepFloorKind",
     "SupportStatus",
     "WorkloadSpec",
@@ -169,6 +179,7 @@ __all__ = [
     "scalar_bool",
     "scalar_float",
     "scalar_int",
+    "scope_ui_status",
 ]
 
 
@@ -1629,3 +1640,80 @@ class AdvisorSweepReport:
             payload["layer_group_search"] = self.layer_group_search.to_dict()
         payload["regimes"] = [entry.to_dict() for entry in self.regimes]
         return payload
+
+
+@dataclass(frozen=True)
+class BucketScheduleEntry:
+    """Contiguous active-token interval sharing scope, MoE mode, and readiness.
+
+    When multiple sweep rows share `(recommended_scope, recommended_moe_mode,
+    verdict, core_support, core_ready_scope, core_blockers)` across context
+    lengths, `build_bucket_schedule` coalesces them into one interval whose
+    `effective_context` records the maximum context across the merged rows.
+    """
+
+    phase: Phase
+    layout: str
+    min_active_tokens: int
+    max_active_tokens: int
+    effective_context: int
+    recommended_scope: FusionScope
+    recommended_moe_mode: str
+    max_vmem_tokens: int
+    num_vmem_splits: int
+    step_bound_us: float
+    verdict: str
+    core_support: SupportStatus = "baseline"
+    core_ready_scope: FusionScope = "per_op"
+    core_blockers: tuple[str, ...] = ()
+    step_floor_kind: StepFloorKind = "single"
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize `BucketScheduleEntry` to a JSON-compatible dictionary."""
+        payload = asdict(self)
+        payload["core_blockers"] = list(self.core_blockers)
+        return payload
+
+
+def scope_ui_status(
+    *,
+    feasible: bool,
+    verdict: str = "",
+    hbm_fits: bool = True,
+    hbm_pool_overflow: bool = False,
+    max_vmem_tokens: int | None = None,
+) -> ScopeUiStatus:
+    """Return canonical per-scope status (`ok`, `infeasible`, `invalid_config`)."""
+    if verdict.startswith("invalid_config("):
+        return "invalid_config"
+    if not feasible:
+        return "infeasible"
+    if (
+        not hbm_fits
+        or hbm_pool_overflow
+        or (max_vmem_tokens is not None and max_vmem_tokens <= 0)
+    ):
+        return "overflow"
+    return "ok"
+
+
+@dataclass(frozen=True)
+class BucketScheduleReport:
+    """Offline advisory token-bucket schedule derived from a regime sweep."""
+
+    schema: str
+    consumer_status: str
+    model: str
+    chip: str
+    default_layout: str
+    vmem_budget_mib: float
+    max_vmem_tokens: int
+    ridge_tokens: int
+    buckets: tuple[BucketScheduleEntry, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize `BucketScheduleReport` to a JSON-compatible dictionary."""
+        return {
+            **asdict(self),
+            "buckets": [entry.to_dict() for entry in self.buckets],
+        }
