@@ -43,6 +43,11 @@ Core mechanisms:
 - Memory reuse (jobs_to_flush): Handled entirely scheduler-side. Fence-pending
   stores are cancelled before launching, while active transfers are drained
   synchronously before shipping metadata, preventing torn reads upon block reuse.
+  The flush runs before the step's loads are submitted, so a load into a reused
+  block cannot race its old store's copy. With
+  `TPU_ENGINE_STEP_TIMING_LOG_INTERVAL` > 0 (seconds) the scheduler logs, once
+  per interval, how many steps flushed a store and then submitted loads, and
+  how long the drains held them (`_FlushTiming`).
 
 - Lazy offload (`"lazy_offload": true` in kv_connector_extra_config): blocks
   are stored only on their way out of HBM instead of as they are computed.
@@ -281,6 +286,70 @@ class _LazyOffload:
     last_log: float = 0.0
 
 
+@dataclass
+class _FlushTiming:
+    """Per-interval counts of the memory-reuse flush that build_connector_meta
+    runs before it submits the step's loads, kept only when
+    TPU_ENGINE_STEP_TIMING_LOG_INTERVAL > 0 and logged once per interval.
+
+    A drain before load is a call that cancelled or drained at least one store
+    and then submitted at least one load: those loads waited for the drain. Its
+    wait is the drain's (0 when the call only cancelled). Every drain's wait is
+    also counted, whether or not a load followed."""
+
+    interval_s: float
+    start: float
+    before_load: int = 0
+    before_load_wait_s: float = 0.0
+    before_load_wait_max_s: float = 0.0
+    drains: int = 0
+    drain_wait_s: float = 0.0
+    drain_wait_max_s: float = 0.0
+
+    @classmethod
+    def from_env(cls) -> _FlushTiming | None:
+        interval_s = tpu_envs.TPU_ENGINE_STEP_TIMING_LOG_INTERVAL
+        if interval_s <= 0:
+            return None
+        return cls(interval_s=interval_s, start=time.perf_counter())
+
+    def note(self, flushed: bool, drain_wait_s: float | None, loaded: bool) -> None:
+        """Counts one build_connector_meta call; drain_wait_s is None when it
+        drained nothing. Logs and restarts the counts once the interval is up."""
+        wait_s = 0.0
+        if drain_wait_s is not None:
+            wait_s = drain_wait_s
+            self.drains += 1
+            self.drain_wait_s += wait_s
+            self.drain_wait_max_s = max(self.drain_wait_max_s, wait_s)
+        if flushed and loaded:
+            self.before_load += 1
+            self.before_load_wait_s += wait_s
+            self.before_load_wait_max_s = max(self.before_load_wait_max_s, wait_s)
+        now = time.perf_counter()
+        if now - self.start >= self.interval_s:
+            self._log(now)
+
+    def _log(self, now: float) -> None:
+        logger.info(
+            "TPURaidenOffloadingConnector: drain before load | wall=%.3fs | "
+            "drains_before_load=%d before_load_wait_sum=%.3fms "
+            "before_load_wait_max=%.3fms | drains=%d drain_wait_sum=%.3fms "
+            "drain_wait_max=%.3fms",
+            now - self.start,
+            self.before_load,
+            self.before_load_wait_s * 1e3,
+            self.before_load_wait_max_s * 1e3,
+            self.drains,
+            self.drain_wait_s * 1e3,
+            self.drain_wait_max_s * 1e3,
+        )
+        self.before_load = self.drains = 0
+        self.before_load_wait_s = self.before_load_wait_max_s = 0.0
+        self.drain_wait_s = self.drain_wait_max_s = 0.0
+        self.start = now
+
+
 # TODO(vllm-project/vllm#52735): Remove TPU_OFFLOAD_KEEP_EAGLE_TAIL and
 # keep_unannotated_eagle_tail once the pinned vLLM includes
 # vllm-project/vllm#52771.
@@ -336,6 +405,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # from then on finished jobs complete on it instead of through the worker
     # echo. None keeps the echo.
     _scheduler: Any = None
+    # Flush counters; None unless TPU_ENGINE_STEP_TIMING_LOG_INTERVAL > 0.
+    _flush_timing: _FlushTiming | None = None
 
     def __init__(
         self,
@@ -371,6 +442,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_partial_blocks()
         if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
             self._enable_refresh_resident()
+        self._flush_timing = _FlushTiming.from_env()
 
     def _enable_refresh_resident(self) -> None:
         """Refresh the tier's copy of a block HBM is about to evict.
@@ -862,7 +934,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 launched_flush_ids.add(job_id)
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["drained"] += 1
-        drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        timing = self._flush_timing
+        drain_wait_s: float | None = None
+        if timing is not None and launched_flush_ids:
+            t0 = time.perf_counter()
+            drained = manager.drain_jobs(launched_flush_ids)
+            drain_wait_s = time.perf_counter() - t0
+        else:
+            drained = (
+                manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+            )
         # Submit load jobs only after the flush above: a destination block may be
         # one of the reused source blocks, and its store's device-to-host copy
         # must finish (or be cancelled) before a load writes into it, or the
@@ -882,6 +963,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 device_block_ids,
                 job.req_id,
                 pinned=src_spec.pinned,
+            )
+        if timing is not None:
+            # finished_store_ids holds only the stores cancelled above so far.
+            timing.note(
+                flushed=bool(finished_store_ids or launched_flush_ids),
+                drain_wait_s=drain_wait_s,
+                loaded=bool(meta.load_jobs),
             )
 
         finished_jobs = list(drained) + manager.poll_finished_jobs()
