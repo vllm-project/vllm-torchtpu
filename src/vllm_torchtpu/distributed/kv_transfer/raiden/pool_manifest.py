@@ -87,6 +87,9 @@ from .tags import (
     dsv4_group_tag,
     layer_tag,
 )
+from .tags import (
+    TAG_MM3_PACKED as TAG_MM3_PACKED,
+)
 
 if TYPE_CHECKING:
     from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
@@ -1975,3 +1978,74 @@ def build_minimax_m3_pool_manifest(
         )
     manifest.geometry_by_tag()
     return manifest
+
+
+def build_packed_pool_manifest(
+    *,
+    tag: str,
+    layer_name: str,
+    staging_tensor: Any,
+    staging_rows: int,
+    row_bytes: int,
+) -> PoolManifest:
+    """Build a 1-storage, 1-pool Stage-3 ``PoolManifest`` for packed staging.
+
+    Each row of ``staging_tensor`` holds every cache array's page for one
+    logical block back-to-back in ``int8`` block-major layout, so Raiden moves
+    one contiguous DMA per page instead of one per layer array.
+    """
+    from vllm_torchtpu.offload.raiden_staging import (
+        STAGING_LANES,
+        STAGING_ROW_ALIGN_BYTES,
+    )
+
+    if not tag:
+        raise ManifestError("packed pool tag must not be empty")
+    if staging_rows <= 0:
+        raise ManifestError(f"staging_rows must be positive, got {staging_rows}")
+    if row_bytes <= 0 or row_bytes % STAGING_ROW_ALIGN_BYTES != 0:
+        raise ManifestError(
+            "packed row_bytes must be a positive multiple of "
+            f"{STAGING_ROW_ALIGN_BYTES}, got {row_bytes}"
+        )
+    expected_shape = (staging_rows, row_bytes // STAGING_LANES, STAGING_LANES)
+    shape = tuple(int(dim) for dim in staging_tensor.shape)
+    if shape != expected_shape:
+        raise ManifestError(
+            f"Packed staging tensor shape {shape} != expected {expected_shape}"
+        )
+    itemsize = _element_size(staging_tensor)
+    if itemsize != 1:
+        raise ManifestError(
+            f"Packed staging tensor must be 1-byte int8, got itemsize={itemsize}"
+        )
+    nbytes = _nbytes(staging_tensor)
+    if nbytes != staging_rows * row_bytes:
+        raise ManifestError(
+            f"Packed staging nbytes {nbytes} != "
+            f"staging_rows * row_bytes ({staging_rows * row_bytes})"
+        )
+    pool = PoolEntry(
+        tag=tag,
+        layer_name=layer_name,
+        storage_index=0,
+        base_offset_bytes=0,
+        block_stride_bytes=row_bytes,
+        num_blocks=staging_rows,
+        regions=(
+            RegionSpec(
+                name="page",
+                offset_bytes=0,
+                stride_bytes=row_bytes,
+                unit_bytes=row_bytes,
+                num_units=1,
+                units_per_stride=1,
+            ),
+        ),
+        dtype_tag=_dtype_tag(staging_tensor),
+    )
+    return PoolManifest(
+        binding=BINDING_PRIVATE_TYPED,
+        storages=[staging_tensor],
+        pools=[pool],
+    )

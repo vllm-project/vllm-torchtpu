@@ -1448,3 +1448,41 @@ class TestMiniMaxM3PoolManifest:
             rpm.build_minimax_m3_pool_manifest(
                 named_kv_caches=bad_width, raw_tensors=(), block_size_tokens=128
             )
+
+    def test_build_packed_pool_manifest_validates_tag_dtype_and_shape(self):
+        import torch
+
+        row_bytes = 4096 * 4
+        tensor = torch.zeros((6, row_bytes // 128, 128), dtype=torch.int8)
+        manifest = rpm.build_packed_pool_manifest(
+            tag="generic.packed",
+            layer_name="generic.packed_staging",
+            staging_tensor=tensor,
+            staging_rows=6,
+            row_bytes=row_bytes,
+        )
+        assert len(manifest.storages) == 1
+        assert len(manifest.pools) == 1
+        assert manifest.pools[0].tag == "generic.packed"
+        assert manifest.pools[0].num_blocks == 6
+        assert manifest.pools[0].block_stride_bytes == row_bytes
+
+        with pytest.raises(rpm.ManifestError, match="must not be empty"):
+            rpm.build_packed_pool_manifest(
+                tag="",
+                layer_name="generic.packed_staging",
+                staging_tensor=tensor,
+                staging_rows=6,
+                row_bytes=row_bytes,
+            )
+
+        with pytest.raises(rpm.ManifestError, match="1-byte int8"):
+            rpm.build_packed_pool_manifest(
+                tag="generic.packed",
+                layer_name="generic.packed_staging",
+                staging_tensor=torch.zeros(
+                    (6, row_bytes // 128, 128), dtype=torch.float32
+                ),
+                staging_rows=6,
+                row_bytes=row_bytes,
+            )

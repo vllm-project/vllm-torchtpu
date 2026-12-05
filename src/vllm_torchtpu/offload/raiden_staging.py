@@ -63,12 +63,12 @@ logger = init_logger(__name__)
 # kv_connector_extra_config key: staging rows per rank (0 or absent: off).
 STAGING_BLOCKS_KEY = "staging_blocks"
 
-# A staging row is `(row_bytes // _LANES, _LANES)` int8. Rows are padded to a
-# whole number of (32, 128) int8 tiles, so the row is exactly its physical
-# bytes and dim 0 is the outermost physical dimension, as Raiden requires
-# for block offsetting.
-_LANES = 128
-_ROW_ALIGN_BYTES = 32 * _LANES
+# A staging row is `(row_bytes // STAGING_LANES, STAGING_LANES)` int8. Rows
+# are padded to a whole number of (32, 128) int8 tiles, so the row is exactly
+# its physical bytes and dim 0 is the outermost physical dimension, as Raiden
+# requires for block offsetting.
+STAGING_LANES = 128
+STAGING_ROW_ALIGN_BYTES = 32 * STAGING_LANES
 
 # Pair counts of the compiled pack/unpack programs: 8, 32, 128, ...
 _BUCKET_MIN = 8
@@ -101,7 +101,7 @@ def parse_staging_blocks(extra_config: Mapping[str, Any]) -> int:
 
 def padded_row_bytes(payload_bytes: int) -> int:
     """A staging row holding `payload_bytes` of pages, tile-padded."""
-    return -(-payload_bytes // _ROW_ALIGN_BYTES) * _ROW_ALIGN_BYTES
+    return -(-payload_bytes // STAGING_ROW_ALIGN_BYTES) * STAGING_ROW_ALIGN_BYTES
 
 
 _CONNECTOR_NAME = "TPURaidenOffloadingConnector"
@@ -183,13 +183,10 @@ def staging_hbm_reserve_bytes(
     return rows * padded_row_bytes(sum(pages.values()))
 
 
-def runner_staging_hbm_reserve_bytes(
-    vllm_config: Any, kv_cache_spec: Mapping[str, Any]
-) -> int:
-    """`staging_hbm_reserve_bytes` from the runner's `get_kv_cache_spec()`
-    map, whose group specs are flattened to their per-layer leaves here."""
-    if staging_extra_config(vllm_config) is None:
-        return 0
+def flatten_runner_kv_cache_specs(
+    kv_cache_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Flatten the runner's `get_kv_cache_spec()` map to per-layer leaves."""
     from vllm_torchtpu.offload.raiden_store import iter_leaf_kv_cache_specs
 
     leaves: dict[str, Any] = {}
@@ -199,7 +196,19 @@ def runner_staging_hbm_reserve_bytes(
             leaves.update(nested)
         else:
             leaves[name] = next(iter_leaf_kv_cache_specs(spec))
-    return staging_hbm_reserve_bytes(vllm_config, leaves)
+    return leaves
+
+
+def runner_staging_hbm_reserve_bytes(
+    vllm_config: Any, kv_cache_spec: Mapping[str, Any]
+) -> int:
+    """`staging_hbm_reserve_bytes` from the runner's `get_kv_cache_spec()`
+    map, whose group specs are flattened to their per-layer leaves here."""
+    if staging_extra_config(vllm_config) is None:
+        return 0
+    return staging_hbm_reserve_bytes(
+        vllm_config, flatten_runner_kv_cache_specs(kv_cache_spec)
+    )
 
 
 def bucket_len(n: int) -> int:
@@ -291,7 +300,7 @@ class StagingLayout:
 
     @property
     def staging_shape(self) -> tuple[int, int, int]:
-        return (self.rows, self.row_bytes // _LANES, _LANES)
+        return (self.rows, self.row_bytes // STAGING_LANES, STAGING_LANES)
 
     def signature(self) -> str:
         """Short stable digest of the geometry (op names, logs)."""
@@ -514,15 +523,23 @@ class StagingBuffer:
                 self.pools, self.tensor, self._indices(rows), self._indices(blocks)
             )
 
-    def precompile(self) -> None:
+    def precompile(self, *, max_pairs: int | None = None) -> None:
         """Compiles every bucket while the caches are quiescent.
 
         Packs block 0 into rows `0..k-1`, then unpacks those rows into block
         0: the unpack writes back the bytes the pack just read, so no cache
-        content changes.
+        content changes. When `max_pairs` is given, caps the compiled buckets
+        at `min(max_pairs, self.layout.rows)` (for chunked pack/unpack).
         """
-        for n in bucket_lengths(self.layout.rows):
-            k = min(n, self.layout.rows)
+        cap = (
+            self.layout.rows
+            if max_pairs is None
+            else min(int(max_pairs), self.layout.rows)
+        )
+        if cap <= 0:
+            raise ValueError(f"max_pairs must be positive, got {max_pairs}")
+        for n in bucket_lengths(cap):
+            k = min(n, cap)
             self.pack([0] * k, list(range(k)))
             rows, blocks = pad_pairs(list(range(k)), [0] * k)
             self._run_unpack(rows, blocks)
