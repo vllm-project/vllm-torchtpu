@@ -64,6 +64,18 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
+def _model_runner_class(vllm_config: VllmConfig) -> type[TPUModelRunner]:
+    """``MegakernelModelRunner`` on the megakernel backend (``--load-format
+    megakernel``), else ``TPUModelRunner``."""
+    from vllm_torchtpu.megakernel import backend as megakernel
+
+    if megakernel.selected(vllm_config):
+        from vllm_torchtpu.megakernel.runner import MegakernelModelRunner
+
+        return MegakernelModelRunner
+    return TPUModelRunner
+
+
 class TPUWorker(WorkerBase):
     def __init__(
         self,
@@ -447,10 +459,11 @@ class TPUWorker(WorkerBase):
         is_last_rank = pp_group.is_last_rank
 
         # TODO: Fix device assignment
+        runner_cls = _model_runner_class(self.vllm_config)
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
-        self.model_runner: TPUModelRunner = TPUModelRunner(
+        self.model_runner: TPUModelRunner = runner_cls(
             self.vllm_config,
             self.devices[0],
             profiler_rank=self.profile_rank,
@@ -519,6 +532,19 @@ class TPUWorker(WorkerBase):
             self.vllm_config
         )
         available = budget.available - kv_connector_hbm_reserve
+
+        from vllm_torchtpu.megakernel import backend as megakernel
+
+        if megakernel.selected(self.vllm_config):
+            from vllm_torchtpu.megakernel.runner import MegakernelModelRunner
+
+            # A megakernel program that prefills sizes the pool so its
+            # programs stay resident beside it (it allocates and warms that
+            # pool).
+            assert isinstance(self.model_runner, MegakernelModelRunner)
+            available = self.model_runner.plan_kv_cache(
+                available, self._reserve_deepseek_v41_scale_companion
+            )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)

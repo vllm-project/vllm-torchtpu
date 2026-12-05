@@ -99,6 +99,10 @@ PATCHES = (
     # once the pinned vLLM rounds the packed state-group cap.
     Patch("vllm_torchtpu:_patch_vllm_packed_state_group_anchor", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_dsv41_page_order", _ENGINE),
+    Patch(
+        "vllm_torchtpu.megakernel.prompt_tokens:patch_vllm_megakernel_prompt_tokens",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

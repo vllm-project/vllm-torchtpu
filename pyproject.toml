@@ -144,11 +144,12 @@ exclude = ["src/vllm_torchtpu/tools/xplane_pb2.py"]
 
 [tool.ruff.lint]
 # E pycodestyle, F pyflakes, I import sorting, UP outdated syntax, B likely
-# bugs, SIM needless complexity, G logging calls, ISC string concatenation.
+# bugs, SIM needless complexity, G logging calls, ISC string concatenation,
+# TID251 banned imports.
 # E501 fails a line longer than 88 characters, the width `ruff format` wraps
 # code at. The formatter does not split comments or strings, so wrap those by
 # hand.
-select = ["E", "F", "I", "UP", "B", "SIM", "G", "ISC"]
+select = ["E", "F", "I", "UP", "B", "SIM", "G", "ISC", "TID251"]
 
 ignore = [
     # Off on purpose, matching upstream vllm.
@@ -157,7 +158,17 @@ ignore = [
     "UP032",  # .format() that could be an f-string
 ]
 
+# Banned in the megakernel kernels only; see per-file-ignores below.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"torch".msg = "megakernel kernels are JAX and Pallas only. Bind them to torch in a serving file."
+"torch_tpu".msg = "megakernel kernels are JAX and Pallas only. Use it in a serving file."
+"vllm".msg = "megakernel kernels do not import vLLM. Pass the values in as arguments."
+
 [tool.ruff.lint.per-file-ignores]
+# A megakernel's kernels and their test inputs (megakernel/<model>/kernels/
+# and testing/) stay JAX and Pallas only; its serving files bind them to torch
+# and vLLM. In these patterns `*` also matches `/`.
+"!src/vllm_torchtpu/megakernel/*/{kernels,testing}/**" = ["TID251"]
 # Pallas runs a kernel closure the moment it is defined: `pl.when` and
 # `pl.loop` trace the body during the decorator call, inside the iteration
 # that built it. B023 warns that a closure outliving its loop sees the last
@@ -219,6 +230,7 @@ ignore-missing-imports = [
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
     "runai_model_streamer", "runai_model_streamer.*",
+    "safetensors", "safetensors.*",
     "tpu_sync", "tpu_sync.*",
     "tqdm", "tqdm.*",
     "transformers", "transformers.*",
