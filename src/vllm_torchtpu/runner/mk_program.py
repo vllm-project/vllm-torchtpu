@@ -1931,8 +1931,9 @@ class CutOp(ProgramOp):
         config), refused unless it is the bound for the kind's requests
         (ruling 120.1: a cap sized from a step never binds again); and the
         reader of the union's flags where the step returns them
-        (`CutServe.flag_rows` labels a rank's rows), None with a warning
-        where it does not."""
+        (`CutServe.flag_rows` labels a rank's rows). A step that runs a union
+        call (a kind with S1b operands in the fill spec, `spec["s1b"]`) and
+        returns no flags is refused; one with no union call has no reader."""
         DM = importlib.import_module("bottomup.compose.decode_mla")
         db, spec = sv.db, self.spec
         topk = int(backbone.config.index_topk)
@@ -1955,11 +1956,21 @@ class CutOp(ProgramOp):
             )
         self.info["union_caps"] = caps
         if MT.UNION_FLAGS not in sv.outs:
+            # (the S1b call lays the bucket from the step's selection and skips
+            # a request past the cap; its flag reaches the engine only through
+            # this output)
+            unioned = sorted(spec.get("s1b", {}))
+            if unioned:
+                raise ValueError(
+                    f"{self.config_path}: the step runs the gathered read's union "
+                    f"for kinds {unioned} but returns no {MT.UNION_FLAGS}, so a "
+                    "request the union skips would serve undetected (ruling 120.2)"
+                )
             self.union = None
             self.info["union_flags"] = None
-            logger.warning(
-                "Decode megakernel cut step (rank %d): the step returns no union "
-                "flags, so a request the union skips is not detected",
+            logger.info(
+                "Decode megakernel cut step (rank %d): the step runs no union "
+                "call and returns no union flags",
                 self.rank,
             )
             return

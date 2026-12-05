@@ -522,12 +522,41 @@ def test_bind_reads_the_flags_output_and_its_aval(monkeypatch):
         op._union_output(sv, stored)
 
 
-def test_an_export_without_the_flags_output_still_binds(monkeypatch):
+def test_an_export_without_the_flags_output_binds_where_no_union_runs(monkeypatch):
+    """A step whose fill spec lays no S1b operands runs no union call: it
+    binds without the flags output and has no union reader."""
     op = cut_op()
     sv, dm = fake_build(CAPS, ["res.normed", "res"], flag_rows=None)
     bind(monkeypatch, op, sv, dm)
     assert op.union is None and op.info["union_flags"] is None
     assert op._union_output(sv, types.SimpleNamespace(out_avals=[])) is None
+
+
+S1B = {
+    c: {"pt": f"mla_{c}_s1bpt", "own": f"mla_{c}_s1bown", "nreq": f"mla_{c}_s1bnreq"}
+    for c in CAPS
+}
+
+
+def test_a_union_step_without_the_flags_output_never_binds(monkeypatch):
+    """A key built without the flag rows whose step runs the union (S1b
+    operands in its fill spec) is refused at bind, naming the kinds and the
+    missing output, so no skipped request serves unseen; with the rows it
+    binds."""
+    op = cut_op()
+    op.spec["s1b"] = dict(S1B)
+    sv, dm = fake_build(CAPS, ["res.normed", "res"], flag_rows=None)
+    with pytest.raises(
+        ValueError,
+        match=r"union for kinds \['t1', 't1~t1', 't3'\] but returns no "
+        + MT.UNION_FLAGS,
+    ):
+        bind(monkeypatch, op, sv, dm)
+    op = cut_op()
+    op.spec["s1b"] = dict(S1B)
+    sv, dm = fake_build(CAPS, OUTS)
+    bind(monkeypatch, op, sv, dm)
+    assert op.union is not None and op.info["union_flags"] == len(LABELS)
 
 
 @pytest.mark.parametrize("req_cap, cap", [(32, 103), (32, 1056), (16, 288)])
