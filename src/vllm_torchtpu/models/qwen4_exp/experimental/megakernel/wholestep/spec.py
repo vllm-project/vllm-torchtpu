@@ -82,8 +82,9 @@ def wholestep_spec(
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
         from .qsa_full_idx import lean_step_block
+        from .qsa_full_twin import twin_step_block
 
-        qsa_block: Any = lean_step_block(indexed, qsa)
+        qsa_block: Any = twin_step_block(indexed, qsa) or lean_step_block(indexed, qsa)
         if qsa_block is None:
             cls = (
                 QSAFullStepGroupBlock

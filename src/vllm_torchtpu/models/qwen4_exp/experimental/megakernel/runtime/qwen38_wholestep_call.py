@@ -213,6 +213,11 @@ def _selloop_options() -> dict[str, Any]:
     return {"select_owned": mode}
 
 
+def _idx_twin_options() -> dict[str, Any]:
+    """`{"twin_split": 1}` when `VLLM_TPU_MK_IDX_TWIN=1` (`qsa_full_twin`)."""
+    return {"twin_split": 1} if str(envs.VLLM_TPU_MK_IDX_TWIN) == "1" else {}
+
+
 def indexed_options(B: int | None = None) -> dict[str, Any]:
     """Served indexer options for the whole-step QSA block."""
     del B
@@ -234,6 +239,7 @@ def indexed_options(B: int | None = None) -> dict[str, Any]:
         **_d08s1_options(),
         **_idx_options(),
         **_selloop_options(),
+        **_idx_twin_options(),
     )
 
 
