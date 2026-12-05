@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import (
     RESIDUAL_OUT,
@@ -339,7 +340,7 @@ def test_hc_allreduce_folded_payload_bit_identical(R: int, hier: int):
     np.testing.assert_array_equal(run(ex), run(ex8))
 
 
-@pytest.mark.parametrize("T", [1, 2])
+@pytest.mark.parametrize("T", ci_cases([1, 2]))
 def test_hc_moe_split_copy_operands_bit_identical(T: int):
     """Redundant expert copies (`e_slots` > E / R) read from their own operands
     (`split_copies`) give the same residual as one `[EW, ...]` operand per layer."""
@@ -353,7 +354,7 @@ def test_hc_moe_split_copy_operands_bit_identical(T: int):
         np.testing.assert_allclose(full[r], ref, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("T,R,e_slots", [(1, 2, 72), (2, 2, 72), (2, 8, 30)])
+@pytest.mark.parametrize("T,R,e_slots", ci_cases([(1, 2, 72), (2, 2, 72), (2, 8, 30)]))
 def test_hc_moe_copy_rounds_matches_reference(T: int, R: int, e_slots: int):
     """`copy_rounds` places the redundant copies in vector code: the residual matches
     the reference, and the placement does stream copies (zeroed copy scales change

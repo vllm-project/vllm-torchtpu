@@ -15,12 +15,9 @@
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import dataclasses
 import gc
+import os
 import subprocess
 import sys
 from typing import Any
@@ -340,13 +337,32 @@ def _plan_effect(field: str, g: Any, ex: mk.ExecSpec) -> Any:
 
 # WIDE re-checks of flags already flipped at (T=2, B=4): local tiers skip them.
 _SLOW_FLIPS = {"pair_kv-wide", "kv_ering-wide", "gqa_qv-wide"}
+# 30 s to over a minute each in interpret mode: the PR CPU step keeps the four
+# flips of the GQA block's KV path (`nkv`, `pair_kv`, `kv_ering`, `rel_fetch`).
+_NIGHTLY_FLIPS = {
+    "nbd",
+    "lazy",
+    "gqa_qv",
+    "bounds_checks",
+    "vmem_mib",
+    "smem_mib",
+    "moe_group_rows",
+    "moe_group_rows-pipe_ep",
+    "gdn_bufs-wide",
+}
 
 
 @pytest.mark.parametrize(
     "field,value,tb,extra",
     [
         pytest.param(
-            *c[1:], id=c[0], marks=pytest.mark.slow if c[0] in _SLOW_FLIPS else ()
+            *c[1:],
+            id=c[0],
+            marks=(pytest.mark.slow, pytest.mark.nightly)
+            if c[0] in _SLOW_FLIPS
+            else pytest.mark.nightly
+            if c[0] in _NIGHTLY_FLIPS
+            else (),
         )
         for c in EXACT_FLIPS
     ],
@@ -378,6 +394,7 @@ def test_exact_tile_fields_reproduce_model_default(
     )
 
 
+@pytest.mark.nightly
 def test_exact_kv_scatter_vec_ns_non_paged():
     """`kv_scatter_vec_ns` only switches the host KV update between equivalent forms."""
     R, B = 2, 4
@@ -425,6 +442,7 @@ _EXACT_SCHED_PROFILE = mk.Profile(
 )
 
 
+@pytest.mark.nightly
 def test_every_exact_profile_reproduces_its_reference(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -470,7 +488,7 @@ _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
     [
         # The golden harness also pins GPR at B=24, there with an explicit
         # `pool_gather=True` (def_t4_b24_gpr).
-        pytest.param(_GPR_AUTO, 24, marks=pytest.mark.slow),
+        pytest.param(_GPR_AUTO, 24, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_gpr_matches_split_bitwise_t4(prof: mk.Profile, B: int):

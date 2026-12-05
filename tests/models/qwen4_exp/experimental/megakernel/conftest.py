@@ -19,6 +19,9 @@ from typing import Any
 
 import pytest
 
+from tests.models.qwen4_exp.experimental.megakernel.cpu_isolation import (
+    register_cpu_isolation,
+)
 from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
     _CPU_JAX_GROUP_RSS_LIMIT_MIB,
     _current_rss_mib,
@@ -45,6 +48,7 @@ def pytest_configure(config: Any) -> None:
         "markers", "slow: multi-rank or large-batch CPU interpret tests"
     )
     config.addinivalue_line("markers", "golden: bit-exact golden hash regression tests")
+    register_cpu_isolation(config)
 
 
 @pytest.fixture(autouse=True)

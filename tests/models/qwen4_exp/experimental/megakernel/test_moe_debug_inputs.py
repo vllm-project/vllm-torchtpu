@@ -20,10 +20,6 @@ they leave the default-tile VMEM fit on; each adds a block extra input that
 
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import dataclasses
 from typing import Any
 
@@ -117,6 +113,7 @@ def _exec(B: int, paged: bool) -> mk.ExecSpec:
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 @pytest.mark.parametrize("paged", [False, True], ids=["make_step", "pooled_step"])
 def test_moe_forced_routing_and_row_mask_inputs_cpu_interpret(paged: bool):
     """Forced routing and the row mask through both step builders (bitwise).
