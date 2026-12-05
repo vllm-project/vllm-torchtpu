@@ -34,7 +34,7 @@ export VLLM_HOST_IP="$POD_IP"
 export TORCH_TPU_DP_MASTER_PORT="${TORCH_TPU_DP_MASTER_PORT:-29700}"
 [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
 export GCE_METADATA_HOST=127.0.0.1:80 GCE_METADATA_IP=127.0.0.1
-export GOOGLE_CLOUD_PROJECT=tpu-prod-env-one-vm GCLOUD_PROJECT=tpu-prod-env-one-vm
+export GOOGLE_CLOUD_PROJECT="${GOOGLE_CLOUD_PROJECT:-dsv41-local}" GCLOUD_PROJECT="${GCLOUD_PROJECT:-${GOOGLE_CLOUD_PROJECT:-dsv41-local}}"
 export LD_PRELOAD=/workspace/metadata_hook.so
 # Opt-in (MH_TCMALLOC=1): also preload tcmalloc. The plain assignment above drops any
 # allocator the image preloads, and torch_tpu then warns in every engine/worker process

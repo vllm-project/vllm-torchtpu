@@ -1,0 +1,37 @@
+# Pod template for one 4-chip TPU v6e host (ct6e-standard-4t) of an 8-host (32-chip) DP32/TP1/EP32 decode engine.
+# Instantiate 8 pods (d0..d7) on a 4x8 TPU v6e slice:
+#   for i in 0 1 2 3 4 5 6 7; do sed "s/INDEX/$i/g" pod_v6e.yaml | kubectl apply -f -; done
+# hostPath /dev/shm: the checkpoint (510 GB) and compile caches live in tmpfs; ckpt_watch.sh frees the checkpoint after load.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsv41-v6e-dINDEX
+  labels: {app: dsv41, role: v6e-decode, host-index: "INDEX"}
+  annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 4x8
+  tolerations: [{operator: Exists}]
+  volumes:
+    - {name: dshm, hostPath: {path: /dev/shm}}
+  containers:
+    - name: tpu-worker
+      image: vllm/vllm-tpu:nightly
+      securityContext: {privileged: true}
+      command: ["bash", "-lc", "sleep infinity"]
+      env:
+        - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+        - {name: TPU_WORKER_ID, value: "0"}
+        - {name: TPU_LOG_DIR, value: /tmp/tpu_logs/tpu-worker}
+        - {name: TPU_PROCESS_PORT, value: "8471"}
+        - {name: TPU_PROCESS_ADDRESSES, value: "localhost:8471"}
+        - {name: TPU_WORKER_HOSTNAMES, value: localhost}
+      resources:
+        limits: {google.com/tpu: "4"}
+        requests: {google.com/tpu: "4", memory: 200Gi}
+      volumeMounts:
+        - {name: dshm, mountPath: /dev/shm}
