@@ -367,6 +367,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its QSA layer) instead of VLLM_TPU_MK_WHOLE_L47's second one-layer kernel; implies
     # the L47 plumbing (cache writes, stock L47 skipped).
     "VLLM_TPU_MK_WHOLE_L45": env_bool("VLLM_TPU_MK_WHOLE_L45"),
+    # Whole-step layer-47 fold (L1-L47F): runs model layers 3..47 in one kernel (L = 45)
+    # and exports layer 47's per-row selected groups into the MTP draft shared-selection
+    # sink so real acceptance-length speculative decode stays exact. Default OFF.
+    "VLLM_TPU_MK_L47_FOLD": env_bool("VLLM_TPU_MK_L47_FOLD"),
     # Qwen4-exp pooled QSA decode/verify steps: write main KV, compressed
     # indexer keys and the raw ring/tags of a layer with one Pallas kernel
     # whose row DMAs are all in flight together, and read the ring with every

@@ -1520,7 +1520,8 @@ class Qwen4ExpBackbone(nn.Module):
             )
             hidden = segment_call.head(h, hidden)
         hidden = whole(hidden, positions, query_start_loc, context_lens)
-        if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
+        if getattr(whole, "tail", False) or getattr(whole, "l47f", False):
+            # VLLM_TPU_MK_WHOLE_L47 / _WHOLE_L45 / _L47_FOLD: L47 ran in the call.
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
             mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
             if self.emit_mtp_hidden:

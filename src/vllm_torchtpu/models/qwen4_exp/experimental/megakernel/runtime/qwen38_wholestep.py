@@ -45,6 +45,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c
     UNION_STATS_REQS,
 )
 
+from .qwen38_l47fold import l47f_on, l47f_options, sink_width, write_sink
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
@@ -115,6 +116,10 @@ class _WholeKind:
         self.tag = tag
         self.gdn_shared = gdn_meta_shared() and not self.kw["stacked_meta"]
         self.n_gdn = 0
+        self.l47f = l47f_on()
+        assert not (self.l47f and union_stats_on()), (
+            "q38 L1-L47F: the sink export and wholestats share the call's third output"
+        )
         name = f"qwen4_exp::q38mk_{tag}"
 
         @torch.library.custom_op(name, mutates_args=())
@@ -130,6 +135,13 @@ class _WholeKind:
                 # copy, [11, 16, 1, 128] -> [88, 16, 1, 128]); bucket-independent.
                 shape = (len(qsa) - int(tail), UNION_STATS_REQS, 1, 128)
                 out.append(hidden.new_empty(shape, dtype=torch.int32))
+            if self.l47f:
+                out.append(
+                    hidden.new_empty(
+                        (hidden.shape[0], sink_width(int(self.kw["budget"]))),
+                        dtype=torch.int32,
+                    )
+                )
             return out
 
         self.op = op
@@ -143,7 +155,9 @@ class _WholeKind:
             from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
 
             from . import make_typed_step_wrapper
-            from .qwen38_wholestep_call import build_wholestep_call
+            from .qwen38_l47fold import (
+                build_wholestep_call_l47f as build_wholestep_call,
+            )
 
             full, in_specs, outs, donate = build_wholestep_call(
                 self.mesh,
@@ -225,10 +239,12 @@ class Qwen38WholeStep(nn.Module):
         # a
         # one-layer kernel in the same call; its operands follow the main kernel's.
         self.tail = envs.VLLM_TPU_MK_WHOLE_L47 if tail is None else tail
-        # VLLM_TPU_MK_WHOLE_L45: layer LAST_LAYER in the main kernel itself (L = 45, a
-        # partial last cycle of its QSA layer) instead of a second one-layer kernel.
-        # `tail` keeps meaning "L47 ran in the call" (the model skips its stock path).
-        self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45)
+        # VLLM_TPU_MK_WHOLE_L45 / VLLM_TPU_MK_L47_FOLD: layer LAST_LAYER in the main
+        # kernel itself (L = 45, a partial last cycle of its QSA layer) instead of a
+        # second one-layer kernel. `l47f` additionally exports layer 47's selection
+        # into the MTP draft shared-selection sink.
+        self.l47f = l47f_on()
+        self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45) or self.l47f
         self.tail = self.tail or self.fused
         if self.tail:
             assert self.layers[LAST_LAYER].layer_type == "full_attention", LAST_LAYER
@@ -242,9 +258,26 @@ class Qwen38WholeStep(nn.Module):
         self.gdn_ids = [
             i for i in ids if self.layers[i].layer_type == "linear_attention"
         ]
+        if self.l47f:
+            assert not union_stats_on(), (
+                "q38 L1-L47F: the sink export and wholestats share the call's third "
+                "output"
+            )
+            logger.info(
+                "q38 L1-L47F whole step: model layers %d..%d in one kernel (L %d: "
+                "%d QSA + %d GDN layers); stock layer %d skipped, its sink written "
+                "from the kernel's last QSA layer",
+                ids[0],
+                ids[-1],
+                len(ids),
+                len(self.qsa_ids),
+                len(self.gdn_ids),
+                ids[-1],
+            )
         R = mesh.size
         n_att = len(self.qsa_ids) - len(tail_ids)
         pps = max_groups * 4 // 128
+        self.L = len(ids)
 
         def spec_for(layers: int, n_layers: int) -> Any:
             return wholestep_spec(
@@ -261,12 +294,12 @@ class Qwen38WholeStep(nn.Module):
                     carrier="fp8",
                     n_layers=n_layers,
                     **indexed_options(),
+                    **(l47f_options(layers, g.att_every) if layers == self.L else {}),
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
                 hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
             )
 
-        self.L = len(ids)
         spec = spec_for(self.L, n_att)
         ex = ExecSpec(
             R=R,
@@ -479,6 +512,8 @@ class Qwen38WholeStep(nn.Module):
             # program (bench: ShapeSpecializationError at bucket 32); only
             # copy.
             self.union_stats.copy_(outs[2])
+        if self.l47f and self.write:
+            write_sink(self.layers[self.qsa_ids[-1]].self_attn, outs[2])
         return res
 
     GDN_SHARED_FIELDS = ("mamba_slot_read_offsets", "query_start_loc", "seq_lens")
