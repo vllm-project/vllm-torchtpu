@@ -223,6 +223,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    # Scheduler Mamba prefix-cache checkpoint retention (host-only).
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
