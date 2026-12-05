@@ -292,6 +292,17 @@ Not measured: `j-9d4d616e`. The XPD-4 audit (reports/runs.md, LEAD 2026-11-29T19
 covered the 19 multi-decode points posted then; of the points it passed, T35z `j-3525ed36` and W1-1 `j-d2c09973` (0.068-0.072; untagged 2026-12-01 19:48Z) are now in 'Formerly posted', and its
 five Exos points (1.46-2.03) are taken to be the w3 rows (inferred), also formerly posted.
 
+## VPS verify disclosure (main ruling 2026-12-05T06:15:09Z)
+
+Each hix point that cites its VPS fallback counter carries this wording (300 for 1-seat points, 340 for 2-4-seat points).
+Basis: HIX800-31 code read (reports/runs.md 2026-12-05T06:14:54Z): the counter is cumulative and counts live decode chunks; all
+flagged rows accrue in the first 200 or fewer live chunks (bench warm-up) and the counter is flat over the measured window. A
+positive-control CPU job that proves the counter would register a live flag is being built.
+
+| Point | Disclosure | Read |
+|---|---|---|
+| hix c28s4 `j-4f7cc33d` (posted) | VPS uncovered 0 = no live row flagged after warm-up (counter flat at warm-up value 340). | B6HIX-CLIMB-42, 2026-12-05T06:11Z: all 8 ranks `chunks=708200 flagged_rows=340 covered_rows=340 uncovered_rows=0 max_rows=8` |
+
 ## How to re-run a point
 
 1. **Tree.** Check out this branch and map its `vllm-torchtpu` tree into every leg (`--map-dir <tree>:prefill:...` and decode), as the
