@@ -69,6 +69,8 @@ logger = init_logger(__name__)
 # Lever name -> env var. A lever joins here, in envs.py and in the compile-key
 # ignore list (compilation/tpu_compiler.py) at the same time.
 LEVERS: dict[str, str] = {
+    # runner/decode_carry.py: steady-state decode carry for async spec decode.
+    "carry": "VLLM_TPU_L6_DECODE_CARRY",
     # runner/l6_fskip.py: no input-staging fence on a carried chunk without uploads.
     "fskip": "VLLM_TPU_L6_FENCE_SKIP",
 }
