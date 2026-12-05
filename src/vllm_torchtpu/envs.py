@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
+    TPU_MOE_ROUTER_FP32_ACCUM: bool = False
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -883,6 +884,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
         "TPU_MOE_ROUTER_TOPK", "rowmax", ["sort", "rowmax"]
     ),
+    # bf16 router weights with fp32 logits accumulate in fp32, as upstream's
+    # cuBLAS tier does on CUDA, instead of returning bf16 values cast to fp32.
+    # Off until per-model evals show the routing change is safe.
+    "TPU_MOE_ROUTER_FP32_ACCUM": env_bool("TPU_MOE_ROUTER_FP32_ACCUM"),
     # Runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore
     # kernels instead of the group's, with this wire dtype between chips
     # (accumulation stays bf16). Remove once that is the default or the

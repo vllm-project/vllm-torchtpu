@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the TPU GateLinear's fp32-accurate tier for fp32 router weights."""
+"""Tests for the TPU GateLinear's fp32-accurate tiers for fp32 router logits."""
 
 import pytest
 import torch
@@ -34,11 +34,14 @@ ROUTER_EXPERTS, ROUTER_HIDDEN, ROUTER_TOPK = 256, 5120, 8
 ROUTER_INIT_STD = 0.02
 FP32_ROUTER_MAX_REL_ERROR = 1e-6
 
-# Gates and inputs the tier must leave alone, as (gate kwargs, input dtype,
-# weight values). DeepSeek-V4 and Kimi-K3 build bf16-weight gates; a bf16
-# checkpoint in an fp32 gate gives bf16 values.
+# Gates and inputs both tiers must leave alone, as (gate kwargs, input dtype,
+# weight values). A bf16 checkpoint in an fp32 gate gives bf16 values.
 TIER_OFF_CASES = [
-    pytest.param(dict(params_dtype=BF16), BF16, None, id="bf16-weight"),
+    pytest.param(
+        dict(params_dtype=BF16, out_dtype=BF16), BF16, None, id="bf16-weight-bf16-out"
+    ),
+    pytest.param(dict(params_dtype=BF16), FP32, None, id="bf16-weight-fp32-input"),
+    pytest.param(dict(params_dtype=BF16, bias=True), BF16, None, id="bf16-weight-bias"),
     pytest.param(dict(bias=True), BF16, None, id="bias"),
     pytest.param(dict(out_dtype=BF16), BF16, None, id="bf16-out"),
     pytest.param(dict(), FP32, None, id="fp32-input"),
@@ -53,6 +56,12 @@ def _host_vllm_config(tensor_parallel_group):
     afterwards."""
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _fp32_accum_router_flag(monkeypatch):
+    """The bf16-weight tier is opt-in; these tests cover it switched on."""
+    monkeypatch.setenv("TPU_MOE_ROUTER_FP32_ACCUM", "1")
 
 
 def _router_weight(seed=0):
@@ -98,6 +107,11 @@ def _loaded_gate(weight, **kwargs):
     return _load(_gate(**kwargs), weight)
 
 
+def _reference(x, gate):
+    """fp64 ``x @ W.T`` with the gate's own weight."""
+    return x.double() @ gate.weight.data.double().T
+
+
 def _router_error(logits, reference):
     return ((logits.double() - reference).abs().max() / reference.abs().max()).item()
 
@@ -120,6 +134,20 @@ def bf16x3_calls(monkeypatch):
         return real(x, weight_split)
 
     monkeypatch.setattr(tpu_gate_linear, "_bf16x3_router_logits", spy)
+    return calls
+
+
+@pytest.fixture
+def fp32_accumulated_calls(monkeypatch):
+    """Records each forward that takes the bf16-weight tier."""
+    calls = []
+    real = tpu_gate_linear._fp32_accumulated_router_logits
+
+    def spy(x, weight):
+        calls.append(x.shape)
+        return real(x, weight)
+
+    monkeypatch.setattr(tpu_gate_linear, "_fp32_accumulated_router_logits", spy)
     return calls
 
 
@@ -150,6 +178,29 @@ def test_fp32_gate_is_fp32_accurate_on_cpu(bf16x3_calls):
     assert _router_error(logits, reference) <= FP32_ROUTER_MAX_REL_ERROR
 
 
+@torch.no_grad()
+def test_bf16_weight_gate_is_fp32_accumulated_on_cpu(fp32_accumulated_calls):
+    """DeepSeek-V4 and Kimi-K3 build bf16-weight gates with fp32 logits."""
+    weight, x = _router_inputs(64)
+    gate = _loaded_gate(weight, params_dtype=BF16)
+    logits, bias = gate(x)
+    assert fp32_accumulated_calls
+    assert bias is None and logits.dtype == FP32
+    assert gate._bf16x3_weight is None
+    assert _router_error(logits, _reference(x, gate)) <= FP32_ROUTER_MAX_REL_ERROR
+
+
+@torch.no_grad()
+def test_bf16_weight_tier_waits_for_out_dtype(fp32_accumulated_calls):
+    weight, x = _router_inputs(4)
+    gate = _loaded_gate(weight, params_dtype=BF16, out_dtype=None)
+    assert gate(x)[0].dtype == BF16
+    assert not fp32_accumulated_calls
+    gate.set_out_dtype(FP32)
+    assert gate(x)[0].dtype == FP32
+    assert fp32_accumulated_calls
+
+
 def test_out_dtype_set_later_turns_the_tier_on():
     gate = _gate(out_dtype=None)
     assert not gate.allow_tpu_bf16x3_router_gemm
@@ -162,12 +213,13 @@ def test_out_dtype_set_later_turns_the_tier_on():
 @pytest.mark.parametrize("kwargs, input_dtype, weight_values", TIER_OFF_CASES)
 @torch.no_grad()
 def test_tier_is_off_for_other_gates_and_inputs(
-    kwargs, input_dtype, weight_values, bf16x3_calls
+    kwargs, input_dtype, weight_values, bf16x3_calls, fp32_accumulated_calls
 ):
     weight, x = _router_inputs(4, input_dtype=input_dtype, weight_values=weight_values)
     gate = _loaded_gate(weight, **kwargs)
     gate(x)
     assert not bf16x3_calls
+    assert not fp32_accumulated_calls
 
 
 def test_bf16_valued_weight_is_not_split():
@@ -178,7 +230,9 @@ def test_bf16_valued_weight_is_not_split():
 
 
 @torch.no_grad()
-def test_tier_is_off_with_the_tpu_linear_method(bf16x3_calls, monkeypatch):
+def test_tier_is_off_with_the_tpu_linear_method(
+    bf16x3_calls, fp32_accumulated_calls, monkeypatch
+):
     """TPU's linear method, which flips the weight to [H, E], is left alone,
     and the gate says so."""
     warnings = []
@@ -194,6 +248,33 @@ def test_tier_is_off_with_the_tpu_linear_method(bf16x3_calls, monkeypatch):
     assert [args[1] for args in warnings] == ["VllmUnquantizedLinearMethod"]
     gate(x)
     assert not bf16x3_calls
+    bf16_gate = _loaded_gate(
+        weight, params_dtype=BF16, quant_config=VllmUnquantizedConfig()
+    )
+    bf16_gate(x)
+    assert not fp32_accumulated_calls
+    assert warnings[-1][0].startswith("TPU fp32-accumulated router GEMM is off")
+    assert warnings[-1][1] == "VllmUnquantizedLinearMethod"
+
+
+@torch.no_grad()
+def test_bf16_weight_tier_is_off_by_default(fp32_accumulated_calls, monkeypatch):
+    """Without TPU_MOE_ROUTER_FP32_ACCUM, bf16 gates keep upstream's logits."""
+    monkeypatch.delenv("TPU_MOE_ROUTER_FP32_ACCUM")
+    warnings = []
+    monkeypatch.setattr(
+        tpu_gate_linear.logger, "warning_once", lambda *args: warnings.append(args)
+    )
+    weight, x = _router_inputs(4)
+    gate = _loaded_gate(weight, params_dtype=BF16)
+    other_gate = _loaded_gate(
+        weight, params_dtype=BF16, quant_config=VllmUnquantizedConfig()
+    )
+    logits, _ = gate(x)
+    other_gate(x)
+    assert not fp32_accumulated_calls
+    assert not warnings
+    assert torch.equal(logits, logits.to(BF16).float())
 
 
 def test_reload_rebuilds_the_split():
@@ -215,6 +296,9 @@ def test_reload_rebuilds_the_split():
 
 def _tpu_logits(gate, x, compiled):
     gate = gate.to("tpu")
+    if compiled:
+        # Each compiled gate recompiles GateLinear.forward; stay under the limit.
+        torch._dynamo.reset()
     run = torch.compile(gate, backend="tpu", fullgraph=True) if compiled else gate
     logits, bias = run(x.to("tpu"))
     assert bias is None and logits.dtype == gate.out_dtype
@@ -231,6 +315,35 @@ def test_fp32_gate_is_fp32_accurate_on_tpu(compiled):
     reference = x.double() @ weight.double().T
     assert _router_error(logits, reference) <= FP32_ROUTER_MAX_REL_ERROR
     assert _topk_flip_rate(logits, reference) == 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@torch.no_grad()
+def test_bf16_weight_gate_is_fp32_accumulated_on_tpu(compiled):
+    """The bf16-weight gate's TPU logits are fp32-accumulated, not bf16
+    values cast to fp32."""
+    weight, x = _router_inputs(1024)
+    gate = _loaded_gate(weight, params_dtype=BF16)
+    reference = _reference(x, gate)
+    logits = _tpu_logits(gate, x, compiled)
+    assert _router_error(logits, reference) <= FP32_ROUTER_MAX_REL_ERROR
+    assert _topk_flip_rate(logits, reference) == 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@torch.no_grad()
+def test_stock_bf16_weight_gate_is_not_fp32_accumulated_on_tpu(monkeypatch, compiled):
+    """Control: upstream's GateLinear returns bf16 logits cast to fp32 on TPU."""
+    monkeypatch.delitem(op_registry_oot, "GateLinear")
+    weight, x = _router_inputs(1024)
+    stock = _loaded_gate(weight, params_dtype=BF16)
+    assert type(stock) is GateLinear
+    reference = _reference(x, stock)
+    logits = _tpu_logits(stock, x, compiled)
+    torch.testing.assert_close(logits, logits.to(BF16).double(), rtol=0, atol=0)
+    assert _router_error(logits, reference) > FP32_ROUTER_MAX_REL_ERROR
 
 
 @pytest.mark.tpu_test
