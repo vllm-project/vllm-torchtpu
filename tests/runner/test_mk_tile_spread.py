@@ -56,7 +56,7 @@ def _capture():
     return seq, qsl, bt, int(cap["num_pages"]), width
 
 
-def _wrapper(seq, qsl, bt, member, own_scan, num_pages, width, cap_tiles, spread=True):
+def _inputs(seq, qsl, bt, member, own_scan, num_pages, width, cap_tiles, spread=True):
     g = MT.TableGeometry.for_cap(ctx_cap=131072, num_pages=num_pages, page=PAGE,
                                  dcp=WORLD, interleave=IL, member=member)  # fmt: skip
     tb = MT.fill_tables(torch.from_numpy(seq), torch.from_numpy(qsl),
@@ -72,6 +72,13 @@ def _wrapper(seq, qsl, bt, member, own_scan, num_pages, width, cap_tiles, spread
             "dsa": {"t0": kind}}  # fmt: skip
     lens = {"dsai_t0_scal": 8, "dsam_t0_scal": 8, "dsar_t0_scal": 8,
             "dsai_t0_req": 1, "dsai_t0_itile": 1, "dsai_t0_pgt": 1}  # fmt: skip
+    return spec, tb, lens
+
+
+def _wrapper(seq, qsl, bt, member, own_scan, num_pages, width, cap_tiles, spread=True):
+    spec, tb, lens = _inputs(
+        seq, qsl, bt, member, own_scan, num_pages, width, cap_tiles, spread
+    )
     out = MP.fill(spec, tb, lens, torch.zeros((131072, 64), dtype=torch.bfloat16))
     return (out["dsai_t0_pgt"].numpy().reshape(cap_tiles, -1),
             out["dsai_t0_itile"].numpy().reshape(cap_tiles, 4),
@@ -134,3 +141,32 @@ def test_wrapper_and_bench_lay_equal_spread_tables(member, own_scan):
     )
     assert on == wn and moved.size, "the control must differ"
     assert np.array_equal(oit[:nraw], wit[:nraw])
+
+
+def test_fill_traces_with_spread():
+    """The fill of a spread kind traces whole under dynamo (as the step graph is
+    compiled) once qsa_tiles is bound ahead (`bind_tile_spread`, the build's
+    call), and gives the eager fill's tables; with nothing bound the trace stops
+    at the fill's import (the control: an import inside the traced fill)."""
+    _bottomup()
+    seq, qsl, bt, num_pages, width = _capture()
+    spec, tb, lens = _inputs(seq, qsl, bt, 1, True, num_pages, width, 64)
+    cos = torch.zeros((131072, 64), dtype=torch.bfloat16)
+
+    def step(tb_):
+        return MP.fill(spec, tb_, lens, cos)
+
+    saved = MP._QSA_TILES
+    try:
+        MP._QSA_TILES = None
+        torch._dynamo.reset()
+        with pytest.raises(Exception, match="import_module"):
+            torch.compile(step, fullgraph=True, backend="eager")(tb)
+    finally:
+        MP._QSA_TILES = saved
+    MP.bind_tile_spread(spec)
+    torch._dynamo.reset()
+    traced = torch.compile(step, fullgraph=True, backend="eager")(tb)
+    eager = step(tb)
+    for k in ("dsai_t0_pgt", "dsai_t0_itile", "dsai_t0_req", "dsai_t0_scal"):
+        assert torch.equal(traced[k], eager[k]), k
