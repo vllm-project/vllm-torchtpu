@@ -350,6 +350,22 @@ def test_tp_only_lm_head_keeps_the_stock_path():
     torch.testing.assert_close(got, hidden @ head.weight[:VOCAB].T)
 
 
+def test_vocab_bounds_are_int32_buffers():
+    """The patch registers the shard bounds as int32 buffers: int64 scalar
+    inputs make every program that reads them split each one first."""
+    head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
+    for name in (
+        "org_vocab_start_index",
+        "org_vocab_end_index",
+        "num_org_vocab_padding",
+        "added_vocab_start_index",
+        "added_vocab_end_index",
+    ):
+        bound = getattr(head, name)
+        assert bound.dtype == torch.int32, name
+        assert int(bound) == getattr(head.shard_indices, name), name
+
+
 def _config(
     dp=4, ep=True, pp=1, pcp=1, dcp=1, spec=None, lora=None, runner="generate", mm=False
 ):
