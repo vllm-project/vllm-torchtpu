@@ -35,6 +35,7 @@ from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -165,8 +166,20 @@ def _run_across_ranks(fn_per_rank, tp_size: int, monkeypatch):
         barrier.wait()
         return gathered
 
+    def lockstep_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+        slots[tls.rank] = tensor
+        barrier.wait()
+        reduced = torch.stack([t for t in slots if t is not None], dim=0).sum(dim=0)
+        barrier.wait()
+        return reduced
+
     monkeypatch.setattr(
         distributed_sampling_ops, "tensor_model_parallel_all_gather", lockstep_gather
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_reduce",
+        lockstep_all_reduce,
     )
 
     def worker(rank: int) -> None:
@@ -807,26 +820,36 @@ def test_step_eligible_and_mixed_chunk_routing():
     )
     assert distributed_sampling.select_chunk_mode(ib_mixed, 0, 3, 100000) is Mode.MIXED
 
-    # Pure top_p-only (top_k=-1, top_p=0.95) -> None (full-logits fallback).
+    # Pure top_p-only (top_k=-1, top_p=0.95) -> Mode.TOPP_ONLY (one 4-way search).
     ib_p, reqs_p = _make_batch(SamplingParams(temperature=0.8, top_k=-1, top_p=0.95))
     assert distributed_sampling.step_eligible(ib_p, reqs_p)
-    assert distributed_sampling.select_chunk_mode(ib_p, 0, 1, 100000) is None
+    assert distributed_sampling.select_chunk_mode(ib_p, 0, 1, 100000) is Mode.TOPP_ONLY
 
-    # A chunk mixing an eligible row with a top_p-only row falls back to None,
-    # while separate chunks route individually.
+    # Mixing top_k with top_p-only routes to Mode.TOPP_GENERAL, while separate
+    # chunks pick their tighter mode.
     ib_mix_kp, _ = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
         SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
     )
-    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 2, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 2, 100000)
+        is Mode.TOPP_GENERAL
+    )
     assert (
         distributed_sampling.select_chunk_mode(ib_mix_kp, 0, 1, 100000)
         is Mode.TOPK_TOPP
     )
-    assert distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_mix_kp, 1, 2, 100000)
+        is Mode.TOPP_ONLY
+    )
 
     ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=200, top_p=0.95))
-    assert distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000) is None
+    assert (
+        distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000)
+        is Mode.TOPP_GENERAL
+    )
+    assert distributed_sampling.select_chunk_mode(ib_wide, 1, 1, 100000) is None
 
 
 def test_runner_distributed_sampling_step_gating():
@@ -887,6 +910,8 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
     runner.sample_distributed_pure_temp = record(Mode.PURE_TEMP, 22)
+    runner.sample_distributed_topp_only = record(Mode.TOPP_ONLY, 33)
+    runner.sample_distributed_topp_general = record(Mode.TOPP_GENERAL, 44)
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
     )
@@ -917,8 +942,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     preselected_hidden,
 ):
     """Real TPUModelRunner.execute_model + sample_tokens with an active owner:
-    per-chunk modes route eligible chunks through hidden states and fallback
-    chunks through full logits."""
+    per-chunk modes route TOPK_TOPP, MIXED, and TOPP_ONLY chunks through hidden
+    states without computing full logits."""
     # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3 (top_p-only).
     ib, reqs = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
@@ -1111,21 +1136,23 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         assert runner.execute_model_state.distributed_sampling_modes == [
             Mode.TOPK_TOPP,
             Mode.MIXED,
-            None,
+            Mode.TOPP_ONLY,
         ]
         out = runner.sample_tokens(None)
 
     if preselected_hidden:
         assert select_calls == []
-        assert full_selected_calls == []
-        assert full_from_hidden_calls == [1]
     else:
-        assert select_calls == [1, 2]
-        assert full_selected_calls == [1]
-        assert full_from_hidden_calls == []
-    assert dist_sample_calls == [(Mode.TOPK_TOPP, 0, 1), (Mode.MIXED, 1, 3)]
-    assert full_sample_calls == [(3, 4)]
-    assert out.sampled_token_ids == [[7], [7], [7], [11]]
+        assert select_calls == [1, 2, 1]
+    assert full_selected_calls == []
+    assert full_from_hidden_calls == []
+    assert dist_sample_calls == [
+        (Mode.TOPK_TOPP, 0, 1),
+        (Mode.MIXED, 1, 3),
+        (Mode.TOPP_ONLY, 3, 4),
+    ]
+    assert full_sample_calls == []
+    assert out.sampled_token_ids == [[7], [7], [7], [7]]
 
 
 def test_log_step_path_skips_synthetic_warmup_and_logs_once():
@@ -1148,7 +1175,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         _Owner(shard, 512), dp_lockstep=False
     )
     select_grad_modes: list[bool] = []
-    seen_u: list[torch.Tensor] = []
+    seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
     mixed_calls: list[int] = []
 
@@ -1156,9 +1183,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         select_grad_modes.append(torch.is_grad_enabled())
         return h.index_select(0, idx)
 
-    def _rec_sample(temps: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    def _rec_sample(
+        mode_val: Mode, temps: torch.Tensor, u: torch.Tensor
+    ) -> torch.Tensor:
         seen_temp_dtypes.append(temps.dtype)
-        seen_u.append(u)
+        seen_u.append((mode_val, u))
         return torch.zeros((u.shape[0], 1), dtype=torch.int64)
 
     @contextlib.contextmanager
@@ -1179,18 +1208,165 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         max_num_reqs=8,
         _precompile_timed=_timed,
         select_sample_hidden_states=_rec_select,
-        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(t, u),
+        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(
+            Mode.TOPK_TOPP, t, u
+        ),
+        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(Mode.PURE_TEMP, t, u),
+        sample_distributed_topp_only=lambda _h, t, _p, u: _rec_sample(
+            Mode.TOPP_ONLY, t, u
+        ),
+        sample_distributed_topp_general=lambda _h, t, _k, _p, u: _rec_sample(
+            Mode.TOPP_GENERAL, t, u
+        ),
         select_mixed_distributed_tokens=lambda tk, a, b: (
             mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)
         ),
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
-    assert seen_temp_dtypes == [torch.float32] * 4
-    assert len(seen_u) == 4
-    assert len({id(t) for t in seen_u}) == 4
+    assert seen_temp_dtypes == [torch.float32] * 8
+    assert len(seen_u) == 8
+    assert len({id(u) for _, u in seen_u}) == 8
+    assert owner is not None
+    tp_size, v_loc = distributed_sampling.head_tp_and_shard_vocab(owner)
+    for mode_val, u in seen_u:
+        assert u.shape[1] == distributed_sampling_ops.rng_width(
+            mode_val, tp_size, v_loc
+        )
     assert mixed_calls == [4, 8]
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sample_topp_general_matches_full_vocab_support_and_greedy(
+    monkeypatch, tp_size, dtype
+):
+    """Sharded 4-way search matches full-vocab apply_top_k_top_p support
+    bit-for-bit across top_p-only, wide top_k, binding top_k+top_p, cross-shard
+    ties at the k-th cutoff, padding, and greedy rows."""
+    gen = torch.Generator().manual_seed(101 + tp_size)
+    vocab, hidden = 613, 16
+    weight = (torch.randn(vocab, hidden, generator=gen) * 1.5).to(dtype)
+    # Dedicate column 0 to an exact cross-shard tie at rank k=4 on row 4.
+    weight[:, 0] = 0.0
+    shard_rows = max(math.ceil(vocab / tp_size), 160)
+    tie_a, tie_b = 10, shard_rows + 10
+    assert tie_b < vocab
+    for idx, val in ((0, 5.0), (1, 4.0), (shard_rows, 3.0), (tie_a, 2.0), (tie_b, 2.0)):
+        weight[idx, 0] = val
+    shards = _shards(weight, tp_size, min_shard_rows=160)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shards[r], vocab, soft_cap=30.0), dp_lockstep=False
+        )
+        for r in range(tp_size)
+    ]
+
+    h = torch.randn(6, hidden, generator=gen).to(dtype)
+    h[:, 0] = 0.0
+    # Row 3: low-variance logits so unconstrained top_p=0.99 keeps many tokens
+    # while top_k=3 strictly binds.
+    h[3] = h[3] * 0.15
+    # Row 4: selects column 0 directly so tie_a (shard 0) and tie_b (shard 1)
+    # tie at the 4th-largest logit.
+    h[4] = 0.0
+    h[4, 0] = 1.0
+
+    full_logits = torch.tanh((h @ weight.T) / 30.0) * 30.0
+    temps = torch.tensor(
+        [[0.0], [0.8], [1.0], [0.9], [1.0], [1.1]], dtype=torch.float32
+    )
+    top_k = torch.tensor([[0], [-1], [150], [3], [4], [0]], dtype=torch.int32)
+    top_p = torch.tensor(
+        [[1.0], [0.75], [1.0], [0.99], [1.0], [1.0]], dtype=torch.float32
+    )
+
+    safe_t = torch.where(temps <= 1e-5, torch.ones_like(temps), temps)
+    scaled_full = full_logits.to(torch.float32) / safe_t
+    ref_masked = apply_top_k_top_p(scaled_full, top_k, top_p)
+    ref_support = ref_masked > -1e11
+    ref_greedy = int(torch.argmax(full_logits[0].to(torch.float32)).item())
+
+    # Confirm top_k actually binds on rows 2, 3, and 4 (and ties expand row 4 to 5).
+    assert int(ref_support[2].sum().item()) == 150
+    unconstrained_row3 = (
+        apply_top_k_top_p(
+            scaled_full[3:4],
+            torch.tensor([[0]], dtype=torch.int32),
+            top_p[3:4],
+        )
+        > -1e11
+    )
+    assert int(unconstrained_row3.sum().item()) > 10
+    assert int(ref_support[3].sum().item()) <= 3
+    assert int(ref_support[4].sum().item()) == 5
+    assert bool(ref_support[4, tie_a]) and bool(ref_support[4, tie_b])
+
+    # Verify exact row-by-row keep mask parity across TP shards (catches both
+    # too-tight and too-loose cutoffs, missing apply_topk, or broken ties).
+    def _rank_keep(r: int, *, apply_topk: bool) -> torch.Tensor:
+        logits_r, _, greedy_r, tp = distributed_sampling_ops._prepare_shard_logits(
+            owners[r], h
+        )
+        scaled_r = logits_r.to(torch.float32) / safe_t
+        global_max, _ = distributed_sampling_ops._gather_greedy_max_and_argmax(
+            greedy_r, tp
+        )
+        scaled_max = torch.where(
+            torch.isfinite(global_max), global_max / safe_t.squeeze(-1), 0.0
+        )
+        return distributed_sampling_ops._vp_topp_general_keep_mask(
+            logits_r,
+            scaled_r,
+            scaled_max,
+            top_k if apply_topk else None,
+            top_p,
+            tp,
+            apply_topk=apply_topk,
+        )
+
+    keeps_general = _run_across_ranks(
+        lambda r: _rank_keep(r, apply_topk=True), tp_size, monkeypatch
+    )
+    vp_support_general = torch.cat(keeps_general, dim=-1)[:, :vocab]
+    assert torch.equal(vp_support_general, ref_support)
+
+    keeps_topp_only = _run_across_ranks(
+        lambda r: _rank_keep(r, apply_topk=False), tp_size, monkeypatch
+    )
+    vp_support_topp_only = torch.cat(keeps_topp_only, dim=-1)[:, :vocab]
+    assert torch.equal(vp_support_topp_only[[0, 1, 5]], ref_support[[0, 1, 5]])
+
+    _, v_loc = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    width = distributed_sampling_ops.rng_width(Mode.TOPP_GENERAL, tp_size, v_loc)
+    for apply_topk, row_indices in ((True, range(6)), (False, [0, 1, 5])):
+        for trial in range(8):
+            u = torch.rand((6, width), generator=gen, dtype=torch.float32)
+            outs = _run_across_ranks(
+                lambda r,
+                _u=u,
+                _ak=apply_topk: distributed_sampling_ops.sample_topp_general(
+                    owners[r],
+                    h,
+                    temps,
+                    top_k if _ak else None,
+                    top_p,
+                    _u,
+                    apply_topk=_ak,
+                ),
+                tp_size,
+                monkeypatch,
+            )
+            for r in range(1, tp_size):
+                assert torch.equal(outs[r], outs[0])
+            toks = outs[0].squeeze(-1).tolist()
+            assert toks[0] == ref_greedy
+            for row in row_indices:
+                assert 0 <= toks[row] < vocab
+                if row > 0:
+                    assert bool(ref_support[row, toks[row]]), (
+                        f"trial={trial} row={row} tok={toks[row]} outside exact support"
+                    )
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
@@ -1200,6 +1376,11 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         distributed_sampling_ops,
         "tensor_model_parallel_all_gather",
         lambda t, dim=-1: torch.cat([t] * tp_size, dim=dim),
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_reduce",
+        lambda t: t * tp_size,
     )
     vocab, hidden = (8501 if tp_size == 2 else 33501), 16
     shards = _shards(
@@ -1233,9 +1414,59 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         (4, distributed_sampling_ops.rng_width(Mode.PURE_TEMP, tp_size, v_loc)), 0.5
     )
 
+    def _sample_topp_only(owner, h_in, t_in, p_in, u_in):
+        return distributed_sampling_ops.sample_topp_general(
+            owner, h_in, t_in, None, p_in, u_in, apply_topk=False
+        )
+
+    h_spec = torch.zeros((8, hidden), dtype=torch.bfloat16)
+    draft_ids = torch.zeros((8,), dtype=torch.int32)
+    draft_lens = torch.full((4,), 2, dtype=torch.int32)
+    target_idx = torch.arange(8, dtype=torch.int32)
+    bonus_idx = torch.arange(4, dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.int32)
+    accept_u = torch.full((8,), 0.5, dtype=torch.float32)
+
+    def _make_spec_fn(verify_mode: Mode):
+        def _run(owner, *call_args):
+            return distributed_sampling_ops.verify_spec_vocab_parallel(
+                owner, *call_args, mode=verify_mode
+            )
+
+        return _run
+
+    spec_cases = tuple(
+        (
+            _make_spec_fn(verify_mode),
+            (
+                h_spec,
+                draft_ids,
+                draft_lens,
+                target_idx,
+                bonus_idx,
+                seg_ids,
+                grp_idx,
+                2,
+                temps,
+                top_k,
+                top_p,
+                accept_u,
+                u_tktp if verify_mode is Mode.TOPK_TOPP else u_temp,
+            ),
+        )
+        for verify_mode in distributed_sampling_ops.SPEC_VERIFY_MODES
+    )
+
     for fn, args in (
         (distributed_sampling_ops.sample_topk_topp, (h, temps, top_k, top_p, u_tktp)),
         (distributed_sampling_ops.sample_pure_temp, (h, temps, u_temp)),
+        (_sample_topp_only, (h, temps, top_p, u_temp)),
+        (
+            distributed_sampling_ops.sample_topp_general,
+            (h, temps, top_k, top_p, u_temp),
+        ),
+        *spec_cases,
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1250,3 +1481,654 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         assert len(codes) == tp_size
         for r in range(1, tp_size):
             assert codes[r] == codes[0]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "verify_mode, top_k_val, top_p_val",
+    [
+        (Mode.PURE_TEMP, 0, 1.0),
+        (Mode.TOPP_ONLY, 0, 0.90),
+        (Mode.TOPP_GENERAL, 200, 0.90),
+        (Mode.TOPK_TOPP, 32, 0.90),
+    ],
+)
+def test_verify_spec_vocab_parallel_exact_acceptance_and_collapse(
+    monkeypatch, dtype, verify_mode, top_k_val, top_p_val
+):
+    """Exact acceptance parity, (K+1)->1 collapse, greedy rows, draft=-1 vs
+    draft=0 exclusion, singleton fallback, and all-accepted bonus slots."""
+    gen = torch.Generator().manual_seed(909)
+    tp_size = 4
+    vocab, hidden = 1037, 8  # non-128-aligned with trailing vocab padding
+    weight = (torch.randn(vocab, hidden, generator=gen) * 1.5).to(dtype)
+    # Column 0: sharp singleton peak at token 777 (rank 2).
+    weight[:, 0] = -20.0
+    weight[777, 0] = 20.0
+    # Column 1: exact 2-token nucleus {0, 5} for draft=0 vs draft=-1 checks.
+    weight[:, 1] = -20.0
+    weight[0, 1] = 10.0
+    weight[5, 1] = 10.0
+    shards = _shards(weight, tp_size, min_shard_rows=260)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shards[r], vocab, soft_cap=30.0), dp_lockstep=False
+        )
+        for r in range(tp_size)
+    ]
+    assert all(o is not None for o in owners)
+    assert owners[0] is not None
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+
+    # 7 requests: ragged drafts [3, 2, 0, 3, 2, 1, 2] (13 draft + 7 bonus rows).
+    # Req 0: sampled, slot 0 accepted, slot 1 forced rejected, slot 2 would accept
+    # Req 1: slot 0 draft=-1 (must reject without excluding real token 0)
+    # Req 2: 0 drafts (bonus only)
+    # Req 3: greedy (slot 0 match, slot 1 mismatch)
+    # Req 4: singleton peak 777 (all accepted under target; fallback under synth)
+    # Req 5: 2-token {0, 5} with draft=0 forced rejected -> must emit 5, never 0
+    # Req 6: sampled general row
+    num_drafts = torch.tensor([3, 2, 0, 3, 2, 1, 2], dtype=torch.int32)
+    max_k = 3
+    batch_size = 7
+    total_drafts = int(num_drafts.sum().item())
+    n_verify = total_drafts + batch_size
+
+    h_verify = torch.randn(n_verify, hidden, generator=gen, dtype=dtype)
+    h_verify[:, :2] = 0.0
+    # Req 1 slot 0 (row 3): two-token peak {0, 5} with draft=-1.
+    h_verify[3] = 0.0
+    h_verify[3, 1] = 1.0
+    # Req 4 drafts (rows 8, 9) and bonus: singleton peak at 777.
+    h_verify[8:10] = 0.0
+    h_verify[8:10, 0] = 1.0
+    h_verify[total_drafts + 4] = 0.0
+    h_verify[total_drafts + 4, 0] = 1.0
+    # Req 5 draft (row 10): two-token peak {0, 5} with draft=0.
+    h_verify[10] = 0.0
+    h_verify[10, 1] = 1.0
+
+    target_idx = torch.arange(total_drafts, dtype=torch.int32)
+    bonus_idx = torch.arange(total_drafts, n_verify, dtype=torch.int32)
+    seg_ids = torch.repeat_interleave(
+        torch.arange(batch_size, dtype=torch.int64), num_drafts
+    )
+    grp_idx = torch.tensor([0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 0, 0, 1], dtype=torch.int32)
+
+    full_logits = (torch.tanh((h_verify @ weight.T) / 30.0) * 30.0).to(torch.float32)
+    full_argmax = torch.argmax(full_logits, dim=-1).to(torch.int32)
+
+    draft_ids = torch.randint(
+        0, vocab, (total_drafts,), generator=gen, dtype=torch.int32
+    )
+    draft_ids[0] = full_argmax[0]  # Req 0 slot 0: accepted
+    draft_ids[1] = full_argmax[1]  # Req 0 slot 1: forced rejected via accept_u=0.9999
+    # Req 0 slot 2: would accept, must be masked by slot 1 rejection.
+    draft_ids[2] = full_argmax[2]
+    draft_ids[3] = PLACEHOLDER_TOKEN_ID
+    draft_ids[5] = full_argmax[5]
+    draft_ids[6] = (full_argmax[6] + 1) % vocab
+    draft_ids[8] = 777
+    draft_ids[9] = 777
+    draft_ids[10] = 0
+
+    temps = torch.tensor(
+        [[0.8], [0.9], [0.7], [0.0], [0.5], [1.0], [1.0]], dtype=torch.float32
+    )
+    top_k = torch.full((batch_size, 1), top_k_val, dtype=torch.int32)
+    top_p = torch.full((batch_size, 1), top_p_val, dtype=torch.float32)
+    accept_u = torch.rand((total_drafts,), generator=gen, dtype=torch.float32)
+    accept_u[0] = 0.0
+    accept_u[1] = 0.9999
+    accept_u[2] = 0.0
+    accept_u[8:10] = 0.5
+    accept_u[10] = 0.9999
+    u_width = distributed_sampling_ops.rng_width(verify_mode, tp_size, shard_vocab)
+    sample_u = torch.rand((batch_size, u_width), generator=gen, dtype=torch.float32)
+
+    apply_topk = verify_mode in (Mode.TOPK_TOPP, Mode.TOPP_GENERAL)
+    apply_topp = verify_mode is not Mode.PURE_TEMP
+    ref_acc = torch.zeros(total_drafts, dtype=torch.bool)
+    for t in range(total_drafts):
+        b = int(seg_ids[t].item())
+        dx = int(draft_ids[t].item())
+        if dx < 0:
+            ref_acc[t] = False
+        elif float(temps[b, 0].item()) <= 1e-5:
+            ref_acc[t] = dx == int(full_argmax[t].item())
+        else:
+            sc = full_logits[t : t + 1] / temps[b, 0]
+            if apply_topk or apply_topp:
+                sc = apply_top_k_top_p(
+                    sc,
+                    top_k[b : b + 1]
+                    if apply_topk
+                    else torch.zeros((1, 1), dtype=torch.int32),
+                    top_p[b : b + 1]
+                    if apply_topp
+                    else torch.ones((1, 1), dtype=torch.float32),
+                )
+            p_row = torch.softmax(sc, dim=-1)[0]
+            ref_acc[t] = float(accept_u[t].item()) < float(p_row[dx].item())
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h_verify,
+            draft_ids,
+            num_drafts,
+            target_idx,
+            bonus_idx,
+            seg_ids,
+            grp_idx,
+            max_k,
+            temps,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=verify_mode,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for r in range(1, tp_size):
+        assert torch.equal(outs[0], outs[r])
+    out = outs[0]
+    assert out.shape == (batch_size, max_k + 1)
+    assert out.dtype == torch.int32
+
+    for b in range(batch_size):
+        rows_b = [t for t in range(total_drafts) if int(seg_ids[t].item()) == b]
+        exp_acc = 0
+        for g_i, t in enumerate(rows_b):
+            if bool(ref_acc[t].item()):
+                assert int(out[b, g_i].item()) == int(draft_ids[t].item())
+                exp_acc += 1
+            else:
+                break
+        rec_tok = int(out[b, exp_acc].item())
+        assert 0 <= rec_tok < vocab
+        for g_i in range(exp_acc + 1, max_k + 1):
+            assert int(out[b, g_i].item()) == PLACEHOLDER_TOKEN_ID
+
+    # Req 0: slot 0 accepted, slot 1 rejected (never resampled), slot 2 masked.
+    assert int(out[0, 0].item()) == int(full_argmax[0].item())
+    assert int(out[0, 1].item()) != int(draft_ids[1].item())
+    assert int(out[0, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 1: placeholder draft=-1 rejected without excluding token 0.
+    assert int(out[1, 1].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 2: 0 drafts -> bonus at slot 0.
+    assert all(
+        int(out[2, j].item()) == PLACEHOLDER_TOKEN_ID for j in range(1, max_k + 1)
+    )
+    # Req 3: greedy match at slot 0, argmax recovery at slot 1.
+    assert int(out[3, 0].item()) == int(full_argmax[5].item())
+    assert int(out[3, 1].item()) == int(full_argmax[6].item())
+    assert int(out[3, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 4: all accepted -> drafts 777, 777 plus bonus 777.
+    assert out[4, :3].tolist() == [777, 777, 777]
+    assert int(out[4, 3].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 5: real draft=0 rejected on {0, 5} -> token 0 excluded, emits 5.
+    assert int(out[5, 0].item()) == 5
+    assert int(out[5, 1].item()) == PLACEHOLDER_TOKEN_ID
+
+    # Verify placeholder draft=-1 on Req 1 can still draw real token 0.
+    saw_zero_for_placeholder = False
+    for _ in range(32):
+        u_try = torch.rand((batch_size, u_width), generator=gen, dtype=torch.float32)
+        res = _run_across_ranks(
+            lambda r, _u=u_try: distributed_sampling_ops.verify_spec_vocab_parallel(
+                owners[r],
+                h_verify,
+                draft_ids,
+                num_drafts,
+                target_idx,
+                bonus_idx,
+                seg_ids,
+                grp_idx,
+                max_k,
+                temps,
+                top_k,
+                top_p,
+                accept_u,
+                _u,
+                mode=verify_mode,
+            ),
+            tp_size,
+            monkeypatch,
+        )[0]
+        if int(res[1, 0].item()) == 0:
+            saw_zero_for_placeholder = True
+            break
+    assert saw_zero_for_placeholder
+
+    # Synthetic forced rejection on singleton peak 777 falls back to 777 (not 0).
+    synth_rates = torch.zeros((max_k,), dtype=torch.float32)
+    outs_syn = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h_verify,
+            draft_ids,
+            num_drafts,
+            target_idx,
+            bonus_idx,
+            seg_ids,
+            grp_idx,
+            max_k,
+            temps,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=verify_mode,
+            synthetic_conditional_rates=synth_rates,
+            synthetic_mode=True,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for r in range(1, tp_size):
+        assert torch.equal(outs_syn[0], outs_syn[r])
+    if apply_topp:
+        assert int(outs_syn[0][4, 0].item()) == 777
+    else:
+        assert int(outs_syn[0][4, 0].item()) != 777
+    assert int(outs_syn[0][4, 1].item()) == PLACEHOLDER_TOKEN_ID
+
+    # Non-zero per-slot synthetic rates [1.0, 0.0, 1.0]: valid slot-0 drafts
+    # accept, slot-1 rejects (masking slot 2), Req 1's placeholder draft=-1 at
+    # slot 0 still rejects, and Req 5 (1 draft) advances to its bonus slot.
+    mixed_rates = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32)
+    outs_syn_mix = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h_verify,
+            draft_ids,
+            num_drafts,
+            target_idx,
+            bonus_idx,
+            seg_ids,
+            grp_idx,
+            max_k,
+            temps,
+            top_k,
+            top_p,
+            accept_u,
+            sample_u,
+            mode=verify_mode,
+            synthetic_conditional_rates=mixed_rates,
+            synthetic_mode=True,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    for r in range(1, tp_size):
+        assert torch.equal(outs_syn_mix[0], outs_syn_mix[r])
+    syn_mix = outs_syn_mix[0]
+    # Req 0 (3 drafts): slot 0 accepts, slot 1 rejects, slot 2 stays placeholder.
+    assert int(syn_mix[0, 0].item()) == int(draft_ids[0].item())
+    assert 0 <= int(syn_mix[0, 1].item()) < vocab
+    assert int(syn_mix[0, 1].item()) != int(draft_ids[1].item())
+    assert int(syn_mix[0, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 1: placeholder draft=-1 at slot 0 must still reject despite rate 1.0.
+    assert 0 <= int(syn_mix[1, 0].item()) < vocab
+    assert int(syn_mix[1, 1].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 2 (0 drafts): bonus only at slot 0.
+    assert 0 <= int(syn_mix[2, 0].item()) < vocab
+    assert int(syn_mix[2, 1].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 4 (2 drafts, peak 777): slot 0 accepts 777, slot 1 rejects -> fallback/tail.
+    assert int(syn_mix[4, 0].item()) == 777
+    assert int(syn_mix[4, 2].item()) == PLACEHOLDER_TOKEN_ID
+    # Req 5 (1 draft, draft=0): slot 0 accepts 0, slot 1 gets bonus token.
+    assert int(syn_mix[5, 0].item()) == 0
+    assert 0 <= int(syn_mix[5, 1].item()) < vocab
+    assert int(syn_mix[5, 2].item()) == PLACEHOLDER_TOKEN_ID
+
+
+@pytest.mark.parametrize(
+    "verify_mode, top_k_val, top_p_val",
+    [
+        (Mode.PURE_TEMP, 0, 1.0),
+        (Mode.TOPP_ONLY, 0, 0.85),
+        (Mode.TOPP_GENERAL, 200, 0.90),
+        (Mode.TOPK_TOPP, 16, 0.90),
+    ],
+)
+def test_verify_spec_vocab_parallel_marginal_distribution_parity(
+    monkeypatch, verify_mode, top_k_val, top_p_val
+):
+    """Unconditional emitted marginal (accept + residual recovery) matches exact p."""
+    gen = torch.Generator().manual_seed(4242)
+    tp_size, vocab, hidden = 2, 512, 8
+    weight = (torch.randn(vocab, hidden, generator=gen) * 1.6).to(torch.bfloat16)
+    shards = _shards(weight, tp_size, min_shard_rows=256)
+    owners = [
+        distributed_sampling.resolve_head_owner(_Owner(shards[r], vocab), False)
+        for r in range(tp_size)
+    ]
+    assert owners[0] is not None
+    _, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(owners[0])
+    u_width = distributed_sampling_ops.rng_width(verify_mode, tp_size, shard_vocab)
+
+    h1 = torch.randn(1, hidden, generator=gen, dtype=torch.bfloat16)
+    raw = (h1 @ weight.T).to(torch.float32)
+    apply_topk = verify_mode in (Mode.TOPK_TOPP, Mode.TOPP_GENERAL)
+    apply_topp = verify_mode is not Mode.PURE_TEMP
+    masked = (
+        apply_top_k_top_p(
+            raw.clone(),
+            torch.tensor([[top_k_val if apply_topk else 0]], dtype=torch.int32),
+            torch.tensor([[top_p_val]], dtype=torch.float32),
+        )
+        if apply_topp
+        else raw
+    )
+    target_probs = torch.softmax(masked, dim=-1).squeeze(0)
+    # Draft the top-1 token so acceptance is non-trivial (~0.2-0.6) and residual
+    # recovery must redistribute the remaining 1 - p(x) mass exactly.
+    draft_tok = int(torch.argmax(target_probs).item())
+
+    batch = 256
+    n_steps = 32
+    h_batch = h1.expand(batch, hidden).contiguous()
+    draft_ids = torch.full((batch,), draft_tok, dtype=torch.int32)
+    num_drafts = torch.ones((batch,), dtype=torch.int32)
+    idx = torch.arange(batch, dtype=torch.int32)
+    seg_ids = torch.arange(batch, dtype=torch.int64)
+    grp_idx = torch.zeros((batch,), dtype=torch.int32)
+    temps = torch.ones((batch, 1), dtype=torch.float32)
+    tk = torch.full((batch, 1), top_k_val, dtype=torch.int32)
+    tp = torch.full((batch, 1), top_p_val, dtype=torch.float32)
+
+    counts = torch.zeros(vocab, dtype=torch.float32)
+    for _ in range(n_steps):
+        acc_u = torch.rand((batch,), generator=gen, dtype=torch.float32)
+        samp_u = torch.rand((batch, u_width), generator=gen, dtype=torch.float32)
+        out = _run_across_ranks(
+            lambda r, _au=acc_u, _su=samp_u: (
+                distributed_sampling_ops.verify_spec_vocab_parallel(
+                    owners[r],
+                    h_batch,
+                    draft_ids,
+                    num_drafts,
+                    idx,
+                    idx,
+                    seg_ids,
+                    grp_idx,
+                    1,
+                    temps,
+                    tk,
+                    tp,
+                    _au,
+                    _su,
+                    mode=verify_mode,
+                )
+            ),
+            tp_size,
+            monkeypatch,
+        )[0]
+        # Rejected rows have placeholder in slot 1 and must never emit draft_tok.
+        rejected = out[:, 1] == PLACEHOLDER_TOKEN_ID
+        if bool(rejected.any()):
+            assert bool((out[rejected, 0] != draft_tok).all())
+        counts.scatter_add_(
+            0, out[:, 0].to(torch.int64), torch.ones(batch, dtype=torch.float32)
+        )
+
+    emp_probs = counts / (batch * n_steps)
+    tvd = float((0.5 * (emp_probs - target_probs).abs().sum()).item())
+    assert tvd < 0.04
+
+
+def test_verify_spec_vocab_parallel_boundaries_and_validation(monkeypatch):
+    """Covers cross-shard ties, padded sentinel segments, negative group indices,
+    total_tokens == 0, mixed TOPP_GENERAL batches, and invalid argument errors."""
+    tp_size, vocab, hidden = 2, 512, 4
+    shard_rows = vocab // tp_size
+    weight = torch.full((vocab, hidden), -20.0, dtype=torch.bfloat16)
+    # Column 0: cross-shard tie at rank k=2 (tokens 10 on rank 0 and 266 on rank 1).
+    weight[5, 0] = 6.0
+    weight[10, 0] = 4.0
+    weight[shard_rows + 10, 0] = 4.0
+    # Column 1: cross-shard greedy tie (tokens 20 and 276) -> lowest id 20 wins.
+    weight[20, 1] = 8.0
+    weight[shard_rows + 20, 1] = 8.0
+    shards = _shards(weight, tp_size, min_shard_rows=shard_rows)
+    owners = [
+        distributed_sampling.resolve_head_owner(_Owner(shards[r], vocab), False)
+        for r in range(tp_size)
+    ]
+    assert owners[0] is not None
+    u_width = distributed_sampling_ops.rng_width(Mode.TOPP_GENERAL, tp_size, shard_rows)
+
+    h = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.bfloat16,
+    )
+    batch_size, max_k = 3, 2
+    draft_lens = torch.tensor([1, 1, 0], dtype=torch.int32)
+    target_idx = torch.tensor([0, 1, 0, 0, 0], dtype=torch.int32)
+    bonus_idx = torch.tensor([0, 1, 2], dtype=torch.int32)
+    # Req 0 drafts cross-shard tied token 266 (rank 1) under top_k=2; must be kept
+    # and accepted with accept_u=0.0. Req 1 (greedy) drafts 276 vs tied 20 -> rejects
+    # and recovers lowest id 20. Slots 2..4 are padded sentinels / negative group_idx.
+    draft_ids = torch.tensor(
+        [shard_rows + 10, shard_rows + 20, 5, 5, 5], dtype=torch.int32
+    )
+    seg_ids = torch.tensor([0, 1, batch_size, -1, 0], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 0, 0, 1, -1], dtype=torch.int32)
+    temps = torch.tensor([[1.0], [0.0], [1.0]], dtype=torch.float32)
+    tk = torch.tensor([[2], [0], [0]], dtype=torch.int32)
+    tp = torch.tensor([[1.0], [1.0], [0.9]], dtype=torch.float32)
+    acc_u = torch.zeros((5,), dtype=torch.float32)
+    samp_u = torch.full((batch_size, u_width), 0.5, dtype=torch.float32)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h,
+            draft_ids,
+            draft_lens,
+            target_idx,
+            bonus_idx,
+            seg_ids,
+            grp_idx,
+            max_k,
+            temps,
+            tk,
+            tp,
+            acc_u,
+            samp_u,
+            mode=Mode.TOPP_GENERAL,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    assert torch.equal(outs[0], outs[1])
+    assert int(outs[0][0, 0].item()) == shard_rows + 10
+    assert int(outs[0][0, 1].item()) in (5, 10, shard_rows + 10)
+    assert int(outs[0][0, 2].item()) == PLACEHOLDER_TOKEN_ID
+    assert int(outs[0][1, 0].item()) == 20
+    assert int(outs[0][1, 1].item()) == PLACEHOLDER_TOKEN_ID
+    assert int(outs[0][2, 0].item()) in (5, 10, shard_rows + 10)
+    assert int(outs[0][2, 1].item()) == PLACEHOLDER_TOKEN_ID
+
+    # total_tokens == 0 (empty draft tensors, bonus-only).
+    empty_i32 = torch.zeros((0,), dtype=torch.int32)
+    empty_i64 = torch.zeros((0,), dtype=torch.int64)
+    empty_f32 = torch.zeros((0,), dtype=torch.float32)
+    outs_empty = _run_across_ranks(
+        lambda r: distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[r],
+            h,
+            empty_i32,
+            torch.zeros((batch_size,), dtype=torch.int32),
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            samp_u,
+            mode=Mode.TOPP_GENERAL,
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    assert torch.equal(outs_empty[0], outs_empty[1])
+    assert int(outs_empty[0][1, 0].item()) == 20
+    assert int(outs_empty[0][1, 1].item()) == PLACEHOLDER_TOKEN_ID
+
+    with pytest.raises(ValueError, match="verify_spec_vocab_parallel expects"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            samp_u,
+            mode=Mode.MIXED,
+        )
+    with pytest.raises(ValueError, match="synthetic_conditional_rates"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            samp_u,
+            mode=Mode.TOPP_ONLY,
+            synthetic_mode=True,
+        )
+    with pytest.raises(ValueError, match="max_draft_tokens"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            -1,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            samp_u,
+            mode=Mode.TOPP_ONLY,
+        )
+    with pytest.raises(ValueError, match="sample_u width"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            samp_u[:, :1],
+            mode=Mode.TOPP_ONLY,
+        )
+    with pytest.raises(ValueError, match="accept_u shape"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            torch.zeros((2,), dtype=torch.float32),
+            samp_u,
+            mode=Mode.TOPP_ONLY,
+        )
+    with pytest.raises(ValueError, match="sample_u must have shape"):
+        distributed_sampling_ops.verify_spec_vocab_parallel(
+            owners[0],
+            h,
+            empty_i32,
+            draft_lens,
+            empty_i32,
+            bonus_idx,
+            empty_i64,
+            empty_i32,
+            max_k,
+            temps,
+            tk,
+            tp,
+            empty_f32,
+            torch.zeros((batch_size + 1, u_width), dtype=torch.float32),
+            mode=Mode.TOPP_ONLY,
+        )
+
+    # All-(-inf) logits reject even at accept_u=0.0 and fall back cleanly.
+    w_inf = torch.full((vocab, 1), float("-inf"), dtype=torch.bfloat16)
+    inf_shards = _shards(w_inf, tp_size, min_shard_rows=shard_rows)
+    inf_owners = [
+        distributed_sampling.resolve_head_owner(_Owner(inf_shards[r], vocab), False)
+        for r in range(tp_size)
+    ]
+    for check_mode in (Mode.TOPK_TOPP, Mode.TOPP_GENERAL):
+        w = distributed_sampling_ops.rng_width(check_mode, tp_size, shard_rows)
+        outs_inf = _run_across_ranks(
+            lambda r, _m=check_mode, _w=w: (
+                distributed_sampling_ops.verify_spec_vocab_parallel(
+                    inf_owners[r],
+                    torch.ones((1, 1), dtype=torch.bfloat16),
+                    torch.tensor([5], dtype=torch.int32),
+                    torch.tensor([1], dtype=torch.int32),
+                    torch.tensor([0], dtype=torch.int32),
+                    torch.tensor([0], dtype=torch.int32),
+                    torch.tensor([0], dtype=torch.int64),
+                    torch.tensor([0], dtype=torch.int32),
+                    1,
+                    torch.ones((1, 1), dtype=torch.float32),
+                    torch.tensor([[8]], dtype=torch.int32),
+                    torch.tensor([[0.9]], dtype=torch.float32),
+                    torch.zeros((1,), dtype=torch.float32),
+                    torch.full((1, _w), 0.5, dtype=torch.float32),
+                    mode=_m,
+                )
+            ),
+            tp_size,
+            monkeypatch,
+        )
+        assert torch.equal(outs_inf[0], outs_inf[1])
+        assert 0 <= int(outs_inf[0][0, 0].item()) < vocab
+        assert int(outs_inf[0][0, 1].item()) == PLACEHOLDER_TOKEN_ID

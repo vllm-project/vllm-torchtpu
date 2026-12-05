@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Binary search over float32 bits.
+"""Quaternary (4-way) bit-sliced search for top-k and top-p masking.
 
-Includes fast algorithms for top-k masking and top-p masking on probability
-distributions.
+Includes fast, exact algorithms for top-k masking and top-p masking on
+probability distributions.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 import torch
 
@@ -31,136 +31,137 @@ SAMPLING_EPS = 1e-5
 CANDIDATE_BLOCK = 128
 
 
-def _int32_bsearch(
-    batch_shape: Sequence[int],
-    predicate: Callable[[torch.Tensor], torch.Tensor],
+def monotonic_int_keys(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Maps floating-point values to order-preserving signed integer keys.
+
+    Canonicalizes ``-0.0`` to ``+0.0`` so equal zero values share one key, then
+    applies the IEEE-754 sign-magnitude XOR transform so signed integer order
+    matches floating-point order. ``bfloat16`` inputs use exact 16-bit
+    ``int16`` keys (8 quaternary rounds); ``float32`` and ``float16`` inputs
+    use exact 32-bit ``int32`` keys (16 quaternary rounds; wider dtypes such
+    as ``float64`` are rounded via ``.to(torch.float32)``).
+
+    Returns:
+      ``(keys, total_bits)`` where ``keys`` has shape ``x.shape`` and
+      ``total_bits`` is ``16`` or ``32``.
+    """
+    zero = torch.zeros((), dtype=x.dtype, device=x.device)
+    canon = torch.where(x == 0.0, zero, x)
+    if canon.dtype == torch.bfloat16:
+        bits = canon.view(torch.int16)
+        flip = torch.tensor(
+            torch.iinfo(torch.int16).max, dtype=torch.int16, device=bits.device
+        )
+        z = torch.zeros((), dtype=torch.int16, device=bits.device)
+        return bits ^ torch.where(bits < 0, flip, z), 16
+    bits32 = canon.to(torch.float32).view(torch.int32)
+    flip32 = torch.tensor(
+        torch.iinfo(torch.int32).max, dtype=torch.int32, device=bits32.device
+    )
+    z32 = torch.zeros((), dtype=torch.int32, device=bits32.device)
+    return bits32 ^ torch.where(bits32 < 0, flip32, z32), 32
+
+
+def quaternary_search_keys(
+    key_dtype: torch.dtype,
+    total_bits: int,
     device: torch.device,
+    quarter_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    """Batched binary search over int32 values.
+    """Bit-sliced 4-way search over signed ``total_bits``-bit integer keys.
 
-    For each element of the batch, search for the largest int32 (closest to
-    positive infinity) for which the predicate is False. If the predicate is
-    always True, returns the minimum int32 value.
-
-    Args:
-      batch_shape: Shape of the search that we're batching over.
-      predicate: the query we're searching for. For every batch element, this is
-        required to be a monotonic function from int32 to bool. In other words,
-        the predicate must return False for all numbers <= some threshold and
-        then return True for all numbers > that threshold. The threshold may be
-        different for different elements of the batch.
-      device: device to allocate the search state on.
-
-    Returns:
-      For each element of the batch, the largest int32 for which the predicate
-      returns False. Shape: batch_shape.
+    Resolves 2 bits per round (``total_bits // 2`` rounds total). On each round,
+    ``quarter_fn(q1, q2, q3)`` receives the three quarter thresholds and must
+    return an ``int32`` tensor with values in ``{0, 1, 2, 3}`` giving how many
+    of ``(q1, q2, q3)`` satisfy the monotone predicate.
     """
-    current_bits = torch.zeros(batch_shape, dtype=torch.int32, device=device)
-    zero = torch.zeros_like(current_bits)
-    sign_bit = torch.full_like(current_bits, -(1 << 31))
+    num_rounds = total_bits // 2
+    # Round 0 splits [-2^(B-1), 2^(B-1)-1] into four exact quarters using
+    # signed constants so intermediate int32 values never overflow.
+    shift0 = total_bits - 2
+    j0 = quarter_fn(
+        torch.tensor((-1) << shift0, dtype=key_dtype, device=device),
+        torch.zeros((), dtype=key_dtype, device=device),
+        torch.tensor(1 << shift0, dtype=key_dtype, device=device),
+    )
+    prefix = (j0 - 2) << shift0
 
-    # bit 31 is special, because it compares in the opposite order of all other
-    # bits.
-    current_bits = current_bits | torch.where(predicate(current_bits), sign_bit, zero)
+    for r in range(1, num_rounds):
+        shift = total_bits - 2 * (r + 1)
+        j = quarter_fn(
+            (prefix | (1 << shift)).to(key_dtype).unsqueeze(-1),
+            (prefix | (2 << shift)).to(key_dtype).unsqueeze(-1),
+            (prefix | (3 << shift)).to(key_dtype).unsqueeze(-1),
+        )
+        prefix = prefix | (j << shift)
 
-    for i in range(31):
-        bit = 1 << (30 - i)
-        bit_t = torch.full_like(current_bits, bit)
-        midpoint = current_bits | bit
-        current_bits = current_bits | torch.where(predicate(midpoint), zero, bit_t)
-    return current_bits
-
-
-def _monotonic_int32_to_float32_bit_pattern(x: torch.Tensor) -> torch.Tensor:
-    """Converts an int32 to a float32 bit pattern with consistent ordering.
-
-    This function is the unique function that is monotonic with respect to the
-    floating point total order, see
-    https://en.wikipedia.org/wiki/IEEE_754#Total-ordering_predicate. Note that
-    this function returns an int32, not a float32. For the function that returns
-    float32, see `_monotonic_int32_to_float32`.
-
-    Args:
-      x: int32.
-
-    Returns:
-      int32 bit pattern of a float32 number.
-    """
-    non_sign_bits = torch.full_like(x, (1 << 31) - 1)
-    zero = torch.zeros_like(x)
-    # See
-    # https://stackoverflow.com/questions/20097380/iee-754-total-order-in-standard-c11
-    # for the relationship between int32 order and f32 total order, including
-    # the "xor trick".
-
-    # Flip the sort order for numbers where the sign bit is set. On int32,
-    # the bit pattern with sign bit set and all other bits clear is the most
-    # negative bit pattern (it's int32::MIN), whereas on float32 it's the least
-    # negative bit pattern (it's -0.0). Flipping all the non-sign bits makes the
-    # int32 sort order consistent with the float32 sort order.
-    return x ^ torch.where(x < 0, non_sign_bits, zero)
+    return prefix.to(key_dtype)
 
 
-def _monotonic_int32_to_float32(x: torch.Tensor) -> torch.Tensor:
-    """Converts an int32 to a float32 with consistent ordering.
-
-    This function is the unique function that is monotonic with respect to the
-    floating point total order, see
-    https://en.wikipedia.org/wiki/IEEE_754#Total-ordering_predicate.
-
-    Args:
-      x: int32.
-
-    Returns:
-      float32 number with consistent ordering.
-    """
-    return _monotonic_int32_to_float32_bit_pattern(x).view(torch.float32)
-
-
-def _float32_bsearch(
-    batch_shape: Sequence[int],
-    predicate: Callable[[torch.Tensor], torch.Tensor],
-    device: torch.device,
+def _4way_count_search(
+    keys: torch.Tensor,
+    k: torch.Tensor,
+    total_bits: int,
 ) -> torch.Tensor:
-    """Binary search on finite float32 numbers.
+    """Bit-sliced 4-way search over signed integer keys by threshold count.
 
-    For each element of the batch, this function searches for the largest finite
-    non-NaN float32 for which the predicate is False.
-
-    Args:
-      batch_shape: Shape of the search that we're batching over.
-      predicate: the query we're searching for. This is required to be monotonic
-        with respect to the floating point order, i.e. it must be False for all
-        numbers <= a threshold, and then True for all numbers > the threshold.
-        The threshold may be different for different elements of the batch.
-      device: device to allocate the search state on.
-
-    Returns:
-      For each element of the batch, the largest float32 for which the predicate
-      returns False. Shape: f32[batch_shape].
+    Finds the largest signed ``theta`` per row such that
+    ``count(keys >= theta) >= k`` (or ``min_key`` if fewer than ``k`` entries
+    exist; ``max_key`` if ``k <= 0``). Resolves 2 bits per pass using 3 fused
+    comparisons per HBM scan: 8 passes for 16-bit keys, 16 passes for 32-bit.
     """
 
-    def int32_predicate(x: torch.Tensor) -> torch.Tensor:
-        exponent_bits = torch.full_like(x, (1 << 31) - (1 << 23))
-        x = _monotonic_int32_to_float32_bit_pattern(x)
-        is_finite = (x & exponent_bits) != exponent_bits
-
-        # Non-finite numbers (infinity and NaN) are at the very extremes of the
-        # int32 range, i.e. they include int32::MAX and int32::MIN, plus the
-        # numbers adjacent to them. For the nonfinite numbers touching
-        # int32::MIN, we arrange for them to return False from the predicate,
-        # and for the nonfinite numbers touching int32::MAX, we arrange for them
-        # to return True from the predicate. x>=0 is an easy way to achieve
-        # that.
-        predicate_on_nonfinite = x >= 0
-        return torch.where(
-            is_finite, predicate(x.view(torch.float32)), predicate_on_nonfinite
+    def _quarter(q1: torch.Tensor, q2: torch.Tensor, q3: torch.Tensor) -> torch.Tensor:
+        # Pass dtype=torch.int32 explicitly so TPU VPU avoids emulated int64 sum.
+        c1 = (keys >= q1).to(torch.int32).sum(dim=-1, dtype=torch.int32)
+        c2 = (keys >= q2).to(torch.int32).sum(dim=-1, dtype=torch.int32)
+        c3 = (keys >= q3).to(torch.int32).sum(dim=-1, dtype=torch.int32)
+        return (
+            (c1 >= k).to(torch.int32)
+            + (c2 >= k).to(torch.int32)
+            + (c3 >= k).to(torch.int32)
         )
 
-    # We search over bit patterns, which requires bit shifting and ordering of
-    # bit patterns. This is natively supported on int32 but not on float32.
-    result = _int32_bsearch(batch_shape, int32_predicate, device)
-    return _monotonic_int32_to_float32(result)
+    return quaternary_search_keys(keys.dtype, total_bits, keys.device, _quarter)
+
+
+def _4way_prob_search(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Bit-sliced 4-way search over probabilities in ``[0, 1]``.
+
+    Finds the largest probability threshold ``theta`` per row such that
+    ``sum(probs[probs >= theta]) >= p`` (or ``0.0`` when total probability mass
+    is below ``p``). Every probability in ``[0, 1]`` has non-negative bit
+    pattern below ``2^14`` (``bfloat16``: ``0x3F80 < 0x4000``) or ``2^30``
+    (``float32``: ``0x3F800000 < 0x40000000``), so 7 rounds (``bfloat16``) or
+    15 rounds (``float32``) of 2 bits/round are bit-exact and every
+    intermediate probe stays finite in ``[0, 2)``.
+    """
+    is_bf16 = probs.dtype == torch.bfloat16
+    total_bits = 14 if is_bf16 else 30
+    zero = torch.zeros((), dtype=probs.dtype, device=probs.device)
+    prefix = torch.zeros(probs.shape[:-1], dtype=torch.int32, device=probs.device)
+
+    def _bits_to_prob(bits: torch.Tensor) -> torch.Tensor:
+        if is_bf16:
+            return bits.to(torch.int16).view(torch.bfloat16)
+        return bits.view(torch.float32)
+
+    for r in range(total_bits // 2):
+        shift = total_bits - 2 * (r + 1)
+        q1 = _bits_to_prob(prefix | (1 << shift)).unsqueeze(-1)
+        q2 = _bits_to_prob(prefix | (2 << shift)).unsqueeze(-1)
+        q3 = _bits_to_prob(prefix | (3 << shift)).unsqueeze(-1)
+        m1 = torch.where(probs >= q1, probs, zero).sum(dim=-1)
+        m2 = torch.where(probs >= q2, probs, zero).sum(dim=-1)
+        m3 = torch.where(probs >= q3, probs, zero).sum(dim=-1)
+        j = (
+            (m1 >= p).to(torch.int32)
+            + (m2 >= p).to(torch.int32)
+            + (m3 >= p).to(torch.int32)
+        )
+        prefix = prefix | (j << shift)
+
+    return _bits_to_prob(prefix)
 
 
 def topk_mask(
@@ -168,15 +169,11 @@ def topk_mask(
 ) -> torch.Tensor:
     """Sets everything to replace_val, except the top k values per batch element.
 
-    Sharding considerations: this function does 32 reductions over the
-    vocab_size axis of the input array. To avoid excessive latency from these
-    reductions, you should ensure that the vocab_size axis is unsharded on input
-    to this function. Prefer to shard the batch axes instead.
-
-    Scratchpad memory considerations: this function is most efficient if the
-    entire input array can fit in a fast memory tier. To help ensure this, you
-    may wish to split the batch axes into microbatches and the microbatches in a
-    sequential loop.
+    Sharding considerations: this function does 8 (bfloat16) or 16 (float32)
+    quaternary rounds (3 reductions per round) over the vocab_size axis of
+    the input array. To avoid excessive latency from these reductions, ensure
+    that the vocab_size axis is unsharded on input to this function. Prefer to
+    shard the batch axes instead.
 
     Args:
       logits: Values before masking. [batch..., vocab_size]
@@ -187,18 +184,19 @@ def topk_mask(
     Returns:
       masked version of logits. [batch..., vocab_size]
     """
-    k = k.squeeze(-1)
-
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        # Search negated logits so the predicate is monotonic increasing.
-        neg_threshold = (-threshold).unsqueeze(-1)
-        count_gt = torch.sum((logits > neg_threshold).to(torch.int32), dim=-1)
-        return count_gt >= k
-
-    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    cutoff = cutoff.unsqueeze(-1)
-    replace_tensor = torch.full_like(logits, replace_val)
-    return torch.where(logits >= cutoff, logits, replace_tensor)
+    k_s = k.squeeze(-1).to(torch.int32)
+    keys, total_bits = monotonic_int_keys(logits)
+    # Exclude -inf and NaN while keeping finite values and +inf.
+    valid = logits > float("-inf")
+    min_key = torch.tensor(
+        torch.iinfo(keys.dtype).min, dtype=keys.dtype, device=keys.device
+    )
+    keys_valid = torch.where(valid, keys, min_key)
+    theta = _4way_count_search(keys_valid, k_s, total_bits).unsqueeze(-1)
+    replace_tensor = torch.full(
+        (), replace_val, dtype=logits.dtype, device=logits.device
+    )
+    return torch.where(valid & (keys_valid >= theta), logits, replace_tensor)
 
 
 def topp_mask(
@@ -210,15 +208,10 @@ def topp_mask(
     probability mass is >= p. Values in this set are left as they are. All other
     values are set with `replace_val`.
 
-    Sharding considerations: this function does 33 reductions over the
-    vocab_size axis of the input array. To avoid excessive latency from these
-    reductions, you should ensure that the vocab_size axis is unsharded on input
-    to this function. Prefer to shard the batch axes instead.
-
-    Scratchpad memory considerations: this function is most efficient if the
-    entire input array can fit in a fast memory tier. To help ensure this, you
-    may wish to split the batch axes into microbatches and the microbatches in a
-    sequential loop.
+    Sharding considerations: this function does softmax plus 7 (bfloat16) or
+    15 (float32) quaternary rounds (3 reductions per round) over the
+    vocab_size axis. Ensure that the vocab_size axis is unsharded on input to
+    this function.
 
     Args:
       logits: Logits before masking. [batch..., vocab_size]
@@ -228,21 +221,12 @@ def topp_mask(
     Returns:
       masked version of logits. [batch..., vocab_size]
     """
-    p = p.squeeze(-1)
+    p_s = p.squeeze(-1)
     probs = torch.softmax(logits, dim=-1)
-    zero_val = torch.zeros_like(probs)
-    replace_tensor = torch.full_like(logits, replace_val)
-
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
-        probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
-            dim=-1,
-        )
-        return probability_mass < p
-
-    threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    threshold = threshold.unsqueeze(-1)
+    threshold = _4way_prob_search(probs, p_s).unsqueeze(-1)
+    replace_tensor = torch.full(
+        (), replace_val, dtype=logits.dtype, device=logits.device
+    )
     return torch.where(probs >= threshold, logits, replace_tensor)
 
 

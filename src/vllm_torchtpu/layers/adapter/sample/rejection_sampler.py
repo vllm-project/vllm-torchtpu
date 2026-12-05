@@ -150,8 +150,8 @@ class RejectionSampler:
             target_logits on the greedy path (TPU_GREEDY_TOP_TOKENS).
           apply_topk_topp: False skips `apply_top_k_top_p` on the non-greedy
             path. The caller passes False only when no request sets top-k or
-            top-p, where the two 32-step bisections over the vocabulary are
-            the identity (7.5 ms per 512 rows on Flash). A separate graph.
+            top-p, where the two vocabulary quaternary searches (8+7 rounds for
+            bf16, 16+15 for fp32) are the identity. A separate graph.
           draft_probs: float32 distribution each draft token was sampled
             from (probabilistic drafting), shaped like target_logits. None
             treats the draft as one-hot (greedy drafting). Used by the
@@ -336,6 +336,101 @@ def _greedy_rejection_sample_from_argmax(
     )
 
 
+def collapse_and_scatter_accepted_drafts(
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    accepted: torch.Tensor,
+    max_draft_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scatters strictly-accepted drafts and finds each request's active tail slot.
+
+    Returns ``(selected_tokens, should_get_bonus, first_rej_row, accepted_count)``
+    where ``selected_tokens`` has shape ``[B + 1, max_draft_tokens + 1]`` with
+    accepted drafts written and row ``B`` used as a padding sink.
+    """
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = num_draft_tokens.device
+    large_value = max(total_tokens, max_draft_tokens) + 1
+
+    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+    match_mask = segment_ids.unsqueeze(0) == batch_indices
+    grp_i32 = group_indices.to(torch.int32)
+    draft_limits = num_draft_tokens.to(torch.int32).unsqueeze(1)
+    # Only declared non-negative draft slots may participate in rejection sampling.
+    valid_slot_mask = torch.any(
+        match_mask
+        & (grp_i32.unsqueeze(0) >= 0)
+        & (grp_i32.unsqueeze(0) < draft_limits),
+        dim=0,
+    )
+
+    if total_tokens > 0:
+        large_t = torch.tensor(large_value, dtype=torch.int32, device=device)
+        mismatch_indices = torch.where(valid_slot_mask & ~accepted, grp_i32, large_t)
+        masked_mismatch = torch.where(
+            match_mask, mismatch_indices.unsqueeze(0), large_t
+        )
+        first_mismatch = torch.min(masked_mismatch, dim=1).values
+
+        pos_range = torch.arange(total_tokens, dtype=torch.int32, device=device)
+        is_first_rej = (
+            match_mask
+            & valid_slot_mask.unsqueeze(0)
+            & (grp_i32.unsqueeze(0) == first_mismatch.unsqueeze(1))
+        )
+        zero_i32 = torch.zeros((), dtype=torch.int32, device=device)
+        first_rej_row = torch.where(
+            is_first_rej, pos_range.unsqueeze(0), zero_i32
+        ).amax(dim=1)
+    else:
+        first_mismatch = torch.full(
+            (batch_size,), large_value, dtype=torch.int32, device=device
+        )
+        first_rej_row = torch.zeros(batch_size, dtype=torch.int32, device=device)
+
+    all_accepted = first_mismatch == large_value
+    should_get_bonus = all_accepted | (num_draft_tokens == 0)
+    accepted_count = torch.where(
+        all_accepted, num_draft_tokens.to(torch.int32), first_mismatch
+    ).to(torch.int64)
+
+    # Route padding positions to an extra sink row for a safe scatter.
+    selected_tokens = torch.full(
+        (batch_size + 1, max_draft_tokens + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+    if total_tokens > 0:
+        safe_seg = segment_ids.clamp(min=0, max=max(batch_size - 1, 0))
+        before_mismatch = valid_slot_mask & (grp_i32 < first_mismatch[safe_seg])
+        # Uniform int64 scatter indices avoid stablehlo.concatenate type errors.
+        seg64 = segment_ids.to(torch.int64)
+        grp64 = grp_i32.to(torch.int64)
+        scatter_seg = torch.where(
+            before_mismatch, seg64, torch.full_like(seg64, batch_size)
+        )
+        scatter_grp = torch.where(before_mismatch, grp64, torch.zeros_like(grp64))
+        selected_tokens[scatter_seg, scatter_grp] = draft_token_ids.to(torch.int32)
+
+    return selected_tokens, should_get_bonus, first_rej_row, accepted_count
+
+
+def finalize_spec_tokens(
+    selected_tokens: torch.Tensor,
+    accepted_count: torch.Tensor,
+    tail_tokens: torch.Tensor,
+    batch_size: int,
+) -> torch.Tensor:
+    """Writes each request's recovery or bonus token and drops the sink row."""
+    batch_range = torch.arange(batch_size, dtype=torch.int64, device=tail_tokens.device)
+    selected_tokens[batch_range, accepted_count] = tail_tokens.to(torch.int32)
+    return selected_tokens[:batch_size]
+
+
 def _greedy_rejection_sample(
     draft_token_ids: torch.Tensor,
     target_logits_argmax: torch.Tensor,
@@ -353,21 +448,6 @@ def _greedy_rejection_sample(
     device = draft_token_ids.device
 
     draft_token_ids = draft_token_ids.to(torch.int32)
-
-    # Find the first mismatch index per segment using matrix masking.
-    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-    match_mask = segment_ids.unsqueeze(0) == batch_indices
-    # Only declared draft slots may participate in rejection sampling.
-    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
-    valid_slot_mask = torch.any(
-        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
-    )
-
-    # Large value for positions with no mismatches
-    # Create an array where mismatched positions hold their `group_index`
-    # and matched positions hold a large value.
-    large_value = total_tokens
-
     if total_tokens > 0:
         if synthetic_mode:
             if accept_u is None or synthetic_conditional_rates is None:
@@ -382,96 +462,29 @@ def _greedy_rejection_sample(
         else:
             # A -1 (grammar-invalidated) draft never equals an argmax token.
             accepted = draft_token_ids == target_logits_argmax
-        mismatch_indices = torch.where(
-            valid_slot_mask & ~accepted,
-            group_indices,
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-
-        masked_mismatch_indices = torch.where(
-            match_mask,
-            mismatch_indices.unsqueeze(0),
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-        first_mismatch_idx_per_segment = torch.min(
-            masked_mismatch_indices, dim=1
-        ).values
     else:
-        first_mismatch_idx_per_segment = torch.full(
-            (batch_size,), large_value, dtype=torch.int32, device=device
-        )
+        accepted = torch.zeros((0,), dtype=torch.bool, device=device)
 
-    # Step 3: Broadcast Mismatch Info and Generate Main Token Output
-    if total_tokens > 0:
-        # Clamp padding segment sentinels for a safe gather.
-        safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_mismatch_idx_broadcast = first_mismatch_idx_per_segment[safe_segment_ids]
-
-        before_mismatch = valid_slot_mask & (
-            group_indices < first_mismatch_idx_broadcast
-        )
-        at_mismatch = valid_slot_mask & (group_indices == first_mismatch_idx_broadcast)
-        main_tokens = torch.where(
-            before_mismatch,
+    selected_tokens, should_get_bonus, first_rej_row, accepted_count = (
+        collapse_and_scatter_accepted_drafts(
             draft_token_ids,
-            torch.where(
-                at_mismatch,
-                target_logits_argmax,
-                torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
-            ),
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            accepted,
+            max_draft_tokens,
         )
-    else:
-        main_tokens = torch.tensor([], dtype=torch.int32, device=device)
-
-    # Step 4: Handle Bonus Tokens
-    all_accepted = first_mismatch_idx_per_segment == large_value
-    no_draft_tokens = num_draft_tokens == 0
-    should_get_bonus = all_accepted | no_draft_tokens
-
-    # Step 5: Arrange into a [batch_size, max_draft_tokens + 1] matrix
-    # Route padding positions to an extra sink row for a safe scatter.
-    selected_tokens = torch.full(
-        (batch_size + 1, max_draft_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.int32,
-        device=device,
     )
-
-    # Ensure all indices are uniformly int64 to prevent stablehlo.concatenate
-    # type errors
-    segment_ids = segment_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
-    scatter_segment_ids = torch.where(
-        valid_slot_mask,
-        segment_ids,
-        torch.full_like(segment_ids, batch_size),
+    bonus_i32 = bonus_token_ids.to(torch.int32)
+    rej_tokens = (
+        torch.index_select(target_logits_argmax, 0, first_rej_row)
+        if total_tokens > 0
+        else bonus_i32
     )
-    scatter_group_indices = torch.where(
-        valid_slot_mask, group_indices, torch.zeros_like(group_indices)
+    tail_tokens = torch.where(should_get_bonus, bonus_i32, rej_tokens)
+    return finalize_spec_tokens(
+        selected_tokens, accepted_count, tail_tokens, batch_size
     )
-
-    # Place main tokens at their exact per-request positions
-    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
-
-    # Place bonus tokens immediately after the accepted draft sequence
-    # ONLY if all tokens were accepted or there were no draft tokens.
-    # If a mismatch occurred at k, the request's selected_tokens[k] already
-    # contains target_logits_argmax[k].
-    accepted_count = torch.where(
-        first_mismatch_idx_per_segment == large_value,
-        num_draft_tokens,
-        first_mismatch_idx_per_segment,
-    ).to(torch.int64)
-
-    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
-    bonus_token_at_accepted_count = torch.where(
-        should_get_bonus,
-        bonus_token_ids.to(torch.int32),
-        selected_tokens[batch_range, accepted_count],
-    )
-    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
-
-    return selected_tokens[:batch_size]
 
 
 @helper_compile("random_rejection_sample_with_segment")
@@ -600,97 +613,23 @@ def _random_rejection_sample_with_segment(
         recovered_token_ids,
     )
 
-    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-    match_mask = segment_ids.unsqueeze(0) == batch_indices
-    # Only declared draft slots may participate in rejection sampling.
-    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
-    valid_slot_mask = torch.any(
-        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
-    )
-    large_value = total_tokens
-
-    if total_tokens > 0:
-        rejection_indices = torch.where(
-            valid_slot_mask & ~accepted,
-            group_indices,
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-        masked_rejection_indices = torch.where(
-            match_mask,
-            rejection_indices.unsqueeze(0),
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-        first_rejection_idx_per_segment = torch.min(
-            masked_rejection_indices, dim=1
-        ).values
-    else:
-        first_rejection_idx_per_segment = torch.full(
-            (batch_size,),
-            large_value,
-            dtype=torch.int32,
-            device=device,
-        )
-
-    if total_tokens > 0:
-        # Clamp padding segment sentinels for a safe gather.
-        safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
-            safe_segment_ids
-        ]
-        before_rejection = valid_slot_mask & (
-            group_indices < first_rejection_idx_broadcast
-        )
-        at_rejection = valid_slot_mask & (
-            group_indices == first_rejection_idx_broadcast
-        )
-        main_tokens = torch.where(
-            before_rejection,
+    selected_tokens, should_get_bonus, first_rej_row, accepted_count = (
+        collapse_and_scatter_accepted_drafts(
             draft_token_ids.to(torch.int32),
-            torch.where(
-                at_rejection,
-                recovered_token_ids,
-                torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
-            ),
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            accepted,
+            max_draft_tokens,
         )
-    else:
-        main_tokens = torch.tensor([], dtype=torch.int32, device=device)
-
-    all_accepted = first_rejection_idx_per_segment == large_value
-    no_draft_tokens = num_draft_tokens == 0
-    should_get_bonus = all_accepted | no_draft_tokens
-
-    # Route padding positions to an extra sink row for a safe scatter.
-    selected_tokens = torch.full(
-        (batch_size + 1, max_draft_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.int32,
-        device=device,
     )
-
-    segment_ids = segment_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
-    scatter_segment_ids = torch.where(
-        valid_slot_mask,
-        segment_ids,
-        torch.full_like(segment_ids, batch_size),
+    bonus_i32 = bonus_token_ids.to(torch.int32)
+    rej_tokens = (
+        torch.index_select(recovered_token_ids, 0, first_rej_row)
+        if total_tokens > 0
+        else bonus_i32
     )
-    scatter_group_indices = torch.where(
-        valid_slot_mask, group_indices, torch.zeros_like(group_indices)
+    tail_tokens = torch.where(should_get_bonus, bonus_i32, rej_tokens)
+    return finalize_spec_tokens(
+        selected_tokens, accepted_count, tail_tokens, batch_size
     )
-    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
-
-    accepted_count = torch.where(
-        all_accepted,
-        num_draft_tokens,
-        first_rejection_idx_per_segment,
-    ).to(torch.int64)
-
-    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
-    bonus_token_at_accepted_count = torch.where(
-        should_get_bonus,
-        bonus_token_ids.to(torch.int32),
-        selected_tokens[batch_range, accepted_count],
-    )
-    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
-
-    return selected_tokens[:batch_size]
