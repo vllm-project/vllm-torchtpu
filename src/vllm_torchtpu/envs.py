@@ -327,6 +327,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FANIN_LATE: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
     VLLM_TPU_NEWREQ_BLKARR: bool = False
+    VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
     VLLM_TPU_PAM_INCR: bool = False
     VLLM_TPU_GC_WORKER: int = 0
     VLLM_TPU_GC_WORKER_LOG: bool = False
@@ -2106,6 +2107,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
     # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
     "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
+    # Skip the unread sampling-metadata rebuild in the TPU runner's
+    # InputBatch.refresh_metadata (runner/newreq_refresh.py).
+    "VLLM_TPU_NEWREQ_REFRESH_SKIP": env_bool(
+        "VLLM_TPU_NEWREQ_REFRESH_SKIP", default=False
+    ),
     # Row-incremental target-walk block-table packing into two dedicated host
     # buffers.
     "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
