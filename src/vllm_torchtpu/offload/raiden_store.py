@@ -60,16 +60,17 @@ Key components and mechanisms:
   reserves no capacity, keeps no host copy, and leaves no directory entry, so
   the same key is fetched again on every miss until a local store admits it.
 
-- Storage tier (optional): with a storage path configured, every save also
-  writes the block to a POSIX directory behind the host DRAM pool, one file per
-  TP and PCP rank, and the save completes only once the files are written. Raiden
+- Storage tier (optional): with a storage path or backend type configured, every
+  save also writes the block to a storage backend (POSIX directory or
+  out-of-tree plugin) behind the host DRAM pool, one shard per TP and PCP rank,
+  and the save completes only once the shards are written. Raiden
   reports a block found only in storage as `SHARED_STORAGE`, whether or not the
   global registry is enabled. The connector reads those back like a peer's
   block: `read_remote` straight into HBM, no pin, no reserved capacity. Raiden
   also publishes a landed block into host DRAM, unpinned, so the next lookup
   finds it locally. A job's peer and storage blocks share one `read_remote`
-  call. Nothing deletes the files; the directory grows until an operator
-  prunes it.
+  call. For the `"posix"` backend, nothing deletes the files, so the directory
+  grows until an operator prunes it; other backends manage their own retention.
 
 See `raiden_connector.py` for connector wiring, device fencing, and echo channels.
 """
@@ -2348,8 +2349,10 @@ _STORAGE_SKIP_PARALLELISM_CHECK_KEY = (
     "experimental_raiden_storage_skip_parallelism_check"
 )
 
-# The only storage backend type raiden accepts today.
+# Default storage backend type when only raiden_storage_path is set.
 _POSIX_STORAGE_TYPE = "posix"
+# Pass-through property pointing to the shared library for out-of-tree plugins.
+_STORAGE_PLUGIN_PATH_PROPERTY = "dynamically_loaded_backend_path"
 
 # Backend properties the connector sets itself, mapped to where each comes
 # from. The pass-through properties may not set them, so each has one source.
@@ -2370,18 +2373,20 @@ _MANAGED_STORAGE_PROPERTIES = {
 class RaidenStorageConfig:
     """Resolved settings for the storage tier behind the host DRAM pool.
 
-    Each rank writes its shard of a block to
+    For the `"posix"` backend, each rank writes its shard of a block to
     `<root_dir>/<model_name>/<topology_dir>/...`, where `<topology_dir>` joins
     `pp<P>_r<p>`, `pcp<C>_r<c>`, and `tp<T>_r<t>` for the declared axes from
     `StorageRankCoords` (always `tp`, plus `pcp` and `pp` when greater than 1).
     Raiden replaces characters outside `[A-Za-z0-9._-]` in `model_name` with `_`.
+    Non-POSIX backends (including out-of-tree plugins) may omit `root_dir` and
+    receive backend-specific configuration through `properties`.
     """
 
     storage_type: str
-    root_dir: str
+    root_dir: str | None
     model_name: str
     # Reported to raiden as the tier's capacity; 0 leaves it unset. Raiden
-    # does not enforce it, and nothing deletes files from root_dir.
+    # does not enforce it; for `"posix"`, nothing deletes files from root_dir.
     capacity_bytes: int = 0
     # Further backend properties as (key, value) pairs sorted by key, passed
     # to the store and every worker unread, so a new backend tunable needs no
@@ -2505,11 +2510,24 @@ def resolve_storage_config(
 ) -> RaidenStorageConfig | None:
     """Read and check the storage-tier settings. None means the tier is off.
 
-    The tier is on when a storage path is set, through `raiden_storage_path`
-    in kv_connector_extra_config or RAIDEN_STORAGE_PATH; the other settings
-    are read only then. Every check raises ValueError, so a bad setting stops
-    engine startup: raiden itself would only log it, and every save would
-    fail.
+    The tier is on when `raiden_storage_path` (RAIDEN_STORAGE_PATH) is set, or
+    when `raiden_storage_type` is set in `kv_connector_extra_config`; the other
+    settings are read only then. `RAIDEN_STORAGE_TYPE` alone does not turn the
+    tier on without a path, so engines exporting `RAIDEN_STORAGE_TYPE=posix`
+    for DRAM-only runs stay unaffected. When only a path is set, the type
+    defaults to `"posix"`.
+
+    Connector-side checks raise ValueError so bad settings stop engine startup
+    before workers spawn: in `tpu-sync`, `PosixKVBackend` ignores directory
+    creation errors (so saves would fail later), while unknown backend types or
+    bad plugin configs stop worker initialization with a fatal error.
+
+    For `"posix"`, `raiden_storage_path` must be an absolute writable directory
+    (created if missing). Non-POSIX backends (dynamically loaded out-of-tree
+    plugins) do not require a local directory, but must provide an absolute,
+    existing `dynamically_loaded_backend_path` in `raiden_storage_properties`;
+    Raiden validates the plugin ABI and pass-through properties when building
+    the backend.
 
     Pipeline parallelism is refused by default until end-to-end validation
     completes. For testing only,
@@ -2517,26 +2535,27 @@ def resolve_storage_config(
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK turns that refusal
     into a warning.
     """
-    root_dir = _storage_setting(
+    raw_root_dir = _storage_setting(
         extra_config, _STORAGE_PATH_KEY, envs.RAIDEN_STORAGE_PATH
     )
-    if not root_dir:
+    extra_storage_type = _storage_setting(extra_config, _STORAGE_TYPE_KEY, "")
+    if not raw_root_dir and not extra_storage_type:
         return None
-    storage_type = (
-        _storage_setting(extra_config, _STORAGE_TYPE_KEY, envs.RAIDEN_STORAGE_TYPE)
-        or _POSIX_STORAGE_TYPE
-    ).lower()
-    if storage_type != _POSIX_STORAGE_TYPE:
-        raise ValueError(
-            f"TPURaidenOffloadingConnector: storage type {storage_type!r} "
-            f"({_STORAGE_TYPE_KEY} / RAIDEN_STORAGE_TYPE) is not supported; the "
-            f"only type is {_POSIX_STORAGE_TYPE!r}"
-        )
-    if not os.path.isabs(root_dir):
-        raise ValueError(
-            f"TPURaidenOffloadingConnector: storage path {root_dir!r} "
-            f"({_STORAGE_PATH_KEY} / RAIDEN_STORAGE_PATH) must be absolute"
-        )
+    raw_storage_type = extra_storage_type or envs.RAIDEN_STORAGE_TYPE
+    storage_type = (raw_storage_type or _POSIX_STORAGE_TYPE).lower()
+    is_posix = storage_type == _POSIX_STORAGE_TYPE
+    if is_posix:
+        if not raw_root_dir:
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: storage type "
+                f"{_POSIX_STORAGE_TYPE!r} requires a storage path "
+                f"({_STORAGE_PATH_KEY} / RAIDEN_STORAGE_PATH)"
+            )
+        if not os.path.isabs(raw_root_dir):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: storage path {raw_root_dir!r} "
+                f"({_STORAGE_PATH_KEY} / RAIDEN_STORAGE_PATH) must be absolute"
+            )
     skip_parallelism_check = _parse_storage_flag(
         extra_config.get(_STORAGE_SKIP_PARALLELISM_CHECK_KEY),
         default=envs.EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK,
@@ -2579,8 +2598,32 @@ def resolve_storage_config(
             extra_config.get(_STORAGE_PROPERTIES_KEY), _STORAGE_PROPERTIES_KEY
         )
     )
-    root_dir = os.path.normpath(root_dir)
-    _ensure_writable_dir(root_dir)
+    root_dir: str | None
+    if is_posix:
+        root_dir = os.path.normpath(raw_root_dir)
+        _ensure_writable_dir(root_dir)
+    else:
+        plugin_path = properties.get(_STORAGE_PLUGIN_PATH_PROPERTY, "")
+        if not plugin_path:
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: non-POSIX storage type "
+                f"{storage_type!r} requires "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY!r} in "
+                f"{_STORAGE_PROPERTIES_KEY} / RAIDEN_STORAGE_PROPERTIES"
+            )
+        if not os.path.isabs(plugin_path):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY} {plugin_path!r} must be "
+                "absolute"
+            )
+        if not os.path.isfile(plugin_path):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY} {plugin_path!r} does not "
+                "exist or is not a file"
+            )
+        root_dir = raw_root_dir or None
     return RaidenStorageConfig(
         storage_type=storage_type,
         root_dir=root_dir,
@@ -2677,13 +2720,19 @@ def _new_storage_backend_config(impl: Any, storage: RaidenStorageConfig) -> Any:
         raise RuntimeError(
             "TPURaidenOffloadingConnector: the installed tpu_sync has no "
             "BackendConfig, so it cannot configure the storage tier; upgrade "
-            "tpu-sync-torch or unset the storage path"
+            "tpu-sync-torch or unset raiden_storage_path and "
+            "raiden_storage_type"
         )
     cfg = backend_config_cls()
     cfg.type = storage.storage_type
     for key, value in storage.properties:
         cfg.set_property(key, value)
-    cfg.set_property("root_dir", storage.root_dir)
+        if key == _STORAGE_PLUGIN_PATH_PROPERTY and hasattr(
+            cfg, _STORAGE_PLUGIN_PATH_PROPERTY
+        ):
+            cfg.dynamically_loaded_backend_path = value
+    if storage.root_dir is not None:
+        cfg.set_property("root_dir", storage.root_dir)
     cfg.set_property("model_name", storage.model_name)
     if storage.capacity_bytes:
         cfg.set_property("capacity_bytes", str(storage.capacity_bytes))
@@ -2978,12 +3027,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                         _torch_impl(), storage, store_coords
                     )
                 )
+                location = f" under {storage.root_dir}" if storage.root_dir else ""
                 logger.info(
-                    "TPURaidenOffloadingConnector: storage tier on: %s under %s "
-                    "(model dir %r, %d shards per block (TP %d x PCP %d x PP %d), "
+                    "TPURaidenOffloadingConnector: storage tier on: %s%s "
+                    "(model %r, %d shards per block (TP %d x PCP %d x PP %d), "
                     "capacity %s, properties %s)",
                     storage.storage_type,
-                    storage.root_dir,
+                    location,
                     storage.model_name,
                     store_coords.storage_size,
                     self.tp_size,
@@ -3046,15 +3096,21 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                         _torch_impl(), self.storage_config, coords
                     )
                 )
+                location = (
+                    f" under {self.storage_config.root_dir}"
+                    if self.storage_config.root_dir
+                    else ""
+                )
                 logger.info(
                     "TPURaidenOffloadingConnector: worker %d of %d writes its "
-                    "storage shard (TP rank %d, PCP rank %d, PP rank %d) under %s",
+                    "storage shard via %s%s (TP rank %d, PCP rank %d, PP rank %d)",
                     rank,
                     coords.storage_size,
+                    self.storage_config.storage_type,
+                    location,
                     coords.tp_rank,
                     coords.pcp_rank,
                     coords.pp_rank,
-                    self.storage_config.root_dir,
                 )
             self._worker = RaidenStoreOffloadingWorker(
                 kv_caches,

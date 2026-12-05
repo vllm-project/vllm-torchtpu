@@ -3811,6 +3811,7 @@ class _FakeBackendConfig:
 
     def __init__(self):
         self.type = ""
+        self.dynamically_loaded_backend_path = ""
         self.parallelism = _FakeParallelismConfig()
         self.properties: dict[str, str] = {}
 
@@ -4042,11 +4043,10 @@ class TestStorageConfig(unittest.TestCase):
             extra_config or {}, model_name="org/model", pp_size=pp_size
         )
 
-    def test_off_without_a_path(self):
+    def test_off_without_path_or_type(self):
         # Nothing else is read or checked while the tier is off, so DRAM-only
         # deployments, pipeline parallel ones included, are unaffected.
         os.environ.update(
-            RAIDEN_STORAGE_TYPE="s3",
             RAIDEN_STORAGE_CAPACITY_GB="x",
             RAIDEN_STORAGE_PROPERTIES="tp_size=2",
             EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK="maybe",
@@ -4170,7 +4170,6 @@ class TestStorageConfig(unittest.TestCase):
     def test_rejects_bad_settings(self):
         properties = "raiden_storage_properties"
         cases = {
-            "unsupported type": ({"raiden_storage_type": "s3"}, {}, "not supported"),
             "relative path": ({"raiden_storage_path": "kv"}, {}, "absolute"),
             "pipeline parallel": ({}, {"pp_size": 2}, "pp_size=2"),
             "skip flag not a boolean": (
@@ -4293,6 +4292,148 @@ class TestStorageConfig(unittest.TestCase):
         ):
             self._resolve({"raiden_storage_path": self.root})
 
+    def _make_plugin_file(self, name: str = "libcustom.so") -> str:
+        path = os.path.join(self.root, name)
+        with open(path, "wb"):
+            pass
+        return path
+
+    def test_posix_type_requires_storage_path(self):
+        with self.assertRaisesRegex(ValueError, "requires a storage path"):
+            self._resolve({"raiden_storage_type": "posix"})
+        # Env RAIDEN_STORAGE_TYPE alone keeps the tier off so DRAM-only engines
+        # exporting RAIDEN_STORAGE_TYPE=posix stay unaffected.
+        os.environ["RAIDEN_STORAGE_TYPE"] = "POSIX"
+        self.assertIsNone(self._resolve())
+
+    def test_env_storage_type_alone_keeps_tier_off(self):
+        os.environ["RAIDEN_STORAGE_TYPE"] = "custom_plugin"
+        self.assertIsNone(self._resolve())
+
+    def test_non_posix_type_turns_tier_on_without_path(self):
+        plugin_so = self._make_plugin_file()
+        cfg = self._resolve(
+            {
+                "raiden_storage_type": "Custom_Plugin",
+                "raiden_storage_properties": {
+                    "dynamically_loaded_backend_path": plugin_so,
+                    "endpoint": "/var/run/store.sock",
+                },
+            }
+        )
+        self.assertEqual(
+            cfg,
+            _storage_config(
+                storage_type="custom_plugin",
+                root_dir=None,
+                capacity_bytes=0,
+                properties=(
+                    ("dynamically_loaded_backend_path", plugin_so),
+                    ("endpoint", "/var/run/store.sock"),
+                ),
+            ),
+        )
+
+    def test_non_posix_env_with_path_turns_tier_on(self):
+        plugin_so = self._make_plugin_file()
+        os.environ.update(
+            RAIDEN_STORAGE_PATH="gs://kv-cache-bucket/prefix",
+            RAIDEN_STORAGE_TYPE="Custom_Plugin",
+            RAIDEN_STORAGE_PROPERTIES=f"dynamically_loaded_backend_path={plugin_so}",
+        )
+        cfg = self._resolve()
+        self.assertEqual(
+            cfg,
+            _storage_config(
+                storage_type="custom_plugin",
+                root_dir="gs://kv-cache-bucket/prefix",
+                capacity_bytes=0,
+                properties=(("dynamically_loaded_backend_path", plugin_so),),
+            ),
+        )
+
+    def test_non_posix_preserves_optional_path_without_creating_dir(self):
+        plugin_so = self._make_plugin_file()
+        props = {"dynamically_loaded_backend_path": plugin_so}
+        missing = os.path.join(self.root, "nonexistent", "store.sock")
+        cfg = self._resolve(
+            {
+                "raiden_storage_type": "custom_plugin",
+                "raiden_storage_path": missing,
+                "raiden_storage_properties": props,
+            }
+        )
+        self.assertEqual(cfg.storage_type, "custom_plugin")
+        self.assertEqual(cfg.root_dir, missing)
+        self.assertFalse(os.path.exists(os.path.dirname(missing)))
+
+        uri = "gs://kv-cache-bucket/prefix"
+        uri_cfg = self._resolve(
+            {
+                "raiden_storage_type": "object_store",
+                "raiden_storage_path": uri,
+                "raiden_storage_properties": props,
+            }
+        )
+        self.assertEqual(uri_cfg.root_dir, uri)
+
+    def test_non_posix_requires_existing_absolute_plugin_path(self):
+        with self.assertRaisesRegex(ValueError, "dynamically_loaded_backend_path"):
+            self._resolve({"raiden_storage_type": "posx"})
+        with self.assertRaisesRegex(ValueError, "must be absolute"):
+            self._resolve(
+                {
+                    "raiden_storage_type": "custom_plugin",
+                    "raiden_storage_properties": {
+                        "dynamically_loaded_backend_path": "plugins/libcustom.so"
+                    },
+                }
+            )
+        missing_so = os.path.join(self.root, "missing.so")
+        with self.assertRaisesRegex(ValueError, "does not exist or is not a file"):
+            self._resolve(
+                {
+                    "raiden_storage_type": "custom_plugin",
+                    "raiden_storage_properties": {
+                        "dynamically_loaded_backend_path": missing_so
+                    },
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "does not exist or is not a file"):
+            self._resolve(
+                {
+                    "raiden_storage_type": "custom_plugin",
+                    "raiden_storage_properties": {
+                        "dynamically_loaded_backend_path": self.root
+                    },
+                }
+            )
+
+    def test_non_posix_enforces_shared_guards(self):
+        plugin_so = self._make_plugin_file()
+        extra = {
+            "raiden_storage_type": "custom_plugin",
+            "raiden_storage_properties": {"dynamically_loaded_backend_path": plugin_so},
+        }
+        with self.assertRaisesRegex(ValueError, "pp_size=2"):
+            self._resolve(extra, pp_size=2)
+        with self.assertRaisesRegex(
+            ValueError,
+            "'root_dir' is set by the connector, from raiden_storage_path",
+        ):
+            self._resolve(
+                {
+                    "raiden_storage_type": "custom_plugin",
+                    "raiden_storage_properties": {
+                        "dynamically_loaded_backend_path": plugin_so,
+                        "root_dir": "/x",
+                    },
+                }
+            )
+        del os.environ["PYTHONHASHSEED"]
+        with self.assertRaisesRegex(ValueError, "PYTHONHASHSEED"):
+            self._resolve(extra)
+
 
 class TestStorageBackendConfigs(unittest.TestCase):
     """What the store and each worker are told about the storage tier."""
@@ -4382,6 +4523,53 @@ class TestStorageBackendConfigs(unittest.TestCase):
             rs.StorageRankCoords(0, 1),
         )
         self.assertNotIn("capacity_bytes", cfg.properties)
+
+    def test_non_posix_backend_omits_root_dir_when_unset(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        storage = _storage_config(
+            storage_type="custom_plugin",
+            root_dir=None,
+            capacity_bytes=0,
+            properties=(
+                ("dynamically_loaded_backend_path", "/opt/plugins/libcustom.so"),
+                ("endpoint", "/var/run/store.sock"),
+            ),
+        )
+        store_cfg = rs.build_store_storage_backend_config(
+            FAKE_STORAGE_IMPL, storage, rs.StorageRankCoords(0, 2)
+        )
+        worker_cfg = rs.build_worker_storage_backend_config(
+            FAKE_STORAGE_IMPL, storage, rs.StorageRankCoords(1, 2)
+        )
+        for cfg in (store_cfg, worker_cfg):
+            self.assertEqual(cfg.type, "custom_plugin")
+            self.assertEqual(
+                cfg.dynamically_loaded_backend_path, "/opt/plugins/libcustom.so"
+            )
+            self.assertEqual(
+                cfg.properties,
+                {
+                    "dynamically_loaded_backend_path": "/opt/plugins/libcustom.so",
+                    "endpoint": "/var/run/store.sock",
+                    "model_name": "org/model",
+                },
+            )
+            self.assertNotIn("root_dir", cfg.properties)
+
+    def test_non_posix_backend_forwards_optional_root_dir(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        storage = _storage_config(
+            storage_type="object_store",
+            root_dir="gs://kv-cache-bucket/prefix",
+            capacity_bytes=0,
+        )
+        cfg = rs.build_worker_storage_backend_config(
+            FAKE_STORAGE_IMPL, storage, rs.StorageRankCoords(0, 1)
+        )
+        self.assertEqual(cfg.type, "object_store")
+        self.assertEqual(cfg.properties["root_dir"], "gs://kv-cache-bucket/prefix")
 
     def test_tpu_sync_without_backend_config_fails(self):
         from vllm_torchtpu.offload import raiden_store as rs
@@ -4615,6 +4803,48 @@ class TestStorageSpec(unittest.TestCase):
             (worker_cfg.parallelism.tp_rank, worker_cfg.parallelism.tp_size), (2, 4)
         )
         self.assertEqual(worker_cfg.properties["direct_io"], "true")
+
+    def test_non_posix_plugin_configures_store_and_worker(self):
+        plugin_so = os.path.join(self.root, "libcustom.so")
+        with open(plugin_so, "wb"):
+            pass
+        spec = _build_spec(
+            {
+                "raiden_storage_type": "custom_plugin",
+                "raiden_storage_properties": {
+                    "dynamically_loaded_backend_path": plugin_so,
+                    "endpoint": "/var/run/store.sock",
+                },
+            }
+        )
+        self.assertEqual(
+            spec.storage_config,
+            _storage_config(
+                storage_type="custom_plugin",
+                root_dir=None,
+                capacity_bytes=0,
+                properties=(
+                    ("dynamically_loaded_backend_path", plugin_so),
+                    ("endpoint", "/var/run/store.sock"),
+                ),
+            ),
+        )
+        manager_kwargs, worker_kwargs = self._get_manager_and_worker(spec)
+        (store_cfg,) = manager_kwargs["secondary_backend_configs"]
+        (worker_cfg,) = worker_kwargs["backend_configs"]
+        for cfg in (store_cfg, worker_cfg):
+            self.assertEqual(cfg.type, "custom_plugin")
+            self.assertEqual(cfg.dynamically_loaded_backend_path, plugin_so)
+            self.assertNotIn("root_dir", cfg.properties)
+            self.assertEqual(
+                cfg.properties["dynamically_loaded_backend_path"],
+                plugin_so,
+            )
+            self.assertEqual(cfg.properties["endpoint"], "/var/run/store.sock")
+        self.assertEqual(store_cfg.parallelism.tp_size, 4)
+        self.assertEqual(
+            (worker_cfg.parallelism.tp_rank, worker_cfg.parallelism.tp_size), (2, 4)
+        )
 
     def test_pcp_without_tp_writes_one_file_per_pcp_rank(self):
         # PCP=8, TP=1, the interleaved layout: each PCP rank holds a different
