@@ -1,0 +1,3548 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for physics-only mesh/prefill-decode solver and CLI solve subcommand."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import replace as dc_replace
+from itertools import pairwise
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+import vllm_torchtpu.roofline as rf
+from tests.roofline.conftest import (
+    LOCKED_FIXTURE_FILES,
+    LockedBundle,
+    load_locked_bundle,
+    load_locked_config,
+    make_scenario,
+    override_locked_config,
+    pool_to_parallel,
+    run_cli_json,
+)
+from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+from vllm_torchtpu.roofline import (
+    FloorOptions,
+    KvFitInput,
+    ScenarioOverrides,
+    SeqKvLayout,
+    SolveOptions,
+    SpecShape,
+    StepShape,
+    cli,
+    hbm_breakdown_per_core_bytes,
+    hbm_footprint_per_core_bytes,
+    kv_bytes_per_core_parts,
+    step_floor,
+)
+from vllm_torchtpu.roofline.constants import UNIT_GIGA, UNIT_MILLIS_PER_SECOND
+from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
+from vllm_torchtpu.roofline.memory import (
+    compute_w_attn,
+    compute_w_ffn,
+    kv_capacity_and_hit_rate,
+)
+from vllm_torchtpu.roofline.solver import (
+    EXAMPLE_SCENARIOS,
+    _candidate_decode_parallels,
+    _candidate_prefill_parallels,
+    _decode_steps_per_req,
+    _eval_pp_step_serial,
+    _find_prefill_options,
+    _SolveContext,
+    is_valid_gdn_degree,
+)
+
+
+def _check_mixed_prefill_dp2(chip: rf.ChipSpec) -> None:
+    """Verify mixed prefill work scales as 1/dp per replica."""
+    dp2_geom = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "intermediate_size": 4096,
+            "vocab_size": 32768,
+        }
+    )
+    dp2_scen = make_scenario("custom", isl=4096, osl=512, concurrencies=(8,))
+    expected_dp_2x2x1 = 8
+    dp2_plan = rf.solve_serving_plan(
+        dp2_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        dp2_scen,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    assert dp2_plan.recommended is not None
+    dp8_pt = next(
+        p
+        for p in dp2_plan.candidates
+        if p.decode_pool.dp == expected_dp_2x2x1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+    )
+    # At b=1 per replica, a request never overlaps with another request's chunks.
+    assert dp8_pt.p_mixed == 0.0
+    dp2_b2_scen = make_scenario("custom", isl=4096, osl=512, concurrencies=(16,))
+    dp2_b2_plan = rf.solve_serving_plan(
+        dp2_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        dp2_b2_scen,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    dp8_b2_pt = next(
+        p
+        for p in dp2_b2_plan.candidates
+        if p.decode_pool.dp == expected_dp_2x2x1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+    )
+    # At b=2 per replica with 2 chunks and 511 decode steps: (2 * 2) / (2 + 511).
+    exp_p_mix_b2 = float(2 * 2) / (2.0 + _decode_steps_per_req(dp2_b2_scen.osl, 1.0))
+    assert dp8_b2_pt.p_mixed == pytest.approx(exp_p_mix_b2, rel=1e-5)
+
+
+def _check_cli_solve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify CLI solve produces structured JSON with ordered candidates and pools."""
+    cfg_path = tmp_path / "q35_config.json"
+    cfg_path.write_text(json.dumps(load_locked_config("qwen3_5_397b_fp8.json")))
+    payload = run_cli_json(
+        capsys,
+        [
+            "solve",
+            "--model",
+            str(cfg_path),
+            "--chip",
+            "tpu7x",
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "auto",
+            "--max-chips",
+            "8",
+            "--example-slo-tier",
+            "interactive",
+            "--sort-by",
+            "interactivity",
+            "--top-k",
+            "3",
+        ],
+    )
+    assert isinstance(payload, dict)
+    assert payload["recommended"] is not None
+    assert payload["prefill_pools"]
+    assert payload["decode_pools"]
+    assert payload["sort_by"] == "interactivity"
+
+
+def _check_pp_prefill_ttft(chip: rf.ChipSpec) -> None:
+    """Verify disagg prefill picks its own PP chunk count and ignores chunk size."""
+    pp_geom = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "intermediate_size": 4096,
+            "vocab_size": 32768,
+        }
+    )
+    plans_by_chunk = {
+        prefill_chunk: rf.solve_serving_plan(
+            pp_geom,
+            rf.Dtypes(kv=1.0),
+            chip,
+            make_scenario(
+                "custom",
+                isl=1024,
+                osl=256,
+                concurrencies=(1,),
+                prefill_chunk=prefill_chunk,
+            ),
+            SolveOptions(mode="disagg", max_chips=8),
+        )
+        for prefill_chunk in (256, 2048)
+    }
+
+    def _by_key(
+        serving_plan: rf.ServingPlan,
+    ) -> dict[tuple[object, ...], rf.PoolFloorRecord]:
+        """Index prefill pool records by structural layout key."""
+        return {
+            (
+                rec.pool.topology,
+                rec.pool.tp,
+                rec.pool.dp,
+                rec.pool.ep,
+                rec.pool.pp,
+                rec.pool.pcp,
+                rec.pool.kv_split,
+            ): rec
+            for rec in serving_plan.prefill_pools
+        }
+
+    records_256 = _by_key(plans_by_chunk[256])
+    records_2048 = _by_key(plans_by_chunk[2048])
+    pp_gt1_matched = 0
+    isl_tokens = 1024
+    for key, rec in records_2048.items():
+        assert rec.ttft_ms is not None
+        assert rec.ttft_floor_ms is not None
+        assert rec.ttft_ms >= rec.ttft_floor_ms
+        # Disagg prefill sizes its own pipeline chunks, so the mixed-mode chunk
+        # budget never changes a prefill row.
+        assert records_256[key].ttft_ms == pytest.approx(rec.ttft_ms, rel=1e-12)
+        pp = rec.pool.pp
+        dp = float(max(1, rec.pool.dp))
+        # n chunks through the pipeline give TTFT x rate = dp * (n + pp - 1) / n,
+        # which lies in [dp, dp * pp]; PP 1 runs one whole-prompt step.
+        pipeline_ratio = rec.ttft_ms / 1000.0 * rec.request_rate_per_instance
+        if pp == 1:
+            assert pipeline_ratio == pytest.approx(dp, rel=1e-9)
+            continue
+        pp_gt1_matched += 1
+        assert dp * (1.0 - 1e-9) <= pipeline_ratio <= dp * pp * (1.0 + 1e-9)
+        whole_step = step_floor(
+            pp_geom,
+            chip,
+            pool_to_parallel(rec.pool, rf.TOPOLOGIES[rec.pool.topology]),
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=isl_tokens,
+                prefix_hit_rate=0.0,
+            ),
+            FloorOptions(
+                dtypes=rf.Dtypes(kv=1.0), topology=rf.TOPOLOGIES[rec.pool.topology]
+            ),
+        )
+        # One whole-prompt chunk is among the searched counts.
+        assert rec.ttft_ms <= (
+            pp * whole_step.serial_estimate_s * 1000.0 * (1.0 + 1e-9)
+        )
+    assert pp_gt1_matched >= 1
+
+
+def test_solver_hybrid_moe_mixed_vs_disagg_and_crossover(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test mixed vs disaggregated solver behavior and MTP cycle pricing."""
+    q35_geom = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    chip = rf.CHIPS["tpu7x"]
+    scenario = EXAMPLE_SCENARIOS["chat-8k1k"]
+    mixed_plan = rf.solve_serving_plan(
+        q35_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=8),
+    )
+    disagg_plan = rf.solve_serving_plan(
+        q35_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        dc_replace(scenario, concurrencies=(1, 16)),
+        SolveOptions(mode="disagg", max_chips=8, include_pairs=True),
+    )
+    min_conc = 16
+    min_mixed_fraction = 0.10
+    mixed_c16 = [p for p in mixed_plan.frontier if p.concurrency >= min_conc]
+    assert mixed_c16
+    assert any(p.p_mixed >= min_mixed_fraction for p in mixed_c16)
+    assert disagg_plan.recommended is not None
+    assert disagg_plan.recommended.p_mixed == 0.0
+    assert disagg_plan.prefill_pools
+    assert disagg_plan.decode_pools
+
+    # coding-agent (accept_len=3.0) with 1 MTP layer prices k=3 window.
+    ca_scen = rf.build_example_scenario(
+        "coding-agent", overrides=ScenarioOverrides(concurrencies=(1,))
+    )
+    ca_plan = rf.solve_serving_plan(
+        q35_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        ca_scen,
+        SolveOptions(mode="disagg", max_chips=8, include_pairs=True),
+    )
+    assert ca_plan.recommended is not None
+    rec_d = ca_plan.recommended.decode_pool
+    h_eff = ca_plan.recommended.effective_prefix_hit_rate or 0.0
+    sf_k3 = rf.spec_cycle_floor(
+        q35_geom,
+        chip,
+        rf.Parallel(
+            tp=rec_d.tp,
+            dp=rec_d.dp,
+            pp=rec_d.pp,
+            pcp=rec_d.pcp,
+            moe="ep" if rec_d.ep > 1 else "tp_slice",
+            ep=rec_d.ep,
+            moe_dispatch=rec_d.moe_dispatch,
+            kv_split=rec_d.kv_split,
+            mesh_axes=rec_d.mesh_axes,
+        ),
+        SpecShape(
+            batch=max(1, (1 + rec_d.dp - 1) // rec_d.dp),
+            context=ca_scen.isl + ca_scen.osl // 2,
+            spec_k=3,
+            shared_prefix_tokens=round(h_eff * ca_scen.isl),
+        ),
+        FloorOptions(
+            dtypes=rf.Dtypes(kv=1.0),
+            topology=rf.TOPOLOGIES[rec_d.topology],
+        ),
+    )
+    assert ca_plan.recommended.est_tpot_ms == pytest.approx(
+        sf_k3.serial_estimate_s * 1e3 / ca_scen.accept_len, rel=1e-4
+    )
+
+    _check_mixed_prefill_dp2(chip)
+    _check_pp_prefill_ttft(chip)
+    _check_cli_solve(tmp_path, capsys)
+
+
+def test_logical_kv_capacity_and_unpruned_physics_regimes() -> None:
+    """Verify logical KV sizing, MTP weights, and unpruned DCP capacity fit."""
+    chip = rf.CHIPS["tpu7x"]
+    q35_geom = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    q35_dt = rf.Dtypes(
+        w_dense=1.0, w_expert=1.0, w_aux=2.0, kv=1.0, state=2.0, lm_head=2.0
+    )
+
+    hbm_diff_threshold = 0.80e9
+    hbm_mtp1 = rf.hbm_footprint_per_core_bytes(
+        q35_geom, q35_dt, rf.Parallel(tp=8, kv_split=1, moe="ep"), SeqKvLayout(0, 0)
+    )
+    hbm_mtp0 = rf.hbm_footprint_per_core_bytes(
+        dc_replace(q35_geom, mtp_layers=0),
+        q35_dt,
+        rf.Parallel(tp=8, kv_split=1, moe="ep"),
+        SeqKvLayout(0, 0),
+    )
+    assert (hbm_mtp1 - hbm_mtp0) > hbm_diff_threshold
+    hbm_phys = rf.hbm_footprint_per_core_bytes(
+        q35_geom,
+        q35_dt,
+        rf.Parallel(tp=8, kv_split=1, moe="ep"),
+        SeqKvLayout(1, 8192, physical_kv_layout=True),
+    )
+    hbm_log = rf.hbm_footprint_per_core_bytes(
+        q35_geom,
+        q35_dt,
+        rf.Parallel(tp=8, kv_split=1, moe="ep"),
+        SeqKvLayout(1, 8192),
+    )
+    assert (hbm_phys - hbm_log) == pytest.approx(15.0 * 8192.0 * 512.0, abs=2.0)
+
+    dsa_78l_cfg = load_locked_config("glm_5_2_fp8.json")
+    dsa_78l_geom = rf.from_hf_config(dsa_78l_cfg)
+    dsa_78l_dt = rf.Dtypes(
+        w_dense=1.0, w_expert=1.0, w_aux=2.0, kv=1.0, state=2.0, lm_head=2.0
+    )
+    tp_16 = 16
+    kv_split_16 = 16
+    expected_c48 = 48
+    dsa_c48 = rf.solve_serving_plan(
+        dsa_78l_geom,
+        dsa_78l_dt,
+        chip,
+        rf.TrafficScenario(
+            name="dsa-single-turn",
+            isl=137168,
+            osl=894,
+            concurrencies=(expected_c48,),
+            prefix_hit_rate=0.95,
+            accept_len=3.0,
+            think_time_s=0.0,
+            kv_working_set_turns=1.0,
+            spec_tokens=3,
+        ),
+        SolveOptions(mode="mixed", max_chips=8, hbm_reserve_gb=15.0),
+    )
+    tp16_pts = [
+        p
+        for p in dsa_c48.candidates
+        if p.decode_pool.tp == tp_16
+        and p.decode_pool.ep == 1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+        and p.decode_pool.resident_batch_cap == expected_c48
+    ]
+    assert tp16_pts
+    best_tp16 = min(tp16_pts, key=lambda p: p.est_tpot_ms)
+    assert best_tp16.decode_pool.kv_split == kv_split_16
+
+
+@pytest.mark.parametrize(
+    ("reserve_gb", "expect_empty"),
+    [(95.0, True), (0.0, False)],
+)
+def test_hbm_reserve_clips_feasible_candidates(
+    reserve_gb: float,
+    *,
+    expect_empty: bool,
+) -> None:
+    """Verify HBM reserve GB limits feasible candidate admission."""
+    chip = rf.CHIPS["tpu7x"]
+    geometry = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    dtypes = rf.Dtypes(kv=1.0, w_aux=2.0)
+    plan = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        make_scenario(
+            "reserve-check", isl=1024, osl=128, prefix_hit_rate=0.5, concurrencies=(1,)
+        ),
+        SolveOptions(mode="mixed", max_chips=4, hbm_reserve_gb=reserve_gb),
+    )
+    assert plan.hbm_reserve_gb == reserve_gb
+    assert (len(plan.candidates) == 0) is expect_empty
+
+
+def test_hbm_reserve_and_explicit_scenario_inputs(tmp_path: Path) -> None:
+    """Test CLI missing scenario error and explicit scenario solve path."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(load_locked_config("qwen3_5_397b_fp8.json")))
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["solve", "--config", str(cfg_path)])
+    assert excinfo.value.code != 0
+
+    rc_exp = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--isl",
+            "1024",
+            "--osl",
+            "128",
+            "--prefix-hit-rate",
+            "0.5",
+            "--accept-len",
+            "1.0",
+            "--think-time-s",
+            "0.0",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--hbm-reserve-gb",
+            "0",
+            "--json",
+        ]
+    )
+    assert rc_exp == 0
+
+
+def test_physical_legality_heads_pp_tp_pcp_ep_and_gdn() -> None:
+    """Verify physical uneven head divisibility and hybrid GDN PP=8 support."""
+    uneven_geom = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 3584,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 6,
+            "head_dim": 128,
+            "intermediate_size": 7168,
+            "vocab_size": 32000,
+        }
+    )
+    dec_pars = _candidate_decode_parallels(uneven_geom, rf.TOPOLOGIES["2x2x1"])
+    assert dec_pars
+    assert all(28 % p.tp == 0 and (6 % p.tp == 0 or p.tp % 6 == 0) for p in dec_pars)
+
+    hybrid_8l = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 8,
+            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "linear_num_key_heads": 8,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "vocab_size": 32000,
+        }
+    )
+    assert not is_valid_gdn_degree(dc_replace(hybrid_8l, linear_v_heads=64), 6)
+    hybrid_pre = _candidate_prefill_parallels(hybrid_8l, rf.TOPOLOGIES["2x2x1"])
+    assert any(p.pp == hybrid_8l.num_layers for p in hybrid_pre)
+
+
+def test_disagg_capacity_clamped_hit_rate_and_prefill_dispatch() -> None:
+    """Test disagg capacity clamping and prefix hit degradation under working sets."""
+    chip = rf.CHIPS["tpu7x"]
+    moe_cfg = {
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "hidden_size": 2048,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "num_experts": 32,
+        "num_experts_per_tok": 4,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "vocab_size": 32000,
+    }
+    geometry = rf.from_hf_config(moe_cfg)
+    dtypes = rf.Dtypes(w_dense=1.0, w_expert=1.0, kv=1.0)
+    scen_small = rf.TrafficScenario(
+        name="small-ws",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=0.01,
+    )
+    scen_huge = dc_replace(scen_small, name="huge-ws", kv_working_set_turns=5000.0)
+    plan_small = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scen_small,
+        SolveOptions(mode="disagg", max_chips=8, include_pairs=True),
+    )
+    plan_huge = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scen_huge,
+        SolveOptions(mode="disagg", max_chips=8, include_pairs=True),
+    )
+    assert plan_small.recommended is not None
+    assert plan_huge.recommended is not None
+    by_pair_small = {
+        (
+            p.prefill_pool.topology,
+            p.prefill_pool.tp,
+            p.prefill_pool.dp,
+            p.prefill_pool.pcp,
+            p.prefill_pool.pp,
+            p.prefill_pool.ep,
+            p.prefill_pool.kv_split,
+            p.decode_pool.topology,
+            p.decode_pool.tp,
+            p.decode_pool.dp,
+            p.decode_pool.pcp,
+            p.decode_pool.pp,
+            p.decode_pool.ep,
+            p.decode_pool.kv_split,
+        ): p
+        for p in plan_small.candidates
+        if p.prefill_pool is not None
+    }
+    matched_pp1 = 0
+    for pt_h in plan_huge.candidates:
+        if pt_h.prefill_pool is None:
+            continue
+        k = (
+            pt_h.prefill_pool.topology,
+            pt_h.prefill_pool.tp,
+            pt_h.prefill_pool.dp,
+            pt_h.prefill_pool.pcp,
+            pt_h.prefill_pool.pp,
+            pt_h.prefill_pool.ep,
+            pt_h.prefill_pool.kv_split,
+            pt_h.decode_pool.topology,
+            pt_h.decode_pool.tp,
+            pt_h.decode_pool.dp,
+            pt_h.decode_pool.pcp,
+            pt_h.decode_pool.pp,
+            pt_h.decode_pool.ep,
+            pt_h.decode_pool.kv_split,
+        )
+        pt_s = by_pair_small.get(k)
+        if pt_s is not None:
+            assert pt_s.kv_cache_capacity_tokens is not None
+            assert pt_h.effective_prefix_hit_rate is not None
+            assert pt_s.effective_prefix_hit_rate is not None
+            assert pt_h.effective_prefix_hit_rate < pt_s.effective_prefix_hit_rate
+            if pt_h.prefill_pool.pp == 1:
+                matched_pp1 += 1
+                assert pt_h.est_ttft_ms > pt_s.est_ttft_ms
+    assert matched_pp1 >= 1
+
+    scen_high_ws = dc_replace(
+        scen_small, concurrencies=(64,), kv_working_set_turns=200.0
+    )
+    scen_low_ws = dc_replace(scen_small, concurrencies=(1,), kv_working_set_turns=200.0)
+    expected_tp_8 = 8
+    pt_c64 = next(
+        p
+        for p in rf.solve_serving_plan(
+            geometry,
+            dtypes,
+            chip,
+            scen_high_ws,
+            SolveOptions(mode="mixed", max_chips=4),
+        ).candidates
+        if p.decode_pool.tp == expected_tp_8 and p.decode_pool.dp == 1
+    )
+    pt_c1 = next(
+        p
+        for p in rf.solve_serving_plan(
+            geometry, dtypes, chip, scen_low_ws, SolveOptions(mode="mixed", max_chips=4)
+        ).candidates
+        if p.decode_pool.tp == expected_tp_8 and p.decode_pool.dp == 1
+    )
+    assert pt_c64.effective_prefix_hit_rate is not None
+    assert pt_c1.effective_prefix_hit_rate is not None
+    assert pt_c64.effective_prefix_hit_rate < pt_c1.effective_prefix_hit_rate
+
+
+def test_solver_excludes_gdn_dcp_on_kvless_model() -> None:
+    """Reject kv_split > 1 on KV-less pure recurrent models."""
+    pure_gdn = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention"] * 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 0,
+            "head_dim": 128,
+            "linear_num_key_heads": 8,
+            "linear_num_value_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "intermediate_size": 4096,
+            "vocab_size": 32000,
+        }
+    )
+    dec = _candidate_decode_parallels(pure_gdn, rf.TOPOLOGIES["2x2x1"])
+    assert dec
+    assert all(p.kv_split == 1 for p in dec)
+
+
+@pytest.mark.parametrize("bad_chips", [1, 2, 3])
+def test_solver_rejects_subhost_max_chips(bad_chips: int) -> None:
+    """Reject max_chips below minimum provisionable 2x2x1 slice (4 chips)."""
+    geometry = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    scenario = rf.build_example_scenario(
+        overrides=ScenarioOverrides(concurrencies=(1,))
+    )
+    with pytest.raises(ValueError, match="2x2x1"):
+        rf.solve_serving_plan(
+            geometry,
+            rf.Dtypes(),
+            rf.CHIPS["tpu7x"],
+            scenario,
+            SolveOptions(max_chips=bad_chips),
+        )
+
+
+def test_swa_kv_capacity_not_linearized_beyond_window() -> None:
+    """Verify SWA KV stays capped at min(ctx, sliding_window) in capacity fit."""
+    sw_window = 512
+    isl_long = 130_048
+    osl_long = 1024
+    tp_8 = 8
+    conc_one = 1
+    hit_rate_target = 0.8
+    single_turn = 1.0
+    hybrid_swa_geom = _from_hf_config_dry_run(
+        {
+            "model_type": "synthetic_swa",
+            "hidden_size": 2048,
+            "num_hidden_layers": 16,
+            "layer_types": ["sliding_attention"] * 15 + ["full_attention"],
+            "sliding_window": sw_window,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "intermediate_size": 4096,
+            "vocab_size": 32000,
+        }
+    )
+    pure_swa_geom = dc_replace(
+        hybrid_swa_geom,
+        layer_types=("sliding_attention",) * 16,
+    )
+    dtypes = rf.Dtypes(w_dense=1.0, w_expert=1.0, kv=1.0)
+    chip = rf.CHIPS["tpu7x"]
+    parallel = rf.Parallel(tp=tp_8, ranks_per_chip=chip.cores_per_chip)
+    w_base_b = hbm_footprint_per_core_bytes(
+        hybrid_swa_geom, dtypes, parallel, SeqKvLayout(0, 0)
+    )
+    kv_at_sw = (
+        hbm_footprint_per_core_bytes(
+            hybrid_swa_geom, dtypes, parallel, SeqKvLayout(conc_one, sw_window)
+        )
+        - w_base_b
+    )
+    kv_past_sw = (
+        hbm_footprint_per_core_bytes(
+            hybrid_swa_geom,
+            dtypes,
+            parallel,
+            SeqKvLayout(conc_one, sw_window + conc_one),
+        )
+        - w_base_b
+    )
+    full_kv_per_tok = kv_past_sw - kv_at_sw
+    swa_fixed_per_seq = kv_at_sw - float(sw_window) * full_kv_per_tok
+    hbm_limit_b = float(chip.hbm_bytes)
+    scenario = rf.TrafficScenario(
+        name="swa-long",
+        isl=isl_long,
+        osl=osl_long,
+        concurrencies=(conc_one,),
+        prefix_hit_rate=hit_rate_target,
+        accept_len=1.0,
+        think_time_s=0.0,
+        kv_working_set_turns=single_turn,
+    )
+    plan = rf.solve_serving_plan(
+        hybrid_swa_geom,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=chip.cores_per_chip * 2),
+    )
+    pt_tp8 = next(
+        p
+        for p in plan.candidates
+        if p.decode_pool.tp == tp_8
+        and p.decode_pool.dp == conc_one
+        and p.decode_pool.pp == conc_one
+        and p.decode_pool.pcp == conc_one
+        and p.decode_pool.kv_split == conc_one
+    )
+    expected_cap_tok = int(
+        (hbm_limit_b - w_base_b - swa_fixed_per_seq) / full_kv_per_tok
+    )
+    assert pt_tp8.kv_cache_capacity_tokens == expected_cap_tok
+
+    pure_plan = rf.solve_serving_plan(
+        pure_swa_geom,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=chip.cores_per_chip * 2),
+    )
+    pure_pt = next(
+        p
+        for p in pure_plan.candidates
+        if p.decode_pool.tp == tp_8
+        and p.decode_pool.dp == conc_one
+        and p.decode_pool.pp == conc_one
+        and p.decode_pool.pcp == conc_one
+        and p.decode_pool.kv_split == conc_one
+    )
+    assert pure_pt.kv_cache_capacity_tokens is None
+    assert pure_pt.effective_prefix_hit_rate == pytest.approx(hit_rate_target)
+
+
+def test_prefill_options_keep_all_legal_variants() -> None:
+    """Verify _find_prefill_options keeps all legal single-stage variants."""
+    geometry = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "intermediate_size": 4096,
+            "vocab_size": 32000,
+        }
+    )
+    dtypes = rf.Dtypes(w_dense=1.0, kv=1.0)
+    chip = rf.CHIPS["tpu7x"]
+    topology = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.build_example_scenario("chat-8k1k")
+    hbm_limit_b = float(chip.hbm_bytes)
+    ctx_full = scenario.isl + scenario.osl
+    eval_context = _SolveContext(
+        geometry=geometry,
+        dtypes=dtypes,
+        chip=chip,
+        scenario=scenario,
+        mode="disagg",
+        max_chips=topology.num_chips,
+        max_instances=None,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=hbm_limit_b,
+        hbm_limit_gb=hbm_limit_b / UNIT_GIGA,
+        effective_accept_len=1.0,
+        spec_k=0,
+        ctx_full=ctx_full,
+        ctx_mid=scenario.isl + scenario.osl // 2,
+        eff_isl=scenario.isl,
+        n_chunks=max(1, scenario.isl // scenario.prefill_chunk),
+        c_max=max(scenario.concurrencies),
+    )
+    options, _ = _find_prefill_options(eval_context, [topology])
+    span_target = topology.num_cores
+    single_stage_variants = [
+        opt
+        for opt in options
+        if opt.parallel.tp * opt.parallel.pcp == span_target
+        and opt.parallel.pp == 1
+        and opt.parallel.dp == 1
+        and opt.parallel.kv_split == 1
+    ]
+    expected_pcp_tp_pairs = {(8, 1), (4, 2), (2, 4), (1, 8)}
+    assert {(opt.parallel.tp, opt.parallel.pcp) for opt in single_stage_variants} == (
+        expected_pcp_tp_pairs
+    )
+    assert len(single_stage_variants) == len(expected_pcp_tp_pairs)
+
+
+def test_prefill_enumerates_physical_ep_and_tp_slice_moe() -> None:
+    """Verify MoE legality depends on physical divisibility, not block-quant padding."""
+    base_moe = rf.from_hf_config(
+        {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForCausalLM"],
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "num_experts": 16,
+            "num_experts_per_tok": 4,
+            "moe_intermediate_size": 1024,
+            "shared_expert_intermediate_size": 512,
+            "vocab_size": 32000,
+        }
+    )
+    topology = rf.TOPOLOGIES["2x2x1"]
+    tp_8 = 8
+    tp_4 = 4
+    pcp_2 = 2
+    block_128 = 128
+    # Divisible by tp=8 (1088 = 8 * 136) even when not divisible by 128.
+    moe_div_tp_not_128 = tp_8 * block_128 + 64
+    geom_partial_blk = dc_replace(
+        base_moe, moe_inter=moe_div_tp_not_128, weight_block_size=(block_128, block_128)
+    )
+    pars_partial = _candidate_prefill_parallels(geom_partial_blk, topology)
+    modes_tp8 = {
+        (p.moe, p.ep)
+        for p in pars_partial
+        if p.pp == 1 and p.pcp == 1 and p.dp == 1 and p.tp == tp_8
+    }
+    assert ("tp_slice", 1) in modes_tp8
+    assert ("ep", tp_8) in modes_tp8
+    assert ("ep", tp_4) in modes_tp8
+
+    # Physically indivisible by tp=8 (1028 % 8 == 4) excludes tp_slice at tp=8.
+    geom_indiv = dc_replace(base_moe, moe_inter=1028)
+    pars_indiv = _candidate_prefill_parallels(geom_indiv, topology)
+    modes_indiv = {
+        (p.moe, p.ep)
+        for p in pars_indiv
+        if p.pp == 1 and p.pcp == 1 and p.dp == 1 and p.tp == tp_8
+    }
+    assert ("tp_slice", 1) not in modes_indiv
+    assert ("ep", tp_8) in modes_indiv
+
+    # PCP > 1 allows both EP and TP-slice physically when divisible.
+    pars_pcp = [
+        (p.moe, p.ep)
+        for p in _candidate_prefill_parallels(base_moe, topology)
+        if p.pp == 1 and p.pcp == pcp_2 and p.dp == 1 and p.tp == tp_4
+    ]
+    assert ("ep", tp_4 * pcp_2) in pars_pcp
+    assert ("tp_slice", 1) in pars_pcp
+
+
+def test_solver_think_time_preserves_working_set_and_resident_cap() -> None:
+    """Verify KvFitInput uses c/dp working set and records resident_batch_cap."""
+    chip = rf.CHIPS["tpu7x"]
+    geometry = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    dtypes = rf.Dtypes(
+        w_dense=1.0, w_expert=1.0, w_aux=2.0, kv=1.0, state=2.0, lm_head=2.0
+    )
+    base_scen = rf.TrafficScenario(
+        name="think-ws",
+        isl=32768,
+        osl=512,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(512,),
+        kv_working_set_turns=1.0,
+    )
+    think_scen = dc_replace(base_scen, think_time_s=150.0)
+    plan_tt0 = rf.solve_serving_plan(
+        geometry, dtypes, chip, base_scen, SolveOptions(mode="mixed", max_chips=4)
+    )
+    plan_tt60 = rf.solve_serving_plan(
+        geometry, dtypes, chip, think_scen, SolveOptions(mode="mixed", max_chips=4)
+    )
+    expected_tp = 8
+    pt_tt0 = next(
+        p
+        for p in plan_tt0.candidates
+        if p.decode_pool.tp == expected_tp
+        and p.decode_pool.dp == 1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+        and p.decode_pool.ep == expected_tp
+        and p.decode_pool.kv_split == 1
+    )
+    pt_tt60 = next(
+        p
+        for p in plan_tt60.candidates
+        if p.decode_pool.tp == expected_tp
+        and p.decode_pool.dp == 1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+        and p.decode_pool.ep == expected_tp
+        and p.decode_pool.kv_split == 1
+    )
+    assert pt_tt0.decode_pool.resident_batch_cap is not None
+    assert pt_tt60.decode_pool.resident_batch_cap is not None
+    assert (
+        pt_tt60.decode_pool.resident_batch_cap < pt_tt0.decode_pool.resident_batch_cap
+    )
+    assert pt_tt60.effective_prefix_hit_rate is not None
+    assert pt_tt0.effective_prefix_hit_rate is not None
+    assert pt_tt0.effective_prefix_hit_rate < base_scen.prefix_hit_rate
+    assert pt_tt60.effective_prefix_hit_rate < base_scen.prefix_hit_rate
+    # Higher think time lowers resident batch (freeing minor state/act HBM) while
+    # preserving the c/dp=512 working-set denominator so the hit rate stays clamped.
+    assert pt_tt60.effective_prefix_hit_rate == pytest.approx(
+        pt_tt0.effective_prefix_hit_rate, rel=2e-2
+    )
+
+
+def test_disagg_think_time_preserves_decode_working_set_hit_rate_clamp() -> None:
+    """Verify disagg decode KvFitInput clamps hit rate by c/(y_d*dp) on GLM-5.2."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    base_scen = rf.TrafficScenario(
+        name="disagg-think-ws",
+        isl=32768,
+        osl=256,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(256,),
+        kv_working_set_turns=1.0,
+    )
+    think_scen = dc_replace(base_scen, think_time_s=60.0)
+    opts = SolveOptions(
+        mode="disagg",
+        max_chips=24,
+        topologies=(rf.TOPOLOGIES["2x2x2"],),
+        include_pairs=True,
+    )
+    plan_tt0 = rf.solve_serving_plan(geometry, dtypes, chip, base_scen, opts)
+    plan_tt60 = rf.solve_serving_plan(geometry, dtypes, chip, think_scen, opts)
+    clamped_ceiling = 0.85
+
+    def _dec_key(record: rf.PoolFloorRecord) -> tuple[object, ...]:
+        """Extract structural decode pool identity for tt=0 vs tt=60 matching."""
+        d = record.pool
+        return (d.topology, d.tp, d.dp, d.ep, d.pp, d.pcp, d.kv_split, d.residual)
+
+    tt60_by_key = {
+        _dec_key(r): r.effective_prefix_hit_rate
+        for r in plan_tt60.decode_pools
+        if r.effective_prefix_hit_rate is not None
+    }
+    matched = [
+        (r.effective_prefix_hit_rate, tt60_by_key[_dec_key(r)])
+        for r in plan_tt0.decode_pools
+        if _dec_key(r) in tt60_by_key
+        and r.effective_prefix_hit_rate is not None
+        and r.effective_prefix_hit_rate < clamped_ceiling
+    ]
+    assert matched
+    # Think time keeps the working set at all clients, and the decode pool
+    # holds only active clients resident, so the freed KV can only raise hit.
+    for h0, h60 in matched:
+        assert h60 >= h0 - 1e-6
+
+    def _pair_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
+        """Extract structural paired-candidate identity for tt=0 vs tt=60 matching."""
+        p = pt.prefill_pool
+        d = pt.decode_pool
+        assert p is not None
+        return (
+            p.instances,
+            p.tp,
+            p.dp,
+            p.ep,
+            p.pp,
+            p.pcp,
+            d.instances,
+            d.tp,
+            d.dp,
+            d.ep,
+            d.pp,
+            d.kv_split,
+        )
+
+    tt60_pairs = {_pair_key(pt): pt for pt in plan_tt60.candidates}
+    paired_multi_dec = [
+        (pt, tt60_pairs[_pair_key(pt)])
+        for pt in plan_tt0.candidates
+        if pt.decode_pool.instances > 1
+        and pt.effective_prefix_hit_rate is not None
+        and pt.effective_prefix_hit_rate < clamped_ceiling
+        and _pair_key(pt) in tt60_pairs
+    ]
+    assert paired_multi_dec
+    for p0, p60 in paired_multi_dec[:20]:
+        assert p60.effective_prefix_hit_rate == pytest.approx(
+            p0.effective_prefix_hit_rate, abs=1e-6
+        )
+        assert p0.kv_cache_capacity_tokens is not None
+        assert p60.kv_cache_capacity_tokens is not None
+        assert p60.kv_cache_capacity_tokens >= p0.kv_cache_capacity_tokens
+
+    # The solver keeps one residual mode per layout and think time can change which
+    # mode it keeps, so compare the decode-pool rate only on same-mode pairs.
+    clamped_decode_pairs = [
+        (candidate_tt0, tt60_pairs[_pair_key(candidate_tt0)])
+        for candidate_tt0 in plan_tt0.candidates
+        if candidate_tt0.decode_pool.instances > 1
+        and candidate_tt0.decode_effective_prefix_hit_rate is not None
+        and candidate_tt0.decode_effective_prefix_hit_rate < clamped_ceiling
+        and _pair_key(candidate_tt0) in tt60_pairs
+        and tt60_pairs[_pair_key(candidate_tt0)].decode_pool.residual
+        == candidate_tt0.decode_pool.residual
+    ]
+    assert clamped_decode_pairs
+    for pair_tt0, pair_tt60 in clamped_decode_pairs:
+        assert pair_tt0.decode_effective_prefix_hit_rate is not None
+        assert pair_tt60.decode_effective_prefix_hit_rate is not None
+        assert pair_tt60.decode_effective_prefix_hit_rate == pytest.approx(
+            pair_tt0.decode_effective_prefix_hit_rate, abs=1e-6
+        )
+
+
+def test_moe_tp_slice_hbm_is_unpadded_and_pp_uses_heaviest_stage() -> None:
+    """Verify MoE TP-slice HBM uses unpadded shard width and PP uses ceil(L/pp)."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    no_router_dtypes = dc_replace(dtypes, router=0.0)
+    w_tp8, _ = compute_w_ffn(geometry, dtypes, rf.Parallel(tp=8, moe="tp_slice"))
+    w_tp16, _ = compute_w_ffn(geometry, dtypes, rf.Parallel(tp=16, moe="tp_slice"))
+    w_tp8_nr, _ = compute_w_ffn(
+        geometry, no_router_dtypes, rf.Parallel(tp=8, moe="tp_slice")
+    )
+    w_tp16_nr, _ = compute_w_ffn(
+        geometry, no_router_dtypes, rf.Parallel(tp=16, moe="tp_slice")
+    )
+    # Router weights are replicated; routed + shared halve cleanly from TP8 to TP16.
+    assert w_tp16_nr == pytest.approx(0.5 * w_tp8_nr, rel=1e-9)
+    assert (w_tp8 - w_tp8_nr) == pytest.approx(w_tp16 - w_tp16_nr, rel=1e-9)
+
+    w_attn_pp1 = compute_w_attn(
+        geometry, dtypes, rf.Parallel(tp=1, pp=1), rf.count_layer_types(geometry)
+    )
+    w_attn_pp8 = compute_w_attn(
+        geometry, dtypes, rf.Parallel(tp=1, pp=8), rf.count_layer_types(geometry)
+    )
+    expected_pp8_scale = 8.0 / 60.0
+    assert w_attn_pp8 == pytest.approx(w_attn_pp1 * expected_pp8_scale, rel=1e-9)
+
+
+def test_solver_allows_all_physical_multihost_dp_and_pp_layouts() -> None:
+    """Verify multi-host physical enumeration keeps DP, PPxTP, and prefill PCPxDCP."""
+    geometry = load_locked_bundle("qwen3_5_397b_fp8.json").geometry
+    topo_4host = rf.TOPOLOGIES["2x2x4"]
+    dec_pars = _candidate_decode_parallels(geometry, topo_4host)
+    pre_pars = _candidate_prefill_parallels(geometry, topo_4host)
+    assert dec_pars
+    assert pre_pars
+    assert all(p.pcp == 1 for p in dec_pars)
+    assert len(dec_pars) < len(pre_pars)
+    hybrid_dp = 2
+    assert any(p.dp == hybrid_dp for p in dec_pars)
+    assert any(p.pp > 1 and p.tp > 1 for p in dec_pars)
+    assert any(p.pcp > 1 and p.kv_split > 1 for p in pre_pars)
+    assert any(p.dp > 1 for p in pre_pars)
+    assert any(p.moe == "ep" and 1 < p.ep < p.tp for p in dec_pars)
+    assert any(p.moe == "tp_slice" and p.dp > 1 for p in dec_pars)
+    assert all(p.tp * p.dp * p.pp * p.pcp == topo_4host.num_cores for p in dec_pars)
+    assert all(p.pp <= geometry.num_layers for p in dec_pars)
+
+
+def test_solver_long_context_bounded_only_by_physical_hbm() -> None:
+    """Verify long-context capacity depends only on physical HBM."""
+    chip = rf.CHIPS["tpu7x"]
+    geometry = rf.from_hf_config(load_locked_config("qwen3_5_397b_fp8.json"))
+    dtypes = rf.Dtypes(
+        w_dense=1.0, w_expert=1.0, w_aux=2.0, kv=1.0, state=2.0, lm_head=2.0
+    )
+    scenario = rf.TrafficScenario(
+        name="long-ctx-physical-hbm",
+        isl=65536 - 512,
+        osl=512,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=1.0,
+    )
+    serving_plan = rf.solve_serving_plan(
+        geometry, dtypes, chip, scenario, SolveOptions(mode="mixed", max_chips=4)
+    )
+    assert serving_plan.candidates
+    tp_target = 8
+    expected_batch_cap = 32
+    point = next(
+        cand
+        for cand in serving_plan.candidates
+        if cand.decode_pool.tp == tp_target
+        and cand.decode_pool.dp == 1
+        and cand.decode_pool.pp == 1
+        and cand.decode_pool.pcp == 1
+        and cand.decode_pool.kv_split == 1
+    )
+    assert point.decode_pool.resident_batch_cap == expected_batch_cap
+    assert point.decode_pool.hbm_limit_gb == pytest.approx(chip.hbm_bytes / UNIT_GIGA)
+    assert point.decode_pool.hbm_used_gb <= point.decode_pool.hbm_limit_gb
+
+
+def test_solver_allows_pcp_and_pp_when_spec_k_exceeds_one() -> None:
+    """Verify physics solver keeps prefill PCP > 1 and PP > 1 when spec_k > 1."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    scen_k3 = rf.TrafficScenario(
+        name="pcp-pp-spec-k3",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=3.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+        spec_tokens=3,
+    )
+    plan_disagg = rf.solve_serving_plan(
+        geometry, dtypes, chip, scen_k3, SolveOptions(mode="disagg", max_chips=8)
+    )
+    assert plan_disagg.prefill_pools
+    assert plan_disagg.decode_pools
+    assert any(r.pool.pcp > 1 for r in plan_disagg.prefill_pools)
+    assert any(r.pool.pp > 1 for r in plan_disagg.prefill_pools)
+    assert all(r.pool.pcp == 1 for r in plan_disagg.decode_pools)
+    assert any(r.pool.pp > 1 for r in plan_disagg.decode_pools)
+    assert any(r.is_pareto for r in plan_disagg.prefill_pools)
+    assert any(r.is_pareto for r in plan_disagg.decode_pools)
+
+
+def test_cli_ici_bw_override_scales_ici_bw_and_pool_tables(
+    locked_config_path: Callable[[str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CLI --ici-bw-gbps scales ICI bandwidth without altering d2d_bw."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_argv = [
+        "solve",
+        "--config",
+        str(cfg_path),
+        "--example-scenario",
+        "chat-8k1k",
+        "--mode",
+        "mixed",
+        "--max-chips",
+        "4",
+        "--concurrency",
+        "16",
+    ]
+    payloads: dict[str, dict[str, object]] = {}
+    for label, extra in (
+        ("default", []),
+        ("fast", ["--ici-bw-gbps", "400"]),
+        ("slow", ["--ici-bw-gbps", "50"]),
+    ):
+        parsed = run_cli_json(capsys, [*base_argv, *extra])
+        assert isinstance(parsed, dict)
+        payloads[label] = parsed
+
+    default_payload, fast_payload, slow_payload = (
+        payloads["default"],
+        payloads["fast"],
+        payloads["slow"],
+    )
+    assert fast_payload["candidates"]
+    assert slow_payload["candidates"]
+    assert fast_payload["hbm_reserve_gb"] == 0.0
+    assert slow_payload["hbm_reserve_gb"] == 0.0
+    assert (
+        fast_payload["recommended"]["token_throughput_per_chip"]
+        >= slow_payload["recommended"]["token_throughput_per_chip"]
+    )
+    tp_eight = 8
+
+    def _find_tp8_tpot(payload: dict[str, object]) -> float:
+        """Extract TP=8 EP=8 mixed candidate est_tpot_ms from CLI JSON payload."""
+        cands = payload["candidates"]
+        assert isinstance(cands, list)
+        match = next(
+            p
+            for p in cands
+            if p["decode_pool"]["tp"] == tp_eight
+            and p["decode_pool"]["dp"] == 1
+            and p["decode_pool"]["ep"] == tp_eight
+            and p["decode_pool"]["kv_split"] == 1
+        )
+        return float(match["est_tpot_ms"])
+
+    assert (
+        _find_tp8_tpot(fast_payload)
+        < _find_tp8_tpot(default_payload)
+        < _find_tp8_tpot(slow_payload)
+    )
+
+    rc_disagg_txt = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "disagg",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "1",
+            "--top-k",
+            "2",
+        ]
+    )
+    assert rc_disagg_txt == 0
+    table_out = capsys.readouterr().out
+    assert "prefill" in table_out
+    assert "decode" in table_out
+    assert "pareto" in table_out
+
+
+def test_decode_pool_record_counts_decode_steps_after_first_token() -> None:
+    """Verify standalone decode pool records use max(0, osl - 1) decode steps."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    osl_two = 2
+    target_tp_ep = 8
+    target_conc = 8
+    ms_per_s = 1000.0
+    scen_two = make_scenario(
+        "dec-pool-osl2",
+        isl=1024,
+        osl=osl_two,
+        concurrencies=(target_conc,),
+    )
+    plan_two = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scen_two,
+        SolveOptions(mode="disagg", max_chips=8, topologies=(topo,)),
+    )
+    assert plan_two.decode_pools
+    rec_two = next(
+        rec
+        for rec in plan_two.decode_pools
+        if rec.pool.tp == target_tp_ep
+        and rec.pool.dp == 1
+        and rec.pool.ep == target_tp_ep
+    )
+    assert rec_two.tpot_ms is not None
+    assert rec_two.tpot_ms > 0.0
+    # osl=2 has exactly 1 decode step after the first token: rate = c_served / step_s.
+    res_batch = rec_two.pool.resident_batch_cap or 1
+    expected_rate = min(float(target_conc), float(res_batch)) / (
+        rec_two.tpot_ms / ms_per_s
+    )
+    assert rec_two.request_rate_per_instance == pytest.approx(expected_rate, rel=1e-6)
+
+
+@pytest.mark.parametrize("fixture_name", LOCKED_FIXTURE_FILES)
+def test_residual_sp_pool_collapse_lowers_prefill_floor_and_keeps_one_candidate(
+    fixture_name: str,
+) -> None:
+    """Verify SP residual collapses with replicated into one pool candidate."""
+    bundle = load_locked_bundle(fixture_name)
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="sp-residual-collapse",
+        isl=8192,
+        osl=512,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="disagg", topologies=(topo,)),
+    )
+    expected_tp = 8
+    expected_ep = 8
+    tp8_ep8_prefill = [
+        rec
+        for rec in plan.prefill_pools
+        if rec.pool.tp == expected_tp
+        and rec.pool.ep == expected_ep
+        and rec.pool.dp == 1
+        and rec.pool.pp == 1
+        and rec.pool.pcp == 1
+        and rec.pool.kv_split == 1
+    ]
+    assert len(tp8_ep8_prefill) == 1
+    rec = tp8_ep8_prefill[0]
+    assert rec.pool.residual == "sp"
+    rep_floor = rf.step_floor(
+        bundle.geometry,
+        chip,
+        rf.Parallel(tp=8, ep=8, moe="ep", residual="replicated"),
+        rf.StepShape(batch=1, rows_per_seq=2048, context=8192),
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    sp_floor = rf.step_floor(
+        bundle.geometry,
+        chip,
+        rf.Parallel(tp=8, ep=8, moe="ep", residual="sp"),
+        rf.StepShape(batch=1, rows_per_seq=2048, context=8192),
+        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    )
+    assert sp_floor.hard_floor_s < rep_floor.hard_floor_s
+    # PP > 1 or TP == 1 always selects replicated residual.
+    for pool_rec in (*plan.prefill_pools, *plan.decode_pools):
+        if pool_rec.pool.pp > 1 or pool_rec.pool.tp == 1:
+            assert pool_rec.pool.residual == "replicated"
+
+
+@pytest.mark.parametrize("osl", [1, 2, 16, 1024])
+@pytest.mark.parametrize("accept_len", [1.0, 3.0])
+def test_mixed_overflow_and_disagg_closed_loop_conservation(
+    osl: int,
+    accept_len: float,
+) -> None:
+    """Verify mixed prefill-overflow and prefill-starved disagg Little's Law."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="closed-loop-conservation",
+        isl=32768,
+        osl=osl,
+        prefix_hit_rate=0.0,
+        accept_len=accept_len,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=1.0,
+        spec_tokens=3 if accept_len > 1.0 else None,
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    assert mixed_plan.candidates
+    for point in mixed_plan.candidates:
+        assert math.isfinite(point.est_ttft_ms)
+        assert math.isfinite(point.est_tpot_ms)
+        assert point.est_ttft_ms > 0.0
+        if osl == 1:
+            assert point.p_mixed == 0.0
+
+    overflow_case_osl = 16
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            max_chips=12 if (osl == overflow_case_osl and accept_len == 1.0) else 8,
+            topologies=(topo,),
+            include_pairs=True,
+        ),
+    )
+    assert disagg_plan.candidates
+    dec_steps = _decode_steps_per_req(osl, accept_len)
+    for point in disagg_plan.candidates:
+        assert math.isfinite(point.est_ttft_ms)
+        assert math.isfinite(point.token_throughput_per_chip)
+        rate_req_s = (
+            point.output_throughput_per_chip * float(point.total_chips) / float(osl)
+        )
+        cycle_s = point.est_ttft_ms / 1000.0 + dec_steps * (
+            point.est_tpot_ms * accept_len / 1000.0
+        )
+        assert float(point.concurrency) / rate_req_s <= cycle_s * (1.0 + 1e-6)
+
+
+@pytest.mark.parametrize(
+    ("subcmd_and_bad_flags", "expected_err"),
+    [
+        (
+            [
+                "solve",
+                "--example-scenario",
+                "chat-8k1k",
+                "--max-chips",
+                "4",
+                "--ici-bw-gbps",
+                "0",
+            ],
+            "ici_bw",
+        ),
+        (
+            [
+                "solve",
+                "--example-scenario",
+                "chat-8k1k",
+                "--max-chips",
+                "4",
+                "--ici-bw-gbps",
+                "-10",
+            ],
+            "ici_bw",
+        ),
+        (
+            [
+                "solve",
+                "--example-scenario",
+                "chat-8k1k",
+                "--max-chips",
+                "4",
+                "--max-instances",
+                "0",
+            ],
+            "--max-instances",
+        ),
+        (
+            ["solve", "--max-chips", "4", "--example-slo-tier", "interactive"],
+            "--example-slo-tier",
+        ),
+        (["plan", "--tp", "8", "--concurrency", ""], "--concurrency"),
+    ],
+    ids=[
+        "zero-ici-bw",
+        "negative-ici-bw",
+        "zero-max-instances",
+        "slo-tier-without-preset",
+        "empty-concurrency",
+    ],
+)
+def test_cli_validation_rejects_invalid_flags(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+    subcmd_and_bad_flags: list[str],
+    expected_err: str,
+) -> None:
+    """Verify CLI rejects non-positive flags and incompatible flag pairs."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    subcmd, *rest = subcmd_and_bad_flags
+    rc_bad = cli.main([subcmd, "--config", str(cfg_path), *rest])
+    assert rc_bad == _EXPECTED_TWO_INSTANCES
+    assert expected_err in capsys.readouterr().err
+
+
+def test_cli_validation_rejects_invalid_flags_and_writes_warnings_to_stderr(
+    locked_config_path: Callable[[str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify NaN TrafficScenario fails validation and CLI warnings stay on stderr."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    with pytest.raises(ValueError, match="prefix_hit_rate"):
+        make_scenario(
+            "nan-isl",
+            isl=1024,
+            osl=128,
+            prefix_hit_rate=float("nan"),
+            concurrencies=(1,),
+        )
+
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "16",
+            "--tpot-slo-ms",
+            "0.01",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "WARNING:" in captured.err
+    assert "WARNING:" not in captured.out
+
+
+@pytest.mark.parametrize("fixture_name", LOCKED_FIXTURE_FILES)
+def test_locked_fixtures_mixed_and_disagg_end_to_end(fixture_name: str) -> None:
+    """Verify all locked basis fixtures solve cleanly across mixed and disagg modes."""
+    bundle = load_locked_bundle(fixture_name)
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="locked-matrix",
+        isl=4096,
+        osl=256,
+        prefix_hit_rate=0.5,
+        accept_len=2.0,
+        think_time_s=1.0,
+        concurrencies=(1, 16),
+        kv_working_set_turns=1.0,
+    )
+    mixed = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=8),
+    )
+    assert mixed.candidates
+    disagg = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            max_chips=16,
+            topologies=(rf.TOPOLOGIES["2x2x1"], rf.TOPOLOGIES["2x2x2"]),
+            include_pairs=True,
+        ),
+    )
+    assert disagg.candidates
+    assert any(
+        pt.prefill_pool is not None and pt.decode_pool is not None
+        for pt in disagg.candidates
+    )
+
+
+def test_pp_mixed_step_conserves_prefill_work_across_microbatches() -> None:
+    """Verify PP > 1 mixed steps split uncached prefill tokens across microbatches."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="pp-mixed-prefill",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(4,),
+        kv_working_set_turns=1.0,
+    )
+    hbm_limit_b = float(chip.hbm_bytes)
+    eval_context = _SolveContext(
+        geometry=bundle.geometry,
+        dtypes=bundle.dtypes,
+        chip=chip,
+        scenario=scenario,
+        mode="mixed",
+        max_chips=8,
+        max_instances=1,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=hbm_limit_b,
+        hbm_limit_gb=hbm_limit_b / UNIT_GIGA,
+        effective_accept_len=1.0,
+        spec_k=0,
+        ctx_full=scenario.isl + scenario.osl,
+        ctx_mid=scenario.isl + scenario.osl // 2,
+        eff_isl=scenario.isl,
+        n_chunks=1,
+        c_max=4,
+        shared_prefix_tokens=0,
+        collective_latency_s=0.0,
+        sort_by="throughput",
+    )
+    mixed_shape = rf.StepShape(
+        batch=4,
+        rows_per_seq=1,
+        context=4096,
+        state_writes=1,
+        prefill_tokens=4096,
+        prefix_hit_rate=0.0,
+    )
+    pp1_s, _ = _eval_pp_step_serial(
+        eval_context,
+        rf.TOPOLOGIES["2x2x1"],
+        rf.Parallel(tp=8, pp=1, ep=8, moe="ep"),
+        mixed_shape,
+        local_batch=4,
+    )
+    pp2_s, _ = _eval_pp_step_serial(
+        eval_context,
+        rf.TOPOLOGIES["2x2x2"],
+        rf.Parallel(tp=8, pp=2, ep=8, moe="ep"),
+        mixed_shape,
+        local_batch=4,
+    )
+    assert pp2_s < 0.75 * pp1_s
+    assert pp2_s >= 0.45 * pp1_s
+
+
+_EXPECTED_TWO_INSTANCES = 2
+_CHUNK_512 = 512
+_DEFAULT_CHUNK_2048 = 2048
+_CUSTOM_CHIP_COUNT_SIX = 6
+_DISAGG_RATIO_ISL = 131_072
+_DISAGG_RATIO_OSL = 512
+_DISAGG_RATIO_CONC = 128
+_DISAGG_MAX_INSTANCES_SIX = 6
+_MIN_CLAMPED_DECODE_INSTANCES = 3
+_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS = 20.0
+
+
+def test_cli_pairs_max_instances_and_kv_offload_gb(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI --pairs/--max-instances output and positive kv_offload_gb."""
+    cfg_path = tmp_path / "qwen.json"
+    cfg_path.write_text(
+        json.dumps(load_locked_config("qwen3_5_397b_fp8.json")), encoding="utf-8"
+    )
+    chip_spec_path = tmp_path / "chip_2x2x1.json"
+    chip_spec_path.write_text(
+        json.dumps(
+            {
+                "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+                "provenance": "jax_tpu_info",
+                "name": "tpu7x_single_slice",
+                "base": "tpu7x",
+                "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for extra_flags in (["--json"], []):
+        argv = [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--chip-spec",
+            str(chip_spec_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--concurrency",
+            "8",
+            "--mode",
+            "disagg",
+            "--pairs",
+            "--max-instances",
+            str(_EXPECTED_TWO_INSTANCES),
+            "--top-k",
+            "1",
+            *extra_flags,
+        ]
+        rc = cli.main(argv)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "WARNING:" not in captured.out
+        if extra_flags:
+            payload = json.loads(captured.out)
+            assert payload["candidates"]
+            for point in payload["candidates"]:
+                assert point["prefill_pool"] is not None
+                assert point["decode_pool"] is not None
+                assert point["prefill_pool"]["instances"] <= _EXPECTED_TWO_INSTANCES
+                assert point["decode_pool"]["instances"] <= _EXPECTED_TWO_INSTANCES
+                assert point["decode_effective_prefix_hit_rate"] is not None
+        else:
+            assert "P+" in captured.out
+            assert "# Dtypes:" in captured.out
+
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    base_scenario = rf.TrafficScenario(
+        name="offload-check",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=2.0,
+        kv_offload_gb=0.0,
+    )
+    offload_scenario = dc_replace(base_scenario, kv_offload_gb=64.0)
+    opts = SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],))
+    no_offload = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, chip, base_scenario, opts
+    )
+    with_offload = rf.solve_serving_plan(
+        bundle.geometry, bundle.dtypes, chip, offload_scenario, opts
+    )
+    no_hit_by_key = {
+        (pt.decode_pool.tp, pt.decode_pool.dp, pt.decode_pool.ep): pt
+        for pt in no_offload.candidates
+    }
+    improved = [
+        pt
+        for pt in with_offload.candidates
+        if (
+            pt.kv_cache_capacity_tokens is not None
+            and (pt.decode_pool.tp, pt.decode_pool.dp, pt.decode_pool.ep)
+            in no_hit_by_key
+            and pt.kv_cache_capacity_tokens
+            > (
+                no_hit_by_key[
+                    (pt.decode_pool.tp, pt.decode_pool.dp, pt.decode_pool.ep)
+                ].kv_cache_capacity_tokens
+                or 0
+            )
+        )
+    ]
+    assert improved
+
+
+def test_cli_auto_mode_text_prints_pool_tables_and_hf_diffs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --mode auto text stdout prints mixed rows, pool tables, and HF diffs."""
+    cfg_path = tmp_path / "qwen.json"
+    cfg_path.write_text(
+        json.dumps(load_locked_config("qwen3_5_397b_fp8.json")), encoding="utf-8"
+    )
+    rc = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "auto",
+            "--max-chips",
+            "8",
+            "--top-k",
+            "2",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "WARNING:" not in captured.out
+    assert "# Dtypes:" in captured.out
+    assert "# HF config diffs:" in captured.out
+    assert "kv_dtype" in captured.out
+    assert "state_dtype" in captured.out
+    assert "est_int_tok_s" in captured.out
+    assert "out_tok_chip" in captured.out
+    assert "out_tok_slice" in captured.out
+    assert "est_qps" in captured.out
+    assert "qps_inst" in captured.out
+    assert "prefill" in captured.out
+    assert "decode" in captured.out
+
+
+def test_cli_rejects_max_instances_without_max_chips_in_mixed_mode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject --max-instances without --max-chips unless --mode disagg --pairs."""
+    cfg_path = tmp_path / "qwen.json"
+    cfg_path.write_text(
+        json.dumps(load_locked_config("qwen3_5_397b_fp8.json")), encoding="utf-8"
+    )
+    chip_spec_path = tmp_path / "chip_2x2x1.json"
+    chip_spec_path.write_text(
+        json.dumps(
+            {
+                "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+                "provenance": "jax_tpu_info",
+                "name": "tpu7x_single_slice",
+                "base": "tpu7x",
+                "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for bad_argv in (
+        ["--mode", "mixed", "--max-instances", "1"],
+        ["--mode", "auto", "--max-instances", "1"],
+        ["--mode", "disagg", "--max-instances", "1"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(
+                [
+                    "solve",
+                    "--config",
+                    str(cfg_path),
+                    "--chip-spec",
+                    str(chip_spec_path),
+                    "--example-scenario",
+                    "chat-8k1k",
+                    *bad_argv,
+                ]
+            )
+        assert exc_info.value.code == _EXPECTED_TWO_INSTANCES
+        assert "--max-chips" in capsys.readouterr().err
+
+    rc_ok = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--chip-spec",
+            str(chip_spec_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--concurrency",
+            "8",
+            "--mode",
+            "disagg",
+            "--pairs",
+            "--max-instances",
+            "2",
+            "--top-k",
+            "1",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+
+
+def test_cli_max_num_batched_tokens_sets_prefill_chunk(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --max-num-batched-tokens sets prefill_chunk on preset and custom runs."""
+    cfg_path = tmp_path / "glm.json"
+    cfg_path.write_text(
+        json.dumps(load_locked_config("glm_5_2_fp8.json")), encoding="utf-8"
+    )
+    common_tail = ["--max-chips", "8", "--concurrency", "8", "--top-k", "1", "--json"]
+    custom_flags = [
+        "--isl",
+        "2048",
+        "--osl",
+        "128",
+        "--prefix-hit-rate",
+        "0.0",
+        "--accept-len",
+        "1.0",
+        "--think-time-s",
+        "0.0",
+    ]
+    preset_flags = ["--example-scenario", "chat-8k1k"]
+
+    for base_flags in (preset_flags, custom_flags):
+        rc_default = cli.main(
+            ["solve", "--config", str(cfg_path), *base_flags, *common_tail]
+        )
+        assert rc_default == 0
+        default_payload = json.loads(capsys.readouterr().out)
+        assert default_payload["scenario"]["prefill_chunk"] == _DEFAULT_CHUNK_2048
+
+        rc_custom = cli.main(
+            [
+                "solve",
+                "--config",
+                str(cfg_path),
+                *base_flags,
+                "--max-num-batched-tokens",
+                str(_CHUNK_512),
+                *common_tail,
+            ]
+        )
+        assert rc_custom == 0
+        custom_payload = json.loads(capsys.readouterr().out)
+        assert custom_payload["scenario"]["prefill_chunk"] == _CHUNK_512
+
+    rc_bad = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            *preset_flags,
+            "--max-num-batched-tokens",
+            "0",
+            *common_tail,
+        ]
+    )
+    assert rc_bad == _EXPECTED_TWO_INSTANCES
+    assert "--max-num-batched-tokens" in capsys.readouterr().err
+
+
+def test_public_legality_predicates_and_custom_non_pow2_ep_rejection() -> None:
+    """Verify public layout predicates and non-multiple ep > tp rejection on 2x3x1."""
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    qwen_geom = qwen_bundle.geometry
+    glm_geom = glm_bundle.geometry
+
+    for deg in (1, 2, 4, 8, 16, 32, 64):
+        if deg > 1:
+            derive_gdn_head_geometry(
+                qwen_geom.linear_k_heads, qwen_geom.linear_v_heads, deg
+            )
+        assert rf.is_valid_gdn_degree(qwen_geom, deg) is True
+    for bad_deg in (3, 6, 128):
+        assert rf.is_valid_gdn_degree(qwen_geom, bad_deg) is False
+        assert rf.is_valid_gdn_degree(glm_geom, bad_deg) is True
+
+    assert rf.is_valid_head_tp(qwen_geom, 8) is True
+    assert rf.is_valid_head_tp(qwen_geom, 6) is False
+    assert rf.valid_kv_splits_for_tp(qwen_geom, 8) == (1, 2, 4)
+    assert rf.is_valid_tp_slice_moe(qwen_geom, 8) is True
+    assert rf.is_valid_tp_slice_moe(qwen_geom, 6) is False
+
+    custom_cfg = override_locked_config(
+        "glm_5_2_fp8.json", {"n_routed_experts": 24, "moe_intermediate_size": 1536}
+    )
+    custom_geom = rf.from_hf_config(custom_cfg)
+    assert rf.is_valid_expert_parallel(custom_geom, tp=4, ep=6) is False
+    assert rf.is_valid_expert_parallel(custom_geom, tp=4, ep=4) is True
+    assert rf.is_valid_expert_parallel(custom_geom, tp=4, ep=12) is True
+
+    topo_2x3x1 = rf.SliceTopology("2x3x1", (2, 3, 1))
+    scenario = rf.TrafficScenario(
+        name="non-pow2-ep",
+        isl=1024,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(4,),
+        kv_working_set_turns=1.0,
+    )
+    serving_plan = rf.solve_serving_plan(
+        custom_geom,
+        glm_bundle.dtypes,
+        rf.CHIPS["tpu7x"],
+        scenario,
+        SolveOptions(
+            mode="mixed",
+            max_chips=_CUSTOM_CHIP_COUNT_SIX,
+            topologies=(topo_2x3x1,),
+        ),
+    )
+    assert serving_plan.candidates
+    assert not any(
+        pt.decode_pool.ep > pt.decode_pool.tp
+        and pt.decode_pool.ep % pt.decode_pool.tp != 0
+        for pt in serving_plan.candidates
+    )
+
+
+def test_frontier_built_before_top_k_slice() -> None:
+    """Verify Pareto frontier retains non-top-k Pareto points before top_k slicing."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="frontier-topk",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+    )
+    topos = (rf.TOPOLOGIES["2x2x1"], rf.TOPOLOGIES["2x2x2"])
+    full_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="mixed",
+            max_chips=8,
+            topologies=topos,
+            sort_by="throughput",
+            top_k=None,
+        ),
+    )
+    topk_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="mixed",
+            max_chips=8,
+            topologies=topos,
+            sort_by="throughput",
+            top_k=1,
+        ),
+    )
+    assert len(full_plan.frontier) >= _EXPECTED_TWO_INSTANCES
+    assert len(topk_plan.candidates) == 1
+    assert topk_plan.frontier == full_plan.frontier
+
+
+def test_disagg_ratio_search_clamps_b_one_by_hbm_cap() -> None:
+    """Verify max_chips=None ratio search clamps decode batch by HBM capacity."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="disagg-hbm-ratio-clamp",
+        isl=_DISAGG_RATIO_ISL,
+        osl=_DISAGG_RATIO_OSL,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(_DISAGG_RATIO_CONC,),
+        kv_working_set_turns=1.0,
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=None,
+            max_instances=_DISAGG_MAX_INSTANCES_SIX,
+            topologies=(rf.TOPOLOGIES["2x2x1"],),
+        ),
+    )
+    assert serving_plan.candidates
+    max_decode_instances = max(
+        pt.decode_pool.instances for pt in serving_plan.candidates
+    )
+    assert max_decode_instances >= _MIN_CLAMPED_DECODE_INSTANCES
+
+
+def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> None:
+    """Verify SLO_UNMET fires alongside context overflow, pool-only, & infeasible."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    assert rf.NO_FEASIBLE_LAYOUT_WARNING == rf.constants.NO_FEASIBLE_LAYOUT_WARNING
+
+    mixed_scenario = rf.TrafficScenario(
+        name="ctx-plus-slo-unmet",
+        isl=bundle.geometry.max_position_embeddings + 1024,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(_DISAGG_RATIO_CONC,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=500_000.0,
+        tpot_slo_ms=_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS,
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        mixed_scenario,
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert mixed_plan.recommended is None
+    assert any(
+        "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in mixed_plan.warnings
+    )
+    assert any("SLO_UNMET" in w for w in mixed_plan.warnings)
+
+    pool_only_scenario = rf.TrafficScenario(
+        name="pool-only-slo-unmet",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(_DISAGG_RATIO_CONC,),
+        kv_working_set_turns=1.0,
+        tpot_slo_ms=_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS,
+    )
+    pool_only_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        pool_only_scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=False,
+            max_chips=8,
+            topologies=(rf.TOPOLOGIES["2x2x1"],),
+        ),
+    )
+    assert not pool_only_plan.candidates
+    assert any("SLO_UNMET" in w for w in pool_only_plan.warnings)
+    assert any("DISAGG_PAIRS_NOT_EVALUATED" in w for w in pool_only_plan.warnings)
+
+    tiny_chip = dc_replace(chip, hbm_bytes=1_000_000_000)
+    infeasible_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tiny_chip,
+        pool_only_scenario,
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert rf.NO_FEASIBLE_LAYOUT_WARNING in infeasible_plan.warnings
+
+
+def test_disagg_point_records_decode_effective_prefix_hit_rate() -> None:
+    """Verify ParetoPoint stores decode hit rate matching working set c/(y_d*dp)."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="decode-hit-rate-record",
+        isl=16384,
+        osl=256,
+        prefix_hit_rate=0.9,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=2.0,
+    )
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=16,
+            max_instances=4,
+            topologies=(rf.TOPOLOGIES["2x2x1"],),
+        ),
+    )
+    multi_dec = [
+        pt
+        for pt in disagg_plan.candidates
+        if pt.decode_pool.instances > 1
+        and pt.decode_effective_prefix_hit_rate is not None
+    ]
+    assert multi_dec
+    ctx_full = scenario.isl + scenario.osl
+    for pt in multi_dec[:5]:
+        d_pool = pt.decode_pool
+        parallel = pool_to_parallel(d_pool)
+        w_base_b = hbm_footprint_per_core_bytes(
+            bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+        )
+        kv_per_tok, fixed_per_seq = rf.kv_bytes_per_core_parts(
+            bundle.geometry, bundle.dtypes, parallel, ctx_full, chip=chip
+        )
+        working_set_decode = max(
+            1, math.ceil(pt.concurrency / (d_pool.instances * max(1, d_pool.dp)))
+        )
+        _, expected_dec_hit = kv_capacity_and_hit_rate(
+            bundle.geometry,
+            bundle.dtypes,
+            parallel,
+            d_pool.resident_batch_cap,
+            KvFitInput(
+                working_set_batch=working_set_decode,
+                ctx_full=ctx_full,
+                hbm_limit_b=float(chip.hbm_bytes),
+                w_base_b=w_base_b,
+                b_kv_phys_core=kv_per_tok,
+                offload_b_per_core=0.0,
+                prefix_hit_rate=scenario.prefix_hit_rate,
+                kv_working_set_turns=scenario.kv_working_set_turns,
+                fixed_kv_per_seq_bytes=fixed_per_seq,
+            ),
+            chip=chip,
+        )
+        assert pt.decode_effective_prefix_hit_rate == pytest.approx(
+            expected_dec_hit, abs=1e-6
+        )
+
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert mixed_plan.candidates
+    assert all(
+        pt.decode_effective_prefix_hit_rate
+        == pytest.approx(pt.effective_prefix_hit_rate, abs=1e-9)
+        for pt in mixed_plan.candidates
+    )
+
+
+def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
+    """Verify mixed PP > 1 TTFT prices every chunk of the clamped chunk count."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topology = rf.TOPOLOGIES["2x2x2"]
+    scenario = rf.TrafficScenario(
+        name="mixed-pp-clamped-chunks",
+        isl=16384,
+        osl=4096,
+        prefix_hit_rate=0.92,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1024,),
+        prefill_chunk=2048,
+        kv_working_set_turns=3.5,
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topology,)),
+    )
+    target_pp_degree = 4
+    pp_candidates = [
+        candidate
+        for candidate in serving_plan.candidates
+        if candidate.decode_pool.pp == target_pp_degree
+        and candidate.effective_prefix_hit_rate is not None
+        and candidate.effective_prefix_hit_rate < scenario.prefix_hit_rate
+    ]
+    assert pp_candidates
+    candidate = pp_candidates[0]
+    effective_hit_rate = candidate.effective_prefix_hit_rate
+    assert effective_hit_rate is not None
+
+    unclamped_isl = max(1, math.ceil((1.0 - scenario.prefix_hit_rate) * scenario.isl))
+    unclamped_chunks = max(1, math.ceil(unclamped_isl / scenario.prefill_chunk))
+    clamped_isl = max(1, math.ceil((1.0 - effective_hit_rate) * scenario.isl))
+    clamped_chunks = max(1, math.ceil(clamped_isl / scenario.prefill_chunk))
+    assert clamped_chunks > unclamped_chunks
+
+    parallel = pool_to_parallel(candidate.decode_pool)
+    eval_context = _SolveContext(
+        geometry=bundle.geometry,
+        dtypes=bundle.dtypes,
+        chip=tpu_chip,
+        scenario=scenario,
+        mode="mixed",
+        max_chips=None,
+        max_instances=None,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=float(tpu_chip.hbm_bytes),
+        hbm_limit_gb=float(tpu_chip.hbm_bytes) / UNIT_GIGA,
+        effective_accept_len=1.0,
+        spec_k=0,
+        ctx_full=scenario.isl + scenario.osl,
+        ctx_mid=scenario.isl + scenario.osl // 2,
+        eff_isl=unclamped_isl,
+        n_chunks=unclamped_chunks,
+        c_max=max(scenario.concurrencies),
+        shared_prefix_tokens=round(scenario.prefix_hit_rate * scenario.isl),
+    )
+    resident_batch = candidate.decode_pool.resident_batch_cap
+    assert resident_batch is not None
+    assert resident_batch * max(1, candidate.decode_pool.dp) >= max(
+        scenario.concurrencies
+    )
+    cached_prefix_tokens = max(0, scenario.isl - clamped_isl)
+    chunk_tokens = min(clamped_isl, scenario.prefill_chunk)
+    avg_prior_tokens = cached_prefix_tokens + 0.5 * float(
+        max(0, clamped_isl - chunk_tokens)
+    )
+    mixed_span = avg_prior_tokens + float(chunk_tokens)
+    shared_prefix_tokens = round(effective_hit_rate * scenario.isl)
+    decode_rows = resident_batch - 1
+    mix_verify_serial_s, _ = _eval_pp_step_serial(
+        eval_context,
+        topology,
+        parallel,
+        rf.StepShape(
+            batch=decode_rows,
+            rows_per_seq=1,
+            context=eval_context.ctx_mid,
+            state_writes=1,
+            prefill_tokens=round(mixed_span),
+            prefix_hit_rate=(
+                avg_prior_tokens / mixed_span if mixed_span > 0.0 else 0.0
+            ),
+            shared_prefix_tokens=shared_prefix_tokens,
+        ),
+        decode_rows,
+    )
+    clamped_chunk_ttft_ms = float(clamped_chunks) * mix_verify_serial_s * 1000.0
+    unclamped_ttft_ms = float(unclamped_chunks) * mix_verify_serial_s * 1000.0
+    assert clamped_chunk_ttft_ms > unclamped_ttft_ms
+    # The chunk cycle prices every clamped chunk, plus the pipeline fill.
+    assert candidate.est_ttft_ms >= clamped_chunk_ttft_ms * (1.0 - 1e-9)
+
+
+@pytest.mark.parametrize("serving_mode", ["disagg", "auto"])
+@pytest.mark.parametrize("include_pairs", [False, True])
+def test_no_feasible_layout_warning_when_prefill_fits_but_decode_empty(
+    *,
+    serving_mode: str,
+    include_pairs: bool,
+) -> None:
+    """Verify NO_FEASIBLE_LAYOUT_WARNING fires when prefill fits but decode does not."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    scenario = rf.TrafficScenario(
+        name="prefill-fits-decode-overflow",
+        isl=131072,
+        osl=65536,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+        tpot_slo_ms=100.0,
+    )
+    serving_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(
+            mode=serving_mode,
+            max_chips=8,
+            hbm_reserve_gb=6.1,
+            topologies=(rf.TOPOLOGIES["2x2x1"],),
+            include_pairs=include_pairs,
+        ),
+    )
+    assert serving_plan.prefill_pools
+    assert not serving_plan.decode_pools
+    assert not serving_plan.candidates
+    assert serving_plan.recommended is None
+    assert rf.NO_FEASIBLE_LAYOUT_WARNING in serving_plan.warnings
+    assert not any("SLO_UNMET" in warning for warning in serving_plan.warnings)
+    assert not any(
+        "DISAGG_PAIRS_NOT_EVALUATED" in warning for warning in serving_plan.warnings
+    )
+
+
+def _hand_prefill_effective_hit(
+    bundle: LockedBundle,
+    chip: rf.ChipSpec,
+    pool: rf.PoolMeshPlan,
+    scenario: rf.TrafficScenario,
+    hbm_reserve_gb: float = 0.0,
+) -> float:
+    """Compute prefill effective prefix hit rate using isl-only working set."""
+    parallel = pool_to_parallel(pool)
+    breakdown = hbm_breakdown_per_core_bytes(
+        bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(1, 0), chip=chip
+    )
+    w_base_b = hbm_footprint_per_core_bytes(
+        bundle.geometry, bundle.dtypes, parallel, SeqKvLayout(0, 0), chip=chip
+    )
+    kv_tok, fixed_seq = kv_bytes_per_core_parts(
+        bundle.geometry,
+        bundle.dtypes,
+        parallel,
+        scenario.isl,
+        physical=False,
+        chip=chip,
+    )
+    hbm_limit_b = max(0.0, float(chip.hbm_bytes) - hbm_reserve_gb * UNIT_GIGA)
+    avail_b = max(0.0, hbm_limit_b - w_base_b - breakdown.state - fixed_seq)
+    cap_tokens = avail_b / kv_tok if kv_tok > 0.0 else math.inf
+    ws_batch = max(
+        1,
+        math.ceil(scenario.concurrencies[0] / max(1, pool.instances * max(1, pool.dp))),
+    )
+    ws_tokens = scenario.kv_working_set_turns * float(ws_batch * scenario.isl)
+    return scenario.prefix_hit_rate * min(1.0, cap_tokens / max(1.0, ws_tokens))
+
+
+def _pool_identity(pool: rf.PoolMeshPlan) -> tuple[object, ...]:
+    """Return structural identity key for pool superset comparison."""
+    return (
+        pool.topology,
+        pool.instances,
+        pool.tp,
+        pool.dp,
+        pool.ep,
+        pool.pp,
+        pool.pcp,
+        pool.kv_split,
+        pool.residual,
+    )
+
+
+def _assert_closed_loop_littles_law(
+    points: tuple[rf.ParetoPoint, ...],
+    scenario: rf.TrafficScenario,
+) -> None:
+    """Assert every point satisfies Little's law N = rate * (TTFT + dec + think)."""
+    dec_steps = _decode_steps_per_req(scenario.osl, scenario.accept_len)
+    for point in points:
+        rate_req_s = point.request_rate_qps
+        dec_time_s = dec_steps * (
+            point.est_tpot_ms * scenario.accept_len / UNIT_MILLIS_PER_SECOND
+        )
+        cycle_s = (
+            point.est_ttft_ms / UNIT_MILLIS_PER_SECOND
+            + dec_time_s
+            + scenario.think_time_s
+        )
+        assert rate_req_s * cycle_s == pytest.approx(float(point.concurrency), rel=1e-5)
+
+
+def test_disagg_prefill_working_set_uses_isl_only() -> None:
+    """Verify disagg prefill KV working set uses ISL only, excluding OSL."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    target_tp = 2
+    target_dp = 2
+    target_ep = 4
+    target_pp = 2
+    for turns in (1.0, 5.85):
+        scenario = rf.TrafficScenario(
+            name=f"prefill-isl-only-{turns}",
+            isl=1024,
+            osl=8192,
+            prefix_hit_rate=0.9,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(64,),
+            kv_working_set_turns=turns,
+        )
+        plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            SolveOptions(
+                mode="disagg",
+                include_pairs=True,
+                max_chips=8,
+                topologies=(topo,),
+            ),
+        )
+        assert plan.candidates
+        clamped_target = [
+            pt
+            for pt in plan.candidates
+            if pt.prefill_pool is not None
+            and pt.prefill_pool.tp == target_tp
+            and pt.prefill_pool.dp == target_dp
+            and pt.prefill_pool.ep == target_ep
+            and pt.prefill_pool.pp == target_pp
+            and pt.prefill_pool.kv_split == 1
+        ]
+        assert clamped_target
+        for pt in plan.candidates[:40]:
+            assert pt.prefill_pool is not None
+            expected_hit = _hand_prefill_effective_hit(
+                bundle, chip, pt.prefill_pool, scenario
+            )
+            assert pt.effective_prefix_hit_rate == pytest.approx(expected_hit, abs=1e-6)
+        target_pt = clamped_target[0]
+        assert target_pt.prefill_pool is not None
+        target_hit = _hand_prefill_effective_hit(
+            bundle, chip, target_pt.prefill_pool, scenario
+        )
+        assert target_pt.effective_prefix_hit_rate == pytest.approx(
+            target_hit, abs=1e-6
+        )
+        if turns == 1.0:
+            assert target_pt.effective_prefix_hit_rate == pytest.approx(0.9, abs=1e-6)
+        else:
+            assert target_pt.effective_prefix_hit_rate is not None
+            assert target_pt.effective_prefix_hit_rate < scenario.prefix_hit_rate
+
+
+def _chunk_step_floor(
+    bundle: LockedBundle,
+    parallel: rf.Parallel,
+    topology: rf.SliceTopology,
+    scenario: rf.TrafficScenario,
+    hit_rate: float,
+) -> rf.StepFloor:
+    """Return the floor of one step that prefills the whole uncached prompt.
+
+    Disagg prefill at PP 1 runs the uncached prompt as one step that attends
+    over the cached prefix.
+
+    Args:
+        bundle: Locked fixture bundle.
+        parallel: Prefill layout.
+        topology: Slice topology.
+        scenario: Scenario with prompt length.
+        hit_rate: Prefix-cache hit rate.
+
+    Returns:
+        Floor of the single prefill step.
+    """
+    uncached_tokens = max(1, math.ceil((1.0 - hit_rate) * scenario.isl))
+    n_chunks = 1
+    chunk_tokens = uncached_tokens / n_chunks
+    prior_tokens = (scenario.isl - uncached_tokens) + 0.5 * (
+        uncached_tokens - chunk_tokens
+    )
+    span_tokens = prior_tokens + chunk_tokens
+    return step_floor(
+        bundle.geometry,
+        rf.CHIPS["tpu7x"],
+        parallel,
+        StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            state_writes=0,
+            prefill_tokens=round(span_tokens),
+            prefix_hit_rate=prior_tokens / span_tokens,
+        ),
+        FloorOptions(dtypes=bundle.dtypes, topology=topology),
+    )
+
+
+def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
+    """Verify standalone prefill_pools clamp prefix hit rate and TTFT per c."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    hbm_reserve_gb = 40.0
+    scenario = rf.TrafficScenario(
+        name="prefill-pool-clamp",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(128,),
+        kv_working_set_turns=1.0,
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=8,
+            hbm_reserve_gb=hbm_reserve_gb,
+            topologies=(topo,),
+        ),
+    )
+    assert plan.prefill_pools
+    pairs_1x = {
+        _pool_identity(pt.prefill_pool): pt
+        for pt in plan.candidates
+        if pt.prefill_pool is not None and pt.prefill_pool.instances == 1
+    }
+    clamped_records = [
+        rec
+        for rec in plan.prefill_pools
+        if rec.effective_prefix_hit_rate is not None
+        and rec.effective_prefix_hit_rate < scenario.prefix_hit_rate
+    ]
+    assert clamped_records
+    for rec in plan.prefill_pools:
+        assert rec.kv_cache_capacity_tokens is not None
+        assert rec.effective_prefix_hit_rate is not None
+        pair_pt = pairs_1x.get(_pool_identity(rec.pool))
+        if pair_pt is not None:
+            assert rec.effective_prefix_hit_rate == pytest.approx(
+                pair_pt.effective_prefix_hit_rate, abs=1e-6
+            )
+    sample = clamped_records[0]
+    assert sample.effective_prefix_hit_rate is not None
+    sample_par = pool_to_parallel(sample.pool, topo)
+    assert sample.pool.pp == 1
+    whole_clamped = _chunk_step_floor(
+        bundle, sample_par, topo, scenario, sample.effective_prefix_hit_rate
+    )
+    assert sample.ttft_ms == pytest.approx(
+        whole_clamped.serial_estimate_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
+    )
+    assert sample.request_rate_per_instance == pytest.approx(
+        float(max(1, sample.pool.dp)) / whole_clamped.serial_estimate_s, rel=1e-6
+    )
+    whole_unclamped = _chunk_step_floor(
+        bundle, sample_par, topo, scenario, scenario.prefix_hit_rate
+    )
+    unclamped_floor_ms = whole_unclamped.hard_floor_s * UNIT_MILLIS_PER_SECOND
+    assert sample.ttft_floor_ms is not None
+    assert sample.ttft_floor_ms == pytest.approx(
+        whole_clamped.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
+    )
+    assert sample.ttft_floor_ms <= sample.ttft_ms + 1e-9
+    assert sample.ttft_floor_ms > unclamped_floor_ms
+
+
+def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
+    """Verify open-budget disagg pair search is a superset of budgeted search."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    max_instances = 10
+    scenario = rf.build_example_scenario(
+        "chat-8k1k", overrides=ScenarioOverrides(concurrencies=(64,))
+    )
+    open_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=None,
+            max_instances=max_instances,
+            topologies=(topo,),
+        ),
+    )
+    budgeted_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * (max_instances // 2),
+            max_instances=max_instances,
+            topologies=(topo,),
+        ),
+    )
+    open_keys = {
+        (
+            _pool_identity(pt.prefill_pool),
+            _pool_identity(pt.decode_pool),
+            pt.concurrency,
+        )
+        for pt in open_plan.candidates
+        if pt.prefill_pool is not None
+    }
+    budgeted_keys = {
+        (
+            _pool_identity(pt.prefill_pool),
+            _pool_identity(pt.decode_pool),
+            pt.concurrency,
+        )
+        for pt in budgeted_plan.candidates
+        if pt.prefill_pool is not None
+    }
+    assert budgeted_keys
+    assert budgeted_keys.issubset(open_keys)
+    assert len(open_keys) > len(budgeted_keys)
+
+
+def test_mixed_est_ttft_satisfies_closed_loop_littles_law() -> None:
+    """Verify mixed and disagg TTFT estimates satisfy closed-loop Little's law."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    for think_time_s in (5.0, 0.0):
+        for hbm_reserve_gb in (0.0, 35.0):
+            scenario = rf.build_example_scenario(
+                "chat-8k1k",
+                overrides=ScenarioOverrides(
+                    think_time_s=think_time_s, concurrencies=(128,)
+                ),
+            )
+            mixed_plan = rf.solve_serving_plan(
+                bundle.geometry,
+                bundle.dtypes,
+                chip,
+                scenario,
+                SolveOptions(
+                    mode="mixed",
+                    hbm_reserve_gb=hbm_reserve_gb,
+                    topologies=(topo,),
+                ),
+            )
+            assert mixed_plan.candidates
+            _assert_closed_loop_littles_law(mixed_plan.candidates, scenario)
+            disagg_plan = rf.solve_serving_plan(
+                bundle.geometry,
+                bundle.dtypes,
+                chip,
+                scenario,
+                SolveOptions(
+                    mode="disagg",
+                    include_pairs=True,
+                    max_chips=8,
+                    hbm_reserve_gb=hbm_reserve_gb,
+                    topologies=(topo,),
+                ),
+            )
+            assert disagg_plan.candidates
+            _assert_closed_loop_littles_law(disagg_plan.candidates, scenario)
+    for osl in (1, 16, 1024):
+        c1_disagg_scen = rf.TrafficScenario(
+            name=f"disagg-c1-zero-think-osl-{osl}",
+            isl=8192,
+            osl=osl,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(1,),
+            kv_working_set_turns=1.0,
+        )
+        c1_disagg_plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            c1_disagg_scen,
+            SolveOptions(
+                mode="disagg",
+                include_pairs=True,
+                max_chips=8,
+                topologies=(topo,),
+            ),
+        )
+        assert c1_disagg_plan.candidates
+        dec_steps = _decode_steps_per_req(osl, c1_disagg_scen.accept_len)
+        for pt in c1_disagg_plan.candidates:
+            dec_s = dec_steps * (
+                pt.est_tpot_ms * c1_disagg_scen.accept_len / UNIT_MILLIS_PER_SECOND
+            )
+            cycle_s = pt.est_ttft_ms / UNIT_MILLIS_PER_SECOND + dec_s
+            assert pt.request_rate_qps * cycle_s == pytest.approx(1.0, rel=1e-12)
+
+
+def _assert_short_think_monotonic_dp(
+    bundle: LockedBundle,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+) -> None:
+    """Verify short-OSL think-time mixed curves stay monotonic and bounded."""
+    concurrencies = tuple(range(1, 17))
+    base_scen = rf.TrafficScenario(
+        name="mono-dp-short-zero-think",
+        isl=4096,
+        osl=16,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    zero_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        base_scen,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    think_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        dc_replace(base_scen, name="mono-dp-short-think-05s", think_time_s=0.5),
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    rate_tol = 1e-9
+    for target in ((4, 2, 1), (2, 4, 8)):
+        zero_by_c = {
+            pt.concurrency: pt
+            for pt in zero_plan.candidates
+            if (pt.decode_pool.tp, pt.decode_pool.dp, pt.decode_pool.ep) == target
+            and (pt.decode_pool.pp, pt.decode_pool.pcp, pt.decode_pool.kv_split)
+            == (1, 1, 1)
+        }
+        think_by_c = {
+            pt.concurrency: pt
+            for pt in think_plan.candidates
+            if (pt.decode_pool.tp, pt.decode_pool.dp, pt.decode_pool.ep) == target
+            and (pt.decode_pool.pp, pt.decode_pool.pcp, pt.decode_pool.kv_split)
+            == (1, 1, 1)
+        }
+        assert set(zero_by_c) == set(concurrencies)
+        assert set(think_by_c) == set(concurrencies)
+        for prev_c, next_c in pairwise(concurrencies):
+            assert (
+                think_by_c[next_c].request_rate_qps
+                >= think_by_c[prev_c].request_rate_qps - rate_tol
+            )
+            assert (
+                think_by_c[next_c].output_throughput_per_chip
+                >= think_by_c[prev_c].output_throughput_per_chip - rate_tol
+            )
+        for conc in concurrencies:
+            assert (
+                think_by_c[conc].request_rate_qps
+                <= zero_by_c[conc].request_rate_qps + rate_tol
+            )
+
+
+def test_mixed_request_rate_monotonic_across_dp_boundaries() -> None:
+    """Verify mixed, think-time, and decode pool rates stay monotonic across DP."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    concurrencies = (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13)
+    target_tp = 2
+    target_dp = 4
+    target_ep = 8
+    dp_step_a = 4
+    dp_step_b = 5
+    dp_step_c = 8
+    dp_step_d = 9
+    dp_step_e = 12
+    dp_step_f = 13
+    for osl in (1, 16):
+        scenario = rf.TrafficScenario(
+            name=f"mono-dp-{osl}",
+            isl=4096,
+            osl=osl,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=concurrencies,
+            kv_working_set_turns=1.0,
+        )
+        plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            chip,
+            scenario,
+            SolveOptions(mode="mixed", topologies=(topo,)),
+        )
+        by_c = {
+            pt.concurrency: pt
+            for pt in plan.candidates
+            if pt.decode_pool.tp == target_tp
+            and pt.decode_pool.dp == target_dp
+            and pt.decode_pool.ep == target_ep
+            and pt.decode_pool.pp == 1
+            and pt.decode_pool.pcp == 1
+            and pt.decode_pool.kv_split == 1
+        }
+        assert set(by_c) == set(concurrencies)
+        for prev_c, next_c in pairwise(concurrencies):
+            assert (
+                by_c[next_c].request_rate_qps >= by_c[prev_c].request_rate_qps - 1e-12
+            )
+            assert (
+                by_c[next_c].output_throughput_per_chip
+                >= by_c[prev_c].output_throughput_per_chip - 1e-12
+            )
+        assert by_c[dp_step_b].request_rate_qps >= by_c[dp_step_a].request_rate_qps
+        assert by_c[dp_step_d].request_rate_qps >= by_c[dp_step_c].request_rate_qps
+        assert by_c[dp_step_f].request_rate_qps >= by_c[dp_step_e].request_rate_qps
+
+    think_concurrencies = tuple(range(1, 41))
+    think_scenario = rf.TrafficScenario(
+        name="mono-dp-think-5s",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=5.0,
+        concurrencies=think_concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    think_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        think_scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    think_by_c = {
+        pt.concurrency: pt
+        for pt in think_plan.candidates
+        if pt.decode_pool.tp == target_tp
+        and pt.decode_pool.dp == target_dp
+        and pt.decode_pool.ep == target_ep
+        and pt.decode_pool.pp == 1
+        and pt.decode_pool.pcp == 1
+        and pt.decode_pool.kv_split == 1
+    }
+    assert set(think_by_c) == set(think_concurrencies)
+    for prev_c, next_c in pairwise(think_concurrencies):
+        assert (
+            think_by_c[next_c].request_rate_qps
+            >= think_by_c[prev_c].request_rate_qps - 1e-12
+        )
+        assert (
+            think_by_c[next_c].output_throughput_per_chip
+            >= think_by_c[prev_c].output_throughput_per_chip - 1e-12
+        )
+    boundary_hi_a = 32
+    boundary_hi_b = 33
+    assert (
+        think_by_c[dp_step_d].request_rate_qps >= think_by_c[dp_step_c].request_rate_qps
+    )
+    assert (
+        think_by_c[boundary_hi_b].request_rate_qps
+        >= think_by_c[boundary_hi_a].request_rate_qps
+    )
+    think_dec_steps = _decode_steps_per_req(
+        think_scenario.osl, think_scenario.accept_len
+    )
+    for concurrency_val, pt in think_by_c.items():
+        cycle_s = (
+            pt.est_ttft_ms / UNIT_MILLIS_PER_SECOND
+            + think_dec_steps * (pt.est_tpot_ms / UNIT_MILLIS_PER_SECOND)
+            + think_scenario.think_time_s
+        )
+        assert pt.request_rate_qps * cycle_s == pytest.approx(
+            float(concurrency_val), rel=1e-12
+        )
+
+    decode_concurrencies = tuple(range(1, 14))
+    decode_scenario = rf.TrafficScenario(
+        name="mono-dp-decode-pool",
+        isl=4096,
+        osl=16,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=decode_concurrencies,
+        kv_working_set_turns=1.0,
+    )
+    decode_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        decode_scenario,
+        SolveOptions(mode="disagg", topologies=(topo,)),
+    )
+    dec_by_c = {
+        rec.concurrency: rec
+        for rec in decode_plan.decode_pools
+        if rec.pool.tp == target_tp
+        and rec.pool.dp == target_dp
+        and rec.pool.ep == target_ep
+        and rec.pool.pp == 1
+        and rec.pool.pcp == 1
+        and rec.pool.kv_split == 1
+    }
+    assert set(dec_by_c) == set(decode_concurrencies)
+    for prev_c, next_c in pairwise(decode_concurrencies):
+        assert (
+            dec_by_c[next_c].request_rate_per_instance
+            >= dec_by_c[prev_c].request_rate_per_instance - 1e-12
+        )
+        assert (
+            dec_by_c[next_c].output_throughput_per_chip
+            >= dec_by_c[prev_c].output_throughput_per_chip - 1e-12
+        )
+    assert (
+        dec_by_c[dp_step_b].request_rate_per_instance
+        >= dec_by_c[dp_step_a].request_rate_per_instance
+    )
+    assert (
+        dec_by_c[dp_step_d].request_rate_per_instance
+        >= dec_by_c[dp_step_c].request_rate_per_instance
+    )
+    assert (
+        dec_by_c[dp_step_f].request_rate_per_instance
+        >= dec_by_c[dp_step_e].request_rate_per_instance
+    )
+    _assert_short_think_monotonic_dp(bundle, chip, topo)
+
+
+def test_solve_output_throughput_and_qps_headline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify output_throughput_per_slice, QPS fields, and CLI headline columns."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.build_example_scenario(
+        "chat-8k1k", overrides=ScenarioOverrides(concurrencies=(16,))
+    )
+    paired_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="auto",
+            include_pairs=True,
+            max_chips=8,
+            topologies=(topo,),
+        ),
+    )
+    assert paired_plan.candidates
+    mixed_pts = [pt for pt in paired_plan.candidates if pt.mode == "mixed"]
+    disagg_pts = [pt for pt in paired_plan.candidates if pt.mode == "disagg"]
+    assert mixed_pts
+    assert disagg_pts
+    for pt in (*mixed_pts, *disagg_pts):
+        assert pt.output_throughput_per_slice == pytest.approx(
+            pt.request_rate_qps * float(scenario.osl), rel=1e-9
+        )
+        assert pt.output_throughput_per_chip == pytest.approx(
+            pt.output_throughput_per_slice / float(pt.total_chips), rel=1e-9
+        )
+    starved_scen = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(isl=8192, osl=128, concurrencies=(64,)),
+    )
+    starved_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        starved_scen,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=8,
+            topologies=(topo,),
+        ),
+    )
+    starved_dec_steps = _decode_steps_per_req(starved_scen.osl, starved_scen.accept_len)
+    starved_pts = [
+        pt
+        for pt in starved_plan.candidates
+        if pt.mode == "disagg"
+        and pt.decode_pool.resident_batch_cap is not None
+        and math.ceil(
+            pt.request_rate_qps
+            * starved_dec_steps
+            * (pt.est_tpot_ms * starved_scen.accept_len / UNIT_MILLIS_PER_SECOND)
+            / float(max(1, pt.decode_pool.instances * pt.decode_pool.dp))
+        )
+        < pt.decode_pool.resident_batch_cap
+    ]
+    assert starved_pts
+    for pt in starved_pts:
+        assert pt.output_throughput_per_slice == pytest.approx(
+            pt.request_rate_qps * float(starved_scen.osl), rel=1e-9
+        )
+        assert pt.output_throughput_per_chip == pytest.approx(
+            pt.output_throughput_per_slice / float(pt.total_chips), rel=1e-9
+        )
+    _assert_closed_loop_littles_law(tuple(starved_pts), starved_scen)
+    for rec in (*paired_plan.prefill_pools, *paired_plan.decode_pools):
+        assert rec.output_throughput_per_slice == pytest.approx(
+            rec.request_rate_per_instance * float(scenario.osl), rel=1e-9
+        )
+        assert rec.output_throughput_per_chip == pytest.approx(
+            rec.output_throughput_per_slice / float(rec.pool.chips_per_instance),
+            rel=1e-9,
+        )
+
+    cfg_path = tmp_path / "qwen.json"
+    cfg_path.write_text(
+        json.dumps(load_locked_config("qwen3_5_397b_fp8.json")), encoding="utf-8"
+    )
+    rc_pairs = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "auto",
+            "--pairs",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "16",
+            "--top-k",
+            "2",
+        ]
+    )
+    assert rc_pairs == 0
+    out_pairs = capsys.readouterr().out
+    assert "out_tok_chip" in out_pairs
+    assert "out_tok_slice" in out_pairs
+    assert "est_qps" in out_pairs
+    assert "tok_tput_chip" not in out_pairs
+
+    rc_pools = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "disagg",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "16",
+            "--top-k",
+            "2",
+        ]
+    )
+    assert rc_pools == 0
+    out_pools = capsys.readouterr().out
+    assert "out_tok_chip" in out_pools
+    assert "out_tok_slice" in out_pools
+    assert "qps_inst" in out_pools
+    assert "tok_tput_chip" not in out_pools
+
+
+def test_mixed_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
+    """Verify mixed think-time uses clamped hit rate without fake queue spikes."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=ScenarioOverrides(think_time_s=60.0, concurrencies=(128,)),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    assert plan.candidates
+    target_tp = 8
+    target_ep = 2
+    target_kv_split = 8
+    target_candidates = [
+        candidate
+        for candidate in plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.kv_split == target_kv_split
+    ]
+    assert target_candidates
+    max_non_spiked_ttft_ms = 5000.0
+    for candidate in target_candidates:
+        assert candidate.est_ttft_ms < max_non_spiked_ttft_ms
+    _assert_closed_loop_littles_law(plan.candidates, scenario)
+
+
+def test_disagg_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
+    """Verify disagg think-time loop converges monotonically with clamped KV hit."""
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    mono_scenario = rf.TrafficScenario(
+        name="disagg-think-mono",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=10.0,
+        concurrencies=(1, 2, 4, 8, 12, 16),
+        kv_working_set_turns=1.0,
+    )
+    mono_plan = rf.solve_serving_plan(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        tpu_chip,
+        mono_scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert mono_plan.candidates
+    _assert_closed_loop_littles_law(mono_plan.candidates, mono_scenario)
+    by_pair: dict[tuple[object, ...], dict[int, float]] = {}
+    for candidate in mono_plan.candidates:
+        if candidate.prefill_pool is None:
+            continue
+        key = (
+            _pool_identity(candidate.prefill_pool),
+            _pool_identity(candidate.decode_pool),
+        )
+        by_pair.setdefault(key, {})[candidate.concurrency] = candidate.request_rate_qps
+    assert by_pair
+    mono_rel_tol = 1e-6
+    for rates_by_c in by_pair.values():
+        ordered_c = sorted(rates_by_c)
+        for prev_c, next_c in pairwise(ordered_c):
+            assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    clamped_scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=ScenarioOverrides(think_time_s=60.0, concurrencies=(128,)),
+    )
+    clamped_plan = rf.solve_serving_plan(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        tpu_chip,
+        clamped_scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert clamped_plan.candidates
+    _assert_closed_loop_littles_law(clamped_plan.candidates, clamped_scenario)
+    target_prefill_ep = 8
+    target_decode_tp = 8
+    target_decode_ep = 2
+    target_decode_kv_split = 8
+    target_pairs = [
+        candidate
+        for candidate in clamped_plan.candidates
+        if candidate.prefill_pool is not None
+        and candidate.prefill_pool.ep == target_prefill_ep
+        and candidate.decode_pool.tp == target_decode_tp
+        and candidate.decode_pool.ep == target_decode_ep
+        and candidate.decode_pool.kv_split == target_decode_kv_split
+    ]
+    assert target_pairs
+    max_non_spiked_ttft_ms = 1000.0
+    for candidate in target_pairs:
+        assert candidate.est_ttft_ms < max_non_spiked_ttft_ms
+
+
+def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
+    """Verify c=1 mixed decode excludes the request's own prefill chunks."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    chunked_scenario = rf.TrafficScenario(
+        name="mixed-c1-32k128",
+        isl=32768,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+        prefill_chunk=2048,
+    )
+    chunked_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        chunked_scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    target_tp = 8
+    target_ep = 8
+    tp8_candidates = [
+        candidate
+        for candidate in chunked_plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.dp == 1
+        and candidate.decode_pool.pp == 1
+    ]
+    assert tp8_candidates
+    dec_steps = _decode_steps_per_req(chunked_scenario.osl, chunked_scenario.accept_len)
+    min_expected_chunked_qps = 1.35
+    max_pure_decode_tpot_ms = 2.0
+    for candidate in tp8_candidates:
+        assert candidate.p_mixed == 0.0
+        assert candidate.est_tpot_ms < max_pure_decode_tpot_ms
+        assert candidate.request_rate_qps > min_expected_chunked_qps
+        cycle_s = (
+            candidate.est_ttft_ms / UNIT_MILLIS_PER_SECOND
+            + dec_steps * candidate.est_tpot_ms / UNIT_MILLIS_PER_SECOND
+        )
+        assert candidate.request_rate_qps * cycle_s == pytest.approx(1.0, rel=1e-9)
+
+    unchunked_scenario = dc_replace(chunked_scenario, prefill_chunk=32768)
+    unchunked_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        unchunked_scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    unchunked_tp8 = [
+        candidate
+        for candidate in unchunked_plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.dp == 1
+        and candidate.decode_pool.pp == 1
+    ]
+    assert unchunked_tp8
+    min_expected_unchunked_qps = 1.75
+    assert max(c.request_rate_qps for c in unchunked_tp8) > min_expected_unchunked_qps
+
+
+def test_mixed_pp_tail_overflow_stays_monotonic_in_concurrency() -> None:
+    """Verify mixed request rate stays monotonic across c=1..12 for PP=1 and PP=4."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    concurrencies = tuple(range(1, 13))
+    cases = (
+        (
+            rf.TOPOLOGIES["2x2x1"],
+            rf.TrafficScenario(
+                name="mono-pp1-32k128",
+                isl=32768,
+                osl=128,
+                prefix_hit_rate=0.0,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=concurrencies,
+                kv_working_set_turns=1.0,
+            ),
+        ),
+        (
+            rf.TOPOLOGIES["2x2x2"],
+            rf.TrafficScenario(
+                name="mono-pp4-4k16",
+                isl=4096,
+                osl=16,
+                prefix_hit_rate=0.0,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=concurrencies,
+                kv_working_set_turns=1.0,
+            ),
+        ),
+    )
+    mono_rel_tol = 1e-6
+    for topo, scenario in cases:
+        plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            tpu_chip,
+            scenario,
+            SolveOptions(mode="mixed", topologies=(topo,)),
+        )
+        by_layout: dict[tuple[object, ...], dict[int, float]] = {}
+        for candidate in plan.candidates:
+            key = _pool_identity(candidate.decode_pool)
+            by_layout.setdefault(key, {})[candidate.concurrency] = (
+                candidate.request_rate_qps
+            )
+        assert by_layout
+        for rates_by_c in by_layout.values():
+            ordered_c = sorted(rates_by_c)
+            for prev_c, next_c in pairwise(ordered_c):
+                assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+
+def test_disagg_pair_uses_dp_buckets_and_matches_decode_pool_parity() -> None:
+    """Verify disagg pairs split DP replicas into buckets and stay monotonic."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    concurrencies = tuple(range(1, 9))
+    scenario = rf.build_example_scenario(
+        "chat-8k1k", overrides=ScenarioOverrides(concurrencies=concurrencies)
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    target_conc = 5
+    target_tp = 2
+    target_dp = 4
+    target_ep = 8
+    decode_pool_c5 = next(
+        record
+        for record in plan.decode_pools
+        if record.concurrency == target_conc
+        and record.pool.tp == target_tp
+        and record.pool.dp == target_dp
+        and record.pool.ep == target_ep
+    )
+    assert decode_pool_c5.tpot_ms is not None
+
+    pairs_dp4_c5 = [
+        candidate
+        for candidate in plan.candidates
+        if candidate.concurrency == target_conc
+        and candidate.prefill_pool is not None
+        and candidate.prefill_pool.instances == 1
+        and candidate.decode_pool.instances == 1
+        and candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.dp == target_dp
+        and candidate.decode_pool.ep == target_ep
+    ]
+    assert pairs_dp4_c5
+    assert any(
+        candidate.est_tpot_ms == pytest.approx(decode_pool_c5.tpot_ms, rel=1e-4)
+        for candidate in pairs_dp4_c5
+    )
+
+    by_pair: dict[tuple[object, ...], dict[int, float]] = {}
+    for candidate in plan.candidates:
+        if candidate.prefill_pool is None:
+            continue
+        key = (
+            _pool_identity(candidate.prefill_pool),
+            _pool_identity(candidate.decode_pool),
+        )
+        by_pair.setdefault(key, {})[candidate.concurrency] = candidate.request_rate_qps
+    assert by_pair
+    mono_rel_tol = 1e-6
+    for rates_by_c in by_pair.values():
+        ordered_c = sorted(rates_by_c)
+        for prev_c, next_c in pairwise(ordered_c):
+            assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+
+def test_pool_pareto_excludes_slo_violating_records() -> None:
+    """Verify pool Pareto frontier excludes records that fail scenario SLOs."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    base_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(concurrencies=(16,)),
+    )
+    baseline_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        base_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    assert baseline_plan.decode_pools
+    assert baseline_plan.prefill_pools
+    tpot_values = sorted(
+        rec.tpot_ms for rec in baseline_plan.decode_pools if rec.tpot_ms is not None
+    )
+    ttft_values = sorted(
+        rec.ttft_ms for rec in baseline_plan.prefill_pools if rec.ttft_ms is not None
+    )
+    min_pool_count = 2
+    assert len(tpot_values) >= min_pool_count
+    assert len(ttft_values) >= min_pool_count
+    tight_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(
+            concurrencies=(16,),
+            tpot_slo_ms=tpot_values[0] * 0.5,
+            ttft_slo_ms=ttft_values[0] * 0.5,
+        ),
+    )
+    tight_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        tight_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    assert tight_plan.decode_pools
+    assert tight_plan.prefill_pools
+    assert all(not rec.slo_met for rec in tight_plan.decode_pools)
+    assert all(not rec.is_pareto for rec in tight_plan.decode_pools)
+    assert all(not rec.slo_met for rec in tight_plan.prefill_pools)
+    assert all(not rec.is_pareto for rec in tight_plan.prefill_pools)
+
+    mixed_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(
+            concurrencies=(16,),
+            tpot_slo_ms=0.5 * (tpot_values[0] + tpot_values[-1]),
+            ttft_slo_ms=0.5 * (ttft_values[0] + ttft_values[-1]),
+        ),
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        mixed_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    for pool_records in (mixed_plan.decode_pools, mixed_plan.prefill_pools):
+        assert pool_records
+        assert any(rec.slo_met for rec in pool_records)
+        assert any(not rec.slo_met for rec in pool_records)
+        assert all(not rec.is_pareto for rec in pool_records if not rec.slo_met)
+        assert any(rec.is_pareto for rec in pool_records if rec.slo_met)
+
+
+def test_prefill_only_osl_one_ignores_tpot_slo() -> None:
+    """Verify OSL=1 workloads ignore tpot_slo_ms in verdicts and warnings."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="prefill-only-osl1",
+        isl=2048,
+        osl=1,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=60_000.0,
+        tpot_slo_ms=0.001,
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    assert mixed_plan.candidates
+    assert any(pt.slo_met for pt in mixed_plan.candidates)
+    assert not any("tpot_slo_ms" in w for w in mixed_plan.warnings)
+
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert disagg_plan.prefill_pools
+    assert not disagg_plan.decode_pools
+    assert disagg_plan.candidates
+    assert any(pt.slo_met for pt in disagg_plan.candidates)
+    assert not any("tpot_slo_ms" in w for w in disagg_plan.warnings)
