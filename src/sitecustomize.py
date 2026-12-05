@@ -103,8 +103,11 @@ class _VllmOmniCompatFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
        vllm#62151 (imported by `vllm_omni.entrypoints.cli.{main,serve}` and
        `vllm_omni.entrypoints.cli.benchmark.main`).
 
-    TODO: Remove _VllmOmniCompatFinder once vllm-omni cuts a release beyond
-    0.32.0rc1 compatible with vllm > 0.32.0.
+    TODO: Remove _VllmOmniCompatFinder once both blockers are resolved:
+    (1) vllm-project/vllm-omni-torchtpu#84 moves vllm-omni-torchtpu off
+    vllm-omni==0.32.0rc1 (superseding #39), and
+    (2) src/vllm_torchtpu/experimental/export/cli.py stops importing
+    `vllm.entrypoints.launchers.cli_args`.
     """
 
     _LAUNCHERS_PKG = "vllm.entrypoints.launchers"
