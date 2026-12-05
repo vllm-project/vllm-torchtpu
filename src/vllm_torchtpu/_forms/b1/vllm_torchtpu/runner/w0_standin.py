@@ -83,9 +83,9 @@ CAL_RUNS = 10
 CAL_FRACTIONS = (0.25, 0.5, 0.75, 1.0, 1.25)
 CAL_TOL_MS = 0.1
 CAL_ROUNDS = 8
-# Where nothing can be timed (the fake PJRT compile check): 400 trips under
-# _UNTIMED_MS, and the trip time assumed instead.
-_UNTIMED_MS = 0.05
+# Where nothing can be timed (the fake PJRT compile check): 400 trips add
+# under _UNTIMED_MS, and the trip time assumed instead.
+_UNTIMED_MS = 0.2
 _NOMINAL_TRIP_MS = 0.003
 _TEMPLATE = os.path.join(os.path.dirname(__file__), "w0_standin_selection.npz")
 
@@ -415,6 +415,8 @@ class StandIn:
         self.bank_m: torch.Tensor | None = None
         self.bank_s: torch.Tensor | None = None
         self.tp: Any = None
+        # Stand-in runs so far: the counter's value on a device that executes.
+        self.runs = 0
         atexit.register(self.log_counts, "exit")
 
     # Arming -----------------------------------------------------------------
@@ -605,6 +607,10 @@ class StandIn:
 
     def run(self, rows: int, positions, num_reqs: int, device):
         impl = self.programs[rows]
+        if getattr(positions, "_dynamo_dynamic_indices", None):
+            # A view carries no dynamic-dim stamp (see eagle3._static_shape_args).
+            positions = positions[:]
+        self.runs += 1
         mixed, streams, self.counter = impl(
             self.pool,
             positions,
@@ -657,8 +663,8 @@ class StandIn:
                     f"{ENV}: the bank capture took {got} rows from "
                     f"{len(captured)} steps, needs {BANK_ROWS}"
                 )
-            self.bank_m = torch.cat([m for m, _ in captured])[:BANK_ROWS]
-            self.bank_s = torch.cat([s for _, s in captured])[:BANK_ROWS]
+            self.bank_m = _bank(m for m, _ in captured)
+            self.bank_s = _bank(s for _, s in captured)
             logger.info(
                 "q38 W0_STANDIN bank: %d rows from %d stock decode steps of %d "
                 "requests with distinct prompts of %d tokens; mixed %s %s, "
@@ -716,19 +722,27 @@ class StandIn:
             )
             t0 = self._timed(rows, 0, device, CAL_RUNS)
             t1 = self._timed(rows, 400, device, CAL_RUNS)
-            if t1 < _UNTIMED_MS:
-                # 400 trips take over 1 ms on a TensorCore: no device executes
-                # here (the fake PJRT compile check).
+            if t1 - t0 < _UNTIMED_MS:
+                # 400 trips take over 1 ms on a TensorCore. A device that
+                # executes the program advances the counter once a run.
+                executed = int(self.counter.cpu()[0]) == self.runs
+                if executed:
+                    raise RuntimeError(
+                        f"{ENV}: bucket {rows}: the program runs but 400 trips "
+                        f"took {t1:.4f} ms against {t0:.4f} ms at none"
+                    )
                 n = max(1, round(target / _NOMINAL_TRIP_MS))
                 self.trips_t[rows] = torch.tensor([n], dtype=torch.int32, device=device)
                 self.dials[rows] = Dial(target, n, None, "not timed")
                 logger.info(
-                    "q38 W0_STANDIN bucket %d: dial %.3f ms, trips %d, not timed "
-                    "(400 trips took %.4f ms: no device time)",
+                    "q38 W0_STANDIN bucket %d: dial %.3f ms, trips %d, NOT TIMED: "
+                    "400 trips %.4f ms, none %.4f ms, the counter not advanced "
+                    "(no device executes, as under the fake PJRT)",
                     rows,
                     target,
                     n,
                     t1,
+                    t0,
                 )
                 continue
             per = (t1 - t0) / 400.0
@@ -803,6 +817,21 @@ class StandIn:
             dict(sorted(kinds["stock"].items())),
             dials,
         )
+
+
+def _bank(parts) -> torch.Tensor:
+    """The first BANK_ROWS captured rows as one standalone tensor (a view
+    would be re-materialized before every run)."""
+    from vllm_torchtpu.utils import fresh_buffer
+
+    taken, rows = [], 0
+    for t in parts:
+        taken.append(t)
+        rows += int(t.shape[0])
+        if rows >= BANK_ROWS:
+            break
+    bank = torch.cat(taken)
+    return bank if rows == BANK_ROWS else fresh_buffer(bank[:BANK_ROWS])
 
 
 def _natural_bucket(paddings: Sequence[int], rows: int) -> int:
