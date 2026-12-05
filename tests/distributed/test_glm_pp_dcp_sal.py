@@ -156,6 +156,18 @@ def _pp_producer():
     return worker
 
 
+def _identity_producer():
+    worker = _make_raiden_worker(
+        tp_rank=0, tp_size=DCP, block_size=PAGE, interleave_size=4
+    )
+    worker.vllm_config.parallel_config.decode_context_parallel_size = DCP
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
+        "destination_cp_kv_cache_interleave_size": 4,
+    }
+    return worker
+
+
 def _dcp_decode(*, interleave=PAGE):
     worker = _make_raiden_worker(
         tp_rank=0,
@@ -456,6 +468,9 @@ class _ManifestBuilt(Exception):
         ("dcp_decode_interleave_4", None),
         ("tp1_decode", "only on a DCP engine, got topology dp1_decode"),
         ("pp_producer", "only on a DCP engine, got topology tp1_prefill"),
+        # Under DCP identity a TP/DCP producer ships its SEQ_ALONG_LANE pages
+        # to the same-index decode rank; the checks above do not apply.
+        ("identity_producer", None),
     ],
 )
 def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
@@ -466,9 +481,14 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
             tp_rank=0, tp_size=1, is_producer=False, block_size=PAGE
         ),
         "pp_producer": _pp_producer,
+        "identity_producer": _identity_producer,
     }[engine]()
     worker.named_kv_caches = _stage_caches(STAGE_LAYERS[0])
     with (
+        patch(
+            f"{_MOD}._raiden_glm_dcp_identity",
+            return_value=engine == "identity_producer",
+        ),
         patch.object(worker, "_raiden_stage3_enabled", return_value=True),
         patch.object(worker, "_maybe_host_reshard_store"),
         patch(f"{_MOD}._resolved_reshard_controller_address", return_value="c:1"),
@@ -502,19 +522,22 @@ def test_sal_decode_check_refuses_a_producer():
 
 
 @pytest.mark.parametrize(
-    ("dcp", "interleave", "sal", "refused"),
+    ("dcp", "interleave", "sal", "identity", "refused"),
     [
-        (DCP, PAGE, True, False),
-        (DCP, 4, True, True),
+        (DCP, PAGE, True, False, False),
+        (DCP, 4, True, False, True),
         # Packed rows: no startup constraint; every load still compares the
         # producer's dst_interleave_size with this launch value.
-        (DCP, 4, False, False),
+        (DCP, 4, False, False, False),
         # No DCP: the worker's admission refuses SEQ_ALONG_LANE instead.
-        (1, 1, True, False),
+        (1, 1, True, False, False),
+        # DCP identity keeps the configured interleave: rank k loads producer
+        # rank k's pages whole, at any interleave.
+        (DCP, 4, True, True, False),
     ],
 )
 def test_scheduler_checks_the_launch_interleave_of_a_sal_dcp_decode(
-    dcp, interleave, sal, refused
+    dcp, interleave, sal, identity, refused
 ):
     cfg = _make_vllm_config(
         is_producer=False, block_size=PAGE, tp_size=DCP, interleave_size=interleave
@@ -524,6 +547,7 @@ def test_scheduler_checks_the_launch_interleave_of_a_sal_dcp_decode(
         patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=sal),
+        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=identity),
         patch(f"{_MOD}.dist_utils.get_kv_ips", return_value="127.0.0.1"),
         patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=9100),
     ):
