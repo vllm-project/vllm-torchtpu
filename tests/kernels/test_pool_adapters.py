@@ -376,6 +376,123 @@ class TestLaneSplitGather:
 
 
 @pytest.mark.tpu_test
+class TestLaneMergeGather:
+    """out_lanes wider than pool lanes (a state row wider than a pool row,
+    e.g. a 512-wide value head on a 256-lane pool): wide row ``r`` is the
+    pool-lane view's rows ``[r * m, (r + 1) * m)`` side by side, for
+    ``m = out_lanes // lanes``, so the pool layout is unchanged."""
+
+    NB, BS, KH, PACK, LANES = 6, 64, 1, 2, 256
+    OUT_LANES = 512
+
+    def _pool(self):
+        return _arange_pool(
+            (self.NB, self.BS, self.KH, self.PACK, self.LANES), jnp.bfloat16
+        )
+
+    def _vals(self, num_reqs, ntok):
+        # One f32 per pool token row and lane; merged into OUT_LANES rows.
+        rows = ntok * self.LANES // self.OUT_LANES
+        rng = np.random.default_rng(2)
+        return jnp.asarray(
+            rng.standard_normal((num_reqs, rows, self.OUT_LANES)), dtype=jnp.float32
+        )
+
+    def test_f32_lane_merge_matches_reference(self):
+        pool = self._pool()
+        idx = jnp.array([2, 0], dtype=jnp.int32)
+        narrow = pool_adapters.gather_region(
+            pool, idx, tok0=0, ntok=self.BS, out_dtype=jnp.float32
+        )
+        wide = pool_adapters.gather_region(
+            pool,
+            idx,
+            tok0=0,
+            ntok=self.BS,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+        )
+        ref = narrow.reshape(narrow.shape[0], -1, self.OUT_LANES)
+        assert wide.shape == ref.shape, (wide.shape, ref.shape)
+        assert (wide.view(jnp.int32) == ref.view(jnp.int32)).all()
+
+    def test_f32_lane_merge_scatter_preserves_rest_of_block(self):
+        pool = self._pool()
+        before = np.asarray(pool.view(jnp.int16))
+        idx = jnp.array([3, 1], dtype=jnp.int32)
+        ntok = self.BS // 2
+        vals = self._vals(2, ntok)
+        pool2 = pool_adapters.scatter_region(pool, vals, idx, tok0=0, ntok=ntok)
+        got = pool_adapters.gather_region(
+            pool2,
+            idx,
+            tok0=0,
+            ntok=ntok,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+        )
+        assert (got.view(jnp.int32) == vals.view(jnp.int32)).all()
+        after = np.asarray(pool2.view(jnp.int16))
+        np.testing.assert_array_equal(after[:, ntok:], before[:, ntok:])
+        untouched = [b for b in range(self.NB) if b not in (1, 3)]
+        np.testing.assert_array_equal(after[untouched], before[untouched])
+        # Matches what a pool-lane scatter of the same bytes writes.
+        pool3 = pool_adapters.scatter_region(
+            pool, vals.reshape(2, -1, self.LANES), idx, tok0=0, ntok=ntok
+        )
+        assert (pool3.view(jnp.int16) == pool2.view(jnp.int16)).all()
+
+    def test_split_lane_merge_matches_per_block_and_roundtrips(self):
+        # Manager block = 3 kernel blocks: the window path.
+        pool = self._pool()
+        mgr = jnp.array([1, 0], dtype=jnp.int32)
+        multi = pool_adapters.gather_region(
+            pool,
+            mgr,
+            tok0=0,
+            ntok=2 * self.BS,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+            split=3,
+        )
+        singles = jnp.concatenate(
+            [
+                pool_adapters.gather_region(
+                    pool,
+                    mgr * 3 + j,
+                    tok0=0,
+                    ntok=self.BS,
+                    out_dtype=jnp.float32,
+                    out_lanes=self.OUT_LANES,
+                )
+                for j in range(2)
+            ],
+            axis=1,
+        )
+        assert multi.shape == singles.shape
+        assert (multi.view(jnp.int32) == singles.view(jnp.int32)).all()
+
+        vals = self._vals(2, 2 * self.BS)
+        pool2 = pool_adapters.scatter_region(
+            pool, vals, mgr, tok0=0, ntok=2 * self.BS, split=3
+        )
+        got = pool_adapters.gather_region(
+            pool2,
+            mgr,
+            tok0=0,
+            ntok=2 * self.BS,
+            out_dtype=jnp.float32,
+            out_lanes=self.OUT_LANES,
+            split=3,
+        )
+        assert (got.view(jnp.int32) == vals.view(jnp.int32)).all()
+        # The third kernel block of each manager block is copied through.
+        before = np.asarray(pool.view(jnp.int16))
+        after = np.asarray(pool2.view(jnp.int16))
+        np.testing.assert_array_equal(after[[2, 5]], before[[2, 5]])
+
+
+@pytest.mark.tpu_test
 class TestPartialSelfConsistency:
     """Production needs gather/scatter to be mutual inverses per window
     (linear byte order is NOT the contract — Mosaic bitcast interleaves
