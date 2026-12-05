@@ -547,7 +547,7 @@ def _raiden_seq_on_lane_layout() -> bool:
     module; the token-major path is untouched."""
     from vllm import envs as vllm_envs
 
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT in ("HND", "LBHNC", "BLHNC")
 
 
 def _raiden_dst_shards() -> int:

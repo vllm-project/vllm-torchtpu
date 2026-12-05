@@ -701,6 +701,43 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+_BLOCK_MAJOR_LAYOUT_ALIASES = {
+    "NHD": "BLNHC",
+    "HND": "BLHNC",
+}
+
+
+def _resolve_tpu_kv_cache_layout(
+    vllm_config: "VllmConfig",
+    supported: list[str],
+):
+    """Resolve and record `cache_config.kv_cache_layout` for TPU.
+
+    Legacy 3-letter `NHD`/`HND` env aliases carry only intra-page order; when
+    `VLLM_TPU_BLOCK_MAJOR_KV=1`, translate them to `BLNHC`/`BLHNC` at this
+    boundary without mutating `os.environ`. Explicit 5-letter names pass
+    untouched to upstream `resolve_kv_cache_layout` and fail closed if
+    unsupported.
+    """
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+
+    cache_config = vllm_config.cache_config
+    requested = (
+        cache_config.kv_cache_layout
+        if cache_config.kv_cache_layout is not None
+        else vllm_envs.VLLM_KV_CACHE_LAYOUT
+    )
+    if envs.VLLM_TPU_BLOCK_MAJOR_KV and requested in _BLOCK_MAJOR_LAYOUT_ALIASES:
+        mapped = _BLOCK_MAJOR_LAYOUT_ALIASES[requested]
+        if mapped not in supported:
+            raise ValueError(
+                f"VLLM_KV_CACHE_LAYOUT={requested} (block-major: {mapped}) "
+                f"does not satisfy every supported set; valid layouts: {supported}."
+            )
+        cache_config.kv_cache_layout = mapped
+    return resolve_kv_cache_layout(vllm_config, [supported])
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -1159,15 +1196,12 @@ class TpuPlatform(Platform):
         # explicitly here through vLLM's API and publish the same CacheConfig
         # value to workers, rather than maintaining a process-global getter.
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
-        from vllm.v1.attention.backends.utils import (
-            get_flashinfer_layout_string,
-            resolve_kv_cache_layout,
-        )
-        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+        from vllm.v1.attention.backends.utils import get_flashinfer_layout_string
 
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            is_seq_along_lane_vllm_layout,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1195,11 +1229,14 @@ class TpuPlatform(Platform):
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
-        layout = resolve_kv_cache_layout(vllm_config, [supported])
+        layout = _resolve_tpu_kv_cache_layout(vllm_config, supported)
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so
         # also check each layer's typed ModelArchitectureConfig view.
-        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
+        if (
+            is_seq_along_lane_vllm_layout(layout)
+            and vllm_config.model_config is not None
+        ):
             arch_config = vllm_config.model_config.model_arch_config
             has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
                 arch_config[i].head_size == 64

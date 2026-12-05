@@ -58,6 +58,7 @@ from vllm_torchtpu import utils
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
+    PallasAttentionBackendImpl,
     PallasBatchedRPAAttentionBackend,
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
@@ -1572,7 +1573,14 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        stub_layers = {}
+        for name in layer_names:
+            layer = MagicMock(spec=Attention)
+            layer.get_attn_backend.return_value = PallasAttentionBackend
+            layer.impl = MagicMock(spec=PallasAttentionBackendImpl)
+            stub_layers[name] = layer
+        self.runner.vllm_config.compilation_config.static_forward_context = stub_layers
+        self.runner.mesh = None
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
         # The block-major topology gates read parallel_config (PCP/PP).

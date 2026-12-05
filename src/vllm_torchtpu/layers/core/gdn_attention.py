@@ -797,7 +797,7 @@ def run_jax_gdn_attention_pcp_tp_prefill(
 def _is_seq_along_lane_pool() -> bool:
     """True if pool uses the SEQ_ON_LANE
     (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    return envs.VLLM_KV_CACHE_LAYOUT in ("HND", "LBHNC", "BLHNC")
 
 
 def _as_logical_block_pool(

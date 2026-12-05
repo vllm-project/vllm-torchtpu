@@ -100,7 +100,7 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
 def _raiden_seq_on_lane_layout() -> bool:
     from vllm import envs as vllm_envs
 
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    return vllm_envs.VLLM_KV_CACHE_LAYOUT in ("HND", "LBHNC", "BLHNC")
 
 
 def raiden_qwen35_admission_topology(
