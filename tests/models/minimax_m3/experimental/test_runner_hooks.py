@@ -1,0 +1,152 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MiniMaxM3Hooks on the stock runner: the top-k choice reaches the sampler
+and the rejection sampler, a synthetic verify chunk is sampled by the hooks,
+and the verify warm-up replaces the stock sweep."""
+
+from types import SimpleNamespace
+
+import torch
+
+from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import runner as mm_runner
+from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
+from vllm_torchtpu.runner.model_adapters import VerifyChunk
+
+
+def _runner(no_top_k: bool, spec: bool = True):
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3) if spec else None,
+        input_batch=SimpleNamespace(no_top_k=no_top_k),
+        _sampler_applies_topk_topp=lambda: True,
+        _hidden_states_dtype=torch.float32,
+        device="cpu",
+    )
+
+
+def _chunk(md, **kwargs):
+    return VerifyChunk(
+        logits=torch.zeros(2, 8),
+        md=md,
+        grammar_output=None,
+        scheduler_output=None,
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        sampling_generator=None,
+        **kwargs,
+    )
+
+
+def test_sampler_applies_top_k_only_when_a_request_sets_it():
+    assert MiniMaxM3Hooks.sampler_applies_top_k(_runner(no_top_k=False))
+    assert not MiniMaxM3Hooks.sampler_applies_top_k(_runner(no_top_k=True))
+    # Without spec decode the stock graph keeps top-k.
+    assert MiniMaxM3Hooks.sampler_applies_top_k(_runner(True, spec=False))
+
+
+def test_sample_from_logits_passes_the_step_choice(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        mm_runner,
+        "sample_from_logits_top_k",
+        lambda *a, **k: calls.append(k["apply_top_k"]) or torch.zeros(2, 1),
+    )
+    monkeypatch.setattr(mm_runner, "synchronize_tensors", lambda out: None)
+    hooks = MiniMaxM3Hooks()
+    args = (torch.zeros(2, 8), torch.ones(2, 1), torch.zeros(2, 8))
+    args += (torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1))
+    hooks.sample_from_logits(_runner(no_top_k=True), *args)
+    hooks.sample_from_logits(_runner(no_top_k=False), *args)
+    assert calls == [False, True]
+    # The stock sweep warms the full graph and, once per shape, top-p only.
+    calls.clear()
+    hooks.sample_from_logits(_runner(no_top_k=True), *args, precompile=True)
+    assert calls == [True, False]
+    calls.clear()
+    hooks.sample_from_logits(
+        _runner(no_top_k=True), *args, precompile=True, all_greedy=True
+    )
+    assert calls == [True]
+
+
+def test_sample_verify_chunk_returns_planned_outputs_else_stock():
+    hooks = MiniMaxM3Hooks()
+    out = torch.ones(2, 4, dtype=torch.int32)
+    assert (
+        hooks.sample_verify_chunk(
+            object(), _chunk(SimpleNamespace(synthetic_output=out))
+        )
+        is out
+    )
+    # Not planned: the stock rejection sampler, with the step's top-k choice.
+    md = SimpleNamespace(synthetic_output=None, synthetic_verify=None)
+    assert hooks.sample_verify_chunk(_runner(no_top_k=True), _chunk(md)) is None
+    assert hooks.verify_applies_top_k is False
+
+
+def test_verify_logits_declines_without_synthetic_verify(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", False, raising=False)
+    hooks = MiniMaxM3Hooks()
+    md = SimpleNamespace(draft_token_ids=torch.zeros(4, dtype=torch.int32))
+    runner = SimpleNamespace(rejection_sampler=None)
+    assert hooks.verify_logits(runner, None, torch.zeros(4, 2), None, md=md) is None
+    assert hooks.verify_logits(runner, None, torch.zeros(4, 2), None) is None
+
+
+def test_precompile_verify_runs_the_stock_sweep_with_top_k(monkeypatch):
+    monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", False, raising=False)
+    hooks = MiniMaxM3Hooks()
+    seen = []
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        rejection_sampler=SimpleNamespace(synthetic_mode=False),
+        _precompile_rejection_sampler=lambda: seen.append(
+            ("stock", hooks.warming_stock_sampler, hooks.verify_applies_top_k)
+        ),
+    )
+    monkeypatch.setattr(
+        hooks, "_precompile_rejection_sampler_top_p", lambda r: seen.append("top_p")
+    )
+    monkeypatch.setattr(hooks, "rejection_sampler_pairs", lambda r: [])
+    hooks.verify_applies_top_k = False
+    assert hooks.precompile_verify(runner) is True
+    assert seen == [("stock", True, True), "top_p"]
+    assert hooks.warming_stock_sampler is False
+
+
+def test_on_load_installs_the_reference_rejection_sampler(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.experimental import canonical_buffers
+
+    monkeypatch.setattr(canonical_buffers, "canonicalize", lambda model, name: None)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOP_P_KERNEL", False, raising=False)
+    monkeypatch.setattr(envs, "TPU_DRAFT_DCP_PAIR_MERGE", False, raising=False)
+    monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ROW_SPLIT", False, raising=False)
+    created = []
+    monkeypatch.setattr(
+        mm_runner._TopKRejectionSampler,
+        "__init__",
+        lambda self, hooks, cfg, device: created.append(hooks),
+    )
+    hooks = MiniMaxM3Hooks()
+    runner = SimpleNamespace(
+        rejection_sampler=object(),
+        speculative_config=SimpleNamespace(),
+        device="cpu",
+        model=None,
+        _is_async_drafter=False,
+    )
+    hooks.on_load(runner)
+    assert isinstance(runner.rejection_sampler, mm_runner._TopKRejectionSampler)
+    assert created == [hooks]
