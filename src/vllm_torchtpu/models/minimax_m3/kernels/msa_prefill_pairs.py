@@ -149,9 +149,7 @@ def _plan(
         [jnp.ones((n, 1), bool), key[:, 1:] != key[:, :-1]], axis=1
     )
     index = jnp.arange(width, dtype=jnp.int32)[None]
-    starts, page_keys = jax.lax.sort(
-        (jnp.where(new, index, _NONE), key), dimension=1, is_stable=False, num_keys=1
-    )
+    starts, page_keys = _page_starts(new, index, key, key_bound)
     num_pairs = jnp.sum(valid, axis=1, dtype=jnp.int32)
     num_pages = jnp.sum(new, axis=1, dtype=jnp.int32)
     starts = jnp.where(index < num_pages[:, None], starts, num_pairs[:, None])
@@ -164,6 +162,27 @@ def _plan(
         jnp.pad(page_keys, tail),
         jnp.stack([num_pairs, num_pages], axis=1),
     )
+
+
+def _page_starts(new, index, key, key_bound: int):
+    """Each page's first pair (``index`` where ``new``) and its key, in pair
+    order at the front of the row (past the pages: unspecified). A one-operand
+    sort takes about half the time of a two-operand one, so when both fit 31
+    bits they sort as one unsigned word ``index << key bits | key`` (never the
+    all-ones word that marks no page)."""
+    key_bits = max(1, (key_bound - 1).bit_length())
+    if _tok_bits(index.shape[-1]) + key_bits > 31:
+        return jax.lax.sort(
+            (jnp.where(new, index, _NONE), key),
+            dimension=1,
+            is_stable=False,
+            num_keys=1,
+        )
+    none = jnp.uint32(jnp.iinfo(jnp.uint32).max)
+    word = (index.astype(jnp.uint32) << key_bits) | key.astype(jnp.uint32)
+    word = jax.lax.sort(jnp.where(new, word, none), dimension=1, is_stable=False)
+    page_keys = word & ((1 << key_bits) - 1)
+    return (word >> key_bits).astype(jnp.int32), page_keys.astype(jnp.int32)
 
 
 def _dot(a, b, b_contract: int, interpret: bool, precision=None):
