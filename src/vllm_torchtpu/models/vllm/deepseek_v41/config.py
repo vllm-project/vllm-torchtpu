@@ -191,6 +191,14 @@ def verify_and_update_config(config: "VllmConfig") -> None:
             "[DSV41] TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD is "
             "deprecated; use --engram-config instead"
         )
+    if config.engram_config.cpu_offload:
+        # The Engram uploads' premapped pool (env_override sizes it only for
+        # the environment variable). Set before the workers start: torch_tpu
+        # reads it at import, and unset means none (every host-to-device copy
+        # then takes the staged slow path).
+        from vllm_torchtpu.env_override import ENGRAM_PREMAPPED_BYTES
+
+        os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(ENGRAM_PREMAPPED_BYTES))
     parallel = config.parallel_config
     if envs.TPU_DEEPSEEK_V41_IMPL != "v2":
         raise ValueError("DSV41 serving uses v2; remove TPU_DEEPSEEK_V41_IMPL")
