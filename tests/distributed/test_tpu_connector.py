@@ -6320,6 +6320,25 @@ def test_glm_admission_topology_rejects_unsupported_shapes(
 
 
 # ---------------------------------------------------------------------------
+# GLM-5.2 SEQ_ALONG_LANE indexer cache under Raiden GLM admission.
+# ---------------------------------------------------------------------------
+
+
+def test_glm_admission_accepts_seq_along_lane_indexer_only_on_dcp_engine():
+    worker = _make_raiden_worker(tp_rank=0, tp_size=8, block_size=256)
+    worker.named_kv_caches = {"model.layers.0.self_attn.indexer": object()}
+
+    with (
+        patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+        patch.object(worker, "_maybe_host_reshard_store"),
+        patch(f"{_MOD}._resolved_reshard_controller_address", return_value="c:1"),
+        patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
+        pytest.raises(ValueError, match="only on a DCP engine, got topology tp8_"),
+    ):
+        worker._admit_raiden_glm_kv_cache(MagicMock(kv_cache_raw_tensors=()))
+
+
+# ---------------------------------------------------------------------------
 # DeepSeek-V4 worker plan and per-group span registration
 # ---------------------------------------------------------------------------
 
