@@ -185,6 +185,7 @@ def _benchmark_pooled_five(pool, qkv, b, a, conv_weight, conv_bias, a_log, dt_bi
             d_v=BENCH_D_V,
             kernel_size=BENCH_KERNEL_SIZE,
             pool_block_tokens=BENCH_MANAGER_TOKENS,
+            seq_along_lane=False,
         )
         return state_pool, output
 
@@ -380,6 +381,7 @@ def _fresh_prefill(pool, qkv, b, a, weights, *, state_block, ckpt):
         d_v=BENCH_D_V,
         kernel_size=BENCH_KERNEL_SIZE,
         pool_block_tokens=BENCH_MANAGER_TOKENS,
+        seq_along_lane=False,
         **extra,
     )
 

@@ -70,6 +70,7 @@ def _vllm_config(
         ),
         cache_config=SimpleNamespace(
             block_size=block_size,
+            kv_cache_layout=None,
             mamba_block_size=4096,
             mamba_page_size_padded=mamba_page_size_padded,
             mamba_cache_mode=None,
@@ -2165,3 +2166,114 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+@pytest.mark.parametrize(
+    ("layout_name", "expected_seq_along_lane"),
+    [
+        ("LBHNC", True),
+        ("LBNHC", False),
+        ("BLHNC", True),
+        ("BLNHC", False),
+    ],
+)
+def test_pooled_gdn_ops_read_seq_along_lane_from_cache_config_without_env(
+    monkeypatch, layout_name, expected_seq_along_lane
+):
+    """Pooled GDN ops (normal and PCP) must derive `seq_along_lane` from
+    `vllm_config.cache_config.kv_cache_layout` in `__init__` even when
+    `VLLM_KV_CACHE_LAYOUT` is unset."""
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        from vllm_torchtpu import envs as tpu_envs
+
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", False)
+        vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        vllm_config.cache_config.kv_cache_layout = layout_name
+        vllm_config.cache_config.block_size = 256
+        vllm_config.parallel_config.prefill_context_parallel_size = 8
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 16
+
+        def fake_super_init(self, *_args, **_kwargs):
+            self.prefix = "language_model.model.layers.0.linear_attn"
+            self.num_k_heads = 64
+            self.gqa_interleaved_layout = False
+            self.num_v_heads = 64
+            self.tp_size = 1
+            self.head_k_dim = 128
+            self.head_v_dim = 128
+            self.conv_kernel_size = 4
+            self.num_spec = 0
+            self.conv1d = SimpleNamespace(bias=None)
+            self.model_config = SimpleNamespace(
+                dtype=torch.bfloat16,
+                architecture="Qwen3_5MoeForCausalLM",
+            )
+            self.cache_config = SimpleNamespace(
+                mamba_cache_dtype="bfloat16",
+                mamba_ssm_cache_dtype="float32",
+            )
+
+        captured_wrapped: dict[str, object] = {}
+
+        def fake_shared_mamba_op(op_name, key, wrapped_fn, *_args, **_kwargs):
+            captured_wrapped["pooled"] = wrapped_fn
+            captured_wrapped["pooled_key"] = key
+            return MagicMock()
+
+        def fake_pcp_jax_op(_op_name, wrapped_fn, **_kwargs):
+            captured_wrapped["pcp"] = wrapped_fn
+            return MagicMock()
+
+        with (
+            set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config),
+            patch.object(
+                gdn_attention_op.QwenGatedDeltaNetAttention,
+                "__init__",
+                fake_super_init,
+            ),
+            patch.object(VllmGatedDeltaNetAttention, "_create_conv1d"),
+            patch.object(VllmGatedDeltaNetAttention, "_build_gdn_op"),
+            patch.object(
+                VllmGatedDeltaNetAttention, "_pcp_streaming_enabled", return_value=True
+            ),
+            patch.object(
+                gdn_attention_op,
+                "get_or_create_pcp_mesh",
+                return_value=SimpleNamespace(shape={"pcp": 8, "tp": 1}),
+            ),
+            patch.object(gdn_attention_op, "get_pcp_world_size", return_value=8),
+            patch.object(
+                gdn_attention_op,
+                "get_shared_mamba_jax_op",
+                side_effect=fake_shared_mamba_op,
+            ),
+            patch.object(
+                gdn_attention_op.pallas,
+                "jax_op",
+                side_effect=fake_pcp_jax_op,
+            ),
+            patch.object(
+                gdn_attention_op,
+                "run_jax_gdn_attention_pooled",
+                return_value=(MagicMock(), MagicMock()),
+            ) as mock_pooled,
+            patch.object(
+                gdn_attention_op,
+                "run_jax_gdn_attention_pooled_pcp_prefill_projection",
+                return_value=(MagicMock(), MagicMock(), MagicMock()),
+            ) as mock_pcp,
+        ):
+            attn = VllmGatedDeltaNetAttention()
+            assert attn._seq_along_lane_pool is expected_seq_along_lane
+            assert captured_wrapped["pooled_key"][-1] is expected_seq_along_lane
+            captured_wrapped["pooled"](*([MagicMock()] * 12))
+            captured_wrapped["pcp"](*([MagicMock()] * 14))
+
+        assert mock_pooled.call_args.kwargs["seq_along_lane"] is expected_seq_along_lane
+        assert mock_pcp.call_args.kwargs["seq_along_lane"] is expected_seq_along_lane
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()

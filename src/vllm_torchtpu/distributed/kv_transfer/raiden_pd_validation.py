@@ -97,10 +97,10 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
     return getattr(model_config, "architecture", None) in KIMI_ARCHITECTURES
 
 
-def _raiden_seq_on_lane_layout() -> bool:
-    from vllm import envs as vllm_envs
+def _raiden_seq_on_lane_layout(vllm_config: Any | None = None) -> bool:
+    from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    return is_seq_along_lane_vllm_config(vllm_config)
 
 
 def raiden_qwen35_admission_topology(
@@ -117,7 +117,7 @@ def raiden_qwen35_admission_topology(
     dp_size = int(parallel_config.data_parallel_size or 1)
     pp_size = int(parallel_config.pipeline_parallel_size or 1)
     use_seq_on_lane = (
-        _raiden_seq_on_lane_layout() if seq_on_lane is None else seq_on_lane
+        _raiden_seq_on_lane_layout(vllm_config) if seq_on_lane is None else seq_on_lane
     )
     if use_seq_on_lane and dp_size == pp_size == 1:
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)

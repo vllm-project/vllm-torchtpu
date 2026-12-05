@@ -1744,8 +1744,8 @@ def _attention_backend_page(
     `get_kv_cache_shape`, padding and KV cache layout included.
     """
     from vllm.config import set_current_vllm_config
-    from vllm.v1.worker.utils import select_common_block_size
 
+    from vllm_torchtpu.kv_cache_materializer import attention_backend_page_geometry
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     attn_backend = TpuPlatform._find_dense_attention_backend(vllm_config)
@@ -1769,19 +1769,9 @@ def _attention_backend_page(
             "TPURaidenOffloadingConnector: resolved attention backend is SSM: "
             f"{attn_backend.get_name()}"
         )
-        block_size = (
-            select_common_block_size(spec.block_size, [attn_backend])
-            if kernel_block_size is None
-            else kernel_block_size
+        return attention_backend_page_geometry(
+            attn_backend, spec, kernel_block_size=kernel_block_size
         )
-        full_5d_shape = attn_backend.get_kv_cache_shape(
-            num_blocks=1,
-            block_size=block_size,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            cache_dtype_str=spec.dtype,
-        )
-    return block_size, tuple(full_5d_shape[1:])
 
 
 def multi_shapes_leaf_block_shape(

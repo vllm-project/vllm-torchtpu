@@ -33,7 +33,7 @@ from .test_tpu_connector import (
 
 
 def _environment(monkeypatch, pcp=4, tp=2, dtp=8):
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: True)
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: True)
     monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(pcp * tp))
     monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", str(dtp))
     monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "localhost:27000")
@@ -318,7 +318,7 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
 @pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
 def test_pd_topology_rejects_invalid_layout_or_dcp(monkeypatch, layout, dcp):
     _environment(monkeypatch)
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: layout == "HND")
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: layout == "HND")
     worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0, dp_size=1)
     worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
     with pytest.raises(ValueError):
@@ -441,7 +441,7 @@ def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
     monkeypatch, pp, pcp, tp, hnd
 ):
     worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: hnd)
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: hnd)
     with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}_prefill"):
         worker._raiden_qwen35_admission_topology()
 

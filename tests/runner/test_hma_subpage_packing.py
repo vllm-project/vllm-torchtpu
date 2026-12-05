@@ -181,7 +181,6 @@ def _make_runner(
         _uniform_mamba_layout=False,
         _mamba_num_blocks=None,
         _kv_cache_bundle=None,
-        _kv_cache_bundle_layer_index={},
         _is_async_drafter=False,
         drafter=None,
         use_spmd=False,
@@ -376,6 +375,7 @@ def test_guards_keep_specs_pinned(case: str, monkeypatch: pytest.MonkeyPatch):
         )
     elif case == "block_major_kv":
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        mgr_kwargs["kv_layout"] = VllmKVCacheLayout.BLNHC
     elif case == "pcp":
         mgr_kwargs["pcp_size"] = 2
     elif case == "dcp":
