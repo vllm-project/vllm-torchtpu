@@ -319,6 +319,21 @@ def test_refuses_silu_bf16(harness):
     assert "activation 'silu_bf16' is not silu" in harness.logs[-1]
 
 
+def test_refuses_fp4_routed_experts(harness):
+    """MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 leaves the FP8 method holding fp4
+    experts, which the FP8-only kernel cannot read."""
+    model = harness.model({})
+    routed = model.layers[0].routed_experts
+    e, h, two_i = routed.w13_weight.shape
+    routed.w13_weight = torch.nn.Parameter(
+        torch.empty((e, h, two_i // 2), dtype=torch.float4_e2m1fn_x2),
+        requires_grad=False,
+    )
+    assert moe_tp_decode.arm(model) == 0
+    assert not _armed(model.layers[0])
+    assert "not FP8" in harness.logs[-1]
+
+
 def test_refuses_topk_weights_float32(harness):
     """The kernel's routing rounds the top-k weights to bfloat16, so a layer
     under tpu_moe_topk_weights_float32 keeps gmm_v2's float32 combine."""

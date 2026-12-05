@@ -106,6 +106,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
+from vllm_torchtpu.layers.adapter.quantization import fp4_moe_requant
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     VllmQuantLinearConfig,
@@ -221,7 +222,7 @@ def _get_moe_quant_config(
 ) -> tuple[str, torch.dtype, int | None]:
     """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
     if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
-        desired_quant_dtype = desired_quant_dtype_from_env
+        desired_quant_dtype = desired_quant_dtype_from_env.lower()
     else:
         desired_quant_dtype = "float8_e4m3fn"
 
@@ -232,8 +233,16 @@ def _get_moe_quant_config(
         )
 
     requant_dtype = _MOE_REQUANT_WEIGHT_DTYPES.get(desired_quant_dtype)
+    # MoE-only target, so not in `_MOE_REQUANT_WEIGHT_DTYPES` (which also
+    # gates dense linears).
+    if fp4 := fp4_moe_requant.resolve_fp4_dtype(desired_quant_dtype):
+        desired_quant_dtype, requant_dtype = fp4
     if requant_dtype is None:
-        supported = ", ".join(sorted(_MOE_REQUANT_WEIGHT_DTYPES))
+        supported = ", ".join(
+            sorted(
+                {*_MOE_REQUANT_WEIGHT_DTYPES, *fp4_moe_requant.FP4_WEIGHT_DTYPE_ALIASES}
+            )
+        )
         raise ValueError(
             "Unsupported MOE_REQUANTIZE_WEIGHT_DTYPE="
             f"{desired_quant_dtype!r}. Supported values: {supported}."
@@ -389,6 +398,7 @@ def _quantize_and_format_single_moe_weight(
     quant_dtype: torch.dtype,
     block_size: int | None,
     activation: str = "",
+    fp4_packed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
 
@@ -420,6 +430,11 @@ def _quantize_and_format_single_moe_weight(
             f"Unsupported MoE quantization: {name} contracting "
             f"dimension {w.shape[-1]} is not divisible by "
             f"block_size={block_size}."
+        )
+
+    if fp4_moe_requant.is_fp4(quant_dtype):
+        return fp4_moe_requant.quantize_fp4_moe_weight_kmajor(
+            w, name=name, block_size=block_size, pack=fp4_packed
         )
 
     w, w_scale = quantize_tensor(
@@ -461,6 +476,9 @@ def _requantize_expert_chunks(
     num_experts = weight.shape[0]
     per_expert = weight[0].numel() * 4
     per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
+    format_kwargs, fp4_packed = fp4_moe_requant.pack_chunks(
+        format_kwargs, per_chunk, num_experts
+    )
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
         end = min(start + per_chunk, num_experts)
@@ -479,7 +497,7 @@ def _requantize_expert_chunks(
         return weights[0], scales[0]
     w = torch.cat(weights, dim=0)
     w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    return w, w_scale
+    return fp4_moe_requant.finish_chunks(w, fp4_packed), w_scale
 
 
 def _quantize_and_format_moe_weights(
@@ -1105,7 +1123,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "per-channel" if requant_block_size is None else str(requant_block_size)
         )
         logger.info_once(
-            "FP8 weights transposed for GMM kernel: "
+            f"MoE weights requantized to {requant_dtype_name} for GMM kernel: "
             f"w13={list(layer.w13_weight.shape)}, "
             f"w2={list(layer.w2_weight.shape)}, "
             f"w13_scale={list(layer.w13_weight_scale_inv.shape)}, "
@@ -1115,6 +1133,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        is_fp4 = fp4_moe_requant.is_fp4(layer.w13_weight.dtype)
+        if is_fp4 and self._use_adaptive_fused_moe:
+            fp4_moe_requant.refuse_adaptive_fused_moe(requant_dtype_name)
+            self._use_adaptive_fused_moe = False
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,
@@ -1129,6 +1151,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
+        if is_fp4:
+            fp4_moe_requant.log_fp4_gmm(requant_block_size)
+            return
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
         # collective inside the compiled graph. The result is recorded on this

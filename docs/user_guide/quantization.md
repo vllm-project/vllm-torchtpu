@@ -47,7 +47,7 @@ For checkpoints whose native block granularity or weight dtype is not optimal fo
 | `REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype when requantizing linear weights at load time. |
 | `REQUANTIZE_BLOCK_SIZE` | `None` | Target subchannel block size when requantizing linear weights at load time. |
 | `TPU_FP8_LINEAR_W8A16_MAX_ROWS` | `0` | Opt-in. FP8 linear steps whose padded token bucket (from `compile_sizes`) has at most this many rows skip activation quantization and run bf16 activations against the FP8 weights (W8A16). Speeds up small decode steps on v7x; applies to the per-channel path with FP8 weights only, so the blockwise kernel path and `REQUANTIZE_WEIGHT_DTYPE=int8` are unaffected. |
-| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights (set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 MoE execution). |
+| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for MoE expert weights. Set to `fp4` with `MOE_FUSED_EP_ENABLE_W4A8=1` for W4A8 fused EP MoE, or on FP8 checkpoints and `QUANTIZE_ON_LOAD_PREFIXES`-selected BF16 experts for W4A16 GMM MoE (per-channel scales, or `MOE_REQUANTIZE_BLOCK_SIZE` K-blocks). |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size (e.g., `512`) for load-time MoE weight requantization. |
 
 ### Example: Requantizing MoE Experts to W4A8 at Load Time
@@ -90,4 +90,10 @@ vllm serve nvidia/Qwen3-30B-A3B-NVFP4 \
 
 # Env-var prefix selection (covers excluded LinearBase and RoutedExperts)
 QUANTIZE_ON_LOAD_PREFIXES="self_attn,experts" vllm serve nvidia/Qwen3-30B-A3B-NVFP4
+
+# BF16 checkpoint: routed experts only to FP4 (W4A16, per-channel scales);
+# attention, shared experts and the router stay BF16. Validated on TPU v7x-8;
+# same settings as scripts/vllm/benchmarking/configs/qwen3-30b-a3b-fp4-moe-tp8-ep.sh
+QUANTIZE_ON_LOAD_PREFIXES="experts" MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 \
+  vllm serve Qwen/Qwen3-30B-A3B --tensor-parallel-size 8 --enable-expert-parallel
 ```
