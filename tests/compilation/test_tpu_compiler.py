@@ -627,10 +627,31 @@ class TestTpuCompilerCache:
                 else [
                     f"--xla_tpu_sparse_core_{op}_offload_min_size_in_bytes="
                     f"{expected_threshold}"
-                    for op in ("all_reduce", "all_gather")
+                    for op in ("all_reduce", "all_gather", "reduce_scatter")
                 ]
             )
             assert self._sc_offload_flags() == expected
+
+    def test_env_override_sc_offload_respects_user_reduce_scatter_flag(self):
+        """An explicit user reduce_scatter flag in LIBTPU_INIT_ARGS is preserved
+        while all_reduce and all_gather still receive the chip-family default."""
+        v6e_vmem = _TPU_VMEM_BYTES_PER_TENSOR_CORE["v6e"]
+        env_mock = {
+            "LIBTPU_INIT_ARGS": (
+                "--xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=4096"
+            ),
+            "TPU_ACCELERATOR_TYPE": "v6e-8",
+        }
+        with patch.dict(os.environ, env_mock, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+
+            assert self._sc_offload_flags() == [
+                f"--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes={v6e_vmem}",
+                f"--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes={v6e_vmem}",
+                "--xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=4096",
+            ]
 
     @pytest.mark.parametrize("value", ["banana", "-1"])
     def test_env_override_sc_offload_bad_value_raises(self, value):
