@@ -64,11 +64,12 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
 
 def _config():
     return SimpleNamespace(
+        model_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=8,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
-        )
+        ),
     )
 
 
