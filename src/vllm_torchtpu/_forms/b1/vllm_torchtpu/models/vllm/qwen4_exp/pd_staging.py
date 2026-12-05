@@ -2463,8 +2463,10 @@ class StagedConsumer:
                     reduced_free[owner_pages] = 0
         self.reservations[uuid] = pages
         if self.__dict__.get("_digest_takes"):
-            # q38 r3 ADMIT-LOCAL: the reservation's pages, by their CRC (admit_local.state_digest).
-            self.__dict__.setdefault("_take_crcs", {})[uuid] = self.__dict__.pop("_last_take_crc", None)
+            # q38 r3 ADMIT-LOCAL: the reservation's pages by their CRC
+            # (admit_local.state_digest).
+            crc = self.__dict__.pop("_last_take_crc", None)
+            self.__dict__.setdefault("_take_crcs", {})[uuid] = crc
         self.skips[uuid] = (skip_tokens, first)
         # Per-load token counts (shared loads' clips); created on first use so
         # a consumer assembled without __init__ (D-MK's admission tests) works.

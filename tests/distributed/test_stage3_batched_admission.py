@@ -273,7 +273,8 @@ def test_connector_pass_wiring(monkeypatch):
     to admission; flag off and no A/B builds nothing; the A/B flips off -> on every N
     passes; the inline check compares the batched decisions with the per-load ones."""
     names = ["_stage3_batched_admission", "_stage3_admission_period_note",
-             "_stage3_admission_after_pass", "_stage3_admission_compare", "_stage3_admission_reference"]
+             "_stage3_admission_after_pass", "_stage3_admission_compare", "_stage3_admission_reference",
+             "_stage3_admission_wait_hook", "_stage3_local_admission", "_stage3_admission_stats_extra"]
     envs_ns = types.SimpleNamespace(QWEN4_EXP_PD_BATCHED_ADMISSION=False,
                                     QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES=0,
                                     QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK=0)

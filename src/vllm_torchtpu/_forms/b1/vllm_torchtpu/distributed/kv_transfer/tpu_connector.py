@@ -6789,7 +6789,8 @@ class TPURaidenConnectorWorker:
         now = getattr(self, "_stage3_engine_now", None)
         if now is None:
             raise RuntimeError(
-                "QWEN4_EXP_PD_LOCAL_ADMISSION: the step's metadata carries no engine time"
+                "QWEN4_EXP_PD_LOCAL_ADMISSION: the step's metadata carries no "
+                "engine time"
             )
         return float(now)
 
@@ -6994,6 +6995,10 @@ class TPURaidenConnectorWorker:
                 # registered: cancel producer's registration if it arrives and
                 # resolve to the pre-arm failure terminal so the delayed
                 # block-free path completes.
+                if self._stage3_local_admission():
+                    # q38 r3 ADMIT-LOCAL: the load's metadata goes here, before
+                    # its cleanup; its pages wait for the engine's drop name.
+                    self._stage3_finish_destination(req_id, False)
                 req_meta = self._stage3_submitted_load_metas.pop(
                     req_id, pending.req_meta
                 )

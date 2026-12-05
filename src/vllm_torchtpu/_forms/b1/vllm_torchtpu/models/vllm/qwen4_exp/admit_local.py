@@ -31,14 +31,9 @@ from __future__ import annotations
 
 import zlib
 
-from vllm_torchtpu import envs
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 
-try:
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-        KVConnectorWorkerMetadata,
-    )
-except ImportError:  # vLLM without worker metadata (CPU stand-ins)
-    KVConnectorWorkerMetadata = object  # type: ignore[assignment,misc]
+from vllm_torchtpu import envs
 
 
 def enabled() -> bool:

@@ -251,8 +251,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         # q38 r3 ADMIT-LOCAL, consumer: the engine's clock in each step's metadata
         # and the per-pass digest comparison (models/vllm/qwen4_exp/admit_local.py).
         self._admit_checker = None
-        if admit_local.enabled() and not (transfer is not None and transfer.is_kv_producer):
-            self._admit_checker = admit_local.DigestChecker(admit_local.world_size(vllm_config))
+        producer = transfer is not None and transfer.is_kv_producer
+        if admit_local.enabled() and not producer:
+            world = admit_local.world_size(vllm_config)
+            self._admit_checker = admit_local.DigestChecker(world)
 
     # --- QWEN4_EXP_PD_SYNC_REPACK -----------------------------------------
 
@@ -457,7 +459,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
     def build_connector_worker_meta(self):
         """q38 r3 ADMIT-LOCAL: this rank's pass digests since its last reply."""
         worker = self.connector_worker
-        if worker is not None and worker._stage3_local_admission():
+        if (
+            isinstance(worker, Qwen4ExpRaidenWorker)
+            and worker._stage3_local_admission()
+        ):
             digests = worker.take_admit_digests()
             return admit_local.AdmitDigests(digests) if digests else None
         return super().build_connector_worker_meta()
@@ -992,7 +997,9 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         that releases at a rank's own time or keeps a collective, else engage."""
         why = admit_local.refusals()
         if why:
-            raise ValueError("QWEN4_EXP_PD_LOCAL_ADMISSION is refused: " + "; ".join(why))
+            raise ValueError(
+                "QWEN4_EXP_PD_LOCAL_ADMISSION is refused: " + "; ".join(why)
+            )
         staging._digest_takes = True
         self._admit_local = True
         self._admit_to_drop: dict[str, int] = {}
