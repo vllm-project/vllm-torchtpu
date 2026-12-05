@@ -247,6 +247,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_SELECT_OWNED": env_with_choices(
         "VLLM_TPU_MK_SELECT_OWNED", "0", ["0", "1", "2"]
     ),
+    # Whole-step selection split over a twin core pair at <= R / 2 request slots
+    # (`wholestep/qsa_full_twin.py`; needs SELECT_OWNED, QSPLIT=1, DCP 4). Bitwise.
+    "VLLM_TPU_MK_IDX_TWIN": env_with_choices("VLLM_TPU_MK_IDX_TWIN", "0", ["0", "1"]),
     "VLLM_TPU_MK_DCP_QX_EARLY": env_with_choices(
         "VLLM_TPU_MK_DCP_QX_EARLY", "0", ["0", "1"]
     ),
