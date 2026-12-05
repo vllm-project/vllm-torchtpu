@@ -55,7 +55,7 @@ from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
     interleaved_max_local_tokens,
-    is_interleaved_pcp_manager_enabled,
+    is_interleaved_pcp_enabled,
     pcp_rank0_token_count,
     pcp_streaming_local_token_multiple,
 )
@@ -760,7 +760,6 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
-        "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
     ]
@@ -1302,7 +1301,7 @@ class TpuPlatform(Platform):
                     + scheduler_config.max_num_seqs,
                 )
             max_token_size = budget
-            if is_interleaved_pcp_manager_enabled(vllm_config):
+            if is_interleaved_pcp_enabled(vllm_config):
                 max_token_size = max(
                     max_token_size, pcp_streaming_local_token_multiple()
                 )
@@ -2077,9 +2076,9 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     pc = vllm_config.parallel_config
     pcp = max(1, int(pc.prefill_context_parallel_size))
     interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
-    interleaved_manager = is_interleaved_pcp_manager_enabled(vllm_config)
+    interleaved_pcp = is_interleaved_pcp_enabled(vllm_config)
     budget_flag, budget = effective_step_token_budget(sc)
-    if interleaved_manager:
+    if interleaved_pcp:
         multiple = pcp_streaming_local_token_multiple()
         compile_sizes = [s for s in compile_sizes if s % multiple == 0]
         min_compile_size = interleaved_max_local_tokens(budget, pcp, interleave)
