@@ -613,6 +613,12 @@ class MkEngine:
     quar_ended: int = 0
     _quar_lock = threading.Lock()
     _quar_logged: OrderedDict | None = None
+    # The forwards the runner ran (`try_forward` sees each), their count when
+    # warmup laid the pools' zero page (None before it and from the first
+    # served step on), and the KV cache group of the MLA layers.
+    _forwards: int = 0
+    _zeroed_at: int | None = None
+    _md_group: int = 0
 
     @classmethod
     def maybe_create(cls, runner: Any) -> MkEngine | None:
@@ -706,6 +712,16 @@ class MkEngine:
                 return why
         if runner.kv_cache_config is None:
             return "no KV cache"
+        pc = runner.vllm_config.parallel_config
+        if pc.data_parallel_size > 1 or pc.pipeline_parallel_size > 1:
+            # (idle data-parallel steps, execute_dummy_batch, and the pipeline
+            # chunk profile run stock dummy forwards after warmup, over zero
+            # block tables)
+            return (
+                f"data parallel {pc.data_parallel_size}, pipeline parallel "
+                f"{pc.pipeline_parallel_size}: stock dummy forwards after "
+                f"warmup write block {MT.NULL_PAGE}, the pools' zero page"
+            )
         caches, md_layer, nope = [], None, None
         self.layer_pools = []
         for li, layer in enumerate(bb.layers[bb.start_layer : bb.end_layer]):
@@ -736,6 +752,14 @@ class MkEngine:
             member=dcp_rank,
         )
         self.md_layer = md_layer
+        groups = [
+            g
+            for g, grp in enumerate(runner.kv_cache_config.kv_cache_groups)
+            if md_layer in grp.layer_names
+        ]
+        if not groups:
+            return f"the MLA layer {md_layer} is in no KV cache group"
+        self._md_group = groups[0]
         self.caches = caches
         # The runner's compiled logits (all-gathered over the TP group), for
         # the alternation probes' first-token gate.
@@ -977,6 +1001,19 @@ class MkEngine:
         for rows in self.rows:
             self._dummy(runner, rows)
         g2 = _xla_entries()
+        # The pools' zero page (MT.NULL_PAGE), the last act of warmup: every
+        # dummy run of any kind is behind it (the runner's stock warmups and
+        # this one's, all over zero block tables, so on block 0; this warmup is
+        # capture_model's last), and no forward may come between it and the
+        # first served step (`begin_step` holds that). From here on the page
+        # writers take no row of block 0 (`fill_tables`, `assert_off_null_page`).
+        MT.zero_null_page(self.layer_pools)
+        why = MT.null_page_refusal(self.layer_pools)
+        if not _all_ranks(why is None):
+            self.unbound = why or "another rank's zero page is not zero"
+            logger.warning("Decode megakernel adapter not bound: %s", self.unbound)
+            return
+        self._zeroed_at = self._forwards
         self._log_identity(runner)
         self.warm.update(
             xla_entries_warm=_delta(g0, g1),
@@ -1137,6 +1174,16 @@ class MkEngine:
         self._pending = None
         self._order = None
         self._step_reqs = len(scheduler_output.num_scheduled_tokens)
+        if self._zeroed_at is not None:
+            # The first served step: no forward ran after warmup's zero page.
+            ran, self._zeroed_at = self._forwards - self._zeroed_at, None
+            if ran and self.unbound is None:
+                self.unbound = (
+                    f"{ran} forwards ran after warmup laid block "
+                    f"{MT.NULL_PAGE} zero (a dummy run after the megakernel's "
+                    "warmup, which writes it)"
+                )
+                logger.warning("Decode megakernel adapter refused: %s", self.unbound)
         if not self.enabled:
             d = MT.Decision(None, "off", "")
         elif self.unbound is not None or self.reload_refusal() is not None:
@@ -1157,6 +1204,7 @@ class MkEngine:
         if d.bucket is None:
             self._count(d.reason, d.detail)
         else:
+            self._writes_off_null_page(runner, scheduler_output)
             self._pending = d.bucket
             self._pending_reqs = len(scheduler_output.num_scheduled_tokens)
             if self._ordered(d.bucket):
@@ -1172,6 +1220,25 @@ class MkEngine:
             d.bucket is not None, d.reason
         )
         self._maybe_log()
+
+    def _writes_off_null_page(self, runner: Any, scheduler_output: Any) -> None:
+        """Holds the admitted step's page write and staged scatter off block
+        MT.NULL_PAGE: the blocks the host block table (the source of the
+        step's tables) names for each request's written positions."""
+        g = self.geometry
+        assert g is not None
+        ib = runner.input_batch
+        bt = ib.block_table[self._md_group].get_cpu_tensor().numpy()
+        cached = scheduler_output.scheduled_cached_reqs
+        sched_computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
+        vsize = g.page * g.dcp
+        for req_id, n in scheduler_output.num_scheduled_tokens.items():
+            i = ib.req_id_to_index[req_id]
+            lo = int(sched_computed.get(req_id, ib.num_computed_tokens_cpu[i]))
+            blocks = bt[i, lo // vsize : (lo + int(n) - 1) // vsize + 1]
+            MT.assert_off_null_page(
+                blocks % g.num_pages, f"the step's page write (request {req_id})"
+            )
 
     def _step_order(self, runner: Any, scheduler_output: Any, bucket: int):
         """The admitted step's share order (mk_tables.share_order over the
@@ -1258,6 +1325,7 @@ class MkEngine:
         intermediate_tensors: Any,
     ) -> torch.Tensor | None:
         """The admitted step's hidden states, or None for the stock path."""
+        self._forwards += 1
         forced = self._force is not None
         bucket = self._force if forced else self._pending
         probe_run, self._probe_run = self._probe_run and not forced, False

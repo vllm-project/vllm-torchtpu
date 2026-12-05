@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Replays one backbone layer of a captured decode step (runner/mk_capture.py).
 
 Runs on every rank of an engine-free worker group (vLLM's executor and
@@ -25,6 +37,7 @@ import torch
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import mk_capture
+from vllm_torchtpu.runner import mk_tables as MT
 
 logger = init_logger(__name__)
 
@@ -539,7 +552,8 @@ def _own_slots(step: dict, rows: int, member: int, dcp: int, num_pages: int) -> 
     """(row, page, offset) of each live row whose KV slot is on DCP member `member`:
     positions interleave 4 at a time over the `dcp` members, a member's local
     slot is (p // (4 * dcp)) * 4 + p % 4, its page the request's block-table
-    entry (mod the cache's pages) for local_slot // 256."""
+    entry (mod the cache's pages) for local_slot // 256. A row on the null
+    block (mk_tables.NULL_PAGE) writes nothing, as the engine's writer lays it."""
     pos = step["fwd0/in/positions"].to(torch.int64).tolist()
     seq = step["attn_md/0/seq_lens"]
     bt = step["attn_md/0/block_tables"].to(torch.int64).reshape(seq.shape[0], -1)
@@ -550,7 +564,9 @@ def _own_slots(step: dict, rows: int, member: int, dcp: int, num_pages: int) -> 
         if (p // 4) % dcp != member:
             continue
         ls = (p // cycle) * 4 + p % 4
-        out.append((row, int(bt[row // 4, ls // 256]) % num_pages, ls % 256))
+        pg = int(bt[row // 4, ls // 256]) % num_pages
+        if pg != MT.NULL_PAGE:
+            out.append((row, pg, ls % 256))
     return out
 
 
