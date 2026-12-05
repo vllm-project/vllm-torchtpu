@@ -20,6 +20,7 @@ import torch
 
 from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
+    TPU_PHYSICAL_BLOCK_SIZE_KEY,
     PooledGDNStateLayout,
     derive_pooled_gdn_state_layout,
     pooled_gdn_state_dtypes,
@@ -98,6 +99,71 @@ def _align_block_to_backend(block_size: int, supported) -> int:
         base = entry.base if isinstance(entry, MultipleOf) else int(entry)
         candidates.append(_round_up_to_multiple(block_size, base))
     return min(candidates) if candidates else block_size
+
+
+def _kernel_block_for_manager_block(block_size: int, supported) -> int:
+    """Kernel page size vLLM's `select_common_block_size` picks for a manager
+    block of `block_size` tokens on a backend declaring `supported`.
+
+    The manager block itself when the backend accepts it (an equal int or a
+    MultipleOf whose base divides it, or no declaration at all), else the
+    largest fixed int size that divides it.
+    """
+    from vllm.v1.attention.backend import MultipleOf
+
+    if not supported:
+        return block_size
+    for entry in supported:
+        if isinstance(entry, MultipleOf):
+            if block_size % entry.base == 0:
+                return block_size
+        elif int(entry) == block_size:
+            return block_size
+    divisors = [
+        int(entry)
+        for entry in supported
+        if not isinstance(entry, MultipleOf) and block_size % int(entry) == 0
+    ]
+    if not divisors:
+        raise ValueError(
+            f"No supported kernel block size divides block_size={block_size}: "
+            f"{list(supported)}"
+        )
+    return max(divisors)
+
+
+def _check_padded_fa_slots_supported(
+    vllm_config: VllmConfig, fa_pool_row_tokens: int
+) -> None:
+    """Rejects configurations whose consumers assume one manager block is
+    exactly `block_size // kernel_block` kernel pages."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    parallel_config = vllm_config.parallel_config
+    unsupported = []
+    if fa_pool_row_tokens != 1:
+        unsupported.append("MLA (token-packed pool rows)")
+    if int(getattr(parallel_config, "prefill_context_parallel_size", 1)) > 1:
+        unsupported.append("prefill context parallelism")
+    if int(getattr(parallel_config, "decode_context_parallel_size", 1)) > 1:
+        unsupported.append("decode context parallelism")
+    if tpu_envs.VLLM_TPU_BLOCK_MAJOR_KV:
+        unsupported.append("VLLM_TPU_BLOCK_MAJOR_KV=1")
+    if (
+        getattr(vllm_config, "kv_transfer_config", None) is not None
+        or tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+    ):
+        # Raiden pool manifests and offload stores describe a manager block
+        # as exactly `block_size // kernel_block` kernel pages.
+        unsupported.append("KV connectors / Raiden KV cache manager")
+    if not isinstance(getattr(vllm_config, "additional_config", None), dict):
+        unsupported.append("a non-dict additional_config")
+    if unsupported:
+        raise NotImplementedError(
+            "TPU_ALLOW_PADDED_FA_SLOTS=1 does not support "
+            + ", ".join(unsupported)
+            + ". Unset it, or set block_size to at least the GDN state fit."
+        )
 
 
 def _resolve_tpu_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
@@ -341,6 +407,8 @@ class _TpuBlockSlotDerivation(TypedDict):
     fa_layout_padding_slot_bytes: int
     fa_physical_slot_bytes: int
     final_block_slot_bytes: int
+    # Tokens the slot spans when FA slots are tail-padded, else None.
+    physical_block_size: int | None
     fa_slot_tail_padding_bytes: int
     mamba_layout_padding_bytes: int | None
     mamba_slot_tail_padding_bytes: int | None
@@ -387,31 +455,62 @@ def _derive_tpu_block_slot_config(
     backend_min_page_size = backend_cls.get_min_page_size(vllm_config)
     final_block_size = input_block_size
     block_size_source = "input_block_size"
+    # Set when FA slots are tail-padded: the slot keeps the small logical
+    # `final_block_size` for attention pages and prefix hashing, and grows to
+    # `physical_block_size` tokens of pool so it still holds one GDN state.
+    physical_block_size: int | None = None
     if mamba_layout is not None:
+        from vllm_torchtpu import envs as tpu_envs
+
         mamba_fit_block_size = mamba_layout.required_tokens * fa_pool_row_tokens
         if vllm_config.cache_config.user_specified_block_size:
             user_block_size_floor = input_block_size
-        block_size_floor = max(
-            mamba_fit_block_size,
-            user_block_size_floor or 0,
-            backend_min_page_size,
-        )
-        final_block_size = _align_block_to_backend(block_size_floor, supported)
-        final_block_size = _round_up_to_multiple(final_block_size, fa_pool_row_tokens)
         if (
-            user_block_size_floor is not None
-            and block_size_floor == user_block_size_floor
+            tpu_envs.TPU_ALLOW_PADDED_FA_SLOTS
+            and user_block_size_floor is not None
+            and user_block_size_floor < mamba_fit_block_size
         ):
-            block_size_source = "user_block_size_floor"
-        elif block_size_floor == backend_min_page_size:
-            block_size_source = "backend_min_page_size"
+            _check_padded_fa_slots_supported(vllm_config, fa_pool_row_tokens)
+            final_block_size = _align_block_to_backend(
+                max(user_block_size_floor, backend_min_page_size), supported
+            )
+            # Whole kernel pages, so manager block `b` maps to the kernel
+            # pages starting at `b * physical_block_size // kernel_block`.
+            kernel_block = _kernel_block_for_manager_block(final_block_size, supported)
+            physical_block_size = _round_up_to_multiple(
+                max(mamba_fit_block_size, final_block_size), kernel_block
+            )
+            block_size_source = "padded_fa_user_block_size"
         else:
-            block_size_source = "mamba_state_fit"
+            block_size_floor = max(
+                mamba_fit_block_size,
+                user_block_size_floor or 0,
+                backend_min_page_size,
+            )
+            final_block_size = _align_block_to_backend(block_size_floor, supported)
+            final_block_size = _round_up_to_multiple(
+                final_block_size, fa_pool_row_tokens
+            )
+            if (
+                user_block_size_floor is not None
+                and block_size_floor == user_block_size_floor
+            ):
+                block_size_source = "user_block_size_floor"
+            elif block_size_floor == backend_min_page_size:
+                block_size_source = "backend_min_page_size"
+            else:
+                block_size_source = "mamba_state_fit"
 
     fa_physical_slot_bytes = _tpu_attention_slot_size_bytes(
         vllm_config, backend_cls, final_block_size
     )
-    final_block_slot_bytes = fa_physical_slot_bytes
+    final_block_slot_bytes = (
+        fa_physical_slot_bytes
+        if physical_block_size is None
+        else _tpu_attention_slot_size_bytes(
+            vllm_config, backend_cls, physical_block_size
+        )
+    )
     assert final_block_slot_bytes % _SLOT_ALIGNMENT_BYTES == 0, (
         "TPU cache slot must preserve the existing byte-alignment contract",
         final_block_slot_bytes,
@@ -431,16 +530,16 @@ def _derive_tpu_block_slot_config(
                 f"expected_page_bytes={expected_fa_slot_bytes}, "
                 f"actual_page_bytes={fa_physical_slot_bytes}"
             )
-        if fa_physical_slot_bytes < mamba_layout.required_bytes:
+        if final_block_slot_bytes < mamba_layout.required_bytes:
             raise ValueError(
                 "TPU unified hybrid FA page cannot contain pooled GDN state: "
-                f"fa_page_bytes={fa_physical_slot_bytes}, "
+                f"fa_page_bytes={final_block_slot_bytes}, "
                 f"mamba_required_state_bytes="
                 f"{mamba_layout.required_bytes}"
             )
 
     fa_raw_payload_slot_bytes = final_block_size * fa_raw_payload_bytes_per_token
-    fa_layout_padding_slot_bytes = final_block_slot_bytes - fa_raw_payload_slot_bytes
+    fa_layout_padding_slot_bytes = fa_physical_slot_bytes - fa_raw_payload_slot_bytes
     mamba_slot_padding_bytes: int | None = None
     mamba_layout_padding_bytes: int | None = None
     mamba_slot_tail_padding_bytes: int | None = None
@@ -471,7 +570,8 @@ def _derive_tpu_block_slot_config(
         "fa_layout_padding_slot_bytes": fa_layout_padding_slot_bytes,
         "fa_physical_slot_bytes": fa_physical_slot_bytes,
         "final_block_slot_bytes": final_block_slot_bytes,
-        "fa_slot_tail_padding_bytes": 0,
+        "physical_block_size": physical_block_size,
+        "fa_slot_tail_padding_bytes": final_block_slot_bytes - fa_physical_slot_bytes,
         "mamba_layout_padding_bytes": mamba_layout_padding_bytes,
         "mamba_slot_tail_padding_bytes": mamba_slot_tail_padding_bytes,
         "mamba_slot_padding_bytes": mamba_slot_padding_bytes,
@@ -512,7 +612,7 @@ def _log_tpu_block_size_derivation(derivation: _TpuBlockSlotDerivation) -> None:
         "fa_layout_padding_slot_bytes=%s -> fa_physical_slot_bytes=%s -> "
         "cache_slot_bytes=%s -> mamba_layout_padding_bytes=%s -> "
         "mamba_slot_tail_padding_bytes=%s -> mamba_slot_padding_bytes=%s -> "
-        "fa_slot_tail_padding_bytes=%s.",
+        "fa_slot_tail_padding_bytes=%s (physical_block_size=%s).",
         derivation["final_block_size"],
         derivation["fa_raw_payload_slot_bytes"],
         derivation["fa_layout_padding_slot_bytes"],
@@ -522,6 +622,7 @@ def _log_tpu_block_size_derivation(derivation: _TpuBlockSlotDerivation) -> None:
         _optional_log_value(derivation["mamba_slot_tail_padding_bytes"]),
         _optional_log_value(derivation["mamba_slot_padding_bytes"]),
         derivation["fa_slot_tail_padding_bytes"],
+        _optional_log_value(derivation["physical_block_size"]),
     )
 
 
@@ -579,3 +680,31 @@ def update_tpu_block_size_and_slot_config(vllm_config: VllmConfig, backend_cls) 
             # State follows the block table; mamba blocks are pool blocks.
             cache_config.mamba_block_size = final_block_size
         cache_config.mamba_page_size_padded = int(derivation["final_block_slot_bytes"])
+
+    physical_block_size = derivation["physical_block_size"]
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if physical_block_size is not None:
+        # `_check_padded_fa_slots_supported` already required a dict.
+        assert isinstance(additional_config, dict)
+        logger.info(
+            "Tail-padded FA slots (TPU_ALLOW_PADDED_FA_SLOTS=1): logical "
+            "block_size=%s, physical_block_size=%s, slot_bytes=%s, "
+            "fa_slot_tail_padding_bytes=%s.",
+            final_block_size,
+            physical_block_size,
+            derivation["final_block_slot_bytes"],
+            derivation["fa_slot_tail_padding_bytes"],
+        )
+        vllm_config.additional_config = {
+            **additional_config,
+            TPU_PHYSICAL_BLOCK_SIZE_KEY: int(physical_block_size),
+        }
+    elif (
+        isinstance(additional_config, dict)
+        and TPU_PHYSICAL_BLOCK_SIZE_KEY in additional_config
+    ):
+        vllm_config.additional_config = {
+            k: v
+            for k, v in additional_config.items()
+            if k != TPU_PHYSICAL_BLOCK_SIZE_KEY
+        }

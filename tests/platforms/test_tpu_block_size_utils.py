@@ -19,8 +19,14 @@ import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 
+from vllm_torchtpu.gdn_pool_layout import (
+    TPU_PHYSICAL_BLOCK_SIZE_KEY,
+    tpu_physical_block_size,
+    tpu_pool_block_tokens,
+)
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     _hybrid_mamba_state_layout,
+    _kernel_block_for_manager_block,
     update_tpu_block_size_and_slot_config,
 )
 
@@ -70,6 +76,14 @@ class FakeMisalignedSlotBackend(FakePlainAttentionBackend):
     @staticmethod
     def get_kv_cache_page_size_bytes(block_size, *_args, **_kwargs):
         return block_size * 1025
+
+
+class FakeTwoKernelBlockBackend(FakeBatchedRPAAttentionBackend):
+    """Fixed 128- and 256-token kernel blocks, like the TPU RPA backends."""
+
+    @staticmethod
+    def get_supported_kernel_block_sizes():
+        return [128, 256]
 
 
 class FakeQwenMambaModel:
@@ -535,3 +549,157 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
         update_tpu_block_size_and_slot_config(
             vllm_config, FakeBatchedRPAAttentionBackend
         )
+
+
+def _configure_padded(vllm_config, monkeypatch, *, block_size):
+    monkeypatch.setenv("TPU_ALLOW_PADDED_FA_SLOTS", "1")
+    _configure_hybrid(vllm_config, block_size=block_size, user_specified=True)
+    vllm_config.additional_config = {}
+
+
+def test_padded_fa_slots_keep_the_user_block_and_pad_the_slot(vllm_config, monkeypatch):
+    _configure_padded(vllm_config, monkeypatch, block_size=512)
+
+    _update(vllm_config)
+
+    # The GDN state fits 1280 tokens of pool; the logical block stays 512 and
+    # the slot is padded to 1280 (whole 256-token kernel blocks).
+    assert vllm_config.cache_config.block_size == 512
+    assert vllm_config.cache_config.mamba_block_size == 512
+    assert vllm_config.cache_config.mamba_page_size_padded == 1280 * 1024
+    assert vllm_config.additional_config == {TPU_PHYSICAL_BLOCK_SIZE_KEY: 1280}
+    assert tpu_physical_block_size(vllm_config) == 1280
+    assert tpu_pool_block_tokens(vllm_config) == 1280
+
+
+@pytest.mark.parametrize(
+    ("block_size", "physical_block_size"),
+    [
+        # 256 is itself a kernel block, so the slot is whole 256s: 544 -> 768.
+        (256, 768),
+        # 384 splits into 128-token kernel blocks: 544 -> 640.
+        (384, 640),
+    ],
+)
+def test_padded_fa_slots_round_to_the_selected_kernel_block(
+    vllm_config, monkeypatch, block_size, physical_block_size
+):
+    _configure_padded(vllm_config, monkeypatch, block_size=block_size)
+
+    _update(
+        vllm_config,
+        backend_cls=FakeTwoKernelBlockBackend,
+        model_cls=FakeBf16StateMambaModel,
+    )
+
+    assert vllm_config.cache_config.block_size == block_size
+    assert vllm_config.cache_config.mamba_page_size_padded == (
+        physical_block_size * 1024
+    )
+    assert tpu_physical_block_size(vllm_config) == physical_block_size
+
+
+def test_padded_fa_slots_need_a_user_block_below_the_fit(vllm_config, monkeypatch):
+    _configure_padded(vllm_config, monkeypatch, block_size=1536)
+    vllm_config.additional_config = {TPU_PHYSICAL_BLOCK_SIZE_KEY: 1280}
+
+    _update(vllm_config)
+
+    assert vllm_config.cache_config.block_size == 1536
+    assert vllm_config.cache_config.mamba_page_size_padded == 1536 * 1024
+    # A stale physical size from an earlier derivation is dropped.
+    assert tpu_physical_block_size(vllm_config) is None
+    assert tpu_pool_block_tokens(vllm_config) == 1536
+
+
+def test_padded_fa_slots_ignore_the_default_block_size(vllm_config, monkeypatch):
+    _configure_padded(vllm_config, monkeypatch, block_size=256)
+    vllm_config.cache_config.user_specified_block_size = False
+
+    _update(vllm_config)
+
+    assert vllm_config.cache_config.block_size == 1280
+    assert tpu_physical_block_size(vllm_config) is None
+
+
+def test_padded_fa_slots_are_off_by_default(vllm_config, monkeypatch):
+    monkeypatch.delenv("TPU_ALLOW_PADDED_FA_SLOTS", raising=False)
+    _configure_hybrid(vllm_config, block_size=512, user_specified=True)
+    vllm_config.additional_config = {}
+
+    _update(vllm_config)
+
+    assert vllm_config.cache_config.block_size == 1280
+    assert vllm_config.additional_config == {}
+
+
+@pytest.mark.parametrize(
+    ("setup", "match"),
+    [
+        (
+            lambda c, m: setattr(c, "kv_transfer_config", object()),
+            "KV connectors",
+        ),
+        (
+            lambda c, m: setattr(c.parallel_config, "decode_context_parallel_size", 2),
+            "decode context parallelism",
+        ),
+        (
+            lambda c, m: m.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1"),
+            "VLLM_TPU_BLOCK_MAJOR_KV",
+        ),
+        (
+            lambda c, m: m.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1"),
+            "Raiden KV cache manager",
+        ),
+    ],
+)
+def test_padded_fa_slots_reject_unsupported_configs(
+    vllm_config, monkeypatch, setup, match
+):
+    _configure_padded(vllm_config, monkeypatch, block_size=512)
+    setup(vllm_config, monkeypatch)
+
+    with pytest.raises(NotImplementedError, match=match):
+        _update(vllm_config)
+
+
+def test_padded_fa_slots_reject_mla_pools(vllm_config, monkeypatch):
+    monkeypatch.setenv("TPU_ALLOW_PADDED_FA_SLOTS", "1")
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.architecture = "KimiLinearForCausalLM"
+    vllm_config.model_config.get_head_size.return_value = 576
+    vllm_config.cache_config.block_size = 64
+    vllm_config.cache_config.user_specified_block_size = True
+    vllm_config.cache_config.mamba_block_size = 64
+    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.parallel_config.tensor_parallel_size = 8
+    vllm_config.additional_config = {}
+
+    with pytest.raises(NotImplementedError, match="MLA"):
+        _update(
+            vllm_config, backend_cls=FakeKimiMLABackend, model_cls=FakeKimiLinearModel
+        )
+
+
+@pytest.mark.parametrize(
+    ("block_size", "supported", "expected"),
+    [
+        (512, [128, 256], 256),
+        (384, [128, 256], 128),
+        (256, [128, 256], 256),
+        (1152, [128, 256], 128),
+        (222, [], 222),
+    ],
+)
+def test_kernel_block_for_manager_block(block_size, supported, expected):
+    assert _kernel_block_for_manager_block(block_size, supported) == expected
+
+
+def test_kernel_block_for_manager_block_honors_multiple_of():
+    from vllm.v1.attention.backend import MultipleOf
+
+    assert _kernel_block_for_manager_block(512, [MultipleOf(16)]) == 512
+    assert _kernel_block_for_manager_block(512, [MultipleOf(48), 128]) == 128
+    with pytest.raises(ValueError, match="No supported kernel block size"):
+        _kernel_block_for_manager_block(200, [128, 256])

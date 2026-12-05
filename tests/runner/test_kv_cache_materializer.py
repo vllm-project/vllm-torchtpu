@@ -861,3 +861,115 @@ def test_raiden_geometry_rejects_a_row_compressing_spec():
     )
     with pytest.raises(NotImplementedError, match="tokens_per_state"):
         resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
+def _make_tail_padded_hybrid_config(
+    num_blocks: int, block_size: int, slot_tokens: int
+) -> KVCacheConfig:
+    """A hybrid config whose slot spans `slot_tokens` of pool while the
+    attention block keeps `block_size` tokens (TPU_ALLOW_PADDED_FA_SLOTS)."""
+    slot_bytes = slot_tokens * 2 * 2 * 8 * torch.bfloat16.itemsize
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=8,
+        dtype=torch.bfloat16,
+        page_size_padded=slot_bytes,
+    )
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((2, 8), (2, 4, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=slot_bytes,
+    )
+    names = ["model.layers.0.self_attn", "model.layers.1.mamba"]
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=slot_bytes * num_blocks,
+                layers=[name],
+                layer_stride=slot_bytes * num_blocks,
+                block_stride=slot_bytes,
+            )
+            for name in names
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=[names[0]], kv_cache_spec=attn_spec),
+            KVCacheGroupSpec(layer_names=[names[1]], kv_cache_spec=mamba_spec),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("kernel_block_size", "expected_pages"),
+    [
+        # Unsplit 16-token attention block in a 48-token slot: 3 pages/slot.
+        (16, 4 * 3),
+        # Split 16 -> 8: 2 attention pages in a 6-page slot.
+        (8, 4 * 6),
+    ],
+)
+def test_tail_padded_slots_size_the_pool_by_slot(kernel_block_size, expected_pages):
+    cfg = _make_tail_padded_hybrid_config(num_blocks=4, block_size=16, slot_tokens=48)
+
+    materialized = materialize_kv_cache_tensors(
+        kv_cache_config=cfg,
+        attn_groups=_hybrid_groups(cfg),
+        kernel_block_sizes=[kernel_block_size, 16],
+        device=torch.device("cpu"),
+        cache_dtype="bfloat16",
+        allow_tail_padded_slots=True,
+    )
+
+    (pool,) = materialized.raw_tensors
+    assert pool.shape == (expected_pages, kernel_block_size, 2, 2, 8)
+    # The pool holds exactly num_blocks slots, as vLLM budgeted it.
+    assert (
+        pool.nbytes
+        == cfg.num_blocks * cfg.kv_cache_groups[0].kv_cache_spec.page_size_bytes
+    )
+    assert materialized.kv_caches["model.layers.0.self_attn"] is pool
+    assert materialized.kv_caches["model.layers.1.mamba"] == [pool]
+
+
+def test_tail_padded_slots_need_the_opt_in():
+    cfg = _make_tail_padded_hybrid_config(num_blocks=4, block_size=16, slot_tokens=48)
+
+    with pytest.raises(AssertionError, match="pool page mismatch"):
+        materialize_kv_cache_tensors(
+            kv_cache_config=cfg,
+            attn_groups=_hybrid_groups(cfg),
+            kernel_block_sizes=[16, 16],
+            device=torch.device("cpu"),
+            cache_dtype="bfloat16",
+        )
+
+
+def test_tail_padded_slots_must_be_whole_kernel_pages():
+    cfg = _make_tail_padded_hybrid_config(num_blocks=4, block_size=16, slot_tokens=40)
+
+    with pytest.raises(AssertionError, match="pool page mismatch"):
+        materialize_kv_cache_tensors(
+            kv_cache_config=cfg,
+            attn_groups=_hybrid_groups(cfg),
+            kernel_block_sizes=[16, 16],
+            device=torch.device("cpu"),
+            cache_dtype="bfloat16",
+            allow_tail_padded_slots=True,
+        )
+
+
+def test_tail_padded_slots_reject_the_block_major_pool():
+    cfg = _make_tail_padded_hybrid_config(num_blocks=4, block_size=16, slot_tokens=48)
+
+    with pytest.raises(NotImplementedError, match="block-major"):
+        materialize_kv_cache_tensors(
+            kv_cache_config=cfg,
+            attn_groups=_hybrid_groups(cfg),
+            kernel_block_sizes=[16, 16],
+            device=torch.device("cpu"),
+            cache_dtype="bfloat16",
+            block_major=True,
+            allow_tail_padded_slots=True,
+        )

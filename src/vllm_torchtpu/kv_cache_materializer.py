@@ -316,7 +316,16 @@ def allocate_raw_kv_cache_tensors(
     pool_geometry: tuple[AttentionSpec, Any, int],
     cache_dtype: str | torch.dtype = "auto",
     block_major: bool = False,
+    allow_tail_padded_slots: bool = False,
 ) -> tuple[dict[str, torch.Tensor], list[torch.Tensor], BlockMajorPoolLayout | None]:
+    """Allocates the unified pool regions.
+
+    Each manager block spans `pool_page_bytes // fa_page_bytes` kernel pages.
+    That is the attention split (`spec.block_size // kernel_block_size`)
+    unless `allow_tail_padded_slots` (TPU_ALLOW_PADDED_FA_SLOTS), where the
+    slot is sized for a recurrent state and attention uses only its first
+    `split` pages.
+    """
     layer_to_raw: dict[str, torch.Tensor] = {}
     raw_tensors: list[torch.Tensor] = []
     pool_page_bytes = max(
@@ -335,18 +344,22 @@ def allocate_raw_kv_cache_tensors(
     )
     split = spec.block_size // kernel_block_size
     num_blocks = kv_cache_config.num_blocks
-    region_shape = tuple(
+    page_shape = tuple(
         attn_backend.get_kv_cache_shape(
-            num_blocks * split,
+            1,
             kernel_block_size,
             spec.num_kv_heads,
             spec.head_size,
             cache_dtype_str=cache_dtype,
         )
-    )
-    page_shape = region_shape[1:]
+    )[1:]
     fa_page_bytes = math.prod(page_shape) * spec.dtype.itemsize
-    if fa_page_bytes * split != pool_page_bytes:
+    slot_split, slot_remainder = divmod(pool_page_bytes, fa_page_bytes)
+    if (
+        slot_remainder
+        or slot_split < split
+        or (slot_split != split and not allow_tail_padded_slots)
+    ):
         group_pages = [
             (
                 type(g.kv_cache_spec).__name__,
@@ -359,8 +372,14 @@ def allocate_raw_kv_cache_tensors(
             f"pool page mismatch: fa_page_bytes={fa_page_bytes} "
             f"split={split} pool_page_bytes={pool_page_bytes} "
             f"kernel_block_size={kernel_block_size} "
-            f"region_shape={region_shape} group_pages={group_pages}"
+            f"allow_tail_padded_slots={allow_tail_padded_slots} "
+            f"page_shape={page_shape} group_pages={group_pages}"
         )
+    if block_major and slot_split != split:
+        raise NotImplementedError(
+            "The block-major unified pool does not support tail-padded FA slots"
+        )
+    region_shape = (num_blocks * slot_split, *page_shape)
     layout = None
     if block_major:
         layout = resolve_block_major_pool_layout(kv_cache_config, kernel_block_size)
@@ -567,6 +586,7 @@ def materialize_kv_cache_tensors(
     device: torch.device,
     cache_dtype: str | torch.dtype,
     block_major: bool = False,
+    allow_tail_padded_slots: bool = False,
 ) -> MaterializedKVCache:
     kernel_block_size_by_gid = build_kernel_block_size_by_group_id(
         kv_cache_config=kv_cache_config,
@@ -638,6 +658,7 @@ def materialize_kv_cache_tensors(
         pool_geometry=pool_geometry,
         cache_dtype=cache_dtype,
         block_major=block_major,
+        allow_tail_padded_slots=allow_tail_padded_slots,
     )
     kv_caches: dict[str, LayerKVCache] = {}
 

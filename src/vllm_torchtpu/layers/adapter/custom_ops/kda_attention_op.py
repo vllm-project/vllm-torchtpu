@@ -30,6 +30,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     pooled_gdn_conv_state_bytes,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_itemsize,
+    tpu_pool_block_tokens,
 )
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.kernels.gdn.v3 import config as gdn_config
@@ -669,7 +670,7 @@ def build_kimi_pooled_kda_op(
             ckpt_indices,
             lower_bound=lower_bound,
             eps=eps,
-            pool_block_tokens=vllm_config.cache_config.block_size,
+            pool_block_tokens=tpu_pool_block_tokens(vllm_config),
             conv_shard_heads=conv_shard_heads,
             num_spec_tokens=num_spec_tokens,
         )
