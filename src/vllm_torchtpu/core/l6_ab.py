@@ -73,6 +73,8 @@ LEVERS: dict[str, str] = {
     "carry": "VLLM_TPU_L6_DECODE_CARRY",
     # runner/l6_fskip.py: no input-staging fence on a carried chunk without uploads.
     "fskip": "VLLM_TPU_L6_FENCE_SKIP",
+    # runner/adapt_carry.py: merged post-forward/carry + adapter step inputs.
+    "adcarry": "VLLM_TPU_L6_ADAPT_CARRY",
 }
 
 _UNIFORM_LOG_MS = 20000
