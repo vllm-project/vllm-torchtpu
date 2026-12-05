@@ -22,6 +22,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import (
     RESIDUAL_OUT,
@@ -71,7 +72,7 @@ def _encode(raw: np.ndarray, m: int, ssm: np.ndarray, conv: np.ndarray) -> None:
     _write_f32_rows(raw[4 * m + 3], conv.astype(np.float32).reshape(-1, LANES))
 
 
-@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("fresh", ci_cases([False, True]))
 def test_pool_gdn_segment_matches_reference(fresh: bool):
     R, L, T, NS = 2, qwen38.SEGMENT_LAYERS, 4, 2
     B, NL = NS * T, L - 1
@@ -177,6 +178,7 @@ def _wide_pool_step(
     return {k: np.asarray(outs[k]) for k in (RESIDUAL_OUT, "rec_ckpt", "conv_ckpt")}
 
 
+@pytest.mark.nightly
 def test_pool_gdn_chunk_gather_is_exact(monkeypatch):
     """Chunk gather (states read per `recb` slot) == states staged in `pg_rec`, bitwise,
     with a mix of requests with and without a prior state."""
@@ -188,6 +190,7 @@ def test_pool_gdn_chunk_gather_is_exact(monkeypatch):
         np.testing.assert_array_equal(chunked[k], staged[k], err_msg=k)
 
 
+@pytest.mark.nightly
 def test_pool_gdn_state_prefetch_is_exact(monkeypatch):
     """The whole-state gather's requests' copies started before the HC mix (one per staging
     buffer, `Qwen38PoolGDN.prefetch`) == started in the gather, bitwise, over 6 requests."""
@@ -199,6 +202,7 @@ def test_pool_gdn_state_prefetch_is_exact(monkeypatch):
         np.testing.assert_array_equal(early[k], late[k], err_msg=k)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("chunk_gather", ["0", "1"])
 def test_pool_gdn_staging_refill_is_exact(monkeypatch, chunk_gather):
     """Fewer staging buffers than requests (each refilled once its request is read out), with

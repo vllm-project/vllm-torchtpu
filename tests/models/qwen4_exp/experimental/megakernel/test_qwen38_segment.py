@@ -24,6 +24,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import (
     RESIDUAL_OUT,
@@ -92,7 +93,7 @@ def _assert_within_budget(res: np.ndarray, ref: np.ndarray) -> None:
         assert d.max() < 1e-1 * scale, (r, d.max(), scale)
 
 
-@pytest.mark.parametrize("T,L", [(1, 4), (4, 4), (4, 1)])
+@pytest.mark.parametrize("T,L", ci_cases([(1, 4), (4, 4), (4, 1)], (4, 1)))
 def test_qwen38_segment_kernel_matches_reference(T: int, L: int):
     res, ref, x = _run(T, L=L)
     # Every sublayer must move the residual, or the comparison is vacuous.
@@ -100,7 +101,7 @@ def test_qwen38_segment_kernel_matches_reference(T: int, L: int):
     _assert_within_budget(res, ref)
 
 
-@pytest.mark.parametrize("L", [1, 2])
+@pytest.mark.parametrize("L", ci_cases([1, 2]))
 def test_qwen38_head_segment_matches_reference(L: int):
     """The all-GDN head segment (layers before the first QSA layer)."""
     res, ref, x = _run(4, L=L, head=True)
@@ -116,6 +117,7 @@ def test_qwen38_segment_hidden_not_a_multiple_of_1024():
     _assert_within_budget(res, ref)
 
 
+@pytest.mark.nightly
 def test_qwen38_segment_budget_catches_a_dropped_layer(monkeypatch):
     """Positive control: the budget rejects a kernel whose last MoE sublayer is
     skipped.
@@ -147,6 +149,7 @@ def test_qwen38_segment_budget_catches_a_dropped_layer(monkeypatch):
         _assert_within_budget(res, ref)
 
 
+@pytest.mark.nightly
 def test_qwen38_flat_segment_step_matches_make_step():
     """The positional bridge form returns the same residual as `make_step`."""
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (

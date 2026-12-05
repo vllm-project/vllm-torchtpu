@@ -16,16 +16,9 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-
-_xla_flags = os.environ.get("XLA_FLAGS", "")
-if "--xla_force_host_platform_device_count" not in _xla_flags:
-    os.environ["XLA_FLAGS"] = (
-        f"{_xla_flags} --xla_force_host_platform_device_count=8".strip()
-    )
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402

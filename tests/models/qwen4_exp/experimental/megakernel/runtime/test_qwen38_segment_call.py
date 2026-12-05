@@ -16,7 +16,8 @@
 Real per-rank GDN shapes (2 k-heads, 6 v-heads, 128x128 state) at R=2 and the
 real pool byte layout. The residual must match `segment_reference` fed with the
 pool's states, and every verify token's GDN checkpoint must land in its block.
-Run: JAX_PLATFORMS=cpu PYTHONPATH=src pytest --noconftest <this file>
+Run: JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
+  PYTHONPATH=src pytest --noconftest <this file>
 """
 
 from __future__ import annotations
@@ -35,8 +36,6 @@ except ImportError:
     _vllm.envs = _envs
     sys.modules.setdefault("vllm", _vllm)
     sys.modules.setdefault("vllm.envs", _envs)
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402

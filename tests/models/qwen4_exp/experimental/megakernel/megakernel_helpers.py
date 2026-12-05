@@ -17,25 +17,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
-
-_xla_flags = os.environ.get("XLA_FLAGS", "")
-for _flag_prefix, _flag in (
-    (
-        "--xla_force_host_platform_device_count",
-        "--xla_force_host_platform_device_count=8",
-    ),
-    (
-        "--xla_llvm_disable_expensive_passes",
-        "--xla_llvm_disable_expensive_passes=true",
-    ),
-):
-    if _flag_prefix not in _xla_flags:
-        _xla_flags = f"{_xla_flags} {_flag}".strip()
-os.environ["XLA_FLAGS"] = _xla_flags
 
 import pytest  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
