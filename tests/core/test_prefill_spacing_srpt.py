@@ -86,6 +86,7 @@ def _build(
     max_num_batched_tokens: int = 64,
     long_prefill_token_threshold: int = 0,
     sync: bool = False,
+    additional_config: dict | None = None,
 ):
     monkeypatch.setenv("VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
     monkeypatch.setenv("VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", str(aging))
@@ -110,6 +111,7 @@ def _build(
         ),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
+        additional_config=additional_config or {},
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -553,3 +555,36 @@ def test_sync_prefill_spacing_scheduler_times_steps_and_bins(model_config, monke
     mono["t"] += 0.120
     s.update_from_output(out2, None)  # type: ignore[arg-type]
     assert s._step_s["long"] == pytest.approx(0.120)
+
+
+def test_paw_window_additional_config_promotes_past_default_window_and_preserves_hash(
+    model_config, monkeypatch, clock
+):
+    """additional_config['paw_window'] overrides WINDOW on SyncPrefillSpacingScheduler
+    so short prompts queued past index 64 are promoted, without changing
+    VllmConfig.compute_hash()."""
+    s_default, h_default = _build(
+        model_config, monkeypatch, srpt=True, aging=0.0, sync=True
+    )
+    s_wide, h_wide = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        sync=True,
+        additional_config={"paw_window": 128},
+    )
+    assert s_default.WINDOW == 64
+    assert s_wide.WINDOW == 128
+    assert s_wide.vllm_config.compute_hash() == s_default.vllm_config.compute_hash()
+
+    # Queue 70 long cold prompts, then 1 short prompt past the default 64 window.
+    for i in range(70):
+        s_default.add_request(_req(f"long_{i}", 256, h_default, i + 1, T0))
+        s_wide.add_request(_req(f"long_{i}", 256, h_wide, i + 1, T0))
+    s_default.add_request(_req("short_tail", 32, h_default, 999, T0))
+    s_wide.add_request(_req("short_tail", 32, h_wide, 999, T0))
+
+    assert "short_tail" not in s_default.schedule().num_scheduled_tokens
+    scheduled_wide = s_wide.schedule().num_scheduled_tokens
+    assert scheduled_wide["short_tail"] == 32
