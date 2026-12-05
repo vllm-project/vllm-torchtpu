@@ -96,10 +96,11 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
 
-    # The released checkpoints declare MuseSparkForConditionalGeneration; TPU
-    # serves their text model.
-    for architecture in ("MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"):
+    for architecture, module in (
+        ("MuseSparkForCausalLM", "model"),
+        ("MuseSparkForConditionalGeneration", "multimodal"),
+    ):
         ModelRegistry.register_model(
             architecture,
-            "vllm_torchtpu.models.vllm.muse_spark.model:MuseSparkForCausalLM",
+            f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
         )
