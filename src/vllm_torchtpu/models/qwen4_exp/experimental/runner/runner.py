@@ -114,6 +114,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.async_output import (
     QwenAsyncTPUCopyState,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.runner.consumer_defer import (
+    kv_consumer_defer_refusals,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     MAX_TOP_K,
     VocabShardLogits,
@@ -4375,6 +4378,29 @@ class Qwen38Runner(TPUModelRunner):
         self._record_input_staging_fence()
 
     @_pp_step
+    def _pd_consumer_defer(self) -> bool:
+        """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner
+        (runner/consumer_defer.py). Decided once, at the first step that asks,
+        and the same on every rank (the key and the KV transfer config are). A
+        refusal keeps the early wait and logs why, once."""
+        on = self.__dict__.get("_pd_consumer_defer_on")
+        if on is None:
+            connector = get_kv_transfer_group()
+            why = kv_consumer_defer_refusals(
+                self.vllm_config.kv_transfer_config, connector
+            )
+            on = not why
+            logger.info(
+                "VLLM_TPU_PD_CONSUMER_DEFER engaged=%d connector=%s%s",
+                int(on),
+                type(connector).__name__,
+                " (previous-results wait after the draft launch)"
+                if on
+                else " (early wait kept: " + "; ".join(why) + ")",
+            )
+            self._pd_consumer_defer_on = on
+        return on
+
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -4696,9 +4722,14 @@ class Qwen38Runner(TPUModelRunner):
         # draft reads depends on the rollback it feeds (the draft seeds on
         # device; host tokens are read for partial prefills only, i.e. from
         # the prompt), so wait after the launch instead. With a KV connector
-        # keep the early wait: the save below relies on it.
-        defer_prev_wait = (
-            self.scheduler_config.async_scheduling and not has_kv_transfer_group()
+        # keep the early wait: the save below relies on it, unless this is a
+        # pure KV consumer with no save path (VLLM_TPU_PD_CONSUMER_DEFER).
+        defer_prev_wait = self.scheduler_config.async_scheduling and (
+            not has_kv_transfer_group()
+            or (
+                shared_envs.VLLM_TPU_PD_CONSUMER_DEFER  # experimental-env-read: shared
+                and self._pd_consumer_defer()
+            )
         )
         if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT or envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK:
             self._submit_deferred_kv_loads()
