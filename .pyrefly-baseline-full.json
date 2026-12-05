@@ -108,11 +108,6 @@
     {
       "path": "src/vllm_torchtpu/__init__.py",
       "name": "missing-attribute",
-      "concise_description": "No attribute `_tpu_bypass_v2_runner_patch` in module `vllm.model_executor.models.qwen3_dflash`"
-    },
-    {
-      "path": "src/vllm_torchtpu/__init__.py",
-      "name": "missing-attribute",
       "concise_description": "Object of class `FunctionType` has no attribute `_tpu_same_step_prefix_hit_patch`"
     },
     {
@@ -129,11 +124,6 @@
       "path": "src/vllm_torchtpu/distributed/pcp_rank_order.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
-    },
-    {
-      "path": "src/vllm_torchtpu/env_override.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_torchtpu_fori_patch_applied` in module `jax._src.pallas.mosaic.lowering`"
     },
     {
       "path": "src/vllm_torchtpu/executors/ray_distributed_executor_v2.py",
@@ -192,71 +182,6 @@
     },
     {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(i: Unknown, carry: Unknown) -> Unknown` is not assignable to parameter with type `(Array) -> None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(i: Unknown, cnt: Unknown) -> Unknown` is not assignable to parameter with type `(Array) -> None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`<=` is not supported between `None` and `int`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-` is not supported between `None` and `int`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-` is not supported between `None` and `Literal[1]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-` is not supported between `None` and `Array`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-` is not supported between `None` and `Literal[1]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`|` is not supported between `Array` and `None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`<` is not supported between `None` and `int`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "unsupported-operation",
-      "concise_description": "`<` is not supported between `None` and `int`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(i: Unknown, woff: Unknown) -> Unknown` is not assignable to parameter with type `(Array) -> None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
       "name": "bad-argument-count",
       "concise_description": "Expected 1 positional argument, got 2"
     },
@@ -307,16 +232,6 @@
     },
     {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/dcp_sc_compact.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(i: Unknown, woff: Unknown) -> Unknown` is not assignable to parameter with type `(Array) -> None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/dcp_sc_compact.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(i: Unknown, woff: Unknown) -> Unknown` is not assignable to parameter with type `(Array) -> None`"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/dcp_sc_compact.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `FunctionType` has no attribute `reshape`"
     },
@@ -334,11 +249,6 @@
       "path": "src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/vllm_adapter.py",
       "name": "no-matching-overload",
       "concise_description": "No matching overload found for function `torch_tpu._internal.pallas.pallas.jax_op` called with arguments: (str, (x: Array, w1: Array, w2: Array, w1_scale: Array, w2_scale: Array, gating: Array, rank: Array) -> Array, mesh=Mesh, input_partition_specs=tuple[P, P, P, P, P, P, P], output_partition_specs=P)"
-    },
-    {
-      "path": "src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `list[Array]` is not assignable to declared return type `Array`"
     },
     {
       "path": "src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py",
@@ -846,6 +756,11 @@
       "concise_description": "Class member `GdnInterleavedColumnParallelLinear.weight_loader` overrides parent class `MergedColumnParallelLinear` in an inconsistent manner"
     },
     {
+      "path": "src/vllm_torchtpu/layers/adapter/kda_attention.py",
+      "name": "bad-assignment",
+      "concise_description": "`None` is not assignable to attribute `kv_cache` with type `tuple[Tensor, ...]`"
+    },
+    {
       "path": "src/vllm_torchtpu/layers/adapter/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a16.py",
       "name": "bad-assignment",
       "concise_description": "`str | Any` is not assignable to attribute `strategy` with type `QuantizationStrategy | None`"
@@ -1009,11 +924,6 @@
       "path": "src/vllm_torchtpu/models/vllm/kimi_k3/attention.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `None` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
-    },
-    {
-      "path": "src/vllm_torchtpu/models/vllm/kimi_k3/attention.py",
-      "name": "bad-assignment",
-      "concise_description": "`None` is not assignable to attribute `kv_cache` with type `tuple[Tensor, ...]`"
     },
     {
       "path": "src/vllm_torchtpu/models/vllm/kimi_k3/dspark.py",

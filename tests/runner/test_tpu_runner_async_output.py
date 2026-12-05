@@ -32,6 +32,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
     assemble_spec_next_tokens,
+    compiled_extract_draft_token_ids,
+    compiled_subtract_num_rejected_tokens,
     compute_num_rejected,
     extract_draft_token_ids,
     logprobs_lists,
@@ -82,7 +84,12 @@ def test_assemble_spec_next_tokens_ignores_padded_rows(device):
 
 
 @pytest.mark.tpu_test
-def test_subtract_num_rejected_tokens(device):
+@pytest.mark.parametrize(
+    "subtract_num_rejected_tokens",
+    [subtract_num_rejected_tokens, compiled_subtract_num_rejected_tokens],
+    ids=["eager", "compiled"],
+)
+def test_subtract_num_rejected_tokens(device, subtract_num_rejected_tokens):
     # 2 reqs, K=3, n_sched=4 each → positions flat length 8. req0 rejected 1
     # draft, req1 rejected none; seq_lens/positions advanced optimistically.
     seq_lens = torch.tensor([10, 20], dtype=torch.int32, device=device)
@@ -103,7 +110,14 @@ def test_subtract_num_rejected_tokens(device):
 
 
 @pytest.mark.tpu_test
-def test_subtract_num_rejected_tokens_skips_invalid(device):
+@pytest.mark.parametrize(
+    "subtract_num_rejected_tokens",
+    [subtract_num_rejected_tokens, compiled_subtract_num_rejected_tokens],
+    ids=["eager", "compiled"],
+)
+def test_subtract_num_rejected_tokens_skips_invalid(
+    device, subtract_num_rejected_tokens
+):
     # A -1 index leaves the slot unchanged (e.g. a new request with no prior
     # spec step).
     seq_lens = torch.tensor([10, 20], dtype=torch.int32, device=device)
@@ -121,7 +135,12 @@ def test_subtract_num_rejected_tokens_skips_invalid(device):
 
 
 @pytest.mark.tpu_test
-def test_extract_draft_token_ids(device):
+@pytest.mark.parametrize(
+    "extract_draft_token_ids",
+    [extract_draft_token_ids, compiled_extract_draft_token_ids],
+    ids=["eager", "compiled"],
+)
+def test_extract_draft_token_ids(device, extract_draft_token_ids):
     input_ids = torch.tensor(
         [10, 11, 12, 13, 14, 15, 16, 17], dtype=torch.int32, device=device
     )
@@ -229,7 +248,6 @@ def test_get_output_attaches_spec_logprobs():
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=["a", "b", "c"],
-            req_id_to_index={"a": 0, "b": 1, "c": 2},
             sampled_token_ids=[],
             logprobs=None,
         ),
@@ -292,7 +310,6 @@ def test_get_output_attaches_plain_logprobs():
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=["a", "b", "c"],
-            req_id_to_index={"a": 0, "b": 1, "c": 2},
             sampled_token_ids=[],
             logprobs=None,
         ),
@@ -324,7 +341,6 @@ def test_get_output_leaves_logprobs_none(num_rows, logprobs):
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=[],
             logprobs=None,
         ),
@@ -412,7 +428,6 @@ def test_deferred_logprobs_from_device_match_a_blocking_cpu_copy(
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=[],
             logprobs=None,
         ),
@@ -442,7 +457,6 @@ def test_get_output_hands_each_requests_sampled_tokens_to_routed_experts():
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(
             req_ids=["a", "b", "c"],
-            req_id_to_index={"a": 0, "b": 1, "c": 2},
             sampled_token_ids=[],
         ),
         copy_state=copy_state,
@@ -452,3 +466,62 @@ def test_get_output_hands_each_requests_sampled_tokens_to_routed_experts():
 
     routed_experts.process_output.assert_called_once_with([[5], [], [7]])
     assert out.aux_output_connector_output is routed_experts.process_output.return_value
+
+
+def test_packed_rejected_subtract_matches_unpacked():
+    """seq_lens and positions packed in one tensor give the same corrected
+    values as the two-tensor subtract."""
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        compiled_subtract_rejected_packed,
+        subtract_num_rejected_tokens,
+    )
+
+    seq_lens = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
+    positions = torch.arange(8, dtype=torch.int32) + 5
+    num_rejected = torch.tensor([2, 0, 1, 0, 0, 0], dtype=torch.int32)
+    seq_idx = torch.tensor([0, 2, -1, -1], dtype=torch.int32)
+    pos_idx = torch.tensor([0, 0, 2, 2, 2, -1, -1, -1], dtype=torch.int32)
+    want = subtract_num_rejected_tokens(
+        seq_lens, positions, num_rejected, seq_idx, pos_idx
+    )
+    got = compiled_subtract_rejected_packed(
+        torch.cat([seq_lens, positions]), 4, num_rejected, seq_idx, pos_idx
+    )
+    assert all(torch.equal(g, w) for g, w in zip(got, want))
+    assert [g.dtype for g in got] == [torch.int32, torch.int32]
+
+
+@pytest.mark.tpu_test
+def test_packed_rejected_subtract_on_tpu_matches_cpu():
+    """The served TPU path, `_stage_seq_lens_positions` then the compiled
+    `_subtract_rejected_packed_tpu`, gives the eager CPU subtract's values."""
+    import torch_tpu  # noqa: F401
+
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        compiled_subtract_rejected_packed,
+        subtract_num_rejected_tokens,
+    )
+
+    tpu = torch.device("tpu")
+    seq_lens = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
+    positions = torch.arange(8, dtype=torch.int32) + 5
+    num_rejected = torch.tensor([2, 0, 1, 0, 0, 0], dtype=torch.int32)
+    seq_idx = torch.tensor([0, 2, -1, -1], dtype=torch.int32)
+    pos_idx = torch.tensor([0, 0, 2, 2, 2, -1, -1, -1], dtype=torch.int32)
+    want = subtract_num_rejected_tokens(
+        seq_lens, positions, num_rejected, seq_idx, pos_idx
+    )
+
+    runner = SimpleNamespace(
+        max_num_tokens=8,
+        positions_cpu=torch.zeros(8, dtype=torch.int32),
+        device=tpu,
+    )
+    staged = TPUModelRunner._stage_seq_lens_positions(runner, seq_lens, positions)
+    assert staged.device.type == "tpu"
+    got = compiled_subtract_rejected_packed(
+        staged, 4, num_rejected.to(tpu), seq_idx.to(tpu), pos_idx.to(tpu)
+    )
+    assert all(torch.equal(g.cpu(), w) for g, w in zip(got, want))
+    assert [g.dtype for g in got] == [torch.int32, torch.int32]
