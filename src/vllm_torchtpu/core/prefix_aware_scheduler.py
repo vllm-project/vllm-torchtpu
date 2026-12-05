@@ -56,6 +56,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.core.sched.request_queue import (
     FCFSRequestQueue,
@@ -83,6 +84,35 @@ _TIER_NORMAL = 3
 # Seconds a request may wait before it is promoted ahead of warmer requests
 # (additional_config PAW_MAX_WAIT_S_KEY; 0 disables aging).
 DEFAULT_PAW_MAX_WAIT_S = 0.0
+
+
+def is_waiting_request_blocked(scheduler: Any, request: Request) -> bool:
+    """Whether ``request`` cannot be admitted this step even with budget.
+
+    A request in ``WAITING_FOR_REMOTE_KVS`` whose async load already landed
+    (present in ``finished_recving_kv_req_ids``) stays in that status until
+    ``_handle_blocked_waiting_request`` promotes it inside the waiting loop,
+    so it is ready to be admitted on this step.
+    """
+    if not scheduler._is_blocked_waiting_status(request.status):
+        return False
+    return not (
+        request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        and request.request_id in scheduler.finished_recving_kv_req_ids
+    )
+
+
+def active_waiting_queues(scheduler: Any) -> tuple[RequestQueue, ...]:
+    """Non-empty waiting queues in upstream Scheduler.schedule() drain order."""
+    if scheduler.pause_state == PauseState.PAUSED_ALL:
+        return ()
+    queues: list[RequestQueue] = []
+    if scheduler.kv_holding_waiting:
+        queues.append(scheduler.kv_holding_waiting)
+    if scheduler.pause_state == PauseState.UNPAUSED and scheduler.waiting:
+        queues.append(scheduler.waiting)
+    return tuple(queues)
+
 
 # Connector probes are cached per request and refreshed every this many
 # scheduler steps: the host tier changes slowly, and the window is re-scored
@@ -209,6 +239,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         external = max(0, min(external, request.num_tokens - local))
         cache[request.request_id] = (local, num_hashes, external, self._paw_step)
         return external
+
+    def _is_waiting_blocked(self, request: Request) -> bool:
+        return is_waiting_request_blocked(self, request)
+
+    def _waiting_queues(self) -> tuple[RequestQueue, ...]:
+        return active_waiting_queues(self)
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         ready = super()._handle_blocked_waiting_request(request)
@@ -364,20 +400,30 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         max_wait = self._paw_max_wait_s
         return max_wait > 0 and time.time() - request.arrival_time >= max_wait
 
-    def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
-        return queue
+    def _prune_external_cache(self, live_ids: set[str]) -> None:
+        cache = self._paw_external_cache
+        if cache and len(cache) > 4 * self.WINDOW:
+            for req_id in [k for k in cache if k not in live_ids]:
+                del cache[req_id]
+
+    def _promote_all_waiting(self) -> None:
+        """Promote the warmest request in every non-empty waiting queue.
+
+        Upstream Scheduler.schedule() drains ``kv_holding_waiting`` and then
+        falls through to ``waiting`` in the same step, so ``waiting`` must be
+        promoted even when ``kv_holding_waiting`` is non-empty.
+        """
+        queues = self._waiting_queues()
+        if not queues or self.policy != SchedulingPolicy.FCFS:
+            return
+        self._paw_step += 1
+        live: set[str] = set()
+        for q in queues:
+            self._promote_warmest(q, live_ids=live)
+        self._prune_external_cache(live)
 
     def schedule(self, throttle_prefills: bool = False):
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
+        self._promote_all_waiting()
         return super().schedule(throttle_prefills)
 
     def _make_cached_request_data(
@@ -421,23 +467,20 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         finally:
             prev -= unread
 
-    def _promote_warmest(self, queue: RequestQueue) -> None:
+    def _promote_warmest(self, queue: RequestQueue, *, live_ids: set[str]) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW."""
-        if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
+        if self.policy != SchedulingPolicy.FCFS or not queue:
+            return
+        window = list(islice(queue, self.WINDOW))
+        live_ids.update(r.request_id for r in window)
+        if len(window) < 2:
             return
 
-        self._paw_step += 1
-        window = list(islice(queue, self.WINDOW))
         head = window[0]
         scored = [(self._rank_and_warmth(r), r) for r in window]
         (best_rank, best_warmth), best = min(scored, key=lambda t: t[0][0])
         if best_rank[0] == _TIER_AGED:
             self._paw_aged += 1
-        cache = self._paw_external_cache
-        if cache and len(cache) > 4 * self.WINDOW:
-            live = {r.request_id for r in window}
-            for req_id in [k for k in cache if k not in live]:
-                del cache[req_id]
 
         if best is not head and best_rank < scored[0][0][0]:
             # Only FCFS reaches here (see the early return above).
