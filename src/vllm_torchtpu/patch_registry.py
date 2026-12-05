@@ -80,6 +80,14 @@ PATCHES = (
         "patch_torchtpu_skip_unread_aot_autograd_save",
         _ACTIVE,
     ),
+    # TODO: Remove once the pinned torch-tpu natively lowers
+    # torch.ops.higher_order.while_loop and teaches
+    # clone_mutated_returned_placeholders to inspect HigherOrderOp
+    # mutated_arg_indices.
+    Patch(
+        "vllm_torchtpu.compilation.while_loop.patch:install_while_loop_patch",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     # After compile_all_ranges: wraps the compile_all_ranges it installs under
