@@ -76,7 +76,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.kda_attention import kda_state_dtype, kda_state_shape
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 from .attention import KimiDeltaAttention, MultiHeadLatentAttention
 from .collective_ops import TokenShardCollectives

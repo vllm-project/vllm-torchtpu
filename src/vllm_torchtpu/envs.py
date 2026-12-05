@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_VISION_ATTN_BACKEND: str = "auto"
 
 
 def env_with_choices(
@@ -1367,6 +1368,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Vision encoder attention backend for TpuMMEncoderAttention.
+    # "auto" (default) uses pipelined varlen flash_attention_v2 on TPU v7x
+    # (BF16, head_dim <= 256, MHA/GQA) and falls back to dense v1 /
+    # forward_native otherwise; "v1" forces the legacy dense path; "v2"
+    # requires flash_attention_v2 and raises ValueError on incompatible
+    # dtype, head_dim, batched cu_seqlens, or non-v7x targets.
+    "VLLM_TPU_VISION_ATTN_BACKEND": env_with_choices(
+        "VLLM_TPU_VISION_ATTN_BACKEND",
+        "auto",
+        ["auto", "v1", "v2"],
+        case_sensitive=False,
     ),
 }
 
