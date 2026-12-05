@@ -272,6 +272,19 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only VPS runtime, precompile-bound, PD prompt-tail, and prefix-cache
+    # eviction knobs; none of them alter compiled XLA program semantics.
+    "VLLM_TPU_VPS_WARM_DRAWS",
+    "VLLM_TPU_VPS_STATS_EVERY",
+    "VLLM_TPU_VFY_WARM_ALIAS",
+    "VLLM_TPU_L4_SAMP_FB_ORDER",
+    "VLLM_TPU_L4_SAMP_SNAP",
+    "VLLM_TPU_L4_VPS_STATS_ASYNC",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS",
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS",
+    "VLLM_TPU_PD_PROMPT_TAIL",
+    "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

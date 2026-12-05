@@ -187,10 +187,15 @@ from vllm_torchtpu.runner import (
     routed_experts,
     spec_boundary_state,
     thinking_budget_tracker,
+    vps_wiring,
 )
+from vllm_torchtpu.runner import l4_agree as _l4agree
+from vllm_torchtpu.runner import l4_samp2 as _l4_samp2
+from vllm_torchtpu.runner import l4_vpshost as _l4_vpshost
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner import vfy_one as _vfy_one
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -200,6 +205,13 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
+from vllm_torchtpu.runner.prompt_tail import (
+    MIN_TOKENS_BELOW_COMPUTED,
+    PromptTail,
+    PromptTailError,
+    WorkerTailStats,
+    check_admissible,
+)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -234,7 +246,7 @@ from vllm_torchtpu.spec_decode.adaptive_verification import (
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
-from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer, _static_shape_args
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     fit_rows,
@@ -291,6 +303,11 @@ class ExecuteModelState:
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
     )
+    # Per chunk, whether logits_list[i] holds vocab-shard local logits (or a
+    # VfyChunk when VFY-ONE defers logits into the verify program).
+    vps_chunks: list[bool] = field(default_factory=list)
+    # Per chunk, static fallback row count F for VPS chunks (0 when unused).
+    vps_fallback: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -340,10 +357,454 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
+def _read_offset_scatter_operands(
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+    groups: list[torch.Tensor],
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build ``(indices, offsets)`` for a single eager ``index_put_`` into
+    ``mamba_slot_read_offsets``, traced inside the VPS verify program."""
+    width = groups[0].shape[0]
+    rows = next_tokens.shape[0]
+    if rows >= width:
+        next_tokens = next_tokens[:width]
+    else:
+        next_tokens = torch.nn.functional.pad(
+            next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
+        )
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1)
+    valid = torch.arange(width, device=next_tokens.device) < num_reqs
+    offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(dtype)
+    indices = torch.cat(groups, dim=0).long() if len(groups) > 1 else groups[0].long()
+    return indices, offsets.repeat(len(groups))
+
+
+_RO_FOLD_LOG_EVERY = 2000
+
 _tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 _reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
 _rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
+
+
+def _vps_verify_impl(
+    local_logits: torch.Tensor,
+    shard_offset: int,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    bonus_u: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    max_draft_tokens: int,
+    synthetic_mode: bool,
+    topk_keys: bool = False,
+    topk_cutoff: bool = False,
+    ro_groups: list[torch.Tensor] | None = None,
+    ro_num_reqs: torch.Tensor | None = None,
+    ro_dtype: torch.dtype | None = None,
+):
+    """Vocab-parallel spec verify on one rank's local logits shard."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+    out = vp_sampler.vp_verify_from_local(
+        local_logits,
+        shard_offset,
+        lambda x: tensor_model_parallel_all_gather(x, dim=-1),
+        bonus_logits_indices,
+        target_logits_indices,
+        temperatures,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_token_ids,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        synthetic_conditional_rates,
+        max_draft_tokens,
+        synthetic_mode,
+        topk_keys=topk_keys,
+        topk_cutoff=topk_cutoff,
+    )
+    if ro_groups is None:
+        return out
+    assert ro_num_reqs is not None and ro_dtype is not None
+    assert isinstance(out, torch.Tensor)
+    return out, *_read_offset_scatter_operands(out, ro_num_reqs, ro_groups, ro_dtype)
+
+
+_vps_verify_compiled = _static_shape_args(_tpu_compile(_vps_verify_impl))
+
+
+def _vps_verify_fb_impl(
+    local_logits: torch.Tensor,
+    shard_offset: int,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    bonus_u: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    max_draft_tokens: int,
+    synthetic_mode: bool,
+    num_active: torch.Tensor,
+    fallback_rows: int,
+    cand_draws: bool,
+    fb_u: torch.Tensor | None,
+    topk_keys: bool = False,
+    topk_cutoff: bool = False,
+    ro_groups: list[torch.Tensor] | None = None,
+    ro_num_reqs: torch.Tensor | None = None,
+    ro_dtype: torch.dtype | None = None,
+) -> Any:
+    """Vocab-parallel spec verify with per-row full-vocab fallback."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+    out = vp_sampler.vp_verify_fb(
+        local_logits,
+        shard_offset,
+        lambda x: tensor_model_parallel_all_gather(x, dim=-1),
+        bonus_logits_indices,
+        target_logits_indices,
+        temperatures,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_token_ids,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        synthetic_conditional_rates,
+        max_draft_tokens,
+        synthetic_mode,
+        num_active,
+        fallback_rows=fallback_rows,
+        cand_draws=cand_draws,
+        fb_u=fb_u,
+        topk_keys=topk_keys,
+        topk_cutoff=topk_cutoff,
+    )
+    if ro_groups is None:
+        return out
+    assert ro_num_reqs is not None and ro_dtype is not None
+    tokens, stats = out
+    return (
+        tokens,
+        stats,
+        *_read_offset_scatter_operands(tokens, ro_num_reqs, ro_groups, ro_dtype),
+    )
+
+
+_vps_verify_fb_compiled = _static_shape_args(_tpu_compile(_vps_verify_fb_impl))
+
+
+def _vps_verify_rng_impl(
+    local_logits: torch.Tensor,
+    shard_offset: int,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    max_draft_tokens: int,
+    synthetic_mode: bool,
+    num_active: torch.Tensor,
+    fallback_rows: int,
+    fb_path: bool,
+    full_vocab: int,
+    topk_keys: bool = False,
+    topk_cutoff: bool = False,
+    ro_groups: list[torch.Tensor] | None = None,
+    ro_num_reqs: torch.Tensor | None = None,
+    ro_dtype: torch.dtype | None = None,
+) -> Any:
+    """Vocab-parallel spec verify with in-graph counter-based uniforms."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.layers.adapter.sample import vp_sampler, vps_rng
+
+    draws = (counter, full_vocab, vps_rng.counter_uniform_at)
+    common = (
+        bonus_logits_indices,
+        target_logits_indices,
+        temperatures,
+        top_k,
+        top_p,
+        None,
+        None,
+        None,
+        draft_token_ids,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        synthetic_conditional_rates,
+        max_draft_tokens,
+        synthetic_mode,
+    )
+
+    def _gather(x: torch.Tensor) -> torch.Tensor:
+        return tensor_model_parallel_all_gather(x, dim=-1)
+
+    if fb_path:
+        out, stats = vp_sampler.vp_verify_fb(
+            local_logits,
+            shard_offset,
+            _gather,
+            *common,
+            num_active,
+            fallback_rows=fallback_rows,
+            cand_draws=False,
+            fb_u=None,
+            draws=draws,
+            topk_keys=topk_keys,
+            topk_cutoff=topk_cutoff,
+        )
+    else:
+        res = vp_sampler.vp_verify_from_local(
+            local_logits,
+            shard_offset,
+            _gather,
+            *common,
+            draws=draws,
+            topk_keys=topk_keys,
+            topk_cutoff=topk_cutoff,
+        )
+        assert isinstance(res, torch.Tensor)
+        out = res
+        stats = torch.zeros(3, dtype=torch.int32, device=out.device)
+    rows = out.shape[0]
+    active = torch.arange(rows, device=out.device) < num_active.reshape(()).to(
+        torch.int64
+    )
+    emitted = (out != INVALID_TOKEN_ID).sum(dim=1)
+    dl = draft_lengths[:rows].to(torch.int64)
+    spec = active & (dl > 0)
+    al = torch.stack(
+        [
+            torch.where(spec, (emitted - 1).clamp(min=0), 0).sum(),
+            torch.where(active, dl, 0).sum(),
+            spec.sum(),
+        ]
+    ).to(torch.int32)
+    if ro_groups is None:
+        return out, stats, al, counter + 1
+    assert ro_num_reqs is not None and ro_dtype is not None
+    return (
+        out,
+        stats,
+        *_read_offset_scatter_operands(out, ro_num_reqs, ro_groups, ro_dtype),
+        al,
+        counter + 1,
+    )
+
+
+_vps_verify_rng_compiled = _static_shape_args(_tpu_compile(_vps_verify_rng_impl))
+
+
+def _vfy_one_impl(
+    vh: vps_wiring.VpsHead,
+    hidden_states: torch.Tensor,
+    logits_indices: torch.Tensor | None,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    bonus_u: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    max_draft_tokens: int,
+    synthetic_mode: bool,
+    num_active: torch.Tensor,
+    fallback_rows: int,
+    cand_draws: bool,
+    fb_u: torch.Tensor | None,
+    topk_keys: bool,
+    topk_cutoff: bool,
+    ro_groups: list[torch.Tensor],
+    ro_num_reqs: torch.Tensor,
+    ro_dtype: torch.dtype,
+    stats_acc: torch.Tensor,
+    seed_fn: Callable[..., Any] | None = None,
+    *seed_args: Any,
+):
+    """Fused single-program VPS verify: logit selection, local LM head,
+    ``vp_verify_fb``, folded read-offset operands, stats accumulate, and
+    optional drafter seed body."""
+    if logits_indices is None:
+        selected = hidden_states
+    else:
+        selected = torch.index_select(hidden_states, 0, logits_indices)
+    local_logits = vps_wiring.local_logits(vh, selected)
+    tokens, stats, ro_idx, ro_vals = _vps_verify_fb_impl(
+        local_logits,
+        vh.shard_offset,
+        bonus_logits_indices,
+        target_logits_indices,
+        temperatures,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_token_ids,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        synthetic_conditional_rates,
+        max_draft_tokens,
+        synthetic_mode,
+        num_active,
+        fallback_rows,
+        cand_draws,
+        fb_u,
+        topk_keys,
+        topk_cutoff,
+        ro_groups,
+        ro_num_reqs,
+        ro_dtype,
+    )
+    acc = stats_acc + stats.to(torch.int64)
+    if seed_fn is None:
+        return tokens, acc, ro_idx, ro_vals
+    return tokens, acc, ro_idx, ro_vals, *seed_fn(tokens, *seed_args)
+
+
+_vfy_one_compiled = _static_shape_args(_tpu_compile(_vfy_one_impl))
+
+
+def _vfy_one_rng_impl(
+    vh: vps_wiring.VpsHead,
+    hidden_states: torch.Tensor,
+    logits_indices: torch.Tensor | None,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    max_draft_tokens: int,
+    synthetic_mode: bool,
+    num_active: torch.Tensor,
+    fallback_rows: int,
+    topk_keys: bool,
+    topk_cutoff: bool,
+    ro_groups: list[torch.Tensor],
+    ro_num_reqs: torch.Tensor,
+    ro_dtype: torch.dtype,
+    stats_acc: torch.Tensor,
+    seed_fn: Callable[..., Any] | None = None,
+    *seed_args: Any,
+):
+    """Fused VFY-ONE program with in-graph counter-based uniforms."""
+    if logits_indices is None:
+        selected = hidden_states
+    else:
+        selected = torch.index_select(hidden_states, 0, logits_indices)
+    local_logits = vps_wiring.local_logits(vh, selected)
+    tokens, stats, ro_idx, ro_vals, al, nxt = _vps_verify_rng_impl(
+        local_logits,
+        vh.shard_offset,
+        bonus_logits_indices,
+        target_logits_indices,
+        temperatures,
+        top_k,
+        top_p,
+        counter,
+        draft_token_ids,
+        draft_lengths,
+        segment_ids,
+        group_indices,
+        synthetic_conditional_rates,
+        max_draft_tokens,
+        synthetic_mode,
+        num_active,
+        fallback_rows,
+        True,
+        vh.full_vocab,
+        topk_keys,
+        topk_cutoff,
+        ro_groups,
+        ro_num_reqs,
+        ro_dtype,
+    )
+    acc = stats_acc + stats.to(torch.int64)
+    if seed_fn is None:
+        return tokens, acc, ro_idx, ro_vals, al, nxt
+    return tokens, acc, ro_idx, ro_vals, al, nxt, *seed_fn(tokens, *seed_args)
+
+
+_vfy_one_rng_compiled = _static_shape_args(_tpu_compile(_vfy_one_rng_impl))
+
+
+def _vfy_rss_bytes() -> int | None:
+    """Process resident set size in bytes (Linux /proc/self/statm), or None."""
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except Exception:  # noqa: BLE001 - non-Linux or unavailable /proc
+        return None
+
+
+def _vfy_warm_alias(spec: Any, draft_lengths: torch.Tensor) -> tuple[Any, bool]:
+    """Alias warmup seed's ``num_draft`` to ``draft_lengths`` to match serving's
+    tensor aliasing and avoid a Dynamo aliasing guard recompile on step 1."""
+    args = spec.args
+    first = args[0] if args else None
+    if first is None or not isinstance(first, torch.Tensor):
+        return spec, False
+    if (
+        tuple(first.shape) != tuple(draft_lengths.shape)
+        or first.dtype != draft_lengths.dtype
+    ):
+        return spec, False
+    base = spec.base_args
+    if base and base[0] is first:
+        base = (draft_lengths, *base[1:])
+    return (
+        dataclasses.replace(spec, args=(draft_lengths, *args[1:]), base_args=base),
+        True,
+    )
 
 
 def _reset_read_offsets(
@@ -1548,9 +2009,34 @@ class TPUModelRunner(GPUModelRunner):
         output.kv_connector_output = kv_connector_output
         return output
 
+    def _init_vps_state(self) -> None:
+        self._vps_head: vps_wiring.VpsHead | None = None
+        self._vps_fb_path = vps_wiring.fallback_path()
+        self._vps_fb_max = vps_wiring.fallback_max()
+        self._vps_cand_draws = vps_wiring.cand_draws()
+        self._vps_topk_keys = envs.VLLM_TPU_VPS_TOPK_KEYS
+        self._vps_topk_cutoff = envs.VLLM_TPU_VPS_TOPK_CUTOFF
+        self._vrng: _l4_samp2.VrngCtl | None = None
+        self._vps_fb_stats: torch.Tensor | None = None
+        self._vps_fb_chunks = 0
+        self._samp_snap = _l4_vpshost.SampSnap()
+        self._vps_fb_async = _l4_vpshost.AsyncCounts()
+        self._fused_read_offsets_row_vals: torch.Tensor | None = None
+        self._vps_ro_fold = envs.VLLM_TPU_VPS_FUSED_READ_OFFSETS
+        self._vps_ro_folds = 0
+        self._vps_ro_warmed: set[tuple[int, int]] = set()
+        self._vfy: _vfy_one.VfyOne | None = _vfy_one.from_env(envs)
+        if self._vfy is not None:
+            _l4agree.register(self, self._vfy)
+
     def _init_speculative_decoding(self) -> None:
         self.drafter = None
         self.rejection_sampler = None
+        self.warmup_done = False
+        self._num_reqs_device: dict[int, torch.Tensor] = {}
+        self._fused_read_offsets: tuple[list[torch.Tensor] | None, int] = (None, 0)
+        self._fused_read_offsets_applied = False
+        self._init_vps_state()
         # Full speculative verify windows (1 + K tokens) lead the verify
         # segment and their count goes into request_distribution[1]
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
@@ -3071,6 +3557,7 @@ class TPUModelRunner(GPUModelRunner):
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
         self._install_spec_token_room_guard()
+        self._prepare_prompt_tails(scheduler_output)
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained
@@ -3108,6 +3595,85 @@ class TPUModelRunner(GPUModelRunner):
         elif use_dense_copy:
             self._apply_dense_kv_cache_block_copies(copies)
         return result
+
+    def _prepare_prompt_tails(self, scheduler_output: "SchedulerOutput") -> None:
+        """Accept prompts shipped as ``PromptTail`` (``VLLM_TPU_PD_PROMPT_TAIL``)
+        and validate no admitted or re-entering request reads below its tail."""
+        tail_on = envs.VLLM_TPU_PD_PROMPT_TAIL > 0
+        spec_method = (
+            self.speculative_config.method if self.speculative_config else None
+        )
+        for new_req in scheduler_output.scheduled_new_reqs:
+            if isinstance(new_req.prompt_token_ids, PromptTail):
+                if not tail_on:
+                    raise PromptTailError(
+                        f"request {new_req.req_id} arrived with a "
+                        f"{new_req.prompt_token_ids!r} but this worker's "
+                        "VLLM_TPU_PD_PROMPT_TAIL is 0"
+                    )
+                check_admissible(new_req, new_req.num_computed_tokens, spec_method)
+                if WorkerTailStats.record(new_req.prompt_token_ids):
+                    logger.info(
+                        "PD prompt tail (worker): accepted %d tails, %d prompt "
+                        "tokens not received (latest %r)",
+                        WorkerTailStats.accepted,
+                        WorkerTailStats.tokens_not_received,
+                        new_req.prompt_token_ids,
+                    )
+        if not tail_on:
+            return
+        cached = scheduler_output.scheduled_cached_reqs
+        in_batch = self.input_batch.req_id_to_index
+        resumed = getattr(cached, "resumed_req_ids", ())
+        all_token_ids = getattr(cached, "all_token_ids", None) or {}
+        for i, req_id in enumerate(cached.req_ids):
+            state = self.requests.get(req_id)
+            if state is None or not isinstance(state.prompt_token_ids, PromptTail):
+                continue
+            tail = state.prompt_token_ids
+            if req_id in in_batch and req_id not in resumed:
+                continue
+            if cached.num_computed_tokens[i] - tail.start >= MIN_TOKENS_BELOW_COMPUTED:
+                continue
+            full = all_token_ids.get(req_id)
+            if full is None or len(full) < tail.length:
+                raise PromptTailError(
+                    f"request {req_id} re-enters the batch at num_computed_tokens "
+                    f"{cached.num_computed_tokens[i]}, below its {tail!r}, and "
+                    "the scheduler did not ship its token ids"
+                )
+            state.prompt_token_ids = list(full[: tail.length])
+        self._install_prompt_tail_add_request()
+
+    def _install_prompt_tail_add_request(self) -> None:
+        """Wrap ``InputBatch.add_request`` to stage ``PromptTail`` via a
+        zero-strided full-length view and then copy only ``[start, length)``."""
+        batch = self.input_batch
+        if getattr(batch, "_tpu_prompt_tail_wrapped", False):
+            return
+        orig = batch.add_request
+
+        def tail_add_request(request: Any, *args: Any, **kwargs: Any) -> int:
+            tail = getattr(request, "prompt_token_ids", None)
+            if not isinstance(tail, PromptTail):
+                return orig(request, *args, **kwargs)
+            request.prompt_token_ids = tail.zeros()
+            try:
+                index = orig(request, *args, **kwargs)
+            finally:
+                request.prompt_token_ids = tail
+            batch.token_ids_cpu[index, tail.start : tail.length] = tail.tail
+            builder = getattr(batch, "batch_update_builder", None)
+            added = getattr(builder, "added", None)
+            if added and len(added[-1]) == 4 and added[-1][0] == index:
+                row, params, _prompt, output = added[-1]
+                added[-1] = (row, params, tail, output)
+            return index
+
+        # pyrefly: ignore[bad-assignment]
+        batch.add_request = tail_add_request
+        # pyrefly: ignore[missing-attribute]
+        batch._tpu_prompt_tail_wrapped = True
 
     def _modify_prev_results(self):
         if self._pre_async_results is None:
@@ -3453,7 +4019,9 @@ class TPUModelRunner(GPUModelRunner):
             req_offset += num_reqs
             padded_req_offset += chunk_padded_num_reqs
         spec_num_rejected = (
-            torch.cat(num_rejected_chunks) if num_rejected_chunks else None
+            self._pad_rejected(torch.cat(num_rejected_chunks))
+            if num_rejected_chunks
+            else None
         )
         return (
             next_tokens_tpu_chunks,
@@ -3461,6 +4029,19 @@ class TPUModelRunner(GPUModelRunner):
             spec_num_rejected,
             num_draft_per_req,
         )
+
+    def _pad_rejected(self, num_rejected: torch.Tensor) -> torch.Tensor:
+        """Pad ``spec_num_rejected`` to ``max_num_reqs`` when
+        ``VLLM_TPU_SPEC_TAIL_REJ_PAD`` is enabled so downstream substitution
+        sees a fixed shape across live request counts."""
+        if (
+            envs.VLLM_TPU_SPEC_TAIL_REJ_PAD
+            and num_rejected.shape[0] < self.max_num_reqs
+        ):
+            return torch.nn.functional.pad(
+                num_rejected, (0, self.max_num_reqs - num_rejected.shape[0])
+            )
+        return num_rejected
 
     def _assemble_async_prefill_bootstrap(
         self, drafts, combined_selected_tokens, combined_real_lens
@@ -3518,7 +4099,9 @@ class TPUModelRunner(GPUModelRunner):
             req_offset += n
             padded_req_offset += chunk_padded_num_reqs
         spec_num_rejected = (
-            torch.cat(num_rejected_chunks) if num_rejected_chunks else None
+            self._pad_rejected(torch.cat(num_rejected_chunks))
+            if num_rejected_chunks
+            else None
         )
         return (
             next_tokens_tpu_chunks,
@@ -4520,6 +5103,12 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        _vfy = self.__dict__.get("_vfy")
+        if _vfy is not None:
+            _vfy.begin_step(self)
+        _agree = self.__dict__.get("_l4_agree")
+        if _agree is not None:
+            _agree.tick(self)
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
@@ -4690,6 +5279,11 @@ class TPUModelRunner(GPUModelRunner):
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
+        vps_step = (
+            not top_tokens and not can_use_distributed and self._vps_step_eligible()
+        )
+        vps_list: list[bool] = []
+        vps_fb_list: list[int] = []
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
@@ -4920,6 +5514,25 @@ class TPUModelRunner(GPUModelRunner):
             chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
                 None
             )
+            vps_skip_topk = self._vps_fb_path and envs.VLLM_TPU_L4_SAMP_FB_ORDER
+            vps_chunk = (
+                vps_step
+                and not vps_skip_topk
+                and spec_decode_metadata is not None
+                and self._sampler_topk_candidates(start_index, end_index, None) > 0
+            )
+            vps_fb = 0
+            if vps_step and spec_decode_metadata is not None and self._vps_fb_path:
+                fb_rows = self._vps_fallback_rows(start_index, end_index)
+                vps_chunk = fb_rows is not None
+                vps_fb = fb_rows or 0
+            vfy_defer = (
+                vps_chunk
+                and spec_decode_metadata is not None
+                and self.__dict__.get("_vfy") is not None
+                and self._vfy is not None
+                and self._vfy.decide(self, target_num_chunks == 1)
+            )
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -4943,11 +5556,22 @@ class TPUModelRunner(GPUModelRunner):
                 sample_hidden_states = self._maybe_select_logits_hidden_states(
                     hidden_states, layout_plan, logits_indices
                 )
-                if sample_hidden_states is None:
+                if vfy_defer:
+                    logits, hidden_states = self._vfy_defer_logits(
+                        layout_plan,
+                        hidden_states,
+                        sample_hidden_states,
+                        logits_indices,
+                    )
+                elif sample_hidden_states is None:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if top_tokens:
+                    if vps_chunk:
+                        logits = self.compute_selected_local_logits(
+                            hidden_states, logits_indices
+                        )
+                    elif top_tokens:
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
@@ -4959,6 +5583,10 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
                         )
+                elif vps_chunk:
+                    logits = self.compute_local_logits_from_hidden_states(
+                        sample_hidden_states
+                    )
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -4978,6 +5606,8 @@ class TPUModelRunner(GPUModelRunner):
                         prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
 
             logits_list.append(logits)
+            vps_list.append(vps_chunk)
+            vps_fb_list.append(vps_fb)
             distributed_sampling_modes.append(chunk_dist_mode)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
@@ -5050,6 +5680,8 @@ class TPUModelRunner(GPUModelRunner):
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
+            vps_chunks=vps_list if any(vps_list) else [],
+            vps_fallback=vps_fb_list if any(vps_list) else [],
         )
 
         if self.is_pooling_model:
@@ -5374,6 +6006,14 @@ class TPUModelRunner(GPUModelRunner):
             all_offsets = offsets.repeat(len(indices_per_group))
             self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
         return offsets
+
+    def _num_reqs_tensor(self, num_reqs: int) -> torch.Tensor:
+        """Cached 0-d int64 device tensor holding ``num_reqs``."""
+        t = self._num_reqs_device.get(num_reqs)
+        if t is None:
+            t = torch.tensor(num_reqs, dtype=torch.int64, device=self.device)
+            self._num_reqs_device[num_reqs] = t
+        return t
 
     def _mamba_state_index_groups(self) -> list[torch.Tensor] | None:
         """This chunk's mamba state slot/block ids, one tensor per group.
@@ -5711,7 +6351,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _sample_spec_verify_chunk(
         self,
-        logits: torch.Tensor,
+        logits: Any,
         md: SpecDecodeMetadata,
         grammar_output: "GrammarOutput | None",
         scheduler_output: "SchedulerOutput",
@@ -5722,12 +6362,16 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
+        vps: bool = False,
+        vps_fallback: int = 0,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
         Returns the rejection sampler's [num_reqs, 1 + num_spec_tokens]
         selected tokens for the chunk. With ``top_tokens``, ``logits`` holds
         each row's greedy token instead (no request is below min_tokens then).
+        With ``vps``, ``logits`` holds vocab-shard local logits (or a
+        ``VfyChunk`` when VFY-ONE defers local logits into the verify program).
         ``processors`` prepare the target and bonus rows and the drafts before
         the rejection sampler runs, then ``finish`` on its output
         (``chunk_processors.SpecChunkProcessor``).
@@ -5735,6 +6379,24 @@ class TPUModelRunner(GPUModelRunner):
         assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
+        if vps:
+            assert (
+                not top_tokens
+                and grammar_output is None
+                and not min_toks
+                and not processors
+            ), (
+                "VPS verify chosen with top_tokens, grammar, min_tokens, "
+                "or chunk processors"
+            )
+            return self._sample_spec_verify_vps(
+                logits,
+                md,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+                fallback_rows=vps_fallback,
+            )
         max_draft_tokens = self.speculative_config.num_speculative_tokens
         draft_token_ids = md.draft_token_ids
         target_logits: torch.Tensor | None = None
@@ -5868,6 +6530,760 @@ class TPUModelRunner(GPUModelRunner):
             proc.finish(next_tokens)
         return next_tokens
 
+    def _sample_spec_verify_vps(
+        self,
+        local_logits: Any,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+        fallback_rows: int = 0,
+    ) -> torch.Tensor:
+        """Vocab-parallel spec verify on the rank's vocab shard."""
+        if not isinstance(local_logits, torch.Tensor) and self._vfy is not None:
+            return self._vfy_verify(
+                local_logits,
+                md,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+                fallback_rows,
+            )
+        vh = self._vps_head
+        assert vh is not None and md.draft_token_ids is not None
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        padded_num_reqs = md.bonus_logits_indices.shape[0]
+        vocab = vh.full_vocab
+        if self._vps_cand_draws:
+            from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+            vocab = vh.tp_size * vp_sampler.VP_KC
+        if self._vps_fb_path and envs.VLLM_TPU_L4_SAMP_SNAP:
+            temps, top_k, top_p = self._samp_snap.params(
+                self,
+                cur_start_idx,
+                cur_end_idx,
+                padded_num_reqs,
+                local_logits.dtype,
+                local_logits.device,
+            )
+        else:
+            temps, top_k, top_p = self._padded_sampling_params(
+                cur_start_idx,
+                cur_end_idx,
+                padded_num_reqs,
+                local_logits.dtype,
+                local_logits.device,
+            )
+        vrng = getattr(self, "_vrng", None)
+        use_vrng = vrng is not None and vrng.begin(
+            self,
+            vrng.key(
+                local_logits,
+                padded_num_reqs,
+                md.target_logits_indices.shape[0],
+                tuple(md.draft_token_ids.shape),
+                self._vps_fb_path,
+                fallback_rows,
+                self._vrng_ro_key(),
+            ),
+            cur_start_idx,
+            cur_end_idx,
+        )
+        if use_vrng:
+            bonus_u = accept_u = recover_u = None
+        else:
+            bonus_u = torch.rand(
+                (padded_num_reqs, vocab),
+                dtype=torch.float32,
+                device=local_logits.device,
+                generator=sampling_generator,
+            )
+            accept_u = torch.rand(
+                md.draft_token_ids.shape,
+                dtype=torch.float32,
+                device=local_logits.device,
+                generator=sampling_generator,
+            )
+            recover_u = torch.rand(
+                (md.target_logits_indices.shape[0], vocab),
+                dtype=torch.float32,
+                device=local_logits.device,
+                generator=sampling_generator,
+            )
+        args = (
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.speculative_config.num_speculative_tokens,
+            self.rejection_sampler.synthetic_mode,
+        )
+        ro = None
+        if getattr(self, "_vps_ro_fold", False):
+            ro_groups, ro_num_reqs = self._fused_read_offsets
+            if ro_groups and self.mamba_slot_read_offsets is not None:
+                ro = (
+                    list(ro_groups),
+                    self._num_reqs_tensor(ro_num_reqs),
+                    self.mamba_slot_read_offsets.dtype,
+                )
+        if use_vrng:
+            out = self._vps_verify_vrng(
+                local_logits,
+                args,
+                cur_start_idx,
+                cur_end_idx,
+                fallback_rows,
+                sampling_generator,
+                ro,
+            )
+        elif self._vps_fb_path:
+            out = self._vps_verify_fb(
+                local_logits,
+                args,
+                cur_end_idx - cur_start_idx,
+                fallback_rows,
+                sampling_generator,
+                ro,
+            )
+        elif ro is not None:
+            out, ro_idx, ro_vals = _vps_verify_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+                *ro,
+            )
+            self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        else:
+            out = _vps_verify_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+            )
+        if vrng is not None:
+            vrng.note_call(use_vrng, md, cur_end_idx - cur_start_idx)
+            vrng.maybe_log()
+        return out
+
+    def _vrng_ro_key(self) -> tuple[Any, ...]:
+        if not getattr(self, "_vps_ro_fold", False):
+            return ()
+        ro_groups, _ = self._fused_read_offsets
+        if not ro_groups or self.mamba_slot_read_offsets is None:
+            return ()
+        return _vfy_one.key(list(ro_groups), self.mamba_slot_read_offsets.dtype)
+
+    def _vps_verify_vrng(
+        self,
+        local_logits: torch.Tensor,
+        args: tuple[Any, ...],
+        cur_start_idx: int,
+        cur_end_idx: int,
+        fallback_rows: int,
+        sampling_generator: torch.Generator | None,
+        ro: tuple[Any, ...] | None,
+    ) -> torch.Tensor:
+        vrng = self._vrng
+        vh = self._vps_head
+        assert vrng is not None and vh is not None
+        num_active = cur_end_idx - cur_start_idx
+        if self._vps_fb_path:
+            return self._vps_verify_fb(
+                local_logits,
+                args,
+                num_active,
+                fallback_rows,
+                sampling_generator,
+                ro,
+                vrng=vrng,
+            )
+        n_active = self._upload_unless_unchanged(
+            "vps_num_active", torch.tensor([num_active], dtype=torch.int32)
+        )
+        res = _vps_verify_rng_compiled(
+            local_logits,
+            vh.shard_offset,
+            *args[:5],
+            vrng.device_counter(),
+            *args[8:],
+            n_active,
+            0,
+            False,
+            vh.full_vocab,
+            self._vps_topk_keys,
+            self._vps_topk_cutoff,
+            *(ro or ()),
+        )
+        if ro is None:
+            out, _stats, al, nxt = res
+        else:
+            out, _stats, ro_idx, ro_vals, al, nxt = res
+            self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        vrng.advanced(nxt)
+        vrng.add_al(al)
+        return out
+
+    def _vps_fallback_rows(self, cur_start_idx: int, cur_end_idx: int) -> int | None:
+        """Static fallback row count F (0 = none), or None if exceeding max."""
+        snap = self._samp_snap if envs.VLLM_TPU_L4_SAMP_SNAP else None
+        if snap is not None:
+            rows = snap.get_rows(self, cur_start_idx, cur_end_idx)
+            if rows is not _l4_vpshost.MISS:
+                return rows
+        from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+        assert self.speculative_config is not None
+        need = vps_wiring.range_rows(
+            self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
+            self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx],
+            self.vocab_size,
+            vp_sampler.VP_KC,
+            self.speculative_config.num_speculative_tokens + 1,
+        )
+        rows = vps_wiring.fallback_slots(need, self._vps_fb_max)
+        if snap is not None:
+            snap.put_rows(self, cur_start_idx, cur_end_idx, rows)
+        return rows
+
+    def _vps_verify_fb(
+        self,
+        local_logits: torch.Tensor,
+        args: tuple[Any, ...],
+        num_active: int,
+        fallback_rows: int,
+        sampling_generator: torch.Generator | None,
+        ro: tuple[Any, ...] | None = None,
+        vrng: _l4_samp2.VrngCtl | None = None,
+    ) -> torch.Tensor:
+        vh = self._vps_head
+        assert vh is not None
+        fb_u = None
+        if self._vps_cand_draws and fallback_rows > 0 and vrng is None:
+            fb_u = torch.rand(
+                (fallback_rows, vh.full_vocab),
+                dtype=torch.float32,
+                device=local_logits.device,
+                generator=sampling_generator,
+            )
+        if envs.VLLM_TPU_L4_SAMP_SNAP:
+            n_active = self._samp_snap.num_active(self, num_active)
+        else:
+            n_active = self._upload_unless_unchanged(
+                "vps_num_active", torch.tensor([num_active], dtype=torch.int32)
+            )
+        if vrng is not None:
+            res = _vps_verify_rng_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args[:5],
+                vrng.device_counter(),
+                *args[8:],
+                n_active,
+                fallback_rows,
+                True,
+                vh.full_vocab,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+                *(ro or ()),
+            )
+            if ro is None:
+                out, stats, al, nxt = res
+            else:
+                out, stats, ro_idx, ro_vals, al, nxt = res
+                self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+            vrng.advanced(nxt)
+            vrng.add_al(al)
+        elif ro is None:
+            out, stats = _vps_verify_fb_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                n_active,
+                fallback_rows,
+                self._vps_cand_draws,
+                fb_u,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+            )
+        else:
+            out, stats, ro_idx, ro_vals = _vps_verify_fb_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                n_active,
+                fallback_rows,
+                self._vps_cand_draws,
+                fb_u,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+                *ro,
+            )
+            self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        stats64 = stats.to(torch.int64)
+        self._vps_fb_stats = (
+            stats64 if self._vps_fb_stats is None else self._vps_fb_stats + stats64
+        )
+        self._vfy_fb_tick()
+        return out
+
+    def _apply_folded_read_offsets(
+        self,
+        ro: tuple[Any, ...],
+        indices: torch.Tensor,
+        offsets: torch.Tensor,
+    ) -> None:
+        buf = self.mamba_slot_read_offsets
+        assert buf is not None
+        buf.index_put_((indices,), offsets)
+        groups = ro[0]
+        width = int(groups[0].shape[0])
+        self._fused_read_offsets_applied = True
+        self._fused_read_offsets_row_vals = offsets[:width]
+        self._vps_ro_folds += 1
+        if self._vps_ro_folds == 1 or self._vps_ro_folds % _RO_FOLD_LOG_EVERY == 0:
+            key = (len(groups), width)
+            logger.info(
+                "VLLM_TPU_VPS_FUSED_READ_OFFSETS: folded %d chunks "
+                "(groups=%d width=%d warmed=%s)",
+                self._vps_ro_folds,
+                key[0],
+                key[1],
+                key in self._vps_ro_warmed,
+            )
+
+    def _log_vps_fallback(self, chunks: int, counts: list[int]) -> None:
+        flagged, covered, uncovered = counts
+        logger.info(
+            "VPS_FALLBACK chunks=%d flagged_rows=%d covered_rows=%d "
+            "uncovered_rows=%d max_rows=%d draws=%s",
+            chunks,
+            flagged,
+            covered,
+            uncovered,
+            self._vps_fb_max,
+            "candidate" if self._vps_cand_draws else "full",
+        )
+
+    def _vfy_defer_logits(
+        self,
+        layout_plan: Any,
+        hidden_states: torch.Tensor,
+        sample_hidden_states: torch.Tensor | None,
+        logits_indices: torch.Tensor,
+    ) -> tuple[_vfy_one.VfyChunk, torch.Tensor]:
+        if sample_hidden_states is not None:
+            return _vfy_one.VfyChunk(sample_hidden_states, None), hidden_states
+        hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
+        return _vfy_one.VfyChunk(hidden_states, logits_indices), hidden_states
+
+    def _vfy_chunk_logits(self, chunk: _vfy_one.VfyChunk) -> torch.Tensor:
+        if chunk.indices is None:
+            return self.compute_local_logits_from_hidden_states(chunk.hidden)
+        return self.compute_selected_local_logits(chunk.hidden, chunk.indices)
+
+    def _vfy_fb_draw(
+        self,
+        fallback_rows: int,
+        sampling_generator: torch.Generator | None,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        vh = self._vps_head
+        assert vh is not None
+        if not (self._vps_cand_draws and fallback_rows > 0):
+            return None
+        return torch.rand(
+            (fallback_rows, vh.full_vocab),
+            dtype=torch.float32,
+            device=device,
+            generator=sampling_generator,
+        )
+
+    def _vfy_chain(
+        self,
+        local_logits: torch.Tensor,
+        args: tuple[Any, ...],
+        num_active: int,
+        fallback_rows: int,
+        fb_u: torch.Tensor | None,
+        ro: tuple[Any, ...] | None,
+        vrng: _l4_samp2.VrngCtl | None = None,
+    ) -> torch.Tensor:
+        vh = self._vps_head
+        assert vh is not None
+        if envs.VLLM_TPU_L4_SAMP_SNAP:
+            n_active = self._samp_snap.num_active(self, num_active)
+        else:
+            n_active = self._upload_unless_unchanged(
+                "vps_num_active", torch.tensor([num_active], dtype=torch.int32)
+            )
+        if vrng is not None:
+            res = _vps_verify_rng_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args[:5],
+                vrng.device_counter(),
+                *args[8:],
+                n_active,
+                fallback_rows,
+                True,
+                vh.full_vocab,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+                *(ro or ()),
+            )
+            if ro is None:
+                out, stats, al, nxt = res
+            else:
+                out, stats, ro_idx, ro_vals, al, nxt = res
+                self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+            vrng.advanced(nxt)
+            vrng.add_al(al)
+        elif ro is None:
+            out, stats = _vps_verify_fb_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                n_active,
+                fallback_rows,
+                self._vps_cand_draws,
+                fb_u,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+            )
+        else:
+            out, stats, ro_idx, ro_vals = _vps_verify_fb_compiled(
+                local_logits,
+                vh.shard_offset,
+                *args,
+                n_active,
+                fallback_rows,
+                self._vps_cand_draws,
+                fb_u,
+                self._vps_topk_keys,
+                self._vps_topk_cutoff,
+                *ro,
+            )
+            self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        stats64 = stats.to(torch.int64)
+        self._vps_fb_stats = (
+            stats64 if self._vps_fb_stats is None else self._vps_fb_stats + stats64
+        )
+        self._vfy_fb_tick()
+        return out
+
+    def _vfy_meta_draws(self, call: tuple[Any, ...]) -> tuple[Any, ...]:
+        vh = self._vps_head
+        assert vh is not None
+        b, t = call[3].shape[0], call[4].shape[0]
+        width = vh.full_vocab
+        if self._vps_cand_draws:
+            from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+            width = vh.tp_size * vp_sampler.VP_KC
+
+        def _meta(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, dtype=torch.float32, device="meta")
+
+        draft = call[11]
+        rows = call[19]
+        fb_u = (
+            _meta(rows, vh.full_vocab) if (self._vps_cand_draws and rows > 0) else None
+        )
+        return (
+            *call[:8],
+            _meta(b, width),
+            _meta(*draft.shape),
+            _meta(t, width),
+            *call[11:21],
+            fb_u,
+            *call[22:],
+        )
+
+    def _vfy_rng_call(
+        self, call: tuple[Any, ...], counter: torch.Tensor
+    ) -> tuple[Any, ...]:
+        return (*call[:8], counter, *call[11:20], *call[22:])
+
+    def _vfy_vrng_key(
+        self,
+        chunk: _vfy_one.VfyChunk,
+        md: SpecDecodeMetadata,
+        temps: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        fallback_rows: int,
+        spec: _vfy_one.VfySeedSpec | None,
+    ) -> tuple[Any, ...]:
+        vh = self._vps_head
+        assert vh is not None and self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        ro_groups, ro_num_reqs = self._fused_read_offsets
+        if not ro_groups or self.mamba_slot_read_offsets is None:
+            return ("vfy", "no_ro")
+        ro = (
+            list(ro_groups),
+            self._num_reqs_tensor(ro_num_reqs),
+            self.mamba_slot_read_offsets.dtype,
+        )
+        n_active = torch.empty(1, dtype=torch.int32, device="meta")
+        acc = torch.empty(3, dtype=torch.int64, device="meta")
+        counter = torch.empty((), dtype=torch.int32, device="meta")
+        call: tuple[Any, ...] = (
+            vh,
+            chunk.hidden,
+            chunk.indices,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            temps,
+            top_k,
+            top_p,
+            counter,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.speculative_config.num_speculative_tokens,
+            self.rejection_sampler.synthetic_mode,
+            n_active,
+            fallback_rows,
+            self._vps_topk_keys,
+            self._vps_topk_cutoff,
+            *ro,
+            acc,
+        )
+        if spec is not None:
+            call = (*call, spec.fn, *spec.args)
+        return ("vfy",) + _vfy_one.key(*call[1:])
+
+    def _vfy_fb_tick(self) -> None:
+        self._vps_fb_chunks += 1
+        pend = self._vps_fb_async
+        if pend.pending:
+            for chunks, counts in pend.ready():
+                self._log_vps_fallback(chunks, counts)
+        every = vps_wiring.stats_every()
+        if every and self._vps_fb_chunks % every == 0:
+            assert self._vps_fb_stats is not None
+            if envs.VLLM_TPU_L4_VPS_STATS_ASYNC:
+                pend.issue(self._vps_fb_chunks, self._vps_fb_stats)
+            else:
+                for chunks, counts in pend.ready(wait=True):
+                    self._log_vps_fallback(chunks, counts)
+                self._log_vps_fallback(self._vps_fb_chunks, self._vps_fb_stats.tolist())
+
+    def _vfy_seed_spec(self, num_reqs: int) -> _vfy_one.VfySeedSpec | None:
+        vfy = self._vfy
+        if vfy is None or vfy.mode != 2 or not vfy.seed_on(self):
+            return None
+        drafter = self._async_drafter
+        chunks = getattr(drafter, "draft_chunks", None) or []
+        if len(chunks) != 1:
+            return None
+        # pyrefly: ignore[missing-attribute]
+        return drafter.vfy_seed_spec(chunks[0], num_reqs)
+
+    def _vfy_verify(
+        self,
+        chunk: _vfy_one.VfyChunk,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+        fallback_rows: int,
+    ) -> torch.Tensor:
+        vfy = self._vfy
+        vh = self._vps_head
+        assert vfy is not None and vh is not None and md.draft_token_ids is not None
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        dtype = vfy.logits_dtype
+        if dtype is None:
+            vfy.note("cold")
+            return self._sample_spec_verify_vps(
+                self._vfy_chunk_logits(chunk),
+                md,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+                fallback_rows,
+            )
+        device = chunk.hidden.device
+        padded_num_reqs = md.bonus_logits_indices.shape[0]
+        vocab = vh.full_vocab
+        if self._vps_cand_draws:
+            from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+            vocab = vh.tp_size * vp_sampler.VP_KC
+        if self._vps_fb_path and envs.VLLM_TPU_L4_SAMP_SNAP:
+            temps, top_k, top_p = self._samp_snap.params(
+                self, cur_start_idx, cur_end_idx, padded_num_reqs, dtype, device
+            )
+        else:
+            temps, top_k, top_p = self._padded_sampling_params(
+                cur_start_idx, cur_end_idx, padded_num_reqs, dtype, device
+            )
+        vrng = getattr(self, "_vrng", None)
+        spec_early = (
+            self._vfy_seed_spec(cur_end_idx - cur_start_idx)
+            if vrng is not None
+            else None
+        )
+        use_vrng = vrng is not None and vrng.begin(
+            self,
+            self._vfy_vrng_key(
+                chunk, md, temps, top_k, top_p, fallback_rows, spec_early
+            ),
+            cur_start_idx,
+            cur_end_idx,
+        )
+        if use_vrng:
+            bonus_u = accept_u = recover_u = None
+        else:
+            bonus_u = torch.rand(
+                (padded_num_reqs, vocab),
+                dtype=torch.float32,
+                device=device,
+                generator=sampling_generator,
+            )
+            accept_u = torch.rand(
+                md.draft_token_ids.shape,
+                dtype=torch.float32,
+                device=device,
+                generator=sampling_generator,
+            )
+            recover_u = torch.rand(
+                (md.target_logits_indices.shape[0], vocab),
+                dtype=torch.float32,
+                device=device,
+                generator=sampling_generator,
+            )
+        args = (
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.speculative_config.num_speculative_tokens,
+            self.rejection_sampler.synthetic_mode,
+        )
+        ro = None
+        ro_groups, ro_num_reqs = self._fused_read_offsets
+        if ro_groups and self.mamba_slot_read_offsets is not None:
+            ro = (
+                list(ro_groups),
+                self._num_reqs_tensor(ro_num_reqs),
+                self.mamba_slot_read_offsets.dtype,
+            )
+        num_active = cur_end_idx - cur_start_idx
+        fb_u = (
+            None
+            if use_vrng
+            else self._vfy_fb_draw(fallback_rows, sampling_generator, device)
+        )
+        rng = vrng if use_vrng else None
+        if vrng is not None:
+            vrng.note_call(use_vrng, md, num_active)
+            vrng.maybe_log()
+        if ro is None:
+            vfy.note("no_ro")
+            return self._vfy_chain(
+                self._vfy_chunk_logits(chunk),
+                args,
+                num_active,
+                fallback_rows,
+                fb_u,
+                None,
+                rng,
+            )
+        if envs.VLLM_TPU_L4_SAMP_SNAP:
+            n_active = self._samp_snap.num_active(self, num_active)
+        else:
+            n_active = self._upload_unless_unchanged(
+                "vps_num_active", torch.tensor([num_active], dtype=torch.int32)
+            )
+        spec = spec_early if vrng is not None else self._vfy_seed_spec(num_active)
+        acc = self._vps_fb_stats
+        if acc is None:
+            if vfy.acc_zero is None:
+                vfy.acc_zero = torch.zeros(3, dtype=torch.int64, device=device)
+            acc = vfy.acc_zero
+        call: tuple[Any, ...] = (
+            vh,
+            chunk.hidden,
+            chunk.indices,
+            *args,
+            n_active,
+            fallback_rows,
+            self._vps_cand_draws,
+            fb_u,
+            self._vps_topk_keys,
+            self._vps_topk_cutoff,
+            *ro,
+            acc,
+        )
+        if spec is not None:
+            call = (*call, spec.fn, *spec.args)
+        if rng is not None:
+            kcall = self._vfy_meta_draws(call)
+            rcall = self._vfy_rng_call(call, rng.device_counter())
+        else:
+            kcall = call
+            rcall = ()
+        if not vfy.warm_check(kcall):
+            vfy.note("cold")
+            local_cold = self._vfy_chunk_logits(chunk)
+            return self._vfy_chain(
+                local_cold, args, num_active, fallback_rows, fb_u, ro, rng
+            )
+        if rng is not None:
+            res = _vfy_one_rng_compiled(*rcall)
+            out, acc, ro_idx, ro_vals, al, nxt = res[:6]
+            rng.advanced(nxt)
+            rng.add_al(al)
+            seed_outs = res[6:]
+            vfy.note("vfy_vrng")
+        else:
+            res = _vfy_one_compiled(*call)
+            out, acc, ro_idx, ro_vals = res[:4]
+            seed_outs = res[4:]
+        self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        self._vps_fb_stats = acc
+        self._vfy_fb_tick()
+        if spec is not None:
+            # pyrefly: ignore[missing-attribute]
+            self._vfy_seed = (
+                spec,
+                out,
+                tuple(seed_outs),
+                _vfy_one.versions((out, *spec.args, *spec.base_args)),
+            )
+        vfy.note("vfy")
+        return out
+
     @torch.no_grad()
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
@@ -5920,6 +7336,15 @@ class TPUModelRunner(GPUModelRunner):
             and not rep_pen
         ), (
             "distributed_sampling chosen with grammar, logprobs, a request below "
+            "min_tokens, or repetition_penalty"
+        )
+        assert not state.vps_chunks or (
+            grammar_output is None
+            and not needs_logprobs
+            and not min_toks
+            and not rep_pen
+        ), (
+            "VPS verify chosen with grammar, logprobs, a request below "
             "min_tokens, or repetition_penalty"
         )
 
@@ -5993,12 +7418,24 @@ class TPUModelRunner(GPUModelRunner):
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
+            vps_chunks = state.vps_chunks or [False] * len(state.logits_list)
+            vps_fbs = state.vps_fallback or [0] * len(state.logits_list)
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                vps_chunk,
+                vps_fb,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                vps_chunks,
+                vps_fbs,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -6009,6 +7446,9 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
+                    self._fused_read_offsets = (mamba_indices, num_reqs)
+                    self._fused_read_offsets_applied = False
+                    self._fused_read_offsets_row_vals = None
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
                             logits,
@@ -6022,13 +7462,18 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            vps=vps_chunk,
+                            vps_fallback=vps_fb,
                         )
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
-                    read_offsets = self._update_mamba_slot_read_offsets(
-                        mamba_indices, next_tokens, num_reqs
-                    )
+                    if self._fused_read_offsets_applied:
+                        read_offsets = self._fused_read_offsets_row_vals
+                    else:
+                        read_offsets = self._update_mamba_slot_read_offsets(
+                            mamba_indices, next_tokens, num_reqs
+                        )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus
@@ -6258,6 +7703,8 @@ class TPUModelRunner(GPUModelRunner):
                         return_device=is_async,
                         device_seed=device_seed,
                     )
+        if self.__dict__.pop("_vfy_seed", None) is not None and self._vfy is not None:
+            self._vfy.note("seed_unused")
         if self._adaptive_verification is not None:
             self._record_draft_confidences()
 
@@ -6557,6 +8004,31 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+            if vps_wiring.verify_enabled() and self.speculative_config is not None:
+                from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+                self._vps_head, why = vps_wiring.resolve_vps_head(
+                    self.model,
+                    vp_sampler.VP_BLOCK,
+                    vp_sampler.VP_KC,
+                    dp_lockstep=self._dp_lockstep_enabled(),
+                )
+                if self._vps_head is None:
+                    logger.warning("VLLM_TPU_VPS_VERIFY: off for this model (%s)", why)
+                else:
+                    if envs.VLLM_TPU_VPS_INGRAPH_RNG:
+                        self._vrng = _l4_samp2.VrngCtl(
+                            self.model_config.seed, self.device
+                        )
+                        _l4agree.register(self, self._vrng)
+                    logger.info(
+                        "VLLM_TPU_VPS_VERIFY: verify chunks run vocabulary-parallel "
+                        "(shard %d at offset %d of %d, TP%d)",
+                        self._vps_head.shard_width,
+                        self._vps_head.shard_offset,
+                        self._vps_head.full_vocab,
+                        self._vps_head.tp_size,
+                    )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -7578,6 +9050,49 @@ class TPUModelRunner(GPUModelRunner):
                 out = self.compute_top_tokens_from_hidden_states(dummy_hidden)
                 synchronize_tensors(out)
 
+    def _precompile_compute_local_logits(self) -> None:
+        """Precompile vocab-shard local-logits programs for VPS verify."""
+        if getattr(self, "_vps_head", None) is None:
+            return
+        hsize = self.model_config.get_hidden_size()
+        with self._precompile_timed("compute_selected_local_logits"):
+            for num_tokens in self.num_tokens_paddings:
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                for num_reqs in self.num_reqs_paddings:
+                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
+                    out = self.compute_selected_local_logits(dummy_hidden, indices)
+                    synchronize_tensors(out)
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
+            if self.speculative_config is not None:
+                warmed = set(self.num_reqs_paddings)
+                for length in self._verify_logits_paddings():
+                    if length in warmed:
+                        continue
+                    indices = torch.zeros(length, dtype=torch.int32).to(self.device)
+                    for num_tokens in self.num_tokens_paddings:
+                        if num_tokens < length:
+                            continue
+                        dummy_hidden = torch.zeros(
+                            (num_tokens, hsize),
+                            dtype=self._hidden_states_dtype,
+                        ).to(self.device)
+                        out = self.compute_selected_local_logits(dummy_hidden, indices)
+                        synchronize_tensors(out)
+        if not self.get_pcp_planner().uses_selected_logits_hidden_states:
+            return
+        with self._precompile_timed("compute_local_logits_from_hidden_states"):
+            for num_reqs in self.num_reqs_paddings:
+                dummy_hidden = torch.zeros(
+                    (num_reqs, hsize),
+                    dtype=self._hidden_states_dtype,
+                ).to(self.device)
+                out = self.compute_local_logits_from_hidden_states(dummy_hidden)
+                synchronize_tensors(out)
+
     def _precompile_distributed_sampling(self) -> None:
         if self._distributed_sampling_owner is None:
             return
@@ -8084,14 +9599,32 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
+        max_reqs = self.max_num_reqs
+        cap = int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS or 0)
+        if cap > 0:
+            max_reqs = min(max_reqs, cap)
+        req_bucket = next(
+            (b for b in self.num_reqs_paddings if b >= max_reqs),
+            self.num_reqs_paddings[-1],
+        )
+        vps_on = getattr(self, "_vps_head", None) is not None
+        served_only = bool(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY)
+        if served_only and not vps_on:
+            logger.warning(
+                "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY requires a VPS "
+                "head; warming every verify program"
+            )
+            served_only = False
+        if served_only:
+            logger.info(
+                "SPEC_VERIFY_PRECOMPILE_SERVED_ONLY: warming VPS verify at its "
+                "served fallback width only"
+            )
+        # The verify chunk samples at most max_reqs*(K+1) positions; bound the
+        # padded_logits_length sweep to the bucket that covers the batch.
         max_logits_len = _get_padded_token_len(
             self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+            min(max_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
         # The (padded_logits_length, padded_num_reqs) shapes, in the order
         # the runtime buckets follow.
@@ -8100,12 +9633,17 @@ class TPUModelRunner(GPUModelRunner):
             if num_tokens > max_logits_len:
                 break
             for num_reqs in self.num_reqs_paddings:
+                if num_reqs > req_bucket:
+                    break
                 if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
                     continue
                 pairs.append((num_tokens, num_reqs))
                 if num_reqs >= min(num_tokens, self.max_num_reqs):
                     break
-        pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        # VPS programs issue TP all-gathers, so every TP rank must warm buckets
+        # in identical order.
+        if not vps_on:
+            pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
@@ -8138,80 +9676,573 @@ class TPUModelRunner(GPUModelRunner):
                 warm_accept_u = torch.zeros(num_tokens, dtype=torch.float32).to(
                     self.device
                 )
-                # --- greedy verify path (do_sampling=False) ---
-                bonus_token_ids, target_logits_warm = self.spec_bonus_and_target_logits(
-                    dummy_logits, bonus_logits_indices, target_logits_indices
-                )
-                out = self.rejection_sampler(
-                    draft_token_ids=draft_token_ids,
-                    num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_warm,
-                    bonus_token_ids=bonus_token_ids,
-                    segment_ids=segment_ids,
-                    group_indices=group_indices,
-                    max_draft_tokens=k,
-                    accept_u=(
-                        warm_accept_u if self.rejection_sampler.synthetic_mode else None
-                    ),
-                )
-                synchronize_tensors(out)
-                if self._greedy_head_owner is not None:
-                    self._precompile_top_token_verify(
-                        num_tokens,
-                        draft_token_ids,
-                        target_logits_indices,
-                        segment_ids,
-                        group_indices,
-                        draft_lengths,
-                        bonus_logits_indices,
-                        warm_accept_u,
+                if not served_only:
+                    # --- greedy verify path (do_sampling=False) ---
+                    bonus_token_ids, target_logits_warm = (
+                        self.spec_bonus_and_target_logits(
+                            dummy_logits, bonus_logits_indices, target_logits_indices
+                        )
                     )
-                # --- non-greedy verify path (do_sampling=True) ---
-                _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
-                    dummy_logits, bonus_logits_indices, target_logits_indices
-                )
-                warm_temps = torch.zeros(
-                    (num_tokens, 1),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
-                    self.device
-                )
-                warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
-                    self.device
-                )
-                warm_recover_u = torch.zeros(
-                    (num_tokens, self.vocab_size),
-                    dtype=torch.float32,
-                ).to(self.device)
-                # Each graph the random path picks from, as in
-                # _precompile_sample_from_logits.
-                for topk_candidates, apply_topk_topp in random_sampler_variants(
-                    self._topk_candidate_blocks()
-                ):
                     out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
+                        target_logits=target_logits_warm,
                         bonus_token_ids=bonus_token_ids,
                         segment_ids=segment_ids,
                         group_indices=group_indices,
                         max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                        topk_candidates=topk_candidates,
-                        apply_topk_topp=apply_topk_topp,
+                        accept_u=(
+                            warm_accept_u
+                            if self.rejection_sampler.synthetic_mode
+                            else None
+                        ),
                     )
                     synchronize_tensors(out)
+                    if self._greedy_head_owner is not None:
+                        self._precompile_top_token_verify(
+                            num_tokens,
+                            draft_token_ids,
+                            target_logits_indices,
+                            segment_ids,
+                            group_indices,
+                            draft_lengths,
+                            bonus_logits_indices,
+                            warm_accept_u,
+                        )
+                    # --- non-greedy verify path (do_sampling=True) ---
+                    _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
+                        dummy_logits, bonus_logits_indices, target_logits_indices
+                    )
+                    warm_temps = torch.zeros(
+                        (num_tokens, 1),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device)
+                    warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
+                        self.device
+                    )
+                    warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
+                        self.device
+                    )
+                    warm_recover_u = torch.zeros(
+                        (num_tokens, self.vocab_size),
+                        dtype=torch.float32,
+                    ).to(self.device)
+                    # Each graph the random path picks from, as in
+                    # _precompile_sample_from_logits.
+                    for topk_candidates, apply_topk_topp in random_sampler_variants(
+                        self._topk_candidate_blocks()
+                    ):
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                        )
+                        synchronize_tensors(out)
+                if vps_on:
+                    self._precompile_vps_verify(
+                        dummy_logits,
+                        bonus_logits_indices,
+                        target_logits_indices,
+                        draft_token_ids,
+                        draft_lengths,
+                        segment_ids,
+                        group_indices,
+                        warm_accept_u,
+                        served_only=served_only,
+                    )
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
                     num_reqs,
                 )
+            full_draft = (
+                self._spec_verify_full_draft_pairs(
+                    max_reqs, req_bucket, max_logits_len, served_only, vps_on
+                )
+                if envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS
+                else ()
+            )
+            for num_tokens, num_reqs in full_draft:
+                self._precompile_vps_verify(
+                    torch.zeros(
+                        (num_tokens, self.vocab_size),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device),
+                    torch.zeros(num_reqs, dtype=torch.int32).to(self.device),
+                    torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                    torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                    torch.zeros(num_reqs, dtype=torch.int32).to(self.device),
+                    torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
+                    torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                    torch.zeros(num_tokens, dtype=torch.float32).to(self.device),
+                    served_only=True,
+                )
+                logger.info(
+                    "  -- full-draft VPS verify: padded_logits_length: %d, "
+                    "num_seqs: %d",
+                    num_tokens,
+                    num_reqs,
+                )
+
+    def _spec_verify_full_draft_pairs(
+        self,
+        max_reqs: int,
+        req_bucket: int,
+        max_logits_len: int,
+        served_only: bool,
+        vps_on: bool,
+    ) -> list[tuple[int, int]]:
+        """Compute additional full-draft ``(num_tokens, num_reqs)`` pairs in
+        ``(max_reqs, VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS]``."""
+        n_max = min(
+            int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS or 0),
+            self.max_num_reqs,
+        )
+        if n_max <= max_reqs:
+            return []
+        if not (served_only and vps_on):
+            logger.warning(
+                "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS requires "
+                "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY and a VPS head; "
+                "ignored"
+            )
+            return []
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        pairs: set[tuple[int, int]] = set()
+        for n in range(max_reqs + 1, n_max + 1):
+            num_tokens = _get_padded_token_len(
+                self.num_tokens_paddings,
+                min(n * (k + 1), self.num_tokens_paddings[-1]),
+            )
+            num_reqs = _get_padded_num_reqs_with_upper_limit(n, self.max_num_reqs)
+            if num_tokens <= max_logits_len and num_reqs <= req_bucket:
+                continue
+            if self._spec_verify_bucket_reachable(num_tokens, num_reqs):
+                pairs.add((num_tokens, num_reqs))
+        return sorted(pairs)
+
+    def _precompile_vps_verify(
+        self,
+        dummy_logits: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        warm_accept_u: torch.Tensor,
+        served_only: bool = False,
+    ) -> None:
+        from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+        vh = self._vps_head
+        assert vh is not None
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        num_reqs = bonus_logits_indices.shape[0]
+        width = vh.tp_size * vp_sampler.VP_KC if self._vps_cand_draws else vh.full_vocab
+        local = torch.zeros(
+            (dummy_logits.shape[0], vh.shard_width), dtype=dummy_logits.dtype
+        ).to(self.device)
+        temps = torch.ones((num_reqs, 1), dtype=dummy_logits.dtype).to(self.device)
+        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
+        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        bonus_u = torch.zeros((num_reqs, width), dtype=torch.float32).to(self.device)
+        recover_u = torch.zeros(
+            (target_logits_indices.shape[0], width), dtype=torch.float32
+        ).to(self.device)
+        args = (
+            bonus_logits_indices,
+            target_logits_indices,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            warm_accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.speculative_config.num_speculative_tokens,
+            self.rejection_sampler.synthetic_mode,
+        )
+        fold = (
+            self._vps_ro_fold_warmup_args()
+            if getattr(self, "_vps_ro_fold", False)
+            else []
+        )
+        if not self._vps_fb_path:
+            if not fold:
+                synchronize_tensors(
+                    _vps_verify_compiled(
+                        local,
+                        vh.shard_offset,
+                        *args,
+                        self._vps_topk_keys,
+                        self._vps_topk_cutoff,
+                    )
+                )
+            for ro in fold:
+                out, ro_idx, ro_vals = _vps_verify_compiled(
+                    local,
+                    vh.shard_offset,
+                    *args,
+                    self._vps_topk_keys,
+                    self._vps_topk_cutoff,
+                    *ro,
+                )
+                synchronize_tensors(out)
+                self._warm_folded_scatter(ro_idx, ro_vals)
+            if envs.VLLM_TPU_VPS_WARM_DRAWS:
+                self._warm_vps_draws(
+                    num_reqs, draft_token_ids, target_logits_indices, width, ()
+                )
+            if getattr(self, "_vrng", None) is not None:
+                for ro in fold or [None]:
+                    self._precompile_vps_vrng(local, args, num_reqs, 0, ro)
+            return
+        n_active = torch.tensor([num_reqs], dtype=torch.int32).to(self.device)
+        variants = vps_wiring.fallback_variants(self._vps_fb_max)
+        if served_only:
+            served = vps_wiring.fallback_slots(0, self._vps_fb_max)
+            variants = [v for v in variants if v == served]
+        for rows in variants:
+            fb_u = None
+            if self._vps_cand_draws and rows > 0:
+                fb_u = torch.zeros((rows, vh.full_vocab), dtype=torch.float32).to(
+                    self.device
+                )
+            for ro in fold:
+                out, stats, ro_idx, ro_vals = _vps_verify_fb_compiled(
+                    local,
+                    vh.shard_offset,
+                    *args,
+                    n_active,
+                    rows,
+                    self._vps_cand_draws,
+                    fb_u,
+                    self._vps_topk_keys,
+                    self._vps_topk_cutoff,
+                    *ro,
+                )
+                synchronize_tensors(out)
+                synchronize_tensors(stats)
+                self._warm_folded_scatter(ro_idx, ro_vals)
+            if not fold:
+                out, stats = _vps_verify_fb_compiled(
+                    local,
+                    vh.shard_offset,
+                    *args,
+                    n_active,
+                    rows,
+                    self._vps_cand_draws,
+                    fb_u,
+                    self._vps_topk_keys,
+                    self._vps_topk_cutoff,
+                )
+                synchronize_tensors(out)
+                synchronize_tensors(stats)
+            if envs.VLLM_TPU_VPS_WARM_DRAWS:
+                self._warm_vps_draws(
+                    num_reqs,
+                    draft_token_ids,
+                    target_logits_indices,
+                    width,
+                    ((rows, vh.full_vocab),)
+                    if self._vps_cand_draws and rows > 0
+                    else (),
+                )
+            if getattr(self, "_vrng", None) is not None:
+                for ro in fold or [None]:
+                    self._precompile_vps_vrng(local, args, num_reqs, rows, ro)
+
+    def _precompile_vps_vrng(
+        self,
+        local: torch.Tensor,
+        args: tuple[Any, ...],
+        num_reqs: int,
+        rows: int,
+        ro: tuple[Any, ...] | None,
+    ) -> None:
+        vrng = self._vrng
+        vh = self._vps_head
+        assert vrng is not None and vh is not None
+        counter = torch.zeros((), dtype=torch.int32).to(self.device)
+        n_active = torch.tensor([num_reqs], dtype=torch.int32).to(self.device)
+        res = _vps_verify_rng_compiled(
+            local,
+            vh.shard_offset,
+            *args[:5],
+            counter,
+            *args[8:],
+            n_active,
+            rows,
+            self._vps_fb_path,
+            vh.full_vocab,
+            self._vps_topk_keys,
+            self._vps_topk_cutoff,
+            *(ro or ()),
+        )
+        synchronize_tensors(res)
+        extra = () if ro is None else _vfy_one.key(ro[0], ro[2])
+        vrng.warm_key(
+            vrng.key(
+                local,
+                num_reqs,
+                args[1].shape[0],
+                tuple(args[8].shape),
+                self._vps_fb_path,
+                rows,
+                extra,
+            )
+        )
+
+    def _warm_vps_draws(
+        self,
+        num_reqs: int,
+        draft_token_ids: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        width: int,
+        fb_shapes: tuple[tuple[int, ...], ...],
+    ) -> None:
+        rounds = envs.VLLM_TPU_VPS_WARM_DRAWS
+        if not rounds:
+            return
+        gen = self.__dict__.get("_vps_warm_generator")
+        if gen is None:
+            gen = torch.Generator(device=self.device)
+            gen.manual_seed(0)
+            self._vps_warm_generator = gen
+        shapes = (
+            (num_reqs, width),
+            tuple(draft_token_ids.shape),
+            (target_logits_indices.shape[0], width),
+            *fb_shapes,
+        )
+        for _ in range(rounds):
+            draws = [
+                torch.rand(
+                    shape, dtype=torch.float32, device=self.device, generator=gen
+                )
+                for shape in shapes
+            ]
+            synchronize_tensors(draws)
+
+    def _read_offset_fold_geometry(self) -> tuple[int, list[int]]:
+        if self._has_mamba_state:
+            num_groups = 1
+        else:
+            num_groups = sum(
+                1
+                for group_list in self.attn_groups
+                for group in group_list
+                if group.metadata_builders[0].is_mamba_group
+            )
+        widths = {self.num_reqs_max_model_len}
+        if self.most_model_len is not None and self.num_reqs_most_model_len is not None:
+            widths.add(self.num_reqs_most_model_len)
+        return num_groups, sorted(widths)
+
+    def _vps_ro_fold_warmup_args(self) -> list[tuple[Any, ...]]:
+        if self.mamba_slot_read_offsets is None:
+            return []
+        num_groups, widths = self._read_offset_fold_geometry()
+        if num_groups == 0:
+            return []
+        out = []
+        for width in widths:
+            groups = [
+                torch.zeros(width, dtype=torch.int32).to(self.device)
+                for _ in range(num_groups)
+            ]
+            out.append(
+                (
+                    groups,
+                    self._num_reqs_tensor(1),
+                    self.mamba_slot_read_offsets.dtype,
+                )
+            )
+            self._vps_ro_warmed.add((num_groups, width))
+        return out
+
+    def _warm_folded_scatter(
+        self, indices: torch.Tensor, offsets: torch.Tensor
+    ) -> None:
+        assert self.mamba_slot_read_offsets is not None
+        self.mamba_slot_read_offsets.index_put_((indices,), torch.zeros_like(offsets))
+        synchronize_tensors(self.mamba_slot_read_offsets)
+
+    def _vfy_precompile(self) -> None:
+        vfy = self.__dict__.get("_vfy")
+        if vfy is None or vfy.static(self):
+            return
+        from vllm_torchtpu.layers.adapter.sample import vp_sampler
+
+        vh = self._vps_head
+        assert vh is not None and self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        assert self.mamba_slot_read_offsets is not None
+        k = self.speculative_config.num_speculative_tokens
+        hsize = self.model_config.get_hidden_size()
+        hdt = self._hidden_states_dtype
+        dev = self.device
+        probe = self.compute_selected_local_logits(
+            torch.zeros((self.num_tokens_paddings[0], hsize), dtype=hdt).to(dev),
+            torch.zeros(self.num_reqs_paddings[0], dtype=torch.int32).to(dev),
+        )
+        vfy.logits_dtype = probe.dtype
+        vfy.acc_zero = torch.zeros(3, dtype=torch.int64).to(dev)
+        width = vh.tp_size * vp_sampler.VP_KC if self._vps_cand_draws else vh.full_vocab
+        variants = vps_wiring.fallback_variants(self._vps_fb_max)
+        if envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY:
+            served = vps_wiring.fallback_slots(0, self._vps_fb_max)
+            variants = [v for v in variants if v == served]
+        num_groups, ro_widths = self._read_offset_fold_geometry()
+        if num_groups == 0:
+            return
+        seed_on = vfy.seed_on(self)
+        drafter = self._async_drafter if seed_on else None
+        buf_dtype = self.mamba_slot_read_offsets.dtype
+        rss0 = _vfy_rss_bytes()
+        rates = self.rejection_sampler.synthetic_conditional_rates
+        vrng = getattr(self, "_vrng", None)
+        vrng_counter = (
+            torch.zeros((), dtype=torch.int32).to(dev) if vrng is not None else None
+        )
+        vrng_programs = 0
+        n_max = self.max_num_reqs
+        cap = int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS or 0)
+        if cap > 0:
+            n_max = min(
+                n_max,
+                max(
+                    cap,
+                    int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS or 0),
+                ),
+            )
+        warm_alias = bool(envs.VLLM_TPU_VFY_WARM_ALIAS)
+        alias_counts = [0, 0]
+        with self._precompile_timed("VFY-ONE verify programs"):
+            for n in range(1, n_max + 1):
+                t_pad = _get_padded_token_len(
+                    self.num_tokens_paddings,
+                    min(n * (k + 1), self.num_tokens_paddings[-1]),
+                )
+                b_pad = _get_padded_num_reqs_with_upper_limit(n, self.max_num_reqs)
+                hidden = torch.zeros((t_pad, hsize), dtype=hdt).to(dev)
+                idx = torch.zeros(t_pad, dtype=torch.int32).to(dev)
+                args = (
+                    torch.zeros(b_pad, dtype=torch.int32).to(dev),
+                    torch.zeros(t_pad, dtype=torch.int32).to(dev),
+                    torch.ones((b_pad, 1), dtype=vfy.logits_dtype).to(dev),
+                    torch.zeros((b_pad, 1), dtype=torch.int32).to(dev),
+                    torch.ones((b_pad, 1), dtype=torch.float32).to(dev),
+                    torch.zeros((b_pad, width), dtype=torch.float32).to(dev),
+                    torch.zeros(t_pad, dtype=torch.float32).to(dev),
+                    torch.zeros((t_pad, width), dtype=torch.float32).to(dev),
+                    torch.zeros(t_pad, dtype=torch.int32).to(dev),
+                    torch.zeros(b_pad, dtype=torch.int32).to(dev),
+                    torch.zeros(t_pad, dtype=torch.int64).to(dev),
+                    torch.zeros(t_pad, dtype=torch.int32).to(dev),
+                    rates,
+                    k,
+                    self.rejection_sampler.synthetic_mode,
+                )
+                n_active = torch.tensor([n], dtype=torch.int32).to(dev)
+                for rows in variants:
+                    fb_u = None
+                    if self._vps_cand_draws and rows > 0:
+                        fb_u = torch.zeros(
+                            (rows, vh.full_vocab), dtype=torch.float32
+                        ).to(dev)
+                    for ro_w in ro_widths:
+                        if n > ro_w:
+                            continue
+                        groups = [
+                            torch.zeros(ro_w, dtype=torch.int32).to(dev)
+                            for _ in range(num_groups)
+                        ]
+                        call: tuple[Any, ...] = (
+                            vh,
+                            hidden,
+                            idx,
+                            *args,
+                            n_active,
+                            rows,
+                            self._vps_cand_draws,
+                            fb_u,
+                            self._vps_topk_keys,
+                            self._vps_topk_cutoff,
+                            groups,
+                            self._num_reqs_tensor(1),
+                            buf_dtype,
+                            vfy.acc_zero,
+                        )
+                        calls = [call]
+                        if drafter is not None:
+                            # pyrefly: ignore[missing-attribute]
+                            spec = drafter.vfy_seed_warm_spec(t_pad, b_pad, ro_w, n)
+                            if spec is not None:
+                                if warm_alias:
+                                    spec, aliased = _vfy_warm_alias(spec, args[9])
+                                    alias_counts[0] += int(aliased)
+                                    alias_counts[1] += 1
+                                calls.append((*call, spec.fn, *spec.args))
+                        for c in calls:
+                            kk = _vfy_one.key(*c[1:])
+                            if kk in vfy.warm:
+                                continue
+                            synchronize_tensors(_vfy_one_compiled(*c))
+                            vfy.warm.add(kk)
+                            vfy.programs += 1
+                            if vrng is not None and vrng_counter is not None:
+                                rc = self._vfy_rng_call(c, vrng_counter)
+                                synchronize_tensors(_vfy_one_rng_compiled(*rc))
+                                vrng.warm_key(("vfy",) + _vfy_one.key(*rc[1:]))
+                                vrng_programs += 1
+        rss1 = _vfy_rss_bytes()
+        if rss0 is not None and rss1 is not None:
+            vfy.rss = [rss1 - rss0, vfy.programs]
+        if warm_alias:
+            logger.info(
+                "VLLM_TPU_VFY_WARM_ALIAS: %d/%d seed warmup calls aliased "
+                "draft_lengths (TP rank %d)",
+                alias_counts[0],
+                alias_counts[1],
+                vfy._rank(),
+            )
+        if vrng is not None:
+            logger.info(
+                "VPS in-graph RNG x VFY-ONE warmup: %d composed programs (TP rank %d)",
+                vrng_programs,
+                vfy._rank(),
+            )
+        logger.info(
+            "VLLM_TPU_VPS_VFY_ONE warmup: %d programs (seed=%s), logits_dtype=%s, "
+            "RSS delta=%s MiB (TP rank %d)",
+            vfy.programs,
+            "on" if drafter is not None else f"off ({vfy.seed_reason})",
+            vfy.logits_dtype,
+            f"{(rss1 - rss0) / 2**20:.1f}"
+            if rss0 is not None and rss1 is not None
+            else "n/a",
+            vfy._rank(),
+        )
 
     def _precompile_top_token_verify(
         self,
@@ -8258,6 +10289,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.get_pcp_planner().uses_selected_logits_hidden_states:
             self._precompile_compute_logits_from_hidden_states()
         self._precompile_compute_top_tokens()
+        self._precompile_compute_local_logits()
         self._precompile_distributed_sampling()
         self._precompile_structured_decoding()
         self._precompile_min_tokens_mask()
@@ -8435,6 +10467,8 @@ class TPUModelRunner(GPUModelRunner):
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
+                if self.__dict__.get("_vfy") is not None:
+                    self._vfy_precompile()
                 self._precompile_spec_logprobs()
                 self._precompile_async_spec_glue()
                 # The isolated precompiles above emit standalone fused
@@ -9953,19 +11987,18 @@ class TPUModelRunner(GPUModelRunner):
         output.kv_connector_output = kv_connector_output
         return output
 
-    def _build_padded_sampling_params(
+    def _padded_sampling_params(
         self,
         cur_start_idx: int,
         cur_end_idx: int,
-        logits: torch.Tensor,
-        *,
-        temp_dtype: torch.dtype | None = None,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Stage [padded_num_reqs] on CPU with neutral padding, then use one
-        # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        padded_num_reqs = logits.shape[0]
+        """Stage ``[padded_num_reqs, 1]`` neutral-padded sampling params on CPU
+        and upload them to ``device``."""
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
+        temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -9983,11 +12016,26 @@ class TPUModelRunner(GPUModelRunner):
         top_p_cpu[:num_active_reqs].copy_(
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
-
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            temps_cpu.unsqueeze(1).to(device, non_blocking=True),
+            top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
+            top_p_cpu.unsqueeze(1).to(device, non_blocking=True),
+        )
+
+    def _build_padded_sampling_params(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        logits: torch.Tensor,
+        *,
+        temp_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            logits.shape[0],
+            temp_dtype or logits.dtype,
+            logits.device,
         )
 
     def _topk_candidate_blocks(self) -> int:
@@ -10069,6 +12117,37 @@ class TPUModelRunner(GPUModelRunner):
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_selected_local_logits(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        """``compute_selected_logits`` keeping the rank's vocab shard."""
+        assert self._vps_head is not None
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        return vps_wiring.local_logits(self._vps_head, selected)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_local_logits_from_hidden_states(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """``compute_logits_from_hidden_states`` keeping the rank's vocab shard."""
+        assert self._vps_head is not None
+        return vps_wiring.local_logits(self._vps_head, hidden_states)
+
+    def _vps_step_eligible(self) -> bool:
+        return (
+            self._vps_head is not None
+            and vps_wiring.step_eligible(self.input_batch, self.requests)
+            and not _step_has_min_tokens_or_rep_pen(self)
+            and not (
+                self._thinking_budget
+                and any(
+                    req_id in self._thinking_budget.requests
+                    for req_id in self.input_batch.req_id_to_index
+                )
+            )
+        )
 
     def _distributed_sampling_step_eligible(self) -> bool:
         return (
