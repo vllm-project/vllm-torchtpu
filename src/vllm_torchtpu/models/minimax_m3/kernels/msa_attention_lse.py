@@ -709,6 +709,7 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
+    tile_done=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -735,6 +736,9 @@ def _kernel(
     scalars, or ``"head"`` for rows ``2k, 2k + 1`` of the cache-row KV head
     ``k``, or ``("head", row0)`` for rows ``row0 + 2k, row0 + 2k + 1``)
     copies each page's scale page beside it.
+
+    `tile_done(tile)` (not with `pair`) runs after a tile's last group, once
+    its output and lse rows are written.
 
     Grid step ``b`` runs the groups ``block_start_ref[b] ..
     block_start_ref[b + 1] - 1`` of its `tiles_per_step` tiles in a loop
@@ -1892,6 +1896,12 @@ def _kernel(
             )
         run_widths()
         pl.when(count == 0)(empty)
+        if tile_done is not None:
+            pl.when(last)(
+                functools.partial(
+                    tile_done, msa_attention._meta_tile(meta, groups_per_tile)
+                )
+            )
 
     def loop(w, carry):
         group(w)

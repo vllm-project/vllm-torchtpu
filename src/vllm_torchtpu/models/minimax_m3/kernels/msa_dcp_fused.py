@@ -35,8 +35,9 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
    copied to SMEM;
 3. the sparse attention as `msa_attention_lse._kernel` itself (the served
    kernel's body, called over every tile of the step at once);
-4. a remote DMA of the partner's heads' partial and LSE into its VMEM, and
-   the LSE merge (plus, 4-bit, the inverse rotation) of this rank's heads
+4. remote DMAs of the partner's heads' partial and LSE into its VMEM, one
+   per tile as soon as the tile is done (under the later tiles' attention),
+   and the LSE merge (plus, 4-bit, the inverse rotation) of this rank's heads
    (`msa_dcp._merge_partials_kernel`'s arithmetic, in the same order).
 
 Every arithmetic step is the unfused path's, so the output is bitwise equal
@@ -335,7 +336,6 @@ def _body(
     q_all[mine_heads] = q_ref[...]
     if not given:
         cand_all[me] = cand_ref[...]
-    _wait(q_all.at[theirs], recv_sem.at[0])
     if not given:
         _wait(cand_all.at[other], recv_sem.at[1])
 
@@ -369,8 +369,34 @@ def _body(
     to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
     to_smem.start()
     to_smem.wait()
+    # The partner's query heads are first read here: their copy overlaps
+    # the merge and the work list.
+    _wait(q_all.at[theirs], recv_sem.at[0])
 
     # 3. The served attention body over all the step's tiles in one grid step.
+    # Each tile's partial of the partner's heads, and its lse row, go to the
+    # partner as soon as the tile is done, under the later tiles' attention.
+    def send_tile(tile):
+        rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
+        _remote(
+            part_o.at[theirs, rows],
+            recv_o.at[:, rows],
+            send_sem.at[2],
+            recv_sem.at[2],
+            axis,
+            other,
+            interpret,
+        ).start()
+        _remote(
+            part_lse.at[:, pl.ds(tile, 1)],
+            recv_lse.at[:, pl.ds(tile, 1)],
+            send_sem.at[3],
+            recv_sem.at[3],
+            axis,
+            other,
+            interpret,
+        ).start()
+
     work = work_s.at[0]
     fp4 = scale_hbm_ref is not None
     fp4_in = (scale_hbm_ref,) if fp4 else ()
@@ -412,21 +438,24 @@ def _body(
         precision=msa_attention_lse.max_free_levers() | levers,
         table_rows=table_rows,
         pair=pair,
+        tile_done=None if pair else send_tile,
     )
 
-    # 4. The partner's heads' partial and every LSE go to the partner.
-    _remote(
-        part_o.at[theirs],
-        recv_o,
-        send_sem.at[2],
-        recv_sem.at[2],
-        axis,
-        other,
-        interpret,
-    ).start()
-    _remote(
-        part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
-    ).start()
+    # 4. The partner's partials of this rank's heads and its LSEs (`pair`:
+    # all sent here).
+    if pair:
+        _remote(
+            part_o.at[theirs],
+            recv_o,
+            send_sem.at[2],
+            recv_sem.at[2],
+            axis,
+            other,
+            interpret,
+        ).start()
+        _remote(
+            part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
+        ).start()
     _wait(recv_o, recv_sem.at[2])
     _wait(recv_lse, recv_sem.at[3])
 
