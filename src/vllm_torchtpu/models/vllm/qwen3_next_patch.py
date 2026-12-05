@@ -26,6 +26,7 @@ serves every bucket under TPU_MOE_SEQUENCE_PARALLEL=1:
 """
 
 from itertools import islice
+import os
 
 import torch
 from vllm.distributed import (
@@ -205,4 +206,30 @@ def maybe_patch_qwen3_next(*args: object, **kwargs: object) -> None:
     logger.info(
         "Applied TPU patch: Qwen3.5 MoE trace-stable sequence-parallel forward."
     )
+    return None
+
+
+def maybe_patch_qwen3_next_output_gate(*args: object, **kwargs: object) -> None:
+    """Use native XLA logistic for Qwen3NextAttention output gating on TPU."""
+    if os.getenv("TPU_QWEN3_NEXT_LOGISTIC_GATE", "1") == "0":
+        return None
+    from vllm_torchtpu.layers.adapter.custom_ops.sigmoid_gate_mul_op import (
+        fused_sigmoid_gate_mul_tpu,
+    )
+
+    qwen3_next.fused_sigmoid_gate_mul = fused_sigmoid_gate_mul_tpu
+    attn_cls = qwen3_next.Qwen3NextAttention
+    if not getattr(attn_cls.__init__, "_tpu_output_gate_patched", False):
+        orig_init = attn_cls.__init__
+
+        def _patched_attn_init(self, *init_args, **init_kwargs):
+            orig_init(self, *init_args, **init_kwargs)
+            if self.attn_output_gate:
+                self.use_fused_output_gate = True
+
+        _patched_attn_init._tpu_output_gate_patched = True
+        attn_cls.__init__ = _patched_attn_init
+        logger.info(
+            "Applied TPU patch: Qwen3NextAttention native XLA logistic output gate."
+        )
     return None
