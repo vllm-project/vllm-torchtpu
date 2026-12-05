@@ -38,6 +38,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
+    is_pcp_streaming_attention_metadata,
 )
 
 
@@ -77,6 +78,7 @@ def attention_block_table_width(
         "sequence_layout_kind",
         "sequence_layout_protocol",
         "sequence_layout_version",
+        "use_pcp_streaming",
     ],
     drop_fields=["query_start_loc_cpu", "seq_lens_cpu"],
 )
@@ -135,9 +137,17 @@ class AttentionMetadata:
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
+    use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Transitional bridge: derive use_pcp_streaming from legacy
+        # sequence_layout_* fields until all callers set it directly and the
+        # legacy fields are removed.
+        if not self.use_pcp_streaming:
+            self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
 
 @dataclass
@@ -183,6 +193,10 @@ class AttentionMetadataBuilderContext:
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
+    # AttentionMetadata.__post_init__ still falls back to
+    # sequence_layout_descriptor.
+    use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
     # ckpt_in_row). Valid only because every context is constructed fresh
@@ -689,6 +703,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
 
 
