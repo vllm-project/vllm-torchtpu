@@ -183,6 +183,36 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
+    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+        """A feature a model directory turns on can change a graph without
+        changing the config; with every feature at its default the key is
+        the one main computes."""
+        import dataclasses
+
+        from vllm_torchtpu import model_features
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        @dataclasses.dataclass(frozen=True)
+        class Features(model_features.SharedFeatures):
+            graph_feature: bool = False
+
+        monkeypatch.setattr(model_features, "SharedFeatures", Features)
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(model_features, "_current", Features())
+            default = compute_tpu_compilation_hash(self._config())
+            with patch.object(model_features, "non_default", return_value={}):
+                without_factor = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features, "_current", Features(graph_feature=True)
+            )
+            turned_on = compute_tpu_compilation_hash(self._config())
+
+        assert default == without_factor
+        assert turned_on != default
+
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
