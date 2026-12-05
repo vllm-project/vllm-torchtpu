@@ -61,6 +61,18 @@ def fallback_path() -> bool:
     return fallback_max() > 0 or cand_draws()
 
 
+def verify_fuse() -> bool:
+    """VLLM_TPU_HXS_VERIFY_FUSE: packed glue gathers in ``vp_verify_fb``."""
+    return envs.VLLM_TPU_HXS_VERIFY_FUSE == "1"
+
+
+VERIFY_FUSE_ENGAGED = (
+    "q38 HXSMALL VLLM_TPU_HXS_VERIFY_FUSE engaged: VPS verify glue: 1 packed "
+    "candidate-row gather (was 6), 2 packed per-row parameter gathers (were 7), "
+    "int32 flag math and al sums"
+)
+
+
 def range_rows(
     top_k: torch.Tensor,
     temperatures: torch.Tensor,

@@ -118,6 +118,17 @@ class TestVpsWiring:
         batch.all_greedy = True
         assert vps_wiring.step_eligible(batch, reqs) is False
 
+    def test_verify_fuse_is_strict_and_default_off(self, monkeypatch):
+        monkeypatch.delenv("VLLM_TPU_HXS_VERIFY_FUSE", raising=False)
+        assert vps_wiring.verify_fuse() is False
+        monkeypatch.setenv("VLLM_TPU_HXS_VERIFY_FUSE", "0")
+        assert vps_wiring.verify_fuse() is False
+        monkeypatch.setenv("VLLM_TPU_HXS_VERIFY_FUSE", "1")
+        assert vps_wiring.verify_fuse() is True
+        monkeypatch.setenv("VLLM_TPU_HXS_VERIFY_FUSE", "true")
+        with pytest.raises(ValueError, match="VLLM_TPU_HXS_VERIFY_FUSE"):
+            vps_wiring.verify_fuse()
+
 
 class TestAgreementAndControllers:
     def test_agreement_clock_and_mismatch_failstop(self):
@@ -371,3 +382,6 @@ class TestRunnerHelpersAndCompileHash:
             # Compile-affecting knobs MUST change the compile hash.
             monkeypatch.setenv("VLLM_TPU_VPS_VERIFY", "1")
             assert compute_tpu_compilation_hash(cfg) != base
+            with_vps = compute_tpu_compilation_hash(cfg)
+            monkeypatch.setenv("VLLM_TPU_HXS_VERIFY_FUSE", "1")
+            assert compute_tpu_compilation_hash(cfg) != with_vps
