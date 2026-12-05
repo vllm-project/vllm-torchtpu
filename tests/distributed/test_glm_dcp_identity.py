@@ -407,11 +407,13 @@ def test_default_indexer_layout_under_raiden_glm_admission(
     assert indexer_kv_layout(_SAL_BLOCK) == expected
 
 
-def test_explicit_sal_needs_dcp_identity_under_raiden_glm_admission(monkeypatch):
+def test_explicit_sal_is_kept_under_raiden_glm_admission(monkeypatch):
+    # Without identity an explicit "sal" keeps SEQ_ALONG_LANE too: the connector
+    # then admits it only on a DCP decode and the pipeline TP1 prefill feeding
+    # it whole pages (tests/distributed/test_glm_pp_dcp_sal.py).
     monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
     _raiden_glm_env(monkeypatch, identity=False)
-    with pytest.raises(ValueError, match="incompatible with Raiden GLM admission"):
-        indexer_kv_layout(_SAL_BLOCK)
+    assert indexer_kv_layout(_SAL_BLOCK) == KVLayout.SEQ_ALONG_LANE
     _raiden_glm_env(monkeypatch, identity=True)
     assert indexer_kv_layout(_SAL_BLOCK) == KVLayout.SEQ_ALONG_LANE
 

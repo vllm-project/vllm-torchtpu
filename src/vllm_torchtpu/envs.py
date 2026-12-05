@@ -108,6 +108,8 @@ if TYPE_CHECKING:
     TPU_RAIDEN_TRANSFER_PARALLELISM: int = 8
     TPU_RAIDEN_DST_SHARDS: int | None = None
     TPU_RAIDEN_POOL_TAGS_PER_LAYER: bool = False
+    TPU_RAIDEN_POOL_TAGS_PER_STAGE: bool = False
+    TPU_RAIDEN_PRODUCER_STAGE_LAYERS: str = ""
     TPU_RAIDEN_MAX_TRANSFER_TOKENS: int | None = None
     TPU_RAIDEN_RESHARD_IMPL: str = "controller"
     TPU_RAIDEN_ADVERTISE_HOST: str = ""
@@ -1240,6 +1242,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # across a pipeline-parallel producer and its decode peer. Both peers
     # must set it identically.
     "TPU_RAIDEN_POOL_TAGS_PER_LAYER": env_bool("TPU_RAIDEN_POOL_TAGS_PER_LAYER"),
+    # GLM admission under TPU_RAIDEN_POOL_TAGS_PER_LAYER: group the per-layer
+    # tags by the producer's pipeline stage (mla.nope.s3), so a PP8 GLM-5.2
+    # pair names 24 transfer tags instead of 180. Both peers must set it
+    # identically; the GLM layout fingerprint declares every stage tag's layer
+    # list, so a peer that groups otherwise, holds other draft or indexer
+    # layers, or does not group at all, is refused. Off by default because it
+    # changes both legs' tags and fingerprint at once; a TPU A/B of the
+    # hand-off on one base (flag on vs off), with every peer on a build that
+    # has it, would decide a default.
+    "TPU_RAIDEN_POOL_TAGS_PER_STAGE": env_bool("TPU_RAIDEN_POOL_TAGS_PER_STAGE"),
+    # The producer's stage partition for TPU_RAIDEN_POOL_TAGS_PER_STAGE: the
+    # layer count of each pipeline stage, in stage order, over the target
+    # model's layers, as VLLM_PP_LAYER_PARTITION (e.g. "9,10,10,10,10,10,10,9"
+    # for GLM-5.2 on 8 stages). Layers numbered at or past their sum (the MTP
+    # draft layer) belong to the last stage. Required on an engine that is not a
+    # pipeline stage (the decode); a pipeline producer derives the partition
+    # from its own layer split and refuses a different value here.
+    "TPU_RAIDEN_PRODUCER_STAGE_LAYERS": env_str("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", ""),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
     # GLM Stage-3 from a TP/DCP producer to a TP/DCP decode with the same TP =
     # DCP size, interleave and block size: each producer rank ships its whole
@@ -1820,8 +1840,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Indexer K-cache writer and layout mode for GLM-5.2 / DSv4 StreamIndex:
     #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
     #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
-    #     is active with the default mode; an explicit "sal" with Raiden GLM
-    #     admission raises ValueError).
+    #     is active with the default mode; without TPU_RAIDEN_GLM_DCP_IDENTITY,
+    #     Raiden GLM admission accepts an explicit "sal" only for whole-page
+    #     transfers: on a DCP decode whose interleave is the block size, and on
+    #     the pipeline TP1 prefill feeding it whole pages).
     #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
     #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (
