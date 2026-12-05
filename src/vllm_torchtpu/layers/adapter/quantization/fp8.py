@@ -222,7 +222,7 @@ def _get_moe_quant_config(
 ) -> tuple[str, torch.dtype, int | None]:
     """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
     if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
-        desired_quant_dtype = desired_quant_dtype_from_env
+        desired_quant_dtype = desired_quant_dtype_from_env.lower()
     else:
         desired_quant_dtype = "float8_e4m3fn"
 
@@ -1152,7 +1152,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
         if is_fp4:
-            fp4_moe_requant.log_fp4_gmm(scale_desc)
+            fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a

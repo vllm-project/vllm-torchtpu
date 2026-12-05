@@ -79,6 +79,18 @@ def test_moe_requant_config_accepts_fp4(monkeypatch, value, block):
 
 
 @pytest.mark.cpu_test
+def test_moe_requant_config_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "FLOAT8_E4M3FN")
+    monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+
+    assert _get_moe_quant_config("[test]") == (
+        "float8_e4m3fn",
+        torch.float8_e4m3fn,
+        None,
+    )
+
+
+@pytest.mark.cpu_test
 def test_moe_requant_config_rejects_unknown_dtype(monkeypatch):
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "int4")
     with pytest.raises(ValueError, match="Supported values: .*fp4"):
@@ -264,6 +276,50 @@ def test_fp4_requant_rejects_indivisible_block(monkeypatch):
         fp8_mod._quantize_and_format_single_moe_weight(
             w, name="w2", quant_dtype=FP4, block_size=256
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("name", "shape"),
+    [
+        # w13 [E, 2I, H]: an odd hidden size is the contracting dim.
+        ("w13", (1, 256, 383)),
+        # w2 [E, H, I]: an odd hidden size is the output dim.
+        ("w2", (1, 383, 256)),
+    ],
+)
+def test_fp4_requant_rejects_odd_dims(monkeypatch, name, shape):
+    """Two fp4 values share a byte, so per-channel FP4 needs even dims."""
+    monkeypatch.setattr(fp4_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    with pytest.raises(ValueError, match="needs even"):
+        fp8_mod._quantize_and_format_single_moe_weight(
+            torch.zeros(shape), name=name, quant_dtype=FP4, block_size=None
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("block", "scales"), [(None, "per-channel"), (256, "block-256")]
+)
+@pytest.mark.parametrize("fused_ep", [False, True])
+def test_fp4_gmm_log_names_scales_and_fused_ep(monkeypatch, block, scales, fused_ep):
+    from unittest.mock import MagicMock
+
+    if fused_ep:
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+    else:
+        monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+        monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    logger = MagicMock()
+    monkeypatch.setattr(fp4_mod, "logger", logger)
+
+    fp4_mod.log_fp4_gmm(block)
+
+    assert logger.info_once.call_args.args[1] == scales
+    if fused_ep:
+        assert "USE_MOE_FUSED_EP_KERNEL" in logger.warning_once.call_args.args[0]
+    else:
+        logger.warning_once.assert_not_called()
 
 
 @pytest.mark.tpu_test
