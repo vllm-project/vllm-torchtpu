@@ -33,6 +33,7 @@ _random_rejection_sample_ref = getattr(
     "__wrapped__",
     _random_rejection_sample_with_segment,
 )
+INVALID = vp_sampler.INVALID_TOKEN_ID
 
 
 def _sim_tp_all_gather(shards: list[torch.Tensor], dim: int = -1) -> torch.Tensor:
@@ -473,3 +474,140 @@ class TestVpVerifyAndFallback:
         )
         assert out.shape == (3, 3)
         assert stats.tolist() == [6, 2, 4]
+
+
+class TestVerifyFuse:
+    """VLLM_TPU_HXS_VERIFY_FUSE: packed glue gathers, bitwise identical."""
+
+    @pytest.mark.parametrize("select", [False, True])
+    def test_gather_packed_matches_separate_gathers(self, select):
+        torch.manual_seed(5)
+        cols = (
+            torch.randn((6, 3), dtype=torch.bfloat16),
+            torch.randn((6, 1), dtype=torch.float32),
+            torch.randint(-(2**31), 2**31 - 1, (6, 2), dtype=torch.int32),
+            torch.randint(0, 100, (6,), dtype=torch.int64),
+            torch.randn((6, 2), dtype=torch.float16),
+            torch.randint(-(2**15), 2**15 - 1, (6, 1), dtype=torch.int16),
+            torch.rand((6, 1)) > 0.5,
+        )
+        cols[0][0, 0] = -0.0
+        cols[1][1, 0] = float("nan")
+        index = torch.tensor([5, 0, 3, 3, 1], dtype=torch.int32)
+        if not select:
+            index = torch.tensor([5, -1, 0, 3, 3], dtype=torch.int64)
+        got = vp_sampler._gather_packed(index, cols, select=select)
+        for g, t in zip(got, cols):
+            ref = torch.index_select(t, 0, index) if select else t[index]
+            assert g.dtype == ref.dtype and g.shape == ref.shape
+            assert torch.equal(g.view(torch.uint8), ref.view(torch.uint8))
+
+    def test_pack_refuses_unsupported_dtype(self):
+        with pytest.raises(TypeError, match="VLLM_TPU_HXS_VERIFY_FUSE"):
+            vp_sampler._pack_i32(torch.zeros((2, 2), dtype=torch.float64))
+
+    def test_accept_stats_i32_matches_int64_sums(self):
+        out = torch.tensor(
+            [
+                [7, 8, INVALID, INVALID],
+                [1, 2, 3, 4],
+                [9, INVALID, INVALID, INVALID],
+                [5, 6, INVALID, INVALID],
+            ],
+            dtype=torch.int32,
+        )
+        draft_lengths = torch.tensor([3, 3, 0, 3, 3], dtype=torch.int32)
+        num_active = torch.tensor([3], dtype=torch.int32)
+        rows = out.shape[0]
+        active = torch.arange(rows) < num_active.reshape(()).to(torch.int64)
+        emitted = (out != INVALID).sum(dim=1)
+        dl = draft_lengths[:rows].to(torch.int64)
+        spec = active & (dl > 0)
+        ref = torch.stack(
+            [
+                torch.where(spec, (emitted - 1).clamp(min=0), 0).sum(),
+                torch.where(active, dl, 0).sum(),
+                spec.sum(),
+            ]
+        ).to(torch.int32)
+        got = vp_sampler.accept_stats_i32(out, num_active, draft_lengths, rows)
+        assert got.dtype == torch.int32
+        assert torch.equal(got, ref)
+        assert got.tolist() == [4, 6, 2]
+
+    @pytest.mark.parametrize("mode", ["vpbx", "draws", "cand"])
+    def test_vp_verify_fb_fused_bitwise_equal(self, mode):
+        torch.manual_seed(13)
+        tp, shard, b, k = 2, 48, 4, 3
+        vocab, t_rows = tp * shard, b * k
+        full_logits = torch.randn((b + t_rows, vocab), dtype=torch.bfloat16)
+        bonus_idx = torch.arange(b, dtype=torch.int32)
+        target_idx = torch.arange(b, b + t_rows, dtype=torch.int32)
+        draft_token_ids = torch.randint(0, vocab, (t_rows,), dtype=torch.int32)
+        draft_lengths = torch.tensor([3, 2, 3, 0], dtype=torch.int32)
+        segment_ids = torch.repeat_interleave(torch.arange(b, dtype=torch.int64), k)
+        segment_ids[-1] = -1
+        group_indices = torch.arange(k, dtype=torch.int32).repeat(b)
+        temps = torch.tensor([[0.0], [0.8], [1.2], [0.7]], dtype=torch.bfloat16)
+        top_k = torch.tensor([[0], [4], [0], [3]], dtype=torch.int32)
+        top_p = torch.tensor([[1.0], [0.9], [1.0], [1.0]], dtype=torch.float32)
+        kc, block = 4, 8
+        width = tp * kc if mode == "cand" else vocab
+        bonus_u = torch.rand((b, width), dtype=torch.float32)
+        accept_u = torch.rand((t_rows,), dtype=torch.float32)
+        recover_u = torch.rand((t_rows, width), dtype=torch.float32)
+        fb_u = torch.rand((4, vocab), dtype=torch.float32)
+        draws = None
+        if mode == "draws":
+            ctr = torch.tensor(vps_rng.vps_initial_counter(3), dtype=torch.int32)
+            draws = (ctr, vocab, vps_rng.counter_uniform_at)
+            bonus_u = accept_u = recover_u = None
+        shards = list(full_logits.chunk(tp, dim=-1))
+        parts = [
+            vp_sampler.local_candidates_ext(s, i * shard, kc=kc, block=block)
+            for i, s in enumerate(shards)
+        ]
+
+        def gather(x: torch.Tensor) -> torch.Tensor:
+            if x.shape[-1] == shard:
+                return full_logits[
+                    [int(torch.where((shards[0] == r).all(dim=-1))[0][0]) for r in x]
+                ]
+            col = {kc: 0 if x.dtype == torch.bfloat16 else 1, 1: 2}[x.shape[-1]]
+            return torch.cat([p[col] for p in parts], dim=-1)
+
+        def run(fuse: bool):
+            return vp_sampler.vp_verify_fb(
+                shards[0],
+                0,
+                gather,
+                bonus_idx,
+                target_idx,
+                temps,
+                top_k,
+                top_p,
+                bonus_u,
+                accept_u,
+                recover_u,
+                draft_token_ids,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                None,
+                k,
+                False,
+                torch.tensor([3], dtype=torch.int32),
+                fallback_rows=4,
+                cand_draws=mode == "cand",
+                fb_u=fb_u if mode == "cand" else None,
+                kc=kc,
+                block=block,
+                draws=draws,
+                verify_fuse=fuse,
+            )
+
+        ref_tokens, ref_stats = run(False)
+        got_tokens, got_stats = run(True)
+        assert torch.equal(got_tokens, ref_tokens)
+        assert torch.equal(got_stats, ref_stats)
+        assert int(ref_stats[0]) > 0
