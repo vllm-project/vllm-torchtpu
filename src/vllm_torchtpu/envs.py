@@ -2330,7 +2330,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # must stay below the pool's (the default 8 leases are too many at 1M
     # context). Any other Raiden connector worker with it set refuses to
     # start, and a stage whose arena tpu_sync does not bound on every storage
-    # refuses to boot.
+    # refuses to boot. Off by default: a send that finds the arena full fails,
+    # so the leases must be sized for each deployment's sends in flight; a TPU
+    # P/D run at the served context and lease count, without such failures,
+    # would decide a default.
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
         "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
     ),

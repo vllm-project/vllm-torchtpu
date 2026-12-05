@@ -81,10 +81,12 @@ SCOPE = (
     "that are TP1 / PCP1 / DCP1 pipeline stages only"
 )
 
-# What a log check of a flagged PP8 producer at leases=2 expects. Counted
-# lines: each pattern must appear on exactly that many lines of the eight
-# stage logs (grep -cF). Must-lines: at least once. Must-nots and live
-# patterns: never (the live ones on both legs, at any time).
+# A log check: the lines an operator greps in the eight stage logs of a
+# flagged PP8 producer (leases=2) to confirm every stage registered a bounded
+# arena; env_vars.md names the arena line. Counted lines: each pattern must
+# appear on exactly that many lines of the eight stage logs (grep -cF).
+# Must-lines: at least once. Must-nots and live patterns: never (the live
+# ones on both legs, at any time).
 LOG_COUNTED = {
     "Raiden host staging mode=bounded leases=2 ": 8,
     "bounded_bytes_per_shard=11978932224 full_mirror_bytes_per_shard=0 storages=22": 1,
