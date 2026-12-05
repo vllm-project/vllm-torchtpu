@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
-from torch_tpu._internal.stream.streams import TpuEvent
+from torch.tpu import Event
 from vllm.config import VllmConfig
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -59,7 +59,7 @@ class HostSnapshot:
         self._forward_copies = forward_copies
         # Recorded now, after every copy of this step has started, so it
         # covers them all and none of the next step's work.
-        self._copies_done_event = TpuEvent()
+        self._copies_done_event = Event()
         self._copies_done_event.record()
         if len(forward_copies) == 1:
             self.rows = forward_copies[0].host_table[:num_tokens]
