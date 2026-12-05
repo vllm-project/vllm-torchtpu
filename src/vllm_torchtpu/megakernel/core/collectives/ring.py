@@ -652,6 +652,66 @@ class AllReduceRing:
                 [s2_recv[slot, 0], s2_recv[slot, 1]], axis=-1
             ).astype(F32)
 
+    def ar0s_start(self, slot, part_ref, first, k: int):
+        """Start HIER == 2 (WAR) round 0 on ``slot`` from ``part_ref`` whose twin
+        column half is final; ``k`` (static) is this core's ``me % 2``."""
+        self._used_slots.update((slot,) if isinstance(slot, int) else (0, 1))
+        cp, scr, sc = self.cp, self.scr, self.sc
+        assert cp.HIER == 2 and cp.WAR and self.comm, (cp.HIER, cp.WAR, self.comm)
+        MR, HC2 = cp.MR, cp.HC2
+        send = scr["send"]
+        with sc("ar_pack"):
+
+            @pl.when(jnp.logical_not(first))
+            def _():
+                for rnd_i in cp.AR_ROUNDS:
+                    for d in self.ar_copies(slot, rnd_i):
+                        d.wait_send()
+
+            j = 1 - k
+            send[slot, j] = part_ref[0:MR, j * HC2 : (j + 1) * HC2].astype(BF16)
+        with sc("ar_comm"):
+            for d in self.ar_copies(slot, 0):
+                d.start()
+
+    def ar0s_finish(self, slot, x):
+        """Finish HIER == 2 (WAR) all-reduce after ``ar0s_start``: copy own half,
+        wait round 0 recv, then run rounds 1 and 2."""
+        cp, scr, me, sc = self.cp, self.scr, self.me, self.sc
+        MR, HC2 = cp.MR, cp.HC2
+        send, recv = scr["send"], scr["recv"]
+        with sc("ar_pack"):
+            val = x[:MR]
+            c_idx = lax.rem(me, 2)
+            for k in (0, 1):
+
+                @pl.when(c_idx == k)
+                def _(k=k):
+                    send[slot, k] = val[:, k * HC2 : (k + 1) * HC2].astype(BF16)
+
+            recv[slot, c_idx] = send[slot, c_idx]
+        with sc("ar_comm"):
+            for d in self.ar_copies(slot, 0):
+                d.wait_recv()
+        ag_send, ag_recv = scr["ag_send"], scr["ag_recv"]
+        with sc("ar_sum"):
+            ag_send[slot] = (
+                recv[slot, 0].astype(F32) + recv[slot, 1].astype(F32)
+            ).astype(BF16)
+            ag_recv[slot, me // 2] = ag_send[slot]
+        with sc("ar_comm"):
+            self.ar_round(slot, 1)
+        s2_send, s2_recv = scr["s2_send"], scr["s2_recv"]
+        with sc("ar_sum"):
+            s2_send[slot] = jnp.sum(ag_recv[slot].astype(F32), axis=0).astype(BF16)
+            s2_recv[slot, c_idx] = s2_send[slot]
+        with sc("ar_comm"):
+            self.ar_round(slot, 2)
+        with sc("ar_sum"):
+            return jnp.concatenate(
+                [s2_recv[slot, 0], s2_recv[slot, 1]], axis=-1
+            ).astype(F32)
+
     def unfold(self, tot):
         """Unfold a folded all-reduce output `[PR, PC]` to `[B, H]` (no-op if `WAR`)."""
         cp = self.cp

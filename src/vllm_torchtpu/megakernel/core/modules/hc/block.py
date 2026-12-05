@@ -85,6 +85,7 @@ class HCSublayer(Block):
         ar_slot: int = 0,
         fp8_weights: bool = False,
         fused_up: bool = False,
+        ar0st: bool = False,
     ) -> None:
         self.inner = inner
         self.gi = inner_geometry
@@ -97,6 +98,7 @@ class HCSublayer(Block):
         self.ar_slot = int(ar_slot)
         self.fp8 = bool(fp8_weights) and self.mix
         self.fused_up = bool(fused_up)
+        self.ar0st = bool(ar0st)
         self.prefix = getattr(inner, "prefix", "")
 
     def paired_fp8_up_for(self, ex: ExecSpec) -> bool:
@@ -319,12 +321,21 @@ class HCSublayer(Block):
                     y = s.dmatmul(f"{self.name}_hinj", ctx.scr["xb"], 128)
                     self._set_injection(ctx, y)
                 mixed = None
-        part = self.inner.emit(self._inner_ctx(ctx, mixed), l, slot)
+        hook = _ar0s_hook(ctx, self, l) if self.allreduce else None
+        inner_ctx = self._inner_ctx(ctx, mixed)
+        if hook is not None:
+            inner_ctx = dataclasses.replace(
+                inner_ctx, extra={**inner_ctx.extra, AR0S_EXTRA: hook}
+            )
+        part = self.inner.emit(inner_ctx, l, slot)
         if part is None:
             return None
         if self.allreduce:
             ring = hc_ring(ctx, self.h)
-            block = ring.unfold(ring.allreduce(self.ar_slot, part, l == 0))
+            if hook is not None and hook.used:
+                block = ring.unfold(ring.ar0s_finish(self.ar_slot, part))
+            else:
+                block = ring.unfold(ring.allreduce(self.ar_slot, part, l == 0))
         else:
             block = part
         self._combine(ctx, block)
@@ -366,3 +377,43 @@ def _res_bf16(ctx: Any) -> Any:
     else:
         ctx.scr["xb"][...] = ctx.scr["res"][...].astype(BF16)
     return ctx.scr["xb"]
+
+
+AR0S_EXTRA = "_hxs_ar0s"
+
+
+def ar0s_ring_ok(comm: Any, cp: Any) -> tuple[bool, str]:
+    """(ok, why): AR0S-T requires a communicating ring with HIER == 2 and WAR."""
+    if not comm:
+        return False, "no comm"
+    if cp.HIER != 2:
+        return False, f"hier {cp.HIER} (needs 2)"
+    if not cp.WAR:
+        return False, "no WAR"
+    return True, "hier 2 war 1"
+
+
+class Ar0sHook:
+    """Hook handed to an inner MoE module to launch HIER == 2 round 0 early."""
+
+    def __init__(self, ring: Any, slot: int, first: Any) -> None:
+        self.ring, self.slot, self.first = ring, slot, first
+        self.used = False
+
+    def start(self, part_ref: Any, k: int) -> None:
+        """Start round 0 from ``part_ref`` for static core parity ``k``."""
+        self.used = True
+        self.ring.ar0s_start(self.slot, part_ref, self.first, k)
+
+
+def _ar0s_hook(ctx: Any, blk: Any, l: Any) -> Ar0sHook | None:  # noqa: E741
+    if not blk.ar0st:
+        return None
+    from ..moe.module import MoEModule
+
+    if not isinstance(blk.inner, MoEModule):
+        return None
+    ring = hc_ring(ctx, blk.h)
+    if not ar0s_ring_ok(ring.comm, ring.cp)[0]:
+        return None
+    return Ar0sHook(ring, blk.ar_slot, l == 0)
