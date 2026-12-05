@@ -48,6 +48,7 @@ names that load up to ``DEFER_MAX`` steps later).
 
 import collections
 import contextlib
+import fcntl
 import io
 import os
 import pathlib
@@ -117,6 +118,21 @@ def _staging_modules(staging) -> list[tuple[str, str]]:
         (m.__name__, str(m.__file__))
         for m in (st.pd_route, st.pd_shared_compressed, st)
     ]
+
+
+def _widen_pipe(fd: int) -> int:
+    """Raises the result pipe's capacity to the system's limit, so the reader
+    thread wakes about once per plan instead of once per 64 KiB (each wake
+    takes the GIL). Returns the capacity in bytes (0 if unknown)."""
+    try:
+        with open("/proc/sys/fs/pipe-max-size") as f:
+            limit = int(f.read())
+        return fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, limit)
+    except (OSError, ValueError, AttributeError):
+        try:
+            return fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+        except (OSError, AttributeError):
+            return 0
 
 
 def geometry_state(staging, modules) -> tuple[bytes, list[str]]:
@@ -235,6 +251,7 @@ class Planner:
         assert stdin is not None and stdout is not None
         self._wfd = stdin.fileno()
         self._rfd = stdout.fileno()
+        self.pipe_bytes = _widen_pipe(self._rfd)
         self._submit(("init", modules, state, os.getpid()))
         self._submit(("ping", 0))
         self._threads = [
@@ -493,6 +510,7 @@ class Planner:
         return (
             f"q38 KVL_OFFTHREAD rank={self.rank} tp_rank={self.tp_rank} "
             f"pid={os.getpid()} child={self.proc.pid} ready={int(self.ready)} "
+            f"pipe_kib={self.pipe_bytes >> 10} "
             f"submitted={c['submitted']} "
             f"answered={c['answered']} errors={c['errors']} used={c['used']} "
             f"late={c['late']} stale={c['stale']} nojob={c['nojob']} "

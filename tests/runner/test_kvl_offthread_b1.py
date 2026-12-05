@@ -136,6 +136,8 @@ def engaged(monkeypatch):
     )
     off = kvl_inwait._S.off
     assert off is not None and "planner=pid=" in line
+    # A user over fs.pipe-user-pages-soft gets 2-page pipes; root in the pod does not.
+    assert off.pipe_bytes > 0
     yield c, w, off
     off.close()
 

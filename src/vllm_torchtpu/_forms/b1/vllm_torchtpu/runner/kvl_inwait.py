@@ -173,8 +173,10 @@ def _engage_offthread(worker, rank: int, tp_rank: int) -> str:
     A planner that fails to start leaves the rank on the in-wait units."""
     try:
         _S.off = kvl_offthread.Planner(worker._staging, rank, tp_rank)
-        left_out = ",".join(_S.off.left_out) or "-"
-        planner = f"pid={_S.off.proc.pid} left_out={left_out}"
+        off = _S.off
+        left_out = ",".join(off.left_out) or "-"
+        pipe = off.pipe_bytes >> 10
+        planner = f"pid={off.proc.pid} pipe_kib={pipe} left_out={left_out}"
     except Exception as exc:  # pylint: disable=broad-except
         _S.off = None
         logger.warning(
