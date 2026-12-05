@@ -81,6 +81,7 @@ NEW_METHODS = {
     "_kv_early_poll",
     "_decide_kv_early_poll",
     "_early_poll_kv_connector",
+    "_pd_consumer_defer",
 }
 
 
