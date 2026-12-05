@@ -314,6 +314,7 @@ def xla_route_plan(
     gather_positions=None,
     q_g=None,
     agq_min_local_tokens=1024,
+    ep_tp_size=1,
 ):
     """One shard's RoutePlan from the XLA routing all-gather.
 
@@ -535,7 +536,19 @@ def xla_route_plan(
     # row of the count table rather than its own reduction, so this
     # builder's second value is not read; it leaves the program with
     # the rest of the dead code, and its own test still sees it.
-    visit, _ = expert_visit_list(expert_rows, g_local)
+    if ep_tp_size > 1:
+        tp_grp = lax.div(me, jnp.int32(ep_tp_size))
+        grp_rows = lax.dynamic_slice(
+            routing.expert_rows_aligned,
+            (tp_grp * ep_tp_size * g_local,),
+            (ep_tp_size * g_local,),
+        ).reshape(ep_tp_size, g_local)
+        tp_order = jnp.argsort(-grp_rows, axis=1, stable=True).astype(jnp.int32)
+        sorted_rows = jnp.take_along_axis(grp_rows, tp_order, axis=1)
+        active_step = (sorted_rows.max(axis=0, keepdims=True) > 0).astype(jnp.int32)
+        visit = jnp.concatenate([tp_order, active_step], axis=0)
+    else:
+        visit, _ = expert_visit_list(expert_rows, g_local)
     # One pass builds every count the kernel needs, still spread over
     # the expert-parallel axis; the kernel's scalar core closes them.
     counts = shard_count_vector(routing, expert_rows, me, e_total=e_total, ep=ep)
@@ -625,6 +638,7 @@ def fused_ep_moe_v2(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     use_route_kernel=False,
+    ep_tp_size=1,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -697,6 +711,18 @@ def fused_ep_moe_v2(
     is {2,0,1}. The kernel then reads it as [blocks, E, N]. A wrong flag
     gives the same output, but copies the table on every call.
 
+    ep_tp_size enables the TP-pair weight-streaming schedule when set to 2
+    (default 1). Under ep_tp_size=2, each pair of adjacent mesh cores
+    (2 * grp, 2 * grp + 1) shares 2 * g_local experts with intermediate width
+    split in half: core grp * ep_tp_size + m holds I-slice m of every expert
+    in its group, so the global weight and scale operands are shaped
+    w1 [E * ep_tp_size, hidden, 2 * inter_slice],
+    w2 [E * ep_tp_size, inter_slice, hidden],
+    w1_scale [E * ep_tp_size, 2 * inter_slice], and
+    w2_scale [E * ep_tp_size, hidden], where inter_slice = inter // ep_tp_size.
+    Restricted to WeightFormat.FP8, no expert biases, and a rank-ordered EP
+    mesh (mesh_ep_ranks=None); use_route_kernel falls back to xla_route_plan.
+
     use_route_kernel runs the routing exchange and routing plan -- the
     payload all-gather, the sharded plan, the transport/count/visit tables
     and both slab tables -- as one TensorCore Pallas kernel (route_plan.py)
@@ -743,9 +769,30 @@ def fused_ep_moe_v2(
         )
     if (w1_scale is None) != (w2_scale is None):
         raise ValueError("both weight scales are supplied together or neither is")
+    ep_tp_size = int(ep_tp_size)
+    if ep_tp_size < 1:
+        raise ValueError(f"ep_tp_size must be >= 1; got {ep_tp_size}")
+    if ep_tp_size not in (1, 2):
+        raise NotImplementedError(
+            f"the fused EP MoE TP-pair schedule takes ep_tp_size=2; got {ep_tp_size}"
+        )
+    if ep_tp_size > 1 and weight_format != WeightFormat.FP8:
+        raise NotImplementedError(
+            f"ep_tp_size > 1 supports FP8 weights only; got {weight_format!r}"
+        )
     T, hidden = x.shape
-    e_total = w1.shape[0]
-    inter = w1.shape[2] // 2
+    w1_experts = w1.shape[0]
+    if w1_experts % ep_tp_size:
+        raise ValueError(
+            f"w1 expert axis {w1_experts} is not divisible by ep_tp_size={ep_tp_size}"
+        )
+    e_total = w1_experts // ep_tp_size
+    inter_slice = w1.shape[2] // 2
+    inter = inter_slice * ep_tp_size
+    if ep_tp_size > 1 and w2.shape != (w1_experts, inter_slice, hidden):
+        raise ValueError(
+            f"w2 layout {tuple(w2.shape)} is not {(w1_experts, inter_slice, hidden)}"
+        )
     # Where the weight scales' layout is fixed: [E, N] per output channel,
     # [E, blocks, N] per contraction block, which is what the kernel's own
     # operands are. The scales are constants of the weights, so whatever
@@ -756,11 +803,11 @@ def fused_ep_moe_v2(
     if form.has_scales:
         ndim = 3 if form.scale_layout == "per_contraction_block" else 2
         for name, s, n in (
-            ("w1_scale", w1_scale, 2 * inter),
+            ("w1_scale", w1_scale, 2 * inter_slice),
             ("w2_scale", w2_scale, hidden),
         ):
-            if s.ndim != ndim or s.shape[0] != e_total or s.shape[-1] != n:
-                want = (e_total, "blocks", n) if ndim == 3 else (e_total, n)
+            if s.ndim != ndim or s.shape[0] != w1_experts or s.shape[-1] != n:
+                want = (w1_experts, "blocks", n) if ndim == 3 else (w1_experts, n)
                 raise ValueError(
                     f"{name} layout {tuple(s.shape)} is not the "
                     f"{form.scale_layout} form {want} the kernel "
@@ -776,6 +823,10 @@ def fused_ep_moe_v2(
         )
     (ax,) = mesh.axis_names
     ep = mesh.shape[ax]
+    if ep % ep_tp_size:
+        raise ValueError(f"mesh size {ep} is not divisible by ep_tp_size={ep_tp_size}")
+    if ep_tp_size > 1 and mesh_ep_ranks is not None:
+        raise ValueError("ep_tp_size > 1 requires a rank-ordered EP mesh")
     if mesh_ep_ranks is not None:
         mesh_ep_ranks = tuple(int(rank) for rank in mesh_ep_ranks)
         if tuple(sorted(mesh_ep_ranks)) != tuple(range(ep)):
@@ -794,6 +845,10 @@ def fused_ep_moe_v2(
                 "gather_positions must be a permutation of "
                 f"range({ep}) on the compute stage; got {gather_positions}"
             )
+    if e_total % ep:
+        raise ValueError(
+            f"global experts {e_total} must be divisible by mesh size ep={ep}"
+        )
     g_local = e_total // ep
     if T % ep or gating.shape != (T, e_total):
         raise ValueError(
@@ -833,6 +888,8 @@ def fused_ep_moe_v2(
         )
     has_w1_bias = w1_bias is not None
     has_w2_bias = w2_bias is not None
+    if ep_tp_size > 1 and (has_w1_bias or has_w2_bias):
+        raise NotImplementedError("ep_tp_size > 1 does not support expert biases")
     has_score_bias = score_bias is not None
     has_hash_ids = hash_topk_ids is not None
     if scoring_fn not in SCORING_FNS:
@@ -867,6 +924,7 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         w1s_expert_second_minor=w1_scales_expert_second_minor,
         w2s_expert_second_minor=w2_scales_expert_second_minor,
+        **({} if ep_tp_size == 1 else {"ep_tp_size": ep_tp_size}),
     )
     # How the two slab tables are built, read off the same device record as
     # the kernel's VMEM budget: on a chip whose small SparseCore does not take
@@ -938,6 +996,7 @@ def fused_ep_moe_v2(
     # sender-sorted pairs in a per-pair layout the kernel does not read.
     route_kernel = bool(
         use_route_kernel
+        and ep_tp_size == 1
         and not tables_by_run_copy
         and route_plan_supported(
             ep=ep,
@@ -1196,6 +1255,7 @@ def fused_ep_moe_v2(
             gather_positions=gather_positions,
             q_g=q_g,
             agq_min_local_tokens=agq_min_local_tokens,
+            ep_tp_size=ep_tp_size,
         )
         return expert_ffn_and_combine(
             q_g,
@@ -1381,8 +1441,8 @@ def fused_ep_moe_v2(
         w2.dtype,
         form.has_scales and w1_scale.dtype,
         gating.dtype,
-        has_w1_bias and w1_bias.dtype,
-        has_w2_bias and w2_bias.dtype,
+        has_w1_bias and cast(jax.Array, w1_bias).dtype,
+        has_w2_bias and cast(jax.Array, w2_bias).dtype,
         scoring_fn,
         has_score_bias and cast(jax.Array, score_bias).dtype,
         has_hash_ids and hash_topk_ids.dtype,
@@ -1397,6 +1457,7 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        ep_tp_size,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

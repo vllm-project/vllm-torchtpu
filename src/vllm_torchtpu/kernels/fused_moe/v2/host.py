@@ -1617,6 +1617,7 @@ def vmem_scratch_arrays(
     has_w1_bias=False,
     has_w2_bias=False,
     scale_slots=None,
+    ep_tp_size=1,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1646,7 +1647,18 @@ def vmem_scratch_arrays(
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
-    if weight_format == WeightFormat.FP4:
+    if ep_tp_size > 1:
+        inter_slice = inter // ep_tp_size
+        tp_w1p_slots = 2
+        tp_scl_slots = 2
+        weights = [
+            ("w1_vm", (1, hidden, 2 * inter_slice), form.weight_dtype),
+            ("tp_w1p_vm", (tp_w1p_slots, hidden, 2 * inter_slice), form.weight_dtype),
+            ("w2_vm", (1, inter, hidden), form.weight_dtype),
+            ("w1s_vm", (tp_scl_slots, 2 * inter), jnp.float32),
+            ("tp_w2s_vm", (tp_scl_slots, ep_tp_size * hidden), jnp.float32),
+        ]
+    elif weight_format == WeightFormat.FP4:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
         weights = [
@@ -1798,6 +1810,7 @@ def vmem_estimate_bytes(
     has_w2_bias=False,
     info=None,
     scale_slots=None,
+    ep_tp_size=1,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1824,6 +1837,7 @@ def vmem_estimate_bytes(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         scale_slots=scale_slots,
+        ep_tp_size=ep_tp_size,
     )
     arrays += vmem_tile_body_arrays(
         capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb
@@ -1863,6 +1877,7 @@ def fit_weight_slots(
     has_w2_bias=False,
     info=None,
     limit=None,
+    ep_tp_size=1,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1905,6 +1920,7 @@ def fit_weight_slots(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 info=info,
+                ep_tp_size=ep_tp_size,
             ),
             limit,
         )

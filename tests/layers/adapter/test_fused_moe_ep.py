@@ -64,7 +64,13 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
             experts_per_token=2,
             is_sequence_parallel=False,
             moe_parallel_config=SimpleNamespace(
-                use_ep=True, pcp_size=1, is_sequence_parallel=False
+                use_ep=True,
+                pcp_size=1,
+                is_sequence_parallel=False,
+                tp_size=1,
+                ep_size=_STUB_EP,
+                ep_rank=0,
+                tp_rank=0,
             ),
         ),
     )
@@ -81,6 +87,8 @@ def _prebuild(
     smem_bytes=1024 * 1024,
     ep_order=None,
     replica_groups=((0,), (1,)),
+    tp_layout=((0, 0), (0, 1)),
+    tpu_info=None,
     build_op=None,
     **kwargs,
 ):
@@ -98,8 +106,10 @@ def _prebuild(
         patch.object(bridge, "ep_mesh_index", return_value=0),
         patch.object(bridge, "ep_rank_order", return_value=ep_order),
         patch.object(bridge, "ep_token_replica_groups", return_value=replica_groups),
+        patch.object(bridge, "ep_tp_mesh_layout", return_value=tp_layout),
         patch.object(bridge, "_max_node_tokens", return_value=node_tokens),
         patch.object(bridge, "_smem_capacity_bytes", return_value=smem_bytes),
+        patch.object(bridge, "_tpu_info", return_value=tpu_info),
         patch.object(bridge, "_build_op", side_effect=build_op),
     ):
         defaults = dict(topk=2, renormalize=True, activation="silu")
@@ -254,9 +264,10 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
         dict(w1_scales_expert_second_minor=True),
         dict(w2_scales_expert_second_minor=True),
         dict(agq_min_local_tokens=2048),
+        dict(ep_tp_size=2),
     ):
         assert bridge._build_op(*args, **(options | changed)) is not replicated
-    assert len(closures) == 8
+    assert len(closures) == 9
     x = jnp.ones((8, 8), dtype=jnp.bfloat16)
     bias = jnp.arange(4, dtype=jnp.bfloat16)
     operands = (
@@ -931,7 +942,13 @@ def _nvfp4_checkpoint_layer(hidden=512, inter=512, use_ep=True):
         experts_per_token=2,
         is_sequence_parallel=False,
         moe_parallel_config=SimpleNamespace(
-            use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
+            use_ep=use_ep,
+            pcp_size=1,
+            is_sequence_parallel=False,
+            tp_size=1,
+            ep_size=_STUB_EP,
+            ep_rank=0,
+            tp_rank=0,
         ),
     )
     return layer
@@ -1326,3 +1343,104 @@ def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
         assert buf in dict(layer.named_buffers())
         assert isinstance(weight, torch.nn.Parameter) and not weight.requires_grad
         assert weight.shape == ref.shape and weight.data_ptr() == table.data_ptr()
+
+
+def _ep_tp2_layer(experts=4, hidden=128, inter=128):
+    # _STUB_EP == 2 with tp_size == 2 means one TP pair (ep_size == 1) owns all
+    # global experts.
+    layer = _layer(experts=experts, hidden=hidden, inter=inter)
+    layer.global_num_experts = experts
+    par = layer.moe_config.moe_parallel_config
+    par.tp_size = 2
+    par.ep_size = 1
+    return layer
+
+
+def test_arms_ep_tp_size_2_and_passes_ep_tp_size_to_build_op():
+    layer = _ep_tp2_layer()
+    seen = {}
+
+    def capture(*_args, **kwargs):
+        seen.update(kwargs)
+        return "op"
+
+    assert _prebuild(layer, build_op=capture) == "op"
+    assert seen["ep_tp_size"] == 2
+
+
+def test_refuses_ep_tp_size_2_with_non_rank_ordered_mesh():
+    layer = _ep_tp2_layer()
+    assert _prebuild(layer, ep_order=(1, 0)) is None
+
+
+def test_refuses_unsupported_ep_tp_size_or_unaligned_inter():
+    assert _prebuild(_ep_tp2_layer(inter=64)) is None
+    assert _prebuild(_ep_tp2_layer(inter=0)) is None
+
+    layer2 = _ep_tp2_layer()
+    layer2.moe_config.moe_parallel_config.tp_size = 4
+    assert _prebuild(layer2) is None
+
+
+def test_refuses_ep_tp_size_2_with_odd_local_experts():
+    layer = _ep_tp2_layer(experts=3)
+    assert _prebuild(layer) is None
+
+
+def test_refuses_ep_tp_size_2_when_skip_final_all_reduce_set():
+    layer = _ep_tp2_layer()
+    layer.moe_config.skip_final_all_reduce = True
+    assert _prebuild(layer) is None
+
+
+def test_refuses_ep_tp_size_2_with_misaligned_ep_tp_layout_or_ep_size():
+    layer = _ep_tp2_layer()
+    layer.moe_config.moe_parallel_config.ep_size = 2
+    assert _prebuild(layer) is None
+
+    layer2 = _ep_tp2_layer()
+    assert _prebuild(layer2, tp_layout=((0, 0), (1, 1))) is None
+    assert _prebuild(layer2, tp_layout=((0, 0), (0, 0))) is None
+
+
+def test_refuses_when_vmem_estimate_exceeds_chip_budget():
+    layer = _ep_tp2_layer(experts=4, hidden=128, inter=128)
+    tiny_info = SimpleNamespace(
+        num_lanes=128,
+        vmem_capacity_bytes=1024,
+        get_sublane_tiling=lambda dt: {1: 32, 2: 16, 4: 8}[jnp.dtype(dt).itemsize],
+    )
+    assert _prebuild(layer, tpu_info=tiny_info) is None
+
+
+def test_sorted_gather_route_fake_uses_ep_tp2_global_expert_count(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
+
+    registered = {}
+
+    def fake_jax_op(name, fn, **_kwargs):
+        op = Mock()
+        op.register_fake.side_effect = lambda f: registered.setdefault(name, f)
+        return op
+
+    monkeypatch.setattr(bridge, "jax_op", fake_jax_op)
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: 4})
+    bridge._build_op(
+        mesh,
+        topk=2,
+        renormalize=True,
+        activation="silu",
+        mesh_expert_order=None,
+        sharded_plan=True,
+        sorted_gather=("pg", (0, 1, 2, 3)),
+        ep_tp_size=2,
+    )
+    route_fake = next(v for k, v in registered.items() if k.endswith("_route"))
+    x = torch.empty((16, 256), dtype=torch.bfloat16)
+    w1 = torch.empty((6, 256, 256), dtype=torch.float8_e4m3fn)
+    _, _, payload = route_fake(x, w1)
+    # ep=4, ep_tp_size=2, local_experts=6 -> e_total = 6 * (4 // 2) = 12.
+    want_width = _exchange_layout(16, 2, 12, True)[-1]
+    assert payload.shape == (1, want_width)
