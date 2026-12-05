@@ -106,6 +106,8 @@ _GDNINK_RF_LOGGED: set[int] = set()
 _QX_LOGGED = False
 _SELLOOP_LOGGED = False
 _SCAN_LOGGED = False
+_UAISSUE_LOGGED = False
+_UAUNPACK_LOGGED = False
 _KVW_LOGGED = False
 
 
@@ -127,18 +129,88 @@ def _idx_log(key: str, msg: str, *args: Any) -> None:
 
 
 def _d08s1_options() -> dict[str, Any]:
-    """D08 S1 union-lean options (`UNION_BOUNDED`, `UNION_LEAN`, `SLOT_BATCH`)."""
+    """D08 S1 union-lean options (`UNION_BOUNDED`, `UNION_LEAN`, `SLOT_BATCH`), with
+    the UAISSUE / UAUNPACK options the lean class serves."""
     global _D08S1_LOGGED
     on = {k: bool(getattr(envs, e)) for k, e in D08S1_ENVS}
+    issue = {**_uaissue_options(), **_uaunpack_options()}
     if not any(on.values()):
-        return {}
+        return issue
     if not _D08S1_LOGGED:
         _D08S1_LOGGED = True
         logging.getLogger("vllm." + __name__).info(
             "q38 D08S1 whole step: %s",
             " ".join(f"{e}={int(on[k])}" for k, e in D08S1_ENVS),
         )
-    return on
+    return {**on, **issue}
+
+
+def uaissue_level() -> int:
+    """`VLLM_TPU_MK_UNION_ISSUE` (0 off, 1 stage a, 2 stages a + b); refused without
+    union attention (`wholeunion=1`) or with `wholephys`."""
+    lvl = int(envs.VLLM_TPU_MK_UNION_ISSUE)
+    if lvl and (not UNION_ATTN or UNION_PHYS):
+        raise ValueError(
+            f"VLLM_TPU_MK_UNION_ISSUE={lvl} needs wholeunion=1 and wholephys off "
+            f"(wholeunion={int(UNION_ATTN)}, wholephys={int(UNION_PHYS)})"
+        )
+    return lvl
+
+
+def uaunpack_on() -> bool:
+    """`VLLM_TPU_MK_UNION_UNPACK`; refused without union attention."""
+    if not envs.VLLM_TPU_MK_UNION_UNPACK:
+        return False
+    if not UNION_ATTN:
+        raise ValueError(
+            "VLLM_TPU_MK_UNION_UNPACK=1 needs wholeunion=1 (it rewrites the union "
+            "tile body's ring read)"
+        )
+    return True
+
+
+def _uaissue_options() -> dict[str, Any]:
+    global _UAISSUE_LOGGED
+    lvl = uaissue_level()
+    if not lvl:
+        return {}
+    if not _UAISSUE_LOGGED:
+        _UAISSUE_LOGGED = True
+        logging.getLogger("vllm." + __name__).info(
+            "q38 UAISSUE whole step: VLLM_TPU_MK_UNION_ISSUE=%d (%s)",
+            lvl,
+            "stage a: slab-bounded physical ids"
+            if lvl == 1
+            else "stages a+b: slab-bounded physical ids + F0a issue",
+        )
+    return {"union_issue": lvl}
+
+
+def _uaunpack_options() -> dict[str, Any]:
+    global _UAUNPACK_LOGGED
+    if not uaunpack_on():
+        return {}
+    if not _UAUNPACK_LOGGED:
+        _UAUNPACK_LOGGED = True
+        logging.getLogger("vllm." + __name__).info(
+            "q38 UAUNPACK whole step: VLLM_TPU_MK_UNION_UNPACK=1 (union tile body: "
+            "full-vreg strided ring loads, pair 0)"
+        )
+    return {"union_unpack": True}
+
+
+def _uaunpack_slots(slots: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The QSA layers' (main slot, compressed slot) list; with UAUNPACK every main-KV
+    head-pair offset must be 0 (an unpaired pool), refused here before tracing."""
+    if uaunpack_on():
+        bad = [(i, m) for i, (m, _) in enumerate(slots) if max(int(m), 0) != 0]
+        if bad:
+            raise ValueError(
+                f"VLLM_TPU_MK_UNION_UNPACK=1 reads head pair 0 only, but QSA layers "
+                f"{bad[:8]} (index, main slot) have a non-zero main-KV offset (paired "
+                "main KV, QWEN4_EXP_PACK_MAIN_KV=1?); unset VLLM_TPU_MK_UNION_UNPACK"
+            )
+    return slots
 
 
 def score_options() -> dict[str, int]:
@@ -701,7 +773,9 @@ def build_wholestep_call(
     n_meta = 6 if stacked_meta else GDN_META * n_gdn
     n_meta_shared = GDN_SHARED + 2 * n_gdn
     n_tab = QSA_TABLES * n_qsa
-    slots = [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
+    slots = _uaunpack_slots(
+        [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
+    )
     scales = (qsa_layers[0].k_scale, qsa_layers[0].v_scale)
     assert all((lay.k_scale, lay.v_scale) == scales for lay in qsa_layers), (
         "one KV scale pair"
