@@ -1393,7 +1393,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pair names 24 transfer tags instead of 180. Both peers must set it
     # identically; the GLM layout fingerprint declares every stage tag's layer
     # list, so a peer that groups otherwise, holds other draft or indexer
-    # layers, or does not group at all, is refused.
+    # layers, or does not group at all, is refused. Off by default because it
+    # changes both legs' tags and fingerprint at once; a TPU A/B of the
+    # hand-off on one base (flag on vs off), with every peer on a build that
+    # has it, would decide a default.
     "TPU_RAIDEN_POOL_TAGS_PER_STAGE": env_bool("TPU_RAIDEN_POOL_TAGS_PER_STAGE"),
     # The producer's stage partition for TPU_RAIDEN_POOL_TAGS_PER_STAGE: the
     # layer count of each pipeline stage, in stage order, over the target
