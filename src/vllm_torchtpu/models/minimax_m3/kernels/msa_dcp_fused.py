@@ -236,16 +236,13 @@ def _kernel(
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
     are the table-row ring (rows, semaphores, windows)."""
     given = selection == "given"
-    if kwargs.get("ids_build"):  # table windows (last scratch), tile keys (prefetch)
-        kwargs["windows_ref"] = refs[-1]
-        refs = refs[:-1]
+    if kwargs.get("ids_build"):  # the last scratch: table windows, tile keys
+        kwargs["windows_ref"], kwargs["tile_base_refs"] = refs[-3], refs[-2:]
+        refs = refs[:-3]
     if rows:
         kwargs["table_rows"] = refs[-3:]
         refs = refs[:-3]
         rank_ref, head_ref, offset_ref, scale_row_ref = refs[:4]
-        if kwargs.get("ids_build"):
-            kwargs["tile_base_ref"] = refs[4]
-            refs = (*refs[:4], *refs[5:])
         ins = refs[4:]
         at = 5 + given  # after q, the selection (and work list), the token rows
         refs = (
@@ -313,7 +310,7 @@ def _body(
     scale_sem_ref,
     send_sem,  # DMA [4]
     recv_sem,  # DMA [4]
-    local_sem,  # DMA [2]: the work list to SMEM, the table windows
+    local_sem,  # DMA [3]: the work list to SMEM, the table windows, work list out
     *,
     axis: str,
     sm_scale: float,
@@ -321,13 +318,13 @@ def _body(
     interpret: bool,
     selection: str = "candidates",
     sel_out_ref=None,  # [T, topk] i32, selection "return"
-    work_out_ref=None,  # [1, L] i32 the work list, selection "return"
-    work_in_ref=None,  # [1, L] i32 the "return" call's work list, "given"
+    work_out_ref=None,  # HBM [1, L] i32 the work list, selection "return"
+    work_in_ref=None,  # HBM [1, L] i32 the "return" call's work list, "given"
     table_rows=None,
     ids_build: bool = False,
     ids_layout=None,  # (ids_at, ok_at): the work list's page ids (`table_rows`)
-    tile_base_ref=None,  # SMEM [tiles] each tile's first row's key base, -1 none
     windows_ref=None,  # [tiles_p, pages_per_seq] i32 each tile's table row
+    tile_base_refs=None,  # VMEM, SMEM [1, 128] i32 each tile's first row's base
     pair: bool = False,
     merge_t: bool = False,
     levers: frozenset = frozenset(),
@@ -347,6 +344,27 @@ def _body(
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
     other = 1 - me
+    if ids_build:
+        # Each tile's first row's key base (`base_ref`), on lanes, to SMEM for
+        # the copies of the tiles' table rows below.
+        tiles_p = windows_ref.shape[0]
+        tile_base = base_ref[pl.ds(0, tiles, stride=_BLOCK_Q), :]  # [tiles, 1]
+        if tiles_p > tiles:
+            tile_base = jnp.concatenate(
+                [tile_base, jnp.full((tiles_p - tiles, 1), -1, jnp.int32)]
+            )
+        shape = (tiles_p, 128)
+        diagonal = jax.lax.broadcasted_iota(jnp.int32, shape, 0) == (
+            jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+        )
+        bases_v, bases_s = tile_base_refs
+        bases_v[...] = jnp.sum(
+            jnp.where(diagonal, jnp.broadcast_to(tile_base, shape), 0),
+            axis=0,
+            keepdims=True,
+        )
+        to_bases = pltpu.make_async_copy(bases_v, bases_s, local_sem.at[1])
+        to_bases.start()
 
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
@@ -386,9 +404,10 @@ def _body(
     if ids_build:
         # Each tile's row of the page table (its first row's request), for
         # the page ids of its union (`_work_list_kernel`'s `page_ids`).
+        to_bases.wait()
         width = windows_ref.shape[1]
         for t in range(tiles):
-            start = tile_base_ref[t]
+            start = bases_s[0, t]
 
             @pl.when(start >= 0)
             def _window(t=t, start=start):
@@ -417,11 +436,7 @@ def _body(
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)
     keys = jnp.where(mine, base + (sel >> 1), -1)
     keys_ref[...] = keys
-    if given:  # the same keys as the "return" call's: its work list
-        work_v = work_in_ref
-    else:
-        if work_out_ref is not None:
-            work_v = work_out_ref
+    if not given:
         for t in range(num_tokens):
             tile, slot = divmod(t, _BLOCK_Q)
             rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
@@ -430,14 +445,8 @@ def _body(
         page_ids = None
         if ids_build:
             for t in range(tiles):
-                pl.when(tile_base_ref[t] >= 0)(
+                pl.when(bases_s[0, t] >= 0)(
                     functools.partial(_wait, windows_ref.at[t], local_sem.at[1])
-                )
-            tiles_p = windows_ref.shape[0]
-            tile_base = base_ref[pl.ds(0, tiles, stride=_BLOCK_Q), :]
-            if tiles_p > tiles:
-                tile_base = jnp.concatenate(
-                    [tile_base, jnp.full((tiles_p - tiles, 1), -1, jnp.int32)]
                 )
             page_ids = (windows_ref, tile_base, *ids_layout)
         msa_attention_lse._work_list_kernel(
@@ -449,8 +458,14 @@ def _body(
             offsets=offsets,
             page_ids=page_ids,
         )
-    to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
+    # Given: the same keys as the "return" call's, so its work list (HBM).
+    to_smem = pltpu.make_async_copy(
+        work_in_ref if given else work_v, work_s, local_sem.at[0]
+    )
     to_smem.start()
+    if work_out_ref is not None:  # for the Shared layer's call (HBM)
+        work_out = pltpu.make_async_copy(work_v, work_out_ref, local_sem.at[2])
+        work_out.start()
     to_smem.wait()
     # The partner's query heads are first read here: their copy overlaps
     # the merge and the work list.
@@ -591,6 +606,8 @@ def _body(
             )
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
+    if work_out_ref is not None:
+        work_out.wait()
     _wait(q_ref, send_sem.at[0])
     if not given:
         _wait(cand_ref, send_sem.at[1])
@@ -707,17 +724,23 @@ def fused_attend_and_merge(
         else []
     )
     windows_scratch = (
-        [pltpu.VMEM((msa_attention_lse._round_up(tiles, 8), pages_per_seq), jnp.int32)]
+        [
+            pltpu.VMEM((-(-tiles // 8) * 8, pages_per_seq), jnp.int32),
+            pltpu.VMEM((1, 128), jnp.int32),
+            pltpu.SMEM((1, 128), jnp.int32),
+        ]
         if ids_build
         else []
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=(4 if stream_rows else 5) + ids_build,
+        num_scalar_prefetch=4 if stream_rows else 5,
         grid=(1,),
-        in_specs=[vmem] * (5 + given)
+        in_specs=[vmem] * 2
+        + ([hbm] if given else [])
+        + [vmem] * 3
         + ([hbm] if stream_rows else [])
         + ([hbm, hbm, vmem] if fp4 else [hbm]),
-        out_specs=(vmem, vmem, vmem) if selection == "return" else vmem,
+        out_specs=(vmem, vmem, hbm) if selection == "return" else vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
             pltpu.VMEM((2, num_tokens, 2 * topk), jnp.float32),
@@ -745,7 +768,7 @@ def fused_attend_and_merge(
             *fp4_scratch,
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((4,)),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((3,)),
             *rows_scratch,
             *windows_scratch,
         ],
@@ -796,7 +819,6 @@ def fused_attend_and_merge(
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         jnp.full((1,), scale_row0, jnp.int32),
-        *((base[::_BLOCK_Q],) if ids_build else ()),
         q,
         cand_in,
         *((work,) if given else ()),
