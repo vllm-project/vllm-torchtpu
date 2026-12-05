@@ -719,6 +719,7 @@ class TpuPlatform(Platform):
         "awq",
         "fp8",
         "mxfp4",
+        "gpt_oss_mxfp4",
         "modelopt_fp4",
         "modelopt_mixed",
         "deepseek_v4_fp8",

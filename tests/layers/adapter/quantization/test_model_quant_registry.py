@@ -24,6 +24,10 @@ from vllm.platforms import current_platform
 
 from vllm_torchtpu.layers.adapter import quantization
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    VllmGptOssMxfp4Config,
+    VllmMxfp4Config,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
@@ -168,3 +172,28 @@ def test_builtin_method_conflict_is_rejected(registry) -> None:
 def test_name_mismatch_is_rejected(registry) -> None:
     with pytest.raises(ValueError, match="get_name"):
         quantization.register_tpu_quant_config("other_fmt", _ConfigA)
+
+
+def test_gpt_oss_mxfp4_is_served_by_tpu_mxfp4(monkeypatch) -> None:
+    """vLLM resolves gpt-oss MXFP4 checkpoints to `gpt_oss_mxfp4`."""
+    # set_configs stores the stand-in config on the class; keep it out of
+    # later tests.
+    monkeypatch.setattr(VllmGptOssMxfp4Config, "vllm_config", None)
+    current_platform.verify_quantization("gpt_oss_mxfp4")
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            quantization="gpt_oss_mxfp4",
+            quantization_config=None,
+            hf_config=SimpleNamespace(quantization_config={"quant_method": "mxfp4"}),
+            dtype=torch.bfloat16,
+            model="unused",
+            revision=None,
+        ),
+        load_config=None,
+        additional_config={},
+    )
+
+    config = quantization.get_tpu_quantization_config(vllm_config)
+
+    assert isinstance(config, VllmMxfp4Config)
+    assert config.get_name() == "gpt_oss_mxfp4"
