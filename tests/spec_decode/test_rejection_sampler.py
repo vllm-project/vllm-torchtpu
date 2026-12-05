@@ -1175,9 +1175,11 @@ def test_one_row_per_request_ratio_test_for_sampled_drafts(device):
     assert chi_square(first[~accepted], residual) < 24.3
 
 
-def test_one_row_per_request_greedy_or_invalid_slots_ignore_draft_logits(device):
-    """A greedy request, or a slot whose kept logits are not its draft's,
-    verifies exactly as without draft logits."""
+def test_one_row_per_request_greedy_invalid_or_nonfinite_slots_ignore_draft_logits(
+    device,
+):
+    """A greedy request, a slot whose kept logits are not its draft's, or one
+    whose logits are not finite verifies exactly as without draft logits."""
     num_reqs, vocab = 64, 8
     gen = torch.Generator().manual_seed(3)
     row = torch.randn(vocab, generator=gen)
@@ -1185,7 +1187,14 @@ def test_one_row_per_request_greedy_or_invalid_slots_ignore_draft_logits(device)
     sample_u = torch.rand((num_reqs, vocab), generator=gen).to(device)
     accept_u = torch.rand((num_reqs,), generator=gen).to(device)
     q_logits = torch.randn((num_reqs, vocab), generator=gen).to(device)
-    for temperature, valid in ((0.0, True), (1.0, False)):
+    # A non-finite logit anywhere in a valid slot's row (here NaN, +inf and an
+    # all -inf row) would make its ratio test and residual NaN.
+    broken = q_logits.clone()
+    broken[0::3, 1] = float("nan")
+    broken[1::3, 2] = float("inf")
+    broken[2::3] = float("-inf")
+    cases = ((0.0, True, q_logits), (1.0, False, q_logits), (1.0, True, broken))
+    for temperature, valid, logits in cases:
         chunk, _ = _one_draft_chunk(device, num_reqs, row, drafts, temperature)
         want = _sample_one_row_per_request(
             **chunk, sample_u=sample_u, accept_u=accept_u
@@ -1194,10 +1203,46 @@ def test_one_row_per_request_greedy_or_invalid_slots_ignore_draft_logits(device)
             **chunk,
             sample_u=sample_u,
             accept_u=accept_u,
-            draft_logits=q_logits,
+            draft_logits=logits,
             draft_valid=torch.full((num_reqs,), valid).to(device),
         )
         assert torch.equal(got.cpu(), want.cpu())
+
+
+def test_random_rejection_nonfinite_draft_logits_keep_the_delta_test(device):
+    """The grammar-path verify, like the fused one, verifies a slot whose
+    draft logits are NaN (a NaN or +inf logit, or no finite one) exactly as
+    without draft logits."""
+    sampler = RejectionSampler()
+    num_reqs, vocab = 48, 8
+    gen = torch.Generator().manual_seed(17)
+    row = torch.randn(vocab, generator=gen)
+    broken = torch.randn((num_reqs, vocab), generator=gen)
+    broken[0::3, 1] = float("nan")
+    broken[1::3, 2] = float("inf")
+    broken[2::3] = float("-inf")
+    chunk = dict(
+        draft_token_ids=torch.randint(0, vocab, (num_reqs,), generator=gen)
+        .to(torch.int32)
+        .to(device),
+        num_draft_tokens=torch.ones(num_reqs, dtype=torch.int32).to(device),
+        target_logits=row.repeat(num_reqs, 1).to(device),
+        bonus_token_ids=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+        segment_ids=torch.arange(num_reqs, dtype=torch.int32).to(device),
+        group_indices=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+        max_draft_tokens=1,
+        temperatures=torch.ones(num_reqs, 1).to(device),
+        accept_u=torch.rand((num_reqs,), generator=gen).to(device),
+        recover_u=torch.rand((num_reqs, vocab), generator=gen).to(device),
+        do_sampling=True,
+    )
+    want = sampler(**chunk)
+    got = sampler(
+        **chunk,
+        draft_logits=broken.to(device),
+        draft_valid=torch.ones(num_reqs, dtype=torch.bool).to(device),
+    )
+    assert torch.equal(got.cpu(), want.cpu())
 
 
 def test_random_rejection_ratio_test_for_sampled_drafts(device):

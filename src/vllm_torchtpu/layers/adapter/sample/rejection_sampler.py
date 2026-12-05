@@ -362,11 +362,12 @@ def _draft_token_probs(
     rejection resamples from max(0, p - q): that accepts sum(min(p, q)) of the
     mass where a greedy test (q a delta at x) accepts p(x). A slot keeps the
     delta test, exact for any x, unless ``draft_valid`` says its logits are the
-    ones its draft was drawn from; greedy (T = 0) slots keep it too.
+    ones its draft was drawn from; greedy (T = 0) slots keep it too, and so
+    does a slot whose q is NaN (a NaN or +inf logit, or no finite logit, in its
+    row), whose ratio test and residual would otherwise be NaN.
     Returns q [slots, vocab], q(x) [slots] (1 for a delta slot) and the
     slots whose q applies.
     """
-    use_q = draft_valid & (temperatures.view(-1) > SAMPLING_EPS)
     draft_probs = torch.softmax(
         draft_logits.to(torch.float32)
         / (temperatures.to(torch.float32).view(-1, 1) + TEMPERATURE_EPS),
@@ -375,6 +376,11 @@ def _draft_token_probs(
     token_probs = draft_probs.gather(
         -1, draft_token_ids.clamp(min=0).to(torch.int64).unsqueeze(-1)
     ).squeeze(-1)
+    use_q = (
+        draft_valid
+        & (temperatures.view(-1) > SAMPLING_EPS)
+        & torch.isfinite(token_probs)
+    )
     return draft_probs, torch.where(use_q, token_probs, 1.0), use_q
 
 
