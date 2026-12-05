@@ -129,6 +129,7 @@ from vllm_torchtpu.runner import (
     hostdiet,
     prompt_logprobs,
     spec_boundary_state,
+    step_buckets,
 )
 from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 from vllm_torchtpu.runner import decode_carry as _decode_carry
@@ -3735,6 +3736,7 @@ class Qwen38Runner(TPUModelRunner):
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
+            step_buckets.count(num_tokens_padded)
             intermediate_tensors = None
             if self._pp_forward_handoff is not None:
                 intermediate_tensors = self._pp_forward_handoff.start_forward(
