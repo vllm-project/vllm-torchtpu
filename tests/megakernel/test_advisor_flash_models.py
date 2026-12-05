@@ -47,26 +47,38 @@ from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
     constants,
     models,
+    report,
     roofline,
     specs,
+    text_format,
     verdict,
     vmem,
 )
 from vllm_torchtpu.megakernel.advisor.regimes import _reference_regime_specs
+from vllm_torchtpu.megakernel.advisor.vmem import _dcp_divides_mesh
 from vllm_torchtpu.megakernel.core import errors
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+TP_4 = 4
+TP_12 = 12
 TP_EP_8 = 8
 DCP_4 = 4
+DCP_8 = 8
+DCP_16 = 16
 DP_8 = 8
 EP_8 = 8
+PCP_2 = 2
 SPEC_TOKENS_5 = 5
+SPEC_TOKENS_7 = 7
 BLOCK_K_32 = 32
 DSV41_CED_BOUNDARY = 20
 PREFILL_WINDOW_1K = 1024
+PREFILL_WINDOW_2K = 2048
+CONTEXT_1K = 1024
 CONTEXT_4K = 4096
+CONTEXT_8K = 8192
 CONTEXT_32K = 32768
 CONTEXT_64K = 65536
 CONTEXT_128K = 131072
@@ -103,25 +115,32 @@ class FlashSweepExpectation:
     """Expected deployment layout, sweep entries, and CLI parity per Flash preset."""
 
     decode_axes: tuple[int, int, int, int]
-    saturation_axes: tuple[int, int, int]
+    prefill_axes: tuple[int, int, int]
+    saturation_axes: tuple[int, int, int, int]
     saturation_dp: int
+    saturation_batch: int
     prefill_pp: int
     prefill_host_table_overrides: tuple[tuple[str, bool], ...]
     prefill_window: int
     cli_args: tuple[str, ...]
     cli_workload: advisor.WorkloadSpec
+    saturation_hbm_fits: bool = True
+    cli_kv_dtype: str | None = None
 
 
 FLASH_PRESET_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen3.8-flash-next": ("qwen3.8-flash", "qwen3.8-flash-next-fp8"),
     "deepseek-v4.1-flash": ("deepseek-v4.1-flash", "deepseek-v41-flash"),
+    "minimax-m3.1-flash": ("minimax-m3.1-flash", "minimax-m3.1-flash-fp8"),
 }
 
 FLASH_SWEEP_EXPECTATIONS: dict[str, FlashSweepExpectation] = {
     "qwen3.8-flash-next": FlashSweepExpectation(
         decode_axes=(TP_EP_8, TP_EP_8, DCP_4, 3),
-        saturation_axes=(2, 4, TP_EP_8),
+        prefill_axes=(1, 1, 1),
+        saturation_axes=(2, 4, TP_EP_8, 1),
         saturation_dp=4,
+        saturation_batch=constants.SATURATION_BATCH_CAP,
         prefill_pp=8,
         prefill_host_table_overrides=(("ple", False),),
         prefill_window=8192,
@@ -157,8 +176,10 @@ FLASH_SWEEP_EXPECTATIONS: dict[str, FlashSweepExpectation] = {
     ),
     "deepseek-v4.1-flash": FlashSweepExpectation(
         decode_axes=(1, EP_8, 1, SPEC_TOKENS_5),
-        saturation_axes=(1, DP_8, EP_8),
+        prefill_axes=(1, EP_8, 1),
+        saturation_axes=(1, DP_8, EP_8, 1),
         saturation_dp=DP_8,
+        saturation_batch=constants.SATURATION_BATCH_CAP,
         prefill_pp=1,
         prefill_host_table_overrides=(),
         prefill_window=PREFILL_WINDOW_1K,
@@ -195,6 +216,49 @@ FLASH_SWEEP_EXPECTATIONS: dict[str, FlashSweepExpectation] = {
             host_table_hbm_overrides=(("engram_l1", True),),
             batch_explicit=True,
         ),
+    ),
+    "minimax-m3.1-flash": FlashSweepExpectation(
+        decode_axes=(TP_EP_8, TP_EP_8, DCP_4, SPEC_TOKENS_7),
+        prefill_axes=(TP_EP_8, TP_EP_8, 1),
+        saturation_axes=(TP_EP_8, 1, TP_EP_8, DCP_8),
+        saturation_dp=1,
+        saturation_batch=constants.SATURATION_BASE_BATCH,
+        prefill_pp=1,
+        prefill_host_table_overrides=(),
+        prefill_window=PREFILL_WINDOW_2K,
+        cli_args=(
+            "--model",
+            "minimax-m3.1-flash",
+            "--phase",
+            "verify",
+            "--batch",
+            str(BATCH_8),
+            "--spec-tokens",
+            str(SPEC_TOKENS_7),
+            "--context",
+            str(CONTEXT_8K),
+            "--tp",
+            str(TP_EP_8),
+            "--ep",
+            str(TP_EP_8),
+            "--dcp",
+            str(DCP_4),
+            "--kv-dtype",
+            "int4_per_token_head",
+            "--json",
+        ),
+        cli_workload=advisor.WorkloadSpec(
+            phase="verify",
+            batch=BATCH_8,
+            spec_tokens=SPEC_TOKENS_7,
+            context=CONTEXT_8K,
+            tp=TP_EP_8,
+            ep=TP_EP_8,
+            dcp=DCP_4,
+            batch_explicit=True,
+        ),
+        saturation_hbm_fits=False,
+        cli_kv_dtype="int4_per_token_head",
     ),
 }
 
@@ -316,7 +380,12 @@ def _assert_snapshot_geometry_matches_preset(
     assert preset.num_linear_layers == expected_num_linear_layers
     assert preset.num_attention_layers == expected_num_attention_layers
     assert preset.hidden_size == _require_int(text_config, "hidden_size")
-    assert preset.intermediate_size == int(str(text_config.get("intermediate_size", 0)))
+    expected_dense_intermediate = (
+        _require_int(text_config, "dense_intermediate_size")
+        if "dense_intermediate_size" in text_config
+        else int(str(text_config.get("intermediate_size", 0)))
+    )
+    assert preset.intermediate_size == expected_dense_intermediate
     assert preset.num_attention_heads == _require_int(
         text_config, "num_attention_heads"
     )
@@ -326,18 +395,32 @@ def _assert_snapshot_geometry_matches_preset(
         _require_int(text_config, "num_experts")
         if "num_experts" in text_config
         else _require_int(text_config, "n_routed_experts")
+        if "n_routed_experts" in text_config
+        else _require_int(text_config, "num_local_experts")
     )
     assert preset.num_experts == expected_num_experts
     assert preset.top_k == _require_int(text_config, "num_experts_per_tok")
-    expected_moe_inter = _require_int(text_config, "moe_intermediate_size")
+    expected_moe_inter = (
+        _require_int(text_config, "moe_intermediate_size")
+        if "moe_intermediate_size" in text_config
+        else _require_int(text_config, "intermediate_size")
+    )
     assert preset.moe_intermediate_size == expected_moe_inter
     expected_shared_inter = (
         _require_int(text_config, "shared_expert_intermediate_size")
         if "shared_expert_intermediate_size" in text_config
+        else _require_int(text_config, "shared_intermediate_size")
+        if "shared_intermediate_size" in text_config
         else _require_int(text_config, "n_shared_experts") * expected_moe_inter
     )
     assert preset.shared_expert_intermediate_size == expected_shared_inter
-    assert preset.num_moe_layers == expected_num_layers
+    moe_layer_freq = text_config.get("moe_layer_freq")
+    expected_num_moe_layers = (
+        sum(1 for flag in moe_layer_freq if flag)
+        if isinstance(moe_layer_freq, list)
+        else expected_num_layers
+    )
+    assert preset.num_moe_layers == expected_num_moe_layers
     for field_name in ("q_lora_rank", "qk_rope_head_dim", "o_lora_rank", "o_groups"):
         if field_name in text_config:
             assert getattr(preset, field_name) == _require_int(text_config, field_name)
@@ -351,30 +434,59 @@ def _assert_snapshot_dtypes_match_preset(
     quant_config: Mapping[str, object],
 ) -> None:
     """Assert preset gate, quantization, and runtime dtypes match HF snapshot."""
-    output_gate_text = str(text_config.get("output_gate_type") or "").strip().lower()
-    expected_has_attn_gate = output_gate_text not in ("", "none", "null", "false")
+    if "output_gate_type" in text_config:
+        output_gate_text = (
+            str(text_config.get("output_gate_type") or "").strip().lower()
+        )
+        expected_has_attn_gate = output_gate_text not in ("", "none", "null", "false")
+    elif "attention_output_gate" in text_config:
+        expected_has_attn_gate = bool(text_config["attention_output_gate"])
+    else:
+        expected_has_attn_gate = False
     assert preset.has_attn_output_gate is expected_has_attn_gate
 
-    raw_model_dtype = text_config.get("dtype") or config_mapping["dtype"]
+    raw_model_dtype = (
+        text_config.get("dtype")
+        or config_mapping.get("dtype")
+        or config_mapping["torch_dtype"]
+    )
     expected_model_dtype = constants.canonical_kv_dtype(str(raw_model_dtype))
     quant_method = str(quant_config["quant_method"]).lower()
-    has_attention_skip = bool(
+    skip_patterns = (
         quant_config.get("modules_to_not_convert")
         or quant_config.get("ignore")
         or quant_config.get("ignored_layers")
+        or ()
     )
-    expected_weight_dtype = expected_model_dtype if has_attention_skip else quant_method
+    assert isinstance(skip_patterns, (list, tuple))
+    has_attention_skip = any(
+        "self_attn" in str(pattern) or "q_proj" in str(pattern)
+        for pattern in skip_patterns
+    )
+    base_weight_dtype = "fp8" if quant_method == "mxfp8" else quant_method
+    expected_weight_dtype = (
+        expected_model_dtype if has_attention_skip else base_weight_dtype
+    )
     weight_block_size = quant_config["weight_block_size"]
     assert isinstance(weight_block_size, list)
-    quant_block_k = int(weight_block_size[-1])
-    raw_expert_dtype = str(quant_config.get("expert_dtype") or quant_method).lower()
+    raw_block_k = int(weight_block_size[-1])
+    expected_weight_block_k = 0 if has_attention_skip else raw_block_k
+    moe_quant_algo = str(quant_config.get("moe_quant_algo") or "").strip().lower()
+    raw_expert_dtype = str(
+        quant_config.get("expert_dtype") or moe_quant_algo or base_weight_dtype
+    ).lower()
     scale_fmt = str(quant_config.get("scale_fmt") or "").strip().lower()
     expected_expert_dtype = (
         "mxfp4"
         if raw_expert_dtype == "fp4"
         and scale_fmt == "ue8m0"
-        and quant_block_k == constants.MXFP4_BLOCK_K
+        and raw_block_k == constants.MXFP4_BLOCK_K
         else raw_expert_dtype
+    )
+    expected_expert_block_k = (
+        _require_int(quant_config, "group_size")
+        if expected_expert_dtype == "nvfp4"
+        else (raw_block_k if has_attention_skip else None)
     )
     expected_act_dtype = (
         expected_model_dtype if has_attention_skip else expected_weight_dtype
@@ -385,8 +497,6 @@ def _assert_snapshot_dtypes_match_preset(
         and str(quant_config.get("activation_scheme", "")).lower() == "dynamic"
         else ""
     )
-    expected_weight_block_k = 0 if has_attention_skip else quant_block_k
-    expected_expert_block_k = quant_block_k if has_attention_skip else None
     expected_runtime_overrides = RUNTIME_DTYPE_OVERRIDES[preset_slug]
     expected_state_dtype = expected_runtime_overrides.get("state_dtype", "bf16")
 
@@ -398,6 +508,7 @@ def _assert_snapshot_dtypes_match_preset(
     assert preset.state_dtype == expected_state_dtype
     assert preset.weight_block_k == expected_weight_block_k
     assert preset.expert_weight_block_k == expected_expert_block_k
+    assert models.default_serving_state_dtype(preset.model_type) == expected_state_dtype
 
 
 @pytest.mark.parametrize("preset_slug", FLASH_PRESET_SLUGS)
@@ -456,6 +567,30 @@ def test_flash_sparse_attention_specs(preset_slug: str) -> None:
         assert preset.sparse_attn.index_compress_ratio == _require_int(
             text_config, "indexer_compress_ratio"
         )
+        assert preset.dcp_span == "kv_heads"
+        return
+
+    if preset.sparse_attn.kind == "msa":
+        sparse_config = text_config["sparse_attention_config"]
+        assert isinstance(sparse_config, dict)
+        block_size = _require_int(sparse_config, "sparse_block_size")
+        forced_blocks = _require_int(sparse_config, "sparse_init_block") + _require_int(
+            sparse_config, "sparse_local_block"
+        )
+        topk_blocks = max(
+            forced_blocks, _require_int(sparse_config, "sparse_topk_blocks")
+        )
+        assert preset.sparse_attn.window_tokens == 0
+        assert preset.sparse_attn.select_tokens == topk_blocks * block_size
+        assert preset.sparse_attn.index_heads == _require_int(
+            sparse_config, "sparse_num_index_heads"
+        )
+        assert preset.sparse_attn.index_kv_heads == 1
+        assert preset.sparse_attn.index_dim == _require_int(
+            sparse_config, "sparse_index_dim"
+        )
+        assert preset.sparse_attn.index_compress_ratio == 1
+        assert preset.dcp_span == "tp_group"
         return
 
     assert preset.sparse_attn.kind == "csa"
@@ -475,6 +610,7 @@ def test_flash_sparse_attention_specs(preset_slug: str) -> None:
     assert isinstance(index_source_layers, list)
     assert len(preset.sparse_attn.kv_owners) == len(kv_source_layers)
     assert len(preset.sparse_attn.index_owners) == len(index_source_layers)
+    assert preset.dcp_span == "kv_heads"
 
 
 def test_deepseek_v41_ced_boundary_half_depth_and_unpatched_public_resolution() -> None:
@@ -542,11 +678,17 @@ def test_flash_cli_and_regime_sweep_parity(
         deployment.decode.dcp,
         deployment.decode.spec_tokens,
     ) == expected.decode_axes
+    assert (
+        deployment.prefill.tp,
+        deployment.prefill.ep,
+        deployment.prefill.dcp,
+    ) == expected.prefill_axes
     assert deployment.saturation is not None
     assert (
         deployment.saturation.tp,
         deployment.saturation.dp,
         deployment.saturation.ep,
+        deployment.saturation.dcp,
     ) == expected.saturation_axes
 
     sweep = advisor.advise_regimes(preset_slug, "tpu7x")
@@ -584,15 +726,26 @@ def test_flash_cli_and_regime_sweep_parity(
     regime_labels = [entry.label for entry in sweep.regimes]
     assert len(regime_labels) == len(set(regime_labels))
 
+    decode_medium = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Decode Med")
+    )
+    assert decode_medium.hbm_fits is True
+
     saturation_entry = next(
         entry for entry in sweep.regimes if entry.label.startswith("Decode Saturated")
     )
-    assert saturation_entry.workload["batch"] == constants.SATURATION_BATCH_CAP
+    assert saturation_entry.workload["batch"] == expected.saturation_batch
+    assert saturation_entry.hbm_fits is expected.saturation_hbm_fits
 
     exit_code = advisor.main(list(expected.cli_args))
     assert exit_code == 0
     cli_payload = json.loads(capsys.readouterr().out)
-    api_report = advisor.advise(preset_slug, expected.cli_workload, "tpu7x")
+    target_profile: str | models.ModelProfile = (
+        models.resolve_model_profile(preset_slug, kv_dtype=expected.cli_kv_dtype)
+        if expected.cli_kv_dtype is not None
+        else preset_slug
+    )
+    api_report = advisor.advise(target_profile, expected.cli_workload, "tpu7x")
     assert cli_payload == json.loads(json.dumps(api_report.to_dict()))
 
     sweep_exit_code = advisor.main(["--model", preset_slug, "--regime-sweep", "--json"])
@@ -904,7 +1057,15 @@ def _assert_qsa_legacy_vpu_ops(
         + constants.DCP_LSE_MERGE_VEC_OPS * mesh.eff_dcp * nh_local * preset.head_dim
     )
     dense_no_qsa = models.finalize_model_profile(
-        replace(preset, sparse_attn=None, layer_families=())
+        replace(
+            preset,
+            sparse_attn=None,
+            layer_families=tuple(
+                family
+                for family in preset.layer_families
+                if family not in ("qsa", "msa")
+            ),
+        )
     )
     qsa_per_op = scope_by_name(
         advisor.evaluate_scopes(preset, wl_dcp4, vpu_chip), "per_op"
@@ -976,22 +1137,22 @@ def _assert_sparse_saturation_slopes(
     post_slope_error = diff_compute_tol_us / (CONTEXT_32K - select_tokens)
     high_slope_error = diff_compute_tol_us / (CONTEXT_128K - CONTEXT_32K)
     attention_width = 2.0 * (preset.num_attention_heads / TP_EP_8) * preset.head_dim
+    indexer_peak_flops = tpu7x_chip.peak_flops(preset.weight_dtype, preset.act_dtype)
+    attn_is_bf16 = (
+        preset.act_dtype.lower() not in constants.FP8_DTYPES
+        or preset.kv_dtype.lower() not in constants.FP8_DTYPES
+    )
+    attn_peak_flops = (
+        tpu7x_chip.bf16_flops_per_s if attn_is_bf16 else indexer_peak_flops
+    )
+    pre_rate = attention_width / attn_peak_flops + indexer_width / indexer_peak_flops
+    post_rate = indexer_width / indexer_peak_flops
     expected_pre_slope = (
-        2.0
-        * BATCH_8
-        * preset.num_attention_layers
-        * (attention_width + indexer_width)
-        / tpu7x_chip.bf16_flops_per_s
-        * verdict.MICROSECONDS_PER_SECOND
-    )
+        2.0 * BATCH_8 * preset.num_attention_layers * pre_rate
+    ) * verdict.MICROSECONDS_PER_SECOND
     expected_post_slope = (
-        2.0
-        * BATCH_8
-        * preset.num_attention_layers
-        * indexer_width
-        / tpu7x_chip.bf16_flops_per_s
-        * verdict.MICROSECONDS_PER_SECOND
-    )
+        2.0 * BATCH_8 * preset.num_attention_layers * post_rate
+    ) * verdict.MICROSECONDS_PER_SECOND
     assert pre_saturation_slope == pytest.approx(
         expected_pre_slope, abs=pre_slope_error
     )
@@ -1002,7 +1163,7 @@ def _assert_sparse_saturation_slopes(
         high_context_slope, abs=post_slope_error + high_slope_error
     )
     # Pre-saturation pays attention dot + indexer; post-saturation drops attention.
-    expected_slope_ratio = indexer_width / (attention_width + indexer_width)
+    expected_slope_ratio = post_rate / pre_rate
     # Propagate numerator bounds: |(post - post*) - r*(pre - pre*)| / pre.
     slope_ratio_tolerance = (
         post_slope_error + expected_slope_ratio * pre_slope_error
@@ -2758,3 +2919,967 @@ def test_deepseek_v41_advise_regimes_preserves_explicit_execution() -> None:
     assert sweep.regimes
     for entry in sweep.regimes:
         assert entry.workload["execution"] == "full"
+
+
+def test_minimax_msa_cap_is_2048_and_nvfp4_override_expert_only_with_block_k() -> None:
+    """Verify MSA 2048 cap and expert-only nvfp4 overrides with block_k."""
+    snapshot = load_hf_snapshot("minimax-m3.1-flash")
+    config_mapping = snapshot["config"]
+    assert isinstance(config_mapping, dict)
+    text_config = config_mapping["text_config"]
+    assert isinstance(text_config, dict)
+    sparse_config = text_config["sparse_attention_config"]
+    assert isinstance(sparse_config, dict)
+    quant_config = config_mapping["quantization_config"]
+    assert isinstance(quant_config, dict)
+
+    sparse_block_size = int(str(sparse_config["sparse_block_size"]))
+    sparse_topk_blocks = int(str(sparse_config["sparse_topk_blocks"]))
+    expected_attended_cap_tokens = sparse_block_size * sparse_topk_blocks
+    expected_nvfp4_block_k = int(str(quant_config["group_size"]))
+
+    preset_profile = models.resolve_model_profile("minimax-m3.1-flash")
+    assert preset_profile.sparse_attn is not None
+    assert preset_profile.sparse_attn.window_tokens == 0
+    assert preset_profile.sparse_attn.select_tokens == expected_attended_cap_tokens
+    assert (
+        preset_profile.sparse_attn.window_tokens
+        + preset_profile.sparse_attn.select_tokens
+        == expected_attended_cap_tokens
+    )
+
+    parsed_profile = models.model_profile_from_hf_config(config_mapping)
+    assert parsed_profile.dtype_source == "quantization_config"
+    assert (
+        replace(parsed_profile, dtype_source=preset_profile.dtype_source)
+        == preset_profile
+    )
+    assert parsed_profile.sparse_attn is not None
+    assert parsed_profile.sparse_attn.window_tokens == 0
+    assert parsed_profile.sparse_attn.select_tokens == expected_attended_cap_tokens
+
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="Unsupported weight_dtype",
+    ):
+        models.resolve_model_profile("minimax-m3.1-flash", weight_dtype="nvfp4")
+
+    expected_expert_block_k_by_dtype: dict[str, int] = {
+        "nvfp4": expected_nvfp4_block_k,
+        "mxfp4": constants.MXFP4_BLOCK_K,
+        "bf16": 0,
+        "fp8": 0,
+    }
+    for source_slug in ("minimax-m3.1-flash", "deepseek-v4.1-flash"):
+        source_base = models.resolve_model_profile(source_slug)
+        for expert_dtype, expected_block_k in expected_expert_block_k_by_dtype.items():
+            overridden_profile = models.resolve_model_profile(
+                source_slug, expert_dtype=expert_dtype
+            )
+            expected_resolved_block_k = (
+                source_base.expert_weight_block_k
+                if expert_dtype == source_base.expert_dtype
+                else expected_block_k
+            )
+            assert overridden_profile.expert_dtype == expert_dtype
+            assert overridden_profile.expert_weight_block_k == expected_resolved_block_k
+
+
+def _expected_wide_dcp_local_kv_heads(
+    num_kv_heads: int, tp_degree: int, dcp_degree: int
+) -> int:
+    """Derive local KV heads per rank under tp_group Wide-DCP sharding."""
+    return min(num_kv_heads, max(1, math.ceil(num_kv_heads * dcp_degree / tp_degree)))
+
+
+def _expected_minimax_msa_kv_bytes_per_token(
+    preset: models.ModelProfile,
+    kv_dtype: str,
+    local_kv_heads: int,
+) -> float:
+    """Derive per-token per-layer per-rank MSA KV plus indexer key bytes."""
+    sparse_attn = preset.sparse_attn
+    assert sparse_attn is not None
+    kv_elem_bytes = constants.DTYPE_BYTES[kv_dtype]
+    kv_bytes = 2.0 * local_kv_heads * preset.head_dim * kv_elem_bytes
+    if kv_dtype == "int4_per_token_head":
+        scale_tiles = max(
+            1, math.ceil(local_kv_heads / constants.INT4_SCALE_PAGE_MAX_KV_HEADS)
+        )
+        kv_bytes += scale_tiles * constants.INT4_SCALE_PAGE_BYTES_PER_TOK
+        indexer_key_bytes = (
+            sparse_attn.index_kv_heads * sparse_attn.index_dim * kv_elem_bytes
+            + constants.INT4_INDEX_SCALE_OVERHEAD_BYTES
+        )
+        return kv_bytes + indexer_key_bytes
+    indexer_key_bytes = (
+        sparse_attn.index_kv_heads * sparse_attn.index_dim * kv_elem_bytes
+    )
+    return kv_bytes + indexer_key_bytes
+
+
+def _assert_minimax_msa_kv_bytes_for_dtypes(
+    preset: models.ModelProfile, chip: advisor.ChipSpec
+) -> None:
+    """Assert per-stored-token per-layer per-rank MSA bytes across KV dtypes."""
+    profile_int4_kv = models.resolve_model_profile(
+        "minimax-m3.1-flash", kv_dtype="int4_per_token_head"
+    )
+    profile_bf16_kv = models.resolve_model_profile(
+        "minimax-m3.1-flash", kv_dtype="bf16"
+    )
+    hbm_diff_round_bytes = _hbm_diff_tolerance_gb() * BYTES_PER_GB
+    for kv_dtype, kv_profile in (
+        ("int4_per_token_head", profile_int4_kv),
+        ("fp8", preset),
+        ("bf16", profile_bf16_kv),
+    ):
+        for dcp_degree in (2, DCP_4, DCP_8):
+            local_kv_heads = _expected_wide_dcp_local_kv_heads(
+                preset.num_kv_heads, TP_EP_8, dcp_degree
+            )
+            expected_bytes_per_tok = _expected_minimax_msa_kv_bytes_per_token(
+                preset, kv_dtype, local_kv_heads
+            )
+            kv_byte_tol = (
+                hbm_diff_round_bytes
+                * dcp_degree
+                / (BATCH_8 * preset.num_layers * (CONTEXT_32K - CONTEXT_1K))
+            )
+            short_ctx_workload = advisor.WorkloadSpec(
+                phase="decode",
+                batch=BATCH_8,
+                context=CONTEXT_1K,
+                tp=TP_EP_8,
+                ep=TP_EP_8,
+                dcp=dcp_degree,
+            )
+            long_ctx_workload = replace(short_ctx_workload, context=CONTEXT_32K)
+            delta_bytes = (
+                advisor.advise(kv_profile, long_ctx_workload, chip).hbm_used_gb
+                - advisor.advise(kv_profile, short_ctx_workload, chip).hbm_used_gb
+            ) * BYTES_PER_GB
+            measured_bytes_per_tok = (
+                delta_bytes
+                * dcp_degree
+                / (BATCH_8 * preset.num_layers * (CONTEXT_32K - CONTEXT_1K))
+            )
+            assert measured_bytes_per_tok == pytest.approx(
+                expected_bytes_per_tok, abs=kv_byte_tol
+            )
+
+
+def _assert_minimax_routed_weight_deltas_and_params(
+    preset: models.ModelProfile, tpu7x_chip: advisor.ChipSpec
+) -> None:
+    """Assert MiniMax routed HBM deltas, strict weight bounds, and param counts."""
+    text_config = _load_snapshot_text_config("minimax-m3.1-flash")
+    sparse_config = text_config["sparse_attention_config"]
+    assert isinstance(sparse_config, dict)
+    moe_freq = text_config["moe_layer_freq"]
+    assert isinstance(moe_freq, list)
+
+    num_layers = _require_int(text_config, "num_hidden_layers")
+    num_moe_layers = sum(int(flag) for flag in moe_freq)
+    hidden_size = _require_int(text_config, "hidden_size")
+    dense_inter = _require_int(text_config, "dense_intermediate_size")
+    num_attn_heads = _require_int(text_config, "num_attention_heads")
+    num_kv_heads = _require_int(text_config, "num_key_value_heads")
+    head_dim = _require_int(text_config, "head_dim")
+    num_experts = _require_int(text_config, "num_local_experts")
+    moe_inter = _require_int(text_config, "intermediate_size")
+    shared_inter = _require_int(text_config, "shared_intermediate_size")
+    expected_attended_tokens = _require_int(sparse_config, "sparse_block_size") * max(
+        _require_int(sparse_config, "sparse_init_block")
+        + _require_int(sparse_config, "sparse_local_block"),
+        _require_int(sparse_config, "sparse_topk_blocks"),
+    )
+    expected_indexer_proj_params = (
+        num_layers
+        * (_require_int(sparse_config, "sparse_num_index_heads") + 1)
+        * _require_int(sparse_config, "sparse_index_dim")
+        * hidden_size
+    )
+
+    routed_params_per_ep_rank = (
+        num_moe_layers * num_experts * 3 * moe_inter * hidden_size / EP_8
+    )
+    routed_hbm_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=1,
+        context=PREFILL_WINDOW_2K,
+        osl=constants.ATTN_TILE_TOKENS,
+        tp=TP_EP_8,
+        ep=EP_8,
+    )
+    nvfp4_report = advisor.advise(preset, routed_hbm_workload, tpu7x_chip)
+    hbm_delta_tol_gb = _hbm_diff_tolerance_gb()
+    for alt_expert_dtype in ("fp8", "bf16", "mxfp4"):
+        alt_profile = models.resolve_model_profile(
+            "minimax-m3.1-flash", expert_dtype=alt_expert_dtype
+        )
+        alt_report = advisor.advise(alt_profile, routed_hbm_workload, tpu7x_chip)
+        expected_hbm_delta_gb = (
+            routed_params_per_ep_rank
+            * (constants.DTYPE_BYTES[alt_expert_dtype] - constants.DTYPE_BYTES["nvfp4"])
+            / BYTES_PER_GB
+        )
+        assert (alt_report.hbm_used_gb - nvfp4_report.hbm_used_gb) == pytest.approx(
+            expected_hbm_delta_gb, abs=hbm_delta_tol_gb
+        )
+    experts_local = num_experts // EP_8
+    e_strict = min(
+        float(experts_local),
+        max(1.0, float(preset.top_k) * experts_local / num_experts),
+    )
+    routed_strict_params = num_moe_layers * e_strict * 3 * moe_inter * hidden_size
+    expected_strict_delta_gb = (
+        routed_strict_params
+        * (constants.DTYPE_BYTES["fp8"] - constants.DTYPE_BYTES["nvfp4"])
+        / BYTES_PER_GB
+    )
+    fp8_report = advisor.advise(
+        models.resolve_model_profile("minimax-m3.1-flash", expert_dtype="fp8"),
+        routed_hbm_workload,
+        tpu7x_chip,
+    )
+    fp8_strict_gb = scope_by_name(fp8_report, "whole_step").step_weight_strict_gb
+    nvfp4_strict_gb = scope_by_name(nvfp4_report, "whole_step").step_weight_strict_gb
+    assert (fp8_strict_gb - nvfp4_strict_gb) == pytest.approx(
+        expected_strict_delta_gb, abs=2.0 * ROUND_HALF_UNIT_WEIGHT_GB
+    )
+
+    sparse_attn = preset.sparse_attn
+    assert sparse_attn is not None
+    assert (
+        sparse_attn.window_tokens + sparse_attn.select_tokens
+        == expected_attended_tokens
+    )
+    profile_without_sparse = models.finalize_model_profile(
+        replace(
+            preset,
+            sparse_attn=None,
+            layer_families=tuple(
+                family for family in preset.layer_families if family != "msa"
+            ),
+        )
+    )
+    measured_indexer_params = roofline.compute_decoder_param_count(
+        preset
+    ) - roofline.compute_decoder_param_count(profile_without_sparse)
+    assert measured_indexer_params == expected_indexer_proj_params
+
+    expected_attn_params = num_layers * (
+        2 * num_attn_heads * head_dim * hidden_size
+        + 2 * num_kv_heads * head_dim * hidden_size
+    )
+    expected_dense_mlp_params = (
+        (num_layers - num_moe_layers) * 3 * hidden_size * dense_inter
+    )
+    expected_moe_params = num_moe_layers * (
+        num_experts * hidden_size
+        + (num_experts * 3 * moe_inter + 3 * shared_inter) * hidden_size
+    )
+    assert roofline.compute_decoder_param_count(preset) == (
+        expected_attn_params
+        + expected_dense_mlp_params
+        + expected_moe_params
+        + expected_indexer_proj_params
+    )
+
+
+def _expected_minimax_tp8_dense_and_moe_terms(
+    resolved: models.ModelProfile, active_tokens: int
+) -> tuple[float, float, float]:
+    """Derive MiniMax TP8 dense params, active-expert elements, and MoE FLOPs."""
+    sparse_attn = resolved.sparse_attn
+    assert sparse_attn is not None
+    nh_local = math.ceil(resolved.num_attention_heads / TP_EP_8)
+    kvh_local = max(1, math.ceil(resolved.num_kv_heads / TP_EP_8))
+    idx_q_local = math.ceil(sparse_attn.index_heads / TP_EP_8)
+    attn_params = (
+        resolved.num_layers
+        * (2 * nh_local + 2 * kvh_local)
+        * resolved.head_dim
+        * resolved.hidden_size
+    )
+    dense_mlp_params = (
+        (resolved.num_layers - resolved.num_moe_layers)
+        * 3
+        * resolved.intermediate_size
+        * resolved.hidden_size
+        / TP_EP_8
+    )
+    shared_moe_params = (
+        resolved.num_moe_layers
+        * 3
+        * resolved.shared_expert_intermediate_size
+        * resolved.hidden_size
+        / TP_EP_8
+    )
+    idx_proj_params = (
+        resolved.num_layers
+        * (idx_q_local + sparse_attn.index_kv_heads)
+        * sparse_attn.index_dim
+        * resolved.hidden_size
+    )
+    base_dense_params = float(
+        attn_params + dense_mlp_params + shared_moe_params + idx_proj_params
+    )
+    experts_local = resolved.num_experts // TP_EP_8
+    miss_prob = (1.0 - min(1.0, resolved.top_k / resolved.num_experts)) ** active_tokens
+    experts_hit = max(1.0, experts_local * (1.0 - miss_prob))
+    routed_expert_params = 3 * resolved.moe_intermediate_size * resolved.hidden_size
+    routed_elems = resolved.num_moe_layers * experts_hit * routed_expert_params
+    flops_moe = (
+        2.0
+        * resolved.num_moe_layers
+        * resolved.top_k
+        * routed_expert_params
+        * experts_local
+        / resolved.num_experts
+        * active_tokens
+    )
+    return base_dense_params, routed_elems, flops_moe
+
+
+def test_minimax_mxfp8_nvfp4_subchannel_vpu_and_geometry_params() -> None:
+    """Verify mxfp8/nvfp4 exact VPU subchannel bounds, families, and param counts."""
+    config_mapping = load_hf_snapshot_config("minimax-m3.1-flash")
+    resolved = models.model_profile_from_hf_config(config_mapping)
+    assert resolved.name == "minimax-m3.1-flash"
+    assert resolved.weight_dtype == "fp8"
+    assert resolved.expert_dtype == "nvfp4"
+    assert resolved.weight_block_k == constants.MXFP8_BLOCK_K
+    assert resolved.expert_weight_block_k == constants.NVFP4_BLOCK_K
+
+    profile_zero_dense_k = models.finalize_model_profile(
+        replace(resolved, weight_block_k=0)
+    )
+    profile_zero_expert_k = models.finalize_model_profile(
+        replace(resolved, expert_weight_block_k=0)
+    )
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    vector_only_chip = replace(
+        tpu7x_chip,
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        int8_flops_per_s=UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+    )
+    workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=LOW_BATCH_16,
+        context=CONTEXT_4K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        dcp=DCP_4,
+        dispatch_regime="zero_floor",
+    )
+    per_op_base = scope_by_name(
+        advisor.evaluate_scopes(resolved, workload, vector_only_chip), "per_op"
+    )
+    per_op_zero_dense = scope_by_name(
+        advisor.evaluate_scopes(profile_zero_dense_k, workload, vector_only_chip),
+        "per_op",
+    )
+    per_op_zero_expert = scope_by_name(
+        advisor.evaluate_scopes(profile_zero_expert_k, workload, vector_only_chip),
+        "per_op",
+    )
+    base_dense_params, routed_elems, flops_moe = (
+        _expected_minimax_tp8_dense_and_moe_terms(resolved, LOW_BATCH_16)
+    )
+    expected_dense_dequant_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                streamed_elems=base_dense_params,
+                block_k=constants.MXFP8_BLOCK_K,
+                weight_bytes=constants.DTYPE_BYTES["fp8"],
+            ),
+            constants.SUBCHANNEL_VPU_OPS_PER_BLOCK * LOW_BATCH_16 * base_dense_params,
+            vector_only_chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        * verdict.MICROSECONDS_PER_SECOND
+    )
+    expected_expert_dequant_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                streamed_elems=routed_elems,
+                block_k=constants.NVFP4_BLOCK_K,
+                weight_bytes=constants.DTYPE_BYTES["nvfp4"],
+            ),
+            flops_moe,
+            vector_only_chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        * verdict.MICROSECONDS_PER_SECOND
+    )
+    assert (per_op_base.compute_us - per_op_zero_dense.compute_us) == pytest.approx(
+        expected_dense_dequant_us, abs=2.0 * ROUND_HALF_UNIT_US
+    )
+    assert (per_op_base.compute_us - per_op_zero_expert.compute_us) == pytest.approx(
+        expected_expert_dequant_us, abs=2.0 * ROUND_HALF_UNIT_US
+    )
+
+    preset = models.resolve_model_profile("minimax-m3.1-flash")
+    assert "msa" in preset.layer_families
+    assert "dense_prefix_moe" in preset.layer_families
+    _assert_minimax_routed_weight_deltas_and_params(preset, tpu7x_chip)
+
+
+def _assert_minimax_hadamard_exact_deltas(
+    preset: models.ModelProfile, tpu7x_chip: advisor.ChipSpec
+) -> None:
+    """Assert closed-form Hadamard BF16 rotation FLOP deltas over BF16-KV baseline."""
+    profile_int4_kv = models.resolve_model_profile(
+        "minimax-m3.1-flash", kv_dtype="int4_per_token_head"
+    )
+    profile_tq_kv = models.resolve_model_profile(
+        "minimax-m3.1-flash", kv_dtype="turboquant_4bit_nc"
+    )
+    profile_bf16_kv = models.resolve_model_profile(
+        "minimax-m3.1-flash", kv_dtype="bf16"
+    )
+    bf16_compute_only_chip = replace(
+        tpu7x_chip,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+        vector_f32_ops_per_s=UNBOUNDED_RATE,
+    )
+    rotation_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=LOW_BATCH_16,
+        context=CONTEXT_4K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        dcp=DCP_4,
+        dispatch_regime="zero_floor",
+    )
+    hadamard_fp8_us = scope_by_name(
+        advisor.evaluate_scopes(preset, rotation_workload, bf16_compute_only_chip),
+        "per_op",
+    ).compute_us
+    hadamard_bf16_us = scope_by_name(
+        advisor.evaluate_scopes(
+            profile_bf16_kv, rotation_workload, bf16_compute_only_chip
+        ),
+        "per_op",
+    ).compute_us
+    hadamard_int4_us = scope_by_name(
+        advisor.evaluate_scopes(
+            profile_int4_kv, rotation_workload, bf16_compute_only_chip
+        ),
+        "per_op",
+    ).compute_us
+    hadamard_tq_us = scope_by_name(
+        advisor.evaluate_scopes(
+            profile_tq_kv, rotation_workload, bf16_compute_only_chip
+        ),
+        "per_op",
+    ).compute_us
+    assert hadamard_fp8_us == pytest.approx(0.0, abs=ROUND_HALF_UNIT_US)
+    sparse_attn = preset.sparse_attn
+    assert sparse_attn is not None
+    nh_local = math.ceil(preset.num_attention_heads / TP_EP_8)
+    kvh_weight_local = max(1, math.ceil(preset.num_kv_heads / TP_EP_8))
+    expected_bf16_attn_flops = (
+        2.0
+        * preset.num_attention_layers
+        * min(CONTEXT_4K, sparse_attn.select_tokens)
+        * (2.0 * LOW_BATCH_16 * nh_local * preset.head_dim)
+    )
+    assert hadamard_bf16_us == pytest.approx(
+        expected_bf16_attn_flops
+        / tpu7x_chip.bf16_flops_per_s
+        * verdict.MICROSECONDS_PER_SECOND,
+        abs=ROUND_HALF_UNIT_US,
+    )
+    head_dims = (nh_local, kvh_weight_local, preset.head_dim)
+    for kv_dtype_name, measured_us in (
+        ("int4_per_token_head", hadamard_int4_us),
+        ("turboquant_4bit_nc", hadamard_tq_us),
+    ):
+        expected_rot_delta_us = (
+            roofline.compute_hadamard_kv_bf16_flops(
+                kv_dtype_name,
+                head_dims,
+                LOW_BATCH_16,
+                preset.num_attention_layers,
+            )
+            / tpu7x_chip.bf16_flops_per_s
+            * verdict.MICROSECONDS_PER_SECOND
+        )
+        assert (measured_us - hadamard_bf16_us) == pytest.approx(
+            expected_rot_delta_us, abs=2.0 * ROUND_HALF_UNIT_US
+        )
+
+
+def _assert_minimax_saturated_hbm_and_msa_ops(
+    preset: models.ModelProfile, tpu7x_chip: advisor.ChipSpec
+) -> None:
+    """Assert MiniMax saturated HBM overflow, MSA indexer proj width, and hops."""
+    sweep = advisor.advise_regimes(preset, tpu7x_chip)
+    assert (
+        sweep.parallelism.tp,
+        sweep.parallelism.ep,
+        sweep.parallelism.dcp,
+    ) == (TP_EP_8, TP_EP_8, DCP_4)
+    assert sweep.prefill_parallelism is not None
+    assert (
+        sweep.prefill_parallelism.tp,
+        sweep.prefill_parallelism.ep,
+        sweep.prefill_parallelism.dcp,
+    ) == (TP_EP_8, TP_EP_8, 1)
+    assert sweep.saturation_parallelism is not None
+    assert (
+        sweep.saturation_parallelism.tp,
+        sweep.saturation_parallelism.ep,
+        sweep.saturation_parallelism.dcp,
+    ) == (TP_EP_8, TP_EP_8, DCP_8)
+    decode_med = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Decode Med")
+    )
+    assert decode_med.hbm_fits is True
+    expected_hbm_cap_gb = round(
+        tpu7x_chip.hbm_capacity_bytes / BYTES_PER_GB, verdict.ROUND_GB_DECIMALS
+    )
+    hbm_used_tol_gb = _hbm_diff_tolerance_gb() / 2.0
+    base_dense_params, _, _ = _expected_minimax_tp8_dense_and_moe_terms(preset, 1)
+    routed_expert_params = 3 * preset.moe_intermediate_size * preset.hidden_size
+    router_params = preset.num_moe_layers * preset.hidden_size * preset.num_experts
+    for sat_prefix in ("Decode Saturated", "Spec Verify Saturated"):
+        sat_entry = next(
+            entry for entry in sweep.regimes if entry.label.startswith(sat_prefix)
+        )
+        sat_wl = specs.workload_spec_from_serialized(sat_entry.workload)
+        sat_report = advisor.advise(preset, sat_wl, tpu7x_chip)
+        sat_local_kv_heads = _expected_wide_dcp_local_kv_heads(
+            preset.num_kv_heads, sat_wl.tp, sat_wl.dcp
+        )
+        sat_kv_bytes_per_tok = _expected_minimax_msa_kv_bytes_per_token(
+            preset, preset.kv_dtype, sat_local_kv_heads
+        )
+        sat_batch_local = math.ceil(sat_wl.batch / sat_wl.dp)
+        sat_experts_local = preset.num_experts // sat_wl.ep
+        sat_static_bytes = (
+            base_dense_params * constants.DTYPE_BYTES[preset.weight_dtype]
+            + router_params * constants.BF16_BYTES
+            + preset.num_moe_layers
+            * sat_experts_local
+            * routed_expert_params
+            * constants.DTYPE_BYTES[preset.expert_dtype]
+        )
+        sat_kv_resident_bytes = (
+            preset.num_layers
+            * sat_batch_local
+            * (sat_wl.context / sat_wl.dcp)
+            * sat_kv_bytes_per_tok
+        )
+        expected_sat_hbm_gb = (sat_static_bytes + sat_kv_resident_bytes) / BYTES_PER_GB
+        assert sat_entry.hbm_fits is False
+        assert sat_report.hbm_fits is False
+        assert sat_report.recommended_scope == "per_op"
+        assert sat_report.hbm_capacity_gb == expected_hbm_cap_gb
+        assert sat_report.hbm_used_gb == pytest.approx(
+            expected_sat_hbm_gb, abs=hbm_used_tol_gb
+        )
+        assert expected_sat_hbm_gb > expected_hbm_cap_gb
+        assert sat_report.hbm_used_gb > sat_report.hbm_capacity_gb
+
+    sparse_attn = preset.sparse_attn
+    assert sparse_attn is not None
+    local_index_heads = math.ceil(sparse_attn.index_heads / TP_EP_8)
+    assert local_index_heads == roofline.local_sparse_index_heads(sparse_attn, TP_EP_8)
+    tp8_indexer_dims = float(
+        (local_index_heads + sparse_attn.index_kv_heads) * sparse_attn.index_dim
+    )
+    assert tp8_indexer_dims == float(
+        (
+            roofline.local_sparse_index_heads(sparse_attn, TP_EP_8)
+            + sparse_attn.index_kv_heads
+        )
+        * sparse_attn.index_dim
+    )
+    _assert_sparse_saturation_slopes(
+        preset,
+        indexer_width=float(local_index_heads * sparse_attn.index_dim),
+    )
+    base_dcp_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=BATCH_8,
+        context=CONTEXT_4K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        dispatch_regime="zero_floor",
+    )
+    _assert_qsa_legacy_vpu_ops(preset, tpu7x_chip, base_dcp_workload)
+    _assert_qsa_dcp_indexer_extra_hops(preset, tpu7x_chip, base_dcp_workload)
+
+
+def test_minimax_msa_kv_bytes_hadamard_and_saturation() -> None:
+    """Verify MSA KV bytes, Hadamard exact FLOPs, saturated HBM, and VPU ops."""
+    preset = models.resolve_model_profile("minimax-m3.1-flash")
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    _assert_minimax_msa_kv_bytes_for_dtypes(preset, tpu7x_chip)
+    for dcp_degree in (1, 2, DCP_4, DCP_8):
+        expected_local_kv_heads = _expected_wide_dcp_local_kv_heads(
+            preset.num_kv_heads, TP_EP_8, dcp_degree
+        )
+        assert (
+            vmem.wide_dcp_kv_heads_per_rank(
+                preset.num_kv_heads, TP_EP_8, dcp_degree, preset.dcp_span
+            )
+            == expected_local_kv_heads
+        )
+    _assert_minimax_hadamard_exact_deltas(preset, tpu7x_chip)
+    _assert_minimax_saturated_hbm_and_msa_ops(preset, tpu7x_chip)
+
+
+def test_minimax_wide_dcp_validation_comm_and_mesh_divisibility() -> None:
+    """Verify Wide-DCP KV bytes, exact comm, and _dcp_divides_mesh negative cases."""
+    preset = models.resolve_model_profile("minimax-m3.1-flash")
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+
+    tp4_short_ctx_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=BATCH_8,
+        context=CONTEXT_1K,
+        tp=TP_4,
+        dp=2,
+        ep=TP_EP_8,
+        dcp=1,
+    )
+    tp4_long_ctx_workload = replace(tp4_short_ctx_workload, context=CONTEXT_32K)
+    tp4_delta_bytes = (
+        advisor.advise(preset, tp4_long_ctx_workload, tpu7x_chip).hbm_used_gb
+        - advisor.advise(preset, tp4_short_ctx_workload, tpu7x_chip).hbm_used_gb
+    ) * BYTES_PER_GB
+    tp4_local_batch = BATCH_8 // 2
+    tp4_bytes_per_token = tp4_delta_bytes / (
+        tp4_local_batch * preset.num_layers * (CONTEXT_32K - CONTEXT_1K)
+    )
+    tp4_local_kv_heads = _expected_wide_dcp_local_kv_heads(preset.num_kv_heads, TP_4, 1)
+    expected_tp4_fp8_bytes = _expected_minimax_msa_kv_bytes_per_token(
+        preset, "fp8", tp4_local_kv_heads
+    )
+    tp4_kv_byte_tol = (
+        _hbm_diff_tolerance_gb()
+        * BYTES_PER_GB
+        / (tp4_local_batch * preset.num_layers * (CONTEXT_32K - CONTEXT_1K))
+    )
+    assert tp4_bytes_per_token == pytest.approx(
+        expected_tp4_fp8_bytes, abs=tp4_kv_byte_tol
+    )
+
+    dcp1_report = advisor.advise(
+        preset,
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=BATCH_8,
+            context=CONTEXT_4K,
+            tp=TP_EP_8,
+            ep=TP_EP_8,
+            dcp=1,
+        ),
+        tpu7x_chip,
+    )
+    dcp4_report = advisor.advise(
+        preset,
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=BATCH_8,
+            context=CONTEXT_4K,
+            tp=TP_EP_8,
+            ep=TP_EP_8,
+            dcp=DCP_4,
+        ),
+        tpu7x_chip,
+    )
+    nh_local = math.ceil(preset.num_attention_heads / TP_EP_8)
+    bytes_per_head_tok = float(constants.BF16_BYTES) * preset.head_dim + float(
+        constants.FP32_BYTES
+    ) * (preset.head_dim + constants.LSE_SCALARS_PER_HEAD)
+    dcp_wire_bytes = (
+        preset.num_attention_layers
+        * (DCP_4 - 1)
+        * BATCH_8
+        * nh_local
+        * bytes_per_head_tok
+    )
+    dcp_hops = round(math.log2(DCP_4))
+    dcp_step_hops = (
+        preset.num_attention_layers
+        * constants.DCP_COLLECTIVES_PER_ATTN_LAYER
+        * dcp_hops
+    )
+    expected_dcp_comm_delta_us = (
+        dcp_wire_bytes / tpu7x_chip.ici_egress_bw_bytes_per_s
+        + dcp_step_hops * tpu7x_chip.collective_latency_s
+    ) * verdict.MICROSECONDS_PER_SECOND
+    dcp4_comm_us = scope_by_name(dcp4_report, "per_op").comm_us
+    dcp1_comm_us = scope_by_name(dcp1_report, "per_op").comm_us
+    assert (dcp4_comm_us - dcp1_comm_us) == pytest.approx(
+        expected_dcp_comm_delta_us, abs=2.0 * ROUND_HALF_UNIT_US
+    )
+
+    invalid_tp_group_dcp_workload = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=CONTEXT_4K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        pcp=PCP_2,
+        dcp=DCP_16,
+    )
+    reasons, has_hard = vmem.collect_validation_reasons(
+        preset, invalid_tp_group_dcp_workload, tpu7x_chip
+    )
+    assert has_hard is True
+    assert "dcp_not_dividing_tp" in reasons
+    with pytest.raises(errors.MegakernelConfigError, match="dcp_not_dividing_tp"):
+        vmem.validate_advise_inputs(preset, invalid_tp_group_dcp_workload, tpu7x_chip)
+
+    glm_profile = models.resolve_model_profile("glm-5.2")
+    glm_wide_workload = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=CONTEXT_4K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        pcp=PCP_2,
+        dcp=DCP_16,
+    )
+    assert (
+        "dcp_not_dividing_tp"
+        not in vmem.collect_validation_reasons(
+            glm_profile, glm_wide_workload, tpu7x_chip
+        )[0]
+    )
+
+    non_dividing_replica_workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=TP_12,
+        context=CONTEXT_4K,
+        tp=TP_12,
+        ep=TP_4,
+        dcp=DCP_4,
+    )
+    non_dividing_reasons, non_dividing_hard = vmem.collect_validation_reasons(
+        preset, non_dividing_replica_workload, tpu7x_chip
+    )
+    assert non_dividing_hard is True
+    assert "dcp_not_dividing_tp" in non_dividing_reasons
+
+    assert _dcp_divides_mesh(preset, TP_EP_8, DCP_4, 1) is True
+    assert _dcp_divides_mesh(preset, TP_EP_8, DCP_8, 1) is True
+    assert _dcp_divides_mesh(preset, TP_EP_8, DCP_16, PCP_2) is False
+    assert _dcp_divides_mesh(preset, TP_12, DCP_4, 1) is False
+
+
+def test_minimax_model_sources_and_report_include_expert_block_k() -> None:
+    """Verify model_sources.dtypes and reports surface positive expert_block_k only."""
+    minimax_sweep = advisor.advise_regimes("minimax-m3.1-flash", "tpu7x")
+    expected_clause = f"expert_block_k={constants.NVFP4_BLOCK_K}"
+    assert expected_clause in minimax_sweep.model_sources["dtypes"]
+    assert expected_clause in text_format.format_regime_table(minimax_sweep)
+    assert expected_clause in report.render_advisor_html(minimax_sweep)
+
+    for omitted_slug in ("qwen3.5-397b", "deepseek-v4.1-flash"):
+        omitted_sweep = advisor.advise_regimes(omitted_slug, "tpu7x")
+        assert "expert_block_k=" not in omitted_sweep.model_sources["dtypes"]
+
+    overridden_zero_profile = models.resolve_model_profile(
+        "minimax-m3.1-flash", expert_dtype="bf16"
+    )
+    overridden_zero_sweep = advisor.advise_regimes(overridden_zero_profile, "tpu7x")
+    assert "expert_block_k=" not in overridden_zero_sweep.model_sources["dtypes"]
+
+
+def test_msa_forced_blocks_exceed_topk_and_explicit_zero_local_block() -> None:
+    """Verify forced_blocks > topk sets MSA select_tokens and local_block=0 stays 0."""
+    exceed_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    exceed_text = exceed_cfg["text_config"]
+    assert isinstance(exceed_text, dict)
+    exceed_sparse = exceed_text["sparse_attention_config"]
+    assert isinstance(exceed_sparse, dict)
+    block_size = _require_int(exceed_sparse, "sparse_block_size")
+    init_blocks_10 = 10
+    local_blocks_12 = 12
+    topk_blocks_16 = 16
+    exceed_sparse["sparse_init_block"] = init_blocks_10
+    exceed_sparse["sparse_local_block"] = local_blocks_12
+    exceed_sparse["sparse_topk_blocks"] = topk_blocks_16
+    exceed_profile = models.parse_hf_config_profile(
+        exceed_cfg, name="msa-forced-exceed"
+    )
+    assert exceed_profile.sparse_attn is not None
+    expected_forced_blocks = init_blocks_10 + local_blocks_12
+    assert (
+        exceed_profile.sparse_attn.select_tokens == expected_forced_blocks * block_size
+    )
+
+    zero_local_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    zero_local_text = zero_local_cfg["text_config"]
+    assert isinstance(zero_local_text, dict)
+    zero_local_sparse = zero_local_text["sparse_attention_config"]
+    assert isinstance(zero_local_sparse, dict)
+    forced_init_4 = 4
+    zero_local_sparse["sparse_init_block"] = forced_init_4
+    zero_local_sparse["sparse_local_block"] = 0
+    zero_local_sparse["sparse_topk_blocks"] = forced_init_4
+    zero_local_profile = models.parse_hf_config_profile(
+        zero_local_cfg, name="msa-zero-local"
+    )
+    assert zero_local_profile.sparse_attn is not None
+    assert zero_local_profile.sparse_attn.select_tokens == forced_init_4 * block_size
+
+
+def test_minimax_mixed_unpinned_moe_mode_matches_scratchpad_and_padding() -> None:
+    """Verify unpinned MiniMax mixed regime aligns scratchpad bytes and MoE FLOPs."""
+    profile = models.resolve_model_profile("minimax-m3.1-flash")
+    sweep = advisor.advise_regimes(profile, "tpu7x")
+    mixed_entry = next(
+        entry
+        for entry in sweep.regimes
+        if entry.label.startswith("Mixed Decode+Prefill")
+    )
+    mixed_workload = replace(
+        specs.workload_spec_from_serialized(mixed_entry.workload),
+        moe_mode="masked_on_chip",
+        moe_mode_explicit=False,
+    )
+    unpinned_report = advisor.advise(profile, mixed_workload, "tpu7x")
+    rec_scope = scope_by_name(unpinned_report, unpinned_report.recommended_scope)
+    expected_bytes = vmem.compute_per_token_vmem_bytes(
+        profile,
+        mixed_workload,
+        moe_mode_override=unpinned_report.recommended_moe_mode,
+    )["total_per_token_bytes"]
+    assert unpinned_report.per_token_vmem_bytes == expected_bytes
+
+    pinned_report = advisor.advise(
+        profile,
+        replace(
+            mixed_workload,
+            moe_mode=unpinned_report.recommended_moe_mode,
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    pinned_scope = scope_by_name(pinned_report, pinned_report.recommended_scope)
+    assert rec_scope.moe_flop_factor == pytest.approx(
+        pinned_scope.moe_flop_factor, rel=0.0, abs=1e-9
+    )
+    assert pinned_report.per_token_vmem_bytes == unpinned_report.per_token_vmem_bytes
+
+
+def test_minimax_verify_core_readiness_and_batch_scaling() -> None:
+    """Verify MiniMax verify core blockers, active tokens, and whole-step benefit."""
+    preset = models.resolve_model_profile("minimax-m3.1-flash")
+    verify_workload = advisor.WorkloadSpec(
+        phase="verify",
+        batch=BATCH_8,
+        spec_tokens=SPEC_TOKENS_7,
+        context=CONTEXT_8K,
+        tp=TP_EP_8,
+        ep=TP_EP_8,
+        dcp=DCP_4,
+        batch_explicit=True,
+    )
+    verify_report = advisor.advise(preset, verify_workload, "tpu7x")
+    assert verify_report.hbm_fits is True
+    assert verify_report.core_support == "outside_core_limits"
+    assert verify_report.core_ready is False
+    assert verify_report.core_ready_scope == "per_op"
+    for expected_blocker in ("family_not_in_core", "dtype_not_in_core"):
+        assert expected_blocker in verify_report.core_blockers
+    assert verify_report.active_tokens == BATCH_8 * (SPEC_TOKENS_7 + 1)
+    assert verify_report.recommended_scope == "whole_step"
+
+
+def _assert_preset_identity_overrides_match_report(
+    preset_slug: str,
+    tpu7x_chip: advisor.ChipSpec,
+) -> None:
+    """Assert every single-flag dtype identity override yields an identical report."""
+    base = models.resolve_model_profile(preset_slug)
+    workload = build_preset_workload(preset_slug, "decode", use_decode_layout=True)
+    base_json = json.dumps(
+        advisor.advise(base, workload, tpu7x_chip).to_dict(), sort_keys=True
+    )
+    cases: list[tuple[str, models.ModelProfile]] = [
+        (
+            "weight_dtype",
+            models.resolve_model_profile(preset_slug, weight_dtype=base.weight_dtype),
+        ),
+        (
+            "expert_dtype",
+            models.resolve_model_profile(preset_slug, expert_dtype=base.expert_dtype),
+        ),
+        (
+            "act_dtype",
+            models.resolve_model_profile(preset_slug, act_dtype=base.act_dtype),
+        ),
+        (
+            "kv_dtype",
+            models.resolve_model_profile(preset_slug, kv_dtype=base.kv_dtype),
+        ),
+        (
+            "state_dtype",
+            models.resolve_model_profile(preset_slug, state_dtype=base.state_dtype),
+        ),
+    ]
+    if base.expert_act_dtype:
+        cases.append(
+            (
+                "expert_act_dtype",
+                models.resolve_model_profile(
+                    preset_slug, expert_act_dtype=base.expert_act_dtype
+                ),
+            )
+        )
+    for flag_name, overridden in cases:
+        assert overridden == base, f"{preset_slug}: {flag_name}"
+        assert overridden.dtype_source == base.dtype_source
+        overridden_json = json.dumps(
+            advisor.advise(overridden, workload, tpu7x_chip).to_dict(), sort_keys=True
+        )
+        assert overridden_json == base_json, f"{preset_slug}: {flag_name}"
+
+
+def test_minimax_mxfp8_block_k_and_six_preset_identity_invariance() -> None:
+    """Verify MiniMax MXFP8 block-k and all-6 preset identity-override invariance."""
+    assert "minimax-m3.1-flash" in models.MODEL_PRESETS
+    preset = models.resolve_model_profile("minimax-m3.1-flash")
+    parsed = models.parse_hf_config_profile(
+        load_hf_snapshot_config("minimax-m3.1-flash"),
+        name="minimax-m3.1-flash",
+    )
+    ignored_fields = {"name", "dtype_source"}
+    for profile_field in dataclasses.fields(models.ModelProfile):
+        if profile_field.name in ignored_fields:
+            continue
+        assert getattr(preset, profile_field.name) == getattr(
+            parsed, profile_field.name
+        )
+    assert preset.weight_dtype == "fp8"
+    assert preset.weight_block_k == constants.MXFP8_BLOCK_K
+    assert preset.expert_dtype == "nvfp4"
+    assert preset.expert_weight_block_k == constants.NVFP4_BLOCK_K
+    assert preset.sparse_attn is not None
+    assert preset.sparse_attn.kind == "msa"
+
+    six_presets = (
+        "qwen3.5-397b",
+        "kimi-k3",
+        "glm-5.2",
+        "qwen3.8-flash-next",
+        "deepseek-v4.1-flash",
+        "minimax-m3.1-flash",
+    )
+    assert set(six_presets).issubset(models.MODEL_PRESETS)
+    tpu7x_chip = advisor.resolve_chip_spec("tpu7x")
+    for preset_slug in six_presets:
+        _assert_preset_identity_overrides_match_report(preset_slug, tpu7x_chip)
