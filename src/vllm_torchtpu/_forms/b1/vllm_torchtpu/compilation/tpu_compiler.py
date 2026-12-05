@@ -654,8 +654,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
                  "VLLM_TPU_QSA_DCP_FUSED_MERGE"):
         if os.environ.get(name, "").strip():
             factors[name] = os.environ[name].strip()
-    # q38 QSAF (kernels/qwen4_exp/qsa_fused_union_keys.py): VLLM_TPU_QSA_DECODE_FUSED_UNION(_ISSUE) are not registered in
-    # envs.py either; they key the cache only when the lever is on, so a tree carrying QSAF with it off keeps every key.
+    # q38 QSAF (kernels/qwen4_exp/qsa_fused_union_keys.py):
+    # VLLM_TPU_QSA_DECODE_FUSED_UNION(_ISSUE, _THREADS) are not registered in envs.py
+    # either; they key the cache only when the lever is on, so a tree carrying QSAF
+    # with it off keeps every key.
     if os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION", "") or os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE", ""):
         from vllm_torchtpu.kernels.qwen4_exp import qsa_fused_union_keys
 

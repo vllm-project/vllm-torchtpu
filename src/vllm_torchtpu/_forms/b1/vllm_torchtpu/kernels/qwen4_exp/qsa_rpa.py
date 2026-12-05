@@ -570,6 +570,7 @@ def union_decode_attention(
         from vllm_torchtpu.kernels.qwen4_exp.qsa_fused_union import fused_union_attention
 
         issue = qsa_fused_union_keys.issue()
+        threads = qsa_fused_union_keys.threads()
         key = (len(q), len(starts) - 1, len(metadata[0]) - 1, issue)
         # q38 QSAF-INT: the trace record (compilation/qsaf_record.py, IDXXLINE
         # pattern) persisted next to the compiled artifact; the warm-safe per-rank
@@ -581,8 +582,12 @@ def union_decode_attention(
             # q38 QSAF engagement marker on a cold trace, once per traced program
             # and process: plain logger.info on EVERY rank (never a once-per-node form).
             logger.info(
-                "q38 QSAF FUSED_UNION traced: rank %d tp_rank %d rows %d slots %d covered %d issue %s",
-                rank, tp_rank, *key,
+                "q38 QSAF FUSED_UNION traced: rank %d tp_rank %d rows %d slots %d "
+                "covered %d issue %s threads %d",
+                rank,
+                tp_rank,
+                *key,
+                threads,
             )
         out, lse = fused_union_attention(
             q,
@@ -596,6 +601,7 @@ def union_decode_attention(
             issue=issue,
             tile=tile,
             lanes=envs.VLLM_TPU_QSA_DECODE_RPA_LANES,
+            threads=threads,
         )
         return out, lse, cache
     starts, pages, sel, meta, live = metadata
