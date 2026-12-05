@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -2615,6 +2616,130 @@ class TestMambaSlotReadOffsets:
         runner = self._make_runner(num_blocks=8)
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
+
+    @pytest.mark.parametrize("num_groups", [1, 2])
+    @pytest.mark.parametrize(
+        "width,rows,num_reqs",
+        [
+            (4, 2, 2),  # rows < width, num_reqs < width
+            (4, 3, 2),  # rows < width, extra row past num_reqs
+            (4, 4, 4),  # rows == width, full batch
+            (4, 6, 3),  # rows > width, num_reqs < width
+        ],
+    )
+    def test_update_read_offsets_impl_matches_eager(
+        self, num_groups, width, rows, num_reqs
+    ):
+        """Fused _update_read_offsets_impl matches the eager scatter across
+        1 vs 2 groups, rows < / == / > width, and num_reqs < width."""
+        num_blocks = 24
+        # Distinct active slots per group; positions >= num_reqs use slot 0.
+        raw_slots = [[2, 5, 8, 11], [14, 17, 19, 22]]
+        groups = []
+        for g in range(num_groups):
+            slots = [raw_slots[g][i] if i < num_reqs else 0 for i in range(width)]
+            groups.append(torch.tensor(slots, dtype=torch.int32))
+
+        token_rows = [
+            [10, 11, 12, 13],  # 4 valid -> offset 3
+            [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],  # -> 0
+            [30, 31, INVALID_TOKEN_ID, INVALID_TOKEN_ID],  # -> 1
+            [40, 41, 42, INVALID_TOKEN_ID],  # -> 2
+            [50, 51, 52, 53],  # truncated when rows > width
+            [INVALID_TOKEN_ID] * 4,
+        ]
+        next_tokens = torch.tensor(token_rows[:rows], dtype=torch.int32)
+
+        runner = self._make_runner(num_blocks=num_blocks)
+        runner.mamba_slot_read_offsets.fill_(7)
+        runner.mamba_slot_read_offsets[0] = 0
+        runner._update_mamba_slot_read_offsets(groups, next_tokens, num_reqs)
+        expected = runner.mamba_slot_read_offsets.clone()
+
+        for fn in (
+            tpu_runner._update_read_offsets_impl,
+            torch.compile(
+                tpu_runner._update_read_offsets_impl, backend="eager", fullgraph=True
+            ),
+        ):
+            actual = torch.full((num_blocks,), 7, dtype=torch.int32)
+            actual[0] = 0
+            fn(
+                actual,
+                groups,
+                next_tokens,
+                torch.tensor(num_reqs, dtype=torch.int32),
+            )
+            assert torch.equal(actual, expected)
+
+    def test_update_read_offsets_num_reqs_is_a_value(self):
+        """`num_reqs` enters as a 0-d tensor, not a shape: two request counts
+        at one shape reuse one trace."""
+        from torch._dynamo.testing import CompileCounter
+
+        counter = CompileCounter()
+        fn = torch.compile(
+            tpu_runner._update_read_offsets_impl,
+            backend=counter,
+            fullgraph=True,
+            dynamic=False,
+        )
+        groups = [torch.tensor([2, 5, 8, 0], dtype=torch.int32)]
+        next_tokens = torch.tensor(
+            [[10, 11], [20, INVALID_TOKEN_ID], [30, 31], [40, 41]],
+            dtype=torch.int32,
+        )
+        for num_reqs, expected in ((2, [1, 0, 0, 0]), (3, [1, 0, 1, 0])):
+            buf = torch.zeros(10, dtype=torch.int32)
+            out = fn(
+                buf, groups, next_tokens, torch.tensor(num_reqs, dtype=torch.int32)
+            )
+            assert out.tolist() == expected
+        assert counter.frame_count == 1
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_fused_update_runs_the_compiled_body(self, monkeypatch, enabled):
+        """With `SharedFeatures.fused_read_offset_update` on, a verify chunk
+        runs `_update_read_offsets_impl`, the body of the compiled program (a
+        CPU buffer runs it eagerly, as the tpu backend cannot trace it); off
+        (the default), the eager scatter. Both write the same buffer and
+        return the same offsets."""
+        turn_on(monkeypatch, fused_read_offset_update=enabled)
+        compiled = MagicMock()
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_compiled", compiled)
+        impl = MagicMock(wraps=tpu_runner._update_read_offsets_impl)
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_impl", impl)
+        runner = self._make_runner(num_blocks=8)
+        runner.device = torch.device("cpu")
+        next_tokens = torch.tensor(
+            [
+                [10, 11, INVALID_TOKEN_ID],
+                [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [30, 31, 32],  # past num_reqs: offset 0
+            ]
+        )
+        out = runner._update_mamba_slot_read_offsets(
+            [torch.tensor([1, 4, 0], dtype=torch.int32)], next_tokens, 2
+        )
+        compiled.assert_not_called()
+        assert impl.called is enabled
+        assert runner.mamba_slot_read_offsets.tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert out.tolist() == [1, 0, 0]
+
+    def test_fused_update_keeps_eager_scatter_for_non_verify_chunks(self, monkeypatch):
+        """A non-verify chunk (offsets all 0) keeps the eager scatter with the
+        feature on."""
+        turn_on(monkeypatch, fused_read_offset_update=True)
+        impl = MagicMock(wraps=tpu_runner._update_read_offsets_impl)
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_impl", impl)
+        runner = self._make_runner(num_blocks=8)
+        runner.mamba_slot_read_offsets[1] = 3
+        out = runner._update_mamba_slot_read_offsets(
+            [torch.tensor([1, 4], dtype=torch.int32)], None, 2
+        )
+        impl.assert_not_called()
+        assert runner.mamba_slot_read_offsets.tolist() == [0] * 8
+        assert out.tolist() == [0, 0]
 
 
 class TestReadOffsetsClearedOnReallocation:
