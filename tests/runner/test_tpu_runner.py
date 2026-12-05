@@ -2179,7 +2179,7 @@ class TestInitializeAttentionKernelsThreshold:
     local RPA kernel are pinned to 1, which pulls the shared threshold down
     to 1. A tp=1 draft under a tp=1 target keeps the target's kernel and its
     K+1-wide tile on a seq-along-lane or block-major pool, which the local
-    kernel refuses when it is built."""
+    kernel refuses when it is built, and whenever its tile is K+1 wide."""
 
     def _make_runner(
         self,
@@ -2252,12 +2252,14 @@ class TestInitializeAttentionKernelsThreshold:
         assert runner.reorder_batch_threshold == 1
 
     @pytest.mark.parametrize("pp", [1, 8])
-    def test_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_local_kernel(self, pp):
-        """On a pool the local kernel reads, a tp=1 draft under a tp=1 target
-        keeps the local kernel and its 1-wide tile, as on main, on one stage
-        and on a pipeline stage alike."""
+    def test_one_wide_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_local_kernel(
+        self, pp
+    ):
+        """On a pool the local kernel reads, a 1-wide tp=1 draft under a tp=1
+        target (a non-batched backend) keeps the local kernel, as on main, on
+        one stage and on a pipeline stage alike."""
         runner, layers = self._make_runner(
-            {"target": 4, "draft": 4},
+            {"target": 1, "draft": 1},
             draft_names=("draft",),
             draft_tp=1,
             target_tp=1,
@@ -2267,6 +2269,28 @@ class TestInitializeAttentionKernelsThreshold:
         assert layers["draft"].impl.decode_query_size == 1
         assert "_kernel_entry" in vars(layers["draft"].impl)
         assert runner.reorder_batch_threshold == 1
+
+    @pytest.mark.parametrize("pp", [1, 8])
+    def test_wide_draft_under_a_tp1_target_on_a_flat_pool_keeps_the_target_kernel(
+        self, pp
+    ):
+        """A K+1-wide (batched RPA) tp=1 draft under a tp=1 target keeps the
+        target's kernel and its K+1 tile on a flat pool too. Moving it to the
+        1-wide local kernel would pull reorder_batch_threshold to 1 and send
+        every K+1-token verify window of the target to the MIXED (RPAm) stage:
+        Qwen3.5-35B TP=1 + MTP=3 with `--attention-backend CUSTOM` ran 1.6x
+        slower than without MTP that way."""
+        runner, layers = self._make_runner(
+            {"target": 4, "draft": 4},
+            draft_names=("draft",),
+            draft_tp=1,
+            target_tp=1,
+            pp=pp,
+        )
+        self._run(runner, layers)
+        assert layers["draft"].impl.decode_query_size == 4
+        assert "_kernel_entry" not in vars(layers["draft"].impl)
+        assert runner.reorder_batch_threshold == 4
 
     @pytest.mark.parametrize("pp", [1, 8])
     @pytest.mark.parametrize(

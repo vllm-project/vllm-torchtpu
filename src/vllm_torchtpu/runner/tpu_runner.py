@@ -6778,7 +6778,10 @@ class TPUModelRunner(GPUModelRunner):
                     # seq-along-lane (HND) or block-major pool when it is
                     # built. Under a tp=1 target the draft is not replicated
                     # relative to the target, and on such a pool it keeps the
-                    # target's kernel, which reads the pool as allocated.
+                    # target's kernel, which reads the pool as allocated. It
+                    # also keeps the target's kernel when its decode tile is
+                    # K+1 wide (batched RPA), so the target's verify windows
+                    # stay in the RPAd DECODE stage.
                     replicated_draft = False
                     if is_draft:
                         assert self.speculative_config is not None
@@ -6789,6 +6792,11 @@ class TPUModelRunner(GPUModelRunner):
                                 # Unreachable while the block-major pool refuses
                                 # speculative decoding; right once it admits it.
                                 or impl._bm_kernel
+                                # A K+1-wide (batched RPA) draft keeps its tile:
+                                # the 1-wide local kernel would pull
+                                # reorder_batch_threshold to 1 and send every
+                                # target verify window to the MIXED (RPAm) stage.
+                                or impl.decode_query_size > 1
                             )
                         )
                         replicated_draft = (
