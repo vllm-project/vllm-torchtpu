@@ -92,6 +92,7 @@ from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -5086,6 +5087,13 @@ class TPUModelRunner(GPUModelRunner):
             device="cpu",
         )
 
+    def _l6_begin_step(self, scheduler_output: "SchedulerOutput") -> None:
+        """q38 L6-HOST: fix this step's host lever states (core/l6_ab.py).
+
+        Called first in execute_model, only when an L6 lever is set.
+        """
+        _l6_ab.begin_step(fp_fn=lambda: _l6_ab.sched_fingerprint(scheduler_output))
+
     @torch.no_grad()
     def execute_model(
         self,
@@ -5097,6 +5105,8 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if _l6_ab.ACTIVE:
+            self._l6_begin_step(scheduler_output)
         if hostdiet.any_enabled():
             hostdiet.step()
         if self._adaptive_verification is not None:

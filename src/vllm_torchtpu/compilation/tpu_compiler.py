@@ -258,6 +258,14 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_KVL_INWAIT",
     "VLLM_TPU_SAMPLING_COPY_FULL",
     "VLLM_TPU_L6_FENCE_SKIP",
+    # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
+    # bound, read per step, never at trace time.
+    "VLLM_TPU_L6_AB_PERIOD_MS",
+    "VLLM_TPU_L6_AB_CLASSES",
+    "VLLM_TPU_L6_AB_STEPS",
+    "VLLM_TPU_L6_AB_CONFIRM",
+    "VLLM_TPU_L6_AB_DIR",
+    "VLLM_TPU_L6_CHECK_STEPS",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
