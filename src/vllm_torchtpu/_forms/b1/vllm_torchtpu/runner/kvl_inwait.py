@@ -211,12 +211,18 @@ def enqueue(req_id) -> None:
     """A load landed on this rank and waits for its named step. A load the
     planner process is planning is not queued for the in-wait units."""
     _S.landed += 1
-    off, w = _S.off, _S.worker
-    if off is not None and w is not None and off.live():
-        pending = w._pending_repacks.get(req_id)
-        if pending is not None and off.has_job(pending[0]):
-            return
+    if _planner_holds(req_id):
+        return
     _S.queue.append(req_id)
+
+
+def _planner_holds(req_id) -> bool:
+    """The planner process has a job for this landed load's reservation."""
+    off, w = _S.off, _S.worker
+    if off is None or w is None or not off.live():
+        return False
+    pending = w._pending_repacks.get(req_id)
+    return pending is not None and off.has_job(pending[0])
 
 
 def reserved(req_meta) -> None:
@@ -227,8 +233,9 @@ def reserved(req_meta) -> None:
 
 def prioritize(names) -> None:
     """This step's deferred names (start_load_kv) go to the front of the queue,
-    so the admission collective's wait plans them before their repack."""
-    front = [n for n in names if n not in _S.plans]
+    so the admission collective's wait plans them before their repack. A load
+    the planner process is planning is left out, as ``enqueue`` leaves it."""
+    front = [n for n in names if n not in _S.plans and not _planner_holds(n)]
     if not front:
         return
     rest = [n for n in _S.queue if n not in front]

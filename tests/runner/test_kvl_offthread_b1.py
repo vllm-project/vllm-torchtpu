@@ -242,6 +242,24 @@ def test_landed_load_with_a_job_skips_the_inwait_queue(engaged):
     assert list(kvl_inwait._S.queue) == ["r42"]
 
 
+def test_prioritize_leaves_planner_held_loads_out_of_the_inwait_queue(engaged):
+    c, w, off = engaged
+    kvl_inwait.reserved(_plant(c, 81, 1))
+    w._pending_repacks["r81"] = (81, _tables(), _N)
+    w._pending_repacks["r82"] = (82, _tables(), _N)  # reserved before engage: no job
+    kvl_inwait.prioritize(["r81", "r82"])
+    assert list(kvl_inwait._S.queue) == ["r82"]
+
+
+def test_a_stale_reservation_is_refused_by_identity(engaged):
+    c, w, off = engaged
+    m = _plant(c, 91, 1)
+    kvl_inwait.reserved(m)
+    _wait(lambda: off.c["answered"] >= 1)
+    _plant(c, 91, 1)  # the same pages in a new reservation (released and re-reserved)
+    assert off.take((91, _tables(), _N)) is None and off.c["stale"] == 1
+
+
 def test_poll_defer_is_bounded_by_four_steps(engaged):
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
         TPURaidenConnectorWorker,

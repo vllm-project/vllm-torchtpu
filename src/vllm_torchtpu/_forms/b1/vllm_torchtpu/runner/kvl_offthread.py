@@ -20,11 +20,13 @@ every rank of a staged consumer:
   reads them into numpy arrays with ``readv`` (the copy runs outside the GIL).
 - **Validity key.** A plan keeps the page map object of the reservation it was
   made for. At the named step it is used only if that very object is still
-  ``reservations[uuid]`` and the load's ``skips`` entry, draft-zero end, tables
-  and token count equal the snapshot's. An admission restore puts back the
-  same objects (``_stage3_admission_snapshot`` copies the maps shallowly), so a
-  plan made before it stays valid; a released, cancelled, rolled-back or
-  re-reserved load holds another object or none, and its plan is dropped.
+  ``reservations[uuid]`` and the load's tables and token count equal the
+  snapshot's. ``reserve`` writes the ``skips`` and draft-zero entries together
+  with a new page map and ``release`` drops them together, so the object's
+  identity carries them too. An admission restore puts back the same objects
+  (``_stage3_admission_snapshot`` copies the maps shallowly), so a plan made
+  before it stays valid; a released, cancelled, rolled-back or re-reserved
+  load holds another object or none, and its plan is dropped.
 - **Hand-off.** ``repack_landed`` pops the plan and checks the key, then
   dispatches the device repack from it as before. A load without a valid plan
   plans inline; nothing waits for the child. The first ``VERIFY_FIRST`` plans
@@ -344,9 +346,7 @@ class Planner:
         staging = self.staging
         if not (
             staging.reservations.get(uuid) is job.pages
-            and staging.skips.get(uuid, (0, None)) == job.skips
             and num_tokens == job.num_tokens
-            and staging.draft_zero_end(uuid, num_tokens) == job.zero_end
             and tables == job.tables
         ):
             self.c["stale"] += 1
