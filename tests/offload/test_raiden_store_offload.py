@@ -1274,6 +1274,90 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertIn(7, meta.finished_store_job_ids)
         self.assertFalse(manager.is_job_launched(7))
 
+    def _record_order(self, manager, order):
+        """Patch the manager's flush and load entry points to log their order."""
+        drain, cancel, submit = (
+            manager.drain_jobs,
+            manager.on_store_job_cancelled,
+            manager.submit_load_job,
+        )
+
+        def _drain(job_ids):
+            order.append(("drain", frozenset(job_ids)))
+            return drain(job_ids)
+
+        def _cancel(keys):
+            order.append(("cancel", tuple(keys)))
+            return cancel(keys)
+
+        def _submit(job_id, *args, **kwargs):
+            order.append(("load", job_id))
+            return submit(job_id, *args, **kwargs)
+
+        return (
+            patch.object(manager, "drain_jobs", side_effect=_drain),
+            patch.object(manager, "on_store_job_cancelled", side_effect=_cancel),
+            patch.object(manager, "submit_load_job", side_effect=_submit),
+        )
+
+    def test_flush_drains_a_launched_store_before_loading_into_its_block(self):
+        # Block 5 is the source of launched store 7 and, reused in the next
+        # step, the destination of load 3. The store's device-to-host copy must
+        # finish before the load writes block 5.
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        self._ack(sched, [7], count=2)
+        self.assertTrue(manager.is_job_launched(7))
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+        store.complete_save(sub_hashes(_key(0)))
+
+        order: list[tuple] = []
+        p_drain, p_cancel, p_submit = self._record_order(manager, order)
+        with p_drain, p_cancel, p_submit:
+            meta = self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+        self.assertEqual(order, [("drain", frozenset({7})), ("load", 3)])
+        self.assertIn(7, meta.finished_store_job_ids)
+        self.assertFalse(manager.is_job_launched(7))
+        (load,) = store.calls_named("load")
+        self.assertEqual(load.args[1], [20, 21, 22, 23])
+
+    def test_flush_cancels_a_parked_store_before_loading_into_its_block(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+
+        order: list[tuple] = []
+        p_drain, p_cancel, p_submit = self._record_order(manager, order)
+        with p_drain, p_cancel, p_submit:
+            meta = self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+        self.assertEqual(order, [("cancel", (_key(0),)), ("load", 3)])
+        self.assertIn(7, meta.finished_store_job_ids)
+        self.assertEqual(store.calls_named("save"), [])
+
 
 class _FakeFinishedRequest:
     """Request stand-in for the finished-request store path."""
