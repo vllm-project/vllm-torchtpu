@@ -366,6 +366,7 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_PALLAS_SITES: str = "q_b_proj,self_attn.o_proj,mlp.gate_up_proj"
     TPU_SAMPLER_VERIFY_TRIM: bool = False
     TPU_SAMPLER_VERIFY_TRIM_ROWS: list[int] = []
+    TPU_SAMPLER_GATHER_CHUNK_ROWS: int = 0
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -2470,6 +2471,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # real slot's computation are unchanged. Empty (default): off.
     "TPU_SAMPLER_VERIFY_TRIM_ROWS": lambda: _positive_int_list(
         "TPU_SAMPLER_VERIFY_TRIM_ROWS"
+    ),
+    # Gather the verify target-logits rows in pieces of this many rows (0: one
+    # gather). 64 keeps a 128-row verify gather under the default scoped VMEM.
+    "TPU_SAMPLER_GATHER_CHUNK_ROWS": env_nonnegative_int(
+        "TPU_SAMPLER_GATHER_CHUNK_ROWS", 0
     ),
     # With TPU_SAMPLER_FUSED_CHAIN: the fused verify chain draws its three
     # uniforms (bonus_u, accept_u, recover_u) inside the compiled program

@@ -176,6 +176,21 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
+def _gather_rows(logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """index_select(logits, 0, indices), in TPU_SAMPLER_GATHER_CHUNK_ROWS-row
+    pieces when set (0 = one gather). A 128-row gather of vocab-sharded logits
+    asks XLA for 50.5M of scoped VMEM, which is why glm52 c32 needed the global
+    --xla_tpu_scoped_vmem_limit_kib; 64-row pieces fit the default limit.
+    Value-identical: each output row is one logits row either way."""
+    chunk = envs.TPU_SAMPLER_GATHER_CHUNK_ROWS
+    n = indices.shape[0]
+    if not chunk or n <= chunk:
+        return torch.index_select(logits, 0, indices)
+    return torch.cat(
+        [torch.index_select(logits, 0, indices[i : i + chunk]) for i in range(0, n, chunk)]
+    )
+
+
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
@@ -8041,7 +8056,7 @@ class TPUModelRunner(GPUModelRunner):
         bonus_token_ids = torch.argmax(
             torch.index_select(logits, 0, bonus_logits_indices), dim=-1
         )
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
+        target_logits = _gather_rows(logits, target_logits_indices)
         return bonus_token_ids, target_logits
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -8078,7 +8093,7 @@ class TPUModelRunner(GPUModelRunner):
         if verify_rows:
             target_logits_indices = target_logits_indices[:verify_rows]
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
+        target_logits = _gather_rows(logits, target_logits_indices)
         return bonus_logits, target_logits
 
     def _verify_trim_buckets(self, padded_logits_length: int) -> list[int]:
@@ -8242,7 +8257,7 @@ class TPUModelRunner(GPUModelRunner):
             accept_u = accept_u[:verify_rows]
             recover_u = recover_u[:verify_rows]
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
+        target_logits = _gather_rows(logits, target_logits_indices)
         bonus_token_ids = _sample_from_logits_impl(
             bonus_logits,
             req_temperatures,
