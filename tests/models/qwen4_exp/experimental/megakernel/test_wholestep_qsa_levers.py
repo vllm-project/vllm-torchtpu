@@ -270,3 +270,370 @@ def test_scan_bound_routes_to_the_bounded_thresholds(monkeypatch):
     assert len(calls) == 1
     with pytest.raises(AssertionError, match="radix-2"):
         _qsa_block(dict(SERVED, scan_bound=1, radix_bits=1))
+
+
+# ----------------------------------------------------------------- UAISSUE / UAUNPACK
+
+UA_T, UA_NH, UA_PT, UA_NP, UA_K = (
+    4,
+    4,
+    512,
+    12,
+    64,
+)  # rows, heads, page tokens, pages, K
+UA_PER_PAGE = UA_PT // 4
+UA_MAX_GROUPS = 4096
+UA_PPS = UA_MAX_GROUPS * 4 // 128
+UA_KU = UA_T * UA_K
+UA_SENTINEL = 0x5A  # ring bytes before the walk (a finite FP8 value)
+
+
+def _ua_owned(rng, D: int, rk: int, n: int, lo: int = 0, hi: int = UA_MAX_GROUPS):
+    import numpy as np
+
+    pool = np.arange(lo, hi, dtype=np.int64)
+    pool = pool[((pool // UA_PER_PAGE) % D) == rk]
+    return np.sort(rng.choice(pool, n, replace=False)).astype(np.int32)
+
+
+def _ua_requests(nreq: int, D: int, rk: int, seed: int, edges: tuple = ()):
+    """Per request: this rank's owned union ids (ascending) with T-bit row codes.
+    Edges: 'one' (last tile 1 live slot), 'full' (full last tile), 'idle' (empty),
+    'top' (an id in the slab's last column)."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    reqs = []
+    for q in range(nreq):
+        kind = edges[q] if q < len(edges) else ""
+        if kind == "idle":
+            ids = np.zeros(0, np.int32)
+        elif kind in ("one", "full"):
+            ids = _ua_owned(rng, D, rk, 64 * 2 + (kind == "one"))
+        elif kind == "top":
+            top = UA_MAX_GROUPS - UA_PER_PAGE * D + rk * UA_PER_PAGE + UA_PER_PAGE - 1
+            ids = np.unique(np.append(_ua_owned(rng, D, rk, 90), top)).astype(np.int32)
+        else:
+            ids = _ua_owned(rng, D, rk, int(rng.integers(1, UA_KU)))
+        reqs.append((ids, rng.integers(1, 1 << UA_T, len(ids)).astype(np.int32)))
+    n = np.array([len(i) for i, _ in reqs], np.int32)
+    uid = np.zeros((nreq, 1, UA_KU), np.int32)
+    ucd = np.zeros((nreq, 1, UA_KU), np.int32)
+    for q, (i, c) in enumerate(reqs):
+        uid[q, 0, : len(i)], ucd[q, 0, : len(c)] = i, c
+    mtab = rng.integers(0, UA_NP, (1, nreq, UA_PPS)).astype(np.int32)
+    pool = (rng.standard_normal((UA_NP, UA_PT, 1, 4, 256)) * 2.0).astype(np.float32)
+    q_ = (rng.standard_normal((nreq, UA_T, UA_NH, 256)) * 0.2).astype(np.float32)
+    g_ = rng.standard_normal((nreq, UA_T, UA_NH, 256)).astype(np.float32)
+    return dict(
+        n=n,
+        uid=uid,
+        ucd=ucd,
+        mtab=mtab,
+        pool=jnp.asarray(pool, jnp.float8_e4m3fn),
+        q=q_,
+        g=g_,
+    )
+
+
+def _ua_walk(d: dict, arm: str, D: int, *, unpack: bool = False, fill: bool = False):
+    """One rank's union attention over every request (`ua.attend_request` in a
+    request loop): arm 'base' = table lookup per copy, 'a' = UAISSUE level 1 (slab +
+    physical ids), 'ab' = level 2. Returns (attn, lse, ring bytes)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_attn as ua,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_issue as ui,
+    )
+
+    F8, F32, I32, slots = jnp.float8_e4m3fn, jnp.float32, jnp.int32, 3
+    nreq, T, KU = d["n"].shape[0], UA_T, UA_KU
+    W = ui.slab_width(UA_PPS, D)
+    cols = ui.slab_cols(UA_MAX_GROUPS, UA_PER_PAGE, D, UA_PPS)
+
+    def kernel(n_ref, mtab, pool, uid, ucd, qv, gv, o_ref, l_ref, r_ref, *scr):
+        ring, sems, row, tabw, slab, pv, msem = scr
+        if fill:
+            ring[...] = jax.lax.bitcast_convert_type(
+                jnp.full(ring.shape, UA_SENTINEL, jnp.uint8), F8
+            )
+        if arm == "base":
+            cp = pltpu.make_async_copy(mtab.at[0], tabw, msem.at[0])
+            cp.start()
+            cp.wait()
+        else:
+            cp = ui.slab_copy(mtab, 0, cols, slab, msem.at[0])
+            cp.start()
+            cp.wait()
+            ui.prep(
+                nreq=nreq,
+                union_ids=lambda q: uid.at[q],
+                n_union=lambda q: n_ref[q],
+                slab=slab,
+                cols=cols,
+                per_page=UA_PER_PAGE,
+                dcp=D,
+                pv=pv,
+            )
+
+        def req(q, carry):
+            n_u = n_ref[q]
+            src = uid.at[q] if arm == "base" else pv.at[pl.ds(q, 1)]
+            cp = pltpu.make_async_copy(
+                src, row.at[pl.ds(0, 1), pl.ds(0, KU)], msem.at[1]
+            )
+            cp.start()
+            cp.wait()
+            row[0, KU] = jnp.int32(0)
+            ok = [jnp.zeros((1, 8), jnp.bool_) for _ in range(T)]
+            res = ua.attend_request(
+                T=T,
+                nh=UA_NH,
+                pool=pool,
+                ring=ring,
+                sems=sems,
+                ids=row,
+                codes=ucd.at[q],
+                n_union=n_u,
+                table=tabw,
+                table_row=q,
+                qs=[qv[q, t] for t in range(T)],
+                gates=[gv[q, t] for t in range(T)],
+                has=[n_u > 0 for _ in range(T)],
+                off=0,
+                scale_k=0.375,
+                scale_v=2.5,
+                sm_scale=256**-0.5,
+                interpret=True,
+                recent=(
+                    jnp.zeros((8, 256), F32),
+                    jnp.zeros((8, 256), F32),
+                    ok,
+                    jnp.zeros((8, 1), jnp.bool_),
+                ),
+                phys=arm != "base",
+                dcp=D,
+                fast=arm == "ab",
+                unpack=unpack,
+            )
+            for t in range(T):
+                if D > 1:
+                    att, lse = res[t]
+                    o_ref[q, t] = att
+                    l_ref[q, t] = jnp.broadcast_to(lse, (UA_NH, 128))
+                else:
+                    o_ref[q, t] = res[t]
+            return carry
+
+        jax.lax.fori_loop(0, nreq, req, 0)
+        r_ref[...] = ring[...]
+
+    smem, vmem = pltpu.SMEM, pltpu.VMEM
+    f = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((nreq, T, UA_NH, 256), F32),
+            jax.ShapeDtypeStruct((nreq, T, UA_NH, 128), F32),
+            jax.ShapeDtypeStruct((slots, ua.TILE, 1, 4, 256), F8),
+        ),
+        in_specs=[
+            pl.BlockSpec(memory_space=smem),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ]
+        + [pl.BlockSpec(memory_space=vmem)] * 4,
+        out_specs=tuple(pl.BlockSpec(memory_space=vmem) for _ in range(3)),
+        scratch_shapes=[
+            vmem((slots, ua.TILE, 1, 4, 256), F8),
+            pltpu.SemaphoreType.DMA((slots,)),
+            smem((1, KU + 128), I32),
+            smem((nreq, UA_PPS), I32),
+            vmem((nreq, W), I32),
+            vmem((nreq, KU), I32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )
+    o, lse, ring = f(
+        jnp.asarray(d["n"]),
+        jnp.asarray(d["mtab"]),
+        d["pool"],
+        jnp.asarray(d["uid"]),
+        jnp.asarray(d["ucd"]),
+        jnp.asarray(d["q"]),
+        jnp.asarray(d["g"]),
+    )
+    ring_u8 = jax.lax.bitcast_convert_type(ring, jnp.uint8)
+    return np.asarray(o), np.asarray(lse), np.asarray(ring_u8)
+
+
+def _ua_same(run, base, tag: str) -> None:
+    import numpy as np
+
+    assert np.isfinite(base[0]).all() and np.isfinite(run[0]).all(), tag
+    np.testing.assert_array_equal(run[0], base[0], err_msg=f"{tag}: attention")
+    np.testing.assert_array_equal(run[1], base[1], err_msg=f"{tag}: lse")
+
+
+@pytest.mark.parametrize(
+    ("D", "rk", "edges"),
+    [(4, 1, ("one", "full", "top", "idle")), (2, 1, ("top",)), (1, 0, ("one",))],
+)
+def test_uaissue_unpack_walk_bit_identical(D, rk, edges):
+    d = _ua_requests(4, D, rk, seed=10 + D, edges=edges)
+    base = _ua_walk(d, "base", D)
+    for arm, unpack in (("a", False), ("ab", False), ("base", True), ("ab", True)):
+        _ua_same(_ua_walk(d, arm, D, unpack=unpack), base, f"D{D} {arm} {unpack}")
+
+
+def test_uaissue_last_tile_moves_no_padded_rows():
+    import numpy as np
+
+    d = _ua_requests(1, 4, 1, seed=7, edges=("one",))
+    assert int(d["n"][0]) == 64 * 2 + 1
+    got = {arm: _ua_walk(d, arm, 4, fill=True) for arm in ("base", "ab")}
+    pad = got["ab"][2][2, 4:]  # tile 2 -> ring slot 2: 1 live micro page of 4 rows
+    assert (pad == UA_SENTINEL).all(), "level 2 wrote a padded ring row"
+    assert (got["base"][2][2, 4:] != UA_SENTINEL).any(axis=(1, 2, 3)).all()
+    np.testing.assert_array_equal(got["ab"][0], got["base"][0])
+
+
+def test_unpack_reader_bytes_identical():
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.megakernel.core.modules.qsa_attn import block as qblock
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_unpack as uu,
+    )
+
+    TILE = uu.TILE
+    rng = np.random.default_rng(0)
+    codes = np.broadcast_to(np.arange(256, dtype=np.uint8), (TILE, 256))
+    ring = np.zeros((2, TILE, 1, 4, 256), np.uint8)
+    for s in range(2):  # every code (NaN included) in both lane halves of K and V
+        ring[s, :, 0, 0] = rng.permuted(codes, axis=1)
+        ring[s, :, 0, 1] = rng.permuted(codes, axis=1)
+        ring[s, :, 0, 2] = ring[s, :, 0, 0] ^ 0x55
+        ring[s, :, 0, 3] = ring[s, :, 0, 1] ^ 0xAA
+    readers = ((uu.unpack_kv, 0), (qblock._unpack_kv, 0))
+
+    def kernel(s_ref, r, *outs):
+        slot = r.at[s_ref[0]]
+        for i, (fn, off) in enumerate(readers):
+            k, v = fn(slot, off, True)
+            outs[2 * i][...] = jax.lax.bitcast_convert_type(k, jnp.uint8)
+            outs[2 * i + 1][...] = jax.lax.bitcast_convert_type(v, jnp.uint8)
+
+    S = jax.ShapeDtypeStruct((TILE, 256), jnp.uint8)
+    f = pl.pallas_call(
+        kernel,
+        out_shape=(S,) * 4,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ],
+        out_specs=tuple(pl.BlockSpec(memory_space=pltpu.VMEM) for _ in range(4)),
+        interpret=pltpu.InterpretParams(),
+    )
+    r8 = jax.lax.bitcast_convert_type(jnp.asarray(ring), jnp.float8_e4m3fn)
+    for s in range(2):
+        k1, v1, k0, v0 = (np.asarray(x) for x in f(jnp.asarray([s], jnp.int32), r8))
+        np.testing.assert_array_equal(k0, ring[s, :, 0, 0])
+        np.testing.assert_array_equal(v0, ring[s, :, 0, 1])
+        np.testing.assert_array_equal(k1, k0)
+        np.testing.assert_array_equal(v1, v0)
+    uu.check_offset(0)
+    for bad in (1, True, 0.0):
+        with pytest.raises(AssertionError):
+            uu.check_offset(bad)
+
+
+def test_uaissue_slab_bounds():
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        union_issue as ui,
+    )
+
+    assert ui.slab_cols(65536, 128, 4, 2048) == 128 and ui.slab_width(2048, 4) == 512
+    assert ui.slab_cols(65536, 128, 1, 2048) == 512
+    for mg, pp, dcp, pps in ((65536, 128, 4, 2048), (32768, 32, 2, 1024)):
+        cols, shift = (
+            ui.slab_cols(mg, pp, dcp, pps),
+            pp.bit_length() + dcp.bit_length() - 2,
+        )
+        assert ((mg - 1) >> shift) < cols <= min(pps, ui.slab_width(pps, dcp))
+    with pytest.raises(AssertionError):  # a table narrower than max_groups needs
+        ui.slab_cols(4096, 4, 4, 128)
+
+
+def test_uaissue_unpack_block_selection_and_scratch():
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_lean as ql,
+    )
+
+    base = {
+        k: v
+        for k, v in SERVED.items()
+        if k not in ("union_bounded", "union_lean", "slot_batch", "radix_bits")
+        and k not in ("union_qsplit", "table_prefetch", "qx_early", "select_owned")
+    }
+    qsa = dict(budget=64)
+    assert ql.lean_step_block(base, qsa) is None
+    blk = ql.lean_step_block(dict(base, union_issue=2), qsa)
+    assert type(blk) is ql.QSAFullStepGroupLeanBlock and blk.union_issue == 2
+    blk = ql.lean_step_block(dict(base, union_unpack=True), qsa)
+    assert blk.union_unpack and not blk.union_issue
+    for bad in (dict(base, union_issue=3), dict(base, union_issue=1, union_phys=True)):
+        with pytest.raises(AssertionError):
+            ql.lean_step_block(bad, qsa)
+    ex = ExecSpec(R=8, B=64, T=4, ctx=128, interpret=True, tiles=_TILES)
+    blk = ql.lean_step_block(dict(base, union_issue=1), qsa)
+    names = {s.name: s for s in blk.scratch(G4.inner(8, 4), ex, None)}
+    assert (
+        names["qx_slab"].spec.shape == (16, 64) and names["qx_pv"].spec.shape[0] == 16
+    )
+    served = _qsa_block(SERVED)
+    assert not served.union_issue and not served.union_unpack
+    full = _qsa_block(dict(SERVED, union_issue=2, union_unpack=True))
+    assert full.union_issue == 2 and full.union_unpack
+
+
+def test_uaissue_unpack_options_and_refusals(monkeypatch):
+    wsc = _wholestep_call(monkeypatch)
+    monkeypatch.setattr(wsc, "UNION_ATTN", True)
+    monkeypatch.setattr(wsc, "UNION_PHYS", False)
+    for e in ("VLLM_TPU_MK_UNION_BOUNDED", "VLLM_TPU_MK_UNION_LEAN"):
+        monkeypatch.setattr(envs, e, False)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_SLOT_BATCH", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_UNION_ISSUE", "0")
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_UNION_UNPACK", False)
+    assert wsc._d08s1_options() == {}
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_UNION_ISSUE", "2")
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_UNION_UNPACK", True)
+    assert wsc._d08s1_options() == {"union_issue": 2, "union_unpack": True}
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_SLOT_BATCH", True)
+    assert wsc._d08s1_options()["slot_batch"] is True
+    assert wsc._uaunpack_slots([(-1, 0), (0, 1)]) == [(-1, 0), (0, 1)]
+    with pytest.raises(ValueError, match="head pair 0"):
+        wsc._uaunpack_slots([(0, 0), (1, 1)])
+    monkeypatch.setattr(wsc, "UNION_PHYS", True)
+    with pytest.raises(ValueError, match="wholephys off"):
+        wsc.uaissue_level()
+    monkeypatch.setattr(wsc, "UNION_ATTN", False)
+    with pytest.raises(ValueError, match="wholeunion=1"):
+        wsc.uaunpack_on()
+    factors = envs.compile_key_factors()["mk_env"]
+    assert (
+        "VLLM_TPU_MK_UNION_ISSUE" in factors and "VLLM_TPU_MK_UNION_UNPACK" in factors
+    )

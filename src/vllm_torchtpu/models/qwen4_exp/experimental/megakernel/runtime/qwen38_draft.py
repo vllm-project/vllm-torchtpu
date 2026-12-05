@@ -99,7 +99,8 @@ def draft_spec(
     request slots are skipped (`skip_idle`: at one row per request a 16-row tile holds
     16 request slots)."""
     opts = indexed_options()
-    opts.pop("twin_split", None)  # the twin selection split is the target step's
+    for k in ("twin_split", "union_issue", "union_unpack"):  # target-step levers
+        opts.pop(k, None)
     dcp = draft_kv_dcp()
     opts.update(dcp=dcp, compressed_dcp=bool(opts.get("compressed_dcp")) and dcp > 1)
     # The draft builds its own per-page key table (`qsa_step_inputs` without manager

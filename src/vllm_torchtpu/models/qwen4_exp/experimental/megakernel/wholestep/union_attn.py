@@ -43,6 +43,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import MICRO, TILE, _unpack_kv
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
 
+from . import union_issue
 from .indexer import exclusive_prefix
 
 GROUPS_PER_TILE = TILE // MICRO  # one group = one micro-page of 4 tokens
@@ -214,6 +215,7 @@ def attend_request(
     # q38 L2-UAISSUE begin
     fast: bool = False,
     # q38 L2-UAISSUE end
+    unpack: bool = False,
 ) -> list[Any]:
     """Gated sparse attention of one request's `T` rows over their union: `T` `[nh,
     256]` F32.
@@ -242,6 +244,9 @@ def attend_request(
     scored per row (`[nh, 256]` queries, as `attend_row`); scaling follows `attend_row`
     without
     `fold`: K by `scale_k`, scores by `sm_scale`, V by `scale_v`, per tile.
+    `fast` (UAISSUE stage b, needs `phys`): `union_issue`'s copies and sized wait.
+    `unpack` (UAUNPACK): the tile body reads its slot with `union_unpack.unpack_kv`
+    (head pair 0, static `off` 0).
     """
     sc = sc or (lambda *_: contextlib.nullcontext())
     per_page = pool.shape[1] // MICRO
@@ -252,8 +257,26 @@ def attend_request(
     cshift = shift + dcp.bit_length() - 1
     length = n_union * MICRO
     ntiles = (length + TILE - 1) // TILE
+    read_kv = _unpack_kv
+    if unpack:
+        from .union_unpack import check_offset, unpack_kv
+
+        check_offset(off)
+        read_kv = unpack_kv
 
     def copies(t: Any, s: Any) -> list[Any]:
+        if fast:
+            assert phys, "union_issue stage (b) issues from physical micro-page ids"
+            return union_issue.fast_copies(
+                pool=pool,
+                ring=ring,
+                sems=sems,
+                ids=ids,
+                t=t,
+                s=s,
+                n_union=n_union,
+                interpret=interpret,
+            )
         out = []
         base = t * GROUPS_PER_TILE
         for j in range(GROUPS_PER_TILE):
@@ -276,6 +299,10 @@ def attend_request(
             cp.start()
 
     def wait(t: Any, s: Any) -> None:
+        if fast:
+            return union_issue.fast_wait(
+                ring=ring, sems=sems, t=t, s=s, n_union=n_union
+            )
         if interpret:
             for cp in copies(t, s):
                 cp.wait()
@@ -333,7 +360,7 @@ def attend_request(
                 jnp.dot(win, expand[1], preferred_element_type=F32),
             ).astype(I32)
             tok = t * TILE + jax.lax.broadcasted_iota(I32, (1, TILE), 1)
-            k8, v8 = _unpack_kv(ring.at[s], off, interpret)
+            k8, v8 = read_kv(ring.at[s], off, interpret)
             key = k8.astype(F32) * scale_k
             tok_col = t * TILE + jax.lax.broadcasted_iota(I32, (TILE, 1), 0)
             value = v8.astype(F32)

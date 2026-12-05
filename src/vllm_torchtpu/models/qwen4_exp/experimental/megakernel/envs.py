@@ -220,6 +220,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Active target-curve QSA whole-step lean/idx/write-all knobs (conc 4..64).
     "VLLM_TPU_MK_UNION_BOUNDED": env_bool("VLLM_TPU_MK_UNION_BOUNDED"),
     "VLLM_TPU_MK_UNION_LEAN": env_bool("VLLM_TPU_MK_UNION_LEAN"),
+    # Whole-step union attention (lean class): UNION_ISSUE 1 = physical micro-page
+    # ids from a per-layer table slab, 2 = + the cheap tile issue (`union_issue.py`);
+    # UNION_UNPACK = strided ring reads of head pair 0 (`union_unpack.py`). Exact.
+    "VLLM_TPU_MK_UNION_ISSUE": env_with_choices(
+        "VLLM_TPU_MK_UNION_ISSUE", "0", ["0", "1", "2"]
+    ),
+    "VLLM_TPU_MK_UNION_UNPACK": env_bool("VLLM_TPU_MK_UNION_UNPACK"),
     # Whole-step QSA with union_attn=True: skip dead per-row compact_row,
     # qi_id/qi_ids scratch, and shrink sharded selection exchange width 5x.
     "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT": env_bool(
