@@ -182,7 +182,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_ALLOW_FALLBACK": env_bool("VLLM_TPU_MK_ALLOW_FALLBACK"),
     # Whole-step GDN checkpoint scatter: 16 staging slots / 12 loads in flight from 64
     # checkpoints (the default deep ring starts at 144). Same pool bytes.
-    "VLLM_TPU_MK_SCATTER_DEEP": env_bool("VLLM_TPU_MK_SCATTER_DEEP"),
+    # hc-one-1204: default on (GDN checkpoint scatter, deep ring from 64 ckpts).
+    "VLLM_TPU_MK_SCATTER_DEEP": env_bool("VLLM_TPU_MK_SCATTER_DEEP", default=True),
     # Whole-step megakernel with VLLM_TPU_STAGED_WALK_STACKED: the GDN layers' metadata
     # go
     # to the call as the walk's two stacks + a row index + the shared read offsets /

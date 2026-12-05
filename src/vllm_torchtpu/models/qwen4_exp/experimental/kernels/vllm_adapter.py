@@ -36,6 +36,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
     hc_decode_mix_wide_auto,
+    wide_applies,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
     logger as _hck_logger,
@@ -325,6 +326,50 @@ def _log_w1_sched(tag: str) -> None:
     _hck_logger.info(msg + _hck_rank_fields())
 
 
+def hc_decode_mix_by_rows(
+    x,
+    weight,
+    down,
+    up,
+    inject_weight=None,
+    *,
+    branches: int,
+    hidden: int,
+    eps: float,
+    block=None,
+    prev_injection=None,
+    max_tile=0,
+    interpret=False,
+):
+    """VLLM_TPU_HC_DECODE_AUTO: the decode HC mix kernel chosen per bucket on its
+    concrete row count. Rows where ``wide_applies`` (160..511) run hc_decode_wide
+    mode 1 with the INJ-MXU fold and schedule v2 (TPU_QWEN4_HC_DECODE_WIDE=1
+    INJECT_FOLD=1 W1_SCHED=1, the c192 served form); other rows run the cmp
+    kernel where ``cmp_applies``, else the served ``hc_decode_mix``. Same
+    arguments and returns as either kernel."""
+    kw = dict(
+        branches=branches,
+        hidden=hidden,
+        eps=eps,
+        block=block,
+        prev_injection=prev_injection,
+        max_tile=max_tile,
+        interpret=interpret,
+    )
+    if wide_applies(x.shape[0]):
+        return hc_decode_mix_wide_auto(
+            x, weight, down, up, inject_weight, mode=1, fold=True, sched=True, **kw
+        )
+    return hc_decode_mix_auto(x, weight, down, up, inject_weight, **kw)
+
+
+def _fp4_cmp_rows(rows: int, auto: bool) -> bool:
+    """Whether an FP4-armed decode HC op runs the FP4 cmp kernel on ``rows``:
+    where ``cmp_applies``, except (VLLM_TPU_HC_DECODE_AUTO) where the BF16 wide
+    kernel applies, which is faster there."""
+    return cmp_applies(rows) and not (auto and wide_applies(rows))
+
+
 def _decode_mix_choice(
     *,
     cmp: bool = False,
@@ -332,8 +377,12 @@ def _decode_mix_choice(
     inject_fold: bool = False,
     w1_sched: bool = False,
     wide_min_rows: int = 0,
+    auto: bool = False,
 ):
     """Select the fused decode HC mix kernel and its op-name tag."""
+    if auto:
+        _log_w1_sched("_auto")
+        return hc_decode_mix_by_rows, "_auto"
     if inject_fold and wide != 1:
         raise ValueError(
             "TPU_QWEN4_HC_DECODE_INJECT_FOLD needs TPU_QWEN4_HC_DECODE_WIDE=1 "
@@ -397,6 +446,7 @@ def build_decode_mix_op(
     up_t: bool = False,
     wide_min_rows: int = 0,
     fp4: bool = False,
+    auto: bool = False,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
 
@@ -416,8 +466,9 @@ def build_decode_mix_op(
         inject_fold=inject_fold,
         w1_sched=w1_sched,
         wide_min_rows=wide_min_rows,
+        auto=auto,
     )
-    if cmp or wide:
+    if cmp or wide or auto:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
@@ -469,7 +520,7 @@ def build_decode_mix_op(
                 up4: jax.Array,
                 up_s: jax.Array,
             ) -> tuple[jax.Array, jax.Array]:
-                if cmp_applies(x.shape[0]):
+                if _fp4_cmp_rows(x.shape[0], auto):
                     return hc_decode_mix_auto(
                         x, weight, down4, up4, inject_weight,
                         down_s=down_s, up_s=up_s, **w4,
@@ -488,7 +539,7 @@ def build_decode_mix_op(
                 up4: jax.Array,
                 up_s: jax.Array,
             ) -> jax.Array:
-                if cmp_applies(x.shape[0]):
+                if _fp4_cmp_rows(x.shape[0], auto):
                     return hc_decode_mix_auto(
                         x, weight, down4, up4, down_s=down_s, up_s=up_s, **w4
                     )[0]
@@ -552,6 +603,7 @@ def build_decode_combine_mix_op(
     up_t: bool = False,
     wide_min_rows: int = 0,
     fp4: bool = False,
+    auto: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
 
@@ -567,8 +619,9 @@ def build_decode_combine_mix_op(
         inject_fold=inject_fold,
         w1_sched=w1_sched,
         wide_min_rows=wide_min_rows,
+        auto=auto,
     )
-    if cmp or wide:
+    if cmp or wide or auto:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
@@ -657,7 +710,7 @@ def build_decode_combine_mix_op(
                 up4: jax.Array,
                 up_s: jax.Array,
             ) -> tuple[jax.Array, jax.Array, jax.Array]:
-                if cmp_applies(residual.shape[0]):
+                if _fp4_cmp_rows(residual.shape[0], auto):
                     return hc_decode_mix_auto(
                         residual, weight, down4, up4, inject_weight,
                         block=block, prev_injection=prev_injection,
@@ -681,7 +734,7 @@ def build_decode_combine_mix_op(
                 up4: jax.Array,
                 up_s: jax.Array,
             ) -> tuple[jax.Array, jax.Array]:
-                if cmp_applies(residual.shape[0]):
+                if _fp4_cmp_rows(residual.shape[0], auto):
                     mixed, _, combined = hc_decode_mix_auto(
                         residual, weight, down4, up4,
                         block=block, prev_injection=prev_injection,

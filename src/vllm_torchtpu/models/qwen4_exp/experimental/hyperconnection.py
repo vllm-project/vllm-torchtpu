@@ -421,7 +421,16 @@ class GatedResidual(common_hc.GatedResidual):
         inject_fold = bool(envs.TPU_QWEN4_HC_DECODE_INJECT_FOLD)
         w1_sched = envs.TPU_QWEN4_HC_DECODE_W1_SCHED == "1"
         up_t = bool(envs.TPU_QWEN4_HC_DECODE_UP_T)
+        if envs.VLLM_TPU_HC_DECODE_AUTO:
+            # hc-one-1204: the kernel is chosen per bucket on its row count
+            # (vllm_adapter.hc_decode_mix_by_rows); the served kernel switches
+            # do not apply.
+            cmp, wide, wide_min_rows, inject_fold, w1_sched, up_t = (
+                False, 0, 0, False, False, False,
+            )
         extra_kw: dict = {}
+        if envs.VLLM_TPU_HC_DECODE_AUTO:
+            extra_kw["auto"] = True
         if up_transposed:
             extra_kw["up_transposed"] = True
         if up_t:
