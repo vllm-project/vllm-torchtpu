@@ -294,7 +294,8 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         w13_weight = layer.w13_weight.data
         w2_weight = layer.w2_weight.data
 
-        w13_interleave = activation_str == "swigluoai"
+        is_act_and_mul = self.moe.is_act_and_mul
+        w13_interleave = is_act_and_mul and activation_str == "swigluoai"
         if w13_interleave:
             w1_weight = w13_weight[:, ::2, :]
             w3_weight = w13_weight[:, 1::2, :]
@@ -303,17 +304,31 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         w13_weight = w13_weight.transpose(1, 2).contiguous()
         w2_weight = w2_weight.transpose(1, 2).contiguous()
 
-        # Pad each w13 half (gate, up) to a multiple of 128 so the fused GMM
-        # kernel's sub-view of the up half lands on a tile boundary.
-        half = w13_weight.shape[-1] // 2
-        aligned_half = (half + 127) // 128 * 128
-        if aligned_half != half:
-            pad = w13_weight.new_zeros((*w13_weight.shape[:-1], aligned_half - half))
-            w13_weight = torch.cat(
-                [w13_weight[..., :half], pad, w13_weight[..., half:], pad], dim=-1
-            ).contiguous()
+        # Pad the intermediate dimension to a multiple of 128 so GMM tiles
+        # stay lane-aligned. Gated MoE (is_act_and_mul=True) concatenates gate
+        # and up halves along the last dim, so each half is padded separately;
+        # non-gated MoE has a single up projection padded at the end.
+        inter_size = (
+            w13_weight.shape[-1] // 2 if is_act_and_mul else w13_weight.shape[-1]
+        )
+        aligned_inter = (inter_size + 127) // 128 * 128
+        pad_size = aligned_inter - inter_size
+        if pad_size:
+            pad = w13_weight.new_zeros((*w13_weight.shape[:-1], pad_size))
+            if is_act_and_mul:
+                w13_weight = torch.cat(
+                    [
+                        w13_weight[..., :inter_size],
+                        pad,
+                        w13_weight[..., inter_size:],
+                        pad,
+                    ],
+                    dim=-1,
+                ).contiguous()
+            else:
+                w13_weight = torch.cat([w13_weight, pad], dim=-1).contiguous()
             pad2 = w2_weight.new_zeros(
-                (w2_weight.shape[0], aligned_half - half, w2_weight.shape[2])
+                (w2_weight.shape[0], pad_size, w2_weight.shape[2])
             )
             w2_weight = torch.cat([w2_weight, pad2], dim=1).contiguous()
 
@@ -330,11 +345,20 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 w3_bias = w13_bias[:, 1::2]
                 w13_bias = torch.cat([w1_bias, w3_bias], dim=1)
 
-            if aligned_half != half:
-                bpad = w13_bias.new_zeros((*w13_bias.shape[:-1], aligned_half - half))
-                w13_bias = torch.cat(
-                    [w13_bias[..., :half], bpad, w13_bias[..., half:], bpad], dim=-1
-                ).contiguous()
+            if pad_size:
+                bpad = w13_bias.new_zeros((*w13_bias.shape[:-1], pad_size))
+                if is_act_and_mul:
+                    w13_bias = torch.cat(
+                        [
+                            w13_bias[..., :inter_size],
+                            bpad,
+                            w13_bias[..., inter_size:],
+                            bpad,
+                        ],
+                        dim=-1,
+                    ).contiguous()
+                else:
+                    w13_bias = torch.cat([w13_bias, bpad], dim=-1).contiguous()
 
             layer.w13_bias = torch.nn.Parameter(
                 w13_bias.unsqueeze(1).to(torch.float32),

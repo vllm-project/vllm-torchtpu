@@ -97,15 +97,39 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
+def _relu2_no_mul(acc: jax.Array) -> jax.Array:
+    relu = jax.nn.relu(acc)
+    return relu * relu
+
+
+_NON_GATED_FUSE_ACTS: dict[str, Callable[[jax.Array], jax.Array]] = {
+    "relu2_no_mul": _relu2_no_mul,
+}
+
+
+def get_fuse_act_factor(fuse_act: str | None) -> int:
+    """Returns 2 for gated (act-and-mul) fused activations, 1 otherwise."""
+    if fuse_act is None or fuse_act in _NON_GATED_FUSE_ACTS:
+        return 1
+    if fuse_act.endswith("_no_mul"):
+        supported = ", ".join(sorted(_NON_GATED_FUSE_ACTS))
+        raise NotImplementedError(
+            f"Unsupported non-gated activation function: {fuse_act!r} "
+            f"(supported: {supported})"
+        )
+    return 2
+
+
 def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     """Applies a fused activation function to the accumulator.
 
-    This function is used when an activation function is fused with the matrix
-    multiplication. The input accumulator `acc` is expected to contain
-    concatenated results for both the 'gate' and 'up' projections.
+    For gated activations (``get_fuse_act_factor(fuse_act) == 2``), `acc`
+    contains lane-interleaved results for both the 'gate' and 'up' projections
+    with last dimension ``2 * tile_n``. For non-gated activations (e.g.
+    ``relu2_no_mul``), `acc` has last dimension ``tile_n``.
 
     Args:
-        acc: The accumulator array, with the last dimension being 2 * tile_n.
+        acc: The accumulator array.
         fuse_act: The name of the activation function to apply.
 
     Returns:
@@ -117,6 +141,10 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
 
     if fuse_act is None:
         return acc
+
+    non_gated_fn = _NON_GATED_FUSE_ACTS.get(fuse_act)
+    if non_gated_fn is not None:
+        return non_gated_fn(acc)
 
     acc_gate, acc_up = deinterleave_lane(acc)
     match fuse_act:
@@ -341,11 +369,12 @@ class GmmConfigs:
         return pl.cdiv(self.tiles.tile_k, self.rhs_cfgs.quant_block_size)
 
     @property
+    def fuse_act_factor(self) -> int:
+        return get_fuse_act_factor(self.fuse_act)
+
+    @property
     def out_size_n(self) -> int:
-        if self.fuse_act is None:
-            return self.dims.size_n
-        else:
-            return self.dims.size_n // 2
+        return self.dims.size_n // self.fuse_act_factor
 
 
 TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
@@ -961,7 +990,7 @@ def kernel_main(
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
-    if cfgs.fuse_act is not None:
+    if cfgs.fuse_act_factor == 2:
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
@@ -1021,10 +1050,9 @@ def calculate_tiling(
     tile_n_limit = min(tile_n_limit, dims.size_n)
 
     size_n_per_rhs = dims.size_n
-    fuse_act_factor = 1
-    if fuse_act is not None:
-        # When computing activation function, rhs is concatenated along dim n.
-        fuse_act_factor = 2
+    fuse_act_factor = get_fuse_act_factor(fuse_act)
+    if fuse_act_factor > 1:
+        # For gated activations, rhs is concatenated along dim n.
         size_n_per_rhs //= fuse_act_factor
         tile_n_limit //= fuse_act_factor
 
@@ -1052,8 +1080,8 @@ def calculate_tiling(
             lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
         # 2. RHS tile (triple-buffered, includes scale and bias if present)
-        # If fuse_act is enabled, we have both gate and up weights,
-        # so RHS memory is doubled.
+        # For gated activations (fuse_act_factor == 2), we have both gate and
+        # up weights, so RHS memory is doubled.
         rhs_weight_vmem = tk * tn * rhs_bits // 8
         rhs_scale_vmem = 0
         if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
@@ -1182,12 +1210,12 @@ def validate_inputs(
     assert group_offset.shape == (1,)
 
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
-    if fuse_act is not None:
+    if get_fuse_act_factor(fuse_act) == 2:
         num_lanes = pltpu.get_tpu_info().num_lanes
         if size_n % (2 * num_lanes) != 0:
             raise ValueError(
-                f"{size_n=} should be divisible by 2 * num_lanes when fuse_act is "
-                "enabled since we need to split n dimension for gate and up."
+                f"{size_n=} should be divisible by 2 * num_lanes for gated "
+                f"{fuse_act=} since we need to split n dimension for gate and up."
             )
 
     return Dimensions(
@@ -1525,7 +1553,7 @@ def gmm_v2(
 
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
-    acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
+    acc_cols = cfgs.fuse_act_factor * tiles.tile_n
     scratch_shapes = [
         # partial_out_ref
         pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
