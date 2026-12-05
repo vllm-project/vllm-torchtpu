@@ -1557,10 +1557,14 @@ class CounterRows:
 # zeroed a live row, copied into the step's flags output after the digest
 # rows, and cleared only by clear_own_flags. Word QUAR_MASK holds a bit for
 # each of the rank's rows that was zeroed (bit i: the rank's i-th row of the
-# bucket, in slot order), word QUAR_LAYER the run layer (0 to 77) of the
-# first raise and word QUAR_POINT its norm point (QUAR_POINTS: 0 the
+# bucket, in slot order), word QUAR_LAYER the run position (0 to 77) of the
+# layer whose sublayer input the first raise normed (an N1 raise is recorded
+# by the previous layer's combine sum as its run layer + 1, an N2 raise by
+# the layer's own) and word QUAR_POINT its norm point (QUAR_POINTS: 0 the
 # attention input N1, 1 the MoE input N2); a later raise ORs its mask in and
-# keeps both.
+# keeps both. Only live rows raise: the kernel masks the bits by the step
+# table "sum_live" (word 0, the step's live rows), which `mk_program.fill`
+# lays.
 QUAR_MASK, QUAR_LAYER, QUAR_POINT = 0, 1, 2
 QUAR_WORDS = 3
 QUAR_POINTS = ("N1", "N2")

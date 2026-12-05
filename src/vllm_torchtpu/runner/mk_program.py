@@ -597,6 +597,15 @@ def fill(
         words = [torch.zeros((), dtype=i32, device=dev)] * 8
         words[spec["gscal_nreq"]] = n_live.reshape(())
         out[name] = pad(name, torch.stack(words).to(i32))
+    # The row quarantine's live rows (word 0): the step's live row count over
+    # every rank, the same on each, by which the kernel masks its flag bits
+    # (bit i of a rank's row counts only while shard_row0 + i < it). The
+    # build names the table only when it lays the quarantine.
+    if spec.get("sum_live"):
+        name = spec["sum_live"]
+        words = [torch.zeros((), dtype=i32, device=dev)] * 8
+        words[0] = tables["live"][0:1].to(i32).reshape(())
+        out[name] = pad(name, torch.stack(words).to(i32))
 
     # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.
     pos = torch.clamp(tables["row_pos"], max=cap - 1).long()

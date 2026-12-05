@@ -605,3 +605,42 @@ def test_exporting_connector_names_a_producer_or_an_offloading_tier():
     assert mk_engine.exporting_connector(multi) == (
         "TPURaidenOffloadingConnector (kv_both) under TPUMultiConnector"
     )
+
+
+def _fill_with_sum_live(sum_live, seq, qsl):
+    from vllm_torchtpu.runner import mk_program as MP
+
+    world, il, t, page, cap = 4, 4, 4, 256, 4096
+    slots = {"S_RANK": 0, "S_WORLD": 1, "S_NREQ": 2, "S_NITILES": 3, "S_ROWS": 4}
+    rows = 4 * len(seq)
+    bt = np.arange(len(seq) * (cap // page), dtype=np.int32).reshape(len(seq), -1)
+    g = MT.TableGeometry.for_cap(
+        ctx_cap=cap, num_pages=int(bt.max()) + 2, page=page, dcp=world,
+        interleave=il, member=0,
+    )  # fmt: skip
+    tb = MT.fill_tables(
+        torch.tensor(seq, dtype=torch.int32), torch.tensor(qsl, dtype=torch.int32),
+        torch.from_numpy(bt), rows, g,
+    )  # fmt: skip
+    spec = {"slots": slots, "req_words": 8, "share_row0": 0, "T": t,
+            "world": world, "il": il, "member": 0, "ctx_cap": cap, "nl": [],
+            "gscal": [], "trig": [], "grid_pt": 128, "dsa": {},
+            "sum_live": sum_live}  # fmt: skip
+    lens = {"sum_live": 8} if sum_live else {}
+    cs = torch.zeros((cap, 64), dtype=torch.bfloat16)
+    return tb, MP.fill(spec, tb, lens, cs)
+
+
+def test_fill_lays_sum_live_as_the_steps_live_rows():
+    seq = [100, 200, 300]
+    qsl = [0, 4, 8, 12]
+    tb, out = _fill_with_sum_live("sum_live", seq, qsl)
+    got = out["sum_live"].tolist()
+    assert got[0] == int(tb["live"][0]) == 4 * len(seq), got
+    assert got[1:] == [0] * 7, got
+    assert out["sum_live"].dtype == torch.int32
+
+
+def test_fill_lays_no_sum_live_without_the_quarantine():
+    _, out = _fill_with_sum_live(None, [100, 200], [0, 4, 8])
+    assert "sum_live" not in out
