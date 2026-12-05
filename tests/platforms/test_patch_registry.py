@@ -285,6 +285,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_defer_fin",
         "patch_fanin_late",
         "patch_admit_off",
+        "patch_spin_until_readable",
         "patch_kv_decode_fast_path",
         "patch_block_pool_victims",
         "patch_arrival_touch",
