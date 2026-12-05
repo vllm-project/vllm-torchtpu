@@ -363,6 +363,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
+    VLLM_TPU_PLAN_FEATURES_CACHE: bool = False
 
 
 def env_with_choices(
@@ -2203,6 +2204,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on any difference (0 = off).
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK": env_nonnegative_int(
         "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK", 0
+    ),
+    # Serve the Qwen3.8-Flash model plan's features from a cache keyed on the
+    # bound plan and the raw REFERENCE_ENV values instead of re-parsing the
+    # environment on every plan.value() call (read by
+    # models/qwen4_exp/experimental/plan.py at import).
+    "VLLM_TPU_PLAN_FEATURES_CACHE": env_bool(
+        "VLLM_TPU_PLAN_FEATURES_CACHE", default=False
     ),
 }
 

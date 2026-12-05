@@ -307,6 +307,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_STAGE_TIMING_OFF",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
+    "VLLM_TPU_PLAN_FEATURES_CACHE",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

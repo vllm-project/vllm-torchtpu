@@ -299,9 +299,61 @@ def features(
     return out
 
 
+# VLLM_TPU_PLAN_FEATURES_CACHE (q38 RBPAR, default off): `value` serves the
+# bound plan's features from a cache instead of rebuilding them (one
+# os.environ parse per REFERENCE_ENV name) on every call. The cache is keyed
+# on the bound plan and config-override objects (`bind` / `unbind` replace
+# them) and on the raw REFERENCE_ENV values, so a re-bind or any change of a
+# REFERENCE_ENV variable rebuilds it. `features` itself is unchanged.
+_FEATURES_CACHE_ON = [
+    os.environ.get("VLLM_TPU_PLAN_FEATURES_CACHE", "").strip().lower()  # experimental-env-read: q38 plan cache switch
+    in _TRUE_STRINGS
+]
+_ENV_DATA = getattr(os.environ, "_data", None)  # experimental-env-read: cache key
+_ENCODE_KEY = getattr(os.environ, "encodekey", None)  # experimental-env-read: cache key
+_REFERENCE_ENV_KEYS = (
+    tuple(_ENCODE_KEY(name) for name in REFERENCE_ENV)
+    if isinstance(_ENV_DATA, dict) and _ENCODE_KEY is not None
+    else None
+)
+# [bound plan, config overrides, env fingerprint, features]
+_features_cache: list[Any] = [None, None, None, None]
+
+
+def _reference_env_fingerprint() -> tuple[Any, ...]:
+    """The raw REFERENCE_ENV values (os.environ's backing dict when present:
+    the same values `_parse_reference_env` reads, without the decode)."""
+    if _REFERENCE_ENV_KEYS is not None:
+        return tuple(map(_ENV_DATA.get, _REFERENCE_ENV_KEYS))
+    return tuple(
+        os.environ.get(name)  # experimental-env-read: cache key
+        for name in REFERENCE_ENV
+    )
+
+
+def _cached_features() -> dict[str, Any]:
+    """`features()`, rebuilt only when its inputs changed (see above)."""
+    cache = _features_cache
+    fingerprint = _reference_env_fingerprint()
+    if (
+        cache[3] is None
+        or cache[0] is not _bound
+        or cache[1] is not _bound_config_overrides
+        or cache[2] != fingerprint
+    ):
+        feats = features()
+        cache[0], cache[1], cache[2], cache[3] = (
+            _bound,
+            _bound_config_overrides,
+            fingerprint,
+            feats,
+        )
+    return cache[3]
+
+
 def value(name: str) -> Any:
     """One feature of the bound plan (see `variants`)."""
-    feats = features()
+    feats = _cached_features() if _FEATURES_CACHE_ON[0] else features()
     if name not in feats:
         raise KeyError(f"no Qwen3.8-Flash plan feature {name!r}")
     return feats[name]
