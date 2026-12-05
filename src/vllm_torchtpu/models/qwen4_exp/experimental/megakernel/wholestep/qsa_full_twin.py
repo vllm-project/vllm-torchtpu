@@ -53,6 +53,7 @@ from .qsa_full import POOL
 from .qsa_full_b import IDX_N, IDX_W, NVIS
 from .qsa_full_c import CTXQ, IR_NEW, KR_NEW
 from .qsa_full_idx import QSAFullStepGroupIdxBlock, _QxEarlyMixin
+from .qsa_full_l47f import SINK_IDS, SINK_KEY, _L47SinkMixin
 
 TWIN_KEY = "twin_split"
 TWIN_RANKS = 8  # the served TP: 4 twin pairs, one request slot each at 16 rows
@@ -550,25 +551,95 @@ class QSAFullStepGroupTwinBlock(QSAFullStepGroupIdxBlock):
                 c.wait()
 
 
+class _TwinSinkMixin:
+    """Layer-47 sink export under ``twin_split``: each twin exports its own T / 2 rows
+    of the pair's request at local rows ``[i * T // 2, (i + 1) * T // 2)``, so the
+    host's rank-major all-gather lays the rows out in request order."""
+
+    def sink_rows(self: Any, ex: ExecSpec) -> int:
+        if not self._twin_on(ex):
+            return super().sink_rows(ex)  # type: ignore[misc]
+        return self._shard_rows(ex)[0] * ex.T // 2
+
+    def _sink_export(self: Any, ctx: Any, q: Any, npr: int) -> None:
+        if not self._twin_on(ctx.ex):
+            return super()._sink_export(ctx, q, npr)  # type: ignore[misc]
+        from .qsa_full_lean import _union_pass, _union_prologue
+
+        ex, scr = ctx.ex, ctx.scr
+        T, K, S = ex.T, self.budget, self.max_groups // 128
+        h = T // 2
+        W = min(K, ua.UNION_CHUNK)
+        assert K % W == 0, (K, W)
+        consts = ua.union_consts(S, K)
+        lid = jax.lax.broadcasted_iota(I32, (S, 128), 0) * 128 + (
+            jax.lax.broadcasted_iota(I32, (S, 128), 1)
+        )
+        i = q - self._run(ctx) * npr
+        par = jax.lax.rem(ctx.me, 2)
+
+        @pl.when(ctx._l47_last)
+        def _():
+            for j in range(h):
+                t = par * h + j
+                r = q * T + t
+                nvr = scr["qi_nv"][r][:, :1]
+                b = jnp.where(
+                    lid < nvr, pltpu.bitcast(scr["qi_s"][t].reshape(S, 128), I32), -1
+                )
+                th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+                ov = nvr > K
+                sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (~ov & (b >= 0))
+                pro = _union_prologue(sel.astype(I32), consts)
+                for j0 in range(0, K, W):
+                    ids, _ = _union_pass(pro, consts, j0)
+                    scr["qs_row"][0, :, pl.ds(j0, W)] = ids
+                c = pltpu.make_async_copy(
+                    scr["qs_row"],
+                    ctx.O[SINK_IDS].at[pl.ds(i * h + j, 1)],
+                    scr["qs_sem"].at[0],
+                )
+                c.start()
+                c.wait()
+
+
 class QSAFullStepGroupTwinQxBlock(_QxEarlyMixin, QSAFullStepGroupTwinBlock):
     """... with X-DCP-QX-EARLY."""
 
 
-TWIN_CLASSES = {
-    False: QSAFullStepGroupTwinBlock,
-    True: QSAFullStepGroupTwinQxBlock,
+class QSAFullStepGroupL47FTwinBlock(
+    _TwinSinkMixin, _L47SinkMixin, QSAFullStepGroupTwinBlock
+):
+    """... with the layer-47 sink export."""
+
+
+class QSAFullStepGroupL47FTwinQxBlock(
+    _TwinSinkMixin, _L47SinkMixin, QSAFullStepGroupTwinQxBlock
+):
+    """... with X-DCP-QX-EARLY and the layer-47 sink export."""
+
+
+TWIN_CLASSES: dict[tuple[bool, bool], type] = {
+    (False, False): QSAFullStepGroupTwinBlock,
+    (True, False): QSAFullStepGroupTwinQxBlock,
+    (False, True): QSAFullStepGroupL47FTwinBlock,
+    (True, True): QSAFullStepGroupL47FTwinQxBlock,
 }
 
 
 def twin_step_block(indexed: dict, qsa: dict | None) -> Any:
-    """None unless `twin_split` is in the indexed options; else the twin class (with
-    X-DCP-QX-EARLY when `qx_early` is present), `select_owned` taken out and engaged
-    on the block as `qsa_full_idx.lean_step_block` does. Refuses every configuration
-    it is not built for."""
+    """None unless ``twin_split`` is in the indexed options; else the twin class for
+    ``(qx_early, l47_sink)``, with ``select_owned`` taken out and engaged on the block.
+    Refuses every configuration it is not built for."""
     if not indexed.get(TWIN_KEY):
         return None
     owned = int(indexed.get("select_owned", 0) or 0)
-    rest = {k: v for k, v in indexed.items() if k not in (TWIN_KEY, "select_owned")}
+    sink = bool(indexed.get(SINK_KEY))
+    rest = {
+        k: v
+        for k, v in indexed.items()
+        if k not in (TWIN_KEY, "select_owned", SINK_KEY)
+    }
     problems = []
     if int(rest.get("dcp", 1) or 1) != 4:
         problems.append("main-KV DCP 4")
@@ -593,14 +664,17 @@ def twin_step_block(indexed: dict, qsa: dict | None) -> Any:
             "q38 HXIDX VLLM_TPU_MK_IDX_TWIN=1 needs: " + ", ".join(problems)
         )
     qx = "qx_early" in rest
-    cls = TWIN_CLASSES[qx]
-    blk = cls(**rest, **(qsa or {}), twin_split=1)
+    cls = TWIN_CLASSES[(qx, sink)]
+    kw = dict(rest, **(qsa or {}), twin_split=1)
+    if sink:
+        kw["l47_sink"] = True
+    blk = cls(**kw)
     blk.engage_select_owned(owned)
-    rec = (cls.__name__, qx, owned)
+    rec = (cls.__name__, qx, sink, owned)
     if rec not in _LOGGED:
         _LOGGED.add(rec)
         _log.info(
-            "q38 HXIDX twin selection split: block %s qx_early=%s l47_sink=False "
+            "q38 HXIDX twin selection split: block %s qx_early=%s l47_sink=%s "
             "select_owned=%d (<= R / 2 request slots; inert above)",
             *rec,
         )
