@@ -58,6 +58,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     slab_scatter,
     slab_tables_on_tensorcore,
     smem_budget,
+    step_tile_rows,
+    taller_tile_applies,
     token_gather_sort_fits,
     token_gather_window_rows,
     weight_form,
@@ -604,7 +606,7 @@ def fused_ep_moe_v2(
     topk,
     renormalize,
     mesh,
-    capacity,
+    capacity=None,
     block=None,
     ragged_stride=None,
     weight_format=WeightFormat.FP8,
@@ -713,6 +715,12 @@ def fused_ep_moe_v2(
     which is what the reference hash router does. Everything downstream of
     selection -- renormalization, the routed scale, the empty-row mask,
     dispatch, the matmuls and the combine -- is the top-k path unchanged.
+
+    capacity is the tile height, the rows of an expert one kernel tile
+    computes. None picks it per step (host.step_tile_rows): the taller tile
+    where this step's routes fill the experts enough and this chip, weight
+    format and expert are ones it is validated and fits on, the default
+    height otherwise.
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -815,6 +823,13 @@ def fused_ep_moe_v2(
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
     T = ep * t_local
     P = jax.sharding.PartitionSpec
+    if capacity is None:
+        capacity = step_tile_rows(
+            T,
+            topk,
+            e_total,
+            lambda: taller_tile_applies(g_local, hidden, inter, weight_format, rhs_qb),
+        )
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
     if ragged_stride is None:
         ragged_stride = stride_bound

@@ -889,3 +889,84 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
             wire_dtype=jnp.bfloat16,
             out_dtype=jnp.bfloat16,
         )
+
+
+@pytest.mark.parametrize(
+    "n_tokens,topk,e_total,want",
+    [
+        # Qwen3.8 (topk 10 of 512 experts), tokens counted after the replica
+        # split: 16384 tokens fill each expert to 320 rows.
+        (16384, 10, 512, 256),
+        (16376, 10, 512, 128),
+        (8192, 10, 512, 128),  # 160 rows per expert: measured slower at 256
+        (4096, 10, 512, 128),
+        (1488, 10, 512, 128),  # full-batch decode
+        # What counts is how full the experts are, not the token count: fewer,
+        # fuller experts get there sooner, and many small ones not at 16384.
+        (5120, 8, 128, 256),  # 320 per expert
+        (16384, 4, 1024, 128),  # 64 per expert
+    ],
+)
+def test_step_tile_rows_follow_how_full_the_experts_are(n_tokens, topk, e_total, want):
+    """A step takes the taller tile from 320 routed rows per expert, where the
+    gate agrees."""
+    assert host.step_tile_rows(n_tokens, topk, e_total, lambda: True) == want
+    assert host.step_tile_rows(n_tokens, topk, e_total, lambda: False) == host.TILE_M
+
+
+def test_steps_below_the_cutoff_never_ask_the_gate():
+    def unexpected():
+        raise AssertionError("asked for a step below the cutoff")
+
+    assert host.step_tile_rows(8192, 10, 512, unexpected) == host.TILE_M
+
+
+@pytest.mark.parametrize(
+    "chip,expert,weight_format,taller",
+    [
+        # 192 MiB of VMEM: Qwen3.8's FP8 expert keeps its three weight slots
+        # (prefetch distance 2) at 256 rows.
+        ("TPU_8I", (16, 8192, 2048), "fp8", True),
+        # A wider expert drops to two slots at 256 rows.
+        ("TPU_8I", (16, 8192, 2304), "fp8", False),
+        # Fits at 128 rows only with no prefetch (one slot), and not at all at
+        # 256: the same schedule on paper, but the taller build overflows VMEM.
+        ("TPU_8I", (16, 8192, 6656), "fp8", False),
+        # Fits at the same schedule, but the 256-row tile is not validated
+        # on FP4 weights.
+        ("TPU_8I", (48, 4096, 2048), "fp4", False),
+        # A format outside the table is refused, not raised on.
+        ("TPU_8I", (16, 8192, 2048), "not-a-format", False),
+        # 64 MiB: Qwen3.8's 256-row build does not fit at all.
+        ("TPU_7X", (16, 8192, 2048), "fp8", False),
+        # Fits at the same schedule, but the chip is not one it is measured on.
+        ("TPU_7X", (16, 4096, 1024), "fp8", False),
+    ],
+)
+def test_taller_tile_only_where_validated_and_the_weight_schedule_holds(
+    chip, expert, weight_format, taller
+):
+    info = pltpu.get_tpu_info_for_chip(getattr(pltpu.ChipVersion, chip), 1)
+    assert host.taller_tile_applies(*expert, weight_format, info=info) is taller
+    want = host.PREFILL_TILE_M if taller else host.TILE_M
+    assert host.prefill_tile_rows(*expert, weight_format, info=info) == want
+
+
+def test_no_device_record_on_a_tpu_is_logged(monkeypatch):
+    """Without a device record every step keeps TILE_M; on a TPU, where the
+    record should exist, that is logged, once: the warning is keyed on the
+    error's text, not on a fresh exception object each call."""
+    from unittest.mock import patch
+
+    def no_record():
+        raise ValueError("unknown device kind")
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", no_record)
+    for backend, logged in (("cpu", False), ("tpu", True)):
+        monkeypatch.setattr(host.jax, "default_backend", lambda b=backend: b)
+        with patch.object(host.logger, "warning_once") as warn:
+            assert host.tpu_info_or_none() is None
+        assert warn.called is logged
+        if logged:
+            assert all(isinstance(a, (str, int)) for a in warn.call_args.args)
+    assert not host.taller_tile_applies(16, 8192, 2048, "fp8")

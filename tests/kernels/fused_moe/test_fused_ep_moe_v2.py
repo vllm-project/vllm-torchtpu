@@ -749,6 +749,66 @@ def test_256_row_tiles_track_the_128_row_build(
     np.testing.assert_array_equal(np.asarray(outs[256]), np.asarray(outs[128]))
 
 
+@pytest.mark.parametrize(
+    "tokens,want",
+    [
+        # topk 4 of 32 experts: 2560 tokens fill each expert to 320 rows, the
+        # cutoff; 256 tokens to 32, well under it.
+        pytest.param(2560, 256, id="at_cutoff"),
+        pytest.param(256, 128, id="below_cutoff"),
+    ],
+)
+def test_the_step_tile_rule_reaches_the_kernel(monkeypatch, tokens, want):
+    """With capacity=None the layer picks the tile height per step
+    (host.step_tile_rows) and builds that height.
+
+    CI has no TPU8i lane, so the validated chip set is patched to this chip.
+    The taller build is checked to reproduce the 128-row build exactly, as
+    test_256_row_tiles_track_the_128_row_build finds it does.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        host, "PREFILL_TILE_CHIPS", frozenset({pltpu.get_tpu_info().chip_version})
+    )
+    mesh = _mesh()
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        90,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh, 91, tokens=tokens, hidden=SMALL["hidden"], e_total=SMALL["e_total"]
+    )
+    args = (x, w1, w2, w1_scale, w2_scale, gating)
+    outs, names = {}, {}
+    for capacity in (None, 128):
+
+        def run(*a, capacity=capacity):
+            return fused_ep_moe_v2(
+                *a,
+                topk=SMALL["topk"],
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                weight_format=WeightFormat.FP8,
+                sharded_plan=True,
+            )
+
+        names[capacity] = set(
+            re.findall(
+                r"fused_ep_moe_v2[A-Za-z0-9_]*?_c(\d+)_nb\d+",
+                jax.jit(run).lower(*args).as_text(),
+            )
+        )
+        outs[capacity] = run(*args)
+    assert names == {None: {str(want)}, 128: {"128"}}, names
+    np.testing.assert_array_equal(np.asarray(outs[None]), np.asarray(outs[128]))
+
+
 @pytest.mark.parametrize("sharded_plan", [False, True], ids=["replicated", "sharded"])
 @pytest.mark.parametrize(
     "shape,shared_weights",
