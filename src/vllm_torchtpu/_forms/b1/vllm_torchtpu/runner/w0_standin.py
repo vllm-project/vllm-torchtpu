@@ -10,8 +10,8 @@ verification, K+1 rows for every request) is replaced by one program that
   before the last of the 8 ranks has enqueued it;
 - holds every rank busy for the dialed time: a loop of bf16 matmuls whose trip
   count is an operand, calibrated at warm-up against the measured time;
-- takes the KV pool as a plain operand (never aliased, donated or copied) and
-  reads a few words of it;
+- takes the KV pool as a plain operand of the op (never aliased, donated or
+  copied) and reads a few words of it;
 - returns the forward's two outputs, the mixed rows and the streams, rolled by
   a step counter out of a bank of rows captured from stock forwards at warm-up;
 - writes layer 47's selection sink, which MTP draft step 0 reads, for every
@@ -214,7 +214,7 @@ def load_template() -> np.ndarray:
 
 
 def local_body(
-    seed,
+    pool,
     nreq,
     counter,
     positions,
@@ -231,8 +231,11 @@ def local_body(
 ):
     """One TP member's stand-in step (inside shard_map); every operand is the
     member's own tensor."""
+    # A few words of the pool, read in place (a slice of the operand, no copy).
+    words = lax.slice(pool, (0,) * pool.ndim, (1,) * (pool.ndim - 1) + (16,))
+    words = jnp.nan_to_num(words.reshape(16).astype(jnp.float32), nan=0.0)
     # Every member's enqueue: nothing below starts before the last one's.
-    s = lax.psum(jnp.sum(seed.astype(jnp.float32)), axis)
+    s = lax.psum(jnp.sum(words), axis)
     x0 = jnp.broadcast_to(
         (jnp.tanh(s) * 1e-3 + 1e-2).astype(jnp.bfloat16),
         (LOOP_ROWS, weight.shape[0]),
@@ -283,7 +286,7 @@ def build_op(mesh, axis: str, *, tokens_per_req: int, ratio: int, token_topk: in
     )
 
     def fn(
-        seed: jax.Array,
+        pool: jax.Array,
         nreq: jax.Array,
         counter: jax.Array,
         positions: jax.Array,
@@ -299,7 +302,7 @@ def build_op(mesh, axis: str, *, tokens_per_req: int, ratio: int, token_topk: in
             in_specs=(spec,) * 9,
             out_specs=(spec,) * 4,
             check_vma=False,
-        )(seed, nreq, counter, positions, bank_m, bank_s, rel_table, trips, weight)
+        )(pool, nreq, counter, positions, bank_m, bank_s, rel_table, trips, weight)
 
     name = closure_op_name(
         "pallas::q38_w0_standin", (mesh, axis, tokens_per_req, ratio, token_topk)
@@ -314,7 +317,7 @@ def build_op(mesh, axis: str, *, tokens_per_req: int, ratio: int, token_topk: in
     )
     width = token_topk + ratio - 1
 
-    def _fake(seed, nreq, counter, positions, bank_m, bank_s, rel_table, trips, weight):
+    def _fake(pool, nreq, counter, positions, bank_m, bank_s, rel_table, trips, weight):
         rows = positions.shape[0]
         return (
             bank_m.new_empty((rows, bank_m.shape[1])),
@@ -335,15 +338,14 @@ def _no_guards() -> dict:
 
 
 def make_impl(op):
-    """The torch side of one stand-in step: a few words of the pool, the op,
-    and the sink's rows written in place."""
+    """The torch side of one stand-in step: the op, and the sink's rows
+    written in place. The pool goes to the op as a plain operand; a torch
+    view of it would be re-laid out whole before the op."""
     from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 
     def impl(pool, positions, nreq, counter, bank_m, bank_s, rel, trips, weight, sink):
-        words = pool[(0,) * (pool.dim() - 1)][:16].to(torch.float32)
-        seed = torch.nan_to_num(words, nan=0.0, posinf=0.0, neginf=0.0)
         mixed, streams, sel, counter_out = op(
-            seed,
+            pool,
             nreq,
             counter,
             positions.to(torch.int32),
