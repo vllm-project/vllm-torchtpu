@@ -35,6 +35,7 @@ from typing import Any
 
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.fused_moe import (
     quantize_native_fp4_kmajor,
     unpack_packed_fp4_kmajor_torch,
@@ -79,8 +80,9 @@ def quantize_fp4_moe_weight_kmajor(
         raise ValueError(
             f"FP4 MoE requantization needs even {name} dims, got {tuple(w.shape)}."
         )
-    # No `fresh_buffer` on the weight: it copies through bfloat16, which
-    # corrupts `float4_e2m1fn_x2`. The op's outputs are fresh buffers already.
+    # No `fresh_buffer` here: the op's outputs are already fresh buffers, and
+    # `fresh_buffer` copies a non-float8 tensor with `+ 0`, which is not
+    # meaningful arithmetic on packed `float4_e2m1fn_x2` pairs.
     return quantize_native_fp4_kmajor(
         w.transpose(1, 2).contiguous(), block=block, pack=pack
     )
@@ -116,11 +118,15 @@ def refuse_adaptive_fused_moe(requant_dtype_name: str) -> None:
     )
 
 
-def log_fp4_gmm(scale_desc: str) -> None:
+def log_fp4_gmm(block_size: int | None) -> None:
     # gmm_v2 keeps bf16 activations for native fp4 weights (W4A16). The fused
     # EP kernel's FP4 form is W4A8 and admitted through the NVFP4/MXFP4
     # methods only, so FP4 layers on the FP8 method stay on GMM.
-    logger.info_once(
-        "MoE FP4 GMM W4A16 enabled: block-%s (fused EP MoE not engaged).",
-        scale_desc,
-    )
+    if envs.USE_MOE_FUSED_EP_KERNEL:
+        logger.warning_once(
+            "USE_MOE_FUSED_EP_KERNEL is set but does not apply to "
+            "MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 layers on this path; they run "
+            "W4A16 on GMM."
+        )
+    scales = "per-channel" if block_size is None else f"block-{block_size}"
+    logger.info_once("MoE FP4 GMM W4A16 enabled: %s scales.", scales)
