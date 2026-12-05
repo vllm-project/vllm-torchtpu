@@ -187,6 +187,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
         # to prevent upfront TPU HBM pre-allocation during weight creation,
         # which leads to OOM during weight loading from GCS Streamer/HF without EP
         layer = cast("TpuRoutedExperts", layer)
+        self._reject_non_gated_moe()
         self._validate_w4a16_scheme()
 
         if self.strategy == "channel":
@@ -220,7 +221,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
             {"is_transposed": self.is_transposed, "quant_method": self.strategy}
         )
 
-        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        w13_shards = 2
         w13_shape = (
             num_experts,
             hidden_size // self.packed_factor,

@@ -96,6 +96,14 @@ class TpuMoEActivationMixin:
     # activation at weight load.
     _tpu_topk_weights_float32: bool = False
 
+    def _reject_non_gated_moe(self) -> None:
+        """Raise NotImplementedError for non-gated MoE on gated-only methods."""
+        if not self.moe.is_act_and_mul:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support non-gated MoE "
+                "(is_act_and_mul=False) on TPU."
+            )
+
     def _resolve_tpu_activation(self, layer) -> str:
         """Encode this layer's activation for the kernel.
 
