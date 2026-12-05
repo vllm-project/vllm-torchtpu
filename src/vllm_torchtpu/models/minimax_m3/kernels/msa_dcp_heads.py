@@ -1372,6 +1372,51 @@ def hp_pairs_max_ctx() -> int:
     return value
 
 
+K27_PAIRS_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS"
+
+
+def k27_pairs(attend, keys) -> bool:
+    """TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS (read when the program is traced):
+    True when the head-parallel call ``attend`` (a partial of
+    `msa_attention_lse.msa_sparse_attention_lse`) of ``keys [T, K]`` takes
+    the K27 page-major kernel (TPU_MINIMAX_M3_MSA_PREFILL_K27), so the calls
+    `pairs_or_tiles` would send to `msa_prefill_pairs` run K27 instead. On
+    the served c64 selections at 21K context, K27 beats the pairs kernel on
+    the scattered heads the union inflation routes to it."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_k27
+
+    if not envs.TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS:
+        return False
+    kw = getattr(attend, "keywords", None)
+    if msa_attention_k27.levers() is None:
+        reasons = [f"{msa_attention_k27.ENV} off"]
+    elif kw is None:
+        reasons = ["attend is not a partial"]
+    else:
+        reasons = msa_attention_lse.k27_skip_reasons(
+            cache_size=kw.get("page_cache_slots", 0) if kw.get("scale_cache") is not None else 0,
+            page_cache_bf16=kw.get("page_cache_bf16", False),
+            num_heads=1,
+            first_head=kw.get("head", 0),
+            scale_rows=(kw.get("k_scale_row", 0), kw.get("v_scale_row", 1)),
+            prefill_precision=kw.get("prefill_precision"),
+            num_tokens=keys.shape[0],
+        )
+    if reasons:
+        msa_attention_lse._proof(
+            f"{K27_PAIRS_ENV}:skip {reasons} keys {tuple(keys.shape)}",
+            "pairs-or-tiles cond kept",
+        )
+        return False
+    msa_attention_lse._proof(
+        K27_PAIRS_ENV,
+        "head-parallel MSA prefill calls the union inflation routes to the "
+        f"pairs kernel run K27 page-major (keys {tuple(keys.shape)})",
+    )
+    return True
+
+
 def pairs_or_tiles(
     attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret,
     tiles=None,
@@ -1379,7 +1424,13 @@ def pairs_or_tiles(
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
     selections' 16-token tiles hold more than TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
-    times the pages their tokens select (as `msa_dcp._attend_selected`)."""
+    times the pages their tokens select (as `msa_dcp._attend_selected`).
+
+    With TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS, every call runs ``attend``
+    when its K27 page-major path applies (`k27_pairs`): K27 scores only the
+    selected (page, token) pairs too, so it needs no union-inflation cond."""
+    if k27_pairs(attend, keys):
+        return attend(q, kv, keys, local, limit, page_table)
     threshold = msa_prefill_pairs.threshold()
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",

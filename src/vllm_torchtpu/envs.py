@@ -402,6 +402,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2: bool = False
     TPU_MINIMAX_M3_DCP_LOCAL_KV: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -2862,6 +2863,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of all-gathering them across the DCP group (default off).
     "TPU_MINIMAX_M3_DCP_LOCAL_KV": env_bool(
         "TPU_MINIMAX_M3_DCP_LOCAL_KV", default=False
+    ),
+    # MiniMax M3 head-parallel MSA prefill calls that TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
+    # would send to the page-major pairs kernel run the K27 page-major kernel
+    # (TPU_MINIMAX_M3_MSA_PREFILL_K27) instead, with no union-inflation cond
+    # (`msa_dcp_heads.k27_pairs`). Needs TPU_MINIMAX_M3_MSA_PREFILL_K27 and a
+    # call K27 accepts; otherwise the cond runs as before. Default off.
+    "TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS", default=False
     ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
