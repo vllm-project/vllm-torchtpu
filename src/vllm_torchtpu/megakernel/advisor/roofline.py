@@ -91,7 +91,6 @@ from .vmem import (
     CoreLegalityContext,
     _scope_vmem_and_ops,
     _ScopeVmemBudget,
-    collect_validation_reasons,
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
     dsa_query_gather_dim,
@@ -559,31 +558,39 @@ def is_hbm_pool_overflow(
     return hbm_used_bytes > hbm_utilization_cap * hbm_capacity_bytes
 
 
-def validate_workload(
-    profile: ModelProfile | str | Mapping[str, object],
-    chip: ChipSpec | str,
-    workload: WorkloadSpec,
-) -> tuple[str, ...]:
-    """Validate scalar budgets, sharding divisibility, and serving HBM pool fit.
+@dataclass(frozen=True, slots=True)
+class SubchannelDequantSpec:
+    """Weight and block-quantization geometry for shared subchannel VPU pricing."""
 
-    Returns:
-        Tuple of violation tags; empty when the workload fits hardware and HBM.
+    streamed_elems: float
+    block_k: int
+    weight_bytes: float
+
+
+def subchannel_dequant_time_s(
+    spec: SubchannelDequantSpec,
+    matmul_flops: float,
+    vec_rate: float,
+    *,
+    strict: bool,
+) -> float:
+    """Return sub-channel dequant VPU seconds bounded by Strategy A and Strategy B.
+
+    Strategy A: ``streamed_elems / (VECTOR_MAX_ELEMENTS_PER_WORD * vec_rate)``.
+    Strategy B: ``matmul_flops / block_k / base_rate``.
     """
-    resolved_profile = resolve_model_profile(profile)
-    chip_spec = resolve_chip_spec(chip)
-    reasons, has_hard = collect_validation_reasons(
-        resolved_profile, workload, chip_spec
-    )
-    if has_hard:
-        return tuple(reasons)
-    scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
-    if is_hbm_pool_overflow(
-        scope_context.hbm_used,
-        chip_spec.hbm_capacity_bytes,
-        workload.hbm_utilization_cap,
+    if not (
+        0 < spec.block_k < SUBCHANNEL_BLOCK_K_THRESHOLD
+        and spec.weight_bytes < float(BF16_BYTES)
+        and vec_rate > 0.0
     ):
-        reasons.append("hbm_pool_overflow")
-    return tuple(reasons)
+        return 0.0
+    base_rate = VECTOR_MAX_ELEMENTS_PER_WORD * vec_rate if strict else vec_rate
+    strat_a_s = max(0.0, spec.streamed_elems) / (
+        VECTOR_MAX_ELEMENTS_PER_WORD * vec_rate
+    )
+    strat_b_s = (max(0.0, matmul_flops) / spec.block_k) / base_rate
+    return min(strat_a_s, strat_b_s)
 
 
 def _compute_layer_parts(
@@ -1624,16 +1631,6 @@ class _ScopePricer:
             if profile.shared_expert_intermediate_size > 0
             else 0
         )
-        weight_bytes = DTYPE_BYTES[profile.weight_dtype.lower()]
-        subchannel_dense = (
-            SUBCHANNEL_VPU_OPS_PER_BLOCK
-            * tokens
-            * ctx.base_dense_params
-            / profile.weight_block_k
-            if 0 < profile.weight_block_k < SUBCHANNEL_BLOCK_K_THRESHOLD
-            and weight_bytes < float(BF16_BYTES)
-            else 0.0
-        )
         vec_ops_dense = (
             RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM
             * max(1, profile.residual_streams)
@@ -1645,7 +1642,6 @@ class _ScopePricer:
             * dense_inter
             * (ctx.layers_local - ctx.local_moe_layers)
             + SWIGLU_ACT_VEC_OPS_PER_ELEM * tokens * shared_inter * ctx.local_moe_layers
-            + subchannel_dense
             + ctx.vec_ops_pre_dsa_extra
             + ctx.vec_ops_dsa
         )
@@ -1854,7 +1850,8 @@ class _ScopePricer:
         t_matmul_dsa = _dense_attn_matmul_s(
             self.ctx, eta_dense, bf16_attn=bf16_attn, kv_only=True
         )
-        vec_pre_s = (vec_pre_dsa / eff_vec_rate) / eta_dense
+        dense_sub_s = self._dense_subchannel_time_s(strict=is_strict)
+        vec_pre_s = (vec_pre_dsa / eff_vec_rate + dense_sub_s) / eta_dense
         vec_dsa_s = (self.ctx.vec_ops_dsa / eff_vec_rate) / eta_dense
         dcp_gather_s = (
             (
@@ -1906,19 +1903,36 @@ class _ScopePricer:
             VECTOR_MAX_ELEMENTS_PER_WORD * self.vec_rate if strict else self.vec_rate
         )
         expert_bytes = DTYPE_BYTES[expert_dt]
-        if (
-            0 < self.profile.weight_block_k < SUBCHANNEL_BLOCK_K_THRESHOLD
-            and expert_bytes < float(BF16_BYTES)
-        ):
-            streamed = max(0.0, routed_bytes) / expert_bytes
-            strat_a_s = streamed / (VECTOR_MAX_ELEMENTS_PER_WORD * self.vec_rate)
-            strat_b_s = (
-                routed_scale * self.ctx.flops_moe / self.profile.weight_block_k
-            ) / base_rate
-            subchannel_s = min(strat_a_s, strat_b_s)
-        else:
-            subchannel_s = 0.0
+        expert_block_k = (
+            self.profile.weight_block_k
+            if self.profile.expert_weight_block_k is None
+            else self.profile.expert_weight_block_k
+        )
+        subchannel_s = subchannel_dequant_time_s(
+            SubchannelDequantSpec(
+                streamed_elems=max(0.0, routed_bytes) / expert_bytes,
+                block_k=expert_block_k,
+                weight_bytes=expert_bytes,
+            ),
+            routed_scale * self.ctx.flops_moe,
+            self.vec_rate,
+            strict=strict,
+        )
         return base_ops / base_rate + unpack_ops / unpack_rate + subchannel_s
+
+    def _dense_subchannel_time_s(self, *, strict: bool) -> float:
+        """Return dense weight subchannel dequant VPU seconds for one step."""
+        elems = self.ctx.base_dense_params
+        return subchannel_dequant_time_s(
+            SubchannelDequantSpec(
+                streamed_elems=elems,
+                block_k=self.profile.weight_block_k,
+                weight_bytes=DTYPE_BYTES[self.profile.weight_dtype.lower()],
+            ),
+            SUBCHANNEL_VPU_OPS_PER_BLOCK * self.ctx.active_tokens * elems,
+            self.vec_rate,
+            strict=strict,
+        )
 
     def _price_band(
         self,
@@ -1979,7 +1993,8 @@ class _ScopePricer:
             eta_dense,
             bf16_attn=self.ctx.attn_is_bf16 or (is_upper and bf16_upper),
         )
-        dense_vec_s = (vec_ops_eff / dense_vec_rate) / eta_dense
+        dense_sub_s = self._dense_subchannel_time_s(strict=is_strict)
+        dense_vec_s = (vec_ops_eff / dense_vec_rate + dense_sub_s) / eta_dense
         dense_stage_s = max(dense_mxu_s, dense_vec_s)
 
         pad_factor = 1.0 if is_strict else self.moe_pad_factor

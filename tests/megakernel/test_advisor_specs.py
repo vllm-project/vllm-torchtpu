@@ -32,6 +32,7 @@ from vllm_torchtpu import tpu_info
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
     chips,
+    cli,
     constants,
     models,
     specs,
@@ -44,7 +45,7 @@ from vllm_torchtpu.megakernel.core.profiles import default as core_default_profi
 from vllm_torchtpu.megakernel.core.runtime import constants as core_rt_constants
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 SOURCE_PREFIXES = ("FACT:", "DERIVED:", "ASSUMED:", "CHOSEN:")
 
@@ -80,6 +81,11 @@ def load_qwen35_snapshot_config() -> dict[str, object]:
     config_mapping = payload["config"]
     assert isinstance(config_mapping, dict)
     return copy.deepcopy(config_mapping)
+
+
+def _supports_hf_config(raw_config: Mapping[str, object]) -> None:
+    """Validate that an HF config mapping parses cleanly and matches a preset."""
+    models.model_profile_from_hf_config(raw_config, name="model")
 
 
 @pytest.mark.parametrize("megacore_kw", [{}, {"megacore": False}])
@@ -213,6 +219,7 @@ def test_authentic_hf_snapshots_autodiscovery_and_lock_in(preset_slug: str) -> N
     assert profile.intermediate_size == preset.intermediate_size
     assert profile.has_attn_output_gate is preset.has_attn_output_gate
     assert profile.weight_block_k == preset.weight_block_k
+    assert profile.expert_weight_block_k == preset.expert_weight_block_k
     if profile.num_linear_layers > 0:
         expected_state_dtype = "fp32" if "kda" in profile.layer_families else "bf16"
         assert profile.state_dtype == expected_state_dtype
@@ -498,7 +505,7 @@ def test_dtype_source_provenance_and_default_fallback() -> None:
     assert qwen_profile.dtype_source == "preset (qwen3.5-397b)"
 
     flag_profile = models.resolve_model_profile("qwen3.5-397b", weight_dtype="bf16")
-    assert flag_profile.dtype_source == "flag"
+    assert flag_profile.dtype_source == "flag (weight_dtype, expert_dtype)"
     assert flag_profile.weight_dtype == "bf16"
 
     qwen_cfg = load_qwen35_snapshot_config()
@@ -799,7 +806,7 @@ def test_shipped_presets_are_the_three_validated_models() -> None:
         assert direct.name == preset_name
         resolved = advisor.resolve_model_profile(snapshot["config"])
         assert resolved.name == preset_name
-        models.supports_hf_config(snapshot["config"])
+        _supports_hf_config(snapshot["config"])
 
 
 def test_unsupported_authentic_config_fails_closed() -> None:
@@ -822,7 +829,7 @@ def test_unsupported_authentic_config_fails_closed() -> None:
         with pytest.raises(models.UnsupportedArchitectureError):
             models.model_profile_from_hf_config(snapshot["config"])
         with pytest.raises(models.UnsupportedArchitectureError):
-            models.supports_hf_config(snapshot["config"])
+            _supports_hf_config(snapshot["config"])
     for bad_target in ("/nonexistent/path/kimi-k3", "bogus-org/kimi-k3"):
         with pytest.raises(models.UnsupportedArchitectureError):
             models.resolve_model_profile(bad_target)
@@ -1034,7 +1041,8 @@ def test_qwen35_and_kimi_k3_hf_config_lock_in_fields() -> None:
     expected_kimi_block_k = 32
     assert kimi_profile.state_dtype == "fp32"
     assert kimi_profile.has_attn_output_gate is True
-    assert kimi_profile.weight_block_k == expected_kimi_block_k
+    assert kimi_profile.weight_block_k == 0
+    assert kimi_profile.expert_weight_block_k == expected_kimi_block_k
 
 
 def test_hub_param_totals_manifest_matches_snapshots() -> None:
@@ -1108,7 +1116,7 @@ def test_resolve_model_profile_dict_and_distinct_expert_dtype_overrides() -> Non
     assert dict_override.name == "qwen3.5-397b"
     assert dict_override.weight_dtype == "bf16"
     assert dict_override.expert_dtype == "bf16"
-    assert dict_override.dtype_source == "flag"
+    assert dict_override.dtype_source == "flag (weight_dtype, expert_dtype)"
 
     direct_override = models.model_profile_from_hf_config(qwen_cfg, weight_dtype="bf16")
     assert direct_override.name == "qwen3.5-397b"
@@ -1123,6 +1131,287 @@ def test_resolve_model_profile_dict_and_distinct_expert_dtype_overrides() -> Non
     )
     assert kimi_explicit.weight_dtype == "fp8"
     assert kimi_explicit.expert_dtype == "fp8"
+
+
+def test_weight_override_preserves_expert_block_and_resets_dense_block() -> None:
+    """Verify dense and expert block_k are isolated across precision overrides."""
+    expected_expert_block_k = 32
+    expected_qwen_block_k = 128
+    kimi_default = models.resolve_model_profile("kimi-k3")
+    assert kimi_default.weight_block_k == 0
+    assert kimi_default.expert_weight_block_k == expected_expert_block_k
+
+    kimi_fp8 = models.resolve_model_profile("kimi-k3", weight_dtype="fp8")
+    assert kimi_fp8.weight_dtype == "fp8"
+    assert kimi_fp8.weight_block_k == 0
+    assert kimi_fp8.expert_dtype == "mxfp4"
+    assert kimi_fp8.expert_weight_block_k == expected_expert_block_k
+    assert kimi_fp8.act_dtype == "bf16"
+    assert kimi_fp8.dtype_source == "flag (weight_dtype)"
+
+    qwen_bf16 = models.resolve_model_profile("qwen3.5-397b", weight_dtype="bf16")
+    assert qwen_bf16.weight_dtype == "bf16"
+    assert qwen_bf16.weight_block_k == 0
+    assert qwen_bf16.act_dtype == "fp8"
+
+    kimi_fp8_exp = models.resolve_model_profile("kimi-k3", expert_dtype="fp8")
+    assert kimi_fp8_exp.weight_block_k == 0
+    assert kimi_fp8_exp.expert_dtype == "fp8"
+    assert kimi_fp8_exp.expert_weight_block_k == 0
+
+    qwen_mxfp4_exp = models.resolve_model_profile("qwen3.5-397b", expert_dtype="mxfp4")
+    assert qwen_mxfp4_exp.weight_dtype == "fp8"
+    assert qwen_mxfp4_exp.weight_block_k == expected_qwen_block_k
+    assert qwen_mxfp4_exp.expert_dtype == "mxfp4"
+    assert qwen_mxfp4_exp.expert_weight_block_k == expected_expert_block_k
+
+
+def test_hf_parser_rejects_malformed_scalars_and_preserves_valid_zeros() -> None:
+    """Verify strict HF parsing rejects malformed fields while keeping valid zeros."""
+    base_cfg = _load_config_snapshots()["glm-5.2"]["config"]
+    assert isinstance(base_cfg, dict)
+
+    malformed_cases: tuple[tuple[str, object], ...] = (
+        ("num_hidden_layers", True),
+        ("num_hidden_layers", 1.5),
+        ("num_hidden_layers", "bad"),
+        ("first_k_dense_replace", True),
+        ("first_k_dense_replace", -1),
+        ("vocab_size", 0),
+        ("dtype", "bogus_dtype"),
+        ("torch_dtype", "bogus_dtype"),
+        ("layer_types", "full_attention"),
+        ("layer_types", []),
+        ("quantization_config", "fp8"),
+        ("linear_attn_config", "bad"),
+        ("attn_output_gate", "false"),
+    )
+    for key, bad_val in malformed_cases:
+        bad_cfg = copy.deepcopy(base_cfg)
+        bad_cfg[key] = bad_val
+        with pytest.raises(errors.MegakernelConfigError):
+            models.parse_hf_config_profile(bad_cfg)
+
+    bad_block_cfg = copy.deepcopy(base_cfg)
+    bad_qcfg = bad_block_cfg["quantization_config"]
+    assert isinstance(bad_qcfg, dict)
+    bad_qcfg["weight_block_size"] = [128, 0]
+    with pytest.raises(errors.MegakernelConfigError):
+        models.parse_hf_config_profile(bad_block_cfg)
+
+    vlm_cfg = _load_preset_snapshots()["qwen3.5-397b"]["config"]
+    assert isinstance(vlm_cfg, dict)
+    empty_qcfg_vlm = copy.deepcopy(vlm_cfg)
+    empty_qcfg_vlm["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3"}
+    vlm_text_cfg = empty_qcfg_vlm["text_config"]
+    assert isinstance(vlm_text_cfg, dict)
+    vlm_text_cfg["quantization_config"] = {}
+    parsed_vlm = models.parse_hf_config_profile(empty_qcfg_vlm)
+    assert parsed_vlm.weight_dtype == "fp8"
+
+    zero_cfg = copy.deepcopy(base_cfg)
+    zero_cfg.pop("vocab_size", None)
+    zero_cfg.pop("shared_expert_intermediate_size", None)
+    zero_cfg["first_k_dense_replace"] = 0
+    zero_cfg["n_shared_experts"] = 0
+    zero_cfg["num_shared_experts"] = 2
+    zero_cfg["intermediate_size"] = 0
+    zero_cfg["moe_intermediate_size"] = 0
+    parsed_zero = models.parse_hf_config_profile(zero_cfg)
+    assert parsed_zero.num_moe_layers == parsed_zero.num_layers
+    assert parsed_zero.shared_expert_intermediate_size == 0
+    assert parsed_zero.intermediate_size == 0
+    assert parsed_zero.moe_intermediate_size == 0
+
+    overflow_cfg = copy.deepcopy(base_cfg)
+    overflow_cfg["first_k_dense_replace"] = parsed_zero.num_layers + 1
+    with pytest.raises(errors.MegakernelConfigError):
+        models.parse_hf_config_profile(overflow_cfg)
+
+
+@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+def test_resolve_precision_identity_and_equal_byte_provenance(
+    preset_slug: str,
+) -> None:
+    """Verify identity overrides are no-ops and equal-byte overrides log provenance."""
+    base = models.resolve_model_profile(preset_slug)
+    identity_over = models.resolve_precision(
+        base,
+        {
+            "weight_dtype": base.weight_dtype,
+            "expert_dtype": base.expert_dtype,
+            "act_dtype": base.act_dtype,
+            "kv_dtype": base.kv_dtype,
+            "state_dtype": base.state_dtype,
+        },
+    )
+    assert identity_over == base
+    assert identity_over.dtype_source == base.dtype_source
+
+    same_byte_cases: tuple[tuple[str, str], ...] = (
+        ("act_dtype", "fp8_e5m2" if base.act_dtype == "fp8" else "fp16"),
+        ("kv_dtype", "fp8_e4m3fn" if base.kv_dtype == "fp8" else "fp16"),
+        ("state_dtype", "fp16" if base.state_dtype == "bf16" else "bf16"),
+    )
+    for field_name, alt_dtype in same_byte_cases:
+        if alt_dtype == getattr(base, field_name):
+            continue
+        updated = models.resolve_precision(base, {field_name: alt_dtype})
+        assert updated.dtype_source == f"flag ({field_name})"
+        assert getattr(updated, field_name) == alt_dtype
+
+
+@pytest.mark.parametrize("bad_act", sorted(constants.SUB_BYTE_EXPERT_DTYPES))
+def test_sub_byte_act_dtype_rejected_by_model_and_chip_peak_flops(
+    bad_act: str,
+) -> None:
+    """Verify sub-byte activation dtypes fail validation across models and ChipSpec."""
+    with pytest.raises(errors.MegakernelConfigError, match="act_dtype"):
+        models.resolve_model_profile("qwen3.5-397b", act_dtype=bad_act)
+    tpu7x = chips.resolve_chip_spec("tpu7x")
+    with pytest.raises(errors.MegakernelConfigError, match="act_dtype"):
+        tpu7x.peak_flops("fp8", bad_act)
+
+
+@pytest.mark.parametrize("snapshot_name", sorted(_load_config_snapshots()))
+def test_hf_parser_snapshots_and_vlm_text_config_precedence(
+    snapshot_name: str,
+) -> None:
+    """Verify all locked HF snapshots parse and VLM text_config overrides root keys."""
+    snapshot = _load_config_snapshots()[snapshot_name]
+    cfg = copy.deepcopy(snapshot["config"])
+    assert isinstance(cfg, dict)
+    if snapshot_name == "deepseek-v3":
+        with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+            models.parse_hf_config_profile(cfg, name=snapshot_name)
+        return
+    parsed = models.parse_hf_config_profile(cfg, name=snapshot_name)
+    assert parsed.num_layers > 0
+    if "text_config" in cfg and isinstance(cfg["text_config"], dict):
+        cfg["dtype"] = "float16"
+        cfg["text_config"]["torch_dtype"] = "bfloat16"
+        cfg.pop("quantization_config", None)
+        cfg["text_config"].pop("quantization_config", None)
+        vlm_parsed = models.parse_hf_config_profile(cfg, name="vlm-prec")
+        assert vlm_parsed.weight_dtype == "bf16"
+        assert (
+            vlm_parsed.dtype_source == "default (torch_dtype; no quantization_config)"
+        )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("cores_per_device", 0),
+        ("vmem_capacity_bytes", -1),
+        ("vmem_usable_bytes", 0),
+        ("hbm_capacity_bytes", 0),
+        ("hbm_bw_bytes_per_s", 0.0),
+        ("bf16_flops_per_s", float("nan")),
+        ("fp8_flops_per_s", float("inf")),
+        ("int8_flops_per_s", -1.0),
+        ("ici_egress_bw_bytes_per_s", 0.0),
+        ("ici_link_bw_bytes_per_s", 0.0),
+        ("dcn_bw_gbps", -5.0),
+        ("vector_f32_ops_per_s", 0.0),
+        ("collective_latency_s", -1e-6),
+        ("collective_latency_s", float("nan")),
+    ],
+)
+def test_chip_spec_rejects_non_positive_and_non_finite_fields(
+    field_name: str,
+    bad_value: object,
+) -> None:
+    """Verify ChipSpec construction and resolution fail closed on bad bounds."""
+    base = chips.resolve_chip_spec("tpu7x")
+    with pytest.raises(errors.MegakernelConfigError):
+        chips.resolve_chip_spec(dataclasses.replace(base, **{field_name: bad_value}))
+
+
+def test_cli_accepts_act_dtype_and_hf_repo_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify positive CLI execution for --act-dtype and offline --hf-repo."""
+    rc_base = cli.main(
+        [
+            "--model",
+            "kimi-k3",
+            "--tp",
+            "32",
+            "--ep",
+            "32",
+            "--json",
+            "-",
+        ]
+    )
+    assert rc_base == 0
+    payload_base = json.loads(capsys.readouterr().out)
+    rc_act = cli.main(
+        [
+            "--model",
+            "kimi-k3",
+            "--tp",
+            "32",
+            "--ep",
+            "32",
+            "--act-dtype",
+            "fp8",
+            "--json",
+            "-",
+        ]
+    )
+    assert rc_act == 0
+    payload_act = json.loads(capsys.readouterr().out)
+    assert payload_act["model"] == "kimi-k3"
+    assert (
+        payload_act["scopes"][0]["compute_us"] < payload_base["scopes"][0]["compute_us"]
+    )
+    rc_act_sweep = cli.main(
+        [
+            "--model",
+            "kimi-k3",
+            "--tp",
+            "32",
+            "--ep",
+            "32",
+            "--regime-sweep",
+            "--act-dtype",
+            "fp8",
+            "--json",
+            "-",
+        ]
+    )
+    assert rc_act_sweep == 0
+    payload_act_sweep = json.loads(capsys.readouterr().out)
+    assert payload_act_sweep["model_profile"]["act_dtype"] == "fp8"
+    assert payload_act_sweep["model_profile"]["dtype_source"] == "flag (act_dtype)"
+
+    hf_home = tmp_path / "hf_cache"
+    snap_dir = (
+        hf_home / "hub" / "models--Qwen--Qwen3.5-397B-A17B-FP8" / "snapshots" / "rev1"
+    )
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "config.json").write_text(
+        json.dumps(load_qwen35_snapshot_config()), encoding="utf-8"
+    )
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    rc_repo = cli.main(
+        [
+            "--hf-repo",
+            "Qwen/Qwen3.5-397B-A17B-FP8",
+            "--tp",
+            "8",
+            "--ep",
+            "8",
+            "--json",
+            "-",
+        ]
+    )
+    assert rc_repo == 0
+    payload_repo = json.loads(capsys.readouterr().out)
+    assert payload_repo["model"] == "qwen3.5-397b"
 
 
 def test_load_measurements_rejects_zero_step_coverage() -> None:

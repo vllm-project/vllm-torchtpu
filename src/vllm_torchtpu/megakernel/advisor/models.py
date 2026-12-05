@@ -35,6 +35,7 @@ from vllm_torchtpu.megakernel.core import errors
 
 from .constants import (
     BITS_FP8,
+    CANONICAL_WEIGHT_BLOCK_K,
     DTYPE_BYTES,
     FP8_DTYPES,
     INDEXER_SCALE_BLOCK_SIZE,
@@ -45,6 +46,7 @@ from .constants import (
     PRESETS_DIR,
     STRUCTURAL_LAYER_TAGS,
     SUPPORTED_ONCHIP_FAMILIES,
+    VALID_ACT_DTYPES,
     VALID_LAYER_TOKENS,
     WORD_ALIGN_BYTES,
 )
@@ -65,6 +67,16 @@ class UnsupportedArchitectureError(errors.MegakernelConfigError, ValueError):
 
 
 ONBOARDING_DOC_REF = "src/vllm_torchtpu/megakernel/advisor/README.md (Adding a Model)"
+HF_TORCH_DTYPES: Mapping[str, str] = {
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "fp16": "fp16",
+    "float16": "fp16",
+    "half": "fp16",
+    "fp32": "fp32",
+    "float32": "fp32",
+    "float": "fp32",
+}
 ATTENTION_MODULE_PREFIXES: tuple[str, ...] = (
     "model.layers",
     "model.language_model.layers",
@@ -174,6 +186,7 @@ class _QuantFields:
     has_quant_config: bool
     has_explicit_torch_dtype: bool
     dense_unquantized: bool
+    expert_weight_block_k: int | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +235,7 @@ class ModelProfile:
     kv_compress_factor: float = 1.0
     residual_streams: int = 1
     dtype_source: str = ""
+    expert_weight_block_k: int | None = None
 
 
 def _arch_err(msg: str) -> NoReturn:
@@ -239,11 +253,15 @@ def _first_str(
     keys: tuple[str, ...],
     default: str = "",
 ) -> str:
-    """Return the first truthy string value matching `keys` across `mappings`."""
-    for key in keys:
-        for mapping in mappings:
-            if val := mapping.get(key):
-                return str(val)
+    """Return the first present string value matching `keys` across `mappings`."""
+    for mapping in mappings:
+        for key in keys:
+            val = mapping.get(key)
+            if val is None:
+                continue
+            if type(val) is not str or not val.strip():
+                _arch_err(f"Expected non-empty string for {key!r}, got {val!r}")
+            return val.strip()
     return default
 
 
@@ -298,16 +316,27 @@ def _require_known_dtype(raw_val: str, field_name: str) -> str:
 
 
 def _validate_dtype_fields(profile: ModelProfile) -> None:
-    """Validate all non-empty dtype fields on `profile` against `DTYPE_BYTES`."""
-    for field_name in (
-        "weight_dtype",
-        "expert_dtype",
-        "act_dtype",
-        "kv_dtype",
-        "state_dtype",
+    """Validate dtype names, activation support, and block sizes on `profile`."""
+    for field_name, dtype_val in (
+        ("weight_dtype", profile.weight_dtype),
+        ("expert_dtype", profile.expert_dtype),
+        ("act_dtype", profile.act_dtype),
+        ("kv_dtype", profile.kv_dtype),
+        ("state_dtype", profile.state_dtype),
     ):
-        if dtype_val := getattr(profile, field_name):
+        if dtype_val:
             _require_known_dtype(dtype_val, field_name)
+    if profile.act_dtype and profile.act_dtype.strip().lower() not in VALID_ACT_DTYPES:
+        _cfg_err(
+            f"Unsupported act_dtype={profile.act_dtype!r}; "
+            f"expected {sorted(VALID_ACT_DTYPES)}"
+        )
+    for bk_name, bk_val in (
+        ("weight_block_k", profile.weight_block_k),
+        ("expert_weight_block_k", profile.expert_weight_block_k),
+    ):
+        if bk_val is not None and bk_val < 0:
+            _cfg_err(f"{bk_name} must be >= 0, got {bk_val}")
 
 
 def finalize_model_profile(profile: ModelProfile) -> ModelProfile:
@@ -359,28 +388,61 @@ def finalize_model_profile(profile: ModelProfile) -> ModelProfile:
     return finalized
 
 
+def _parse_hf_int_scalar(val: object, key: str) -> int:
+    """Parse one non-boolean exact integer scalar from an HF config value."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return int(val.strip())
+        except ValueError as exc:
+            msg = f"Invalid integer value for {key!r}: {val!r}"
+            raise UnsupportedArchitectureError(msg) from exc
+    _arch_err(f"Invalid integer value for {key!r}: {val!r}")
+
+
 def _int_field(
-    mapping: Mapping[str, object], keys: tuple[str, ...], *, default: int = 0
+    mapping: Mapping[str, object],
+    keys: tuple[str, ...],
+    *,
+    default: int = 0,
+    lo: int = 0,
 ) -> int:
-    """Return the first non-zero integer value matching keys in mapping."""
+    """Return the first present integer value matching `keys` in `mapping`."""
     for key in keys:
-        val = mapping.get(key)
-        if isinstance(val, bool):
+        if key not in mapping or mapping[key] is None:
             continue
-        if isinstance(val, (int, float)):
-            if not math.isfinite(float(val)):
-                _arch_err(f"Invalid non-finite number for {key!r}: {val!r}")
-            if int(val) != 0:
-                return int(val)
-        elif isinstance(val, str) and val.strip():
-            try:
-                parsed = int(val.strip())
-            except ValueError as exc:
-                msg = f"Invalid integer value for {key!r}: {val!r}"
-                raise UnsupportedArchitectureError(msg) from exc
-            if parsed != 0:
-                return parsed
+        val = mapping[key]
+        parsed = _parse_hf_int_scalar(val, key)
+        if parsed < lo:
+            _arch_err(f"Invalid integer value for {key!r}: {val!r}; expected >= {lo}")
+        return parsed
     return default
+
+
+def _require_opt_mapping(
+    mapping: Mapping[str, object], key: str
+) -> Mapping[str, object]:
+    """Return mapping at `mapping[key]` or empty dict when absent/None; else fail."""
+    val = mapping.get(key)
+    if val is None:
+        return {}
+    parsed = as_mapping(val)
+    if parsed is None:
+        _arch_err(f"{key} must be a mapping, got {type(val).__name__}")
+    return parsed
+
+
+def _hf_bool_field(mapping: Mapping[str, object], key: str) -> bool:
+    """Return a strict boolean flag from `mapping[key]` when present and non-None."""
+    val = mapping.get(key)
+    if val is None:
+        return False
+    if type(val) is not bool:
+        _arch_err(f"{key} must be a boolean, got {val!r}")
+    return val
 
 
 def _default_serving_state_dtype(model_type: str) -> str:
@@ -474,7 +536,10 @@ def _resolve_linear_schedule(
         ]
         return sum(flags), _is_periodic_schedule(flags)
     for key, is_linear in (("kda_layers", True), ("full_attn_layers", False)):
-        indices = _validated_layer_indices(linear_config.get(key), key, num_layers)
+        raw_val = linear_config.get(key)
+        if raw_val is not None and as_sequence(raw_val) is None:
+            _arch_err(f"{key} must be a sequence, got {type(raw_val).__name__}")
+        indices = _validated_layer_indices(raw_val, key, num_layers)
         if indices is not None:
             index_set = set(indices)
             flags = [
@@ -547,6 +612,50 @@ def _extract_compressed_tensors_weights(
     return bits, group_size
 
 
+def _extract_quant_block_size(quant_map: Mapping[str, object]) -> int:
+    """Parse and validate `weight_block_size` or `block_size` from `quant_map`."""
+    parsed_block = 0
+    for key in ("weight_block_size", "block_size"):
+        raw_seq = quant_map.get(key)
+        if raw_seq is None:
+            continue
+        seq = as_sequence(raw_seq)
+        if not seq:
+            _arch_err(f"{key} must be a non-empty sequence of positive ints")
+        parsed_elems: list[int] = []
+        for elem in seq:
+            if isinstance(elem, bool) or not isinstance(elem, int) or elem <= 0:
+                _arch_err(f"{key} entries must be positive ints, got {elem!r}")
+            parsed_elems.append(elem)
+        if parsed_block == 0:
+            parsed_block = parsed_elems[-1]
+    return parsed_block
+
+
+def _extract_hf_torch_dtype(
+    cfg_pair: tuple[Mapping[str, object], ...],
+) -> tuple[str, bool]:
+    """Extract and validate optional HF `dtype`/`torch_dtype` from config pair."""
+    chosen: str | None = None
+    for mapping in cfg_pair:
+        for key in ("dtype", "torch_dtype"):
+            raw_val = mapping.get(key)
+            if raw_val is None:
+                continue
+            if type(raw_val) is not str or not raw_val.strip():
+                _arch_err(f"Expected non-empty string for {key!r}, got {raw_val!r}")
+            normalized = raw_val.strip().lower().removeprefix("torch.")
+            canonical = HF_TORCH_DTYPES.get(normalized)
+            if canonical is None:
+                _arch_err(
+                    f"Unsupported torch_dtype={raw_val!r}; "
+                    f"expected {sorted(HF_TORCH_DTYPES)}"
+                )
+            if chosen is None:
+                chosen = canonical
+    return (chosen, True) if chosen is not None else ("bf16", False)
+
+
 def _extract_quant_fields(
     text_config: Mapping[str, object],
     raw_config: Mapping[str, object],
@@ -554,14 +663,9 @@ def _extract_quant_fields(
     full_attn_layers: int,
 ) -> _QuantFields:
     """Extract normalized quantization fields from HF config mappings."""
-    raw_qcfg = text_config.get("quantization_config")
-    if raw_qcfg is None:
-        raw_qcfg = raw_config.get("quantization_config")
-    if raw_qcfg is not None and as_mapping(raw_qcfg) is None:
-        _arch_err(
-            f"quantization_config must be a mapping, got {type(raw_qcfg).__name__}"
-        )
-    quant_map = as_mapping(raw_qcfg) or {}
+    text_qcfg = _require_opt_mapping(text_config, "quantization_config")
+    root_qcfg = _require_opt_mapping(raw_config, "quantization_config")
+    quant_map = text_qcfg or root_qcfg
     q_method = str(quant_map.get("quant_method") or "").strip().lower()
     raw_format = quant_map.get("format")
     q_format = (
@@ -578,8 +682,7 @@ def _extract_quant_fields(
             f"supported: {supported}"
         )
     cfg_pair = (text_config, raw_config)
-    has_torch_dtype = bool(_first_str(cfg_pair, ("dtype", "torch_dtype")))
-    torch_dtype = _first_str(cfg_pair, ("dtype", "torch_dtype"), "bf16")
+    torch_dtype, has_torch_dtype = _extract_hf_torch_dtype(cfg_pair)
     bits, group_size = _extract_compressed_tensors_weights(quant_map)
     raw_act = _first_str((quant_map, text_config, raw_config), ("act_dtype",)).lower()
     if (
@@ -587,26 +690,24 @@ def _extract_quant_fields(
         and str(quant_map.get("activation_scheme") or "").strip().lower() == "none"
     ):
         raw_act = "bf16"
-    block_size_seq = as_sequence(
-        quant_map.get("weight_block_size") or quant_map.get("block_size")
-    )
-    block_k = _int_field(quant_map, ("weight_block_k", "block_k")) or _int_field(
-        text_config, ("weight_block_k",)
-    )
-    if (
-        not block_k
-        and block_size_seq
-        and (last := as_scalar_number(block_size_seq[-1]))
-        and int(last) > 0
-    ):
-        block_k = int(last)
+    block_k = _extract_quant_block_size(quant_map)
+    explicit_block_k = _int_field(
+        quant_map, ("weight_block_k", "block_k")
+    ) or _int_field(text_config, ("weight_block_k",))
+    if explicit_block_k > 0:
+        block_k = explicit_block_k
+    dense_unquantized = _quant_skips_attention(quant_map, num_layers, full_attn_layers)
+    expert_block_k: int | None = None
     if (
         not block_k
         and q_method == SUB_BYTE_QUANT_GROUP_METHOD
         and 0 < bits < BITS_FP8
         and group_size > 0
     ):
-        block_k = group_size
+        if dense_unquantized:
+            expert_block_k = group_size
+        else:
+            block_k = group_size
     return _QuantFields(
         torch_dtype=torch_dtype,
         quant_method=q_method,
@@ -618,9 +719,8 @@ def _extract_quant_fields(
         weight_block_k=block_k,
         has_quant_config=bool(quant_map),
         has_explicit_torch_dtype=has_torch_dtype,
-        dense_unquantized=_quant_skips_attention(
-            quant_map, num_layers, full_attn_layers
-        ),
+        dense_unquantized=dense_unquantized,
+        expert_weight_block_k=expert_block_k,
     )
 
 
@@ -718,7 +818,7 @@ def _resolve_dsa_fields(
     text_config: Mapping[str, object], num_layers: int, attn_layers: int
 ) -> tuple[int, int, int, int]:
     """Return `(index_topk, index_head_dim, index_n_heads, num_indexer_layers)`."""
-    dsa_map = as_mapping(text_config.get("dsa_config")) or {}
+    dsa_map = _require_opt_mapping(text_config, "dsa_config")
     cfg: dict[str, object] = {**dsa_map, **text_config}
     if (dsa_layers := as_sequence(dsa_map.get("dsa_layers"))) and not cfg.get(
         "num_indexer_layers"
@@ -740,10 +840,21 @@ def _extract_moe_dims(
 ) -> tuple[int, int, int, int, int, int]:
     """Return MoE layer and hidden-dimension tuple from `text_config`."""
     num_experts = _int_field(text_config, ("num_experts", "n_routed_experts"))
-    mlp_only = as_sequence(text_config.get("mlp_only_layers"))
-    dense_prefix_layers = _int_field(text_config, ("first_k_dense_replace",)) or (
-        len(mlp_only) if mlp_only is not None else 0
-    )
+    raw_mlp_only = text_config.get("mlp_only_layers")
+    if raw_mlp_only is not None and as_sequence(raw_mlp_only) is None:
+        _arch_err("mlp_only_layers must be a sequence")
+    mlp_only = _validated_layer_indices(raw_mlp_only, "mlp_only_layers", num_layers)
+    if text_config.get("first_k_dense_replace") is not None:
+        dense_prefix_layers = _int_field(text_config, ("first_k_dense_replace",))
+    elif mlp_only is not None:
+        dense_prefix_layers = len(mlp_only)
+    else:
+        dense_prefix_layers = 0
+    if num_layers > 0 and dense_prefix_layers > num_layers:
+        _arch_err(
+            f"first_k_dense_replace ({dense_prefix_layers}) > "
+            f"num_hidden_layers ({num_layers})"
+        )
     moe_layers = max(0, num_layers - dense_prefix_layers) * (num_experts > 0)
     default_ffn_size = (
         0 if (num_layers > 0 and moe_layers == num_layers) else 4 * hidden_size
@@ -793,6 +904,11 @@ def _validate_hf_profile(
             f"num_hidden_layers ({profile.num_layers})",
         ),
         (
+            not (0 <= profile.num_moe_layers <= profile.num_layers),
+            f"num_moe_layers ({profile.num_moe_layers}) must lie in "
+            f"[0, num_hidden_layers={profile.num_layers}]",
+        ),
+        (
             profile.num_kv_heads < 0
             or profile.num_kv_heads > profile.num_attention_heads,
             f"Invalid num_kv_heads ({profile.num_kv_heads}) for "
@@ -828,13 +944,19 @@ def parse_hf_config_profile(
 ) -> ModelProfile:
     """Parse a HuggingFace config mapping without enforcing preset identity."""
     text_config = _extract_text_subconfig(raw_config)
-    model_type = (
-        str(text_config.get("model_type") or raw_config.get("model_type") or "")
-        .strip()
-        .lower()
-    )
-    linear_config = as_mapping(text_config.get("linear_attn_config")) or {}
-    raw_layer_types = as_sequence(text_config.get("layer_types"))
+    model_type = _first_str((text_config, raw_config), ("model_type",)).lower()
+    for cfg_map in (text_config, raw_config):
+        if cfg_map.get("vocab_size") is not None:
+            _int_field(cfg_map, ("vocab_size",), lo=1)
+    linear_config = _require_opt_mapping(text_config, "linear_attn_config")
+    raw_lt = text_config.get("layer_types")
+    raw_layer_types: tuple[object, ...] | None = None
+    if raw_lt is not None:
+        raw_layer_types = as_sequence(raw_lt)
+        if not raw_layer_types:
+            _arch_err("layer_types must be a non-empty sequence of strings")
+        if any(type(tok) is not str for tok in raw_layer_types):
+            _arch_err("layer_types entries must be strings")
     num_layers = _int_field(text_config, ("num_hidden_layers",))
     hidden_size = _int_field(text_config, ("hidden_size",))
     num_heads = _int_field(text_config, ("num_attention_heads",))
@@ -856,6 +978,8 @@ def parse_hf_config_profile(
         text_config, num_layers, attn_layers
     )
     w_dtype, exp_dtype, dtype_src = _infer_quant_dtypes_with_source(quant)
+    attn_gate = _hf_bool_field(text_config, "attn_output_gate")
+    mla_gate = _hf_bool_field(text_config, "mla_use_output_gate")
     profile = ModelProfile(
         name=name,
         num_layers=num_layers,
@@ -915,22 +1039,15 @@ def parse_hf_config_profile(
         expert_dtype=exp_dtype,
         act_dtype=str(quant.raw_activation_dtype or "").lower(),
         weight_block_k=quant.weight_block_k,
+        expert_weight_block_k=quant.expert_weight_block_k,
         # Apply TPU serving cache policy rather than HF mamba_ssm_dtype.
         state_dtype=_default_serving_state_dtype(model_type),
         model_type=model_type,
-        has_attn_output_gate=bool(
-            text_config.get("attn_output_gate", False)
-            or text_config.get("mla_use_output_gate", False)
-        ),
+        has_attn_output_gate=attn_gate or mla_gate,
         dtype_source=dtype_src,
     )
     _validate_hf_profile(profile, raw_layer_types)
     return finalize_model_profile(profile)
-
-
-def supports_hf_config(raw_config: Mapping[str, object]) -> None:
-    """Validate that a HuggingFace config mapping matches a shipped preset."""
-    _adopt_matching_preset_name(parse_hf_config_profile(raw_config, name="model"))
 
 
 def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelProfile:
@@ -942,6 +1059,12 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
         ints[key] = scalar_int(entry[key], f"{slug}.{key}")
     for key, default in PRESET_OPTIONAL_INT_DEFAULTS.items():
         ints[key] = scalar_int(entry.get(key, default), f"{slug}.{key}")
+    raw_expert_block = entry.get("expert_weight_block_k")
+    expert_block_k = (
+        _checked_int(raw_expert_block, f"{slug}.expert_weight_block_k", lo=0)
+        if raw_expert_block is not None
+        else None
+    )
     model_type = str(entry.get("model_type", ""))
     default_state_dtype = _default_serving_state_dtype(model_type)
     profile = finalize_model_profile(
@@ -962,6 +1085,7 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
                 str(item) for item in (as_sequence(entry.get("layer_families")) or ())
             ),
             dtype_source=f"preset ({slug})",
+            expert_weight_block_k=expert_block_k,
         )
     )
     allowed = SUPPORTED_ONCHIP_FAMILIES | STRUCTURAL_LAYER_TAGS
@@ -1118,6 +1242,7 @@ def _identity_view(profile: ModelProfile) -> ModelProfile:
         kv_dtype="",
         state_dtype="",
         weight_block_k=0,
+        expert_weight_block_k=None,
         dtype_source="",
         layer_families=(),
         model_type=profile.model_type.strip().lower().removesuffix("_text"),
@@ -1152,68 +1277,84 @@ def _adopt_matching_preset_name(profile: ModelProfile) -> ModelProfile:
     )
 
 
-def _apply_preset_dtype_overrides(
-    model_profile: ModelProfile, overrides: DtypeOverrides
-) -> ModelProfile:
-    """Return `model_profile` updated with any explicit dtype override flags."""
+def _validated_precision_overrides(overrides: DtypeOverrides) -> dict[str, str]:
+    """Normalize and validate non-None precision override flags."""
     pairs: tuple[tuple[str, str | None], ...] = (
         ("weight_dtype", overrides.get("weight_dtype")),
         ("expert_dtype", overrides.get("expert_dtype")),
+        ("act_dtype", overrides.get("act_dtype")),
         ("kv_dtype", overrides.get("kv_dtype")),
         ("state_dtype", overrides.get("state_dtype")),
-        ("act_dtype", overrides.get("act_dtype")),
     )
-    normalized_overrides = {k: v.strip().lower() for k, v in pairs if v is not None}
+    normalized = {k: v.strip().lower() for k, v in pairs if v is not None}
     for field_name in ("weight_dtype", "expert_dtype"):
         if (
-            dtype_val := normalized_overrides.get(field_name)
+            dtype_val := normalized.get(field_name)
         ) is not None and dtype_val not in SUPPORTED_OVERRIDE_DTYPES:
             _arch_err(
                 f"Unsupported {field_name}={dtype_val!r}; "
                 f"supported: {sorted(SUPPORTED_OVERRIDE_DTYPES)}"
             )
-    normalized_overrides = {
-        k: _require_known_dtype(v, k) for k, v in normalized_overrides.items()
-    }
-    weight_override = normalized_overrides.get("weight_dtype")
-    resolved_weight = (weight_override or model_profile.weight_dtype).lower()
-    distinct_exp = bool(
-        model_profile.expert_dtype
-        and model_profile.expert_dtype.lower() != model_profile.weight_dtype.lower()
-    )
-    resolved_expert = normalized_overrides.get(
-        "expert_dtype",
-        model_profile.expert_dtype.lower()
-        if distinct_exp
-        else (weight_override or model_profile.expert_dtype.lower()),
-    )
-    if "act_dtype" in normalized_overrides:
-        resolved_act = normalized_overrides["act_dtype"]
-    elif weight_override is not None:
-        resolved_act = (
-            "fp8"
-            if resolved_weight in QUANT_SUB_8BIT_WEIGHT_DTYPES
-            else resolved_weight
+    if (act_val := normalized.get("act_dtype")) is not None and (
+        act_val not in VALID_ACT_DTYPES
+    ):
+        _cfg_err(
+            f"Unsupported act_dtype={act_val!r}; expected {sorted(VALID_ACT_DTYPES)}"
         )
+    return {k: _require_known_dtype(v, k) for k, v in normalized.items()}
+
+
+def resolve_precision(
+    model_profile: ModelProfile, overrides: DtypeOverrides
+) -> ModelProfile:
+    """Resolve precision overrides with isolated block sizes and field provenance."""
+    normalized = _validated_precision_overrides(overrides)
+    if not normalized:
+        return model_profile
+    cur_weight = model_profile.weight_dtype.strip().lower()
+    cur_expert = (model_profile.expert_dtype or cur_weight).strip().lower()
+    resolved_weight = normalized.get("weight_dtype", cur_weight)
+    weight_changed = resolved_weight != cur_weight
+    distinct_exp = bool(model_profile.expert_dtype and cur_expert != cur_weight)
+    expert_override = normalized.get("expert_dtype")
+    if expert_override is not None:
+        resolved_expert = expert_override
+    elif weight_changed and not distinct_exp:
+        resolved_expert = resolved_weight
     else:
-        resolved_act = model_profile.act_dtype
+        resolved_expert = cur_expert
+    expert_changed = resolved_expert != cur_expert
+    prev_fields = {
+        "weight_dtype": cur_weight,
+        "expert_dtype": cur_expert,
+        "act_dtype": model_profile.act_dtype.strip().lower(),
+        "kv_dtype": model_profile.kv_dtype.strip().lower(),
+        "state_dtype": model_profile.state_dtype.strip().lower(),
+    }
+    resolved_fields = {k: normalized.get(k, v) for k, v in prev_fields.items()}
+    resolved_fields["weight_dtype"] = resolved_weight
+    resolved_fields["expert_dtype"] = resolved_expert
+    changed_fields = [k for k, v in resolved_fields.items() if v != prev_fields[k]]
+    if not changed_fields:
+        return model_profile
     updated = replace(
         model_profile,
-        weight_dtype=resolved_weight,
-        expert_dtype=resolved_expert,
-        act_dtype=resolved_act,
-        kv_dtype=normalized_overrides.get("kv_dtype", model_profile.kv_dtype).lower(),
-        state_dtype=normalized_overrides.get(
-            "state_dtype", model_profile.state_dtype
-        ).lower(),
-        dtype_source=(
-            "flag"
-            if any(
-                k in normalized_overrides
-                for k in ("weight_dtype", "expert_dtype", "act_dtype")
-            )
-            else model_profile.dtype_source
+        weight_dtype=resolved_fields["weight_dtype"],
+        expert_dtype=resolved_fields["expert_dtype"],
+        act_dtype=resolved_fields["act_dtype"],
+        kv_dtype=resolved_fields["kv_dtype"],
+        state_dtype=resolved_fields["state_dtype"],
+        weight_block_k=(
+            CANONICAL_WEIGHT_BLOCK_K[resolved_weight]
+            if weight_changed
+            else model_profile.weight_block_k
         ),
+        expert_weight_block_k=(
+            CANONICAL_WEIGHT_BLOCK_K[resolved_expert]
+            if expert_override is not None and expert_changed
+            else model_profile.expert_weight_block_k
+        ),
+        dtype_source=f"flag ({', '.join(changed_fields)})",
     )
     _validate_dtype_fields(updated)
     return updated
@@ -1229,7 +1370,7 @@ def model_profile_from_hf_config(
         parse_hf_config_profile(raw_config, name=name)
     )
     if any(val is not None for val in overrides.values()):
-        return _apply_preset_dtype_overrides(matched, overrides)
+        return resolve_precision(matched, overrides)
     return matched
 
 
@@ -1281,11 +1422,7 @@ def resolve_model_profile(
     """Resolve a ModelProfile from a preset, repo alias, dict, or config path."""
     has_overrides = any(val is not None for val in overrides.values())
     if type(target) is ModelProfile:
-        return (
-            _apply_preset_dtype_overrides(target, overrides)
-            if has_overrides
-            else target
-        )
+        return resolve_precision(target, overrides) if has_overrides else target
     if isinstance(target, Mapping):
         return model_profile_from_hf_config(target, name="model", **overrides)
     raw = str(target).strip()
@@ -1310,7 +1447,7 @@ def resolve_model_profile(
         and (preset_key := REGISTERED_MODEL_ALIASES.get(tail)) is not None
         and not raw.endswith(".json")
     ):
-        return _apply_preset_dtype_overrides(MODEL_PRESETS[preset_key], overrides)
+        return resolve_precision(MODEL_PRESETS[preset_key], overrides)
     if (snap := resolve_hf_snapshot_config(raw)) is not None:
         return model_profile_from_hf_config(
             _load_json_mapping(snap), name=tail, **overrides

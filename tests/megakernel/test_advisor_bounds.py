@@ -38,6 +38,7 @@ from vllm_torchtpu.megakernel.advisor import (
     specs,
     vmem,
 )
+from vllm_torchtpu.megakernel.advisor.roofline import _build_scope_context
 from vllm_torchtpu.megakernel.core import exec_spec as core_exec_spec
 from vllm_torchtpu.megakernel.core import modules as core_modules
 from vllm_torchtpu.megakernel.core.dma import vmem as core_vmem
@@ -71,6 +72,33 @@ def _scope_by_name(
         Matching `ScopeEstimate` entry.
     """
     return next(est for est in scopes if est.scope == name)
+
+
+def _validate_workload(
+    profile: advisor.ModelProfile | str | Mapping[str, object],
+    chip: advisor.ChipSpec | str,
+    workload: advisor.WorkloadSpec,
+) -> tuple[str, ...]:
+    """Validate scalar budgets, sharding divisibility, and serving HBM pool fit.
+
+    Returns:
+        Tuple of violation tags; empty when the workload fits hardware and HBM.
+    """
+    resolved_profile = advisor.resolve_model_profile(profile)
+    chip_spec = advisor.resolve_chip_spec(chip)
+    reasons, has_hard = vmem.collect_validation_reasons(
+        resolved_profile, workload, chip_spec
+    )
+    if has_hard:
+        return tuple(reasons)
+    scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
+    if roofline.is_hbm_pool_overflow(
+        scope_context.hbm_used,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
+    ):
+        reasons.append("hbm_pool_overflow")
+    return tuple(reasons)
 
 
 def _out_of_scope_params(
@@ -823,7 +851,7 @@ def test_subchannel_vec_moe_bounded_by_predequant_or_unpadded() -> None:
     )
     without_subchannel = _scope_by_name(
         advisor.evaluate_scopes(
-            dataclasses.replace(k3, weight_block_k=0), wl, fast_mxu_hbm_chip
+            dataclasses.replace(k3, expert_weight_block_k=0), wl, fast_mxu_hbm_chip
         ),
         "whole_step",
     )
@@ -1376,13 +1404,13 @@ def test_physical_config_rejects_undersized_slice_and_invalid_combos() -> None:
     cv6e = advisor.resolve_chip_spec("v6e")
 
     dense_small, _ = _single_layer_profile("dense_mlp")
-    assert roofline.validate_workload(
+    assert _validate_workload(
         dense_small,
         c7x,
         advisor.WorkloadSpec(phase="decode", batch=4, dp=1, tp=4, ep=1),
     ) == ("slice_topology_unsupported",)
     assert set(
-        roofline.validate_workload(
+        _validate_workload(
             q35, c7x, advisor.WorkloadSpec(phase="decode", batch=4, dp=1, tp=4, ep=4)
         )
     ) == {"slice_topology_unsupported", "hbm_pool_overflow"}
@@ -1390,13 +1418,9 @@ def test_physical_config_rejects_undersized_slice_and_invalid_combos() -> None:
     bad_batch_wl = advisor.WorkloadSpec(phase="decode", batch=4, dp=8, tp=8)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, bad_batch_wl, c7x)
-    assert "batch_not_divisible_by_dp" in roofline.validate_workload(
-        q35, c7x, bad_batch_wl
-    )
+    assert "batch_not_divisible_by_dp" in _validate_workload(q35, c7x, bad_batch_wl)
 
-    reasons_v6e = roofline.validate_workload(
-        q35, cv6e, advisor.WorkloadSpec(tp=8, batch=4)
-    )
+    reasons_v6e = _validate_workload(q35, cv6e, advisor.WorkloadSpec(tp=8, batch=4))
     assert "hbm_pool_overflow" in reasons_v6e
 
 
@@ -1430,19 +1454,19 @@ def test_gdn_linear_head_divisibility_reasons() -> None:
         base_prof, linear_value_heads=18, linear_key_heads=16
     )
     wl_tp16 = advisor.WorkloadSpec(phase="decode", batch=1, tp=16)
-    reasons_v = roofline.validate_workload(bad_v_prof, c7x, wl_tp16)
+    reasons_v = _validate_workload(bad_v_prof, c7x, wl_tp16)
     assert "linear_v_heads_not_divisible_by_tp" in reasons_v
 
     bad_k_prof = dataclasses.replace(
         base_prof, linear_value_heads=16, linear_key_heads=12
     )
-    reasons_k = roofline.validate_workload(bad_k_prof, c7x, wl_tp16)
+    reasons_k = _validate_workload(bad_k_prof, c7x, wl_tp16)
     assert "linear_k_heads_not_divisible_by_tp" in reasons_k
 
     rep_prof = dataclasses.replace(
         base_prof, linear_value_heads=128, linear_key_heads=16
     )
-    reasons_rep = roofline.validate_workload(
+    reasons_rep = _validate_workload(
         rep_prof, c7x, advisor.WorkloadSpec(phase="decode", batch=1, tp=32)
     )
     assert "linear_v_heads_not_divisible_by_tp" not in reasons_rep
@@ -1605,7 +1629,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         or (profile.linear_key_heads % 32 == 0 and profile.linear_value_heads % 32 == 0)
     ):
         bad_rank_wl = advisor.WorkloadSpec(phase="decode", batch=1, tp=32, ep=1)
-        if not roofline.validate_workload(ok_profile, "tpu7x", bad_rank_wl):
+        if not _validate_workload(ok_profile, "tpu7x", bad_rank_wl):
             bad_rank_whole = _scope_by_name(
                 advisor.evaluate_scopes(ok_profile, bad_rank_wl, "tpu7x"),
                 "whole_step",
@@ -1674,7 +1698,8 @@ def test_rows_above_single_call_limit_priced_as_microbatches() -> None:
     assert two_call_est.ops_per_step == two_calls * one_call.ops_per_step
     assert two_call_est.num_vmem_splits == two_calls * one_call.num_vmem_splits
     assert two_call_est.step_bound_us == pytest.approx(
-        two_calls * one_call.step_bound_us, abs=1e-4
+        two_calls * one_call.step_bound_us,
+        abs=two_calls * ROUND_HALF_UNIT_US + 1e-4,
     )
     assert two_call_est.step_weight_gb == pytest.approx(
         two_calls * one_call.step_weight_gb, abs=1e-4
@@ -1699,7 +1724,7 @@ def test_max_rows_per_call_below_one_request_is_config_error() -> None:
 
 
 def test_validate_workload_names_row_limit_below_one_request() -> None:
-    """Verify non-raising validate_workload reports row limit below one request."""
+    """Verify non-raising _validate_workload reports row limit below one request."""
     rows_per_req = 4
     workload = advisor.WorkloadSpec(
         phase="verify",
@@ -1711,11 +1736,11 @@ def test_validate_workload_names_row_limit_below_one_request() -> None:
         ep=8,
         max_rows_per_call=rows_per_req - 1,
     )
-    assert roofline.validate_workload("qwen3.5-397b", "tpu7x", workload) == (
+    assert _validate_workload("qwen3.5-397b", "tpu7x", workload) == (
         "row_limit_below_request",
     )
     one_req = dataclasses.replace(workload, max_rows_per_call=rows_per_req)
-    assert roofline.validate_workload("qwen3.5-397b", "tpu7x", one_req) == ()
+    assert _validate_workload("qwen3.5-397b", "tpu7x", one_req) == ()
 
 
 def test_rows_above_default_buckets_flagged() -> None:
@@ -2259,7 +2284,7 @@ def test_mixed_precision_attention_qk_pv_executes_at_bf16_peak() -> None:
 
 
 def test_subchannel_quantization_vector_bottleneck() -> None:
-    """Verify subchannel block_k < 512 adds exact vector ops while >=512/BF16 add 0."""
+    """Verify subchannel block_k < 512 matches Strategy B at small T."""
     chip = dataclasses.replace(
         advisor.resolve_chip_spec("tpu7x"),
         hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
@@ -2270,7 +2295,7 @@ def test_subchannel_quantization_vector_bottleneck() -> None:
     wl = advisor.WorkloadSpec(
         phase="prefill",
         batch=1,
-        isl=2048,
+        isl=8,
         osl=0,
         tp=8,
         op_overhead_us=0.0,
@@ -2334,6 +2359,306 @@ def test_subchannel_quantization_vector_bottleneck() -> None:
         ).compute_us,
         abs=_REPORT_ROUND_TOL_US,
     )
+
+
+def test_dense_subchannel_dequant_caps_by_strategy_a() -> None:
+    """Verify dense subchannel dequant uses min(Strategy A, Strategy B) per op."""
+    chip = dataclasses.replace(
+        advisor.resolve_chip_spec("tpu7x"),
+        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
+        fp8_flops_per_s=_UNBOUNDED_RATE,
+        bf16_flops_per_s=_UNBOUNDED_RATE,
+        vector_f32_ops_per_s=1e11,
+    )
+    wl = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=2048,
+        osl=0,
+        tp=8,
+        op_overhead_us=0.0,
+        dispatch_regime="zero_floor",
+    )
+    dense_small = models.finalize_model_profile(
+        advisor.ModelProfile(
+            name="subchan-dense-cap",
+            num_layers=4,
+            num_attention_layers=4,
+            num_moe_layers=0,
+            hidden_size=1024,
+            intermediate_size=2048,
+            num_attention_heads=8,
+            num_kv_heads=8,
+            head_dim=128,
+            weight_dtype="fp8",
+            kv_dtype="fp8",
+            act_dtype="bf16",
+            weight_block_k=128,
+        )
+    )
+    c_128 = _scope_by_name(
+        advisor.evaluate_scopes(dense_small, wl, chip), "per_op"
+    ).compute_us
+    c_0 = _scope_by_name(
+        advisor.evaluate_scopes(
+            dataclasses.replace(dense_small, weight_block_k=0), wl, chip
+        ),
+        "per_op",
+    ).compute_us
+    local_qkv = 1024 * 2 * (128 + 128)
+    local_ffn = 3 * 1024 * (2048 // 8)
+    base_dense_params = 4 * (local_qkv + local_ffn)
+    strat_a_us = (
+        base_dense_params
+        / (constants.VECTOR_MAX_ELEMENTS_PER_WORD * chip.vector_f32_ops_per_s)
+        * 1e6
+    )
+    strat_b_us = (
+        constants.SUBCHANNEL_VPU_OPS_PER_BLOCK
+        * wl.isl
+        * base_dense_params
+        / dense_small.weight_block_k
+        / chip.vector_f32_ops_per_s
+        * 1e6
+    )
+    assert strat_a_us < strat_b_us
+    assert c_128 - c_0 == pytest.approx(strat_a_us, abs=_REPORT_ROUND_TOL_US)
+
+
+def test_subchannel_dequant_time_helper_parity_across_dense_and_moe() -> None:
+    """Verify subchannel_dequant_time_s helper bounds, strict floor, and parity."""
+    vec_rate = 1e11
+    elems = 1_000_000.0
+    block_k = 128
+    # Below crossover (2 * tokens < block_k / 4): Strategy B dominates.
+    small_flops = 4.0 * elems
+    assert roofline.subchannel_dequant_time_s(
+        roofline.SubchannelDequantSpec(elems, block_k, 1.0),
+        small_flops,
+        vec_rate,
+        strict=False,
+    ) == pytest.approx((small_flops / block_k) / vec_rate)
+    # Above crossover: Strategy A caps at elems / (4 * vec_rate); >=512/BF16 give 0.0.
+    large_flops = 2000.0 * elems
+    assert roofline.subchannel_dequant_time_s(
+        roofline.SubchannelDequantSpec(elems, block_k, 1.0),
+        large_flops,
+        vec_rate,
+        strict=False,
+    ) == pytest.approx(elems / (constants.VECTOR_MAX_ELEMENTS_PER_WORD * vec_rate))
+    assert (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(elems, 512, 1.0),
+            large_flops,
+            vec_rate,
+            strict=False,
+        )
+        == 0.0
+    )
+    assert (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(elems, block_k, 2.0),
+            large_flops,
+            vec_rate,
+            strict=False,
+        )
+        == 0.0
+    )
+
+    k3 = advisor.resolve_model_profile("kimi-k3")
+    chip = dataclasses.replace(
+        advisor.resolve_chip_spec("tpu7x"),
+        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
+        bf16_flops_per_s=_UNBOUNDED_RATE,
+        fp8_flops_per_s=_UNBOUNDED_RATE,
+        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        collective_latency_s=0.0,
+    )
+    wl_moe = advisor.WorkloadSpec(
+        phase="decode",
+        batch=16,
+        tp=32,
+        ep=32,
+        op_overhead_us=0.0,
+        dispatch_regime="zero_floor",
+    )
+    with_exp = _scope_by_name(advisor.evaluate_scopes(k3, wl_moe, chip), "per_op")
+    no_exp = _scope_by_name(
+        advisor.evaluate_scopes(
+            dataclasses.replace(k3, expert_weight_block_k=0), wl_moe, chip
+        ),
+        "per_op",
+    )
+    ctx_k3 = _build_scope_context(k3, wl_moe, chip)
+    expert_bytes = constants.DTYPE_BYTES[k3.expert_dtype.lower()]
+    expert_block_k = k3.expert_weight_block_k or k3.weight_block_k
+    experts_local = k3.num_experts // wl_moe.ep
+    miss_prob = (1.0 - min(1.0, k3.top_k / k3.num_experts)) ** wl_moe.batch
+    experts_hit = max(1.0, experts_local * (1.0 - miss_prob))
+    routed_floor = ctx_k3.local_moe_layers * experts_hit * ctx_k3.exp_bytes
+    routed_ach_ratio = (
+        roofline.experts_hit_busiest(
+            wl_moe.batch, k3.top_k, k3.num_experts, experts_local, wl_moe.ep
+        )
+        / experts_hit
+    )
+    expected_floor_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                routed_floor / expert_bytes, expert_block_k, expert_bytes
+            ),
+            ctx_k3.flops_moe,
+            chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        * 1e6
+    )
+    routed_ach = routed_floor * routed_ach_ratio
+    expected_ach_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                routed_ach / expert_bytes, expert_block_k, expert_bytes
+            ),
+            routed_ach_ratio * ctx_k3.flops_moe,
+            chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        / wl_moe.efficiency.eta_dense
+        * 1e6
+    )
+    assert with_exp.compute_us - no_exp.compute_us == pytest.approx(
+        expected_floor_us, abs=_REPORT_ROUND_TOL_US
+    )
+    assert with_exp.step_achievable_us - no_exp.step_achievable_us == pytest.approx(
+        expected_ach_us, abs=_REPORT_ROUND_TOL_US
+    )
+
+
+def test_glm52_dsa_stage_prices_dense_subchannel_dequant() -> None:
+    """Verify GLM-5.2 DSA stage vector and total carry dense subchannel dequant."""
+    glm = advisor.resolve_model_profile("glm-5.2")
+    glm_128 = dataclasses.replace(glm, expert_weight_block_k=0)
+    glm_0 = dataclasses.replace(glm, weight_block_k=0, expert_weight_block_k=0)
+    tpu_chip = advisor.resolve_chip_spec("tpu7x")
+    weight_bytes = constants.DTYPE_BYTES[glm.weight_dtype.lower()]
+    for isl in (8, 4096):
+        wl = advisor.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=isl,
+            tp=16,
+            ep=16,
+            op_overhead_us=0.0,
+            dispatch_regime="zero_floor",
+        )
+        ctx_128 = _build_scope_context(glm_128, wl, tpu_chip)
+        vec_dsa_s = ctx_128.vec_ops_dsa / tpu_chip.vector_f32_ops_per_s
+        dsa_hbm_bw = ctx_128.dsa_kv_gather_bytes / max(1e-9, 3.0 * vec_dsa_s)
+        dsa_chip = dataclasses.replace(
+            tpu_chip,
+            hbm_bw_bytes_per_s=dsa_hbm_bw,
+            bf16_flops_per_s=_UNBOUNDED_RATE,
+            fp8_flops_per_s=_UNBOUNDED_RATE,
+            ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
+            ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+            collective_latency_s=0.0,
+        )
+        vec_chip = dataclasses.replace(dsa_chip, hbm_bw_bytes_per_s=_UNBOUNDED_RATE)
+        strat_a_s = ctx_128.base_dense_params / (
+            constants.VECTOR_MAX_ELEMENTS_PER_WORD * tpu_chip.vector_f32_ops_per_s
+        )
+        strat_b_s = (
+            constants.SUBCHANNEL_VPU_OPS_PER_BLOCK
+            * ctx_128.active_tokens
+            * ctx_128.base_dense_params
+            / glm.weight_block_k
+        ) / tpu_chip.vector_f32_ops_per_s
+        expected_floor_s = min(strat_a_s, strat_b_s)
+        expected_ach_s = expected_floor_s / wl.efficiency.eta_dense
+        expected_helper_s = roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                ctx_128.base_dense_params, glm.weight_block_k, weight_bytes
+            ),
+            constants.SUBCHANNEL_VPU_OPS_PER_BLOCK
+            * ctx_128.active_tokens
+            * ctx_128.base_dense_params,
+            tpu_chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        assert expected_floor_s == pytest.approx(expected_helper_s, rel=1e-12)
+        dsa_128 = _scope_by_name(
+            advisor.evaluate_scopes(glm_128, wl, dsa_chip), "per_op"
+        )
+        dsa_0 = _scope_by_name(advisor.evaluate_scopes(glm_0, wl, dsa_chip), "per_op")
+        assert dsa_128.chain_us > dsa_128.compute_us
+        assert dsa_128.chain_us - dsa_0.chain_us == pytest.approx(
+            expected_floor_s * 1e6, abs=_REPORT_ROUND_TOL_US
+        )
+        vec_128 = _scope_by_name(
+            advisor.evaluate_scopes(glm_128, wl, vec_chip), "per_op"
+        )
+        vec_0 = _scope_by_name(advisor.evaluate_scopes(glm_0, wl, vec_chip), "per_op")
+        assert vec_128.binding_unit == "vector"
+        assert vec_128.step_achievable_us - vec_0.step_achievable_us == pytest.approx(
+            expected_ach_s * 1e6, abs=_REPORT_ROUND_TOL_US
+        )
+
+    glm_128_nomoe = dataclasses.replace(glm, num_moe_layers=0)
+    glm_0_nomoe = dataclasses.replace(glm, num_moe_layers=0, weight_block_k=0)
+    flip_wl = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=4096,
+        tp=16,
+        ep=16,
+        op_overhead_us=0.0,
+        dispatch_regime="zero_floor",
+    )
+    ctx_flip = _build_scope_context(glm_128_nomoe, flip_wl, tpu_chip)
+    dense_inter = math.ceil(glm_128_nomoe.intermediate_size / ctx_flip.eff_tp)
+    vec_ops_dense = (
+        constants.RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM
+        * max(1, glm_128_nomoe.residual_streams)
+        * ctx_flip.active_tokens
+        * (glm_128_nomoe.hidden_size / ctx_flip.eff_tp)
+        * ctx_flip.layers_local
+        + constants.SWIGLU_ACT_VEC_OPS_PER_ELEM
+        * ctx_flip.active_tokens
+        * dense_inter
+        * ctx_flip.layers_local
+        + ctx_flip.vec_ops_pre_dsa_extra
+        + ctx_flip.vec_ops_dsa
+    )
+    base_vec_s = vec_ops_dense / tpu_chip.vector_f32_ops_per_s
+    sub_s = roofline.subchannel_dequant_time_s(
+        roofline.SubchannelDequantSpec(
+            ctx_flip.base_dense_params, glm.weight_block_k, weight_bytes
+        ),
+        constants.SUBCHANNEL_VPU_OPS_PER_BLOCK
+        * ctx_flip.active_tokens
+        * ctx_flip.base_dense_params,
+        tpu_chip.vector_f32_ops_per_s,
+        strict=False,
+    )
+    mxu_rate = ctx_flip.flops_dense / (base_vec_s + 0.5 * sub_s)
+    flip_chip = dataclasses.replace(
+        tpu_chip,
+        hbm_bw_bytes_per_s=_UNBOUNDED_RATE,
+        fp8_flops_per_s=mxu_rate,
+        bf16_flops_per_s=mxu_rate,
+        ici_link_bw_bytes_per_s=_UNBOUNDED_RATE,
+        ici_egress_bw_bytes_per_s=_UNBOUNDED_RATE,
+        collective_latency_s=0.0,
+    )
+    flip_0 = _scope_by_name(
+        advisor.evaluate_scopes(glm_0_nomoe, flip_wl, flip_chip), "per_op"
+    )
+    flip_128 = _scope_by_name(
+        advisor.evaluate_scopes(glm_128_nomoe, flip_wl, flip_chip), "per_op"
+    )
+    assert flip_0.binding_unit == "matmul"
+    assert flip_128.binding_unit == "vector"
 
 
 def test_strict_vector_floor_uses_packed_element_rate() -> None:
@@ -2685,7 +3010,7 @@ def test_pcp_sharding_kv_scaling_and_attention_conservation() -> None:
         phase="prefill", batch=1, isl=4096, tp=32, ep=32, pcp=1
     )
     wl_pcp32 = dataclasses.replace(wl_pcp1, pcp=32)
-    assert "hbm_pool_overflow" not in roofline.validate_workload(k3, chip, wl_pcp32)
+    assert "hbm_pool_overflow" not in _validate_workload(k3, chip, wl_pcp32)
     k3_c1 = _scope_by_name(advisor.evaluate_scopes(k3, wl_pcp1, chip), "per_op")
     k3_c32 = _scope_by_name(advisor.evaluate_scopes(k3, wl_pcp32, chip), "per_op")
     assert _non_weight_hbm_us(k3_c32, chip) * 32.0 == pytest.approx(
@@ -2700,7 +3025,7 @@ def test_pcp_sharding_kv_scaling_and_attention_conservation() -> None:
 
     glm_base = advisor.WorkloadSpec(phase="prefill", batch=1, isl=4096, tp=16, ep=16)
     g1 = _scope_by_name(advisor.evaluate_scopes(glm, glm_base, chip), "per_op")
-    glm_nomoe = dataclasses.replace(glm, num_moe_layers=0)
+    glm_nomoe = dataclasses.replace(glm, num_moe_layers=0, weight_block_k=0)
     gnm1 = _scope_by_name(advisor.evaluate_scopes(glm_nomoe, glm_base, chip), "per_op")
     for pcp_factor in (4, 16):
         gp = _scope_by_name(
@@ -2851,22 +3176,50 @@ def test_glm52_dsa_prefill_continuous_across_topk_and_blocked() -> None:
         assert _non_weight_hbm_us(scaled, chip) == pytest.approx(
             base_non_weight_hbm / pcp_deg, rel=0.01
         )
-    glm_nomoe = dataclasses.replace(glm, num_moe_layers=0)
+    glm_nomoe = dataclasses.replace(glm, num_moe_layers=0, weight_block_k=0)
     nomoe_4096 = _scope_by_name(
         advisor.evaluate_scopes(
             glm_nomoe, dataclasses.replace(base_wl, isl=4096, pcp=1), chip
         ),
         "per_op",
     )
+    glm_nomoe_blocked = dataclasses.replace(glm, num_moe_layers=0)
+    vec_chip = dataclasses.replace(
+        chip, bf16_flops_per_s=_UNBOUNDED_RATE, fp8_flops_per_s=_UNBOUNDED_RATE
+    )
     for pcp_deg in (4, 16):
+        scaled_wl = dataclasses.replace(base_wl, isl=4096, pcp=pcp_deg)
         nomoe_scaled = _scope_by_name(
-            advisor.evaluate_scopes(
-                glm_nomoe, dataclasses.replace(base_wl, isl=4096, pcp=pcp_deg), chip
-            ),
+            advisor.evaluate_scopes(glm_nomoe, scaled_wl, chip),
             "per_op",
         )
         assert nomoe_scaled.compute_us == pytest.approx(
             nomoe_4096.compute_us / pcp_deg, rel=0.01
+        )
+        blocked_scaled = _scope_by_name(
+            advisor.evaluate_scopes(glm_nomoe_blocked, scaled_wl, chip),
+            "per_op",
+        )
+        nomoe_vec = _scope_by_name(
+            advisor.evaluate_scopes(glm_nomoe, scaled_wl, vec_chip),
+            "per_op",
+        )
+        blocked_vec = _scope_by_name(
+            advisor.evaluate_scopes(glm_nomoe_blocked, scaled_wl, vec_chip),
+            "per_op",
+        )
+        ctx_blocked = _build_scope_context(glm_nomoe_blocked, scaled_wl, chip)
+        strat_a_us = (
+            ctx_blocked.base_dense_params
+            / (constants.VECTOR_MAX_ELEMENTS_PER_WORD * chip.vector_f32_ops_per_s)
+            * 1e6
+        )
+        assert blocked_vec.compute_us - nomoe_vec.compute_us == pytest.approx(
+            strat_a_us, abs=_REPORT_ROUND_TOL_US
+        )
+        assert blocked_scaled.compute_us == pytest.approx(
+            max(nomoe_scaled.compute_us, nomoe_vec.compute_us + strat_a_us),
+            abs=_REPORT_ROUND_TOL_US,
         )
 
 
@@ -3033,10 +3386,10 @@ def test_microbatched_host_head_reclassifies_binding_unit() -> None:
 def test_validate_workload_and_advise_inputs_agree_on_bounds(
     workload: advisor.WorkloadSpec,
 ) -> None:
-    """Verify validate_workload and validate_advise_inputs reject invalid budgets."""
+    """Verify _validate_workload and validate_advise_inputs reject invalid budgets."""
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     chip = advisor.resolve_chip_spec("tpu7x")
-    assert roofline.validate_workload(q35, chip, workload)
+    assert _validate_workload(q35, chip, workload)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, workload, chip)
 
@@ -3062,7 +3415,7 @@ def test_pcp_dcp_coupling_and_chunked_prefill_kv_reads() -> None:
     bad_wl = advisor.WorkloadSpec(
         phase="prefill", batch=1, isl=1024, tp=1, ep=1, dcp=4, pcp=4
     )
-    assert roofline.validate_workload(q35, chip, bad_wl)
+    assert _validate_workload(q35, chip, bad_wl)
     with pytest.raises(MegakernelConfigError):
         vmem.validate_advise_inputs(q35, bad_wl, chip)
 

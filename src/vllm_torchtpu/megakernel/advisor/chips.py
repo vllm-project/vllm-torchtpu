@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
@@ -36,6 +37,7 @@ from .constants import (
     TPU6E_TOPOLOGIES,
     TPU7X_TOPOLOGIES,
     USABLE_VMEM_RESERVE_BYTES,
+    VALID_ACT_DTYPES,
     UnsupportedChipError,
 )
 from .specs import public_calibration_path
@@ -99,6 +101,10 @@ class ChipSpec:
     vector_loads_per_cycle: int = 0
     clock_hz: float = 0.0
 
+    def __post_init__(self) -> None:
+        """Validate positive finite hardware rates, capacities, counts, and latency."""
+        _validate_chip_spec(self)
+
     @property
     def vector_load_cap_bytes_per_s(self) -> float:
         """Derived maximum vector register load bandwidth in bytes per second."""
@@ -111,7 +117,7 @@ class ChipSpec:
         weight_dtype = dtype.strip().lower()
         normalized_act_dtype = (act_dtype or "").strip().lower()
         if weight_dtype not in ALL_PEAK_FLOP_DTYPES or (
-            normalized_act_dtype and normalized_act_dtype not in ALL_PEAK_FLOP_DTYPES
+            normalized_act_dtype and normalized_act_dtype not in VALID_ACT_DTYPES
         ):
             msg = (
                 f"Unsupported dtype={dtype!r} or act_dtype={act_dtype!r} for peak_flops"
@@ -145,6 +151,63 @@ class ChipSpec:
             f"{dtype!r}; known: {sorted(table)}"
         )
         raise UnsupportedChipError(msg)
+
+
+def _validate_chip_brackets(chip: ChipSpec) -> None:
+    """Validate ordered finite latency and DCN bandwidth prior brackets on `chip`."""
+    expected_len = 2
+    for field_name, bracket, strict_positive in (
+        ("collective_latency_us_bracket", chip.collective_latency_us_bracket, False),
+        ("dcn_bw_gbps_bracket", chip.dcn_bw_gbps_bracket, True),
+    ):
+        if len(bracket) != expected_len or any(isinstance(v, bool) for v in bracket):
+            msg = f"ChipSpec.{field_name} must be 2 finite floats, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+        lo, hi = float(bracket[0]), float(bracket[1])
+        valid_lo = lo > 0.0 if strict_positive else lo >= 0.0
+        if not (math.isfinite(lo) and math.isfinite(hi) and valid_lo and lo <= hi):
+            msg = f"ChipSpec.{field_name} must be ordered bounds, got {bracket!r}"
+            raise errors.MegakernelConfigError(msg)
+
+
+def _validate_chip_spec(chip: ChipSpec) -> None:
+    """Validate hardware rates, capacities, counts, and latency bounds on `chip`."""
+    if not chip.name.strip():
+        msg = "ChipSpec requires non-empty name"
+        raise errors.MegakernelConfigError(msg)
+    for name, val, lo in (
+        ("cores_per_device", chip.cores_per_device, 1),
+        ("vmem_capacity_bytes", chip.vmem_capacity_bytes, 1),
+        ("vmem_usable_bytes", chip.vmem_usable_bytes, 1),
+        ("hbm_capacity_bytes", chip.hbm_capacity_bytes, 1),
+        ("min_slice_cores", chip.min_slice_cores, 1),
+        ("devices_per_chip", chip.devices_per_chip, 1),
+        ("vmem_fit_headroom_bytes", chip.vmem_fit_headroom_bytes, 0),
+        ("vector_register_bytes", chip.vector_register_bytes, 0),
+        ("vector_loads_per_cycle", chip.vector_loads_per_cycle, 0),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            msg = f"ChipSpec requires {name} >= {lo}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    for name, val, strict_pos in (
+        ("hbm_bw_bytes_per_s", chip.hbm_bw_bytes_per_s, True),
+        ("bf16_flops_per_s", chip.bf16_flops_per_s, True),
+        ("fp8_flops_per_s", chip.fp8_flops_per_s, True),
+        ("int8_flops_per_s", chip.int8_flops_per_s, True),
+        ("ici_egress_bw_bytes_per_s", chip.ici_egress_bw_bytes_per_s, True),
+        ("ici_link_bw_bytes_per_s", chip.ici_link_bw_bytes_per_s, True),
+        ("dcn_bw_gbps", chip.dcn_bw_gbps, True),
+        ("vector_f32_ops_per_s", chip.vector_f32_ops_per_s, True),
+        ("collective_latency_s", chip.collective_latency_s, False),
+        ("clock_hz", chip.clock_hz, False),
+    ):
+        fval = float(val) if isinstance(val, (int, float)) else math.nan
+        ok = math.isfinite(fval) and (fval > 0.0 if strict_pos else fval >= 0.0)
+        if isinstance(val, bool) or not ok:
+            bound = "> 0" if strict_pos else ">= 0"
+            msg = f"ChipSpec requires finite {name} {bound}, got {val!r}"
+            raise errors.MegakernelConfigError(msg)
+    _validate_chip_brackets(chip)
 
 
 class _BuiltinExtras(TypedDict):
@@ -366,12 +429,6 @@ def resolve_chip_spec(
 ) -> ChipSpec:
     """Resolve hardware ceiling parameters from sourced built-in tables."""
     if type(chip) is ChipSpec:
-        if chip.vector_f32_ops_per_s <= 0.0:
-            msg = (
-                "Custom ChipSpec requires positive vector_f32_ops_per_s, "
-                f"got {chip.vector_f32_ops_per_s}"
-            )
-            raise errors.MegakernelConfigError(msg)
         base = chip
     else:
         raw = _detect_auto_chip(str(chip).strip().lower().removeprefix("tpu_"))
