@@ -588,6 +588,13 @@ def test_member_is_rank_mod_the_group(monkeypatch):
 
 # ---------------------------------------------------------------- guards
 
+# The MLA cores' overflow flags: one "mla_<kind>_flag" operand an MLA kind
+# (8 x 128 int32 a rank, every word the core's 0 or 1), read after the call
+# and taken after the digest rows; the model layers of each kind.
+CORE = ["mla_t1_flag", "mla_t1~t1_flag", "mla_t3_flag"]
+CORE_KIND_LAYERS = {"t1": [3], "t1~t1": [4, 5, 7, 8], "t3": [6, 9]}
+CORE_LAYERS = {f"mla_{c}_flag": ls for c, ls in CORE_KIND_LAYERS.items()}
+
 # The DSA index guards (ruling 279): one row an indexer kind's
 # "dsai_<kind>_guard" operand after the own-token rows, its words at the
 # builder's places (CutServe.guard_readback "words").
@@ -865,6 +872,7 @@ def bind_through(
     counter_rows=(),
     digest_rows=(),
     digest_form="serve",
+    core_rows=(),
 ):
     """CutOp.bind on a fake build whose step's flags output holds the union's
     4 rows, `own_rows`, `guard_rows`, `counter_rows` and the rows of each of
@@ -872,8 +880,9 @@ def bind_through(
     the build (_build_cut_op) checks the stored step's output where bind
     calls it. The builder names the digests as CutServe does
     (digest_form "serve": digest_flag_rows and digest_readback) or on its
-    step function alone ("fn": fn.digest_rows, rows from part_ops). Returns
-    the op and the rows the build saw."""
+    step function alone ("fn": fn.digest_rows, rows from part_ops). The step
+    takes the MLA core flags `core_rows` as operands (no row of its flags
+    output). Returns the op and the rows the build saw."""
     import importlib
     import json
     import re
@@ -891,7 +900,7 @@ def bind_through(
     roles.update(
         {
             n: ("scratch", None, (8, 128), "int32")
-            for n in [*own_rows, *guard_rows, *counter_rows]
+            for n in [*own_rows, *guard_rows, *counter_rows, *core_rows]
         }
     )
     roles.update({n: ("scratch", None, (r, 128), "int32") for n, r in digest_rows})
@@ -925,6 +934,7 @@ def bind_through(
         fill_spec=lambda rank: dict(spec),
         static_tables=lambda rank: {},
         plan_arrays=lambda rank: {},
+        layers_by_kind=CORE_KIND_LAYERS,
     )
     if guard_rows:
         sv.guard_flag_rows = list(guard_rows)
@@ -962,6 +972,7 @@ def bind_through(
             read_form=lambda db, c: "gathered",
             cfg_of=lambda db, c: cfgs[c],
             staged=lambda db, c: False,
+            names=lambda c: {"flag": f"mla_{c}_flag"},
         ),
         "bottomup.templates.qsa_index": types.SimpleNamespace(
             STAGE_ROWS=8, DSA_PAGE_ROWS=8
@@ -1377,3 +1388,193 @@ def test_warm_up_counts_are_logged_not_totalled_and_the_counters_cleared():
     assert eng.warm["b128_round2"] == 5 and eng.warm["b128_flags_raised"] == 0
     assert all(int(t.abs().sum()) == 0 for t in op.args)
     assert eng.counter_totals() == {"steps": 0, "round2": 0}
+
+
+# ---------------------------------------------------------------- core flags
+
+
+def core_op(rank=9):
+    """A CutOp reading the union's and own-token rows from its flags output
+    and the MLA core flags CORE from their operands after the call (this
+    rank's 8 x 128 int32 each, as the core writes them)."""
+    from vllm_torchtpu.runner.mk_program import CutOp
+
+    op = CutOp.__new__(CutOp)
+    op.rank, op.own_out, op.flag_width = rank, True, 8
+    op.union = MT.UnionFlags(LABELS, CAPS, MEMBERS, RANKS)
+    op.flags = MT.StepFlags(
+        op.union,
+        MT.OwnFlags(OWN, OWN_LAYERS, MEMBERS, RANKS),
+        8,
+        core=MT.CoreFlags(CORE, CORE_LAYERS, MEMBERS, RANKS),
+    )
+    op.args = [torch.zeros((8, 128), dtype=torch.int32) for _ in CORE]
+    op.own_pos, op.guard_pos, op.counter_pos = (), (), ()
+    op.core_pos, op.core_views = (0, 1, 2), None
+    op.flags_dev = None
+    return op
+
+
+def core_engine(monkeypatch, op, others=None):
+    """An engine with one 128-row bucket whose step writes the next planted
+    bits ({core flag index: bit} or None) into this rank's core flag
+    operands, every word as the core writes them, and returns the union's
+    and own-token rows (none raised) in its flags output. The TP all-gather
+    lays the op's rows (CutOp.take_flags) at its rank and every other rank's
+    as the step's, where the reader takes core rows with the core flags of
+    `others` ({rank: {core flag index: bit}}) set."""
+    import vllm.distributed as vd
+
+    import vllm_torchtpu.utils as U
+
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.op, eng.ops, eng.rank = op, {128: op}, 0
+    eng.readback_left, eng.readback_at = 0, set()
+    eng._pending_reqs, eng.scratch = 32, []
+    eng.flag_check, eng._flag_reads = True, []
+    eng.counted = {}
+    plant, gathered = [], []
+    n_out = len(LABELS) + len(OWN)
+
+    def step(ids, pos, scratch):
+        bits = plant.pop(0) or {}
+        # (the core writes its flag whether or not the wrapper reads it)
+        for k, a in enumerate(op.args):
+            a[:] = int(bits.get(k, 0))
+        out = np.concatenate(
+            [
+                rows().reshape(RANKS, len(LABELS), 8),
+                np.zeros((RANKS, len(OWN), 8), np.int32),
+            ],
+            axis=1,
+        )
+        op.flags_dev = torch.from_numpy(out[op.rank].copy())
+        return ids * 2
+
+    def all_gather(x, dim=0):
+        n = op.flags.rows
+        assert tuple(x.shape) == (n, 8)
+        g = np.zeros((RANKS, n, 8), np.int32)
+        g[:, : len(LABELS)] = rows().reshape(RANKS, len(LABELS), 8)
+        if op.flags.core is not None:
+            for p, bits in (others or {}).items():
+                for k, b in bits.items():
+                    g[p, n_out + k] = b
+        g[op.rank] = x.numpy()
+        gathered.append(g.reshape(-1, 8))
+        return torch.from_numpy(gathered[-1])
+
+    eng.steps = {128: step}
+    monkeypatch.setattr(vd, "tensor_model_parallel_all_gather", all_gather)
+    monkeypatch.setattr(U, "synchronize_tensors", lambda *a, **k: None)
+    lines = []
+
+    class Log:
+        def warning(self, fmt, *a):
+            lines.append(fmt % a)
+
+        info = warning
+
+    monkeypatch.setattr(mk_engine, "logger", Log())
+    return eng, plant, gathered, lines
+
+
+@pytest.mark.parametrize("read", [True, False], ids=["read", "control"])
+def test_a_planted_core_overflow_stops_the_step_naming_kind_and_layers(
+    monkeypatch, read
+):
+    """The t1~t1 core's flag raised on rank 9 (this op's, read from its
+    operand after the call) and on rank 2: the step's check raises
+    CoreFlagRaised naming the kind, its layers and both ranks (summed over
+    the ranks: 2 of 16), and rank 0 logs MK_CORE_FLAG. Control, the reader
+    without the core rows (the wrapper reading only its flags output): the
+    same step passes and nothing names the overflow."""
+    import json
+
+    op = core_op()
+    if not read:
+        op.core_pos = ()
+        op.flags = MT.StepFlags(
+            op.union, MT.OwnFlags(OWN, OWN_LAYERS, MEMBERS, RANKS), 8
+        )
+    eng, plant, gathered, lines = core_engine(monkeypatch, op, others={2: {1: 1}})
+    plant.append({1: 1})
+    x = torch.ones(128, dtype=torch.int32)
+    assert torch.equal(eng._mk_step(None, 128, x, x, None), x * 2)
+    if not read:
+        eng.attach_host_read(None)
+        assert not any("CORE" in ln for ln in lines) and eng.core_hits == 0
+        return
+    with pytest.raises(MT.CoreFlagRaised) as e:
+        eng.attach_host_read(None)
+    msg = str(e.value)
+    assert "kind t1~t1 layers [4, 5, 7, 8] (mla_t1~t1_flag" in msg
+    assert "raised on 2 of 16 ranks: rank 2 member 2, rank 9 member 1" in msg
+    assert "kind t1 " not in msg and "kind t3 " not in msg
+    assert eng.core_hits == 1
+    (line,) = [ln for ln in lines if ln.startswith("MK_CORE_FLAG ")]
+    rec = json.loads(line[len("MK_CORE_FLAG ") :])
+    assert rec["kind"] == "t1~t1" and rec["layers"] == [4, 5, 7, 8]
+    assert rec["ranks"] == [2, 9] and rec["count"] == 2 and rec["sum"] == 2
+    # (the rows read: the flags output's, then each core flag's first row)
+    g = gathered[0].reshape(RANKS, op.flags.rows, 8)
+    assert g[9, len(LABELS) + len(OWN) :, 0].tolist() == [0, 1, 0]
+
+
+@pytest.mark.parametrize("raised", [False, True], ids=["zero", "control"])
+def test_zero_core_flags_pass_the_step(monkeypatch, raised):
+    """Every core flag nought on every rank: the step passes, its union rows
+    fold into the window, and nothing is logged or counted. Control: the
+    same step with this rank's t3 flag set raises CoreFlagRaised."""
+    op = core_op(rank=0)
+    eng, plant, gathered, lines = core_engine(monkeypatch, op)
+    plant.append({2: 1} if raised else None)
+    x = torch.ones(128, dtype=torch.int32)
+    eng._mk_step(None, 128, x, x, None)
+    if raised:
+        with pytest.raises(MT.CoreFlagRaised, match=r"kind t3 layers \[6, 9\]"):
+            eng.attach_host_read(None)
+        return
+    eng.attach_host_read(None)
+    assert not op.flags.raised(gathered[0]) and eng.core_hits == 0
+    assert not any("CORE" in ln for ln in lines)
+    assert op.union.steps == 1
+    assert op.flags.core_hits(gathered[0]) == []
+
+
+@pytest.mark.parametrize("core_rows", [[], CORE], ids=["no-core-flag", "control"])
+def test_a_key_without_the_core_flag_binds_as_before(monkeypatch, tmp_path, core_rows):
+    """Through CutOp.bind: a step that takes no "mla_<kind>_flag" operand
+    binds with the reader and positions it had (the union's, own-token and
+    guard rows), the build's flag rows unchanged. Control: the step that
+    takes the three core flags binds them after the guard rows, at their
+    operand positions, with each kind's layers; the flags output's rows (and
+    the sidecar's record of them) stay the same."""
+    op, seen = bind_through(monkeypatch, tmp_path, OWN, GUARDS, core_rows=core_rows)
+    rows = {"union": len(LABELS), "own": OWN, "guard": GUARDS}
+    assert seen == [rows] and op.flags_pos == 2
+    base = len(LABELS) + len(OWN) + len(GUARDS)
+    if not core_rows:
+        assert op.flags.core is None and op.flags.rows == base
+        assert op.core_pos == () and "core" not in op.info["step_flags"]
+        assert "core_flag_rows" not in op.info
+        return
+    first = 1 + len(OWN) + len(GUARDS)
+    assert op.core_pos == tuple(range(first, first + len(CORE)))
+    assert op.flags.n_core == len(CORE) and op.flags.rows == base + len(CORE)
+    assert op.flags.core.layers == CORE_LAYERS
+    assert op.info["step_flags"]["core"] == len(CORE)
+    # (a step that takes the core flags alone, no union or own-token rows,
+    # still has a reader)
+    from vllm_torchtpu.runner.mk_program import CutOp
+
+    op2 = CutOp.__new__(CutOp)
+    op2.info, op2.rank, op2.union, op2.flag_width = {}, 1, None, 8
+    op2.spec = {"world": MEMBERS, "member": 1}
+    op2.own_rb, op2.own_flag_rows = {"flags": [], "slots": []}, ()
+    op2.guard_rb, op2.guard_flag_rows = {"flags": []}, ()
+    op2.counter_rb, op2.counter_flag_rows, op2.digest_flag_rows = {}, (), ()
+    op2.core_flag_rows, op2.core_layers = tuple(CORE), CORE_LAYERS
+    op2.roles = [(n, "scratch", None, None, None) for n in ["x", *CORE]]
+    op2._flags_bind()
+    assert op2.flags.rows == len(CORE) and op2.core_pos == (1, 2, 3)

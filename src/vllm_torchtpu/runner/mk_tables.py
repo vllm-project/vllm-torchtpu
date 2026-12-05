@@ -38,9 +38,10 @@ order.
 
 `StepFlags` reads the cut step's flag rows of every rank after a step: the
 union's counts rows (`UnionFlags`, ruling 120.2: a member whose selection
-passed the gathered read's tile cap skipped requests) and the own-token
-patch's flags (`OwnFlags`, design 23.4) and the DSA index guards
-(`GuardFlags`, ruling 279); the engine stops on a raised one.
+passed the gathered read's tile cap skipped requests), the own-token
+patch's flags (`OwnFlags`, design 23.4), the DSA index guards
+(`GuardFlags`, ruling 279) and the MLA cores' overflow flags (`CoreFlags`);
+the engine stops on a raised one.
 """
 
 from __future__ import annotations
@@ -896,6 +897,12 @@ class IndexGuardRaised(StepFlagRaised):
     bound: the step's tables are short for it."""
 
 
+class CoreFlagRaised(StepFlagRaised):
+    """An MLA core's overflow flag: its records counted more live tiles than
+    the core's cap (or carried the union's flag), so the core read none past
+    the cap."""
+
+
 def _union_message(bad: list[str], where: str) -> str:
     more = len(bad) - UNION_NAMED
     return (
@@ -912,6 +919,17 @@ def _guard_message(bad: list[str], where: str) -> str:
         f"decode megakernel: the DSA index guard found requests past their "
         f"tiles' bound (the step's tables are short for them) on a {where}, "
         f"{len(bad)} rows raised (ruling 279): "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+def _core_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: an MLA core's overflow flag was raised (its "
+        f"records' live tiles past the core's cap) on a {where}, {len(bad)} "
+        f"kinds raised: "
         + "; ".join(bad[:UNION_NAMED])
         + (f"; {more} more" if more > 0 else "")
     )
@@ -1282,6 +1300,93 @@ class GuardFlags:
         return out
 
 
+# The MLA core's overflow flag (serving-roofline mla_core, the step's
+# "mla_<kind>_flag" operand, 8 x 128 int32 a rank): the core's prologue writes
+# its test (the records' live tiles past the cap, or the records' flag set)
+# into every word as 0 or 1, so the word holds a bit, not a count. Every layer
+# of the kind writes it, so after a step it holds the kind's last layer's test.
+CORE_RAISED = 0
+
+
+def core_kind(name: str) -> str:
+    """The MLA kind of a core flag operand ("mla_<kind>_flag")."""
+    if name.startswith("mla_") and name.endswith("_flag"):
+        return name[len("mla_") : -len("_flag")]
+    return name
+
+
+class CoreFlags:
+    """The MLA cores' overflow flags of every rank after a step: one row an
+    MLA kind's flag operand (`names`, its first row as the operand holds it
+    after the call), word CORE_RAISED its bit; `layers` the model layers of
+    each kind. A row whose word CORE_RAISED is set is raised: the kind's core
+    on that rank counted more live tiles than its cap and read none past
+    it."""
+
+    def __init__(
+        self,
+        names: Sequence[str],
+        layers: dict[str, list[int]],
+        members: int,
+        ranks: int,
+    ) -> None:
+        self.names = [str(n) for n in names]
+        self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
+        self.members, self.ranks = int(members), int(ranks)
+
+    def raised(self, rows: np.ndarray) -> bool:
+        """Whether any of `rows` (every rank's, [ranks, flags, words]) is
+        raised."""
+        return bool((np.asarray(rows)[:, :, CORE_RAISED] != 0).any())
+
+    def hits(self, rows, rank: int | None = None) -> list[dict[str, Any]]:
+        """Each raised kind as a record: its kind, flag operand and layers,
+        the ranks that raised it (with their members) and their count, the
+        word summed over the ranks. `rows` holds every rank's rows in rank
+        order, or with `rank` that rank's alone."""
+        a = np.asarray(rows)
+        n, ranks = len(self.names), self.ranks if rank is None else 1
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] <= CORE_RAISED:
+            raise ValueError(
+                f"core flags {list(a.shape)}: not [{ranks} x {n}, > {CORE_RAISED}]"
+            )
+        w = a.reshape(ranks, n, a.shape[1])[:, :, CORE_RAISED].astype(np.int64)
+        first = 0 if rank is None else int(rank)
+        out = []
+        for j, name in enumerate(self.names):
+            hit = np.nonzero(w[:, j] != 0)[0]
+            if not hit.size:
+                continue
+            on = [first + int(i) for i in hit]
+            out.append(
+                {
+                    "kind": core_kind(name),
+                    "flag": name,
+                    "layers": list(self.layers[name]),
+                    "ranks": on,
+                    "members": [p % self.members for p in on],
+                    "count": len(on),
+                    "of": ranks,
+                    "sum": int(w[:, j].sum()),
+                }
+            )
+        return out
+
+    def faults(self, rows, rank: int | None = None) -> list[str]:
+        """Each raised kind as a line (`hits`)."""
+        out = []
+        for h in self.hits(rows, rank):
+            ranks = ", ".join(
+                f"rank {p} member {m}" for p, m in zip(h["ranks"], h["members"])
+            )
+            out.append(
+                f"kind {h['kind']} layers {h['layers']} ({h['flag']}, the kind's "
+                f"last layer's test), raised on {h['count']} of {h['of']} "
+                f"ranks: {ranks}"
+            )
+        return out
+
+
 # The per-lane DSA form's counters (serving-roofline qsa_index COUNT_*, the
 # step's "<dsam>_lcnt" operand, its first row): "round2", the rows the owners'
 # round 1 merges marked over the step's layers, which took the second round
@@ -1412,10 +1517,11 @@ class StepFlags:
     words a row: the union's counts rows (`union`), then one row a patching
     kind's own-token flag (`own`), then one row an indexer kind's DSA index
     guard (`guard`), then one row a per-lane kind's counters (`counters`),
-    then `digests` rows of the selection digests; any may be None or nought.
-    `check` takes every rank's rows in rank order and stops on a raised one
-    of the union's, own-token or guard rows; the counters and digests rows
-    raise nothing."""
+    then `digests` rows of the selection digests, then one row an MLA kind's
+    core overflow flag (`core`); any may be None or nought. `check` takes
+    every rank's rows in rank order and stops on a raised one of the union's,
+    own-token, guard or core rows; the counters and digests rows raise
+    nothing."""
 
     def __init__(
         self,
@@ -1425,26 +1531,34 @@ class StepFlags:
         guard: GuardFlags | None = None,
         counters: CounterRows | None = None,
         digests: int = 0,
+        core: CoreFlags | None = None,
     ) -> None:
         self.union, self.own, self.guard = union, own, guard
-        self.counters = counters
+        self.counters, self.core = counters, core
         self.width = int(width)
         self.n_union = len(union.labels) if union is not None else 0
         self.n_own = len(own.names) if own is not None else 0
         self.n_guard = len(guard.names) if guard is not None else 0
         self.n_counter = len(counters.names) if counters is not None else 0
         self.n_digest = int(digests)
-        self.rows = (
+        self.n_core = len(core.names) if core is not None else 0
+        # (the core rows' first row: after the digests)
+        self.core_at = (
             self.n_union + self.n_own + self.n_guard + self.n_counter + self.n_digest
         )
-        for reader in (union, own, guard):
+        self.rows = self.core_at + self.n_core
+        for reader in (union, own, guard, core):
             if reader is not None:
                 self.ranks = reader.ranks
                 break
         else:
-            raise ValueError("step flags with neither union, own-token nor guard flags")
+            raise ValueError(
+                "step flags with neither union, own-token, guard nor core flags"
+            )
 
-    def _split(self, flags, ranks: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _split(
+        self, flags, ranks: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         a = np.asarray(flags)
         if a.ndim != 2 or a.shape[0] != ranks * self.rows:
             raise ValueError(
@@ -1456,6 +1570,7 @@ class StepFlags:
             a[:, : self.n_union].reshape(-1, w),
             a[:, self.n_union : g].reshape(-1, w),
             a[:, g : g + self.n_guard].reshape(-1, w),
+            a[:, self.core_at :].reshape(-1, w),
         )
 
     def counter_rows(self, flags, ranks: int | None = None) -> np.ndarray:
@@ -1471,8 +1586,8 @@ class StepFlags:
         return a.reshape(r, self.rows, a.shape[1])[:, g : g + self.n_counter]
 
     def _raised(self, a: np.ndarray) -> bool:
-        """Whether any of the union's, own-token or guard rows of `a` (every
-        rank's, [ranks, rows, words]) is raised."""
+        """Whether any of the union's, own-token, guard or core rows of `a`
+        (every rank's, [ranks, rows, words]) is raised."""
         n = self.n_union + self.n_own
         u, o = a[:, : self.n_union], a[:, self.n_union : n]
         g = a[:, n : n + self.n_guard]
@@ -1480,30 +1595,32 @@ class StepFlags:
             (self.union is not None and self.union.raised(u))
             or (self.own is not None and self.own.raised(o))
             or (self.guard is not None and self.guard.raised(g))
+            or (self.core is not None and self.core.raised(a[:, self.core_at :]))
         )
 
     def raised(self, flags) -> bool:
         """Whether `check` stops on the step's rows (every rank's): a union,
-        own-token or guard row raised."""
+        own-token, guard or core row raised."""
         a = np.asarray(flags)
         return self._raised(a.reshape(self.ranks, self.rows, a.shape[-1]))
 
     def _faults(
         self, flags, rank: int | None, order: Sequence[int] | None = None
-    ) -> tuple[list[str], list[str], list[str]]:
-        u, o, g = self._split(flags, self.ranks if rank is None else 1)
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        u, o, g, c = self._split(flags, self.ranks if rank is None else 1)
         bad_u = self.union.faults(u, rank) if self.union is not None else []
         bad_o = self.own.faults(o, rank, order) if self.own is not None else []
         bad_g = self.guard.faults(g, rank, order) if self.guard is not None else []
-        return bad_u, bad_o, bad_g
+        bad_c = self.core.faults(c, rank) if self.core is not None else []
+        return bad_u, bad_o, bad_g, bad_c
 
     def faults(
         self, flags, rank: int | None = None, order: Sequence[int] | None = None
     ) -> list[str]:
         """Every raised row of any reader (`UnionFlags.faults`,
-        `OwnFlags.faults`, `GuardFlags.faults`)."""
-        bad_u, bad_o, bad_g = self._faults(flags, rank, order)
-        return bad_g + bad_u + bad_o
+        `OwnFlags.faults`, `GuardFlags.faults`, `CoreFlags.faults`)."""
+        bad_u, bad_o, bad_g, bad_c = self._faults(flags, rank, order)
+        return bad_g + bad_u + bad_c + bad_o
 
     def guard_hits(
         self, flags, rank: int | None = None, order: Sequence[int] | None = None
@@ -1515,13 +1632,22 @@ class StepFlags:
         g = self._split(flags, self.ranks if rank is None else 1)[2]
         return self.guard.hits(g, rank, order)
 
+    def core_hits(self, flags, rank: int | None = None) -> list[dict[str, Any]]:
+        """The raised core flags as records (`CoreFlags.hits`): every rank's,
+        or with `rank` that rank's alone."""
+        if self.core is None:
+            return []
+        c = self._split(flags, self.ranks if rank is None else 1)[3]
+        return self.core.hits(c, rank)
+
     def check(
         self, flags, where: str = "step", order: Sequence[int] | None = None
     ) -> str | None:
         """Raises IndexGuardRaised (a guard row raised: the step's tables are
-        short for a request), else UnionOverflow (the union's rows raised) or
+        short for a request), else UnionOverflow (the union's rows raised),
+        else CoreFlagRaised (an MLA core's overflow flag raised), else
         OwnFlagRaised (only own-token flags raised), the message naming every
-        raised row of all three (requests by batch index under the step's
+        raised row of all four (requests by batch index under the step's
         share order `order`); otherwise the union's window summary when it
         closes (UnionFlags.check)."""
         a = np.asarray(flags)
@@ -1533,14 +1659,21 @@ class StepFlags:
         a = a.reshape(self.ranks, self.rows, a.shape[1])
         u = a[:, : self.n_union]
         if self._raised(a):
-            bad_u, bad_o, bad_g = self._faults(flags, None, order)
+            bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order)
             parts = (
                 ([_guard_message(bad_g, where)] if bad_g else [])
                 + ([_union_message(bad_u, where)] if bad_u else [])
+                + ([_core_message(bad_c, where)] if bad_c else [])
                 + ([_own_message(bad_o, where)] if bad_o else [])
             )
             kind = (
-                IndexGuardRaised if bad_g else UnionOverflow if bad_u else OwnFlagRaised
+                IndexGuardRaised
+                if bad_g
+                else UnionOverflow
+                if bad_u
+                else CoreFlagRaised
+                if bad_c
+                else OwnFlagRaised
             )
             raise kind(" | ".join(parts))
         if self.union is None:

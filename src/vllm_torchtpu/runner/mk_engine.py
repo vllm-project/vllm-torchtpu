@@ -376,6 +376,8 @@ class MkEngine:
     _flag_reads: list | None = None
     # Raised DSA index guard rows of served steps, every rank's (_guard_hits).
     guard_hits: int = 0
+    # Raised MLA core flags of served steps, a kind a step (_core_hits).
+    core_hits: int = 0
     # The per-lane DSA form's counters reader of each bucket whose op has one
     # (MT.CounterRows, ruling 316 P6): it keeps the process's totals.
     counted: dict[int, MT.CounterRows] = {}
@@ -805,6 +807,10 @@ class MkEngine:
         if op.flags.guard is not None:
             self.warm[f"b{rows}_guard_hits"] = len(
                 op.flags.guard_hits(host, rank=op.rank)
+            )
+        if op.flags.core is not None:
+            self.warm[f"b{rows}_core_flags"] = len(
+                op.flags.core_hits(host, rank=op.rank)
             )
         cr = op.flags.counters
         if cr is not None:
@@ -1246,14 +1252,17 @@ class MkEngine:
 
     def _flags_check(self, reads: list) -> None:
         """Raises on a raised flag of any rank (MT.StepFlags.check: a union
-        that skipped requests, ruling 120.2, or an own-token patch that missed
-        a request's group, design 23.4); logs each bucket's per-minute summary
-        of max live tiles on rank 0. The counters are read first (a count
-        stops nothing)."""
+        that skipped requests, ruling 120.2, an own-token patch that missed
+        a request's group, design 23.4, a DSA index guard, or an MLA core's
+        overflow flag); logs each bucket's per-minute summary of max live
+        tiles on rank 0. The counters are read first (a count stops
+        nothing)."""
         for bucket, _dev, host, order in reads:
             flags = self.ops[bucket].flags
             if flags.guard is not None:
                 self._guard_hits(bucket, flags, host.numpy(), order)
+            if flags.core is not None:
+                self._core_hits(bucket, flags, host.numpy())
             if flags.counters is not None:
                 self._counters_read(bucket, flags, host.numpy())
             line = flags.check(host.numpy(), f"b{bucket} step", order=order)
@@ -1276,6 +1285,22 @@ class MkEngine:
                 logger.warning(
                     "MK_GUARD %s",
                     json.dumps({"bucket": bucket, "hits": self.guard_hits, **h}),
+                )
+
+    def _core_hits(self, bucket: int, flags: Any, a: Any) -> None:
+        """Counts the step's raised MLA core flags (every rank's, summed over
+        the ranks) in `core_hits`, and logs each raised kind on rank 0 as
+        MK_CORE_FLAG: its kind and layers, the ranks that raised it and their
+        count. The check after stops the step (MT.CoreFlagRaised)."""
+        hits = flags.core_hits(a)
+        if not hits:
+            return
+        self.core_hits += len(hits)
+        if self.rank == 0:
+            for h in hits:
+                logger.warning(
+                    "MK_CORE_FLAG %s",
+                    json.dumps({"bucket": bucket, "hits": self.core_hits, **h}),
                 )
 
     def _counters_read(self, bucket: int, flags: Any, a: Any) -> None:
@@ -1505,6 +1530,8 @@ class MkEngine:
             "warm": dict(self.warm),
             # raised guard rows of served steps over every rank (ruling 279)
             "guard_hits": self.guard_hits,
+            # raised MLA core flags of served steps, a kind a step
+            "core_hits": self.core_hits,
             # the per-lane index's second-round rows over every rank and
             # served step (ruling 316 P6), and each bucket's reader
             "round2": self.counter_totals(),

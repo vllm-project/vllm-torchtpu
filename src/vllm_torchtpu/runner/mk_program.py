@@ -1429,6 +1429,16 @@ class CutOp(ProgramOp):
     counter_flag_rows: tuple[str, ...] = ()
     counter_pos: tuple[int, ...] = ()
     digest_flag_rows: tuple[tuple[str, int], ...] = ()
+    # The MLA cores' overflow flags ("mla_<kind>_flag"): operands of the step
+    # that no row of its flags output carries, so each one's first row is
+    # read after the call and the engine's rows take it after the digest
+    # rows; the model layers of each one's kind, their operand positions, and
+    # each first row at the flag width as a view (None until the first take,
+    # empty where an operand is no int32 matrix that wide).
+    core_flag_rows: tuple[str, ...] = ()
+    core_layers: dict | None = None
+    core_pos: tuple[int, ...] = ()
+    core_views: list[torch.Tensor] | None = None
     export_meta: dict | None = None
     # The export's sidecar as loaded, or the record the lowering stores; the
     # operands the module may write by it (mk_alias.operand_writes).
@@ -1841,6 +1851,27 @@ class CutOp(ProgramOp):
             self.info["counter_rows"] = list(self.counter_flag_rows)
         if self.digest_flag_rows:
             self.info["digest_rows"] = [list(d) for d in self.digest_flag_rows]
+        self._core_flags(sv)
+
+    def _core_flags(self, sv) -> None:
+        """The MLA cores' overflow flags the step takes as operands
+        (decode_mla.names "flag": serving-roofline mla_core writes its test
+        of the records' live tiles against the cap there), in the step's kind
+        order, with each kind's model layers; none where the step takes no
+        such operand."""
+        DM = importlib.import_module("bottomup.compose.decode_mla")
+        order = set(sv.order)
+        names, layers = [], {}
+        for c in sv.kinds:
+            if not DM.is_mla(sv.db, c):
+                continue
+            n = DM.names(c)["flag"]
+            if n in order:
+                names.append(n)
+                layers[n] = [int(x) for x in sv.layers_by_kind[c]]
+        self.core_flag_rows, self.core_layers = tuple(names), layers
+        if names:
+            self.info["core_flag_rows"] = list(names)
 
     @staticmethod
     def _digest_rows(sv) -> tuple[tuple[str, int], ...]:
@@ -2063,7 +2094,18 @@ class CutOp(ProgramOp):
                 # every later step's read)
                 raise ValueError(f"counter rows {missing}: no operand of the step")
             self.counter_pos = tuple(pos[n] for n in c_names)
-        if self.union is None and own is None:
+        core = None
+        k_names = list(self.core_flag_rows)
+        if k_names:
+            pos = {r[0]: i for i, r in enumerate(self.roles)}
+            missing = [n for n in k_names if n not in pos]
+            if missing:
+                raise ValueError(f"core flags {missing}: no operand of the step")
+            core = MT.CoreFlags(
+                k_names, self.core_layers or {}, spec["world"], ranks=16
+            )
+            self.core_pos = tuple(pos[n] for n in k_names)
+        if self.union is None and own is None and core is None:
             self.flags = None
             self.info["step_flags"] = None
             return
@@ -2073,7 +2115,7 @@ class CutOp(ProgramOp):
                 f"reader takes rank % {spec['world']}"
             )
         self.flags = MT.StepFlags(
-            self.union, own, self.flag_width, guard, counters, n_digest
+            self.union, own, self.flag_width, guard, counters, n_digest, core
         )
         self.info["step_flags"] = {"union": self.flags.n_union, "own": len(names)}
         if g_names:
@@ -2082,11 +2124,14 @@ class CutOp(ProgramOp):
             self.info["step_flags"]["counter"] = len(c_names)
         if n_digest:
             self.info["step_flags"]["digest"] = n_digest
+        if k_names:
+            self.info["step_flags"]["core"] = len(k_names)
 
     def take_flags(self) -> torch.Tensor:
         """This rank's flag rows of the step (MT.StepFlags): the last call's
         union rows, taken once, then each own-token flag's words read from its
-        operand after the call (the patch writes them in place)."""
+        operand after the call (the patch writes them in place), then each MLA
+        core's overflow flag read from its operand after the call."""
         parts = []
         if self.union is not None:
             t, self.flags_dev = self.flags_dev, None
@@ -2096,32 +2141,44 @@ class CutOp(ProgramOp):
                     "run eagerly since the last take)"
                 )
             parts.append(t)
-        if self.own_out:
-            # (the step's flags output holds the own-token flags' rows after
-            # the union's: one output, nothing read after the call)
-            return parts[0]
-        if self.own_pos and self.own_views is None:
-            self.own_views = self._own_flag_views()
-        if self.own_views:
-            # (one concatenation: the words past MT.OWN_WORDS are the
-            # operand's own, and MT.OwnFlags reads only the first OWN_WORDS)
-            return torch.cat(parts + self.own_views)
-        if self.own_pos:
-            own = torch.stack(
-                [self.args[i][0, : MT.OWN_WORDS].to(torch.int32) for i in self.own_pos]
-            )
-            parts.append(
-                torch.nn.functional.pad(own, (0, self.flag_width - MT.OWN_WORDS))
-            )
+        # (with own_out the step's flags output holds the own-token flags'
+        # rows after the union's: nothing of them read after the call)
+        if not self.own_out:
+            if self.own_pos and self.own_views is None:
+                self.own_views = self._own_flag_views()
+            if self.own_views:
+                # (the words past MT.OWN_WORDS are the operand's own, and
+                # MT.OwnFlags reads only the first OWN_WORDS)
+                parts += self.own_views
+            elif self.own_pos:
+                own = torch.stack(
+                    [
+                        self.args[i][0, : MT.OWN_WORDS].to(torch.int32)
+                        for i in self.own_pos
+                    ]
+                )
+                parts.append(
+                    torch.nn.functional.pad(own, (0, self.flag_width - MT.OWN_WORDS))
+                )
+        if self.core_pos:
+            if self.core_views is None:
+                self.core_views = self._own_flag_views(self.core_pos)
+            if self.core_views:
+                parts += self.core_views
+            else:
+                core = torch.stack(
+                    [self.args[i][0, :1].to(torch.int32) for i in self.core_pos]
+                )
+                parts.append(torch.nn.functional.pad(core, (0, self.flag_width - 1)))
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
-    def _own_flag_views(self) -> list[torch.Tensor]:
-        """Each own-token flag operand's first row, `flag_width` words, as a
-        view; none where an operand is no int32 matrix that wide. The operands
-        keep their buffers for the op's life (no index pool is one), so the
-        views stay theirs."""
+    def _own_flag_views(self, at: tuple[int, ...] | None = None) -> list[torch.Tensor]:
+        """Each own-token flag operand's (or each operand at positions `at`)
+        first row, `flag_width` words, as a view; none where an operand is no
+        int32 matrix that wide. The operands keep their buffers for the op's
+        life (no index pool is one), so the views stay theirs."""
         views = []
-        for i in self.own_pos:
+        for i in self.own_pos if at is None else at:
             a = self.args[i]
             if (
                 a is None
@@ -2134,10 +2191,13 @@ class CutOp(ProgramOp):
         return views
 
     def clear_own_flags(self) -> None:
-        """Zeroes the own-token flags, the guards and the counters: the patch
-        and the index set one on a miss or a hit and nothing else clears it,
-        so a raised one stays raised (and a count stays counted)."""
-        for i in self.own_pos + self.guard_pos + self.counter_pos:
+        """Zeroes the own-token flags, the guards, the counters and the MLA
+        cores' overflow flags: the patch and the index set one on a miss or a
+        hit and nothing else clears it, so a raised one stays raised (and a
+        count stays counted). Each core writes its flag at every layer, so a
+        served step overwrites a warm-up's raised core flag before its read
+        either way."""
+        for i in self.own_pos + self.guard_pos + self.counter_pos + self.core_pos:
             self.args[i].zero_()
 
     def clear_counters(self) -> None:
