@@ -649,6 +649,41 @@ def test_rh_pad64_routing(monkeypatch, rows, mode, pad_min, want):
     assert out.shape == (rows, H)
 
 
+@pytest.mark.parametrize(
+    "rows,want",
+    [
+        (160, ("rh", 192, "i8")),  # pad64 below the 4-bit range
+        (224, ("rh", 256, "i8")),  # padded to 256 but stays int8, not i4
+        (136, ("rh", 192, "i8")),
+        (192, ("rh", 192, "i8")),  # multiple of 64: int8 as is
+        (256, ("rh", 256, "i4")),  # the 4-bit range keeps its route
+        (288, ("rh", 288, "i8")),  # >= 256: no pad64, the unpadded route as before
+        (512, ("rh", 512, "i4")),
+    ],
+)
+def test_rh_pad64_below_f4_range(monkeypatch, rows, want):
+    """Target op "i8f4" (RH_F4_CODEC=i4, RH_F4_MIN_ROWS=256) with
+    PAD64_MIN_ROWS=136: rows >= 256 keep the 4-bit route; pad64 covers the
+    non-64 buckets in [136, 256) and runs int8 there."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 256, raising=False)
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC", "i4", raising=False)
+    calls = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1: calls.append(("rh", x.shape[0], m)) or x)
+    monkeypatch.setattr(par.qar, "all_reduce_v2",
+                        lambda x, r, t: calls.append(("qar", x.shape[0], None)) or x)
+    monkeypatch.setattr(par.lax, "psum",
+                        lambda x, a: calls.append(("psum", x.shape[0], None)) or x)
+    devs = _devices(range(N))
+    body = par._body(N, 589824, "x", direct_rows=16, qar_min_rows=320, qar_tab=object(),
+                     rh_tab=rh.layout_table(devs), rh_min_rows=64, rh_mode="i8f4",
+                     rh_max_rows=512, rh_pad64_min_rows=136)
+    out = body(jnp.ones((rows, H), jnp.bfloat16), None)
+    assert calls == [want]
+    assert out.shape == (rows, H)
+
+
 def test_rh_pad64_rows():
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     assert par.rh_pad64_rows(288, H, N, 64, 512, "i8") == 320
