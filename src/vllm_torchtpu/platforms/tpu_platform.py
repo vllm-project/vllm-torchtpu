@@ -724,6 +724,11 @@ class TpuPlatform(Platform):
         "deepseek_v4_fp8",
     ]
 
+    # Names vLLM copies to its Ray workers (the Ray executors pass this list as
+    # `additional_vars`). Each one is a process-environment knob that every
+    # Ray actor needs from a copy list; knobs that select the model path or the
+    # KV layout belong in `additional_config`, which is pickled with the
+    # config (https://github.com/vllm-project/vllm-torchtpu/issues/3780).
     additional_env_vars: list[str] = [
         "TPU_CHIPS_PER_HOST_BOUNDS",
         "TPU_HOST_BOUNDS",
@@ -763,7 +768,58 @@ class TpuPlatform(Platform):
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
+        "USE_MOE_FUSED_EP_KERNEL",
+        "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE",
+        "RAGGED_GATHER_REDUCE_VERSION",
+        "TPU_MOE_HASH_TABLE_ROW_MAJOR",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "TPU_ROPE_CACHE_ROW_MAJOR",
+        "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE",
     ]
+    # The names this package knows (`known_env_var_names`) that are NOT
+    # forwarded to vLLM's Ray data-parallel engine actors: each host or each
+    # process has its own value, so the driver's would be wrong on another
+    # host or rank. Every other known name that is set is forwarded
+    # (`_forward_knobs_to_ray_dp_actors`).
+    _NOT_FORWARDED_ENV_VARS = frozenset(
+        {
+            # The host's own topology, identity, hardware and install (device
+            # plugins, GKE, LeaderWorkerSet, the launcher).
+            "DEBUG_TPU_LOCAL_RANK_OFFSET",
+            "LWS_LEADER_ADDRESS",
+            "LWS_WORKER_INDEX",
+            "TPU_ACCELERATOR_TYPE",
+            "TPU_CHIPS_PER_HOST_BOUNDS",
+            "TPU_HOST_BOUNDS",
+            "TPU_LIBRARY_PATH",
+            "TPU_LOCAL_RANK_OFFSET",
+            "TPU_NAME",
+            "TPU_RAIDEN_ADVERTISE_HOST",
+            "TPU_VISIBLE_DEVICE_PATHS",
+            "TPU_WORKER_ID",
+            # Computed by this package in each process: ranks, rendezvous,
+            # topology, chip binding.
+            "ALLOW_MULTIPLE_LIBTPU_LOAD",
+            "LOCAL_RANK",
+            "LOCAL_WORLD_SIZE",
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "NODE_RANK",
+            "RANK",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            "TPU_NUM_HOSTS",
+            "TPU_VISIBLE_CHIPS",
+            "TPU_VISIBLE_DEVICES",
+            "WORLD_SIZE",
+            # The copy list itself.
+            "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
+        }
+    )
 
     @classmethod
     def pre_register_and_update(
@@ -1069,6 +1125,57 @@ class TpuPlatform(Platform):
         return ()
 
     @classmethod
+    def _forward_knobs_to_ray_dp_actors(cls, vllm_config: VllmConfig) -> None:
+        """Add this package's set knobs to the env vars vLLM copies to its Ray
+        data-parallel engine actors.
+
+        Those actors get vLLM's own names, `VLLM_`-prefixed ones and the ones
+        listed in VLLM_RAY_EXTRA_ENV_VARS_TO_COPY (vllm/ray/ray_env.py), so
+        they would otherwise build with this package's defaults. The front end
+        reads the list when it starts the actors, after this runs. Every name
+        this package knows is forwarded when set, except
+        `_NOT_FORWARDED_ENV_VARS`: names each host or process has its own
+        value for. A name the package only defaults or extends (e.g.
+        TPU_PREMAPPED_BUFFER_SIZE, LIBTPU_INIT_ARGS) is forwarded, so an
+        operator's value reaches the actors.
+
+        Raises RuntimeError if vLLM's env cache is on in this process: the
+        copy would then read the old list and drop the names without error.
+        """
+        if vllm_config.parallel_config.data_parallel_backend != "ray":
+            return
+        listed = vllm_envs.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY
+        names = [name.strip() for name in listed.split(",") if name.strip()]
+        # Copies the names that are set; reads no values. vLLM copies
+        # `VLLM_`-prefixed names itself.
+        added = sorted(
+            name
+            for name in cls.known_env_var_names() - cls._NOT_FORWARDED_ENV_VARS
+            if name in os.environ and not name.startswith("VLLM_") and name not in names
+        )
+        if not added:
+            return
+        # TODO(https://github.com/vllm-project/vllm/issues/71165): vLLM's
+        # CoreEngineActorManager (vllm/v1/engine/utils.py) calls
+        # get_env_vars_to_copy without `current_platform.additional_env_vars`,
+        # which its `additional_vars` parameter exists for. Once the pinned
+        # vLLM passes the platform's names there, pass them that way and drop
+        # this write to the operator's variable.
+        os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(names + added)
+        copied = {
+            name.strip()
+            for name in vllm_envs.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY.split(",")
+        }
+        if missing := [name for name in added if name not in copied]:
+            raise RuntimeError(
+                "vLLM's env cache is on in this process, so the Ray "
+                "data-parallel engine actors would not get these set knobs: "
+                f"{', '.join(missing)}. Start the engine actors before anything "
+                "turns the cache on, or list the names in "
+                "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY."
+            )
+
+    @classmethod
     def known_env_var_names(cls) -> set[str]:
         """Names this package reads or writes. Subclasses may extend it."""
         from vllm_torchtpu.env_validation import PACKAGE_WRITTEN_ENV_VARS
@@ -1146,6 +1253,7 @@ class TpuPlatform(Platform):
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
+        cls._forward_knobs_to_ray_dp_actors(vllm_config)
 
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
             raise NotImplementedError(
