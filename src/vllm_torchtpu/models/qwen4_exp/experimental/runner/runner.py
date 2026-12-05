@@ -65,6 +65,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm_torchtpu import (  # experimental-env-read: shared runner flags
     envs as shared_envs,
 )
+from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
@@ -3291,6 +3292,8 @@ class Qwen38Runner(TPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if _l6_ab.ACTIVE:
+            self._l6_begin_step(scheduler_output)
         _vfy = self.__dict__.get("_vfy")
         if _vfy is not None:
             _vfy.begin_step(self)
