@@ -41,6 +41,7 @@ def _runner(**attrs):
     runner._pp_intermediate_template = None
     runner._pp_topk_buffer = None
     runner._pp_pending_kv_save_nan_check = None
+    runner._device_decode = None
     for name in (
         "forward_model",
         "_pp_intermediate_tensors",
@@ -48,6 +49,7 @@ def _runner(**attrs):
         "_pp_outgoing_tensors",
         "_sample_tokens_pp_intermediate_stage",
         "_build_kv_connector_output",
+        "_finish_sampled_step",
         "sample_tokens",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -283,6 +285,7 @@ class TestHandOffConstruction:
             vllm_config=None,
             device=torch.device("cpu"),
             enforce_eager=True,
+            _device_decode=None,
         )
 
         def intermediate_tensors(num_tokens, zeros):
@@ -407,6 +410,7 @@ class TestBufferedStepPosting:
             _dp_coordinated_step=lambda *_a, **_kw: (None, 2),
             _adaptive_verification=None,
             _routed_experts=None,
+            _device_decode=None,
             _readmit_trimmed_drafts=lambda *_a: None,
             _pp_handoff=handoff,
             _pp_is_first=first,
