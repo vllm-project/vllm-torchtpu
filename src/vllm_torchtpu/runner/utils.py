@@ -28,6 +28,7 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 
@@ -68,6 +69,8 @@ TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 # cache_config.num_gpu_blocks), so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
+# The single-host multi-port DP section only sets the launch topology, under
+# which each engine compiles the same programs as under internal-LB DP.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
@@ -79,6 +82,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
+        tpu_multiport_dp.SECTION,
     }
 )
 

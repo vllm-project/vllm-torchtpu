@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 Stage = Literal[
     "pre_register",
+    "general_plugin",
     "platform_activation",
     "engine_core",
     "worker_init",
@@ -120,6 +121,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
+    # Before create_engine_config resolves --device-ids.
+    Patch(
+        "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
+        ("general_plugin",),
+    ),
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",

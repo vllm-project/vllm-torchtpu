@@ -15,6 +15,7 @@
 # RowParallelLinear in `linear` and GateLinear in `gate_linear` only affect
 # layers built after the import, so this module must be imported before any
 # model is constructed.
+from vllm_torchtpu import patch_registry
 from vllm_torchtpu.layers.adapter import attention as attention
 from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
@@ -27,3 +28,4 @@ def register_layers() -> None:
     register_models()
     register_model_directories()
     register_tokenizers()
+    patch_registry.apply("general_plugin")
