@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_REASONING_COUNT_FAST: bool = False
     VLLM_TPU_ADMIT_OFF: int = 0
     VLLM_TPU_POSTFWD_FUSED: bool = False
     VLLM_TPU_FAST_COMPILED_CALL: bool = False
@@ -1400,6 +1401,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # API server: count a finished stream's reasoning tokens from the counting
+    # engine's feed and finish only, without building its deltas
+    # (core/reasoning_count_patch.py). Same count.
+    "VLLM_TPU_REASONING_COUNT_FAST": env_bool("VLLM_TPU_REASONING_COUNT_FAST"),
     # High-concurrency decode host-cycle, scheduler, and compiler optimizations
     # (all default-OFF):
     # Max remote-KV admissions run during the engine core's token wait between

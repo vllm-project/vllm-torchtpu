@@ -1,0 +1,103 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The fast reasoning count returns the stock count without building deltas."""
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.core import reasoning_count_patch
+
+_QWEN3_VOCAB = {
+    "<think>": 50,
+    "</think>": 51,
+    "<tool_call>": 60,
+    "</tool_call>": 61,
+    "<|im_start|>": 70,
+    "<|im_end|>": 71,
+}
+
+
+def _qwen3_tokenizer():
+    id_to_text = {v: k for k, v in _QWEN3_VOCAB.items()}
+    tokenizer = MagicMock()
+    tokenizer.encode.return_value = [1, 2, 3]
+    tokenizer.get_vocab.return_value = dict(_QWEN3_VOCAB)
+    tokenizer.decode.side_effect = lambda ids: "".join(
+        id_to_text.get(i, chr(i) if i < 128 else f"<{i}>") for i in ids
+    )
+    tokenizer.all_special_tokens = list(_QWEN3_VOCAB)
+    tokenizer.all_special_ids = list(_QWEN3_VOCAB.values())
+    return tokenizer
+
+
+def _ids(text):
+    return [ord(c) for c in text]
+
+
+_TOOL = _ids('{"name": "write", "arguments": {"text": "' + "ab" * 300 + '"}}')
+
+
+@pytest.mark.parametrize(
+    "prompt, output",
+    [
+        (None, _ids("let me think") + [51] + _ids("answer")),
+        (None, _ids("plan") + [51] + _ids("ok ") + [60] + _TOOL + [61]),
+        (None, _ids("thinking without an end")),
+        ([70, 50, 51], _ids("closed by the prompt") + [60] + _TOOL + [61]),
+    ],
+)
+def test_fast_count_matches_the_stock_qwen3_count(monkeypatch, prompt, output):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
+    from vllm.parser.engine.registered_adapters import Qwen3ParserReasoningAdapter
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(ParserEngineReasoningAdapter, "count_reasoning_tokens", stock)
+    monkeypatch.setattr(
+        ParserEngineReasoningAdapter, "_tpu_count_fast", False, raising=False
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_REASONING_COUNT_FAST", True)
+    reasoning_count_patch.patch_reasoning_count_fast()
+    assert ParserEngineReasoningAdapter.count_reasoning_tokens is not stock
+
+    def adapter():
+        a = Qwen3ParserReasoningAdapter(_qwen3_tokenizer())
+        if prompt is not None:
+            a.set_prompt_token_ids(prompt)
+        return a
+
+    fast = adapter()
+    want = stock(adapter(), output)
+    assert fast.count_reasoning_tokens(output) == want
+    assert fast._counting_parser_engine is not None
+    # Counting again on the same adapter resets the engine first.
+    assert fast.count_reasoning_tokens(output) == want
+
+
+def test_reasoning_reachable_from_the_config_start_state():
+    from vllm.parser.qwen3 import qwen3_config
+
+    assert reasoning_count_patch.reasoning_reachable(qwen3_config())
+    # Thinking off starts in CONTENT and no transition leads into REASONING.
+    assert not reasoning_count_patch.reasoning_reachable(qwen3_config(False))
+
+
+def test_fast_flag_off_leaves_vllm_unpatched(monkeypatch):
+    from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
+
+    stock = ParserEngineReasoningAdapter.count_reasoning_tokens
+    monkeypatch.setattr(envs, "VLLM_TPU_REASONING_COUNT_FAST", False)
+    reasoning_count_patch.patch_reasoning_count_fast()
+    assert ParserEngineReasoningAdapter.count_reasoning_tokens is stock
