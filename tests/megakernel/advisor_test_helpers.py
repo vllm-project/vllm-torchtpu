@@ -15,16 +15,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import http.client
 import json
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
 from vllm_torchtpu.megakernel import advisor
-from vllm_torchtpu.megakernel.advisor import constants, models, specs, verdict
+from vllm_torchtpu.megakernel.advisor import constants, models, serve, specs, verdict
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
     import pytest
 
 DEFAULT_MAX_CORE_RANK = max(constants.CORE_LIMITS.verified_ranks)
@@ -42,6 +47,8 @@ ROUND_HALF_UNIT_WEIGHT_GB = 0.00005
 ROUND_HALF_UNIT_ACT_MB = 0.0005
 # 2-decimal rounding of `DisaggHandoffSpec.{kv,state}_wire_mb`.
 ROUND_HALF_UNIT_HANDOFF_MB = 0.005
+HTTP_STATUS_OK = 200
+HTTP_STATUS_BAD_REQUEST = 400
 
 
 def minimal_valid_core_layout(
@@ -194,6 +201,72 @@ def scope_map(
         else report_or_scopes
     )
     return {estimate.scope: estimate for estimate in scopes}
+
+
+def post_json(
+    host: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, object],
+    *,
+    timeout_s: float = 30.0,
+) -> tuple[int, dict[str, object]]:
+    """Send a JSON HTTP POST request and return status code and decoded JSON body."""
+    body = json.dumps(dict(payload)).encode("utf-8")
+    connection = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        connection.request(
+            "POST",
+            path,
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        return response.status, json.loads(response.read().decode("utf-8"))
+    finally:
+        connection.close()
+
+
+def post_json_ok(
+    host: str,
+    port: int,
+    path: str,
+    payload: Mapping[str, object],
+    *,
+    timeout_s: float = 30.0,
+) -> dict[str, object]:
+    """Send a JSON HTTP POST request, assert HTTP 200 OK, and return the body."""
+    status, body = post_json(host, port, path, payload, timeout_s=timeout_s)
+    assert status == HTTP_STATUS_OK, f"{path} returned {status}: {body}"
+    return body
+
+
+@contextlib.contextmanager
+def running_workbench_server(
+    model: models.ModelProfile | str,
+    *,
+    chip: str = "tpu7x",
+    base_workload: specs.WorkloadSpec | None = None,
+) -> Iterator[tuple[str, int]]:
+    """Start an ephemeral workbench server on a daemon thread and stop on exit."""
+    server = serve.create_workbench_server(
+        model=model,
+        chip=chip,
+        options=serve.WorkbenchServerOptions(port=0, base_workload=base_workload),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield str(server.server_address[0]), server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def json_roundtrip(payload: object) -> object:
+    """Serialize and parse `payload` through JSON to match HTTP wire types."""
+    return json.loads(json.dumps(payload))
 
 
 def load_all_hf_snapshots() -> dict[str, dict[str, object]]:

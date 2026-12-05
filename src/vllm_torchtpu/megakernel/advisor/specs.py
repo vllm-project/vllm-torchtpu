@@ -216,6 +216,7 @@ __all__ = [
     "scalar_str",
     "validate_table_overrides_tuple",
     "workload_spec_from_mapping",
+    "workload_spec_from_serialized",
 ]
 
 
@@ -242,13 +243,19 @@ def parse_host_table_hbm_overrides(
     mapping = as_mapping(raw_overrides)
     if mapping is not None:
         pairs: list[tuple[str, bool]] = []
+        seen_names: set[str] = set()
         for table_name, raw_resident_flag in mapping.items():
             if type(table_name) is not str or not table_name.strip():
                 msg = f"{label} keys must be non-empty strings, got {table_name!r}"
                 raise errors.MegakernelConfigError(msg)
+            cleaned_name = table_name.strip()
+            if cleaned_name in seen_names:
+                msg = f"Duplicate host table override for {cleaned_name!r} in {label}"
+                raise errors.MegakernelConfigError(msg)
+            seen_names.add(cleaned_name)
             pairs.append(
                 (
-                    table_name.strip(),
+                    cleaned_name,
                     scalar_bool(raw_resident_flag, f"{label}[{table_name!r}]"),
                 )
             )
@@ -2369,4 +2376,27 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
         layout_execution=layout_execution,
         layout_host_table_hbm_overrides=layout_host_table_hbm_overrides,
         kv_page_size=opt_int_field(payload, "kv_page_size", defaults.kv_page_size),
+    )
+
+
+def workload_spec_from_serialized(payload: Mapping[str, object]) -> WorkloadSpec:
+    """Parse a regime workload serialized with effective values plus layout values.
+
+    A field equal to its recorded layout value is treated as inherited and follows
+    any layout applied later. Host-table override comparison is order-invariant via
+    `dict(...)` equality, while partial overrides preserve only their explicit keys
+    without baking layout defaults.
+    """
+    spec = workload_spec_from_mapping(payload)
+    execution = None if spec.execution == spec.layout_execution else spec.execution
+    if spec.host_table_hbm_overrides is not None and dict(
+        spec.host_table_hbm_overrides
+    ) == dict(spec.layout_host_table_hbm_overrides):
+        host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = None
+    else:
+        host_table_hbm_overrides = spec.host_table_hbm_overrides
+    return replace(
+        spec,
+        execution=execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
     )

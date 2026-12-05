@@ -410,7 +410,7 @@ def _validate_json_dest(dest: str) -> str:
 def _emit_json(payload: dict[str, object], dest: str) -> None:
     """Write formatted JSON to stdout when `dest == '-'`, else to file `dest`."""
     cleaned = _validate_json_dest(dest)
-    blob = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    blob = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if cleaned == "-":
         sys.stdout.write(blob)
     else:
@@ -902,6 +902,55 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
         "--output-tok-s",
         "--mean-tpot-ms",
     ),
+    "serve": (
+        "--regime-sweep",
+        "--search-layer-groups",
+        "--html",
+        "--workbench-html",
+        "--bucket-schedule",
+        "--explain",
+        "--unresolved",
+        "--isl",
+        "--osl",
+        "--context",
+        "--prefix-hit-rate",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--spec-tokens",
+        "--layer-groups",
+        "--tp",
+        "--ep",
+        "--dp",
+        "--dcp",
+        "--pcp",
+        "--kv-split",
+        "--kv-page-size",
+        "--dma-buffers",
+        "--moe-mode",
+        "--op-overhead-us",
+        "--dispatch-regime",
+        "--host-head-us",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--max-rows-per-call",
+        "--objective",
+        "--json",
+        "--list-models",
+        "--no-deployment-preset",
+        "--no-vmem-alias",
+        "--vmem-fit-headroom",
+        "--vmem-budget-mib",
+        "--hbm-utilization-cap",
+        "--act-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+        "--phase",
+        "--batch",
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+    ),
 }
 CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
     "--trace",
@@ -918,6 +967,20 @@ CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
     "--dcp",
     "--pcp",
     "--scope",
+)
+SERVE_SUPPORTED_FLAGS: tuple[str, ...] = (
+    "--model",
+    "--config",
+    "--hf-repo",
+    "--chip",
+    "--host",
+    "--port",
+    "--measurements",
+    "--pp",
+    "--no-browser",
+    "--export-html",
+    "--execution",
+    "--host-table-hbm",
 )
 
 
@@ -1721,7 +1784,19 @@ def build_serve_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write static-snapshot workbench HTML and exit without serving.",
     )
+    _add_execution_and_host_table_args(parser)
     return parser
+
+
+def _resolve_serve_base_workload(args: argparse.Namespace) -> WorkloadSpec | None:
+    """Parse optional serve workload overrides from CLI flags."""
+    host_table_hbm_overrides = _parse_host_table_hbm(args.host_table_hbm)
+    if args.execution is None and host_table_hbm_overrides is None:
+        return None
+    return WorkloadSpec(
+        execution=args.execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
+    )
 
 
 def _resolve_serve_targets(
@@ -1780,10 +1855,14 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
         model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
             args
         )
+        base_workload = _resolve_serve_base_workload(args)
         sweep_report = advise_regimes(
             model_profile,
             chip_specification,
-            options=RegimeSweepOptions(measurements=loaded_measurements),
+            options=RegimeSweepOptions(
+                measurements=loaded_measurements,
+                base_workload=base_workload,
+            ),
         )
         write_workbench_html(
             model_profile,
@@ -1810,6 +1889,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
     model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
         args
     )
+    base_workload = _resolve_serve_base_workload(args)
     return run_workbench_server(
         model=model_profile,
         chip=chip_specification,
@@ -1819,6 +1899,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
             measurements=loaded_measurements,
             open_browser=not args.no_browser,
             pp=serve_pp,
+            base_workload=base_workload,
         ),
     )
 

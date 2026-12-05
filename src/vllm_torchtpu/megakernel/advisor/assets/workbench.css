@@ -62,3 +62,4 @@
 .wb-acc-body{padding:0 10px 9px}
 .view-hidden{display:none !important}
 .audit-scroll-wrap{padding:24px}
+.badge-bind-pcie,[data-binding-unit="pcie"]{background:#7c2d12;color:#fed7aa;padding:1px 6px;border-radius:4px;font-weight:700}

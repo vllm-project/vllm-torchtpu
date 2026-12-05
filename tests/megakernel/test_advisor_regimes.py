@@ -2347,113 +2347,6 @@ def test_format_regime_table_empty_sweep_and_compact_blocker_rows() -> None:
     assert "Core Blockers: blocker_a, blocker_b, blocker_c, blocker_d" in triage_part
 
 
-def _opt_workload_float(workload_map: Mapping[str, object], key: str) -> float | None:
-    """Return optional finite float from `workload_map[key]` or `None`."""
-    raw = workload_map.get(key)
-    return None if raw is None else specs.scalar_float(raw, key)
-
-
-def _rebuild_sweep_workload(
-    workload_map: Mapping[str, object],
-) -> advisor.WorkloadSpec:
-    """Rebuild an unpinned `WorkloadSpec` from a serialized `RegimeEntry.workload`."""
-    eff_raw = specs.as_mapping(workload_map.get("efficiency"))
-    efficiency = (
-        advisor.EfficiencySpec(
-            eta_hbm=specs.scalar_float(eff_raw["eta_hbm"], "eta_hbm"),
-            eta_dense=specs.scalar_float(eff_raw["eta_dense"], "eta_dense"),
-            eta_moe_grouped=specs.scalar_float(
-                eff_raw["eta_moe_grouped"], "eta_moe_grouped"
-            ),
-            eta_ici=specs.scalar_float(eff_raw["eta_ici"], "eta_ici"),
-        )
-        if eff_raw is not None
-        else advisor.EfficiencySpec()
-    )
-    ring_raw = specs.as_mapping(workload_map.get("ring_plan"))
-    ring_plan = (
-        advisor.RingPlan(
-            dense_slots=specs.scalar_int(ring_raw["dense_slots"], "dense_slots"),
-            expert_slots=specs.scalar_int(ring_raw["expert_slots"], "expert_slots"),
-            dense_slot_bytes=specs.scalar_int(
-                ring_raw["dense_slot_bytes"], "dense_slot_bytes"
-            ),
-            expert_slot_bytes=specs.scalar_int(
-                ring_raw["expert_slot_bytes"], "expert_slot_bytes"
-            ),
-            compiler_spill_reserve_bytes=specs.scalar_int(
-                ring_raw["compiler_spill_reserve_bytes"],
-                "compiler_spill_reserve_bytes",
-            ),
-        )
-        if ring_raw is not None
-        else None
-    )
-    return advisor.WorkloadSpec(
-        phase=cast("advisor.Phase", str(workload_map["phase"])),
-        batch=specs.scalar_int(workload_map["batch"], "batch"),
-        isl=specs.scalar_int(workload_map["isl"], "isl"),
-        osl=specs.scalar_int(workload_map["osl"], "osl"),
-        context=specs.scalar_int(workload_map["context"], "context"),
-        prefix_hit_rate=specs.scalar_float(
-            workload_map["prefix_hit_rate"], "prefix_hit_rate"
-        ),
-        spec_tokens=specs.scalar_int(workload_map["spec_tokens"], "spec_tokens"),
-        chunk_size=specs.scalar_int(workload_map["chunk_size"], "chunk_size"),
-        microbatches=specs.scalar_int(workload_map["microbatches"], "microbatches"),
-        tp=specs.scalar_int(workload_map["tp"], "tp"),
-        pp=specs.scalar_int(workload_map["pp"], "pp"),
-        dp=specs.scalar_int(workload_map["dp"], "dp"),
-        ep=specs.scalar_int(workload_map["ep"], "ep"),
-        kv_split=specs.scalar_int(workload_map["kv_split"], "kv_split"),
-        dcp=specs.scalar_int(workload_map["dcp"], "dcp"),
-        pcp=specs.scalar_int(workload_map["pcp"], "pcp"),
-        segment_layers=specs.scalar_int(
-            workload_map["segment_layers"], "segment_layers"
-        ),
-        layer_groups=specs.int_tuple(workload_map.get("layer_groups"), "layer_groups"),
-        moe_mode=cast("advisor.MoEMode", str(workload_map["moe_mode"])),
-        vmem_alias=specs.scalar_bool(workload_map["vmem_alias"], "vmem_alias"),
-        vmem_fit_headroom=specs.scalar_bool(
-            workload_map["vmem_fit_headroom"], "vmem_fit_headroom"
-        ),
-        op_overhead_us=specs.scalar_float(
-            workload_map["op_overhead_us"], "op_overhead_us"
-        ),
-        vmem_budget_mib=_opt_workload_float(workload_map, "vmem_budget_mib"),
-        dma_buffers=specs.scalar_int(workload_map["dma_buffers"], "dma_buffers"),
-        ring_plan=ring_plan,
-        objective=cast("advisor.ObjectiveMode", str(workload_map["objective"])),
-        hbm_utilization_cap=specs.scalar_float(
-            workload_map["hbm_utilization_cap"], "hbm_utilization_cap"
-        ),
-        dispatch_regime=cast(
-            "advisor.DispatchRegime", str(workload_map["dispatch_regime"])
-        ),
-        efficiency=efficiency,
-        max_rows_per_call=specs.scalar_int(
-            workload_map["max_rows_per_call"], "max_rows_per_call"
-        ),
-        host_head_per_op_us=specs.scalar_float(
-            workload_map["host_head_per_op_us"], "host_head_per_op_us"
-        ),
-        host_head_fused_us=specs.scalar_float(
-            workload_map["host_head_fused_us"], "host_head_fused_us"
-        ),
-        host_head_explicit=specs.scalar_bool(
-            workload_map["host_head_explicit"], "host_head_explicit"
-        ),
-        per_op_step_us=_opt_workload_float(workload_map, "per_op_step_us"),
-        step_coverage=_opt_workload_float(workload_map, "step_coverage"),
-        batch_explicit=specs.scalar_bool(
-            workload_map["batch_explicit"], "batch_explicit"
-        ),
-        latent_proj_tp=specs.scalar_int(
-            workload_map.get("latent_proj_tp", 0), "latent_proj_tp"
-        ),
-    )
-
-
 def _check_regime_entry_against_per_op(
     entry: advisor.RegimeEntry,
     tag: str,
@@ -3918,7 +3811,7 @@ def test_single_run_layout_matches_default_sweep_regimes(model_slug: str) -> Non
     sweep = advisor.advise_regimes(profile, "tpu7x")
     assert sweep.regimes
     for entry in sweep.regimes:
-        regime_workload = _rebuild_sweep_workload(entry.workload)
+        regime_workload = specs.workload_spec_from_serialized(entry.workload)
         single_report = advisor.advise(profile, regime_workload, "tpu7x")
         assert single_report.layout == entry.layout, entry.label
 

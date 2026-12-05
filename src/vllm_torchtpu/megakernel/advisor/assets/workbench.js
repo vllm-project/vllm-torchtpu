@@ -16,17 +16,21 @@
   const seedEl = document.getElementById('advisor-data');
   if (!seedEl) return;
   const DATA = JSON.parse(seedEl.textContent || '{}');
+  const WORKLOAD_DEFAULTS = DATA.workload_defaults || {};
   const DEFAULT_EFF = DATA.default_efficiency || {};
   const PHASE_DEFAULTS = DATA.phase_defaults || {};
   const WORKLOAD_FIELDS = Array.isArray(DATA.workload_fields) ? DATA.workload_fields : [];
   const DEFAULT_VMEM = Number(DATA.vmem_budget_mib);
   const COLORS = { whole_step: '#009E73', layer_group: '#56B4E9', single_layer: '#E69F00', per_op: '#CC79A7' };
   const SCOPE_SHORT_LABELS = { whole_step: 'Whole', layer_group: 'Group', single_layer: 'Layer', per_op: 'Per-Op' };
+  const DEFAULT_KV_PAGE_SIZE = Number(DATA.default_kv_page_size || (DATA.kv_page_sizes || [])[0] || WORKLOAD_DEFAULTS.kv_page_size);
+  const BINDING_LABELS = { pcie: 'PCIe Host-to-Device (pcie)' };
   const S = {
     mode: DATA.mode || 'static', pinA: 0, pinB: -1, activeEval: DATA.default_eval || (DATA.regime_evals || [])[0] || null,
     compareEval: null, phaseMap: DATA.phase_map || { cells: [], token_grid: [], context_grid: [] },
     bucketSchedule: DATA.bucket_schedule || null, bucketScheduleNote: '', phaseMapMode: 'recommended', phaseMapRequest: null,
     selectedScope: null, dispatchRegime: 'auto', pinnedWorkload: null, activeWorkload: null, compareWorkload: null,
+    hostTableCleared: false,
     calibratedSource: DATA.measurements_source || null, vmemEdited: false, timer: null,
   };
   const el = (id) => document.getElementById(id);
@@ -96,6 +100,29 @@
     const vmemChanged = Math.abs(vmemVal - DEFAULT_VMEM) > 1e-6;
     S.vmemEdited = vmemChanged;
     const defSpec = PHASE_DEFAULTS[phase] && PHASE_DEFAULTS[phase].spec_tokens;
+    const hostTableMap = (() => {
+      const nodes = [];
+      const seen = new Set();
+      for (const n of document.querySelectorAll('[data-host-table]') || []) {
+        const tn = n && n.dataset && n.dataset.hostTable;
+        if (tn && !seen.has(tn)) { seen.add(tn); nodes.push(n); }
+      }
+      for (const tbl of (DATA.host_tables || [])) {
+        const tn = typeof tbl === 'string' ? tbl : (tbl && tbl.name);
+        if (!tn || seen.has(tn)) continue;
+        const n = el(`ctl-host-table-${tn}`);
+        if (n) { seen.add(tn); nodes.push(n); }
+      }
+      if (!nodes.length) return base.host_table_hbm_overrides != null ? base.host_table_hbm_overrides : null;
+      const entries = [];
+      for (const n of nodes) {
+        const tn = (n.dataset && n.dataset.hostTable) || (n.id && n.id.startsWith('ctl-host-table-') ? n.id.slice('ctl-host-table-'.length) : '');
+        const val = n.value;
+        if (tn && (val === 'true' || val === 'false')) entries.push([tn, val === 'true']);
+      }
+      if (entries.length > 0) return Object.fromEntries(entries);
+      return S.hostTableCleared ? {} : null;
+    })();
     const rawPayload = {
       phase, batch: num('ctl-batch', 1), isl,
       osl: (samePinnedPhase && base.osl != null) ? base.osl : (phase === 'prefill' ? 0 : 1024),
@@ -128,6 +155,9 @@
       per_op_step_us: base.per_op_step_us != null ? base.per_op_step_us : null,
       step_coverage: base.step_coverage != null ? base.step_coverage : null,
       latent_proj_tp: base.latent_proj_tp || 0,
+      execution: (el('ctl-execution') && el('ctl-execution').value) || null,
+      host_table_hbm_overrides: hostTableMap,
+      kv_page_size: num('ctl-kv-page-size', DEFAULT_KV_PAGE_SIZE),
     };
     if (!WORKLOAD_FIELDS.length) return rawPayload;
     const filtered = {};
@@ -146,6 +176,16 @@
     setTxt('lbl-phase', String(w.phase || 'decode'));
     setTxt('lbl-dma', `${w.dma_buffers} buffers`);
     setTxt('lbl-alias', w.vmem_alias ? 'on' : 'off');
+    setTxt('lbl-execution', w.execution != null ? String(w.execution) : 'auto');
+    setTxt('lbl-kv-page-size', `${w.kv_page_size != null ? w.kv_page_size : DEFAULT_KV_PAGE_SIZE} tok`);
+    const ovRaw = w.host_table_hbm_overrides;
+    const ovMap = Array.isArray(ovRaw) ? Object.fromEntries(ovRaw) : (ovRaw && typeof ovRaw === 'object' ? ovRaw : {});
+    for (const lblNode of document.querySelectorAll('[data-host-table-lbl]') || []) {
+      const tn = lblNode && lblNode.dataset && lblNode.dataset.hostTableLbl;
+      if (!tn) continue;
+      if (Object.prototype.hasOwnProperty.call(ovMap, tn)) lblNode.textContent = ovMap[tn] ? 'hbm' : 'cpu';
+      else lblNode.textContent = S.hostTableCleared ? 'cleared' : 'default';
+    }
     for (const ax of ['tp', 'ep', 'dp', 'pp', 'dcp', 'pcp']) {
       setTxt(`lbl-${ax}`, String(w[ax] || 1));
     }
@@ -155,7 +195,33 @@
   }
   function syncFromRegime(idx, overrideWorkload) {
     const reg = (DATA.regimes || [])[idx];
-    const w = overrideWorkload || (reg && reg.workload);
+    const layoutAxes = DATA.layout_axes || {};
+    const evalRep = S.activeEval && S.activeEval.report;
+    const defPhase = (evalRep && evalRep.phase) || WORKLOAD_DEFAULTS.phase || 'decode';
+    const defPhaseCfg = PHASE_DEFAULTS[defPhase] || PHASE_DEFAULTS.decode || {};
+    const defIsl = defPhaseCfg.isl || WORKLOAD_DEFAULTS.isl;
+    const emptyFallback = (!overrideWorkload && !reg) ? {
+      phase: defPhase,
+      batch: defPhaseCfg.batch || WORKLOAD_DEFAULTS.batch,
+      context: (evalRep && evalRep.effective_context) || defIsl,
+      isl: defIsl,
+      chunk_size: WORKLOAD_DEFAULTS.chunk_size || 0,
+      spec_tokens: defPhaseCfg.spec_tokens != null ? defPhaseCfg.spec_tokens : (WORKLOAD_DEFAULTS.spec_tokens || 0),
+      vmem_budget_mib: (evalRep && evalRep.vmem_budget_mib) != null ? evalRep.vmem_budget_mib : DEFAULT_VMEM,
+      dma_buffers: (evalRep && evalRep.dma_buffers) || WORKLOAD_DEFAULTS.dma_buffers,
+      vmem_alias: true,
+      tp: layoutAxes.tp || 1,
+      ep: layoutAxes.ep || 1,
+      dp: layoutAxes.dp || 1,
+      pp: layoutAxes.pp || 1,
+      dcp: layoutAxes.dcp || 1,
+      pcp: layoutAxes.pcp || 1,
+      execution: layoutAxes.execution != null ? layoutAxes.execution : null,
+      host_table_hbm_overrides: layoutAxes.host_table_hbm_overrides != null ? layoutAxes.host_table_hbm_overrides : null,
+      kv_page_size: DEFAULT_KV_PAGE_SIZE,
+      efficiency: DEFAULT_EFF,
+    } : null;
+    const w = overrideWorkload || (reg && reg.workload) || emptyFallback;
     if (!w) {
       if (S.activeEval && S.activeEval.report) syncArenaScope(S.activeEval.report);
       return;
@@ -163,7 +229,29 @@
     S.pinnedWorkload = w;
     S.vmemEdited = w.vmem_budget_mib != null;
     syncDispatchButtons(w.dispatch_regime || 'auto');
-    const sv = setControlVal;
+    const svNode = (n, v) => {
+      if (!n || v == null) return;
+      const strVal = String(v);
+      if (n.tagName === 'SELECT' && n.options && typeof n.options.length === 'number') {
+        let found = false;
+        for (let k = 0; k < n.options.length; k += 1) {
+          if (String(n.options[k].value) === strVal) { found = true; break; }
+        }
+        if (!found && typeof document.createElement === 'function' && typeof n.appendChild === 'function') {
+          const opt = document.createElement('option');
+          opt.value = strVal;
+          opt.textContent = strVal;
+          n.appendChild(opt);
+        }
+      }
+      if (n.type === 'range') {
+        const numVal = Number(v);
+        if (n.min !== '' && numVal < Number(n.min)) n.min = strVal;
+        if (numVal > Number(n.max || 0)) n.max = strVal;
+      }
+      n.value = strVal;
+    };
+    const sv = (id, v) => { svNode(el(id), v); };
     const wPhase = w.phase || 'decode';
     const seqMin = (PHASE_DEFAULTS[wPhase] && PHASE_DEFAULTS[wPhase].min_seq_tokens) || 1;
     const seqNode = el('ctl-seq-tokens');
@@ -174,6 +262,23 @@
     sv('ctl-vmem', w.vmem_budget_mib != null ? w.vmem_budget_mib : DEFAULT_VMEM);
     sv('ctl-dma', w.dma_buffers || 2);
     sv('ctl-alias', w.vmem_alias === false ? '0' : '1');
+    sv('ctl-execution', w.execution != null ? w.execution : '');
+    sv('ctl-kv-page-size', w.kv_page_size != null ? w.kv_page_size : DEFAULT_KV_PAGE_SIZE);
+    const ovRaw = w.host_table_hbm_overrides;
+    const ovMap = Array.isArray(ovRaw) ? Object.fromEntries(ovRaw) : (ovRaw && typeof ovRaw === 'object' ? ovRaw : {});
+    S.hostTableCleared = Boolean(ovRaw != null && Object.keys(ovMap).length === 0);
+    const syncedTables = new Set();
+    for (const node of document.querySelectorAll('[data-host-table]') || []) {
+      const tn = node && node.dataset && node.dataset.hostTable;
+      if (!tn) continue;
+      syncedTables.add(tn);
+      svNode(node, Object.prototype.hasOwnProperty.call(ovMap, tn) ? (ovMap[tn] ? 'true' : 'false') : '');
+    }
+    for (const tbl of (DATA.host_tables || [])) {
+      const tn = typeof tbl === 'string' ? tbl : (tbl && tbl.name);
+      if (!tn || syncedTables.has(tn)) continue;
+      sv(`ctl-host-table-${tn}`, Object.prototype.hasOwnProperty.call(ovMap, tn) ? (ovMap[tn] ? 'true' : 'false') : '');
+    }
     const eff = w.efficiency || DEFAULT_EFF;
     sv('ctl-eta-dense', w.eta_dense != null ? w.eta_dense : (eff.eta_dense != null ? eff.eta_dense : DEFAULT_EFF.eta_dense));
     sv('ctl-eta-moe', w.eta_moe_grouped != null ? w.eta_moe_grouped : (eff.eta_moe_grouped != null ? eff.eta_moe_grouped : DEFAULT_EFF.eta_moe_grouped));
@@ -217,7 +322,14 @@
     setTxt('wb-kpi-tmax', rec ? `${rec.max_vmem_tokens} tok` : '-');
     const tps = (rep.metrics || {}).throughput_tok_s_per_chip;
     setTxt('wb-kpi-tps', tps ? `${Number(tps.value).toFixed(1)}` : '-');
-    setTxt('wb-kpi-bind', rep.binding_unit || (rec && rec.binding_unit) || '-');
+    const bindUnit = rep.binding_unit || (rec && rec.binding_unit) || '-';
+    setTxt('wb-kpi-bind', bindUnit);
+    const bindEl = el('wb-kpi-bind');
+    if (bindEl) {
+      if (bindEl.dataset) bindEl.dataset.bindingUnit = bindUnit;
+      bindEl.className = bindUnit === 'pcie' ? 'badge badge-bind-pcie' : '';
+      bindEl.title = BINDING_LABELS[bindUnit] || bindUnit;
+    }
     const bannerParts = [
       invalid ? `FEASIBILITY RED FLAG: ${rep.verdict}` : '',
       !rep.hbm_fits ? 'FEASIBILITY RED FLAG: PHYSICAL HBM OOM' : '',
@@ -351,10 +463,14 @@
     const cal = hasMeasuredMetric
       ? `<span class="prov-tag prov-tag-MEASURED">MEASURED</span> ${esc(calLabel)}`
       : '<span class="prov-tag prov-tag-ASSUMED">ASSUMED</span> Hardware priors';
+    const scBind = sc.binding_unit || '-';
+    const scBindHtml = scBind === 'pcie'
+      ? `<span class="badge badge-bind-pcie" title="PCIe Host-to-Device">${esc(scBind)} (PCIe H2D)</span>`
+      : esc(scBind);
     target.innerHTML = `<div class="wb-exec-card"><div class="wb-exec-row"><span>Inspecting</span><strong>${esc(sc.scope)} (${sc.step_achievable_us.toFixed(1)} us)</strong></div>`
       + `<div class="wb-exec-row"><span>Scope Support</span><strong>${esc(sc.support)}${blk}</strong></div>`
       + `<div class="wb-exec-row"><span>Core Readiness</span><strong>${esc(coreSupport)} (${esc(coreReadyScope)})${coreBlk}</strong></div>`
-      + `<div class="wb-exec-row"><span>Binding</span><strong>${esc(sc.binding_unit || '-')}</strong></div>`
+      + `<div class="wb-exec-row"><span>Binding</span><strong>${scBindHtml}</strong></div>`
       + `<div class="wb-exec-row"><span>Calibration</span><span>${cal}</span></div></div>`
       + `<details class="wb-acc" open><summary>Step-Time Breakdown (Python Server)</summary><div class="wb-acc-body">`
       + `<div class="wb-formula">strict=${sc.step_floor_strict_us.toFixed(2)} | floor=${sc.step_bound_us.toFixed(2)} | upper=${sc.step_upper_us.toFixed(2)} us
@@ -388,8 +504,9 @@
         const isInvalid = Boolean(c && String(c.verdict || '').startsWith('invalid_config('));
         const col = isInvalid ? '#DC2626' : ((c && !c.hbm_fits) ? '#7F1D1D' : (COLORS[scN] || '#475569'));
         const txt = isInvalid ? 'INV' : ((c && !c.hbm_fits) ? 'OOM' : (SCOPE_SHORT_LABELS[scN] || scN));
+        const effNote = (c && c.effective_context && c.effective_context > c.context) ? ` (eff ${fmtCtx(c.effective_context)})` : '';
         const tip = c
-          ? `T=${t}, S=${fmtCtx(s)} | Active Tokens/Core: ${c.active_tokens} | verdict=${c.verdict} | physics=${c.recommended_scope} | core_ready=${c.core_ready_scope || 'per_op'} | core_support=${c.core_support || 'baseline'}${(c.core_blockers && c.core_blockers.length) ? ` | blockers=${c.core_blockers.join(', ')}` : ''}`
+          ? `T=${t}, S=${fmtCtx(s)}${effNote} | Active Tokens/Core: ${c.active_tokens} | verdict=${c.verdict} | physics=${c.recommended_scope} | core_ready=${c.core_ready_scope || 'per_op'} | core_support=${c.core_support || 'baseline'}${(c.core_blockers && c.core_blockers.length) ? ` | blockers=${c.core_blockers.join(', ')}` : ''}`
           : `T=${t}, S=${fmtCtx(s)}`;
         body += `<g class="wb-clickable" onclick="wbSelectPhaseCell(${t},${s})"><title>${esc(tip)}</title><rect x="${x + 2}" y="${y + 2}" width="80" height="26" rx="4" fill="${col}" opacity="0.88"/>`
           + `<text x="${x + 42}" y="${y + 19}" text-anchor="middle" fill="#FFF" font-size="10" font-weight="700">${esc(txt)}</text></g>`;
@@ -572,12 +689,13 @@
       else if (phase === 'verify') seqTokVal = Number(cell.spec_tokens || 1) + 1;
       else if (phase === 'mixed') seqTokVal = Number(cell.chunk_size || cell.isl || 1);
       else seqTokVal = 1 + Number(cell.spec_tokens || 0);
+      const effCtx = Number((cell && cell.effective_context) || (cell && cell.context) || context);
       S.pinnedWorkload = {
         ...(S.phaseMapRequest || S.pinnedWorkload || {}),
         phase,
         batch: batchVal,
         isl: Number(cell.isl || context),
-        context: Number(cell.context || context),
+        context: effCtx,
         chunk_size: Number(cell.chunk_size || 0),
         spec_tokens: Number(cell.spec_tokens || 0),
       };
@@ -588,12 +706,13 @@
       seqTokVal = specTok + 1;
       batchVal = Math.max(1, Math.ceil(tokens / (specTok + 1))) * dp;
     }
+    const selCtx = Number((cell && cell.effective_context) || (cell && cell.context) || context);
     if (seqTokEl && (phase === 'prefill' || phase === 'verify' || cell)) {
       seqTokEl.max = String(Math.max(Number(seqTokEl.max || 8192), seqTokVal));
       seqTokEl.value = String(seqTokVal);
     }
     if (batchEl) { batchEl.max = String(Math.max(Number(batchEl.max || 1024), batchVal)); batchEl.value = String(batchVal); }
-    if (ctxEl) { ctxEl.max = String(Math.max(Number(ctxEl.max || 1048576), context)); ctxEl.value = String(context); }
+    if (ctxEl) { ctxEl.max = String(Math.max(Number(ctxEl.max || 1048576), selCtx)); ctxEl.value = String(selCtx); }
     window.wbSetStageTab('arena');
     requestAdvise();
   };
