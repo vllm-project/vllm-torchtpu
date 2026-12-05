@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     ON_TPU,
     D,
@@ -197,7 +198,7 @@ def check_compressed(query_lens, contexts, *, main_slot=0, max_query_len=1, seed
     return reports
 
 
-@pytest.mark.parametrize("case", sorted(OP_CASES))
+@pytest.mark.parametrize("case", ci_cases(sorted(OP_CASES), "verify"))
 def test_compressed_dcp_matches_replicated(
     interpret,
     rpa_stand_in,

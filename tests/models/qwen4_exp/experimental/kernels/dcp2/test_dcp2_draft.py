@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     D,
     check_gated,
@@ -150,9 +151,9 @@ DRAFT_CASES = {
 }
 
 
-@pytest.mark.parametrize("main_slot", [-1, 0])
-@pytest.mark.parametrize("variant", ["rows", "shared", "shared_rows"])
-@pytest.mark.parametrize("case", sorted(DRAFT_CASES))
+@pytest.mark.parametrize("main_slot", ci_cases([-1, 0]))
+@pytest.mark.parametrize("variant", ci_cases(["rows", "shared", "shared_rows"]))
+@pytest.mark.parametrize("case", ci_cases(sorted(DRAFT_CASES), "verify"))
 def test_dcp_draft_matches_replicated_draft(
     interpret,
     rpa_stand_in,

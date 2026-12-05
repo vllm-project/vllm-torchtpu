@@ -23,6 +23,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
     block_sparse_gqa_prefill as bsp,
 )
@@ -77,9 +78,13 @@ def make_case(rng, pieces, budget):
     )
 
 
-@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("rank", ci_cases([0, 1], 1))
 @pytest.mark.parametrize(
-    "pieces", [[(1500, 256)], [(700, 200), (2047, 56)], [(1100, 250)]]
+    "pieces",
+    ci_cases(
+        [[(1500, 256)], [(700, 200), (2047, 56)], [(1100, 250)]],
+        [(700, 200), (2047, 56)],
+    ),
 )
 def test_padded_only_mask_matches(interpret, monkeypatch, rank, pieces):
     query, blocks, lengths, table, cache, starts = make_case(

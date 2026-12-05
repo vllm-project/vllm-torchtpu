@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.qsa_step_harness import (  # noqa: F401 (fixture)
     PAGE_ROWS,
     PAGES,
@@ -82,11 +83,14 @@ def _writes(query_lens, contexts, dcp, seed=0):
 
 @pytest.mark.parametrize(
     "query_lens,contexts",
-    [
-        ([700, 4, 4], [100, 509, 1030]),
+    ci_cases(
+        [
+            ([700, 4, 4], [100, 509, 1030]),
+            ([4, 4, 4, 4], [37, 511, 512, 1500]),
+            ([1000], [0]),
+        ],
         ([4, 4, 4, 4], [37, 511, 512, 1500]),
-        ([1000], [0]),
-    ],
+    ),
 )
 def test_owned_rows_match_the_replicated_layout(interpret, query_lens, contexts):  # noqa: F811
     want, starts, positions, main = _writes(query_lens, contexts, None)

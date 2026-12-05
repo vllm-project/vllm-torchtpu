@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 import tests.models.qwen4_exp.experimental.kernels.test_mtp_draft_rows as mtp_rows
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.test_mtp_draft_rows import (
     rowwise_attention,  # noqa: F401
 )
@@ -115,15 +116,19 @@ DECODE_CASES = {
 
 @pytest.mark.parametrize(
     "case,query_block,kv_block,single_kv_block,data,size",
-    [
-        (case, *mode, data, 8)
-        for case in sorted(DECODE_CASES)
-        # The last mode is the serving recipe's set at conc >= 16.
-        for mode in ((4, 256, 256), (4, 1024, 256), (4, 1024, 1024))
-        for data in ("integer", "normal")
-    ]
-    # A TP size that does not divide the table width.
-    + [("ragged_1_to_4", 4, 1024, 1024, "integer", 3)],
+    ci_cases(
+        [
+            (case, *mode, data, 8)
+            for case in sorted(DECODE_CASES)
+            # The last mode is the serving recipe's set at conc >= 16.
+            for mode in ((4, 256, 256), (4, 1024, 256), (4, 1024, 1024))
+            for data in ("integer", "normal")
+        ]
+        # A TP size that does not divide the table width.
+        + [("ragged_1_to_4", 4, 1024, 1024, "integer", 3)],
+        ("short_and_long", 4, 1024, 1024, "integer", 8),
+        ("ragged_1_to_4", 4, 1024, 1024, "integer", 3),
+    ),
 )
 def test_sharded_decode_matches_replicated(
     monkeypatch,
@@ -271,7 +276,9 @@ def sharded_stand_ins(monkeypatch, rowwise_attention):  # noqa: F811
 
 
 @pytest.mark.parametrize("merged", [False, True])
-@pytest.mark.parametrize("rows", [None, [2, 6, -1], [1, 6, 6], [2, 6, 6, 6]])
+@pytest.mark.parametrize(
+    "rows", ci_cases([None, [2, 6, -1], [1, 6, 6], [2, 6, 6, 6]], [2, 6, -1])
+)
 def test_shard_steps_compose_to_the_pooled_step(sharded_stand_ins, rows, merged):
     """select -> gather -> attend equals the replicated step and rows step."""
     head, pool, tail = mtp_rows._inputs(False, mtp_rows.STARTS, mtp_rows.CONTEXT)

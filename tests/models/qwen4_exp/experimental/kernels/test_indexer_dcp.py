@@ -27,6 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.test_shared_stream_indexer import (  # noqa: F401 (fixture)
     BLOCK_TOPK,
     RATIO,
@@ -133,8 +134,8 @@ DECODE_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(DECODE_CASES))
-@pytest.mark.parametrize("data", ["integer", "normal"])
+@pytest.mark.parametrize("case", ci_cases(sorted(DECODE_CASES), "ragged_1_to_4"))
+@pytest.mark.parametrize("data", ci_cases(["integer", "normal"]))
 def test_dcp_decode_union_is_replicated(monkeypatch, reference_kernel, case, data):
     q_lens, context, tokens = DECODE_CASES[case]
     args = inputs(len(case), q_lens, context, tokens, data)
@@ -143,7 +144,7 @@ def test_dcp_decode_union_is_replicated(monkeypatch, reference_kernel, case, dat
     check(args, max_query_len=max(q_lens))
 
 
-@pytest.mark.parametrize("data", ["integer", "normal"])
+@pytest.mark.parametrize("data", ci_cases(["integer", "normal"]))
 def test_dcp_prefill_union_is_replicated(reference_kernel, data):
     # A ragged prefill step: a decode row, then two chunks.
     q_lens, context = [1, 7, 4], [2100, 900, 3000]

@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.test_shared_stream_indexer import (  # noqa: F401 (fixture)
     BLOCK_TOPK,
     RATIO,
@@ -106,8 +107,8 @@ def token_sharded(args, size, dcp=None):
     )
 
 
-@pytest.mark.parametrize("dcp_rank", [None, 0, 1])
-@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize("dcp_rank", ci_cases([None, 0, 1]))
+@pytest.mark.parametrize("case", ci_cases(sorted(CASES), "boundary_in_request"))
 def test_decode_token_shards_match_whole_step(
     monkeypatch, reference_topk, case, dcp_rank
 ):

@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 from jax._src.mesh import AbstractDevice, AbstractMesh
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import qsa_rpa
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import (
     short_request_prefix_tokens,
@@ -223,8 +224,8 @@ def _lower_pooled_step(tokens, kv_heads=2, q_heads=24, **extra):
         return step.trace(*args, **options).lower(lowering_platforms=("tpu",))
 
 
-@pytest.mark.parametrize("tokens", [8, 16])
-@pytest.mark.parametrize("slot", [None, 7])
+@pytest.mark.parametrize("tokens", ci_cases([8, 16]))
+@pytest.mark.parametrize("slot", ci_cases([None, 7], 7))
 def test_pooled_step_threads_pool_without_conditional(tokens, slot):
     """A mixed bucket, wider than the request count: no conditional returns
     the pool, including for a packed compressed-key slot."""
@@ -250,8 +251,8 @@ def test_unpacked_pooled_step_lowers_identically_with_slot_zero():
     )
 
 
-@pytest.mark.parametrize("tokens", [8, 128])
-@pytest.mark.parametrize("main_slot", [0, 1])
+@pytest.mark.parametrize("tokens", ci_cases([8, 128]))
+@pytest.mark.parametrize("main_slot", ci_cases([0, 1], 1))
 def test_paired_main_kv_step_threads_pool_without_conditional(tokens, main_slot):
     """Paired main KV slots (gather/scatter and tiled writers, head-offset
     attention) thread the pool through without a conditional result.

@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.qsa_decode_cases import (  # noqa: F401
     Q_HEADS,
     RATIO,
@@ -137,7 +138,9 @@ def test_slots_lower_one_schedule_for_tpu7x(monkeypatch):
     assert "tensor<32x6x256" not in text1
 
 
-@pytest.mark.parametrize("bkv,lanes", [(256, 8), (1024, 8), (1152, 4)])
+@pytest.mark.parametrize(
+    "bkv,lanes", ci_cases([(256, 8), (1024, 8), (1152, 4)], (1152, 4))
+)
 def test_compact_schedule_lowers_for_tpu7x(monkeypatch, bkv, lanes):
     """The compact KV schedule fits SMEM at KV blocks the per-page one cannot."""
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: TPU7X)

@@ -22,6 +22,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.test_paired_pages import (
     _dense_selected_reference,
     pack_rows,
@@ -85,7 +86,7 @@ def test_tp_shard_tiles_are_paired(monkeypatch, query_heads, page_size):
         (3, 256, 128, None),  # previous default
     ],
 )
-@pytest.mark.parametrize("kv_head_offset", [0, 1])
+@pytest.mark.parametrize("kv_head_offset", ci_cases([0, 1], 1))
 def test_single_kv_head_matches_dense(
     interpret, query_heads, query_block, kv_tile, query_tile, kv_head_offset
 ):
