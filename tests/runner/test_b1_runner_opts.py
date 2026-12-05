@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from vllm.sampling_params import SamplingParams
 
 from vllm_torchtpu.layers.core import attention_metadata as am
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -27,13 +28,24 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
-from vllm_torchtpu.runner import gc_worker, hostdiet, l6_seedspec, pam_incr
+from vllm_torchtpu.runner import (
+    gc_worker,
+    hostdiet,
+    l6_seedspec,
+    newreq_refresh,
+    pam_incr,
+)
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
+from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
     BlockTable,
     SlotMappingMode,
+)
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+    CachedRequestState,
+    InputBatch,
 )
 
 
@@ -371,3 +383,77 @@ class TestL6SeedSpec:
         no_copy = SimpleNamespace(copy_state=None, num_chunks=1)
         assert l6_seedspec.edge(runner, "r_stay", no_copy, 1, 3, 17, 16) is False
         l6_seedspec._reset_for_tests()
+
+
+class TestNewreqRefreshSkip:
+    class _Proc:
+        def __init__(self):
+            self.updates = []
+
+        def is_argmax_invariant(self):
+            return True
+
+        def update_state(self, batch_update):
+            self.updates.append(batch_update)
+
+    @staticmethod
+    def _batch_with_requests(n, proc=None):
+        batch = InputBatch(
+            max_num_reqs=8,
+            max_model_len=64,
+            max_num_batched_tokens=64,
+            device=torch.device("cpu"),
+            vocab_size=128,
+            block_sizes=[16],
+            max_num_blocks_per_req=[4],
+            logitsprocs=LogitsProcessors([proc] if proc else None),
+        )
+        for i in range(n):
+            batch.add_request(
+                CachedRequestState(
+                    req_id=f"r{i}",
+                    prompt_token_ids=[1, 2, 3],
+                    mm_features=[],
+                    sampling_params=SamplingParams(temperature=0.7, top_k=5),
+                    generator=None,
+                    block_ids=([],),
+                    num_computed_tokens=0,
+                    output_token_ids=[],
+                )
+            )
+        return batch
+
+    def test_sha256_matches_vendored_input_batch(self):
+        assert (
+            newreq_refresh.source_sha256(
+                InputBatch.refresh_metadata, InputBatch._make_sampling_metadata
+            )
+            == newreq_refresh.REFRESH_SHA256
+        )
+
+    def test_runner_batch_skips_rebuild_and_keeps_logitsprocs_updates(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(InputBatch, "refresh_metadata", InputBatch.refresh_metadata)
+        monkeypatch.setenv("VLLM_TPU_NEWREQ_REFRESH_SKIP", "0")
+        assert newreq_refresh.patch_refresh_skip() is False
+        monkeypatch.setenv("VLLM_TPU_NEWREQ_REFRESH_SKIP", "1")
+
+        batch = self._batch_with_requests(2, proc := self._Proc())
+        runner = type("Runner", (), {})()
+        runner.input_batch = batch
+        assert newreq_refresh.patch_refresh_skip(runner) is True
+        before = batch.sampling_metadata
+        batch.refresh_metadata()
+        assert batch.sampling_metadata is before
+        assert len(proc.updates) == 1 and proc.updates[0].batch_size == 2
+        # The batch update was taken: the next refresh sees no change.
+        batch.refresh_metadata()
+        assert proc.updates[-1] is None
+
+        # A batch no registered runner owns keeps the stock rebuild.
+        other = self._batch_with_requests(1)
+        before = other.sampling_metadata
+        other.refresh_metadata()
+        assert other.sampling_metadata is not before
+        assert other.sampling_metadata.temperature is not None

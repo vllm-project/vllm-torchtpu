@@ -201,6 +201,7 @@ from vllm_torchtpu.runner import (
     pp_last_async_drafter,
     pp_last_async_output,
     hostdiet,
+    newreq_refresh,
     pam_incr,
     prompt_logprobs,
     routed_experts,
@@ -1656,6 +1657,7 @@ class TPUModelRunner(GPUModelRunner):
         hostdiet.set_rank(profiler_rank)
         pam_incr.patch_pam_incr()
         newreq_blkarr.patch_worker(self)
+        newreq_refresh.patch_refresh_skip(self)
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         self._pcp_enabled = pcp_config.enabled
         self._mtp_enabled = pcp_config.speculative_method == "mtp"
