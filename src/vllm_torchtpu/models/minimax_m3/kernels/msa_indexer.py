@@ -1701,10 +1701,16 @@ class _ClassPlan(NamedTuple):
 _COL_LOOKUP_MAX_ROWS = 1024
 
 
-def is_prefill_step(num_tokens: int, max_num_seqs: int) -> bool:
+def is_prefill_step(
+    num_tokens: int, max_num_seqs: int, decode_rows: int | None = None
+) -> bool:
     """More rows than a batch of decode requests: `block_scores` scores both
-    tile classes unconditionally."""
-    return num_tokens > max_num_seqs * _SMALL_TILE_Q
+    tile classes unconditionally. `decode_rows`: the most rows of a decode
+    request, when the caller knows it (else a small tile's worth); a step past
+    that bound may still have no large request, which the unconditional form
+    scores correctly, with an empty large class."""
+    rows = _SMALL_TILE_Q if decode_rows is None else min(decode_rows, _SMALL_TILE_Q)
+    return num_tokens > max_num_seqs * rows
 
 
 def kv4_large_block_q(index_cache: jax.Array, num_rows: int, default: int) -> int:
