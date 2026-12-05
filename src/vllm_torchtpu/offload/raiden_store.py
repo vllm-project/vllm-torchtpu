@@ -84,9 +84,10 @@ import os
 import socket
 import threading
 import time
-from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -1432,7 +1433,9 @@ class RaidenOffloadingManager(OffloadingManager):
             return {}
         return dict(self._demote_counts, queued=len(self._demoted))
 
-    def _keys_needing_store(self, keys) -> list[OffloadKey]:
+    def _keys_needing_store(
+        self, keys, *, record_resident: list[OffloadKey] | None = None
+    ) -> list[OffloadKey]:
         """Keys not in flight and not wholly resident (host or a peer).
 
         Probes with ``pin_found=False`` so plain LRU order is left untouched;
@@ -1625,6 +1628,8 @@ class RaidenOffloadingManager(OffloadingManager):
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
+        if self._demoted is not None:
+            self._demote_before_insert(keys)
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
