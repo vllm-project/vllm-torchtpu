@@ -14,6 +14,7 @@
 
 from enum import Enum
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -164,3 +165,88 @@ def test_get_fused_moe_activation_compiles():
 
     res = compiled_fn(torch.ones(1).to("tpu"), _Activation.SILU)
     assert res.cpu() == 2.0
+
+
+class _DecodeStepCase(NamedTuple):
+    """Parameter bundle for decode-step routed-row calculation tests."""
+
+    topk: int
+    max_num_seqs: int
+    compile_sizes: list[int] | None
+    data_parallel_size: int
+    draft_tokens: int
+    expected: int
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _DecodeStepCase(10, 48, [48, 1024], 2, 0, 960),
+        _DecodeStepCase(10, 12, [12, 1024], 8, 0, 960),
+        _DecodeStepCase(10, 48, [16, 32, 64, 1024], 2, 0, 1280),
+        _DecodeStepCase(10, 48, [48, 192, 1024], 2, 3, 3840),
+        _DecodeStepCase(10, 4096, [48, 1024], 1, 0, 10240),
+        _DecodeStepCase(10, 48, None, 2, 0, 960),
+        _DecodeStepCase(8, 1, [1, 16, 32], 1, 0, 8),
+        _DecodeStepCase(10, 0, [16, 32], 2, 0, 0),
+    ],
+)
+def test_compute_routed_rows_per_decode_step(case: _DecodeStepCase) -> None:
+    """Verify pure decode-step routed-row calculation across buckets and drafts.
+
+    Args:
+        case: Parametrized decode-step geometry and expected routed row count.
+    """
+    actual = fused_moe.compute_routed_rows_per_decode_step(
+        case.topk,
+        max_num_seqs=case.max_num_seqs,
+        data_parallel_size=case.data_parallel_size,
+        num_speculative_tokens=case.draft_tokens,
+        compile_sizes=case.compile_sizes,
+    )
+    assert actual == case.expected
+
+
+def test_routed_rows_per_decode_step_returns_zero_without_vllm_config() -> None:
+    """Verify routed_rows_per_decode_step returns 0 when no VllmConfig is active."""
+    assert fused_moe.routed_rows_per_decode_step(topk=8) == 0
+
+
+class _ConfigDecodeStepCase(NamedTuple):
+    """Parameter bundle for VllmConfig-reading decode-step routed-row tests."""
+
+    topk: int
+    max_num_seqs: int | None
+    compile_sizes: list[int] | None
+    data_parallel_size: int
+    draft_tokens: int | None
+    expected: int
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _ConfigDecodeStepCase(10, 48, [48, 1024], 2, None, 960),
+        _ConfigDecodeStepCase(10, 48, [48, 192, 1024], 2, 3, 3840),
+        _ConfigDecodeStepCase(10, 48, [16, 32, 64, 1024], 4, 0, 2560),
+        _ConfigDecodeStepCase(10, None, [48, 1024], 2, None, 0),
+    ],
+)
+def test_routed_rows_per_decode_step_reads_active_vllm_config(
+    monkeypatch: pytest.MonkeyPatch,
+    case: _ConfigDecodeStepCase,
+) -> None:
+    """Verify routed_rows_per_decode_step extracts scheduler, DP, spec, and buckets."""
+    spec_cfg = (
+        None
+        if case.draft_tokens is None
+        else SimpleNamespace(num_speculative_tokens=case.draft_tokens)
+    )
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=case.max_num_seqs),
+        speculative_config=spec_cfg,
+        compilation_config=SimpleNamespace(compile_sizes=case.compile_sizes),
+        parallel_config=SimpleNamespace(data_parallel_size=case.data_parallel_size),
+    )
+    monkeypatch.setattr(fused_moe, "get_current_vllm_config_or_none", lambda: cfg)
+    assert fused_moe.routed_rows_per_decode_step(case.topk) == case.expected

@@ -23,9 +23,12 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
+from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, gmm_v2, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    ExpertMlpOptions,
+    ExpertMlpWeights,
+    expert_mlp,
     fused_moe_func,
     moe_gmm,
     prepare_routed_gmm_inputs,
@@ -1238,6 +1241,7 @@ def test_onehot_threshold_explicit_env_skips_tpu_info(monkeypatch):
     monkeypatch.setattr(fused_moe_gmm.pltpu, "get_tpu_info", _fail)
     monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 0, raising=False)
     assert fused_moe_gmm.resolve_onehot_permute_threshold() == 0
+    assert fused_moe_gmm.resolve_onehot_permute_threshold(step_routed_rows=960) == 0
 
 
 @pytest.mark.parametrize("explicit", [None, -1])
@@ -1256,7 +1260,20 @@ def test_onehot_threshold_auto_is_one_below_real_blocks(monkeypatch, explicit):
             "get_tpu_info",
             lambda info=sc_info: _fake_tpu_info(info),
         )
+        decode_rows = 960
+        over_cap_rows = 8192
+        decode_cap = 3840
         assert fused_moe_gmm.resolve_onehot_permute_threshold() == expected
+        assert (
+            fused_moe_gmm.resolve_onehot_permute_threshold(step_routed_rows=decode_rows)
+            == decode_rows
+        )
+        assert (
+            fused_moe_gmm.resolve_onehot_permute_threshold(
+                step_routed_rows=over_cap_rows
+            )
+            == decode_cap
+        )
 
 
 def test_onehot_threshold_auto_caps_oversized_block(monkeypatch):
@@ -1652,4 +1669,197 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     num_sorts = _count_primitive(jaxpr.jaxpr, "sort")
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("explicit", "sc_block_rows", "step_routed_rows", "expected"),
+    [
+        (None, 512, 0, 511),
+        (None, 512, 240, 511),
+        (None, 512, 512, 512),
+        (None, 512, 960, 960),
+        (None, 512, 3840, 3840),
+        (None, 512, 8192, 3840),
+        (None, 256, 960, 960),
+        (None, 1024, 240, 512),
+        (None, None, 960, 0),
+        (0, 512, 960, 0),
+        (128, 512, 960, 128),
+    ],
+)
+def test_compute_onehot_permute_threshold_decode_cap(
+    explicit: int | None,
+    sc_block_rows: int | None,
+    step_routed_rows: int,
+    expected: int,
+) -> None:
+    """Verify pure one-hot threshold calculation covers decode steps up to cap.
+
+    Args:
+        explicit: Explicit env override or None for auto mode.
+        sc_block_rows: SparseCore block row count or None when absent.
+        step_routed_rows: Routed rows in one decode step.
+        expected: Expected threshold.
+    """
+    actual = fused_moe_gmm.compute_onehot_permute_threshold(
+        explicit=explicit,
+        sc_block_rows=sc_block_rows,
+        step_routed_rows=step_routed_rows,
+    )
+    assert actual == expected
+
+
+def _assert_expert_mlp_dispatch(
+    x: jax.Array,
+    weights: ExpertMlpWeights,
+    sizes: jax.Array,
+    *,
+    expect_fused: bool,
+    maybe_quantize_lhs: bool,
+) -> None:
+    """Assert expert_mlp HLO dispatch choice and bitwise parity vs two-call gmm_v2."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    options = ExpertMlpOptions(activation="silu")
+    hlo = (
+        jax.jit(lambda x_in: expert_mlp(x_in, weights, sizes, group_offset, options))
+        .lower(x)
+        .as_text()
+    )
+    if expect_fused:
+        assert "gmm_v2_mlp" in hlo
+    else:
+        assert "gmm_v2_mlp" not in hlo
+    inter_ref = gmm_v2(
+        x,
+        weights.w1,
+        sizes,
+        rhs_scale=weights.w1_scale,
+        rhs_bias=weights.w1_bias,
+        group_offset=group_offset[0],
+        zero_initialize=False,
+        fuse_act=options.activation,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+    )
+    inter_ref = inter_ref[:, : weights.w2.shape[1]]
+    expected = gmm_v2(
+        inter_ref,
+        weights.w2,
+        sizes,
+        rhs_scale=weights.w2_scale,
+        rhs_bias=weights.w2_bias,
+        group_offset=group_offset[0],
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+    )
+    actual = expert_mlp(x, weights, sizes, group_offset, options)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.tpu_test
+def test_expert_mlp_fallback_and_fused_dispatch_match_two_call_gmm() -> None:
+    """Verify expert_mlp covers unscaled, padded-inter, over-cap, biased, and fused."""
+    _require_tpu()
+    num_groups = 4
+    hidden_size = 1024
+    inter_size = 512
+    padded_inter_size = 768
+    block_size = 256
+    key = jax.random.key(31)
+    k_x, k_w1, k_w2, k_s1, k_s2 = jax.random.split(key, 5)
+
+    # 1. Unscaled BF16 falls back cleanly to two-call gmm_wrapper.
+    rows_bf16 = 64
+    x_bf16 = jax.random.uniform(k_x, (rows_bf16, hidden_size), jnp.bfloat16, -1.0, 1.0)
+    w1_bf16 = jax.random.uniform(
+        k_w1, (num_groups, hidden_size, 2 * inter_size), jnp.bfloat16, -0.5, 0.5
+    )
+    w2_bf16 = jax.random.uniform(
+        k_w2, (num_groups, inter_size, hidden_size), jnp.bfloat16, -0.5, 0.5
+    )
+    sizes_bf16 = jnp.array([16, 16, 16, 16], dtype=jnp.int32)
+    bf16_weights = ExpertMlpWeights(w1_bf16, None, None, w2_bf16, None, None)
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        bf16_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=True,
+    )
+
+    # 2. Padded intermediate dim (w1 out_size_n > w2.shape[1]) falls back cleanly.
+    w1_pad = jax.random.uniform(
+        k_w1, (num_groups, hidden_size, 2 * padded_inter_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w1_pad_scale = jax.random.uniform(
+        k_s1,
+        (num_groups, hidden_size // block_size, 1, 2 * padded_inter_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    w2_fp4 = jax.random.uniform(
+        k_w2, (num_groups, inter_size, hidden_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w2_fp4_scale = jax.random.uniform(
+        k_s2,
+        (num_groups, inter_size // block_size, 1, hidden_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    pad_weights = ExpertMlpWeights(
+        w1_pad, w1_pad_scale, None, w2_fp4, w2_fp4_scale, None
+    )
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        pad_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 3. Rows exceeding the 4096-row fused MLP cap fall back to two-call GMM.
+    over_cap_rows = 4096 + 16
+    x_over = jax.random.uniform(
+        k_x, (over_cap_rows, hidden_size), jnp.bfloat16, -1.0, 1.0
+    )
+    w1_fp4 = w1_pad[:, :, : 2 * inter_size]
+    w1_fp4_scale = w1_pad_scale[:, :, :, : 2 * inter_size]
+    sizes_over = jnp.array(
+        [1024, 1024, 1024, over_cap_rows - 3 * 1024], dtype=jnp.int32
+    )
+    fp4_weights = ExpertMlpWeights(
+        w1_fp4, w1_fp4_scale, None, w2_fp4, w2_fp4_scale, None
+    )
+    _assert_expert_mlp_dispatch(
+        x_over,
+        fp4_weights,
+        sizes_over,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 4. Biased FP4 with fused-eligible shapes falls back so biases are kept.
+    w1_bias = jnp.full((num_groups, 1, 2 * inter_size), 0.125, dtype=jnp.float32)
+    w2_bias = jnp.full((num_groups, 1, hidden_size), -0.0625, dtype=jnp.float32)
+    biased_weights = ExpertMlpWeights(
+        w1_fp4, w1_fp4_scale, w1_bias, w2_fp4, w2_fp4_scale, w2_bias
+    )
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        biased_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 5. Eligible decode-sized FP4 dispatches to fused gmm_v2_mlp.
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        fp4_weights,
+        sizes_bf16,
+        expect_fused=True,
+        maybe_quantize_lhs=False,
     )
