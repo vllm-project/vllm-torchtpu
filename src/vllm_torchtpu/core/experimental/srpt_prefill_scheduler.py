@@ -78,6 +78,10 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    active_waiting_queues,
+    is_waiting_request_blocked,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -383,8 +387,8 @@ class SrptPrefillScheduler(AsyncScheduler):
         return next(
             (
                 r
-                for r in chain(self.kv_holding_waiting, self.waiting)
-                if not self._is_blocked_waiting_status(r.status)
+                for r in chain.from_iterable(active_waiting_queues(self))
+                if not is_waiting_request_blocked(self, r)
             ),
             None,
         )

@@ -375,41 +375,49 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             rank = (rank[0], rank[1] - self._age_tokens(request), rank[2])
         return rank, warmth
 
-    def _promote_warmest(self, queue: RequestQueue) -> None:
-        """Sort the whole window warmest first (once per step) and keep the
-        uncached tokens of its admissible requests, in admission order."""
-        if self._sorted_at_step == self.current_step:
-            return
-        self._sorted_at_step = self.current_step
-        self._window_cold = []
-        self._window_key = []
-        if self.policy != SchedulingPolicy.FCFS or not queue:
-            return
-        # Upkeep PrefixAwareScheduler._promote_warmest does: probe refresh
-        # clock and the external-warmth cache pruned to the live window.
-        self._paw_step += 1
+    def _sort_queue_window(
+        self, queue: RequestQueue, live_ids: set[str]
+    ) -> list[tuple[int, Request]]:
+        """Sort ``queue``'s lookahead window in-place and return its admissible
+        ``(warmth, request)`` entries in admission order."""
         window = list(islice(queue, self.WINDOW))
+        live_ids.update(r.request_id for r in window)
         scored = sorted(
             ((self._rank_and_warmth(r), r) for r in window), key=lambda t: t[0][0]
         )
-        cache = self._paw_external_cache
-        if cache and len(cache) > 4 * self.WINDOW:
-            live = {r.request_id for r in window}
-            for req_id in [k for k in cache if k not in live]:
-                del cache[req_id]
         ordered = [r for _, r in scored]
         if ordered != window:
             queue.remove_requests(window)
             # prepend_requests() reverses its argument.
             queue.prepend_requests(reversed(ordered))
-        # Requests the sibling hold keeps waiting this step reserve no budget:
-        # a running chunk cut for them would delay the prefix they wait for.
-        admissible = [
+        # Requests held this step (unfinished async load or sibling hold)
+        # reserve no budget: cutting a running chunk for them cannot admit them
+        # on this step.
+        return [
             (warmth, r)
             for (_, warmth), r in scored
-            if not self._is_blocked_waiting_status(r.status)
+            if not self._is_waiting_blocked(r)
             and not (self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r))
         ]
+
+    def _promote_all_waiting(self) -> None:
+        """Sort the lookahead window of every non-empty waiting queue once per
+        step and record admissible uncached tokens in upstream drain order
+        (``kv_holding_waiting`` first, then ``waiting`` when unpaused)."""
+        if self._sorted_at_step == self.current_step:
+            return
+        self._sorted_at_step = self.current_step
+        self._window_cold = []
+        self._window_key = []
+        queues = self._waiting_queues()
+        if self.policy != SchedulingPolicy.FCFS or not queues:
+            return
+        self._paw_step += 1
+        live: set[str] = set()
+        admissible: list[tuple[int, Request]] = []
+        for q in queues:
+            admissible.extend(self._sort_queue_window(q, live))
+        self._prune_external_cache(live)
         self._window_cold = [max(r.num_tokens - warmth, 1) for warmth, r in admissible]
         if self.srpt:
             self._window_key = [
@@ -420,11 +428,9 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.srpt:
             self._srpt_now = time.time()
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
+        self._promote_all_waiting()
+        queues = self._waiting_queues()
+        queue = queues[0] if queues else None
         decoders = [r for r in self.running if not r.is_prefill_chunk]
         decoding = bool(decoders)
         if not decoding:
@@ -545,9 +551,14 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         """Arrival time of the oldest request still waiting for its first
         token whose prefill can run (waiting and not blocked, or, with
         ``include_chunks``, a running chunk); None if there is none."""
-        waiting = (
-            r for r in queue or () if not self._is_blocked_waiting_status(r.status)
-        )
+        queues: tuple[RequestQueue, ...]
+        if queue is None:
+            queues = ()
+        elif queue is self.kv_holding_waiting:
+            queues = self._waiting_queues()
+        else:
+            queues = (queue,)
+        waiting = (r for q in queues for r in q if not self._is_waiting_blocked(r))
         chunks = (r for r in self.running if include_chunks and r.is_prefill_chunk)
         return min(
             (

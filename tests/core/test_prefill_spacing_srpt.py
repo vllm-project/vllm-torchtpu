@@ -36,6 +36,7 @@ from vllm.config import (
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import (
@@ -379,6 +380,140 @@ def test_sync_prefill_spacing_scheduler_runs_srpt_without_async_scheduler(
     s.add_request(_req("short", 32, h, 2, T0))
     second = s.schedule().num_scheduled_tokens
     assert second == {"big": 32, "short": 32}
+
+
+def test_srpt_promotes_and_reserves_waiting_while_kv_holding_blocked(
+    model_config, monkeypatch, clock
+):
+    """An unfinished WAITING_FOR_REMOTE_KVS request in kv_holding_waiting must
+    not blind SRPT sorting or budget reservation for ready requests in waiting."""
+    s, h = _build(model_config, monkeypatch, srpt=True, aging=0.0, sync=True)
+    s.add_request(_req("big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"big": 64}
+
+    # Simulate an in-flight async KV load parked in kv_holding_waiting.
+    inflight = _req("loading", 128, h, 2, T0)
+    inflight.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    inflight.num_computed_tokens = 112
+    s.requests[inflight.request_id] = inflight
+    s.kv_holding_waiting.add_request(inflight)
+    s.deferred_waiting.add(inflight)
+
+    # Put a long cold prompt ahead of a short prompt in self.waiting.
+    s.add_request(_req("cold_long", 208, h, 3, T0))
+    s.add_request(_req("short", 32, h, 4, T0))
+
+    second = s.schedule().num_scheduled_tokens
+    assert second == {"big": 32, "short": 32}
+    assert inflight.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_srpt_reserves_budget_for_completed_remote_kv_waiting(
+    model_config, monkeypatch, clock
+):
+    """A WAITING_FOR_REMOTE_KVS request whose id is already in
+    finished_recving_kv_req_ids is ready to admit on this step and must reserve
+    budget from a longer running prefill chunk."""
+    s, h = _build(model_config, monkeypatch, srpt=True, aging=0.0, sync=True)
+    s.add_request(_req("big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"big": 64}
+
+    loaded = _req("loaded", 144, h, 2, T0)
+    s.requests[loaded.request_id] = loaded
+    assert (
+        s.kv_cache_manager.allocate_slots(
+            loaded, 0, num_external_computed_tokens=128, delay_cache_blocks=True
+        )
+        is not None
+    )
+    loaded.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    loaded.num_computed_tokens = 128  # 16 tokens remaining
+    s.kv_holding_waiting.add_request(loaded)
+    s.deferred_waiting.add(loaded)
+    s.finished_recving_kv_req_ids.add(loaded.request_id)
+
+    def _finish_recv(req: Request) -> None:
+        s.finished_recving_kv_req_ids.discard(req.request_id)
+
+    monkeypatch.setattr(s, "_update_waiting_for_remote_kv", _finish_recv)
+
+    second = s.schedule().num_scheduled_tokens
+    assert second == {"big": 48, "loaded": 16}
+
+
+def test_paused_new_excludes_waiting_from_srpt_reserve_and_pending(
+    model_config, monkeypatch, clock
+):
+    """Under PAUSED_NEW, upstream only drains kv_holding_waiting; self.waiting
+    must neither cut running prefill chunks nor count as pending."""
+    s, h = _build(model_config, monkeypatch, srpt=True, aging=0.0, sync=True)
+    s.add_request(_req("big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"big": 64}
+
+    inflight = _req("loading", 128, h, 2, T0 - 50)
+    inflight.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    inflight.num_computed_tokens = 112
+    s.requests[inflight.request_id] = inflight
+    s.kv_holding_waiting.add_request(inflight)
+    s.deferred_waiting.add(inflight)
+
+    s.add_request(_req("short", 32, h, 3, T0 - 10))
+    s.set_pause_state(PauseState.PAUSED_NEW)
+
+    assert s._oldest_pending_arrival(s.kv_holding_waiting, include_chunks=False) is None
+    assert s.schedule().num_scheduled_tokens == {"big": 64}
+
+
+def test_prefill_spacing_prunes_external_cache_keeping_both_queues(
+    model_config, monkeypatch, clock
+):
+    """PrefillSpacingScheduler prunes stale external-warmth entries while
+    retaining live requests from both kv_holding_waiting and waiting."""
+    s, h = _build(model_config, monkeypatch, srpt=True, aging=0.0, sync=True)
+    s.WINDOW = 2
+
+    hold = _req("hold", 64, h, 1, T0)
+    hold.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    hold.num_computed_tokens = 48
+    s.requests[hold.request_id] = hold
+    s.kv_holding_waiting.add_request(hold)
+    s.deferred_waiting.add(hold)
+
+    s.add_request(_req("wait_a", 64, h, 2, T0))
+    s.add_request(_req("wait_b", 64, h, 3, T0))
+    s._paw_external_cache = {
+        "hold": (0, 1, 32, 1),
+        "wait_a": (0, 1, 16, 1),
+        "wait_b": (0, 1, 16, 1),
+        **{f"stale_{i}": (0, 1, 0, 0) for i in range(8)},
+    }
+
+    s._promote_all_waiting()
+    assert set(s._paw_external_cache) == {"hold", "wait_a", "wait_b"}
+
+
+def test_oldest_pending_arrival_scans_both_queues_and_completed_kv_loads(
+    model_config, monkeypatch, clock
+):
+    """_oldest_pending_arrival ignores unfinished async loads in
+    kv_holding_waiting, still sees self.waiting, and counts finished async loads."""
+    s, h = _build(model_config, monkeypatch, srpt=True, aging=0.0, sync=True)
+
+    holding = _req("holding", 128, h, 1, T0 - 100)
+    holding.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    holding.num_computed_tokens = 112
+    s.requests[holding.request_id] = holding
+    s.kv_holding_waiting.add_request(holding)
+
+    waiting_req = _req("waiting_req", 64, h, 2, T0 - 20)
+    s.add_request(waiting_req)
+
+    # holding is unfinished -> oldest pending comes from self.waiting.
+    assert s._oldest_pending_arrival(s.kv_holding_waiting) == T0 - 20
+
+    # Once holding's KV load completes, it becomes the oldest pending request.
+    s.finished_recving_kv_req_ids.add(holding.request_id)
+    assert s._oldest_pending_arrival(s.kv_holding_waiting) == T0 - 100
 
 
 def test_sync_prefill_spacing_scheduler_times_steps_and_bins(model_config, monkeypatch):

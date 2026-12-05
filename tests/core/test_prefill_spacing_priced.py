@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """PrefillSpacingScheduler TPOT hold: priced bins, hold horizon, max wait.
 
 The scheduler is built with ``__new__`` and only the state the tested methods
@@ -31,6 +43,8 @@ def _sched(target_ms=6.0, horizon=1.0, priced=False, max_wait_s=0.0):
     s._step_s = {}
     s._bin_s = {}
     s.running = []
+    s.kv_holding_waiting = None
+    s.finished_recving_kv_req_ids = set()
     return s
 
 
