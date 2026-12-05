@@ -11,22 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A TP/DCP decode taking SEQ_ALONG_LANE indexer pages from a pipeline prefill.
+"""GLM pipeline prefill -> TP/DCP decode with the SEQ_ALONG_LANE indexer cache.
 
-The producer is a pipeline TP1 prefill; this file tests the decode side. At
-interleave == block size every indexer page belongs to one decode
-rank and ships whole. The pages are written by the indexer cache writer's XLA
-golden, lowered by the worker span registration (the PP -> DCP path shared
-with the producer side), replayed through test_glm_dcp_spans's planner
-emulation, and compared byte for byte with the pages the same golden writes at
-this decode's own DCP (page, slot) addressing (`get_dcp_page_and_slot`, the
-address map of `coalesced_kv_append_dcp`); the reader's `cp_local_to_global`
-must find every token's record where the transfer left it. Also: the decode
-admits the layout only when launched at interleave == block size, a packed-row
+A pipeline TP1 prefill feeds a TP/DCP decode. At interleave == block size
+every indexer page belongs to one decode rank and ships whole. The pages are
+written by the indexer cache writer's XLA golden, lowered by the pipeline
+stage worker's span registration, replayed through test_glm_dcp_spans's
+planner emulation, and compared byte for byte with the pages the same golden
+writes at the decode's own DCP (page, slot) addressing
+(`get_dcp_page_and_slot`, the address map of `coalesced_kv_append_dcp`); the
+reader's `cp_local_to_global` must find every token's record where the
+transfer left it. Also: the decode admits the layout only when launched at
+interleave == block size, the producer only as a pipeline TP1 stage whose
+DCP destination interleave is the block size, a packed-row
 (HEAD_ALONG_SUBLANE) peer is refused by the layout fingerprint and by the
-transfer parameters, and the fingerprint payload matches a literal the
-producer side's test is to assert as well. The MLA caches use the SparseCore
-word-row layouts. No TPU runtime or transport is involved.
+transfer parameters, and both legs' fingerprint payloads match one literal.
+The MLA caches use the SparseCore word-row layouts. No TPU runtime or
+transport is involved.
 """
 
 import importlib
@@ -37,6 +38,7 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -150,11 +152,11 @@ def _stage_manifest(layers, *, sal=True):
     )
 
 
-def _pp_producer():
+def _pp_producer(*, dst_dcp=DCP, dst_interleave=PAGE):
     worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=PP, block_size=PAGE)
     worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
-        "destination_decode_context_parallel_size": DCP,
-        "destination_cp_kv_cache_interleave_size": PAGE,
+        "destination_decode_context_parallel_size": dst_dcp,
+        "destination_cp_kv_cache_interleave_size": dst_interleave,
     }
     return worker
 
@@ -454,7 +456,8 @@ def test_sal_page_never_splits_below_a_whole_page_interleave(interleave):
 
 
 # ---------------------------------------------------------------------------
-# Admission: a DCP decode only, launched at interleave == block size.
+# Admission: a DCP decode launched at interleave == block size, and the
+# pipeline TP1 producer feeding it whole pages.
 # ---------------------------------------------------------------------------
 
 
@@ -470,13 +473,16 @@ class _ManifestBuilt(Exception):
         # worker does not judge it; the scheduler checks the launch value.
         ("dcp_decode_interleave_4", None),
         ("tp1_decode", "only on a DCP engine, got topology dp1_decode"),
-        ("pp_producer", "only on a DCP engine, got topology tp1_prefill"),
+        # Its DCP destination keeps every page on one rank.
+        ("pp_producer", None),
         # Under DCP identity a TP/DCP producer ships its SEQ_ALONG_LANE pages
         # to the same-index decode rank; the checks above do not apply.
         ("identity_producer", None),
     ],
 )
-def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
+def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
+    engine, message
+):
     worker = {
         "dcp_decode": lambda: _dcp_decode(),
         "dcp_decode_interleave_4": lambda: _dcp_decode(interleave=4),
@@ -516,6 +522,52 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
         assert [(r.unit_bytes, r.num_units) for r in pool.regions] == [
             (SAL_PAGE_BYTES, 1)
         ]
+
+
+@pytest.mark.parametrize(
+    ("dst_dcp", "dst_interleave", "message"),
+    [
+        (DCP, PAGE, None),
+        (DCP, 128, "to the block size 256, got 128"),
+        (DCP, 8, "to the block size 256, got 8"),
+        (1, PAGE, "only on a DCP engine, got topology tp1_prefill"),
+    ],
+)
+def test_pipeline_producer_admits_sal_only_as_whole_pages(
+    dst_dcp, dst_interleave, message
+):
+    worker = _pp_producer(dst_dcp=dst_dcp, dst_interleave=dst_interleave)
+    worker.named_kv_caches = _stage_caches(STAGE_LAYERS[0])
+    with (
+        patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+        patch.object(worker, "_maybe_host_reshard_store"),
+        patch(f"{_MOD}._resolved_reshard_controller_address", return_value="c:1"),
+        patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+        patch.object(
+            rpm, "verify_storage_binding", side_effect=_ManifestBuilt
+        ) as verify,
+        pytest.raises(_ManifestBuilt if message is None else ValueError) as error,
+    ):
+        worker._admit_raiden_glm_kv_cache(MagicMock(kv_cache_raw_tensors=()))
+    if message is not None:
+        assert message in str(error.value)
+        verify.assert_not_called()
+        return
+    manifest = verify.call_args.kwargs["manifest"]
+    pools = manifest.pools_of_class(rpm.TAG_DSA_IDX)
+    assert [pool.tag for pool in pools] == [f"dsa.idx.l{i}" for i in (0, 1, 2, 6)]
+    for pool in pools:
+        assert [(r.unit_bytes, r.num_units) for r in pool.regions] == [
+            (SAL_PAGE_BYTES, 1)
+        ]
+
+
+def test_sal_producer_check_refuses_a_decode_without_dcp():
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+    with pytest.raises(ValueError, match="only on a DCP engine, got topology dp1_"):
+        worker._validate_glm_seq_along_lane_producer("dp1_decode")
 
 
 @pytest.mark.parametrize(
@@ -635,6 +687,36 @@ def test_pp_dcp_fingerprint_matches_the_shared_golden():
     assert GOLDEN_SAL_FINGERPRINT != GOLDEN_HAS_FINGERPRINT
 
 
+def _pp_dcp_fingerprint(layers, *, sal, versions=None):
+    return rlf.measured_glm_layout_fingerprint(
+        _stage_manifest(layers, sal=sal),
+        page_tokens=PAGE,
+        layout_getter=_glm_layout_getter,
+        package_version=versions or _glm_versions,
+        hash_indexer=False,
+        indexer_seq_along_lane=sal,
+    )
+
+
+def test_pp_dcp_fingerprints_with_the_run_wheels():
+    # The fingerprint a GLM-5.2 P/D run's legs log at boot (SEQ_ALONG_LANE,
+    # torch_tpu / libtpu as installed there): 668dd54c... with the interleaved
+    # order on both legs.
+    def run_wheels(package):
+        return {
+            "torch_tpu": "0.1.1+release.2026.9.22.20261003154636",
+            "libtpu": "0.0.47",
+        }[package]
+
+    interleaved, payload = _pp_dcp_fingerprint(
+        STAGE_LAYERS[7], sal=True, versions=run_wheels
+    )
+    assert payload["indexer_layout"] == "seq_along_lane"
+    assert interleaved == (
+        "668dd54c7291fe15856408760d4ba18e0dcf8949bdbfe0367c03dbd6fa1e9736"
+    )
+
+
 @pytest.mark.parametrize("per_layer_tags", [True, False])
 @pytest.mark.parametrize("sal", [True, False])
 def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
@@ -713,3 +795,44 @@ def test_decode_refuses_a_producer_with_the_other_indexer_layout(
             "producer: sal for 'seq_along_lane', has for 'head_along_sublane'"
         ) in reason
         assert "VLLM_TPU_INDEXER_KV_CACHE_MODE" in reason
+
+
+@pytest.mark.parametrize(
+    ("sal", "identity"), [(True, False), (False, False), (True, True)]
+)
+def test_producer_names_only_a_sal_indexer_in_its_transfer_params(sal, identity):
+    # A DCP identity pair compares the indexer page in its fingerprint, so its
+    # params stay as they were.
+    producer = _make_raiden_scheduler(is_producer=True, block_size=PAGE, pp_size=PP)
+    producer.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
+        "destination_cp_kv_cache_interleave_size": PAGE,
+    }
+    req = SimpleNamespace(
+        request_id="pipeline",
+        num_prompt_tokens=5000,
+        num_computed_tokens=5000,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params=None,
+    )
+    with (
+        patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=identity),
+        patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=sal),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", PP),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_MAX_TRANSFER_TOKENS", None),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
+    ):
+        # 4999 transfer tokens over 256-token pages: 20 pages.
+        delay, params = producer.request_finished(req, list(range(100, 120)))
+
+    assert delay
+    assert params["num_tokens"] == 4999
+    assert params["dst_interleave_size"] == PAGE
+    if sal and not identity:
+        assert params["src_indexer_layout"] == "seq_along_lane"
+    else:
+        assert "src_indexer_layout" not in params
