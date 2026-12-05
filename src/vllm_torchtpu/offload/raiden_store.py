@@ -84,7 +84,7 @@ import os
 import socket
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -155,6 +155,19 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 _DEFAULT_CONTROLLER_PORT = 27800
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
+
+# VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED, per class store: keys demoted (and
+# their sub-hashes), store inserts that checked for room, demoted keys evicted
+# to make room, queue entries no longer held, and demoted keys an evict kept
+# (pinned) and requeued.
+DEMOTE_COUNTERS = (
+    "demote_keys",
+    "demoted_sub_hashes",
+    "room_calls",
+    "evicted",
+    "stale",
+    "requeued",
+)
 
 
 def _get_ephemeral_port_range(
@@ -704,6 +717,12 @@ class RaidenOffloadingManager(OffloadingManager):
         self._excl_evicting: frozenset[bytes] = frozenset()
         self._excl_counts = dict.fromkeys(("calls", "asked", "evicted", "abandoned"), 0)
         self._held_discarded = 0
+
+        # Superseded-state demotion (VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED;
+        # off unless set_demote): keys queued for eviction ahead of every live
+        # entry, oldest first.
+        self._demoted: OrderedDict[OffloadKey, None] | None = None
+        self._demote_counts = dict.fromkeys(DEMOTE_COUNTERS, 0)
 
         # Scan-resistant SLRU controller (default OFF: None). All reads/writes
         # run under self._eviction_lock; NEVER hold the lock across calls into
@@ -1281,6 +1300,117 @@ class RaidenOffloadingManager(OffloadingManager):
         """Exclusive-restore counters, plus held keys discarded."""
         return dict(self._excl_counts, discarded=self._held_discarded)
 
+    # -- superseded-state demotion (VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED) --
+
+    def set_demote(self, on: bool) -> None:
+        """Keys queued by ``demote`` keep answering lookups; before a store's
+        insert this class evicts them, oldest first, until the store fits, so
+        no live entry leaves while a demoted one is held. The queue lives here
+        over ``KVCacheStore.evict``. Refuses a store without evict and an
+        untracked store (the room estimate reads the held keys)."""
+        if not on:
+            return
+        if not hasattr(self._store, "evict"):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: "
+                "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED needs a Raiden build "
+                "whose KVCacheStore has evict(); this one does not"
+            )
+        if self._held is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: "
+                "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED needs a store that "
+                "tracks its held keys (VLLM_TPU_OFFLOAD_TIER_CLASSES=1)"
+            )
+        self._demoted = OrderedDict()
+
+    def holds(self, key: OffloadKey) -> bool:
+        """Whether this store holds the key (its held keys; a probe when
+        untracked)."""
+        if self._held is not None:
+            with self._eviction_lock:
+                return key in self._held
+        sub_hashes = self._sub_hashes(key)
+        matches = self._probe(sub_hashes)
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        return len(matches) == len(sub_hashes) and all(
+            block.status in host for _, block in matches
+        )
+
+    def demote(self, keys: Sequence[OffloadKey]) -> int:
+        """Queues the held keys (not already queued, not in flight) for
+        eviction ahead of every live entry. Returns how many were queued."""
+        queue = self._demoted
+        if queue is None:
+            return 0
+        added = 0
+        for key in keys:
+            if key in queue or key in self._inflight_store_keys or not self.holds(key):
+                continue
+            queue[key] = None
+            added += 1
+        while len(queue) > self._capacity_keys:
+            queue.popitem(last=False)
+        counts = self._demote_counts
+        counts["demote_keys"] += added
+        counts["demoted_sub_hashes"] += added * self._device_block_size_factor
+        return added
+
+    def _demote_before_insert(self, keys: list[OffloadKey]) -> int:
+        """Before a store of ``keys``: they leave the queue (stored afresh),
+        and the oldest demoted keys are evicted until the estimated free host
+        blocks fit them. Returns the keys evicted."""
+        queue = self._demoted
+        assert queue is not None
+        for key in keys:
+            queue.pop(key, None)
+        if not queue:
+            return 0
+        held = self._held
+        assert held is not None
+        factor = self._device_block_size_factor
+        with self._eviction_lock:
+            num_held = len(held)
+            partial = sum(
+                factor - len(lost) for lost in self._evicted_sub_hashes.values()
+            )
+        others = len(self._inflight_store_keys - set(keys))
+        free = self._capacity_keys * factor - (num_held + others) * factor - partial
+        deficit = -(-(len(keys) * factor - free) // factor)
+        counts = self._demote_counts
+        counts["room_calls"] += 1
+        evicted = 0
+        while deficit > 0 and queue:
+            batch = []
+            while queue and len(batch) < deficit:
+                key, _ = queue.popitem(last=False)
+                if self.holds(key):
+                    batch.append(key)
+                else:
+                    counts["stale"] += 1
+            if not batch:
+                break
+            # Not under _eviction_lock: the store fires the eviction callback,
+            # which takes it, before evict returns.
+            self._store.evict(self._expand_keys(batch))
+            gone = [key for key in batch if not self.holds(key)]
+            kept = [key for key in batch if key not in gone]
+            # A pinned key (a load in flight) stays demoted.
+            for key in kept:
+                queue[key] = None
+            counts["requeued"] += len(kept)
+            evicted += len(gone)
+            deficit -= len(gone)
+            if not gone:
+                break
+        counts["evicted"] += evicted
+        return evicted
+
+    def demote_stats(self) -> dict[str, int]:
+        if self._demoted is None:
+            return {}
+        return dict(self._demote_counts, queued=len(self._demoted))
+
     def _keys_needing_store(self, keys) -> list[OffloadKey]:
         """Keys not in flight and not wholly resident (host or a peer).
 
@@ -1477,6 +1607,8 @@ class RaidenOffloadingManager(OffloadingManager):
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
+        if self._demoted is not None:
+            self._demote_before_insert(keys)
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
