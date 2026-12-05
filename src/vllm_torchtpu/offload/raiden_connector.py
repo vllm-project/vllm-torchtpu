@@ -373,6 +373,13 @@ class _TierCounters:
     that stopped being whole, `sub_blocks` every sub-hash dropped. A lookup is
     one `get_num_new_matched_tokens` call; the first per request also adds its
     HBM-computed and tier-matched tokens and its delay since arrival.
+
+    Engine-thread cost: `probes` counts the manager's directory lookups
+    (KVCacheStore.lookup calls and the sub-hashes they asked about), in all and
+    inside the lazy scan; `drains` the synchronous drains of launched stores
+    and their wait; `host` the time in build_connector_meta (all of it, and its
+    vLLM base part) and in the scheduler-side completion poll at the start of
+    schedule().
     """
 
     interval_s: float
@@ -386,6 +393,15 @@ class _TierCounters:
     evicted_sub_base: int = 0
     lazy_scanned_base: int = 0
     lazy_refreshed_base: int = 0
+    lookups_base: int = 0
+    lookup_keys_base: int = 0
+    drain_s: float = 0.0
+    drain_max_s: float = 0.0
+    bcm_s: float = 0.0
+    bcm_max_s: float = 0.0
+    bcm_base_s: float = 0.0
+    poll_s: float = 0.0
+    poll_max_s: float = 0.0
     # Host cost of the emits so far (perf_counter seconds), for the tests.
     emit_s: float = 0.0
     emits: int = 0
@@ -421,6 +437,22 @@ class _TierCounters:
         self.scan_s += seconds
         self.scan_max_s = max(self.scan_max_s, seconds)
 
+    def note_drain(self, seconds: float) -> None:
+        self.counts["drains"] += 1
+        self.drain_s += seconds
+        self.drain_max_s = max(self.drain_max_s, seconds)
+
+    def note_build_meta(self, seconds: float, base_seconds: float) -> None:
+        self.counts["bcm_calls"] += 1
+        self.bcm_s += seconds
+        self.bcm_max_s = max(self.bcm_max_s, seconds)
+        self.bcm_base_s += base_seconds
+
+    def note_poll(self, seconds: float) -> None:
+        self.counts["poll_calls"] += 1
+        self.poll_s += seconds
+        self.poll_max_s = max(self.poll_max_s, seconds)
+
     def note_finished(self, finished_jobs: Iterable[FinishedJob]) -> None:
         counts = self.counts
         for job in finished_jobs:
@@ -446,6 +478,8 @@ class _TierCounters:
         evicted_sub = getattr(manager, "host_evicted_sub_hashes", 0)
         scanned = lazy.scanned if lazy is not None else 0
         refreshed = lazy.stats["refreshed"] if lazy is not None else 0
+        lookups = getattr(manager, "store_lookups", 0)
+        lookup_keys = getattr(manager, "store_lookup_keys", 0)
         logger.info(
             "TPURaidenOffloadingConnector: tier counters | wall=%.3fs | "
             "store jobs=%d blocks=%d launched=%d completed=%d failed=%d "
@@ -453,7 +487,10 @@ class _TierCounters:
             "failed=%d | host_evict keys=%d sub_blocks=%d | lookup calls=%d "
             "deferred=%d first=%d hbm_hit_tokens=%d tier_hit_tokens=%d "
             "first_delay_sum=%.1fms | scan steps=%d blocks=%d sum=%.3fms "
-            "max=%.3fms refreshed=%d",
+            "max=%.3fms refreshed=%d | probes lookups=%d keys=%d "
+            "scan_lookups=%d scan_keys=%d | drains n=%d wait_sum=%.3fms "
+            "wait_max=%.3fms | host build_meta calls=%d sum=%.3fms max=%.3fms "
+            "base_sum=%.3fms poll calls=%d sum=%.3fms max=%.3fms",
             now - self.start,
             counts["store_jobs"],
             counts["store_blocks"],
@@ -479,11 +516,29 @@ class _TierCounters:
             self.scan_s * 1e3,
             self.scan_max_s * 1e3,
             refreshed - self.lazy_refreshed_base,
+            lookups - self.lookups_base,
+            lookup_keys - self.lookup_keys_base,
+            counts["scan_lookups"],
+            counts["scan_lookup_keys"],
+            counts["drains"],
+            self.drain_s * 1e3,
+            self.drain_max_s * 1e3,
+            counts["bcm_calls"],
+            self.bcm_s * 1e3,
+            self.bcm_max_s * 1e3,
+            self.bcm_base_s * 1e3,
+            counts["poll_calls"],
+            self.poll_s * 1e3,
+            self.poll_max_s * 1e3,
         )
         counts.clear()
         self.first_delay_s = self.scan_s = self.scan_max_s = 0.0
+        self.drain_s = self.drain_max_s = 0.0
+        self.bcm_s = self.bcm_max_s = self.bcm_base_s = 0.0
+        self.poll_s = self.poll_max_s = 0.0
         self.evicted_keys_base, self.evicted_sub_base = evicted_keys, evicted_sub
         self.lazy_scanned_base, self.lazy_refreshed_base = scanned, refreshed
+        self.lookups_base, self.lookup_keys_base = lookups, lookup_keys
         self.start = now
         self.emit_s += time.perf_counter() - t0
         self.emits += 1
@@ -1019,6 +1074,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         scheduled in this step instead of after the worker echo. Attaches
         ``scheduler``: build_connector_meta then completes the jobs it polls
         the same way. Returns the number of requests released."""
+        tier = self._tier_counters
+        if tier is None:
+            return self._poll_and_complete(scheduler)
+        t0 = time.perf_counter()
+        try:
+            return self._poll_and_complete(scheduler)
+        finally:
+            tier.note_poll(time.perf_counter() - t0)
+
+    def _poll_and_complete(self, scheduler: Any) -> int:
         self._scheduler = scheduler
         finished_jobs = self._raiden_manager.poll_finished_jobs()
         if not finished_jobs:
@@ -1038,11 +1103,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        tier = self._tier_counters
+        t_call = time.perf_counter() if tier is not None else 0.0
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
+        base_s = time.perf_counter() - t_call if tier is not None else 0.0
 
         manager = self._raiden_manager
-        tier = self._tier_counters
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
@@ -1097,10 +1164,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tier.counts["store_drained"] += len(launched_flush_ids)
         timing = self._flush_timing
         drain_wait_s: float | None = None
-        if timing is not None and launched_flush_ids:
+        if launched_flush_ids and (timing is not None or tier is not None):
             t0 = time.perf_counter()
             drained = manager.drain_jobs(launched_flush_ids)
             drain_wait_s = time.perf_counter() - t0
+            if tier is not None:
+                tier.note_drain(drain_wait_s)
         else:
             drained = (
                 manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
@@ -1166,9 +1235,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # After the flush above: every block this step allocated has left
             # the free queue, so the scan sees only blocks still free.
             if tier is not None:
+                lookups0 = manager.store_lookups
+                lookup_keys0 = manager.store_lookup_keys
                 t_scan = time.perf_counter()
                 lazy_ids = self._schedule_lazy_stores()
                 tier.note_scan(time.perf_counter() - t_scan)
+                tier.counts["scan_lookups"] += manager.store_lookups - lookups0
+                tier.counts["scan_lookup_keys"] += (
+                    manager.store_lookup_keys - lookup_keys0
+                )
                 tier.counts["store_jobs"] += len(lazy_ids)
                 tier.counts["store_blocks"] += len(lazy_ids)
             else:
@@ -1176,6 +1251,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             new_fence_ids.update(lazy_ids)
             self._maybe_log_lazy_stats()
         if tier is not None:
+            tier.note_build_meta(time.perf_counter() - t_call, base_s)
             tier.maybe_emit(manager, lazy)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.

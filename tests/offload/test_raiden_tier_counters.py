@@ -13,8 +13,9 @@
 # limitations under the License.
 """TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S: each host-tier counter moves on a
 scripted store / cancel / drain / load / evict / lookup / scan sequence, the
-interval line carries them and resets, and the knob stays out of the compile
-key."""
+engine-thread cost fields (directory lookups, drains, build_connector_meta and
+completion-poll time) move with them, the interval line carries them and
+resets, and the knob stays out of the compile key."""
 
 import os
 import time
@@ -87,6 +88,41 @@ def test_store_cancelled_before_launch_and_drained_after():
     flow._build_meta(sched, flow._stock_meta(jobs_to_flush={7, 8}))
     assert tier.counts["store_cancelled"] == 1
     assert tier.counts["store_drained"] == 1
+    # One synchronous drain call, timed (the cancel alone is not a drain).
+    assert tier.counts["drains"] == 1
+    assert tier.drain_max_s >= 0.0 and tier.drain_s == tier.drain_max_s
+    # Every build_connector_meta call is timed; its vLLM base part is inside.
+    assert tier.counts["bcm_calls"] == 2
+    assert 0.0 <= tier.bcm_base_s <= tier.bcm_s
+    assert tier.bcm_max_s <= tier.bcm_s
+
+
+def test_no_drain_when_nothing_launched_is_flushed():
+    flow = _fence_flow()
+    store = rso.FakeKVCacheStore()
+    manager = rso.make_manager(store)
+    manager.prepare_store([rso._key(0)], rso._ctx())
+    sched = flow._make_scheduler(manager)
+    sched._tier_counters = tier = _counters()
+
+    flow._build_meta(
+        sched, flow._stock_meta(store_jobs={7: flow._store_job([rso._key(0)], [5])})
+    )
+    flow._build_meta(sched, flow._stock_meta(jobs_to_flush={7}))
+    assert tier.counts["store_cancelled"] == 1
+    assert tier.counts["drains"] == 0 and tier.drain_s == 0.0
+
+
+def test_completion_poll_is_timed():
+    flow = _fence_flow()
+    store = rso.FakeKVCacheStore()
+    manager = rso.make_manager(store)
+    sched = flow._make_scheduler(manager)
+    sched._tier_counters = tier = _counters()
+    assert sched.poll_and_complete_transfers(SimpleNamespace()) == 0
+    assert sched.poll_and_complete_transfers(SimpleNamespace()) == 0
+    assert tier.counts["poll_calls"] == 2
+    assert 0.0 <= tier.poll_max_s <= tier.poll_s
 
 
 def test_load_submitted_and_completed():
@@ -167,16 +203,40 @@ def test_lazy_scan_is_timed_and_its_stores_counted():
     sched._tier_counters = tier = _counters()
     for block_id, name in ((1, b"a"), (2, b"b"), (3, b"c")):
         lazy_case._cache(block_id, name, rso.TestLazyOffload.TPC)
+    manager = sched._raiden_manager
+    lookups0 = manager.store_lookups
     lazy_case._step(sched)
     assert tier.counts["scan_steps"] == 1
     assert sched._lazy.scanned == 3
     assert tier.counts["store_jobs"] == len(sched._lazy.jobs) == 3
     assert tier.scan_s > 0.0
+    # The scan's directory probes: one lookup per candidate key it admitted,
+    # counted inside the scan and in the manager's totals.
+    assert tier.counts["scan_lookups"] >= 3
+    assert tier.counts["scan_lookup_keys"] >= tier.counts["scan_lookups"]
+    assert manager.store_lookups - lookups0 >= tier.counts["scan_lookups"]
+
+
+def test_manager_counts_every_directory_lookup():
+    store = rso.FakeKVCacheStore()
+    manager = rso.make_manager(store)
+    rso.seed_host_entries(store, rso._key(0))
+    subs = len(rso.sub_hashes(rso._key(0)))
+    assert (manager.store_lookups, manager.store_lookup_keys) == (0, 0)
+    manager.refresh_resident([rso._key(0)])
+    assert (manager.store_lookups, manager.store_lookup_keys) == (1, subs)
+    manager.touch([rso._key(0)], rso._ctx())
+    assert (manager.store_lookups, manager.store_lookup_keys) == (2, 2 * subs)
 
 
 def test_interval_line_carries_counts_and_resets():
     tier = _counters(interval_s=1e-9)
+    tier.note_drain(0.004)
+    tier.note_build_meta(0.003, 0.001)
+    tier.note_poll(0.002)
     tier.counts.update(
+        scan_lookups=5,
+        scan_lookup_keys=40,
         store_jobs=3,
         store_blocks=5,
         store_launched=2,
@@ -193,24 +253,44 @@ def test_interval_line_carries_counts_and_resets():
         tier_hit_tokens=2048,
         scan_steps=7,
     )
-    manager = SimpleNamespace(host_evicted_keys=0, host_evicted_sub_hashes=0)
+    manager = SimpleNamespace(
+        host_evicted_keys=0,
+        host_evicted_sub_hashes=0,
+        store_lookups=9,
+        store_lookup_keys=72,
+    )
     lines = []
     with patch.object(rc.logger, "info", lambda fmt, *a: lines.append(fmt % a)):
         tier.maybe_emit(manager, None)
-    (line,) = lines
+        manager.store_lookups, manager.store_lookup_keys = 10, 80
+        tier.emit(time.perf_counter(), manager, None)
+    line, second = lines
     for part in (
         "store jobs=3 blocks=5 launched=2 completed=1 failed=0 cancelled=1 drained=1",
         "load jobs=2 blocks=4 completed=2 failed=0",
         "lookup calls=6 deferred=1 first=4 hbm_hit_tokens=1024 tier_hit_tokens=2048",
         "scan steps=7 blocks=0",
+        "probes lookups=9 keys=72 scan_lookups=5 scan_keys=40",
+        "drains n=1 wait_sum=4.000ms wait_max=4.000ms",
+        "host build_meta calls=1 sum=3.000ms max=3.000ms base_sum=1.000ms",
+        "poll calls=1 sum=2.000ms max=2.000ms",
     ):
         assert part in line, (part, line)
+    # The next interval reports deltas and zeroed sums.
+    for part in (
+        "probes lookups=1 keys=8 scan_lookups=0 scan_keys=0",
+        "drains n=0 wait_sum=0.000ms wait_max=0.000ms",
+        "host build_meta calls=0 sum=0.000ms max=0.000ms base_sum=0.000ms",
+    ):
+        assert part in second, (part, second)
     assert not tier.counts
 
 
 def test_emit_cost_per_line():
     """Host cost of one interval line, through the real logger (reported)."""
-    manager = SimpleNamespace(host_evicted_keys=0, host_evicted_sub_hashes=0)
+    manager = SimpleNamespace(
+        host_evicted_keys=0, host_evicted_sub_hashes=0, store_lookups=0
+    )
     tier = _counters()
     n = 2000
     for i in range(n):
