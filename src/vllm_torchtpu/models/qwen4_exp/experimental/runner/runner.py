@@ -130,6 +130,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     spec_boundary_state,
 )
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import seedfix as _seedfix
 from vllm_torchtpu.runner import utils as runner_utils
@@ -391,6 +392,7 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             host[valid:padded] = True
             # The cache keeps `host` alive, so the non-blocking upload never
             # reads freed memory, and nothing ever writes either tensor.
+            _l6_fskip.S.n += 1
             entry = (host.to(base.device, non_blocking=True), host)
             if len(masks) >= PREFLAT_MAX_MASKS:
                 masks.pop(next(iter(masks)))
@@ -517,7 +519,9 @@ def _copy_slice_whole(
         or from_tensor.shape != to_tensor.shape
         or from_tensor.dtype != to_tensor.dtype
     ):
+        _l6_fskip.S.n += 1
         return to_tensor[:length].copy_(from_tensor[:length], non_blocking=True)
+    _l6_fskip.S.n += 1
     to_tensor.copy_(from_tensor, non_blocking=True)
     return to_tensor[:length]
 
@@ -1013,6 +1017,8 @@ class Qwen38Runner(TPUModelRunner):
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
+        if non_blocking:
+            _l6_fskip.S.n += 1
         dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
@@ -1126,6 +1132,7 @@ class Qwen38Runner(TPUModelRunner):
                     "sampling_top_p", top_p_cpu.unsqueeze(1), non_blocking=False
                 ),
             )
+        _l6_fskip.S.n += 1
         return (
             temps_cpu.unsqueeze(1).to(device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
@@ -2843,6 +2850,7 @@ class Qwen38Runner(TPUModelRunner):
             request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
                 request_major_input_ids_cpu
             )
+            _l6_fskip.S.n += 1
             request_major_input_ids = request_major_input_ids_cpu_padded.to(
                 self.device, non_blocking=True
             )
@@ -2851,6 +2859,7 @@ class Qwen38Runner(TPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
+        _l6_fskip.S.n += 1  # input ids / positions / seq_lens uploads
         self.input_ids = self.input_ids_cpu[local_token_slice].to(
             self.device, non_blocking=True
         )
@@ -3095,15 +3104,18 @@ class Qwen38Runner(TPUModelRunner):
             if spec_decode_metadata is not None:
                 logits_indices = spec_decode_metadata.final_logits_indices
             elif logits_indices_cpu is not None:
+                _l6_fskip.S.n += 1
                 logits_indices = logits_indices_cpu.to(self.device, non_blocking=True)
             else:
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
+                _l6_fskip.S.n += 1
                 logits_indices = (
                     self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
                 ).to(self.device, non_blocking=True)
 
             if self.mamba_slot_read_offsets is None:
+                _l6_fskip.S.n += 1
                 request_distribution = self._request_distribution_cpu.to(
                     self.device, non_blocking=True
                 )
@@ -3154,6 +3166,7 @@ class Qwen38Runner(TPUModelRunner):
                     not hasattr(self, "_cached_comb_dev")
                     or getattr(self, "_cached_comb_key", None) != chunk_comb_key
                 ):
+                    _l6_fskip.S.n += 1
                     self._cached_comb_dev = combined.to(self.device, non_blocking=True)
                     self._cached_comb_key = chunk_comb_key
                     # The same two views every step the upload is reused, so
@@ -3166,6 +3179,7 @@ class Qwen38Runner(TPUModelRunner):
                     self._cached_comb_views
                 )
             else:
+                _l6_fskip.S.n += 1
                 combined_device = combined.to(self.device, non_blocking=True)
                 request_distribution = combined_device[0:3]
                 mamba_request_distribution = combined_device[3:6]
