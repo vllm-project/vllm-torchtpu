@@ -517,10 +517,10 @@ class TestMoEForwardPrecisionBranches:
             f"and pipelined_fused_moe_gmm ({list(sig_pipelined.parameters.keys())})."
         )
 
-    def test_pipelined_fused_moe_rejects_row_info(self):
-        """row_info must raise, never be silently ignored or reused across
-        chunked DP/PCP calls."""
-        with pytest.raises(NotImplementedError):
+    def test_pipelined_fused_moe_rejects_multi_element_row_info(self):
+        """row_info passed to pipelined_fused_moe_gmm must be a 1-element
+        rank-local valid-token count."""
+        with pytest.raises(ValueError, match="1-element local row_info"):
             pipelined_fused_moe_gmm(
                 hidden_states=torch.randn(4, 64, dtype=torch.bfloat16),
                 w1=torch.empty(0),
@@ -535,8 +535,86 @@ class TestMoEForwardPrecisionBranches:
                 topk=2,
                 activation="silu",
                 skip_padded_tokens=True,
-                row_info=torch.tensor([2], dtype=torch.int32),
+                row_info=torch.tensor([2, 1], dtype=torch.int32),
             )
+
+    @pytest.mark.parametrize(
+        "chunk_size, world_size, per_rank_counts, expected_seen_row_infos",
+        [
+            # Single-rank: skips all_gather and forwards the local count.
+            (1024, 1, [5], [[5]]),
+            # Multi-rank, single chunk: gathers distinct per-rank counts once.
+            (1024, 4, [5, 0, 8, 2], [[5, 0, 8, 2]]),
+            # Multi-rank, 2 chunks of 4 local rows: shifts & clamps per chunk.
+            (16, 4, [6, 0, 8, 3], [[4, 0, 4, 3], [2, 0, 4, 0]]),
+        ],
+        ids=["single_rank", "single_chunk_dp4", "multi_chunk_dp4"],
+    )
+    def test_pipelined_fused_moe_row_info_gather_and_chunk_slicing(
+        self, chunk_size, world_size, per_rank_counts, expected_seen_row_infos
+    ):
+        """Pipelined MoE skips all_gather at world_size=1, gathers row_info once
+        across ranks at world_size>1, and clamps per-rank counts per chunk."""
+
+        class _AsymmetricGroup(_MockCollectiveGroup):
+            def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+                self.call_log.append(("all_gather", tensor.shape, tensor.dtype))
+                if tensor.shape == (1,) and tensor.dtype == torch.int32:
+                    return torch.tensor(per_rank_counts, dtype=torch.int32)
+                return torch.cat([tensor] * self.world_size, dim=dim)
+
+        dp_group = _AsymmetricGroup(world_size=world_size, rank=0)
+        seq_len, hidden_dim, topk = 8, 16, 2
+        seen_row_infos: list[list[int]] = []
+
+        def mock_kernel_fn(**kwargs):
+            ri = kwargs["row_info"]
+            assert ri is not None
+            seen_row_infos.append(ri.tolist())
+            return kwargs["hidden_states"]
+
+        with (
+            patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size),
+            patch(
+                "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_pcp_group",
+                return_value=None,
+            ),
+            patch(
+                "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
+                return_value=dp_group,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.pipelined_fused_moe.fused_moe_gmm",
+                side_effect=mock_kernel_fn,
+            ),
+        ):
+            out = pipelined_fused_moe_gmm(
+                hidden_states=torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16),
+                w1=torch.empty(0),
+                w2=torch.empty(0),
+                w1_scale=None,
+                w2_scale=None,
+                w1_bias=None,
+                w2_bias=None,
+                topk_weights=torch.ones(seq_len, topk, dtype=torch.bfloat16) / topk,
+                topk_ids=torch.zeros(seq_len, topk, dtype=torch.int32),
+                experts_start=torch.zeros((), dtype=torch.int32),
+                topk=topk,
+                activation="silu",
+                skip_padded_tokens=True,
+                row_info=torch.tensor([per_rank_counts[0]], dtype=torch.int32),
+            )
+
+        assert out.shape == (seq_len, hidden_dim)
+        assert seen_row_infos == expected_seen_row_infos
+        ag_calls = [c for c in dp_group.call_log if c[0] == "all_gather"]
+        if world_size == 1:
+            assert ag_calls == []
+        else:
+            row_info_gathers = [
+                c for c in ag_calls if c[1] == (1,) and c[2] == torch.int32
+            ]
+            assert len(row_info_gathers) == 1
 
     @pytest.mark.parametrize("pipelined", [False, True])
     def test_fp8_apply_monolithic_dispatches_with_exact_kwargs(self, pipelined):

@@ -252,7 +252,9 @@ def pipelined_fused_moe_gmm(
         activation: Gated activation function string (e.g., "silu" for SwiGLU).
         rhs_quant_dtype: Optional RHS quantization data type.
         skip_padded_tokens: Optional flag to skip padded tokens.
-        row_info: Unsupported in pipelined mode; must be None.
+        row_info: Optional 1-element int32 local valid-row count tensor. When
+            provided, gathered once across the collective group and sliced per
+            chunk for ``fused_moe_gmm``.
         return_rows: Not supported here: the rows of each expert are reduced
             after this wrapper's reduce-scatter would already have run.
         is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
@@ -267,12 +269,16 @@ def pipelined_fused_moe_gmm(
             "(return_rows=True) need the caller's own collectives"
         )
     if row_info is not None:
-        # Each chunk holds rows gathered from several ranks, so one local
-        # valid-row count would drop real rows of the other ranks.
-        raise NotImplementedError(
-            "pipelined_fused_moe_gmm does not support row_info (chunked DP/PCP/EP "
-            "layouts cannot reuse a single local valid-row count)."
-        )
+        if is_sequence_parallel:
+            raise NotImplementedError(
+                "pipelined_fused_moe_gmm does not support row_info with "
+                "is_sequence_parallel=True."
+            )
+        if row_info.numel() != 1:
+            raise ValueError(
+                "pipelined_fused_moe_gmm expects a 1-element local row_info "
+                f"tensor, got shape {tuple(row_info.shape)}."
+            )
     collective_group, collective_kind = _get_moe_collective_group(
         is_sequence_parallel=is_sequence_parallel
     )
@@ -288,6 +294,14 @@ def pipelined_fused_moe_gmm(
     # There is no gather to make cheaper on a single rank, so quantizing there
     # would only round the activations for nothing.
     quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+
+    # Gather per-rank valid-token counts once; single-chunk forwards pass it
+    # directly and multi-chunk forwards shift and clamp it to [0, chunk_size_local].
+    ag_row_info = (
+        collective_group.all_gather(row_info.reshape(1), dim=0)
+        if row_info is not None and collective_group is not None and parallel_size > 1
+        else row_info
+    )
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
@@ -329,6 +343,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=ag_row_info,
         )
 
         if parallel_size > 1:
@@ -400,6 +415,12 @@ def pipelined_fused_moe_gmm(
                 else None
             )
 
+        chunk_row_info = (
+            (ag_row_info - i * chunk_size_local).clamp(0, chunk_size_local)
+            if ag_row_info is not None
+            else None
+        )
+
         # Compute MoE kernel for current gathered chunk
         out_i = fused_moe_gmm(
             hidden_states=ag_hs_curr,
@@ -417,6 +438,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=chunk_row_info,
         )
 
         # Reduce-scatter partial output for current chunk. The group's
