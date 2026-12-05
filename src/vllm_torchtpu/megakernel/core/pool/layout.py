@@ -30,7 +30,6 @@ Each of the `num_pools` pools (one per attention layer) has shape
      `(conv_taps, QKV)` in `conv_dtype` (bf16 or f32), tap-major, as rows of
      `LANES` lanes (`conv_page_rows` rows per page: bf16 rows pack in pairs
      per u32 row, f32 rows are one u32 row each).
-   - Pages after the conv page (`conv_pages_per_slot > 1`) are unused.
 
 Checkpoint index conventions (`page_base`): a 3D `ckpt_indices`
 `[slots_per_pool, NS, K]` maps slot `c` to pages `[c * pps, (c + 1) * pps)`; a
@@ -70,14 +69,13 @@ LANES = 128
 # `PoolLayout.validate` rejects anything else instead of guessing.
 # - `hd == 256`, `page_size == 128`, `kvh == 1`: KV page `(2, 64, 4, 128)` and
 #   one `(K, V)` head pair per rank and page.
-# - 5-page slots (`VALIDATED_SLOT_PAGES`): the recurrent state in the first
-#   `rec_pages_per_slot` pages (at most 4), then the conv window in the next
-#   page (`conv_page`). `derive_pool_layout` reserves 4 state pages (4 + 1, the
-#   state of 8 bf16 value heads of 128 x 128 per rank); `with_packed_slots`
-#   shrinks that to the pages a smaller state needs, leaving the pages after
-#   the conv window unused (2 + 3 for 4 value heads per rank). That matches the
-#   serving framework's slot (`vllm_torchtpu.gdn_pool_layout`) only when the
-#   state fills whole pages (`state_fills_whole_pages`).
+# - Slots of 1 to 4 recurrent pages (`VALIDATED_REC_PAGES_PER_SLOT`), then one
+#   conv page (`conv_page`). `derive_pool_layout` reserves 4 state pages (4 + 1,
+#   the state of 8 bf16 value heads of 128 x 128 per rank); `with_packed_slots`
+#   shrinks that to the pages a smaller state needs (2 + 1 for 4 value heads per
+#   rank). That matches the serving framework's slot
+#   (`vllm_torchtpu.gdn_pool_layout`) only when the state fills whole pages
+#   (`state_fills_whole_pages`).
 # - `KD == VD == LANES`, `conv_taps == 3`: recurrent rows are one lane-row wide
 #   and the recurrent conv state shapes (`round_up(3 * B, 8)`, `round_up(3 + T, 8)`)
 #   hard-code the 3-tap window.
@@ -86,7 +84,6 @@ VALIDATED_PAGE_SIZE = 128
 VALIDATED_KVH = 1
 VALIDATED_REC_PAGES_PER_SLOT = 4
 VALIDATED_CONV_PAGES_PER_SLOT = 1
-VALIDATED_SLOT_PAGES = VALIDATED_REC_PAGES_PER_SLOT + VALIDATED_CONV_PAGES_PER_SLOT
 VALIDATED_CONV_TAPS = 3
 # Conv window storage dtypes the split pool I/O path implements.
 VALIDATED_CONV_DTYPES = (BF16, F32)
@@ -189,9 +186,14 @@ class PoolLayout:
         return self.kv_page_shape[0] * self.kv_page_shape[1]
 
     @property
+    def u32_rows_per_page(self) -> int:
+        """u32 rows of `LANES` lanes in one page."""
+        return self.page_bytes // (4 * LANES)
+
+    @property
     def rec_u32_rows(self) -> int:
         """u32 rows of `LANES` lanes across the recurrent pages of one slot."""
-        return self.rec_pages_per_slot * self.page_bytes // (4 * LANES)
+        return self.rec_pages_per_slot * self.u32_rows_per_page
 
     @property
     def conv_itemsize(self) -> int:
@@ -310,10 +312,10 @@ class PoolLayout:
         )
         _need(
             1 <= self.rec_pages_per_slot <= VALIDATED_REC_PAGES_PER_SLOT
-            and self.pages_per_slot == VALIDATED_SLOT_PAGES,
-            f"pool kernels are only validated for {VALIDATED_SLOT_PAGES}-page "
-            f"slots: 1 to {VALIDATED_REC_PAGES_PER_SLOT} recurrent pages, then "
-            "the conv page "
+            and self.conv_pages_per_slot == VALIDATED_CONV_PAGES_PER_SLOT,
+            f"pool kernels are only validated for slots of 1 to "
+            f"{VALIDATED_REC_PAGES_PER_SLOT} recurrent pages, then "
+            f"{VALIDATED_CONV_PAGES_PER_SLOT} conv page "
             f"(got rec_pages_per_slot={self.rec_pages_per_slot}, "
             f"conv_pages_per_slot={self.conv_pages_per_slot}{rec_hint})",
         )
@@ -404,6 +406,24 @@ class PoolLayout:
             conv_dtype=conv_dtype,
         )
 
+    def state_pages_for(self, vh_per_rank: int) -> int:
+        """Pages the recurrent state of `vh_per_rank` value heads fills, rounded up."""
+        rows = (vh_per_rank * self.KD) // 2
+        return (rows + self.u32_rows_per_page - 1) // self.u32_rows_per_page
+
+    def _check_rank_split(self, R: int, what: str) -> None:
+        if R <= 0 or self.vh <= 0 or self.vh % R != 0:
+            raise MegakernelConfigError(
+                f"PoolLayout.{what} needs R > 0 and vh > 0 with vh % R == 0 "
+                f"(got R={R}, vh={self.vh})"
+            )
+
+    def state_pages(self, R: int) -> int:
+        """Pages one sequence's per-rank recurrent state fills on `R` ranks,
+        rounded up (`state_pages_for(vh_per_rank(R))`)."""
+        self._check_rank_split(R, "state_pages")
+        return self.state_pages_for(self.vh_per_rank(R))
+
     def state_fills_whole_pages(self, R: int) -> bool:
         """Whether one sequence's per-rank recurrent state on `R` ranks fills a
         whole number of pages: an even number of 128 x 128 bf16 value heads per
@@ -413,36 +433,33 @@ class PoolLayout:
         KV-only layouts have no state and return True."""
         if not self.has_recurrent:
             return True
-        rows_per_page = self.page_bytes // (4 * LANES)
-        return self.ssm_u32_rows(R) % rows_per_page == 0
+        self._check_rank_split(R, "state_fills_whole_pages")
+        return self.ssm_u32_rows(R) % self.u32_rows_per_page == 0
 
     def with_packed_slots(self, R: int) -> PoolLayout:
-        """This layout with the recurrent region shrunk to the pages the state fills.
+        """This layout with slots shrunk to the pages the state needs, then one
+        conv page.
 
         TorchTPU's vLLM starts a GDN slot's conv window right after the per-rank
-        recurrent state (`vllm_torchtpu.gdn_pool_layout`), while
-        `derive_pool_layout` reserves at least 4 pages for the state. Here the
-        recurrent region shrinks to the pages the state needs on `R` ranks,
-        rounded up, and the conv region takes the rest of the slot, which keeps
-        its size: 2 + 3 pages for 4 bf16 value heads of 128 x 128 per rank. A
-        state that fills its region (8 such heads per rank: 4 + 1) and a
-        KV-only layout come back unchanged.
+        recurrent state (`vllm_torchtpu.gdn_pool_layout`) and sizes the slot to
+        fit both, while `derive_pool_layout` reserves at least 4 pages for the
+        state. Here the recurrent region shrinks to `state_pages(R)` and the
+        conv window takes the next page: 2 + 1 pages for 4 bf16 value heads of
+        128 x 128 per rank. A state that fills its region (8 such heads per
+        rank: 4 + 1) and a KV-only layout come back unchanged.
 
         The result matches the framework's slot only when
         `state_fills_whole_pages(R)`. Otherwise the framework starts the conv
         window mid-page and no layout `validate` accepts can match it; callers
         that must match the framework check that first.
         """
+        # TODO(#4252): adopt in the Qwen3.5 adapter (the in-tree caller).
         if not self.has_recurrent:
-            return self
-        rows_per_page = self.page_bytes // (4 * LANES)
-        pages = max(1, (self.ssm_u32_rows(R) + rows_per_page - 1) // rows_per_page)
-        if pages >= self.rec_pages_per_slot:
             return self
         return replace(
             self,
-            rec_pages_per_slot=pages,
-            conv_pages_per_slot=self.pages_per_slot - pages,
+            rec_pages_per_slot=self.state_pages(R),
+            conv_pages_per_slot=VALIDATED_CONV_PAGES_PER_SLOT,
         )
 
 
@@ -455,6 +472,5 @@ __all__ = [
     "VALIDATED_KVH",
     "VALIDATED_PAGE_SIZE",
     "VALIDATED_REC_PAGES_PER_SLOT",
-    "VALIDATED_SLOT_PAGES",
     "PoolLayout",
 ]

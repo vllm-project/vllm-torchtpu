@@ -210,17 +210,12 @@ def derive_pool_layout(
                 "derive_pool_layout requires explicit R > 0 to size "
                 "rec_pages_per_slot when RecurrentCacheDecl.rec_pages_per_slot is None"
             )
-        u32_rows_per_page = max(1, base.rec_u32_rows)
         # Shrunk geometries (e.g. vh=4) may derive a ModelSpec with a default R
         # (e.g. R=8) before ExecSpec.R is known; ceil-dividing vh by R matches
-        # PoolLayout.ssm_u32_rows(R) whenever vh % R == 0 without collapsing
+        # PoolLayout.state_pages(R) whenever vh % R == 0 without collapsing
         # 0 < vh < R to 0 heads.
         vh_r = (rec_d.vh + R - 1) // R if rec_d.vh > 0 else 0
-        ssm_u32_rows = replace(base, vh=vh_r).ssm_u32_rows(1)
-        rec_pages = max(
-            VALIDATED_REC_PAGES_PER_SLOT,
-            (ssm_u32_rows + u32_rows_per_page - 1) // u32_rows_per_page,
-        )
+        rec_pages = max(VALIDATED_REC_PAGES_PER_SLOT, base.state_pages_for(vh_r))
     return replace(base, rec_pages_per_slot=rec_pages)
 
 

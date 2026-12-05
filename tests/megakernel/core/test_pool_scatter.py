@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -129,6 +130,32 @@ def _bytes(x: jax.Array) -> np.ndarray:
     return np.asarray(x).view(np.uint8)
 
 
+def _scatter_inputs(lay: PoolLayout, ex: ExecSpec, seed: int) -> tuple[Any, ...]:
+    """New tokens' positions, K, V, conv window and state for `ex.B` rows of
+    rank 0; `conv` and `rec` are None for KV-only layouts."""
+    R, NS, B, T, NATT = ex.R, ex.NS, ex.B, ex.T, lay.num_pools
+    k = jax.random.split(jax.random.key(seed), 4)
+    pos = jnp.asarray(
+        [10 + 129 * (s % 2) + 3 * (s // 2) + t for s in range(NS) for t in range(T)],
+        dtype=jnp.int32,
+    )
+    knew = (jax.random.normal(k[0], (NATT, ex.MR, lay.hd)) * 0.3).astype(FP8)
+    vnew = (jax.random.normal(k[1], (NATT, ex.MR, lay.hd)) * 0.3).astype(FP8)
+    if not lay.has_recurrent:
+        return pos, knew, vnew, None, None
+    ngdn, vh, qkv = lay.num_recurrent_layers, lay.vh_per_rank(R), lay.qkv_per_rank(R)
+    conv_shape = (
+        (ngdn, 8 * ((3 * B + 7) // 8), qkv)
+        if T == 1
+        else (ngdn, NS, 8 * ((3 + T + 7) // 8), qkv)
+    )
+    conv = _bf16_f32(k[2], conv_shape)
+    rec = (jax.random.normal(k[3], (ngdn, B * vh, lay.KD, lay.VD)) * 0.1).astype(
+        jnp.bfloat16
+    )
+    return pos, knew, vnew, conv, rec
+
+
 def _check_scatter(
     lay: PoolLayout,
     ex: ExecSpec,
@@ -138,7 +165,7 @@ def _check_scatter(
     cold_start: bool = False,
 ) -> None:
     """Scatter on rank 0 of `ex.R`; check every rank's KV and checkpoints."""
-    R, NS, B, T, NATT = ex.R, ex.NS, ex.B, ex.T, lay.num_pools
+    R, NS, B, T = ex.R, ex.NS, ex.B, ex.T
     st = _random_states(lay, ex, seed=seed)
     pt, ckpt, roff = _tables(lay, ex, ckpt_ndim)
     raw_pools = pool.states_to_pool(lay, ex, st, pt, ckpt, roff)
@@ -156,29 +183,7 @@ def _check_scatter(
             jnp.full_like(roff, -1),
         )
         assert not np.any(np.asarray(conv0)) and not np.any(np.asarray(rec0))
-    k = jax.random.split(jax.random.key(seed + 10), 4)
-    pos = jnp.asarray(
-        [10 + 129 * (s % 2) + 3 * (s // 2) + t for s in range(NS) for t in range(T)],
-        dtype=jnp.int32,
-    )
-    knew = (jax.random.normal(k[0], (NATT, ex.MR, lay.hd)) * 0.3).astype(FP8)
-    vnew = (jax.random.normal(k[1], (NATT, ex.MR, lay.hd)) * 0.3).astype(FP8)
-    conv = rec = None
-    if lay.has_recurrent:
-        ngdn, vh, qkv = (
-            lay.num_recurrent_layers,
-            lay.vh_per_rank(R),
-            lay.qkv_per_rank(R),
-        )
-        conv_shape = (
-            (ngdn, 8 * ((3 * B + 7) // 8), qkv)
-            if T == 1
-            else (ngdn, NS, 8 * ((3 + T + 7) // 8), qkv)
-        )
-        conv = _bf16_f32(k[2], conv_shape)
-        rec = (jax.random.normal(k[3], (ngdn, B * vh, lay.KD, lay.VD)) * 0.1).astype(
-            jnp.bfloat16
-        )
+    pos, knew, vnew, conv, rec = _scatter_inputs(lay, ex, seed + 10)
     out_r0 = pool.scatter_pool_states(
         lay,
         ex,
