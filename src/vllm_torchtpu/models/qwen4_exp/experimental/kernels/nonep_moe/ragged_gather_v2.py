@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import functools
+from typing import Protocol
 
 import jax
 import jax.numpy as jnp
@@ -116,7 +117,9 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
+    # pyrefly: ignore[missing-attribute]
     in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+    # pyrefly: ignore[missing-attribute]
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
     num_phys_cols = col_size
@@ -141,7 +144,9 @@ def main_kernel_v2(
     ) -> None:
         col_slice = pl.ds(col_base, unpack_col_chunk)
         if packing == 1:
+            # pyrefly: ignore[missing-attribute]
             gather_dt = gather_ref.bitcast(dtype)
+            # pyrefly: ignore[missing-attribute]
             out_dt = out_ref.bitcast(dtype)
             out_dt[:, col_slice] = gather_dt[:, col_slice]
         else:
@@ -284,7 +289,18 @@ def main_kernel_v2(
     )(indices_hbm_ref)
 
 
-def _gather_blocking(out_size: int, sc_info: pltpu.SparseCoreInfo) -> tuple[int, int]:
+class _SparseCoreInfoLike(Protocol):
+    @property
+    def num_lanes(self) -> int: ...
+
+    @property
+    def num_cores(self) -> int: ...
+
+    @property
+    def num_subcores(self) -> int: ...
+
+
+def _gather_blocking(out_size: int, sc_info: _SparseCoreInfoLike) -> tuple[int, int]:
     """Return ``(num_row_subchunks, block_size)`` for ``ragged_gather_v2``."""
     base_block_size = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
     # Calculate ideal num_row_subchunks to avoid too much padding overhead.

@@ -342,16 +342,9 @@ def mlp_wrapper(
         rhs_quant_dtype=rhs_quant_dtype,
         pack_out=pack_out,
         experts_per_visit=experts_per_visit,
-        **(
-            {"lhs_packed_dtype": lhs_packed_dtype}
-            if lhs_packed_dtype is not None
-            else {}
-        ),
-        **(
-            {"out_buffer": out_buffer, "out_row_offset": out_row_offset}
-            if out_buffer is not None
-            else {}
-        ),
+        lhs_packed_dtype=lhs_packed_dtype,
+        out_buffer=out_buffer,
+        out_row_offset=out_row_offset if out_buffer is not None else None,
     )
 
 
@@ -1028,6 +1021,7 @@ def moe_gmm(
             copy_mode=chunk_copy_mode,
         )
     if fused_mlp and gmm2_res is None:
+        assert x is not None
         try:
             gmm2_res = mlp_wrapper(
                 x,

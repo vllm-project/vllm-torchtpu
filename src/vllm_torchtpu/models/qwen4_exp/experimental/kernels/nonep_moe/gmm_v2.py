@@ -220,13 +220,14 @@ class WeightsRef(RhsRef):
     global_scale: jax.Ref | jax.Array | pl.BlockSpec | None = None
 
     def get_weight(self) -> jax.Array:
-        return self.weight[...]
+        return cast(jax.Ref, self.weight)[...]
 
     def get_scale(self, replicate_size: int | None = None) -> jax.Array:
         assert self.scale is not None
-        if self.scale.dtype == jnp.float8_e4m3fn:
+        scale_ref = cast(jax.Ref, self.scale)
+        if scale_ref.dtype == jnp.float8_e4m3fn:
             # Compact E4M3 scales: convert the dense [blocks, tn] block first.
-            scale = self.scale[...].astype(jnp.float32)[:, None, :]
+            scale = scale_ref[...].astype(jnp.float32)[:, None, :]
             if replicate_size is not None:
                 scale = jnp.broadcast_to(
                     scale, (scale.shape[0], replicate_size, scale.shape[-1])
@@ -234,25 +235,27 @@ class WeightsRef(RhsRef):
             return scale
         if replicate_size is not None:
             # Perform zero-stride load for efficient broadcasting across sublanes.
-            return self.scale[:, pl.ds(0, replicate_size, 0), :]
-        return self.scale[...]
+            return scale_ref[:, pl.ds(0, replicate_size, 0), :]
+        return scale_ref[...]
 
     def get_bias(self) -> jax.Array:
         assert self.bias is not None
-        return self.bias[...]
+        return cast(jax.Ref, self.bias)[...]
 
     def get_global_scale(self) -> jax.Array:
         assert self.global_scale is not None
-        return self.global_scale[...]
+        return cast(jax.Ref, self.global_scale)[...]
 
     def select(self, i: int | jax.Array) -> WeightsRef:
         """Expert ``i`` of a multi-expert block (leading dim), as a plain ref."""
         return WeightsRef(
-            weight=self.weight.at[i],
-            scale=None if self.scale is None else self.scale.at[i],
-            bias=None if self.bias is None else self.bias.at[i],
+            weight=cast(jax.Ref, self.weight).at[i],
+            scale=None if self.scale is None else cast(jax.Ref, self.scale).at[i],
+            bias=None if self.bias is None else cast(jax.Ref, self.bias).at[i],
             global_scale=(
-                None if self.global_scale is None else self.global_scale.at[i]
+                None
+                if self.global_scale is None
+                else cast(jax.Ref, self.global_scale).at[i]
             ),
         )
 
@@ -292,11 +295,11 @@ class FusedWeightsRef(RhsRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MetadataRef:
-    gm_id_to_group_id: jax.Ref | pltpu.SMEM
-    gm_id_to_m_offset: jax.Ref | pltpu.SMEM
+    gm_id_to_group_id: jax.Ref
+    gm_id_to_m_offset: jax.Ref
     # experts_per_visit > 1: global row bounds of each expert of a visit's
     # block, E + 1 per gm tile; unused (size 1) otherwise.
-    gm_id_to_sub_bounds: jax.Ref | pltpu.SMEM
+    gm_id_to_sub_bounds: jax.Ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1436,10 +1439,12 @@ def kernel_main(
     num_n = pl.cdiv(cfgs.out_size_n, cfgs.tiles.tile_n)
 
     if cfgs.rhs_cfgs.should_unpack:
+        # pyrefly: ignore[missing-attribute]
         rhs_weight = rhs_ref.weight.bitcast(cfgs.rhs_cfgs.quant_dtype)
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
     if cfgs.rhs_cfgs.has_compact_scale:
         assert rhs_ref.scale is not None
+        # pyrefly: ignore[missing-attribute]
         rhs_scale = rhs_ref.scale.bitcast(jnp.float8_e4m3fn)
         rhs_ref = dataclasses.replace(rhs_ref, scale=rhs_scale)
 
@@ -1734,9 +1739,11 @@ def gmm_mlp_v2(
             else pltpu.VMEM((sub, t2.tile_n), cfgs2.out_dtype)
         ),  # partial2
         MetadataRef(
-            gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
-            gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
-            gm_id_to_sub_bounds=pltpu.SMEM((sub_bounds_size(cfgs1),), jnp.int32),
+            gm_id_to_group_id=cast(jax.Ref, pltpu.SMEM((max_num_gm,), jnp.int32)),
+            gm_id_to_m_offset=cast(jax.Ref, pltpu.SMEM((max_num_gm + 1,), jnp.int32)),
+            gm_id_to_sub_bounds=cast(
+                jax.Ref, pltpu.SMEM((sub_bounds_size(cfgs1),), jnp.int32)
+            ),
         ),
     ]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -1792,6 +1799,7 @@ def gmm_mlp_v2(
             num_scalar_prefetch=2,
             in_specs=in_specs,
             out_specs=hbm,
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2469,9 +2477,11 @@ def gmm_v2(
         pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
         # metadata_ref
         MetadataRef(
-            gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
-            gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
-            gm_id_to_sub_bounds=pltpu.SMEM((sub_bounds_size(cfgs),), jnp.int32),
+            gm_id_to_group_id=cast(jax.Ref, pltpu.SMEM((max_num_gm,), jnp.int32)),
+            gm_id_to_m_offset=cast(jax.Ref, pltpu.SMEM((max_num_gm + 1,), jnp.int32)),
+            gm_id_to_sub_bounds=cast(
+                jax.Ref, pltpu.SMEM((sub_bounds_size(cfgs),), jnp.int32)
+            ),
         ),
     ]
 
@@ -2525,6 +2535,7 @@ def gmm_v2(
                 ),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2533,6 +2544,7 @@ def gmm_v2(
         ),
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
+        # pyrefly: ignore[bad-argument-type]
         metadata=get_metadata(cfgs),
     )(group_sizes, group_offset, lhs, rhs_weights)[
         :size_m, : cfgs.out_size_n // 2 if cfgs.pack_out else cfgs.out_size_n

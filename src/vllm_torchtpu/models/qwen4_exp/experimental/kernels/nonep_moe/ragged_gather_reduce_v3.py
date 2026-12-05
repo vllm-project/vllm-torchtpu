@@ -136,6 +136,7 @@ def partition_counts(
     column offset stays lane-tile aligned (with the unpacked partitioning, 320
     words per partition is not aligned to the lane tile)."""
     sc_info = tpu_info.sparse_core
+    assert sc_info is not None
     num_cores = sc_info.num_cores * sc_info.num_subcores
     num_column_partitions = _calculate_num_column_partitions(
         hidden_size, num_cores, tpu_info.num_lanes
@@ -194,7 +195,9 @@ def _main_kernel(
     gather_cols = col_size // 2 if x_packed else col_size
     half_hidden = out_hbm_ref.shape[-1] // 2
     metadata_block_size = topk * _TOKEN_BLOCK
+    # pyrefly: ignore[missing-attribute]
     x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
+    # pyrefly: ignore[missing-attribute]
     out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
 
     def metadata_block_index(block_id: jax.Array) -> tuple[jax.Array]:
@@ -306,6 +309,7 @@ def _main_kernel(
                             feature_indices, route_destinations[route_lane]
                         )
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[pair_start]
@@ -337,12 +341,14 @@ def _main_kernel(
                     route_valid = metadata_start + route_lane < valid_route_count
                     scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                     plsc.addupdate_scatter(
+                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_hi),
                         high,
                         mask=scatter_mask,
                     )
                     plsc.addupdate_scatter(
+                        # pyrefly: ignore[bad-argument-type]
                         accum_vmem_ref,
                         (destination_indices, feature_lo),
                         low,
@@ -382,6 +388,7 @@ def _main_kernel(
                         route_valid = metadata_start + route_lane < valid_route_count
                         scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[route_batch_lane],
