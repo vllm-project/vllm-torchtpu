@@ -390,6 +390,7 @@ def _pooled_kda_core(
     pool_block_tokens: int,
     conv_shard_heads: int | None = None,
     num_spec_tokens: int = 0,
+    beta_scale: float = 1.0,
 ) -> tuple[jax.Array, jax.Array]:
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
@@ -414,14 +415,10 @@ def _pooled_kda_core(
         dense_offsets = dense_offsets.at[identity].set(slot_read_offsets[state_indices])
         state_indices = ckpt_indices.reshape(-1)
     num_heads = a_log.shape[0]
-    head_dim = norm_weight.shape[0]
-    # The pooled path uses one head width for both state axes and the conv;
-    # d_v != d_k is only supported by the dispatched (dense) op.
-    if dt_bias.shape[0] != num_heads * head_dim:
-        raise NotImplementedError(
-            "Pooled KDA requires equal key and value head widths; got key width "
-            f"{dt_bias.shape[0] // num_heads} and value width {head_dim}."
-        )
+    head_k = dt_bias.shape[0] // num_heads
+    # The value head may be wider than the key head (OLMo 3.5).
+    head_v = norm_weight.shape[0]
+    conv_dim = num_heads * (2 * head_k + head_v)
     kernel_size = conv_weight.shape[0]
     # The pool dtype is the attention KV dtype. The state regions keep the
     # dtypes gdn_pool_layout fixes for every reader of pool bytes (block
@@ -432,10 +429,10 @@ def _pooled_kda_core(
     tok_bytes = math.prod(pool.shape[2:]) * jnp.dtype(pool.dtype).itemsize
     layout = derive_pooled_gdn_state_layout(
         ssm_bytes=pooled_gdn_ssm_state_bytes(
-            num_v_heads=num_heads, head_k_dim=head_dim, head_v_dim=head_dim
+            num_v_heads=num_heads, head_k_dim=head_k, head_v_dim=head_v
         ),
         conv_bytes=pooled_gdn_conv_state_bytes(
-            kernel_size=kernel_size, conv_dim=3 * num_heads * head_dim
+            kernel_size=kernel_size, conv_dim=conv_dim
         ),
         token_bytes=tok_bytes,
     )
@@ -467,20 +464,20 @@ def _pooled_kda_core(
             f"{layout.required_tokens} > {manager_rows}"
         )
 
-    # SSM region [0, ssm_tokens): f32 view with one head_dim-wide lane group
-    # per typed row, so the leading H * D rows are exactly the state.
+    # SSM region [0, ssm_tokens): f32 view with one head_v-wide lane group
+    # per typed row, so the leading H * head_k rows are exactly the state.
     ssm_gathered = pool_adapters.gather_region(
         pool,
         state_indices,
         tok0=0,
         ntok=layout.ssm_tokens,
         out_dtype=jnp.float32,
-        out_lanes=head_dim,
+        out_lanes=head_v,
         split=split,
     )
-    ssm_rows = num_heads * head_dim
+    ssm_rows = num_heads * head_k
     ssm_local = ssm_gathered[:, :ssm_rows, :].reshape(
-        num_reqs, num_heads, head_dim, head_dim
+        num_reqs, num_heads, head_k, head_v
     )
 
     # Stage-3 stores whole, padded prefill-head shards in rank order. Each
@@ -492,9 +489,14 @@ def _pooled_kda_core(
     if shard_heads <= 0 or num_heads % shard_heads:
         raise ValueError("KDA conv layout requires whole source head shards")
     conv_shards = num_heads // shard_heads
+    if conv_shards > 1 and head_k != head_v:
+        raise NotImplementedError(
+            "The KDA conv rank-block layout requires equal key and value head "
+            f"widths; got {head_k} and {head_v}."
+        )
     if layout.conv_tokens % conv_shards:
         raise ValueError("KDA conv shards must occupy whole packed pool rows")
-    shard_elems = (kernel_size - 1) * 3 * shard_heads * head_dim
+    shard_elems = (kernel_size - 1) * conv_dim // conv_shards
     padded_shard_elems = (
         layout.conv_tokens // conv_shards * tok_bytes // conv_elem_bytes
     )
@@ -511,30 +513,28 @@ def _pooled_kda_core(
     conv_local = conv_gathered.reshape(num_reqs, conv_shards, padded_shard_elems)[
         :, :, :shard_elems
     ]
-    conv_local = conv_local.reshape(
-        num_reqs, conv_shards, kernel_size - 1, 3, shard_heads, head_dim
-    )
-    conv_local = conv_local.transpose(0, 2, 3, 1, 4, 5).reshape(
-        num_reqs, kernel_size - 1, 3, num_heads, head_dim
-    )
+    if conv_shards > 1:
+        conv_local = conv_local.reshape(
+            num_reqs, conv_shards, kernel_size - 1, 3, shard_heads, head_k
+        ).transpose(0, 2, 3, 1, 4, 5)
+    conv_local = conv_local.reshape(num_reqs, kernel_size - 1, conv_dim)
 
     # Dense slot 0 is scratch for the kernel's idempotent null-block writes.
     conv_buf = jnp.concatenate([jnp.zeros_like(conv_local[:1]), conv_local], axis=0)
     ssm_buf = jnp.concatenate([jnp.zeros_like(ssm_local[:1]), ssm_local], axis=0)
 
     # The fused conv1d + GDN v3 kernel takes the conv state flat
-    # [slots, K - 1, 3*H*D]; the buffers here lay their channels out as
-    # (K - 1, 3, H, D) in row-major order, so both reshapes are free. Padded
-    # and zero-length sequences are safe under identity indices because the
-    # kernel gates their state DMAs to zero size rather than redirecting them
-    # to the null slot.
-    fused_core = _build_fused_core(lower_bound, eps, num_spec_tokens)
+    # [slots, K - 1, H * (2 * head_k + head_v)], channels in (q, k, v)
+    # order. Padded and zero-length sequences are safe under identity
+    # indices because the kernel gates their state DMAs to zero size rather
+    # than redirecting them to the null slot.
+    fused_core = _build_fused_core(lower_bound, eps, num_spec_tokens, beta_scale)
     output, new_conv_buf, new_ssm_buf = fused_core(
         mixed_qkv,
         raw_gate,
         beta,
         output_gate,
-        conv_buf.reshape(num_reqs + 1, kernel_size - 1, -1),
+        conv_buf,
         ssm_buf,
         conv_weight,
         a_log,
@@ -547,25 +547,22 @@ def _pooled_kda_core(
         window_distribution,
         dense_offsets,
     )
-    new_conv_buf = new_conv_buf.reshape(
-        num_reqs + 1, kernel_size - 1, 3, num_heads, head_dim
-    )
 
     # Scatter the real slots back; the padding rows/elems of each region are
     # zero-filled so the pool bytes stay deterministic.
-    ssm_region_rows = layout.ssm_tokens * tok_bytes // (4 * head_dim)
-    new_ssm = new_ssm_buf[1:].reshape(num_reqs, ssm_rows, head_dim)
+    ssm_region_rows = layout.ssm_tokens * tok_bytes // (4 * head_v)
+    new_ssm = new_ssm_buf[1:].reshape(num_reqs, ssm_rows, head_v)
     new_ssm = jnp.pad(new_ssm, ((0, 0), (0, ssm_region_rows - ssm_rows), (0, 0)))
     pool = pool_adapters.scatter_region(
         pool, new_ssm, state_indices, tok0=0, ntok=layout.ssm_tokens, split=split
     )
 
-    new_conv = new_conv_buf[1:].reshape(
-        num_reqs, kernel_size - 1, 3, conv_shards, shard_heads, head_dim
-    )
-    new_conv = new_conv.transpose(0, 3, 1, 2, 4, 5).reshape(
-        num_reqs, conv_shards, shard_elems
-    )
+    new_conv = new_conv_buf[1:]
+    if conv_shards > 1:
+        new_conv = new_conv.reshape(
+            num_reqs, kernel_size - 1, 3, conv_shards, shard_heads, head_k
+        ).transpose(0, 3, 1, 2, 4, 5)
+    new_conv = new_conv.reshape(num_reqs, conv_shards, shard_elems)
     new_conv = jnp.pad(
         new_conv, ((0, 0), (0, 0), (0, padded_shard_elems - shard_elems))
     )
@@ -608,15 +605,9 @@ def build_kimi_pooled_kda_op(
     pre-adjustment one (16) and the op would size its regions against the
     wrong manager block.
 
-    `beta_scale` and a value head wider than the key head are only supported
-    by the dispatched op; both raise here rather than fail at trace time.
+    Like the dispatched op, it supports a value head wider than the key head
+    and a `beta_scale` other than 1.
     """
-    if beta_scale != 1.0:
-        raise NotImplementedError(
-            f"Pooled KDA does not support beta_scale (got {beta_scale}); use the "
-            "dispatched op (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
-        )
-
     conv_shard_heads = None
     if (
         tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
@@ -672,6 +663,7 @@ def build_kimi_pooled_kda_op(
             pool_block_tokens=vllm_config.cache_config.block_size,
             conv_shard_heads=conv_shard_heads,
             num_spec_tokens=num_spec_tokens,
+            beta_scale=beta_scale,
         )
 
     # vLLM's compile cache is keyed on the model config and not on the op
@@ -682,6 +674,8 @@ def build_kimi_pooled_kda_op(
     op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
     if num_spec_tokens:
         op_name += f"_window{num_spec_tokens + 1}"
+    if beta_scale != 1.0:
+        op_name += f"_beta{beta_scale:g}".replace(".", "p")
     if conv_shard_heads is not None:
         # Stored state order is part of the compiled program, including for
         # decode-local requests and prefix-cache seeds, not just PD loads.
