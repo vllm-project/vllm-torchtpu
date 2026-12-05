@@ -165,9 +165,9 @@ class ServingConfigs:
     dtype_out: jnp.dtype
     per_token_scale: bool | None = None
     per_token_scale_dtype: jnp.dtype | None = None
-    scale_q: int | None = None
-    scale_k: int | None = None
-    scale_v: int | None = None
+    scale_q: float | None = None
+    scale_k: float | None = None
+    scale_v: float | None = None
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
     smem_fraction_limit_for_schedule_generation: float = 0.33
     max_schedule_size_multiplier: int = 16
@@ -178,6 +178,9 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    fp8_mode: str = ""
+    fp8_q_mode: str = "dynamic"
+    fp8_p_scale: float = 256.0
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -186,6 +189,59 @@ class ServingConfigs:
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
+        if self.fp8_p_scale < 0.0:
+            raise ValueError(
+                f"fp8_p_scale must be non-negative, got {self.fp8_p_scale!r}"
+            )
+        if (
+            self.fp8_p_scale > 0.0
+            and jnp.issubdtype(self.dtype_kv, jnp.floating)
+            and jnp.dtype(self.dtype_kv).itemsize == 1
+        ):
+            kv_max = float(jnp.finfo(self.dtype_kv).max)
+            if self.fp8_p_scale > kv_max:
+                raise ValueError(
+                    f"fp8_p_scale={self.fp8_p_scale} exceeds "
+                    f"{self.dtype_kv} max ({kv_max})"
+                )
+
+    def _fp8_enabled_for_mode(self, is_decode: bool) -> bool:
+        mode = (self.fp8_mode or "").strip().lower()
+        if mode in ("", "off", "0", "false"):
+            return False
+        if mode in ("prefill", "mixed"):
+            return not is_decode
+        if mode in ("all", "both", "1", "true"):
+            return True
+        raise ValueError(f"Unsupported batched_rpa fp8_mode={self.fp8_mode!r}")
+
+    def use_fp8_qk(self, is_decode: bool) -> bool:
+        kv_is_fp8 = (
+            jnp.issubdtype(self.dtype_kv, jnp.floating)
+            and jnp.dtype(self.dtype_kv).itemsize == 1
+        )
+        if not kv_is_fp8:
+            return False
+        if self.scale_q is not None:
+            return True
+        return self._fp8_enabled_for_mode(is_decode) and (
+            (self.fp8_q_mode or "").strip().lower() not in ("", "off", "none")
+        )
+
+    def use_fp8_pv(self, is_decode: bool) -> bool:
+        kv_is_fp8 = (
+            jnp.issubdtype(self.dtype_kv, jnp.floating)
+            and jnp.dtype(self.dtype_kv).itemsize == 1
+        )
+        if not kv_is_fp8 or self.per_token_scale:
+            return False
+        return self._fp8_enabled_for_mode(is_decode) and self.fp8_p_scale > 0.0
+
+    def matmuls_are_8bit(self, is_decode: bool = False) -> bool:
+        """True when both QK and PV matmuls run at the 8-bit MXU rate."""
+        qk_is_8bit = jnp.dtype(self.dtype_q).itemsize == 1 or self.use_fp8_qk(is_decode)
+        pv_is_8bit = self.use_fp8_pv(is_decode)
+        return qk_is_8bit and pv_is_8bit
 
     @property
     def max_decode_bkv_p_new(self) -> int:

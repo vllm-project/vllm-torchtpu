@@ -105,6 +105,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_BATCHED_RPA_FP8_MODE: str = ""
+    TPU_BATCHED_RPA_FP8_Q_MODE: str = "dynamic"
+    TPU_BATCHED_RPA_FP8_P_SCALE: float = 256.0
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -521,6 +524,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Opt-in FP8 compute (FP8 Q and/or FP8 softmax P LHS) inside batched_rpa
+    # when the KV cache is FP8 with per-tensor scales.
+    # Values: ""/"off" (default BF16 LHS), "prefill"/"mixed" (FP8 only in
+    # RpaCase.MIXED), or "all"/"both" (FP8 in both DECODE and MIXED).
+    "TPU_BATCHED_RPA_FP8_MODE": env_with_choices(
+        "TPU_BATCHED_RPA_FP8_MODE",
+        "",
+        ["", "off", "0", "false", "prefill", "mixed", "all", "both", "1", "true"],
+        case_sensitive=False,
+    ),
+    # Query quantization mode when TPU_BATCHED_RPA_FP8_MODE is active:
+    # "dynamic" (per-row amax / fp8_max in Q's native dtype), "static1"
+    # (direct clip + cast without rescaling), or "off" (keep Q in BF16).
+    "TPU_BATCHED_RPA_FP8_Q_MODE": env_with_choices(
+        "TPU_BATCHED_RPA_FP8_Q_MODE",
+        "dynamic",
+        ["dynamic", "static1", "off", "none"],
+        case_sensitive=False,
+    ),
+    # Pre-cast scale factor for softmax weights P in [0, 1] when
+    # TPU_BATCHED_RPA_FP8_MODE is active: 0.0 disables P->FP8, 1.0 casts P
+    # directly, 256.0 (default, power of two) maps [0, 1] -> [0, 256] so small
+    # weights avoid FP8 E4M3 subnormal/underflow loss.
+    "TPU_BATCHED_RPA_FP8_P_SCALE": env_nonnegative_float(
+        "TPU_BATCHED_RPA_FP8_P_SCALE", 256.0
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -27,6 +28,9 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
     schedule_cp,
     utils,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def prepare_inputs(
@@ -443,7 +447,7 @@ def calculate_block_sizes(
         # Step 3: Given current tile size, calculate compute tile size.
 
         # Threshold value based on hardware generation and precision.
-        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
+        is_8bit = serve_cfgs.matmuls_are_8bit(is_decode=(fixed_bq_sz is not None))
 
         match tpu_info.generation:
             case 8 if _is_sfs(tpu_info):
@@ -526,6 +530,9 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "fp8_mode",
+        "fp8_q_mode",
+        "fp8_p_scale",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +578,9 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    fp8_mode: str | None = None,
+    fp8_q_mode: str | None = None,
+    fp8_p_scale: float | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -640,6 +650,13 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        fp8_mode: Optional FP8 compute mode override (""/"off", "prefill"/"mixed",
+            or "all"). Defaults to TPU_BATCHED_RPA_FP8_MODE.
+        fp8_q_mode: Optional query quantization mode ("dynamic", "static1", or
+            "off"). Defaults to TPU_BATCHED_RPA_FP8_Q_MODE.
+        fp8_p_scale: Optional pre-cast scale for softmax P in [0, 1] before FP8
+            PV (0.0 disables FP8 PV; 256.0 default). Defaults to
+            TPU_BATCHED_RPA_FP8_P_SCALE.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -716,6 +733,14 @@ def ragged_paged_attention(
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
 
+    resolved_fp8_mode = envs.TPU_BATCHED_RPA_FP8_MODE if fp8_mode is None else fp8_mode
+    resolved_fp8_q_mode = (
+        envs.TPU_BATCHED_RPA_FP8_Q_MODE if fp8_q_mode is None else fp8_q_mode
+    )
+    resolved_fp8_p_scale = (
+        envs.TPU_BATCHED_RPA_FP8_P_SCALE if fp8_p_scale is None else fp8_p_scale
+    )
+
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
@@ -736,6 +761,9 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        fp8_mode=resolved_fp8_mode,
+        fp8_q_mode=resolved_fp8_q_mode,
+        fp8_p_scale=resolved_fp8_p_scale,
     )
 
     if prepared_inputs is None:
@@ -792,6 +820,18 @@ def ragged_paged_attention(
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
     )
+    if resolved_fp8_mode:
+        logger.info_once(
+            "batched_rpa FP8 compute traced: mode=%s q_mode=%s p_scale=%.1f "
+            "decode_8bit=%s prefill_8bit=%s decode_blocks=%s prefill_blocks=%s",
+            resolved_fp8_mode,
+            resolved_fp8_q_mode,
+            resolved_fp8_p_scale,
+            serve_cfgs.matmuls_are_8bit(is_decode=True),
+            serve_cfgs.matmuls_are_8bit(is_decode=False),
+            default_decode,
+            default_prefill,
+        )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
