@@ -28,11 +28,16 @@ main thread until the materialize thread takes the snapshot) buys nothing.
 reset there whether the flag is on or off. The count is conservative: any
 non-blocking H2D upload (and any non-empty ``_unfenced_h2d_sources`` list)
 increments ``S.n``, so over-counting only adds fences and never misses one.
+
+The flag is the L6 lever ``fskip`` (core/l6_ab.py): 0 / 1 / ab:<classes>.
+Engagement on the L6AB window line: ``fskip.skip`` and ``fskip.rec_up``.
 """
 
 from __future__ import annotations
 
-from vllm_torchtpu import envs
+from vllm_torchtpu.core import l6_ab as _l6_ab
+
+LEVER = "fskip"
 
 
 class S:
@@ -42,14 +47,8 @@ class S:
     n = 0
 
 
-STATS: dict[str, int] = {
-    "skip": 0,
-    "rec_up": 0,
-}
-
-
 def enabled() -> bool:
-    return bool(envs.VLLM_TPU_L6_FENCE_SKIP)
+    return _l6_ab.ACTIVE and _l6_ab.on(LEVER)
 
 
 def skip() -> bool:
@@ -62,7 +61,7 @@ def skip() -> bool:
     if not enabled():
         return False
     if n == 0:
-        STATS["skip"] += 1
+        _l6_ab.note(LEVER, "skip")
         return True
-    STATS["rec_up"] += 1
+    _l6_ab.note(LEVER, "rec_up")
     return False
