@@ -694,3 +694,90 @@ def test_store_ahead_only_holder_is_not_touched():
     _step(s)
     assert s._wb_allowed == {"r": {keys[0], keys[1]}}
     s._touch_on_flush.assert_not_called()
+
+
+def test_bind_gpu_block_pool_attaches_write_back_idempotently():
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    s, _ = _scheduler(window_blocks=2)
+    s._block_pool = None
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", late_store=True
+    )
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+
+    connector = object.__new__(TPURaidenOffloadingConnector)
+    connector.connector_scheduler = s
+    connector.bind_kv_cache_manager(SimpleNamespace(block_pool=pool))
+    assert s._block_pool is pool
+    assert s._fresh_block_ids is not None
+
+    # Calling attach_block_pool again (e.g. via PrefixAwareScheduler) does not
+    # double-wrap get_new_blocks.
+    wrapped_get_new_blocks = pool.get_new_blocks
+    connector.attach_block_pool(pool)
+    assert pool.get_new_blocks is wrapped_get_new_blocks
+
+    keys, _ = _held(s, "r", [1, 2, 3])
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[1]}}
+
+
+def test_bind_gpu_block_pool_before_reuse_aware_eviction_preserves_order(monkeypatch):
+    """When bind_kv_cache_manager runs before reuse_aware_eviction.install
+    (upstream Scheduler.__init__ order), contiguous_alloc must follow the live
+    SegmentedFreeBlockQueue instead of a stale pre-install FreeKVCacheBlockQueue."""
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHash,
+        make_block_hash_with_group_id,
+    )
+
+    from vllm_torchtpu.core import reuse_aware_eviction
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    monkeypatch.setenv("VLLM_TPU_EVICT_PROTECT_HITS", "1")
+    monkeypatch.setenv("VLLM_TPU_EVICT_PROTECTED_FRAC", "1.0")
+
+    s = _bare_scheduler([_group(0)])
+    s._write_back = WriteBackPolicy(window_blocks=64, granularity="block")
+    s._contiguous_alloc_scan_factor = 3
+    s._flush_real_reuse = False
+    s._wb_drop_covered = False
+    s._staged_rescue = False
+
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn.connector_scheduler = s
+    kvm = SimpleNamespace(block_pool=pool)
+
+    # Emulate _PrefixAwareMixin.__init__ order:
+    # 1. super().__init__() -> bind_kv_cache_manager
+    # 2. reuse_aware_eviction.install(kvm) swaps in SegmentedFreeBlockQueue
+    # 3. connector.attach_block_pool(pool)
+    conn.bind_kv_cache_manager(kvm)
+    q = reuse_aware_eviction.install(kvm)
+    assert q is pool.free_block_queue
+    conn.attach_block_pool(pool)
+
+    blocks = pool.get_new_blocks(15)
+    by_id = {b.block_id: b for b in blocks}
+    for bid in (1, 3, 5, 6, 8):
+        by_id[bid].set_block_hash(
+            make_block_hash_with_group_id(BlockHash(bytes([bid]) * 8), 0), 16
+        )
+    for bid in (5, 6, 8):
+        q.hits[bid] = 5
+    pool.free_blocks([by_id[1], by_id[3]])
+    pool.free_blocks([by_id[5], by_id[6], by_id[8]])
+    assert [b.block_id for b in q.get_all_free_blocks()] == [1, 3, 5, 6, 8]
+    assert q.boundary is not None and q.boundary.block_id == 5
+
+    got = [b.block_id for b in pool.get_new_blocks(2)]
+    assert got == [5, 6]
+    assert q.boundary is not None and q.boundary.block_id == 8
+
+    # Freeing a fresh probationary block must insert before boundary (block 8).
+    x = by_id[10]
+    x.set_block_hash(make_block_hash_with_group_id(BlockHash(b"x" * 8), 0), 16)
+    pool.free_blocks([x])
+    assert [b.block_id for b in q.get_all_free_blocks()] == [1, 3, 10, 8]

@@ -111,13 +111,14 @@ def install(block_pool: Any, scan_factor: int = 3, max_scan: int = 1024) -> None
     pool_get_new_blocks = block_pool.get_new_blocks
 
     def get_new_blocks(num_blocks: int) -> list:
+        live_queue = block_pool.free_block_queue
         if 1 < num_blocks <= block_pool.get_num_free_blocks():
             scan = min(scan_factor * num_blocks, max(num_blocks, max_scan))
-            chosen = oldest_runs(queue, num_blocks, scan)
+            chosen = oldest_runs(live_queue, num_blocks, scan)
             if chosen is not None:
                 for b in chosen:
-                    queue.remove(b)
-                queue.prepend_n(chosen)
+                    live_queue.remove(b)
+                live_queue.prepend_n(chosen)
         return pool_get_new_blocks(num_blocks)
 
     block_pool.get_new_blocks = get_new_blocks
