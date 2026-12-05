@@ -816,14 +816,6 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
     return next(iter(found.values()))
 
 
-# Fewest request rows per rank for which the synthetic verify splits them.
-# The split saves 1 - 1/tp of the sampler's passes over [rows, vocab] and
-# costs an all-to-all plus a token all-gather (~10 us each). Each of the
-# top-p bisection's 31 passes is launch-bound up to ~16 rows (tpu7x, TP8
-# MiniMax-M3 twins: 1.7 us per pass at 8 and 16 rows, 2.0 us on a single
-# row), so splitting 8 or 16 rows lost (+24 / +19 us) and 48 or 64 won
-# (-450 / -630 us); 4 rows per rank sits between.
-_SYNTHETIC_ROW_SPLIT_MIN_ROWS = 4
 # top_p of a padding request under TPU_SAMPLER_TOP_P_SKIP_PAD
 # (kernels/top_p_sample.PAD_TOP_P).
 _PAD_TOP_P = 2.0
@@ -5393,7 +5385,8 @@ class TPUModelRunner(GPUModelRunner):
         return (
             self._synthetic_row_rank is not None
             and padded_num_reqs % tp == 0
-            and padded_num_reqs // tp >= _SYNTHETIC_ROW_SPLIT_MIN_ROWS
+            and padded_num_reqs // tp
+            >= max(1, envs.TPU_SPEC_SYNTHETIC_ROW_SPLIT_MIN_ROWS)
         )
 
     def _synthetic_head_fusion_applies(

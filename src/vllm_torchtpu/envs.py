@@ -231,6 +231,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY: bool = True
     TPU_DRAFT_BUCKET_STEP: int = 32
     TPU_SPEC_SYNTHETIC_ROW_SPLIT: bool = True
+    TPU_SPEC_SYNTHETIC_ROW_SPLIT_MIN_ROWS: int = 4
     TPU_SPEC_GLUE_FUSION: bool = False
     TPU_SPEC_GATHER_IN_BOUNDS: bool = False
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
@@ -1938,6 +1939,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs the model's compute_logits_shard; same tokens.
     "TPU_SPEC_SYNTHETIC_ROW_SPLIT": env_bool(
         "TPU_SPEC_SYNTHETIC_ROW_SPLIT", default=True
+    ),
+    # Fewest request rows per TP rank (padded requests / tp, at least 1) for
+    # which TPU_SPEC_SYNTHETIC_ROW_SPLIT splits a verify; below it every rank
+    # samples every row of the all-gathered logits. The split costs an
+    # all-to-all and a token all-gather; the default 4 was set on the XLA
+    # top-p path, whose passes cost the same up to ~16 rows (TP8 twins: 8 or
+    # 16 rows lost 24 / 19 us split, 48 or 64 won 450 / 630 us).
+    "TPU_SPEC_SYNTHETIC_ROW_SPLIT_MIN_ROWS": env_nonnegative_int(
+        "TPU_SPEC_SYNTHETIC_ROW_SPLIT_MIN_ROWS", 4
     ),
     # Run the async spec-decode glue between the draft and the next forward
     # (substitution source, rejected count, the next step's seq_lens and
