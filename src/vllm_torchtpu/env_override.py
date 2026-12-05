@@ -55,6 +55,9 @@ os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
 # turning this off loses nothing and is what lets a warm start reuse them.
 os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 
+# The premapped pool for Engram CPU offload's per-step host row uploads.
+ENGRAM_PREMAPPED_BYTES = 256 << 20
+
 # Size libtpu's premapped (DMA-mapped) host buffer pool when the Raiden KV
 # transfer stack is enabled. Raiden's XlaHostMemoryAllocator deliberately
 # skips per-allocation DMA mapping on multi-process v7x workers
@@ -74,7 +77,8 @@ elif envs.TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD:
     # Engram uploads packed host rows on every forward. Reserve a small
     # DMA-mapped staging pool for these recurring transfers. Keep explicit
     # settings (including zero), and let Raiden retain its larger pool.
-    os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(256 << 20))
+    # (--engram-config cpu_offload sets it in DeepSeek-V4.1's config check.)
+    os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(ENGRAM_PREMAPPED_BYTES))
 
 # TPU_GDN_CONV_QK_PAIR_LAYOUT resolves in two layers:
 #   1. An explicitly set value always wins (enable or disable), for both

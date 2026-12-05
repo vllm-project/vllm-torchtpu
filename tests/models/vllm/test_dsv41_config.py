@@ -23,6 +23,7 @@ def clean_env(monkeypatch):
     for name in os.environ:
         if name.startswith(("TPU_DEEPSEEK_V41_", "MOE_", "USE_MOE_")):
             monkeypatch.delenv(name)
+    monkeypatch.delenv("TPU_PREMAPPED_BUFFER_SIZE", raising=False)
 
 
 def config(**policy):
@@ -147,6 +148,20 @@ def test_standard_engram_config_controls_placement(offload):
     cfg.engram_config.cpu_offload = offload
     verify_and_update_config(cfg)
     assert engram_cpu_offload(cfg) is offload
+
+
+@pytest.mark.parametrize("preset", [None, "0", "1073741824"])
+@pytest.mark.parametrize("offload", [False, True])
+def test_engram_offload_sizes_the_premapped_pool(monkeypatch, offload, preset):
+    """--engram-config cpu_offload gets the Engram uploads' premapped pool
+    (as the legacy environment variable does); an explicit size is kept."""
+    if preset is not None:
+        monkeypatch.setenv("TPU_PREMAPPED_BUFFER_SIZE", preset)
+    cfg = config()
+    cfg.engram_config.cpu_offload = offload
+    verify_and_update_config(cfg)
+    expected = preset if preset is not None else (str(256 << 20) if offload else None)
+    assert os.environ.get("TPU_PREMAPPED_BUFFER_SIZE") == expected
 
 
 def test_legacy_engram_conflict_is_rejected(monkeypatch):
