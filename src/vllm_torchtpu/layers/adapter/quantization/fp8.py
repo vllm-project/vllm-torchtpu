@@ -74,6 +74,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
 from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
 )
@@ -1698,6 +1699,21 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
+        # A narrower runtime weight (BF16 -> FP8/int8 on load) would otherwise
+        # be copied into the front of the wider checkpoint storage by
+        # `replace_parameter`: the whole checkpoint buffer stays allocated and
+        # the view needs a per-step `tt_jit_as_strided` program. Marking the
+        # checkpoint parameter as a requantization source registers a new
+        # parameter on its own buffer instead. Direct reload keeps the
+        # checkpoint storage on purpose, so it is left unmarked.
+        if (
+            weight.element_size() < layer.weight.element_size()
+            and not direct_reload_enabled()
+            # Set already if vLLM's requantization path created the parameter;
+            # set_weight_attrs refuses to overwrite an attribute.
+            and not getattr(layer.weight, "requantization_source", False)
+        ):
+            set_weight_attrs(layer.weight, {"requantization_source": True})
         replace_parameter(
             layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
         )
