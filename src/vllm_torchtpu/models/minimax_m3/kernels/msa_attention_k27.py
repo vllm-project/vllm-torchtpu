@@ -45,7 +45,12 @@ ordering), n2: QK dots of two items at once (256-wide weights), p1: two-stage
 software pipeline (a loop body runs the p @ v half of the previous U items
 beside the QK / softmax half of the next U, through a VMEM stage), z1:
 probe (no items), g1: a page's 4-token items run two at a time as one
-8-token item (128 rows: half the weight pushes per row; padding as I4)."""
+8-token item (128 rows: half the weight pushes per row; padding as I4),
+s2: the compact scale cache of s1 read by a one-row dynamic load (s1 loads
+8 rows and rotates; ~+11% on real c64 selections, s2 ~+3%), f<F>: cache-fill
+waits in batches of F pages. w512+s2 (s2 frees the VMEM a 512-token window
+needs beside the 2,560-slot cache) halves the single (<= 4-token) items of
+long contexts: -10% (21K) / -14% (336K) per call on real c64 selections."""
 
 import functools
 import math
@@ -76,9 +81,9 @@ def levers(spec: str | None = None) -> dict | None:
         return None
     if spec == "1":
         spec = _DEFAULT
-    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0, "r": 0, "t": 0, "s": 0}
+    out = {"w": 128, "i": 4, "u": 4, "b": 2, "n": 1, "z": 0, "p": 0, "g": 0, "c": 1, "q": 1, "h": 0, "r": 0, "t": 0, "s": 0, "f": 0}
     for x in spec.split("+"):
-        m = re.fullmatch(r"([wiubnzpgcqhrts])(\d+)", x.strip())
+        m = re.fullmatch(r"([wiubnzpgcqhrtsf])(\d+)", x.strip())
         if not m:
             raise ValueError(f"{ENV}={spec!r}: unknown lever {x!r}")
         out[m.group(1)] = int(m.group(2))
@@ -518,7 +523,7 @@ def _fp4_kv(kv_ref):
 
 def _kernel(
     item_a_ref, item_b_ref, starts_ref, pages_ref, misc_ref, limit_ref, *refs,
-    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0, R=0, TBL=0, SC=0,
+    W, I, U, B, N, Z, P, G, Hg, sm_scale, k_row, v_row, aliased, HM=0, R=0, TBL=0, SC=0, F=0,
 ):
     idx_ref = table_ref = None
     if R:  # r1: item k's records at index idx_ref[k]
@@ -579,7 +584,20 @@ def _kernel(
             return carry
 
         jax.lax.fori_loop(0, num_cached, start, 0)
-        jax.lax.fori_loop(0, num_cached, wait, 0)
+        if not F:
+            jax.lax.fori_loop(0, num_cached, wait, 0)
+        else:
+            # f<F>: the waits in batches of F pages (one wait per semaphore
+            # for F pages' bytes, through a same-sized local descriptor), the
+            # remainder one by one. Long contexts cache ~2,500 pages a chunk.
+            def wait_f(j, carry):
+                at = pl.ds(pl.multiple_of(j * F, F), F)
+                pltpu.make_async_copy(kv_buf.at[at], kv_buf.at[at], sem.at[0]).wait()
+                pltpu.make_async_copy(scale_buf.at[at], scale_buf.at[at], sem.at[1]).wait()
+                return carry
+
+            jax.lax.fori_loop(0, num_cached // F, wait_f, 0)
+            jax.lax.fori_loop(num_cached // F * F, num_cached, wait, 0)
 
     for r in bufs:
         r[...] = jnp.zeros_like(r)
@@ -614,8 +632,11 @@ def _kernel(
         if SC:  # s1: [cache, 2S] rows (K scales | V scales)
             # An aligned 8-row load, the slot's row rotated to row 0 (a
             # dynamic unaligned row load does not lower).
-            tile = scale_buf[pl.ds(pl.multiple_of(slot // 8 * 8, 8), 8), :]
-            row = pltpu.roll(tile, (8 - slot % 8) % 8, axis=0)[0:1]
+            if SC == 2:  # s2: a dynamic one-row load (no 8-row load + roll)
+                row = scale_buf[pl.ds(slot, 1), :]
+            else:
+                tile = scale_buf[pl.ds(pl.multiple_of(slot // 8 * 8, 8), 8), :]
+                row = pltpu.roll(tile, (8 - slot % 8) % 8, axis=0)[0:1]
             sk = row[:, :page_size]
             sv = row[:, page_size:]
         else:
@@ -984,7 +1005,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     TBL = lv["t"]
     # s1: the two scale rows of a page copy into one [2S] row of a 2D cache
     # (no (8, 128) tile padding of a [R, S] page: 1 KB a slot instead of 4).
-    SC = lv["s"] and k_row + 1 == v_row
+    SC = lv["s"] if k_row + 1 == v_row else 0
     scale_in = scale_cache.reshape(scale_cache.shape[0], -1) if SC else scale_cache
     if TBL:
         pages = distinct.astype(jnp.int32)  # keys: the kernel looks pages up
@@ -1044,7 +1065,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         num_inputs = 6 + R + TBL + 3
         return tight_vmem.pallas_call(
             functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, SC=SC, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, SC=SC, F=lv["f"], Hg=Hg, sm_scale=sm_scale, k_row=k_row,
                 v_row=v_row, aliased=aliased,
             ),
             grid_spec=grid_spec,
