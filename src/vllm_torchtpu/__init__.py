@@ -17,8 +17,14 @@
 import vllm_torchtpu.env_override  # noqa: F401
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import tier_x2_sidecar as _tier_x2_sidecar
 
 logger = init_logger(__name__)
+
+# TIER-X2 sidecars (global registry on prefill pod, host store nodes on decode
+# pod): inert unless Q38X2_REGISTRY_PORT / Q38X2_NODES / Q38X2_NODES_BY_DECODE
+# is set.
+_tier_x2_sidecar.maybe_start()
 
 
 def _patch_vllm_compact_mamba_streaming_input() -> None:
