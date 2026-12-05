@@ -27,6 +27,7 @@ from jax import lax
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
+    MIN_GENERATION,
     QB4,
     ROWBLK,
     U32_SUBLANE_TILE,
@@ -38,6 +39,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     align_up,
     build_routing_tables,
     build_routing_tables_sharded,
+    chip_generation,
     expert_visit_list,
     gather_clamp_bounds,
     local_slab_rows,
@@ -590,6 +592,25 @@ def xla_route_plan(
 _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
+# Prefill-sized top-k selection uses 512-row pallas_select blocks on TPU v7x+
+# (generation >= MIN_GENERATION, when t_local is a multiple of 512) to halve
+# grid-step overhead while keeping MAX_ROUTING_BLOCK = 256 on earlier chip
+# generations and for downstream pair routing / decode steps.
+MAX_SELECT_BLOCK = 512
+
+
+def _select_block_rows(t_local: int, *, generation: int | None = None) -> int:
+    """Grid-step row block size for `pallas_select` over `t_local` rows."""
+    cap = (
+        MAX_SELECT_BLOCK
+        if (generation is not None and generation >= MIN_GENERATION)
+        else MAX_ROUTING_BLOCK
+    )
+    select_rows = cap
+    while t_local % select_rows:
+        select_rows //= 2
+    return select_rows
+
 
 def fused_ep_moe_v2(
     x,
@@ -877,6 +898,7 @@ def fused_ep_moe_v2(
     # the chip; the choices are in the key as well, so a caller that forces
     # one (a test, an A/B) never gets another's body.
     tables_on_tensorcore = slab_tables_on_tensorcore()
+    select_rows = _select_block_rows(t_local, generation=chip_generation())
     slab_by_set = tables_on_tensorcore
     # The activation-scale slab by lookup through the token-gather table
     # (build_act_scale_slab): where the rows are quantized and their
@@ -1019,9 +1041,6 @@ def fused_ep_moe_v2(
         The run-copy form's payload numbers the tokens, so it needs `me`.
         """
         scores = _apply_scoring_fn(gate_l, scoring_fn)
-        select_rows = MAX_ROUTING_BLOCK
-        while t_local % select_rows:
-            select_rows //= 2
         if hash_l is not None:
             # The selection was made by the caller's table, so the selector
             # does not run at all; the weights are still the scores at the
@@ -1397,6 +1416,7 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        select_rows,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
