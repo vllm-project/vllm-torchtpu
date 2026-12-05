@@ -287,6 +287,19 @@ def rank_words(spec: dict, share0: int) -> list[int]:
     ]
 
 
+# serving-roofline bottomup/templates/qsa_tiles.py for the DSA kinds' spread lay,
+# bound by `bind_tile_spread` before the step's graph is traced: dynamo does not
+# trace importlib, so `fill` reads it from here.
+_QSA_TILES = None
+
+
+def bind_tile_spread(spec: dict) -> None:
+    """Imports qsa_tiles where the spec's DSA kinds ask for the spread lay."""
+    global _QSA_TILES
+    if _QSA_TILES is None and any(d.get("spread") for d in spec["dsa"].values()):
+        _QSA_TILES = importlib.import_module("bottomup.templates.qsa_tiles")
+
+
 def rank_operand(spec: dict, share0: int, device) -> torch.Tensor:
     """`rank_words` as the int32 device operand the step graph reads."""
     return torch.tensor(rank_words(spec, share0), dtype=torch.int32).to(device)
@@ -660,7 +673,9 @@ def fill(
             # index_tables_spread, the bench's own lay: a tile's pieces past its
             # request's scanned pages and the padding tiles on pages apart from the
             # copies around them; every value kept.
-            QT = importlib.import_module("bottomup.templates.qsa_tiles")
+            bind_tile_spread(spec)
+            QT = _QSA_TILES
+            assert QT is not None
             pages_q = -(-owned // d["cpage"])
             live = QT.tile_live(pages_q[tjc], tk, pieces, torch)
             pg, itile = QT.index_tables_spread(pg, itile, live, nraw, ntiles)
@@ -818,6 +833,7 @@ class ProgramOp:
         dev = runner.device
         self.device = dev
         spec = sv.fill_spec(rank)
+        bind_tile_spread(spec)
         if geometry is not None and spec["member"] != geometry.member:
             raise ValueError(
                 f"the program's DCP member {spec['member']} of rank {rank} is not "
@@ -1547,6 +1563,7 @@ class CutOp(ProgramOp):
         dev = runner.device
         self.device = dev
         spec = sv.fill_spec(rank)
+        bind_tile_spread(spec)
         if spec["member"] != geometry.member:
             raise ValueError(
                 f"the step's DCP member {spec['member']} of rank {rank} is not "
