@@ -1698,14 +1698,19 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
-        replace_parameter(
-            layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
-        )
+        # Rebind rather than replace_parameter, which copies a new tensor that
+        # fits into the parameter's existing storage: a weight quantized from a
+        # BF16 checkpoint would keep the BF16-sized buffer, and a reshaped
+        # tensor would be left in the old buffer, undoing fresh_buffer above.
+        layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if isinstance(getattr(layer, "weight_scale", None), torch.nn.Parameter):
+            layer.weight_scale.data = weight_scale
+        else:
+            replace_parameter(layer, "weight_scale", weight_scale)
         # Derive weight_block_size explicitly from weight_scale layout when
         # requant_block_size is unspecified.
         # Setting (1, weight.shape[1]) vs (weight.shape[0], 1) guarantees downstream
