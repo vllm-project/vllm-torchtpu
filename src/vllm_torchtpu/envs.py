@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
     VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
     VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
+    VLLM_TPU_FAST_CALL_HELPERS: bool = False
     VLLM_TPU_DEFER_FIN: bool = False
     VLLM_TPU_FANIN_LATE: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
@@ -1419,6 +1420,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log fast-call engagement every N runner steps (0 = off).
     "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
         "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
+    # The fast-call options also cover helper_compile helpers (their
+    # helper-cache backend compiles like "tpu").
+    "VLLM_TPU_FAST_CALL_HELPERS": env_bool(
+        "VLLM_TPU_FAST_CALL_HELPERS", default=False
     ),
     # Defer finished-request KV block frees and Request deallocation from
     # update_from_output() to the engine core's message-queue waits.
