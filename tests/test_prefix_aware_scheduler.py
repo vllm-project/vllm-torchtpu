@@ -16,13 +16,22 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    DEFAULT_PAW_WINDOW,
+    PrefixAwareScheduler,
+    _window_from_config,
+)
+from vllm_torchtpu.runner.utils import (
+    HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    PAW_WINDOW_KEY,
+)
 
 
 def _make_request(
@@ -345,3 +354,29 @@ def test_srpt_prefill_scheduler_scans_both_queues_and_completed_kv_loads():
     assert s._next_waiting() is None
     s._prune_hold_state()
     assert set(s._hold_backoff) == {"hold", "wait"}
+
+
+def test_window_from_config_defaults_parses_and_validates():
+    assert PAW_WINDOW_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert _window_from_config(None) == DEFAULT_PAW_WINDOW
+    assert (
+        _window_from_config(SimpleNamespace(additional_config={})) == DEFAULT_PAW_WINDOW
+    )
+    assert _window_from_config(SimpleNamespace(additional_config={}), default=32) == 32
+    assert (
+        _window_from_config(SimpleNamespace(additional_config={PAW_WINDOW_KEY: 1})) == 1
+    )
+    assert (
+        _window_from_config(SimpleNamespace(additional_config={PAW_WINDOW_KEY: 256}))
+        == 256
+    )
+    assert (
+        _window_from_config(SimpleNamespace(additional_config={PAW_WINDOW_KEY: "128"}))
+        == 128
+    )
+
+    for bad in (True, False, 0, -4, 1.5, 64.0, None, "abc", []):
+        with pytest.raises(ValueError, match="paw_window"):
+            _window_from_config(
+                SimpleNamespace(additional_config={PAW_WINDOW_KEY: bad})
+            )

@@ -19,10 +19,10 @@ agentic workloads, admitting a long uncached prompt at queue[0] blocks ready
 follow-up requests whose prefixes are already cached, and under high HBM
 utilization can evict those cached prefixes before they are reused.
 
-PrefixAwareScheduler inspects the ready queue within a lookahead window and
-prioritizes requests with the fewest uncached prompt tokens. It modifies only
-the admission ordering; memory management, eviction, and preemption policies
-remain untouched.
+PrefixAwareScheduler inspects the ready queue within a lookahead window
+(`paw_window` in additional config, default 64) and prioritizes requests with
+the fewest uncached prompt tokens. It modifies only the admission ordering;
+memory management, eviction, and preemption policies remain untouched.
 
 Cached means resident in HBM or, when the KV connector implements
 `ExternalPrefixProbe` (host offload), loadable from the connector's tier: a
@@ -70,7 +70,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.core import reuse_aware_eviction
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
-from vllm_torchtpu.runner.utils import PAW_MAX_WAIT_S_KEY
+from vllm_torchtpu.runner.utils import PAW_MAX_WAIT_S_KEY, PAW_WINDOW_KEY
 
 logger = init_logger("vllm." + __name__)
 
@@ -84,6 +84,10 @@ _TIER_NORMAL = 3
 # Seconds a request may wait before it is promoted ahead of warmer requests
 # (additional_config PAW_MAX_WAIT_S_KEY; 0 disables aging).
 DEFAULT_PAW_MAX_WAIT_S = 0.0
+
+# Lookahead window of waiting requests evaluated per step
+# (additional_config PAW_WINDOW_KEY).
+DEFAULT_PAW_WINDOW = 64
 
 
 def is_waiting_request_blocked(scheduler: Any, request: Request) -> bool:
@@ -133,7 +137,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     """Shared prefix-aware admission policy for sync and async vLLM schedulers."""
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
-    WINDOW = 64
+    WINDOW = DEFAULT_PAW_WINDOW
 
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
@@ -156,6 +160,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
         self._paw_max_wait_s = _max_wait_from_config(getattr(self, "vllm_config", None))
+        self.WINDOW = _window_from_config(self.vllm_config, default=type(self).WINDOW)
         # Before the connector sees the block pool: contiguous_alloc keeps a
         # reference to the free queue this replaces.
         kvm = getattr(self, "kv_cache_manager", None)
@@ -533,5 +538,38 @@ def _max_wait_from_config(vllm_config: Any) -> float:
     if value < 0:
         raise ValueError(
             f"additional_config[{PAW_MAX_WAIT_S_KEY!r}] must be >= 0, got {value}"
+        )
+    return value
+
+
+def _window_from_config(vllm_config: Any, default: int = DEFAULT_PAW_WINDOW) -> int:
+    """`paw_window` from `--additional-config` (default 64, must be >= 1)."""
+    additional = vllm_config.additional_config if vllm_config is not None else None
+    if not isinstance(additional, dict) or PAW_WINDOW_KEY not in additional:
+        return default
+    raw = additional[PAW_WINDOW_KEY]
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
+            f"integer, got {raw!r}"
+        )
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(
+                f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
+                f"integer, got {raw!r}"
+            ) from None
+    else:
+        raise ValueError(
+            f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
+            f"integer, got {raw!r}"
+        )
+    if value < 1:
+        raise ValueError(
+            f"additional_config[{PAW_WINDOW_KEY!r}] must be >= 1, got {value}"
         )
     return value
