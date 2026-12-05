@@ -834,6 +834,31 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             and _prefix_aware_load_enabled()
         )
 
+    @property
+    def supports_suffix_composition(self) -> bool:
+        """True when Stage-3 consumer loads can follow another child's prefix load.
+
+        Requires a single full-attention cache group with prefix-aware suffix
+        loading and no Mamba state groups whose blocks are non-decomposable.
+        """
+        return (
+            self.use_raiden
+            and not self._kv_transfer_config.is_kv_producer
+            and _use_raiden_stage3_transport()
+            and _prefix_aware_load_enabled()
+            and len(self._stage3_transfer_groups) <= 1
+            and not self._stage3_mamba_group_indices
+        )
+
+    @property
+    def suffix_alignment_tokens(self) -> int:
+        """Logical token alignment of Stage-3 consumer suffix boundaries."""
+        block_size = int(self._vllm_config.cache_config.block_size)
+        parallel = self._vllm_config.parallel_config
+        pcp_size = max(1, int(parallel.prefill_context_parallel_size or 1))
+        dcp_size = max(1, int(parallel.decode_context_parallel_size or 1))
+        return block_size * max(pcp_size, dcp_size)
+
     def __init__(
         self,
         vllm_config: VllmConfig,

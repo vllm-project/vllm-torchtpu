@@ -1451,6 +1451,17 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             return self.connector_scheduler.take_events()
         return []
 
+    def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+        """Forward vLLM's standard Scheduler block-pool binding to write-back.
+
+        Stock Scheduler (and MultiConnector) bind the pool through
+        ``bind_kv_cache_manager -> bind_gpu_block_pool`` without invoking the
+        TPU-only ``EvictionAwareConnector.attach_block_pool`` hook; without
+        this, per-block write-back sees ``_block_pool is None`` and stores
+        zero chunks.
+        """
+        self.attach_block_pool(gpu_block_pool)
+
     def attach_block_pool(self, block_pool) -> None:
         """`EvictionAwareConnector`: hand the block pool to the scheduler side
         (write-back reads its free queue)."""
