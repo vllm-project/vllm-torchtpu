@@ -134,21 +134,21 @@
 /tests/kernels/test_batched_rpa_config.py @kwang3939 @a1yssan13 @Nanfang-Li
 
 # Context Parallelism
-/src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li
-/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824
-/tests/runner/test_pcp_*.py @wenxindongwork @weiyu0824
-/tests/platforms/test_*pcp*.py @wenxindongwork @weiyu0824 @Nanfang-Li
-/tests/distributed/test_pcp_*.py @wenxindongwork @weiyu0824
-/tests/layers/core/test_*pcp*.py @wenxindongwork @weiyu0824
-/tests/layers/adapter/test_cp_*.py @wenxindongwork @weiyu0824
-/tests/layers/adapter/test_*pcp*.py @wenxindongwork @weiyu0824
-/tests/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824
-/tests/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824
+/src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/runner/test_pcp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/platforms/test_*pcp*.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/tests/distributed/test_pcp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/core/test_*pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/adapter/test_cp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/adapter/test_*pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 
 # Kernels & Models: DeepSeek v4
 /src/vllm_torchtpu/kernels/deepseek_v4/ @gxd3 @patemotter @annyan09023 @gpolovets1 @jrplatin
