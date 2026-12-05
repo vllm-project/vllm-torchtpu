@@ -844,6 +844,22 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rendered, 'priority: 12\nif: \'"1" == "1"\'\n')
 
+        pr_step = (
+            "  - key: a\n"
+            "    cancel_on_build_failing: true\n"
+            '    test-cmd: "pytest -v -x --timeout=60 -m x"\n'
+        )
+        self.assertEqual(
+            bp.prepare_upload_yaml(
+                pr_step, job_priority=6, nightly=False, fail_fast=True
+            ),
+            f"priority: 6\n{pr_step}",
+        )
+        self.assertEqual(
+            bp.prepare_upload_yaml(pr_step, job_priority=11, nightly=False),
+            'priority: 11\n  - key: a\n    test-cmd: "pytest -v --timeout=60 -m x"\n',
+        )
+
     def test_pr_changed_files_deepens_until_merge_base(self) -> None:
         bp = self.bp
         ctx = bp.BuildContext.from_env(
@@ -1661,6 +1677,10 @@ class TestBootstrapUnits(unittest.TestCase):
         # Every TPU upload is in the author's group.
         for tag, content, _ in pr_stage1.uploads[1:]:
             self.assertIn("tpu-pr/alice@example.com", content, tag)
+        # A PR build's tests stop at the first failure, in both stages.
+        for tag, content, _ in (pr.uploads[2], pr_stage1.uploads[-1]):
+            self.assertIn("pytest -sv -x ", content, tag)
+            self.assertIn('"cancel_on_build_failing": true', content, tag)
 
         # Automatic retry after agent loss skips what meta-data records as
         # uploaded: lanes, and each generation of a per-generation lane, so a
@@ -2132,6 +2152,8 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         for _, content, _ in mq_main_stage1.uploads:
             self.assertNotIn("tpu-pr/", content)
+            self.assertNotIn("pytest -sv -x ", content)
+            self.assertNotIn("cancel_on_build_failing", content)
 
         # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
@@ -2313,7 +2335,8 @@ class TestBootstrapUnits(unittest.TestCase):
 
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
-        steps; only priority, concurrency_group, and annotation context differ."""
+        steps; only priority, concurrency_group, PR fail-fast, and annotation
+        context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
@@ -2327,7 +2350,10 @@ class TestBootstrapUnits(unittest.TestCase):
             ]
             normalized: list[tuple[str, Any]] = []
             for lane, content, _ in all_uploads:
-                raw_doc = yaml.safe_load(content) or {}
+                raw_doc = (
+                    yaml.safe_load(content.replace("pytest -sv -x ", "pytest -sv "))
+                    or {}
+                )
                 doc = {
                     k: v
                     for k, v in raw_doc.items()
@@ -2340,6 +2366,7 @@ class TestBootstrapUnits(unittest.TestCase):
                                 item.pop("concurrency", None)
                                 item.pop("concurrency_group", None)
                                 item.pop("concurrency_method", None)
+                                item.pop("cancel_on_build_failing", None)
                 normalized.append((lane, doc))
             return normalized
 
