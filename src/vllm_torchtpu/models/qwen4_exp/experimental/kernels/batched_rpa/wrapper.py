@@ -180,6 +180,45 @@ def prepare_outputs(out: jax.Array) -> jax.Array:
     return out.reshape(kv_heads, max_tokens, q_per_kv_packed * q_packing, d)
 
 
+def _finish_output(o_hbm_alias_q_hbm: jax.Array, shape, num_kv_heads: int) -> jax.Array:
+    """The kernel's output buffer as the queries' [T, H, D]."""
+    num_q_heads, head_dim = shape[1], shape[2]
+    # before: [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d]
+    o_hbm = prepare_outputs(o_hbm_alias_q_hbm)
+    # after: [kv_heads, max_tokens, q_per_kv, d]
+
+    # slice back to original shape if padded
+    num_q_heads_per_kv_head = num_q_heads // num_kv_heads
+    o_hbm = o_hbm[:, :, :num_q_heads_per_kv_head, :head_dim]
+    return o_hbm.swapaxes(1, 0).reshape(shape)
+
+
+def _finish_lse(lse_hbm: jax.Array, shape, num_kv_heads: int, q_dtype) -> jax.Array:
+    """The kernel's LSE buffer [num_kv_heads, max_tokens, q_per_kv // q_packing,
+    q_packing, num_lanes] as [max_tokens, num_q_heads]."""
+    max_tokens, num_q_heads = shape[0], shape[1]
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    q_packing = utils.get_dtype_packing(q_dtype)
+    num_q_heads_per_kv_head = num_q_heads // num_kv_heads
+    aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
+    # Extract first lane (scalar LSE value per token-head pair).
+    lse = lse_hbm.reshape(
+        num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
+    )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
+    return lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+
+
+def finish_carry(
+    carry, shape, num_kv_heads: int, q_dtype
+) -> tuple[jax.Array, jax.Array]:
+    """(output [T, H, D], LSE [T, H]) from the buffers ``ragged_paged_attention``
+    returned with return_carry, for queries of ``shape`` and ``q_dtype``."""
+    return (
+        _finish_output(carry[0], shape, num_kv_heads),
+        _finish_lse(carry[1], shape, num_kv_heads, q_dtype),
+    )
+
+
 def get_kv_cache_shape(
     total_num_pages,
     page_size,
@@ -378,7 +417,9 @@ def calculate_block_sizes(
         return batch_size * num_muls
 
     def find_best_block_sizes(
-        max_batch_size: int, fixed_bq_sz: int | None = None
+        max_batch_size: int,
+        fixed_bq_sz: int | None = None,
+        max_bkv_sz: int | None = None,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -436,6 +477,12 @@ def calculate_block_sizes(
             if fixed_bq_sz is None:
                 bq_sz -= bq_stride
 
+        # Apply the caller's cap after rollback (a multiple of bkv_stride).
+        if max_bkv_sz is not None and bkv_sz > max_bkv_sz:
+            bkv_sz = max_bkv_sz
+            if fixed_bq_sz is None:
+                bq_sz = max_bkv_sz
+
         # Indicates OOM was triggered from the starting bkv size.
         if bkv_sz == 0:
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
@@ -482,7 +529,20 @@ def calculate_block_sizes(
     decode_batch_size = 8
     prefill_batch_size = 2
 
-    decode_block_sizes = find_best_block_sizes(decode_batch_size, decode_query_size)
+    # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
+    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
+    # case: TPU v7x with W=1024 (Gemma 4).
+    decode_max_bkv_sz: int | None = None
+    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
+        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+        decode_max_bkv_sz = utils.align_to(
+            max(decode_bkv_stride, model_cfgs.sliding_window // 2),
+            decode_bkv_stride,
+        )
+
+    decode_block_sizes = find_best_block_sizes(
+        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+    )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
     return decode_block_sizes, prefill_block_sizes
@@ -513,14 +573,19 @@ def calculate_block_sizes(
         "cp_group_size",
         "attention_scope",
         "return_lse",
+        "mask_invalid_v",
+        "return_raw_output",
         "decode_only",
         "lean_kv_fetch",
         "fast_kv_fetch",
         "kv_slot",
         "compact_kv_schedule",
-        "mask_invalid_v",
         "kv_skip_group",
+        "kv_fetch_mode",
+        "read_only_cache",
         "schedule_in_hbm",
+        "selection_word_rows",
+        "return_carry",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -563,14 +628,22 @@ def ragged_paged_attention(
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
     return_lse: bool = False,
+    mask_invalid_v: bool | None = None,
+    prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
+    return_raw_output: bool = False,
     decode_only: bool = False,
     lean_kv_fetch: bool = False,
     fast_kv_fetch: bool = False,
     kv_slot: int | None = None,
     compact_kv_schedule: bool = False,
-    mask_invalid_v: bool | None = None,
     kv_skip_group: int = 0,
+    kv_fetch_mode: str = "",
+    selection_bits: jax.Array | None = None,
+    read_only_cache: bool = False,
     schedule_in_hbm: bool = False,
+    selection_word_rows: bool = False,
+    carry: tuple[jax.Array, jax.Array] | None = None,
+    return_carry: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -673,6 +746,13 @@ def ragged_paged_attention(
         raise ValueError("Specifying chunk prefill size is not supported.")
     if debug_mode:
         raise ValueError("Debug mode is not supported.")
+    if prepared_inputs is not None and (
+        dynamic_k_scale is not None or dynamic_v_scale is not None
+    ):
+        raise ValueError(
+            "prepared_inputs already has the KV scales applied by prepare_inputs;"
+            " dynamic_k_scale / dynamic_v_scale must be None."
+        )
 
     # update_kv_cache (as passed by tpu-inference) overrides skip_kv_update when
     # set; update_kv_cache=False (KV-share) is the same as skip_kv_update=True.
@@ -744,15 +824,40 @@ def ragged_paged_attention(
         attention_scope=attention_scope,
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
+        mask_invalid_v=mask_invalid_v,
         lean_kv_fetch=lean_kv_fetch,
         fast_kv_fetch=fast_kv_fetch,
         kv_slot=kv_slot,
         compact_kv_schedule=compact_kv_schedule,
-        mask_invalid_v=mask_invalid_v,
         kv_skip_group=kv_skip_group,
+        kv_fetch_mode=kv_fetch_mode,
+        selection_mask=selection_bits is not None,
+        selection_word_rows=selection_word_rows and selection_bits is not None,
+        read_only_cache=read_only_cache,
     )
+    if read_only_cache and not skip_kv_update:
+        raise ValueError("read_only_cache needs skip_kv_update")
+    if selection_bits is not None and not (
+        decode_only
+        and skip_kv_update
+        and kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+        and cp_group_size is None
+        and attention_scope == configs.AttentionScope.FULL
+        and sliding_window is None
+        and selection_bits.dtype == jnp.int32
+        and selection_bits.shape == (max_num_seqs, serve_cfgs.pages_per_seq * page_size)
+    ):
+        raise ValueError(
+            "selection_bits needs decode_only, read-only HEAD_ALONG_SUBLANE, FULL "
+            "scope without CP or window, and int32 [max_num_seqs, pages_per_seq * "
+            f"page_size], got {selection_bits.shape=} {selection_bits.dtype=}"
+        )
     if kv_skip_group and not compact_kv_schedule:
         raise ValueError("kv_skip_group needs compact_kv_schedule")
+    if kv_fetch_mode not in configs.KV_FETCH_MODES:
+        raise ValueError(f"unknown kv_fetch_mode {kv_fetch_mode!r}")
+    if kv_fetch_mode and not (compact_kv_schedule and lean_kv_fetch):
+        raise ValueError("kv_fetch_mode needs compact_kv_schedule and lean_kv_fetch")
     if compact_kv_schedule and not (
         kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE and skip_kv_update
     ):
@@ -773,17 +878,57 @@ def ragged_paged_attention(
             f"one packed sublane and a slot within it, got {kv_slot=}"
         )
 
-    q_hbm, new_kv_hbm = prepare_inputs(
-        queries,
-        keys,
-        values,
-        queries.dtype,
-        kv_cache.dtype,
-        k_scale_tensor,
-        v_scale_tensor,
-        kv_layout=kv_layout,
-        page_size=page_size,
-    )
+    if (carry is not None or return_carry) and not return_lse:
+        raise ValueError("carry and return_carry need return_lse")
+    if prepared_inputs is None:
+        q_hbm, new_kv_hbm = prepare_inputs(
+            queries,
+            keys,
+            values,
+            queries.dtype,
+            kv_cache.dtype,
+            k_scale_tensor,
+            v_scale_tensor,
+            kv_layout=kv_layout,
+            page_size=page_size,
+        )
+    else:
+        # Same shapes and dtypes as prepare_inputs would return for this call;
+        # the kernel runs without bounds checks, so a short buffer would read
+        # out of range silently.
+        scale = None
+        if use_per_token_scale:
+            scale = jax.ShapeDtypeStruct(
+                (queries.shape[0], keys.shape[1]), per_token_scale_dtype
+            )
+        expected = jax.eval_shape(
+            lambda q, k, v, ks, vs: prepare_inputs(
+                q,
+                k,
+                v,
+                queries.dtype,
+                kv_cache.dtype,
+                ks,
+                vs,
+                kv_layout=kv_layout,
+                page_size=page_size,
+            ),
+            queries,
+            keys,
+            values,
+            scale,
+            scale,
+        )
+        got = [(tuple(x.shape), jnp.dtype(x.dtype)) for x in prepared_inputs]
+        want = [(tuple(x.shape), jnp.dtype(x.dtype)) for x in expected]
+        if got != want:
+            raise ValueError(
+                f"prepared_inputs (shape, dtype) {got} do not match what"
+                f" prepare_inputs returns for these arguments: {want}"
+            )
+        q_hbm, new_kv_hbm = prepared_inputs
+    if carry is not None:
+        q_hbm = carry[0]
 
     default_decode, default_prefill = calculate_block_sizes(
         model_cfgs,
@@ -793,7 +938,9 @@ def ragged_paged_attention(
     )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
-    if return_lse:
+    if carry is not None:
+        lse_hbm_init = carry[1]
+    elif return_lse:
         num_lanes = pltpu.get_tpu_info().num_lanes
         q_packing = utils.get_dtype_packing(queries.dtype)
         num_q_heads_per_kv_head = num_q_heads // num_kv_heads
@@ -831,6 +978,12 @@ def ragged_paged_attention(
         kv_cache_lens = global_kv_cache_lens
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
+    elif selection_bits is not None:
+        # Every query of a sequence sees all of its kv_lens tokens, all read
+        # from the cache; the selection words do the masking.
+        kv_cache_lens = kv_lens
+        kv_new_lens = jnp.zeros_like(q_lens)
+        q_offsets = kv_lens
     else:  # FULL
         kv_cache_lens = global_kv_cache_lens
         kv_new_lens = q_lens
@@ -878,27 +1031,53 @@ def ragged_paged_attention(
             kv_cache_lens,
             kv_new_lens,
             distribution,
-            # The slot only changes which pair the kernel unpacks and the skip
-            # group only how the fetch issues; one schedule serves them all.
+            page_indices,
+            # The slot only changes which pair the kernel unpacks, the skip
+            # group only how the fetch issues and the selection only the mask;
+            # one schedule serves them all.
             cfgs=dataclasses.replace(
                 cfgs,
-                serve=dataclasses.replace(cfgs.serve, kv_slot=None, kv_skip_group=0),
+                serve=dataclasses.replace(
+                    cfgs.serve,
+                    kv_slot=None,
+                    kv_skip_group=0,
+                    kv_fetch_mode="",
+                    selection_mask=False,
+                    selection_word_rows=False,
+                    read_only_cache=False,
+                ),
             ),
             computer_cls=computer_cls,
             extra_scalars=extra_scalars,
             hbm_outputs=schedule_in_hbm,
         )
+        selection_hbm = None
+        if selection_bits is not None:
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            bkv = cfgs.bkv_sz
+            tokens = selection_bits.shape[1]
+            if bkv % num_lanes or tokens % bkv:
+                raise ValueError(
+                    f"selection_bits needs decode KV blocks ({bkv}) that are a "
+                    f"multiple of {num_lanes} and divide {tokens} tokens"
+                )
+            selection_hbm = selection_bits.reshape(
+                max_num_seqs * (tokens // bkv),
+                bkv // num_lanes,
+                *((1,) if selection_word_rows else ()),
+                num_lanes,
+            )
         result = kernel.rpa_kernel(
             cu_q_lens,
             q_offsets,
             kv_cache_lens,
             kv_new_lens,
-            page_indices,
             schedule_hbm,
             o_hbm_alias_q_hbm,
             new_kv_hbm,
             kv_cache,
             lse_hbm_in,
+            selection_hbm,
             cfgs=cfgs,
             computer_cls=computer_cls,
         )
@@ -907,6 +1086,8 @@ def ragged_paged_attention(
         else:
             o_out, kv_out, _ = result
             lse_out = None
+        if read_only_cache:
+            kv_out = kv_cache
         return o_out, kv_out, lse_out
 
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
@@ -916,32 +1097,15 @@ def ragged_paged_attention(
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
             configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
         )
-
-    # before: [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d]
-    o_hbm = prepare_outputs(o_hbm_alias_q_hbm)
-    # after: [kv_heads, max_tokens, q_per_kv, d]
-
-    # slice back to original shape if padded
-    num_q_heads_per_kv_head = num_q_heads // num_kv_heads
-    o_hbm = o_hbm[:, :, :num_q_heads_per_kv_head, :head_dim]
-    o_hbm = o_hbm.swapaxes(1, 0).reshape(queries.shape)
-
+    if return_carry:
+        return o_hbm_alias_q_hbm, kv_cache, cast(jax.Array, lse_hbm)
+    if return_raw_output:
+        o_hbm = o_hbm_alias_q_hbm
+    else:
+        o_hbm = _finish_output(o_hbm_alias_q_hbm, queries.shape, num_kv_heads)
     if not return_lse:
         return o_hbm, kv_cache
-
-    # Reshape LSE from [num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing
-    # , num_lanes] to [max_tokens, num_q_heads].
-    max_tokens = queries.shape[0]
-    # Extract first lane (scalar LSE value per token-head pair).
-    lse = cast(jax.Array, lse_hbm).reshape(
-        # pyrefly: ignore[unbound-name]
-        num_kv_heads,
-        max_tokens,
-        # pyrefly: ignore[unbound-name]
-        aligned_num_q_heads_per_kv_head,
-        # pyrefly: ignore[unbound-name]
-        num_lanes,
-    )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
-    lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
-
+    lse = _finish_lse(
+        cast(jax.Array, lse_hbm), queries.shape, num_kv_heads, queries.dtype
+    )
     return o_hbm, kv_cache, lse

@@ -308,6 +308,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
+    # MFC-AR (models/qwen4_exp/experimental/collectives/moe_ar_h8.py): keyed
+    # conditionally in _tpu_compile_env_factors() only when set, so unset
+    # leaves compile-cache keys unchanged.
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
@@ -612,6 +617,24 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    if envs.VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS:
+        from vllm_torchtpu.models.qwen4_exp.experimental.collectives import moe_ar_h8
+
+        factors.update(moe_ar_h8.compile_factors())
+    fp4 = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
+    if fp4:
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4
+    for name in (
+        "VLLM_TPU_QSA_STEP_PLAN",
+        "VLLM_TPU_QSA_UNION_META_FIRST",
+        "VLLM_TPU_QSA_SELECTED_SELECTS",
+    ):
+        val = os.environ.get(name, "").strip()
+        if val:
+            factors[name] = val
     return factors
 
 

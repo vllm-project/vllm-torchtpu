@@ -501,6 +501,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         gdn_step_metadata_cache=None,
         replicated_token_shard=False,
         sp_microbatch=None,
+        combine_from=None,
+        defer_combine=False,
+        qsa_plan=None,
     ):
         """``sequence_parallel``: ``hidden`` and the result are this TP rank's
         token shard; the token-indexed inputs still cover the whole step.
@@ -511,25 +514,41 @@ class Qwen4ExpDecoderLayer(nn.Module):
         rows; only the real rows enter collectives, attention and the MoE.
         ``replicated_token_shard``: the replicated prefill graph of
         VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD; QSA runs the
-        token-sharded indexer."""
+        token-sharded indexer.
+        ``combine_from``: the previous layer's deferred mlp combine,
+        ``(hc, block_output, residuals)``, in place of ``hidden``; it runs as
+        ``hc.combine_mix`` into this layer's attn mix (a layer without PLE).
+        ``defer_combine``: return this layer's mlp combine inputs,
+        ``(block_output, residuals)``, instead of its output."""
         num_tokens = input_ids.shape[0] if sequence_parallel else None
         rows = (
             num_tokens // sp.tp_world_size()
             if sp_pad and num_tokens is not None
             else None
         )
-        hidden = self.apply_ple(
-            hidden,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            state_slots,
-            context_lens,
-            ple_raw_embeddings,
-            sequence_parallel=sequence_parallel,
-            sp_pad=sp_pad,
-        )
-        block, residual = self.attn_hyper_connection.mix(hidden)
+        if combine_from is not None:
+            assert self.ple is None and not sequence_parallel
+            prev_hc, prev_output, prev_residual = combine_from
+            block, residual = prev_hc.combine_mix(
+                prev_output,
+                prev_residual,
+                self.attn_hyper_connection,
+                prefill_fused=False,
+                prefill_fold=envs.TPU_QWEN4_HC_PREFILL_FOLD,
+            )
+        else:
+            hidden = self.apply_ple(
+                hidden,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
+                ple_raw_embeddings,
+                sequence_parallel=sequence_parallel,
+                sp_pad=sp_pad,
+            )
+            block, residual = self.attn_hyper_connection.mix(hidden)
         if sp_pad:
             block = sp.unpad(block, rows)
         if sequence_parallel and sp_microbatch is not None:
@@ -580,6 +599,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                         not sequence_parallel and self.self_attn.decode_token_shard
                     ),
                     **unprojected,
+                    **({"qsa_plan": qsa_plan} if qsa_plan is not None else {}),
                 )[0]
             if exit_all_to_all:
                 block = self.attn_out_full(sp.heads_to_token_owners(block))
@@ -605,6 +625,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             moe = self._sequence_parallel_moe(block, num_tokens, valid_tokens)
         else:
             moe = self.mlp(block)
+        if defer_combine:
+            return sp.pad_shard(moe, sp_pad), residual
         return self.mlp_hyper_connection.combine(sp.pad_shard(moe, sp_pad), residual)
 
     def apply_ple(
@@ -619,6 +641,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sequence_parallel=False,
         sp_pad=0,
         ple_combined_raw=None,
+        uniform_windows=False,
     ):
         """``hidden`` plus this layer's per-layer embedding (unchanged without PLE).
 
@@ -657,6 +680,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             sequence_parallel=sequence_parallel,
             prefill_ckpt=prefill_ckpt,
             combined_raw=ple_combined_raw,
+            uniform_windows=uniform_windows,
         )
         return hidden + sp.pad_shard(addend, sp_pad)
 
@@ -853,6 +877,18 @@ class Qwen4ExpBackbone(nn.Module):
         ]
         for attention in attentions[1:]:
             attention.rope_cache = attentions[0].rope_cache
+        # VLLM_TPU_QSA_STEP_PLAN (default off): index of the first target QSA
+        # layer in this PP stage that builds the step plan for row-shard graphs.
+        self._step_plan_layer = next(
+            (
+                i
+                for i in self.stage
+                for layer in (cast(Qwen4ExpDecoderLayer, self.layers[i]),)
+                if getattr(layer, "layer_type", None) == "full_attention"
+                and getattr(layer.self_attn, "step_plan_enabled", False)
+            ),
+            None,
+        )
         qwen_cfg = cfg.additional_config.get("qwen4_exp", {})
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
@@ -967,10 +1003,52 @@ class Qwen4ExpBackbone(nn.Module):
             or envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA
             else None
         )
+        fold = (
+            envs.TPU_QWEN4_HC_DECODE_FOLD or envs.TPU_QWEN4_HC_PREFILL_FOLD
+        ) and not sequence_parallel
+        pending = None
+        # VLLM_TPU_QSA_STEP_PLAN: one step plan for every QSA layer's row-shard
+        # op (None off row-shard graphs).
+        qsa_plan = None
+        if (
+            getattr(self, "_step_plan_layer", None) is not None
+            and not sequence_parallel
+        ):
+            plan_attn = cast(
+                Qwen4ExpDecoderLayer, self.layers[self._step_plan_layer]
+            ).self_attn
+            plan_metadata = QSAMetadata(
+                query_start_loc,
+                context_lens,
+                state_slots,
+                main_block_table,
+                compressed_block_table,
+            )
+            plan_attn.step_plan_touch(positions, plan_metadata)
+            qsa_plan = plan_attn.qsa_step_plan(
+                num_tokens, positions.to(torch.int64), plan_metadata
+            )
         for index, layer in enumerate(self.layers):
             if ple_token is not None and index == self.host_ple_index:
                 ple_raw_embeddings = ple.lookup_finish(ple_token, ple_inputs, hidden)
-            hidden = layer(
+            if index + 1 < len(self.layers):
+                following = cast(Qwen4ExpDecoderLayer, self.layers[index + 1])
+                defer = fold and following.ple is None
+            else:
+                defer = fold
+            layer_kwargs: dict[str, Any] = dict(
+                sequence_parallel=sequence_parallel,
+                sp_pad=sp_pad,
+                gdn_step_metadata_cache=gdn_step_metadata_cache,
+                replicated_token_shard=replicated_token_shard,
+                sp_microbatch=sp_microbatch,
+            )
+            if pending is not None or defer:
+                layer_kwargs["combine_from"] = pending
+                layer_kwargs["defer_combine"] = defer
+            if qsa_plan is not None:
+                layer_kwargs["qsa_plan"] = qsa_plan
+            output = layer(
                 hidden,
                 positions.to(torch.int64),
                 input_ids.to(torch.int64),
@@ -982,13 +1060,23 @@ class Qwen4ExpBackbone(nn.Module):
                 main_block_table,
                 compressed_block_table,
                 ple_raw_embeddings,
-                sequence_parallel=sequence_parallel,
-                sp_pad=sp_pad,
-                gdn_step_metadata_cache=gdn_step_metadata_cache,
-                replicated_token_shard=replicated_token_shard,
-                sp_microbatch=sp_microbatch,
+                **layer_kwargs,
             )
-        mixed = self.hyper_connection_mixer.mix(hidden)[0]
+            if defer:
+                pending, hidden = (layer.mlp_hyper_connection, *output), None
+            else:
+                pending, hidden = None, output
+        if pending is not None:
+            last_hc, last_output, last_residual = pending
+            mixed, (hidden, _) = last_hc.combine_mix(
+                last_output,
+                last_residual,
+                self.hyper_connection_mixer,
+                prefill_fused=False,
+                prefill_fold=envs.TPU_QWEN4_HC_PREFILL_FOLD,
+            )
+        else:
+            mixed = self.hyper_connection_mixer.mix(hidden)[0]
         if sp_pad:
             mixed, hidden = sp.unpad(mixed, rows), sp.unpad(hidden, rows)
         if sequence_parallel:
@@ -1255,7 +1343,9 @@ class Qwen4ExpBackbone(nn.Module):
                     block, positions64, metadata
                 )
             else:
-                attention = layer.self_attn.attend(block, positions64, metadata)
+                attention = layer.self_attn.attend(
+                    block, positions64, metadata, request_shard=False
+                )
             hidden = segment_call(s, hidden, attention)
         mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
         if self.emit_mtp_hidden:
@@ -1333,7 +1423,9 @@ class Qwen4ExpBackbone(nn.Module):
         if in_kernel:
             attention = last.self_attn.select_for_kernel(block, positions64, metadata)
         else:
-            attention = last.self_attn.attend(block, positions64, metadata)
+            attention = last.self_attn.attend(
+                block, positions64, metadata, request_shard=False
+            )
         hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
         mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
         if (
