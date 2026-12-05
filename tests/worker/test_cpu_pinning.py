@@ -2,6 +2,7 @@
 import base64
 import gzip
 import hashlib
+import os
 
 import pytest
 
@@ -75,9 +76,9 @@ def _mock_subhost_pci(monkeypatch, slice_idx: int, allowed: set[int]):
     for c in range(60, 120):
         sib = f"{c},{c + 120}"
         sysfs[f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"] = sib
-        sysfs[
-            f"/sys/devices/system/cpu/cpu{c + 120}/topology/thread_siblings_list"
-        ] = sib
+        sysfs[f"/sys/devices/system/cpu/cpu{c + 120}/topology/thread_siblings_list"] = (
+            sib
+        )
 
     monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
     monkeypatch.setattr(cpu_pinning, "_read", lambda p: sysfs[p])
@@ -226,8 +227,7 @@ def test_irq_dump_lines_round_trip(tmp_path):
     b = tmp_path / "softirqs"
     a.write_bytes(
         (
-            "CPU0 CPU1\n"
-            + "".join(f" {i}: {i * 7} {i * 11} x\n" for i in range(3000))
+            "CPU0 CPU1\n" + "".join(f" {i}: {i * 7} {i * 11} x\n" for i in range(3000))
         ).encode()
     )
     b.write_bytes(b"NET_RX: 5 6\n")
@@ -250,3 +250,110 @@ def test_irq_dump_lines_round_trip(tmp_path):
     assert len([x for x in lines if f" src={a} " in x]) > 1  # chunked
     missing = cpu_pinning.irq_dump_lines(0, 0, paths=(str(tmp_path / "nope"),))
     assert len(missing) == 1 and "UNREADABLE" in missing[0]
+
+
+def test_engine_target_off_and_validation(monkeypatch):
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN_ENGINE", raising=False)
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN", raising=False)
+    assert cpu_pinning.engine_target() is None
+    # Patches are complete no-ops when off.
+    cpu_pinning.patch_engine_core_cpu_pin()
+    cpu_pinning.patch_api_server_cpu_pin()
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "numa")
+    with pytest.raises(cpu_pinning.SlicePinError, match="VLLM_TPU_CPU_PIN=slice"):
+        cpu_pinning.engine_target()
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "bogus")
+    with pytest.raises(cpu_pinning.SlicePinError, match="expected off, reserved"):
+        cpu_pinning.engine_target()
+
+
+def test_engine_target_computes_reserved_cpus(monkeypatch):
+    _node0(monkeypatch)
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "4")
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
+    monkeypatch.setattr(
+        cpu_pinning,
+        "all_chip_devices",
+        lambda: [(0, f"0000:0{i}:00.0") for i in range(SLOTS)],
+    )
+    monkeypatch.setattr(
+        cpu_pinning,
+        "node_peers",
+        lambda node: [(0, f"0000:0{i}:00.0") for i in range(SLOTS)]
+        if node == 0
+        else [],
+    )
+    expected = cpu_pinning.reserved_cpus(0, SLOTS, 4)
+    assert expected == set(range(52, 56)) | set(range(164, 168))
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
+    assert cpu_pinning.engine_target() == expected
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:0")
+    assert cpu_pinning.engine_target() == expected
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:1")
+    with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has no TPU devices"):
+        cpu_pinning.engine_target()
+
+
+def test_pin_exact_and_engine_core_patch(monkeypatch):
+    masks = {101: {0, 1, 2, 3}, 102: {0, 1, 2, 3}}
+    orig_listdir = os.listdir
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "listdir",
+        lambda p: ["101", "102"] if p == "/proc/self/task" else orig_listdir(p),
+    )
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_getaffinity",
+        lambda tid: {0, 1, 2, 3} if tid == 0 else set(masks[tid]),
+    )
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: masks.__setitem__(tid, set(cpus)),
+    )
+    assert cpu_pinning.pin_exact({2, 3}) == 2
+    assert masks == {101: {2, 3}, 102: {2, 3}}
+
+    # Read-back mismatch raises SlicePinError.
+    masks = {101: {0, 1, 2, 3}, 102: {0, 1, 2, 3}}
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: masks.__setitem__(tid, {2}),
+    )
+    with pytest.raises(cpu_pinning.SlicePinError, match="read back a mask"):
+        cpu_pinning.pin_exact({2, 3}, passes=1)
+
+    # EngineCore patch pins once after __init__.
+    masks = {101: {0, 1, 2, 3}, 102: {0, 1, 2, 3}}
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: masks.__setitem__(tid, set(cpus)),
+    )
+    monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
+    monkeypatch.setattr(cpu_pinning, "_ENGINE_DONE", {})
+
+    order: list[str] = []
+
+    class _FakeEngineCore:
+        def __init__(self, x):
+            order.append(f"init:{x}")
+
+    import vllm.v1.engine.core as engine_core_mod
+
+    monkeypatch.setattr(engine_core_mod, "EngineCore", _FakeEngineCore)
+    cpu_pinning.patch_engine_core_cpu_pin()
+    _FakeEngineCore(7)
+    assert order == ["init:7"]
+    assert masks == {101: {2, 3}, 102: {2, 3}}
+    assert "engine_core" in cpu_pinning._ENGINE_DONE

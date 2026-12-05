@@ -277,6 +277,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_spin_until_readable",
         "patch_kv_cache_manager_for_twins",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_engine_core_cpu_pin",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

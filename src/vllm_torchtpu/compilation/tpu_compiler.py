@@ -267,6 +267,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-only worker CPU pinning / probe / IRQ dump and stage timing disable.
     "VLLM_TPU_CPU_PIN",
     "VLLM_TPU_CPU_PIN_RESERVE",
+    "VLLM_TPU_CPU_PIN_ENGINE",
     "VLLM_TPU_CPU_PIN_MIGRATE",
     "VLLM_TPU_CPU_PIN_SKIP_CPUS",
     "VLLM_TPU_CPU_IRQ_DUMP_S",
