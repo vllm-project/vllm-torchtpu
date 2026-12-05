@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 import threading
 from types import SimpleNamespace
 
@@ -130,3 +142,14 @@ def test_at_copy_wait_plans_while_event_pending(monkeypatch):
     assert kvl_inwait._S.planned["copy"] == 1
     assert kvl_inwait._S.overrun["copy"] == 1
     assert kvl_inwait.take("a", p1) == "plan:1:8"
+
+
+def test_engage_reads_experimental_pd_env_flags(monkeypatch):
+    monkeypatch.setattr(kvl_inwait, "ENABLED", True)
+    monkeypatch.setattr(kvl_inwait, "install_mq_hook", lambda: None)
+    monkeypatch.setenv("QWEN4_EXP_PD_BATCHED_ADMISSION", "1")
+    monkeypatch.setenv("QWEN4_EXP_PD_LANDX_DEFER_REPACK", "1")
+    monkeypatch.setenv("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT", "1")
+    line = kvl_inwait.engage(_FakeWorker(staging=_FakeStaging()))
+    assert line is not None
+    assert "batched_admission=1 landx=1 defer_submit=1" in line

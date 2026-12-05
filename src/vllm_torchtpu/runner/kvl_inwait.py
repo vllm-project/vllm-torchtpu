@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Repack planning inside the worker's host waits, Stage-3 submit pass first.
 
 A staged PD consumer lands each load in a staging carrier and repacks it into
@@ -107,6 +119,20 @@ def refusals(worker) -> list[str]:
     return why
 
 
+def _qwen_pd_env_flag(name: str) -> int:
+    for mod_name in (
+        "vllm_torchtpu.models.qwen4_exp.experimental.envs",
+        "vllm_torchtpu.envs",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[name])
+            if hasattr(mod, name):
+                return int(bool(getattr(mod, name)))
+        except ImportError:
+            continue
+    return 0
+
+
 def engage(worker) -> str | None:
     """Engine start, every rank (the end of the PD worker's native
     registration). Same decision on every rank: the key and the configuration
@@ -130,9 +156,9 @@ def engage(worker) -> str | None:
     _S.worker, _S.rank, _S.tp_rank = worker, rank, tp_rank
     install_mq_hook()
     ACTIVE = True
-    batched_adm = int(bool(getattr(envs, "QWEN4_EXP_PD_BATCHED_ADMISSION", False)))
-    landx = int(bool(getattr(envs, "QWEN4_EXP_PD_LANDX_DEFER_REPACK", False)))
-    defer_submit = int(bool(getattr(envs, "QWEN4_EXP_PD_DEFER_LOAD_SUBMIT", False)))
+    batched_adm = _qwen_pd_env_flag("QWEN4_EXP_PD_BATCHED_ADMISSION")
+    landx = _qwen_pd_env_flag("QWEN4_EXP_PD_LANDX_DEFER_REPACK")
+    defer_submit = _qwen_pd_env_flag("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT")
     line = (
         f"q38 KVL_INWAIT engaged=1 rank={rank} tp_rank={tp_rank} pid={os.getpid()} "
         f"windows={','.join(WINDOWS)} submit_first=1 "
