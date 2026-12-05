@@ -123,6 +123,34 @@ def test_flag_starts_each_local_rank_at_its_share_of_the_sweep(monkeypatch, rank
     assert _sweep(monkeypatch, "1", rank=rank) == PAIRS[start:] + PAIRS[:start]
 
 
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_row_split_shapes_run_last_in_the_same_order(monkeypatch, rank):
+    """A synthetic verify whose rows split over the TP ranks samples with a
+    token all-gather: every rank warms those shapes after its rotated share,
+    in bucket order, so the ranks' collectives line up."""
+    split = {64, 192}
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setenv("LOCAL_RANK", str(rank))
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv("TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", "1")
+    monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
+    runner, _ = _runner()
+    runner.rejection_sampler.synthetic_mode = True
+    runner._synthetic_rows_split = lambda num_reqs: num_reqs in split
+    warmed = []
+
+    def synthetic_verify(draft_token_ids, *args):
+        warmed.append((draft_token_ids.shape[0], args[3].shape[0]))
+
+    runner._precompile_synthetic_verify = synthetic_verify
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    rotated = [p for p in PAIRS if p[1] not in split]
+    start = rank * len(rotated) // 8
+    assert warmed == (
+        rotated[start:] + rotated[:start] + [p for p in PAIRS if p[1] in split]
+    )
+
+
 def _recording(fn, graphs, also=None):
     def record(gm, example_inputs):
         graphs.append(gm)
@@ -191,6 +219,8 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
+        # No row split: these shapes are all in the rotated share.
+        _synthetic_rows_split=lambda num_reqs: False,
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None

@@ -555,7 +555,8 @@ def _rotate_precompile_sweep(items: Collection[Any], sweep: str) -> list[Any]:
     compile_all_ranges assumes) lets the ranks of a host compile different
     shapes first, so later shapes are mostly loads from the compile cache they
     share. Ranks then reach a given shape at different times, which is safe
-    only for sweeps whose graphs hold no collective; the tests in
+    only for shapes whose graphs hold no collective (callers keep the others
+    out of the rotation); the tests in
     tests/runner/test_rejection_sampler_sweep.py and
     tests/runner/test_sampler_sweeps.py trace them to check.
     """
@@ -7801,7 +7802,16 @@ class TPUModelRunner(GPUModelRunner):
                 if num_reqs >= min(num_tokens, self.max_num_reqs):
                     break
         head_pairs = list(pairs)
-        pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        # A synthetic verify that splits its rows over the TP ranks samples
+        # with collectives (the tokens' all-gather): every rank warms those
+        # shapes last, in the same order, after its rotated share.
+        rotated, split_pairs = [], []
+        for pair in pairs:
+            split = self.rejection_sampler.synthetic_mode and (
+                self._synthetic_rows_split(pair[1])
+            )
+            (split_pairs if split else rotated).append(pair)
+        pairs = _rotate_precompile_sweep(rotated, "rejection_sampler") + split_pairs
         # Steps that can take the synthetic one-row verify never reach the
         # full rejection sampler, so with TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
         # only the synthetic verify programs are warmed. A step that falls
