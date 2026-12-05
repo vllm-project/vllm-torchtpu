@@ -22,37 +22,157 @@ from vllm_torchtpu.layers.adapter.sample import top_k_top_p as sampling
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
-def test_int32_search_boundaries():
-    thresholds = torch.tensor(
-        [[-2147483648, -37, -1], [0, 128, 2147483647]], dtype=torch.int32
-    )
-    result = sampling._int32_bsearch(
-        thresholds.shape, lambda x: x > thresholds, thresholds.device
-    )
-    torch.testing.assert_close(result, thresholds)
+@pytest.mark.parametrize(
+    "dtype, expected_key_dtype",
+    [
+        (torch.bfloat16, torch.int16),
+        (torch.float32, torch.int32),
+        (torch.float16, torch.int32),
+    ],
+)
+def test_monotonic_int_keys_ordering_and_zero_canonicalization(
+    dtype, expected_key_dtype
+):
+    fmax = torch.finfo(dtype).max
+    tiny = torch.finfo(dtype).tiny
+    vals = torch.tensor([-fmax, -10.5, -tiny, -0.0, 0.0, tiny, 3.25, fmax], dtype=dtype)
+    keys = sampling.monotonic_int_keys(vals)
+    assert keys.dtype == expected_key_dtype
+    assert int(keys[3]) == int(keys[4])
+    strict = torch.cat([keys[:3], keys[4:]])
+    assert bool((strict[1:] > strict[:-1]).all())
 
 
-def test_float32_search_boundaries():
-    maximum = torch.finfo(torch.float32).max
-    thresholds = torch.tensor([-maximum, -10.5, -1.0, 0.0, 3.25, maximum])
-    result = sampling._float32_bsearch(
-        thresholds.shape, lambda x: x > thresholds, thresholds.device
+@pytest.mark.parametrize("key_dtype", [torch.int16, torch.int32])
+def test_kth_largest_key_exact_boundaries(key_dtype):
+    lo = torch.iinfo(key_dtype).min
+    hi = torch.iinfo(key_dtype).max
+    vals = torch.tensor(
+        [lo, lo + 1, -37, -36, -1, 0, 1, 127, 128, 129, hi - 1, hi], dtype=key_dtype
     )
-    torch.testing.assert_close(
-        result, thresholds, rtol=0, atol=torch.finfo(torch.float32).tiny
+    sorted_desc = vals.sort(descending=True).values
+    n = vals.numel()
+    # Query every rank k=1..n plus out-of-range k=0 and k=n+1.
+    keys_batch = vals.unsqueeze(0).expand(n + 2, n)
+    ks = torch.arange(0, n + 2, dtype=torch.int32)
+    expected = torch.cat(
+        [
+            torch.tensor([hi], dtype=key_dtype),
+            sorted_desc,
+            torch.tensor([lo], dtype=key_dtype),
+        ]
+    )
+    result = sampling._kth_largest_key(keys_batch, ks)
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_nucleus_threshold_exact_boundaries(dtype):
+    one = torch.tensor(1.0, dtype=dtype)
+    p_lo = torch.tensor(0.25, dtype=dtype)
+    p_mid = torch.nextafter(p_lo, one)  # low bits 0b01 in bf16 and fp32
+    p_hi = torch.nextafter(p_mid, one)
+    probs = torch.stack(
+        [
+            torch.stack([p_hi, p_mid, p_lo, torch.tensor(0.0, dtype=dtype)]),
+            torch.tensor([0.2, 0.1, 0.05, 0.0], dtype=dtype),
+        ]
+    )
+    p_req = torch.stack([p_hi + p_mid, torch.tensor(0.9, dtype=dtype)])
+    result = sampling._nucleus_threshold(probs, p_req)
+    assert float(result[0].item()) == float(p_mid.item())
+    assert float(result[1].item()) == 0.0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_topk_mask_handles_extremes_and_nonfinite(dtype):
+    fmax = torch.finfo(dtype).max
+    logits = torch.tensor(
+        [
+            [float("-inf"), -fmax, -0.0, 0.0, fmax],
+            [float("nan"), float("inf"), 2.0, -1.0, float("-inf")],
+            # Fewer than k valid entries (e.g. grammar masks) -> theta == min_key.
+            [float("-inf"), float("nan"), 1.5, float("-inf"), float("nan")],
+            [float("-inf"), float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+        ],
+        dtype=dtype,
+    )
+    result = sampling.topk_mask(logits, torch.tensor([[2], [2], [3], [2]]), -999.0)
+    keep = torch.tensor(
+        [
+            [False, False, True, True, True],
+            [False, True, True, False, False],
+            [False, False, True, False, False],
+            [False, False, False, False, False],
+        ]
+    )
+    expected = torch.where(keep, logits, torch.tensor(-999.0, dtype=dtype))
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def _masked(logits: torch.Tensor, keep: list[list[bool]]) -> torch.Tensor:
+    return torch.where(
+        torch.tensor(keep), logits, torch.tensor(-999.0, dtype=logits.dtype)
     )
 
 
+def _ulp_neighbors(center: float, dtype: torch.dtype) -> list[torch.Tensor]:
+    """``[below, value, above]`` around a value with non-zero low mantissa bits."""
+    inf = torch.tensor(float("inf"), dtype=dtype)
+    value = torch.nextafter(torch.tensor(center, dtype=dtype), inf)
+    return [torch.nextafter(value, -inf), value, torch.nextafter(value, inf)]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize("center", [1.25, -1.25])
+def test_topk_mask_separates_adjacent_ulps(dtype, center):
+    logits = torch.stack(
+        [*_ulp_neighbors(center, dtype), torch.tensor(-5.0, dtype=dtype)]
+    ).unsqueeze(0)
+    result = sampling.topk_mask(logits, torch.tensor([[2]]), -999.0)
+    expected = _masked(logits, [[False, True, True, False]])
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def _adjacent_prob_logits(dtype: torch.dtype) -> torch.Tensor:
+    below, value, above = _ulp_neighbors(1.0, dtype)
+    return torch.stack([torch.tensor(1.5, dtype=dtype), above, value, below]).unsqueeze(
+        0
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_topp_mask_separates_adjacent_ulps(dtype):
+    # probs[1] and probs[2] differ only in their lowest bits, so a search that
+    # stops one round early keeps probs[2] as well.
+    logits = _adjacent_prob_logits(dtype)
+    probs = torch.softmax(logits, dim=-1)
+    assert bool(probs[0, 1] > probs[0, 2])
+    p = (probs[0, 0] + probs[0, 1]).reshape(1, 1)
+    result = sampling.topp_mask(logits, p, -999.0)
+    expected = _masked(logits, [[True, True, False, False]])
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_topp_mask_keeps_all_when_mass_below_p(dtype):
+    logits = _adjacent_prob_logits(dtype)
+    result = sampling.topp_mask(logits, torch.tensor([[1.05]]), -999.0)
+    torch.testing.assert_close(result, logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
 @pytest.mark.parametrize("shape", [(5,), (2, 5), (2, 3, 5)])
 @pytest.mark.parametrize("k", [1, 2, 5])
-def test_topk_matches_sorted_cutoff(shape, k):
-    logits = torch.tensor([-4.0, 3.0, 1.0, 3.0, -2.0]).expand(shape)
+def test_topk_matches_sorted_cutoff(dtype, shape, k):
+    logits = torch.tensor([-4.0, 3.0, 1.0, 3.0, -2.0], dtype=dtype).expand(shape)
     cutoff = logits.sort(dim=-1).values[..., -k, None]
-    expected = torch.where(logits >= cutoff, logits, -999.0)
+    expected = torch.where(logits >= cutoff, logits, torch.tensor(-999.0, dtype=dtype))
     result = sampling.topk_mask(logits, torch.full((*shape[:-1], 1), k), -999.0)
-    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
 @pytest.mark.parametrize(
     "p, keep",
     [
@@ -61,11 +181,21 @@ def test_topk_matches_sorted_cutoff(shape, k):
         (1.0, [True, True, True, True, True]),
     ],
 )
-def test_topp_includes_cutoff_ties(p, keep):
-    logits = torch.log(torch.tensor([0.5, 0.2, 0.2, 0.08, 0.02]))
-    expected = torch.where(torch.tensor(keep), logits, -999.0)
+def test_topp_includes_cutoff_ties(dtype, p, keep):
+    logits = torch.log(torch.tensor([0.5, 0.2, 0.2, 0.08, 0.02])).to(dtype)
+    expected = torch.where(
+        torch.tensor(keep), logits, torch.tensor(-999.0, dtype=dtype)
+    )
     result = sampling.topp_mask(logits, torch.tensor([p]), -999.0)
-    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_topp_peaked_one_hot_keeps_only_argmax(dtype):
+    logits = torch.tensor([[100.0, -100.0, -100.0, -100.0]], dtype=dtype)
+    result = sampling.topp_mask(logits, torch.tensor([[0.95]]), -999.0)
+    expected = torch.tensor([[100.0, -999.0, -999.0, -999.0]], dtype=dtype)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_apply_top_k_top_p_per_request():
