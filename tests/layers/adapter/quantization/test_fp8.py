@@ -1017,6 +1017,32 @@ class TestFp8MoEScaleReshape:
                     )
 
 
+def test_reshaped_tensors_leave_the_checkpoint_buffers():
+    """The transposed weight and the squeezed per-channel scale get buffers
+    of their own instead of being copied into the checkpoint's."""
+    out_dim, in_dim = 64, 128
+
+    layer = torch.nn.Module()
+    layer.logical_widths = None
+    layer.weight = torch.nn.Parameter(
+        torch.ones(out_dim, in_dim, dtype=torch.bfloat16).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.ones(out_dim, 1, dtype=torch.float32), requires_grad=False
+    )
+    loaded = [layer.weight.untyped_storage(), layer.weight_scale.untyped_storage()]
+
+    method = VllmFp8LinearMethodTPU(FakeQuant(weight_block_size=None))
+    method.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (in_dim, out_dim)
+    assert layer.weight_scale.shape == (out_dim,)
+    runtime = [layer.weight.untyped_storage(), layer.weight_scale.untyped_storage()]
+    for new, old in zip(runtime, loaded):
+        assert new.data_ptr() != old.data_ptr()
+
+
 @pytest.mark.tpu_test
 class TestFp8LinearRuntimeQuant:
     """Tests for ullm-style runtime FP8 dense linear weights."""
