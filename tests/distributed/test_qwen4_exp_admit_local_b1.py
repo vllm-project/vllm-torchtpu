@@ -635,6 +635,40 @@ def test_steps_without_a_forward_carry_the_digests(h):
     assert h.sched._admit_checker.complete > 0
 
 
+def test_device_check_plants_fire_and_drain(monkeypatch):
+    """QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT as the device job sets it: a native
+    failure on one rank, a leader staging failure and an uncertain outcome whose
+    follower ignores its landing; each count is above zero and the ranks drain."""
+    monkeypatch.setenv(
+        "QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT",
+        "native_fail=3:3,stage_fail=4,uncertain=3:5",
+    )
+    h = Harness(monkeypatch)
+    # The staging double goes under the Qwen worker's plant (on the base class).
+    for w in h.workers:
+        w.__dict__.pop("_stage_stage3_submit_task", None)
+    monkeypatch.setattr(
+        T.TPURaidenConnectorWorker,
+        "_stage_stage3_submit_task",
+        lambda self, pending, synchronous: h._stage(self, pending),
+    )
+    for i in range(12):
+        h.start(f"l{i}", uuid=1 + i, tokens=32)
+        h.step()
+        h.step(forward=False)
+    for _ in range(int(TIMEOUT_S / STEP_S) + 20):
+        h.step(forward=False)
+    h.drain()
+    counts = [w._admit_counts for w in h.workers]
+    assert counts[3]["native_fail"] > 0
+    assert counts[0]["stage_fail"] > 0 and counts[0]["uncertain"] > 0
+    assert counts[5]["ignored"] > 0
+    lines = [admit_local.state_line(w, "end") for w in h.workers]
+    assert all(
+        " reserved_loads=0 to_drop=0 pending_repacks=0 submitted=0 " in x for x in lines
+    )
+
+
 # --- the detector -------------------------------------------------------------
 
 

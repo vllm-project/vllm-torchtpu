@@ -5,6 +5,7 @@ Native admission binds the loaded model identity and measured page layout.
 This connector does not borrow another model's native pool admission.
 """
 
+import dataclasses
 import json
 import math
 import time
@@ -120,6 +121,44 @@ def landx_refusals(sync_repack: bool, shared_compressed: bool) -> list[str]:
 _REQUEST_LEVEL_LOAD_FAILURES = "failed_recving" in getattr(
     KVConnectorOutput, "__dataclass_fields__", {}
 )
+
+
+# q38 r3 ADMIT-LOCAL: a state line every this many submit passes with candidates.
+_ADMIT_STATE_EVERY = 500
+
+
+class _PlantedPoll:
+    """The Raiden manager seen through QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT's
+    native-terminal plants (the ADMIT-LOCAL device check only)."""
+
+    def __init__(self, worker, engine) -> None:
+        self.worker, self.engine = worker, engine
+
+    def __getattr__(self, name):
+        return getattr(self.engine, name)
+
+    def poll_stats(self):
+        sending, done, failed = self.engine.poll_stats()
+        w = self.worker
+        plants, c = w._admit_plants, w._admit_counts
+        rank = int(w.tp_rank)
+        done, failed = list(done), list(failed)
+        native = plants.get("native_fail")
+        if native and rank == native[0]:
+            for src in list(done):
+                c["landings"] += 1
+                if c["landings"] % native[1] == 0:
+                    done.remove(src)
+                    failed.append(src)
+                    c["native_fail"] += 1
+        uncertain = plants.get("uncertain")
+        if uncertain and len(uncertain) > 1 and rank == uncertain[1]:
+            for src in list(done):
+                dest = w._stage3_destination_request_id(src)
+                if dest in w._stage3_pending_controller_failures:
+                    done.remove(src)
+                    c["ignored"] += 1
+        return sending, done, failed
 
 
 class Qwen4ExpRaidenConnector(TPURaidenConnector):
@@ -329,7 +368,14 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         digests = getattr(connector_output, "kv_connector_worker_meta", None)
         if checker is not None and isinstance(digests, admit_local.AdmitDigests):
             try:
+                before = checker.complete
                 checker.add(digests.digests)
+                if checker.complete // 2000 != before // 2000:
+                    logger.info(
+                        "q38 ADMIT-LOCAL detector passes_complete=%d pending_passes=%d "
+                        "loads_waiting=%d",
+                        checker.complete, len(checker.pending), len(self._loads()),
+                    )
             except admit_local.DigestMismatch as exc:
                 # A difference is a code defect and loads may already be on
                 # differing page lists: stop the engine.
@@ -706,6 +752,11 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         self.last_failed_recving = set(recving) & (
             failed_before | self._failed_recving
         )
+        if self._stage3_local_admission():
+            now = admit_local.drained(self)
+            if now and not self._admit_was_drained:
+                logger.info("%s", admit_local.state_line(self, "drained"))
+            self._admit_was_drained = now
         if self.last_failed_recving:
             logger.warning(
                 "Qwen4ExpRaidenWorker rank%d --> KV loads failed for %s; "
@@ -726,7 +777,38 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             # poll. On a sharded consumer the Raiden poll is rank-local (the
             # outcome drain and its broadcast run in get_finished before it).
             return
+        if self.__dict__.get("_admit_plants"):
+            # q38 r3 ADMIT-LOCAL device check: planted native terminals.
+            engine = _PlantedPoll(self, engine)
         super()._poll_finished(engine)
+
+    def _stage_stage3_submit_task(self, pending, synchronous):
+        plant = self.__dict__.get("_admit_plants", {}).get("stage_fail")
+        if plant:
+            c = self._admit_counts
+            c["stages"] += 1
+            if c["stages"] % plant[0] == 0:
+                # q38 r3 ADMIT-LOCAL device check: a leader staging failure.
+                c["stage_fail"] += 1
+                self._record_stage3_load_failure(
+                    pending.destination_req_id, pending.local_blocks
+                )
+                return None
+        return super()._stage_stage3_submit_task(pending, synchronous)
+
+    def _execute_stage3_submit(self, task):
+        outcome = super()._execute_stage3_submit(task)
+        plant = self.__dict__.get("_admit_plants", {}).get("uncertain")
+        if plant and outcome.error is None:
+            c = self._admit_counts
+            c["accepted"] += 1
+            if c["accepted"] % plant[0] == 0:
+                # q38 r3 ADMIT-LOCAL device check: the RPC armed the receivers,
+                # then reports an uncertain outcome.
+                c["uncertain"] += 1
+                planted = RuntimeError("q38 ADMIT-LOCAL planted uncertain outcome")
+                outcome = dataclasses.replace(outcome, error=planted)
+        return outcome
 
     def register_runner(self, runner) -> None:
         from .inputs import Qwen4ExpAdapter
@@ -1005,10 +1087,18 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         self._admit_to_drop: dict[str, int] = {}
         self._admit_pass = 0
         self._admit_digests: dict[int, int] = {}
+        self._admit_was_drained = True
+        self._admit_counts = dict.fromkeys(
+            ("drops", "native_fail", "stage_fail", "uncertain", "ignored", "landings",
+             "stages", "accepted"), 0,
+        )
+        self._admit_plants = admit_local.plants()
         logger.info(
             "q38 ADMIT-LOCAL engaged=1 rank=%d: release in named steps, no admission "
-            "or staged-check collective, outcome broadcast kept, per-pass digest",
+            "or staged-check collective, outcome broadcast kept, per-pass digest; "
+            "plants=%s",
             int(self.tp_rank),
+            self._admit_plants or "-",
         )
 
     def _stage3_local_admission(self) -> bool:
@@ -1019,6 +1109,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         self._admit_digests[self._admit_pass] = admit_local.state_digest(
             self._staging, self._stage3_destination_waits
         )
+        if self._admit_pass % _ADMIT_STATE_EVERY == 0:
+            logger.info("%s", admit_local.state_line(self, "passes"))
 
     def take_admit_digests(self) -> dict[int, dict[int, int]]:
         """This rank's pass digests since the last call, ``{pass: {rank: digest}}``."""
@@ -1033,6 +1125,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         """A failed terminal at this rank's own time: the pages stay reserved
         until the engine names the load (idempotent; the uuid is kept because
         abort cleanup drops the load's metadata first)."""
+        if destination_req_id not in self._admit_to_drop:
+            self._admit_counts["drops"] += 1
         self._admit_to_drop[destination_req_id] = int(uuid)
 
     def _stage3_reserve_destination(self, destination_req_id, req_meta, tp_group) -> bool:

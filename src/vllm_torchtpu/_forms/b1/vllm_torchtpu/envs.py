@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES: int = 0
     QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK: int = 0
     QWEN4_EXP_PD_LOCAL_ADMISSION: bool = False
+    QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT: str = ""
     QWEN4_EXP_PD_FAST_ADMIT: bool = False
     VLLM_TPU_PD_GATHER_BULK: bool = False
     VLLM_TPU_PD_STAGING_FOLD: bool = False
@@ -2002,6 +2003,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the engine compares a per-pass digest of every rank's admission state.
     # The outcome broadcast stays. Host-only.
     "QWEN4_EXP_PD_LOCAL_ADMISSION": env_bool("QWEN4_EXP_PD_LOCAL_ADMISSION"),
+    # Fault plants for the ADMIT-LOCAL device check, comma-separated (empty in
+    # serving): native_fail=<rank>:<every> turns every Nth native landing on that
+    # rank into a failure; stage_fail=<every> fails every Nth leader staging;
+    # uncertain=<every>:<rank> reports every Nth accepted RPC as uncertain and
+    # makes that follower ignore its landing, so its own deadline fails it.
+    "QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT": env_str(
+        "QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT", ""
+    ),
     # A staged Qwen4Exp decode's admission and landing host work, faster with
     # identical results (models/vllm/qwen4_exp/pd_staging.py): staging page
     # counts computed once per (tokens, prefix) and per cache kind, reserve

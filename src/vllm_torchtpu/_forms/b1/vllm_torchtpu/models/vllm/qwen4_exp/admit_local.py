@@ -164,3 +164,44 @@ class DigestChecker:
 def world_size(vllm_config) -> int:
     parallel = vllm_config.parallel_config
     return int(parallel.tensor_parallel_size or 1)
+
+
+def plants() -> dict[str, tuple[int, ...]]:
+    """QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT parsed: name -> integers."""
+    out = {}
+    for item in str(envs.QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT).split(","):
+        name, _, value = item.partition("=")
+        if name.strip():
+            out[name.strip()] = tuple(int(v) for v in value.split(":") if v.strip())
+    return out
+
+
+def drained(worker) -> bool:
+    """No load holds admission state on this rank."""
+    staging = worker._staging
+    return not (
+        staging.reservations
+        or worker._admit_to_drop
+        or worker._pending_repacks
+        or worker._stage3_submitted_loads
+        or worker._stage3_destination_waits
+        or worker._stage3_tp_submits
+    )
+
+
+def state_line(worker, why: str) -> str:
+    staging = worker._staging
+    c = worker._admit_counts
+    return (
+        f"q38 ADMIT-LOCAL state rank={int(worker.tp_rank)} why={why} "
+        f"passes={worker._admit_pass} pages={int(staging.free.numel())} "
+        f"free={int(staging.free.sum())} quarantined={staging.quarantined_pages()} "
+        f"reserved_loads={len(staging.reservations)} "
+        f"to_drop={len(worker._admit_to_drop)} "
+        f"pending_repacks={len(worker._pending_repacks)} "
+        f"submitted={len(worker._stage3_submitted_loads)} "
+        f"parked={len(worker._stage3_destination_waits)} "
+        f"tp_submits={len(worker._stage3_tp_submits)} drops={c['drops']} "
+        f"plant_native_fail={c['native_fail']} plant_stage_fail={c['stage_fail']} "
+        f"plant_uncertain={c['uncertain']} plant_uncertain_ignored={c['ignored']}"
+    )

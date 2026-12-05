@@ -318,6 +318,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK",
     # Admission without the submit pass's collectives (q38 r3 ADMIT-LOCAL): host only.
     "QWEN4_EXP_PD_LOCAL_ADMISSION",
+    "QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT",
     # Host-side staged admission and repack indices (same pages and rows);
     # its one-upload repack programs are keyed by their own graphs.
     "QWEN4_EXP_PD_FAST_ADMIT",
