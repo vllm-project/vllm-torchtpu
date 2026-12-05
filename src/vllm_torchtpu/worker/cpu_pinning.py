@@ -773,3 +773,176 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
             node,
             migrate_to_node(node),
         )
+
+
+def pin_exact(cpus: set[int], passes: int = 3) -> int:
+    """Pin every thread of this process to ``cpus`` and verify the read-back.
+
+    Threads created while walking are caught on the next pass. Any refused
+    ``sched_setaffinity`` or read-back mismatch after the final pass raises
+    ``SlicePinError``.
+    """
+    want = set(cpus)
+    bad: list[tuple[int, list[int]]] = []
+    for _ in range(passes):
+        for task in os.listdir("/proc/self/task"):
+            tid = int(task)
+            try:
+                if os.sched_getaffinity(tid) != want:
+                    os.sched_setaffinity(tid, want)
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                raise SlicePinError(f"sched_setaffinity({tid}) failed: {exc}") from exc
+        bad, seen = [], 0
+        for task in os.listdir("/proc/self/task"):
+            try:
+                got = os.sched_getaffinity(int(task))
+            except ProcessLookupError:
+                continue
+            seen += 1
+            if got != want:
+                bad.append((int(task), sorted(got)[:8]))
+        if not bad:
+            return seen
+    raise SlicePinError(
+        f"{len(bad)} threads read back a mask other than the plan, e.g. {bad[:3]}"
+    )
+
+
+def engine_target() -> set[int] | None:
+    """The reserved CPU set for ``VLLM_TPU_CPU_PIN_ENGINE``, or None when off."""
+    from vllm_torchtpu import envs
+
+    value = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
+    if value in ("", "off"):
+        return None
+    if envs.VLLM_TPU_CPU_PIN != "slice":
+        raise SlicePinError(
+            f"VLLM_TPU_CPU_PIN_ENGINE={value!r} needs VLLM_TPU_CPU_PIN=slice "
+            f"(got {envs.VLLM_TPU_CPU_PIN!r})"
+        )
+    if value == "reserved":
+        want: int | None = None
+    elif value.startswith("reserved:") and value[len("reserved:") :].isdigit():
+        want = int(value[len("reserved:") :])
+    else:
+        raise SlicePinError(
+            f"VLLM_TPU_CPU_PIN_ENGINE={value!r}: expected off, reserved or "
+            "reserved:<node>"
+        )
+    nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
+    if want is not None and want not in nodes:
+        raise SlicePinError(
+            f"VLLM_TPU_CPU_PIN_ENGINE: node {want} has no TPU devices ({nodes})"
+        )
+    targets = nodes if want is None else [want]
+    if not targets:
+        raise SlicePinError("VLLM_TPU_CPU_PIN_ENGINE: no TPU devices on this host")
+    reserve = envs.VLLM_TPU_CPU_PIN_RESERVE
+    cpus: set[int] = set()
+    for node in targets:
+        slots = max(1, len(node_peers(node)))
+        free = reserved_cpus(node, slots, reserve)
+        if not free:
+            raise SlicePinError(
+                f"VLLM_TPU_CPU_PIN_ENGINE: node {node} has no reserved cores"
+            )
+        if not free <= node_cpus(node):
+            raise SlicePinError(
+                f"VLLM_TPU_CPU_PIN_ENGINE: reserved {sorted(free)} not on node {node}"
+            )
+        cpus |= free
+    return cpus
+
+
+_ENGINE_PINNED = threading.Lock()
+_ENGINE_DONE: dict[str, int] = {}
+_ENGINE_PATCH_FLAG = "_q38_cpu_pin_engine"
+_API_PATCH_FLAG = "_q38_cpu_pin_api"
+
+
+def pin_engine_process(role: str, cpus: set[int]) -> None:
+    """Pin every thread of this process to ``cpus`` once per ``role``."""
+    with _ENGINE_PINNED:
+        if role in _ENGINE_DONE:
+            return
+        allowed = os.sched_getaffinity(0)
+        if not cpus <= allowed:
+            raise SlicePinError(
+                f"{role} target {sorted(cpus)} is not inside the allowed CPUs"
+            )
+        n = pin_exact(cpus)
+        _ENGINE_DONE[role] = os.getpid()
+    logger.info(
+        "CPU pin engine: role=%s pid=%d cpus %s (%d threads read back)",
+        role,
+        os.getpid(),
+        sorted(cpus),
+        n,
+    )
+
+
+def patch_engine_core_cpu_pin() -> None:
+    """engine_core stage: pin EngineCore once its executor and workers are up."""
+    target = engine_target()
+    if target is None:
+        return
+    if not target <= os.sched_getaffinity(0):
+        raise SlicePinError(
+            f"engine_core target {sorted(target)} is not inside the allowed CPUs"
+        )
+    from vllm.v1.engine.core import EngineCore
+
+    if getattr(EngineCore, _ENGINE_PATCH_FLAG, False):
+        return
+    orig_init = EngineCore.__init__
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        pin_engine_process("engine_core", target)
+
+    EngineCore.__init__ = __init__  # type: ignore[method-assign]
+    setattr(EngineCore, _ENGINE_PATCH_FLAG, True)
+    logger.info(
+        "VLLM_TPU_CPU_PIN_ENGINE: patched EngineCore.__init__ (target %s)",
+        sorted(target),
+    )
+
+
+def patch_api_server_cpu_pin() -> None:
+    """Pin each API-server process on its first chat or completion request."""
+    target = engine_target()
+    if target is None:
+        return
+    if not target <= os.sched_getaffinity(0):
+        raise SlicePinError(
+            f"api_server target {sorted(target)} is not inside the allowed CPUs"
+        )
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+
+    for cls, name in (
+        (OpenAIServingChat, "create_chat_completion"),
+        (OpenAIServingCompletion, "create_completion"),
+    ):
+        orig = getattr(cls, name)
+        if getattr(orig, _API_PATCH_FLAG, False):
+            continue
+
+        def _make(orig_fn: Any = orig) -> Any:
+            async def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if "api_server" not in _ENGINE_DONE:
+                    pin_engine_process("api_server", target)
+                return await orig_fn(self, *args, **kwargs)
+
+            setattr(wrapped, _API_PATCH_FLAG, True)
+            wrapped.__dict__["__wrapped__"] = orig_fn
+            return wrapped
+
+        setattr(cls, name, _make())
+    logger.info(
+        "VLLM_TPU_CPU_PIN_ENGINE: patched OpenAIServingChat.create_chat_completion "
+        "and OpenAIServingCompletion.create_completion (target %s)",
+        sorted(target),
+    )
