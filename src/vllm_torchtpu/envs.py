@@ -56,6 +56,8 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
+    VLLM_TPU_MOE_REQUANT_MTP: bool = False
+    MOE_REQUANTIZE_INT4_CLIP_SEARCH: bool = False
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_SKIP_MAMBA_SCHEDULER_BLOCKS: bool = True
@@ -633,6 +635,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
+    # When False (default), MTP draft-head MoE layers (`mtp.*`) stay in FP8
+    # even when `MOE_REQUANTIZE_WEIGHT_DTYPE` requantizes main routed experts
+    # to 4-bit, preserving draft acceptance length.
+    "VLLM_TPU_MOE_REQUANT_MTP": env_bool("VLLM_TPU_MOE_REQUANT_MTP"),
+    # When True, runs a chunked weight-only MSE clip-ratio search per
+    # (expert, output_row, input_block) during INT4 MoE requantization.
+    "MOE_REQUANTIZE_INT4_CLIP_SEARCH": env_bool("MOE_REQUANTIZE_INT4_CLIP_SEARCH"),
     # Float32 bytes one load-time MoE requantization chunk materializes on
     # the device. The quantized chunk, its scales and the formatting
     # temporaries come on top. A chunk always holds at least one expert.
