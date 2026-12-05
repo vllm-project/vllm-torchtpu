@@ -26,6 +26,7 @@ counted exactly once on both upload paths.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -37,6 +38,89 @@ from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.layers.core import attention_metadata as am
 from vllm_torchtpu.runner import l6_fskip
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
+
+_QM = "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata"
+_QENVS = "vllm_torchtpu.models.qwen4_exp.experimental.envs"
+# Class attributes the BT-INC dirty-row patch
+# (attention_metadata._install_block_table_dirty_tracking) and the qwen4_exp
+# _install_block_table_version patch replace or add.
+_BT_ATTRS = (
+    "append_row",
+    "add_row",
+    "clear_row",
+    "move_row",
+    "swap_row",
+    "clear",
+    "_q38_dirty_patch",
+    "_tpu_version_patch",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_process_state():
+    """Undo every process-wide change these tests make, so none leaks into the
+    test files that run after this one in the same pytest process:
+
+    - the BlockTable class patches (dirty-row tracking, installed by
+      `_pack_and_upload_inc`; the qwen4_exp per-table version bump) on the
+      vendored and the upstream class;
+    - envs module attributes: `monkeypatch.setattr(envs_module, name, ...)` on
+      a module with a lazy `__getattr__` records the computed value as the old
+      one, and its undo then sets a real module attribute that shadows the
+      environment for the rest of the process;
+    - module state mutated in place (`am._STAGE_INC_STATS`, the qwen4_exp
+      `_BLOCK_TABLE_VERSION` counter).
+
+    Autouse and independent of `monkeypatch`, so it is set up before and torn
+    down after monkeypatch's own undo.
+    """
+    classes: list[Any] = [BlockTable]
+    try:
+        from vllm.v1.worker.block_table import BlockTable as UpstreamBlockTable
+
+        classes.append(UpstreamBlockTable)
+    except ImportError:
+        pass
+    saved_cls = [
+        (cls, {n: cls.__dict__[n] for n in _BT_ATTRS if n in cls.__dict__})
+        for cls in classes
+    ]
+
+    def env_snapshot(mod: Any) -> dict[str, Any]:
+        if mod is None:
+            return {}
+        return {n: vars(mod)[n] for n in mod.environment_variables if n in vars(mod)}
+
+    saved_env = {
+        envs.__name__: env_snapshot(envs),
+        _QENVS: env_snapshot(sys.modules.get(_QENVS)),
+    }
+    stats = dict(am._STAGE_INC_STATS)
+    qm = sys.modules.get(_QM)
+    version = list(qm._BLOCK_TABLE_VERSION) if qm is not None else [0]
+
+    yield
+
+    for cls, saved in saved_cls:
+        for n in _BT_ATTRS:
+            if n in saved:
+                setattr(cls, n, saved[n])
+            elif n in cls.__dict__:
+                delattr(cls, n)
+    for name, saved in saved_env.items():
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        for n in mod.environment_variables:
+            if n in saved:
+                setattr(mod, n, saved[n])
+            elif n in vars(mod):
+                delattr(mod, n)
+    am._STAGE_INC_STATS.clear()
+    am._STAGE_INC_STATS.update(stats)
+    qm = sys.modules.get(_QM)
+    if qm is not None:
+        qm._BLOCK_TABLE_VERSION[:] = version
 
 
 def test_flag_default_off_and_compile_ignored(monkeypatch):
