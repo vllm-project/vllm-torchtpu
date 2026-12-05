@@ -126,7 +126,21 @@ def _layer_batched_tables(
     ids = ring_page_ids([tab[0] for tab in tables], n_req)[:, :nreq]
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    if hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM"):
+        raw = hxsmall.read_ring_and_tags_padded(
+            pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2
+        )
+        n_ids = len(tables) * nreq
+        hxsmall.engage(
+            "VLLM_TPU_HXS_GLUE_TRIM",
+            f"whole-step inputs: one ring read of {n_ids} ids ({len(tables)} layers "
+            f"x {nreq} requests, padded to {hxsmall.ring_tag_batch_pad(n_ids)}) "
+            "+ one rope gather",
+        )
+    else:
+        raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
     ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
     ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
     return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
@@ -192,7 +206,10 @@ def qsa_step_inputs(
             mtab = mtab.reshape(-1, mtab.shape[-1])
             cktab = cktab.reshape(-1, cktab.shape[-1])
     else:
-        mtab, cktab, rings, raws = [], [], [], []
+        from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+        hxs = hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM")
+        mtab, cktab, rings, raws, hxs_ids = [], [], [], [], []
         for (ring_ids, main, comp), (_, cslot) in zip(tables, slots, strict=True):
             main = _fit(main.reshape(n_req, -1).astype(jnp.int32), nreq)
             comp = _fit(comp.reshape(n_req, -1).astype(jnp.int32), nreq)
@@ -214,6 +231,9 @@ def qsa_step_inputs(
                 nreq, cols * lp
             )
             cktab.append(pages[:, :n_ck].astype(jnp.int32))
+            if hxs:
+                hxs_ids.append(ids)
+                continue
             raws.append(
                 read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
             )
@@ -222,8 +242,28 @@ def qsa_step_inputs(
                 jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16)
             )
         stack = jnp.stack if layer_major_tables else jnp.concatenate
-        mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
-        ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
+        mtab, cktab = stack(mtab), stack(cktab)
+        if hxs:
+            n_lay = len(hxs_ids)
+            ring_raw = hxsmall.read_ring_and_tags_padded(
+                pool, jnp.concatenate(hxs_ids), RING_ROWS * IDX_DIM, RING_ROWS * 2
+            )
+            ring_all = ring_raw[0].reshape(n_lay, nreq, RING_ROWS, IDX_DIM)
+            rings = [
+                jnp.where((ctx > 0)[:, None, None], ring_all[o], 0).astype(jnp.bfloat16)
+                for o in range(n_lay)
+            ]
+            ring = jnp.concatenate(rings)
+            hxsmall.engage(
+                "VLLM_TPU_HXS_GLUE_TRIM",
+                f"whole-step inputs: one ring read of {n_lay * nreq} ids "
+                f"({n_lay} layers x {nreq} requests, "
+                f"padded to {hxsmall.ring_tag_batch_pad(n_lay * nreq)}) "
+                "+ one rope gather",
+            )
+        else:
+            ring = jnp.concatenate(rings)
+            ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
 
     if manager_pages:
         cktab = manager_page_table(

@@ -817,10 +817,12 @@ def batched_writes_all(
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = jnp.concatenate([t[0] for t in tables])
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    hxs = hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM")
     if ring_tags is None:
-        ring, tags = read_ring_and_tags(
-            pool, ids, ring_rows * raw.shape[-1], ring_rows * 2
-        )
+        read_fn = hxsmall.read_ring_and_tags_padded if hxs else read_ring_and_tags
+        ring, tags = read_fn(pool, ids, ring_rows * raw.shape[-1], ring_rows * 2)
     else:
         ring, tags = ring_tags
     ring = ring.reshape(L, nreq, ring_rows, -1)
@@ -859,9 +861,14 @@ def batched_writes_all(
     )
     pool = write_all_call(pool, mp, cp)
     ids = jnp.where(jnp.tile(active, L), ids, 0)
-    return write_ring_and_tags(
-        pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids
-    )
+    if hxs:
+        hxsmall.engage(
+            "VLLM_TPU_HXS_GLUE_TRIM",
+            f"QSA writer: ring read / write of {L * nreq} ids padded to "
+            f"{hxsmall.ring_tag_batch_pad(L * nreq)}",
+        )
+    write_fn = hxsmall.write_ring_and_tags_padded if hxs else write_ring_and_tags
+    return write_fn(pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
 
 
 def _writes_from_kernel_values(
@@ -914,8 +921,12 @@ def _writes_from_kernel_values(
     width = rows[0][2].shape[-1]
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ids = jnp.concatenate([t[0] for t in tables])
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    hxs = hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM")
     if ring_tags is None:
-        ring, tags = read_ring_and_tags(pool, ids, ring_rows * width, ring_rows * 2)
+        read_fn = hxsmall.read_ring_and_tags_padded if hxs else read_ring_and_tags
+        ring, tags = read_fn(pool, ids, ring_rows * width, ring_rows * 2)
     else:
         ring, tags = ring_tags
     ring = ring.reshape(L, nreq, ring_rows, -1)
@@ -948,9 +959,14 @@ def _writes_from_kernel_values(
     )
     pool = write_all_call(pool, mp, cp)
     ids = jnp.where(jnp.tile(active, L), ids, 0)
-    return write_ring_and_tags(
-        pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids
-    )
+    if hxs:
+        hxsmall.engage(
+            "VLLM_TPU_HXS_GLUE_TRIM",
+            f"QSA writer: ring read / write of {L * nreq} ids padded to "
+            f"{hxsmall.ring_tag_batch_pad(L * nreq)}",
+        )
+    write_fn = hxsmall.write_ring_and_tags_padded if hxs else write_ring_and_tags
+    return write_fn(pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
 
 
 __all__ = [
