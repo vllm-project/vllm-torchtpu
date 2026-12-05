@@ -36,6 +36,13 @@ class UnsupportedChipError(errors.MegakernelConfigError, ValueError):
 
 # Served v7x launch recipes reserve 8% HBM for non-KV runtime allocations.
 HBM_UTILIZATION_CAP: float = 0.92
+# Nominal PCIe Gen5 x16 unidirectional host-to-device bandwidth (16 * 4 GB/s).
+DEFAULT_PCIE_H2D_BW_BYTES_PER_S: float = 64.0e9
+# Documented PCIe Gen5 x16 unidirectional bandwidth uncertainty bracket [32, 64] GB/s.
+DEFAULT_PCIE_H2D_BW_BRACKET: tuple[float, float] = (32.0e9, 64.0e9)
+# TPU v7x (2x2x1) and TPU v6e (2x2) single-host trays each host 4 physical chips
+# (matching TPU7X_TOPOLOGIES and TPU6E_TOPOLOGIES).
+CHIPS_PER_HOST: int = 4
 DEFAULT_COLLECTIVE_LATENCY_US_BRACKET: tuple[float, float] = (1.0, 5.0)
 CALIBRATION_DIR = Path(__file__).resolve().parent / "data" / "calibration"
 PRESETS_DIR = Path(__file__).resolve().parent / "data" / "presets"
@@ -124,6 +131,14 @@ SHARED_DEFAULT_CHIP_SOURCES: Mapping[str, str] = {
     ),
     "dcn_bw_gbps": "ASSUMED: 100 Gbps/chip nominal host DCN egress prior",
     "dcn_bw_gbps_bracket": "ASSUMED: [50.0, 200.0] Gbps/chip host DCN prior",
+    "pcie_h2d_bw_bytes_per_s": (
+        "ASSUMED: PCIe Gen5 x16 unidirectional host-to-device bandwidth "
+        "64 GB/s (bracket 32-64 GB/s)"
+    ),
+    "pcie_h2d_bw_bracket": (
+        "ASSUMED: PCIe Gen5 x16 unidirectional host-to-device bracket [32.0, 64.0] "
+        "GB/s (derated by eta_hbm transfer-efficiency bracket until trace-calibrated)"
+    ),
 }
 SCALING_BOOK_VECTOR_URL = (
     "ASSUMED: pre-v7x baseline from How To Scale Your Model, TPU chapter "
@@ -213,7 +228,7 @@ CORE_MODULE_FAMILIES: frozenset[str] = frozenset({"gqa", "gdn", "moe"})
 # Weight dtypes the megakernel/core kernels read.
 CORE_SUPPORTED_DTYPES: frozenset[str] = frozenset({"fp8", "bf16"})
 # Entries of `ModelProfile.layer_families` that describe stack structure.
-STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe"})
+STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe", "fusion_break"})
 
 # Sparse attention variants:
 # - qsa: Query-Selected Sparse Attention
@@ -223,6 +238,7 @@ SparseAttnKind = Literal["qsa", "csa", "msa"]
 SparseCacheReplication = Literal["kv_head_group", "per_rank", "tp_sharded"]
 # Hyper-connection variants: lowrank or Manifold-Constrained Hyper-Connections (mhc).
 HyperConnectionKind = Literal["lowrank", "mhc"]
+HostTableShardAxis = Literal["tp", "dp_local", "tp_dp_local"]
 DcpSpan = Literal["kv_heads", "tp_group"]
 # Execution modes: full decoder pass (`full`) or Chunked Encoder-Decoder (`ced`).
 ExecutionMode = Literal["full", "ced"]
@@ -309,6 +325,7 @@ GDN_STREAMED_HEADS_CAP = 8
 DENSE_FFN_TILE_CAP = 1024
 BF16_BYTES = 2
 FP32_BYTES = 4
+INT32_BYTES = 4
 LSE_SCALARS_PER_HEAD = 1
 SUBCHANNEL_BLOCK_K_THRESHOLD = 512
 SUBCHANNEL_VPU_OPS_PER_BLOCK = 2.0
@@ -524,3 +541,5 @@ SINKHORN_VECTOR_OPS_PER_ENTRY_ITERATION: int = 6
 # Pre-layer and post-layer dynamic scalar projection terms per stream alongside the
 # M*M stream mixer (models/vllm/deepseek_v4/model.py: mix_hc = (2 + M) * M).
 MHC_DYNAMIC_PROJ_TERMS: int = 2
+# INT8 quantization block size per 1-byte scale in Engram host tables (+1/32 B/elem).
+ENGRAM_SCALE_BLOCK_SIZE: int = 32

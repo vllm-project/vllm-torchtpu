@@ -4127,7 +4127,9 @@ def _assert_tp_pp_mixed_kv_owners_pcp_ring(
             mixed_owners_no_kv_profile, tp_pp_pcp_workload, chip_spec
         )
     )
-    stage_plan = roofline.build_stage_plan(mixed_owners_profile, tp_pp_pcp_workload)
+    stage_plan = roofline.build_stage_plan(
+        mixed_owners_profile, tp_pp_pcp_workload, chip_spec
+    )
     local_layers = stage_plan.slowest_stage.num_layers
     local_kv_group_heads = math.ceil(tp_pp_kv_heads / tensor_parallel)
     stage0_owner_bytes_per_tok = per_rank_elems * 1.0 / per_rank_record_tokens

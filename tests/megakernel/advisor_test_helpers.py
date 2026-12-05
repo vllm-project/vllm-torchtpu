@@ -40,7 +40,7 @@ ROUND_HALF_UNIT_US = 0.5 * 10.0 ** (-verdict.ROUND_US_DECIMALS)
 ROUND_HALF_UNIT_WEIGHT_GB = 0.00005
 # 3-decimal rounding of `ScopeEstimate.act_hbm_mb`.
 ROUND_HALF_UNIT_ACT_MB = 0.0005
-# 2-decimal rounding of `DisaggHandoffSpec.kv_wire_mb`.
+# 2-decimal rounding of `DisaggHandoffSpec.{kv,state}_wire_mb`.
 ROUND_HALF_UNIT_HANDOFF_MB = 0.005
 
 
@@ -65,6 +65,7 @@ def minimal_valid_core_layout(
         dcp=1,
         pcp=1,
         execution=layout.execution,
+        host_table_hbm_overrides=layout.host_table_hbm_overrides,
     )
 
 
@@ -83,6 +84,7 @@ class PresetWorkloadOverrides(TypedDict, total=False):
     pcp: int | None
     layer_groups: tuple[int, ...] | None
     execution: constants.ExecutionMode | None
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None
 
 
 def build_preset_workload(
@@ -112,6 +114,7 @@ def build_preset_workload(
     pcp = overrides.get("pcp")
     layer_groups = overrides.get("layer_groups")
     execution = overrides.get("execution")
+    host_table_hbm_overrides = overrides.get("host_table_hbm_overrides")
     if batch is not None and per_replica_batch is not None:
         msg = "Pass at most one of batch and per_replica_batch"
         raise ValueError(msg)
@@ -160,6 +163,11 @@ def build_preset_workload(
         pcp=base.pcp if pcp is None else pcp,
         layer_groups=base.layer_groups if layer_groups is None else layer_groups,
         execution=base.execution if execution is None else execution,
+        host_table_hbm_overrides=(
+            base.host_table_hbm_overrides
+            if host_table_hbm_overrides is None
+            else host_table_hbm_overrides
+        ),
     )
 
 
@@ -238,6 +246,9 @@ class ProfileOverrides(TypedDict, total=False):
     num_linear_layers: int
     linear_key_heads: int
     linear_value_heads: int
+    linear_key_dim: int
+    linear_value_dim: int
+    linear_conv_kernel: int
     num_moe_layers: int
     num_attention_layers: int
     moe_intermediate_size: int
@@ -258,11 +269,13 @@ class ProfileOverrides(TypedDict, total=False):
     weight_block_k: int
     expert_weight_block_k: int | None
     kv_dtype: str
+    state_dtype: str
     residual_streams: int
     dcp_span: constants.DcpSpan
     expert_act_dtype: str
     sparse_attn: specs.SparseAttnSpec | None
     hyper_connection: specs.HyperConnectionSpec | None
+    host_tables: tuple[specs.HostTableBreakSpec, ...]
     layer_families: tuple[str, ...]
 
 
@@ -288,6 +301,9 @@ def make_profile(
         num_linear_layers=overrides.get("num_linear_layers", 0),
         linear_key_heads=overrides.get("linear_key_heads", 0),
         linear_value_heads=overrides.get("linear_value_heads", 0),
+        linear_key_dim=overrides.get("linear_key_dim", 128),
+        linear_value_dim=overrides.get("linear_value_dim", 128),
+        linear_conv_kernel=overrides.get("linear_conv_kernel", 4),
         num_moe_layers=overrides.get("num_moe_layers", -1),
         num_attention_layers=overrides.get("num_attention_layers", 0),
         moe_intermediate_size=overrides.get("moe_intermediate_size", 0),
@@ -310,11 +326,13 @@ def make_profile(
         weight_block_k=overrides.get("weight_block_k", 0),
         expert_weight_block_k=overrides.get("expert_weight_block_k"),
         kv_dtype=overrides.get("kv_dtype", "fp8"),
+        state_dtype=overrides.get("state_dtype", "bf16"),
         residual_streams=overrides.get("residual_streams", 1),
         dcp_span=overrides.get("dcp_span", "kv_heads"),
         expert_act_dtype=overrides.get("expert_act_dtype", ""),
         sparse_attn=overrides.get("sparse_attn"),
         hyper_connection=overrides.get("hyper_connection"),
+        host_tables=overrides.get("host_tables", ()),
         layer_families=overrides.get("layer_families", ()),
     )
     return models.finalize_model_profile(profile) if finalize else profile
@@ -337,9 +355,15 @@ class WorkloadOverrides(TypedDict, total=False):
     chunk_size: int
     microbatches: int
     spec_tokens: int
+    segment_layers: int
+    layer_groups: tuple[int, ...]
+    max_rows_per_call: int
     kv_page_size: int
     vmem_budget_mib: float | None
     execution: constants.ExecutionMode | None
+    layout_execution: constants.ExecutionMode
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None
+    layout_host_table_hbm_overrides: tuple[tuple[str, bool], ...]
     dispatch_regime: specs.DispatchRegime
     moe_mode: specs.MoEMode
     op_overhead_us: float
@@ -370,11 +394,19 @@ def make_workload(
         chunk_size=overrides.get("chunk_size", 0),
         microbatches=overrides.get("microbatches", 0),
         spec_tokens=overrides.get("spec_tokens", 0),
+        segment_layers=overrides.get("segment_layers", 0),
+        layer_groups=overrides.get("layer_groups", ()),
+        max_rows_per_call=overrides.get("max_rows_per_call", 0),
         kv_page_size=overrides.get(
             "kv_page_size", constants.TURBOQUANT_DEFAULT_PAGE_SIZE
         ),
         vmem_budget_mib=overrides.get("vmem_budget_mib"),
         execution=overrides.get("execution"),
+        layout_execution=overrides.get("layout_execution", "full"),
+        host_table_hbm_overrides=overrides.get("host_table_hbm_overrides"),
+        layout_host_table_hbm_overrides=overrides.get(
+            "layout_host_table_hbm_overrides", ()
+        ),
         dispatch_regime=overrides.get("dispatch_regime", "auto"),
         moe_mode=overrides.get("moe_mode", "masked_on_chip"),
         op_overhead_us=overrides.get("op_overhead_us", 0.0),
@@ -391,15 +423,16 @@ class ChipOverrides(TypedDict, total=False):
     vector_f32_ops_per_s: float
     ici_link_bw_bytes_per_s: float
     ici_egress_bw_bytes_per_s: float
+    pcie_h2d_bw_bytes_per_s: float
     collective_latency_s: float
     collective_latency_us_bracket: tuple[float, float]
 
 
 def make_chip(
-    mode: Literal["default", "hbm", "mxu", "vpu"] = "default",
+    mode: Literal["default", "hbm", "mxu", "vpu", "io_only"] = "default",
     **overrides: Unpack[ChipOverrides],
 ) -> specs.ChipSpec:
-    """Build a `tpu7x` chip isolated to HBM, MXU, or VPU bounds when requested."""
+    """Build a `tpu7x` chip isolated to HBM, MXU, VPU, or PCIe I/O bounds."""
     unknown_keys = set(overrides) - set(ChipOverrides.__annotations__)
     if unknown_keys:
         msg = f"Unexpected chip overrides: {sorted(unknown_keys)}"
@@ -429,6 +462,15 @@ def make_chip(
             int8_flops_per_s=UNBOUNDED_RATE,
             hbm_bw_bytes_per_s=UNBOUNDED_RATE,
         )
+    elif mode == "io_only":
+        chip_spec = dataclasses.replace(
+            chip_spec,
+            bf16_flops_per_s=UNBOUNDED_RATE,
+            fp8_flops_per_s=UNBOUNDED_RATE,
+            int8_flops_per_s=UNBOUNDED_RATE,
+            hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+            vector_f32_ops_per_s=UNBOUNDED_RATE,
+        )
     return dataclasses.replace(
         chip_spec,
         bf16_flops_per_s=overrides.get("bf16_flops_per_s", chip_spec.bf16_flops_per_s),
@@ -445,6 +487,9 @@ def make_chip(
         ),
         ici_egress_bw_bytes_per_s=overrides.get(
             "ici_egress_bw_bytes_per_s", chip_spec.ici_egress_bw_bytes_per_s
+        ),
+        pcie_h2d_bw_bytes_per_s=overrides.get(
+            "pcie_h2d_bw_bytes_per_s", chip_spec.pcie_h2d_bw_bytes_per_s
         ),
         collective_latency_s=overrides.get(
             "collective_latency_s", chip_spec.collective_latency_s
@@ -789,3 +834,152 @@ def measure_kv_context_delta_gb(
         advisor.advise(profile, workload_high, chip_spec).hbm_used_gb
         - advisor.advise(profile, workload_low, chip_spec).hbm_used_gb
     )
+
+
+class HostTableOverrides(TypedDict, total=False):
+    """Optional `HostTableBreakSpec` overrides accepted by `build_engram_host_table`."""
+
+    h2d_bytes_per_token: float
+    hbm_resident: bool
+    state_bytes_per_request: int
+    dense_proj_params: int
+    replicated_projection: bool
+
+
+def build_engram_host_table(
+    *,
+    name: str = "engram_l1",
+    layers: tuple[int, ...] = (1,),
+    table_bytes_total: int = 101_377_628_352,
+    shard_axis: constants.HostTableShardAxis = "dp_local",
+    **overrides: Unpack[HostTableOverrides],
+) -> specs.HostTableBreakSpec:
+    """Build an offloaded or HBM-resident HostTableBreakSpec fixture."""
+    unknown_keys = set(overrides) - set(HostTableOverrides.__annotations__)
+    if unknown_keys:
+        msg = f"Unexpected host-table overrides: {sorted(unknown_keys)}"
+        raise TypeError(msg)
+    return specs.HostTableBreakSpec(
+        name=name,
+        layers=layers,
+        table_bytes_total=table_bytes_total,
+        h2d_bytes_per_token=overrides.get("h2d_bytes_per_token", 6336.0),
+        hbm_resident=overrides.get("hbm_resident", False),
+        shard_axis=shard_axis,
+        state_bytes_per_request=overrides.get("state_bytes_per_request", 0),
+        dense_proj_params=overrides.get("dense_proj_params", 0),
+        replicated_projection=overrides.get("replicated_projection", False),
+    )
+
+
+def build_host_table_profile(
+    name: str,
+    *,
+    num_layers: int = 40,
+    ced_boundary: int = 0,
+    sparse_attn: specs.SparseAttnSpec | None = None,
+    host_tables: tuple[specs.HostTableBreakSpec, ...] = (),
+) -> models.ModelProfile:
+    """Build a finalized profile with shared geometry and optional host tables."""
+    return make_profile(
+        name,
+        num_layers=num_layers,
+        hidden_size=4096,
+        num_attention_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        ced_boundary=ced_boundary,
+        sparse_attn=sparse_attn,
+        host_tables=host_tables,
+    )
+
+
+def build_override_sweep_pair(
+    name: str,
+) -> tuple[
+    models.ModelProfile,
+    advisor.ChipSpec,
+    advisor.ParallelismRecommendation,
+    advisor.AdvisorSweepReport,
+    advisor.AdvisorSweepReport,
+]:
+    """Build a host-table profile plus with-override and without-override sweeps."""
+    engram_l1 = build_engram_host_table()
+    profile = build_host_table_profile(
+        name,
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(engram_l1,),
+    )
+    tpu7x = advisor.resolve_chip_spec("tpu7x")
+    base_sweep = advisor.advise_regimes(
+        profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(tp=1, dp=8, ep=8),
+    )
+    ced_override_parallelism = dataclasses.replace(
+        base_sweep.parallelism,
+        execution="ced",
+        host_table_hbm_overrides=(("engram_l1", True),),
+        layer_groups=(),
+    )
+    ced_override_sweep = dataclasses.replace(
+        base_sweep,
+        parallelism=ced_override_parallelism,
+        vmem_reference_scope="layer_group",
+    )
+    no_override_sweep = dataclasses.replace(
+        base_sweep,
+        parallelism=dataclasses.replace(
+            ced_override_parallelism, host_table_hbm_overrides=()
+        ),
+        vmem_reference_scope="layer_group",
+    )
+    return (
+        profile,
+        tpu7x,
+        ced_override_parallelism,
+        ced_override_sweep,
+        no_override_sweep,
+    )
+
+
+def build_tp_flip_profiles() -> tuple[models.ModelProfile, models.ModelProfile]:
+    """Build host-table and 4-bit KV profiles whose HBM-min TP doubles on overrides."""
+    large_table_bytes = 900_000_000_000
+    tp_sharded_table = build_engram_host_table(
+        shard_axis="tp", table_bytes_total=large_table_bytes
+    )
+    table_profile = build_host_table_profile(
+        "table-hbm-tp-doubling",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1.0,
+            select_tokens=512,
+        ),
+        host_tables=(tp_sharded_table,),
+    )
+    kv_layers = 38
+    kv_heads = 64
+    head_dim = 128
+    hidden_size = 2048
+    intermediate_size = 4096
+    kv_profile = make_profile(
+        "turboquant-kv-tp-doubling",
+        num_layers=kv_layers,
+        num_attention_layers=kv_layers,
+        num_attention_heads=kv_heads,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        kv_dtype="turboquant_4bit_nc",
+    )
+    return table_profile, kv_profile

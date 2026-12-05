@@ -84,15 +84,19 @@ from .specs import (
 )
 from .vmem import (
     _mesh_divisibility_reasons,
+    active_fusion_break_layers,
     can_group_moe_in_scope,
     effective_dcp,
+    effective_host_table_hbm_resident,
     effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
     exceeds_default_buckets,
     format_effective_layout_label,
+    fusion_break_layer_groups,
     max_ici_slice_cores,
     scope_per_token_vmem_bytes,
+    stage_layer_cuts,
     validate_advise_inputs,
 )
 
@@ -364,6 +368,11 @@ ASSUMPTION_META: Mapping[str, tuple[str, str, str]] = {
     "eta_dense": ("ratio", "gain", ETA_SETTLE_HINT),
     "eta_moe_grouped": ("ratio", "gain", ETA_SETTLE_HINT),
     "eta_ici": ("ratio", "gain", ETA_SETTLE_HINT),
+    "pcie_h2d_bw_bytes_per_s": (
+        "GB/s",
+        "gain",
+        "Measure PCIe Gen5 H2D transfer bandwidth on host-table step traces",
+    ),
     "per_op_collective_overlap": (
         "us",
         "gain",
@@ -1801,6 +1810,7 @@ def _scope_sync_boundaries(
     dcp_ranks = effective_dcp(workload)
     has_any_collectives = (
         (scope_context.num_ar > 0 and scope_context.eff_tp > 1)
+        or scope_context.host_table_ar_calls > 0
         or scope_context.a2a_time > 0
         or scope_context.pcp_ring_time > 0
         or scope_context.pp_stage_time > 0
@@ -1880,8 +1890,24 @@ def _collective_hop_counts(
     )
     pcp_factor_hops = pcp_total_hops if scope_context.eff_tp > 1 else 0
     pp_hops = 1 if workload.pp > 1 else 0
-    total_hops = ar_total_hops + a2a_hops + dcp_total_hops + pcp_total_hops + pp_hops
-    factor_hops = ar_intra_hops + a2a_factor_hops + dcp_factor_hops + pcp_factor_hops
+    host_table_hops = (
+        scope_context.host_table_ar_calls * scope_context.host_table_ar_hops
+    )
+    total_hops = (
+        ar_total_hops
+        + host_table_hops
+        + a2a_hops
+        + dcp_total_hops
+        + pcp_total_hops
+        + pp_hops
+    )
+    factor_hops = (
+        ar_intra_hops
+        + host_table_hops
+        + a2a_factor_hops
+        + dcp_factor_hops
+        + pcp_factor_hops
+    )
     return total_hops, factor_hops
 
 
@@ -2146,6 +2172,24 @@ def _build_gain_assumptions(
                 break_even_e2e,
             )
         )
+    if (host_h2d_bytes := inputs.scope_context.host_h2d_bytes) > 0.0:
+        chip_spec = inputs.chip_spec
+        nom_bps = chip_spec.pcie_h2d_bw_bytes_per_s
+        lo_bps = min(nom_bps, chip_spec.pcie_h2d_bw_bracket[0])
+        hi_bps = max(nom_bps, chip_spec.pcie_h2d_bw_bracket[1])
+        pcie_sens_us = round(
+            max(0.0, host_h2d_bytes / lo_bps - host_h2d_bytes / nom_bps)
+            * MICROSECONDS_PER_SECOND,
+            ROUND_US_DECIMALS,
+        )
+        entries.append(
+            _make_assumption(
+                "pcie_h2d_bw_bytes_per_s",
+                round(nom_bps / BYTES_PER_GB, 1),
+                [round(lo_bps / BYTES_PER_GB, 1), round(hi_bps / BYTES_PER_GB, 1)],
+                pcie_sens_us,
+            )
+        )
     return entries
 
 
@@ -2189,15 +2233,16 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
         if selection.fastest.scope in MULTI_LAYER_FUSED_SCOPES and microbatched
         else 1
     )
-    whole_step_ok = any(
-        estimate.scope == "whole_step" and estimate.feasible
+    has_feasible_multi_layer_scope = any(
+        estimate.scope in MULTI_LAYER_FUSED_SCOPES and estimate.feasible
         for estimate in inputs.estimates
     )
     candidates = (
         (selection.fastest.num_vmem_splits > summed_calls, "multi_call_unmodeled"),
-        (microbatched and whole_step_ok, "microbatch_rerun"),
+        (microbatched and has_feasible_multi_layer_scope, "microbatch_rerun"),
         (
-            whole_step_ok and exceeds_default_buckets(workload, rows_per_call),
+            has_feasible_multi_layer_scope
+            and exceeds_default_buckets(workload, rows_per_call),
             "above_default_buckets",
         ),
         (selection.hbm_pool_overflow, "hbm_pool_overflow"),
@@ -2346,6 +2391,7 @@ def _apply_saturation_comparison(
         pcp=effective_pcp(workload),
         layer_groups=workload.layer_groups,
         execution=workload.effective_execution,
+        host_table_hbm_overrides=workload.effective_host_table_hbm_overrides,
     )
     if current_layout.label() == preset.saturation.label():
         return outcome
@@ -2645,6 +2691,40 @@ def advise(
     )
 
 
+def _build_host_table_summary(inputs: _EvalInputs) -> tuple[str, ...]:
+    """Summarize active host/HBM table residency and PCIe bandwidth bounds."""
+    if not inputs.profile.host_tables:
+        return ()
+    chip_spec = inputs.chip_spec
+    lo_gbps = round(
+        min(chip_spec.pcie_h2d_bw_bytes_per_s, chip_spec.pcie_h2d_bw_bracket[0])
+        / BYTES_PER_GB,
+        1,
+    )
+    hi_gbps = round(
+        max(chip_spec.pcie_h2d_bw_bytes_per_s, chip_spec.pcie_h2d_bw_bracket[1])
+        / BYTES_PER_GB,
+        1,
+    )
+    lines: list[str] = []
+    for table in inputs.profile.host_tables:
+        is_hbm = effective_host_table_hbm_resident(table, inputs.effective_workload)
+        layers_str = ",".join(str(layer_idx) for layer_idx in table.layers)
+        if is_hbm:
+            lines.append(
+                f"{table.name}: residency=hbm, layers=[{layers_str}], "
+                f"axis={table.shard_axis}, "
+                f"table={table.table_bytes_total / BYTES_PER_GB:.2f} GB"
+            )
+        else:
+            lines.append(
+                f"{table.name}: residency=cpu, layers=[{layers_str}], "
+                f"h2d={table.h2d_bytes_per_token:.0f} B/tok, "
+                f"pcie_bw=[{lo_gbps}..{hi_gbps}] GB/s"
+            )
+    return tuple(lines)
+
+
 def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
     """Assemble final `AdvisorReport` from evaluated scope bounds and priors."""
     pp_totals = _resolve_pp_totals(inputs)
@@ -2767,6 +2847,11 @@ def _assemble_advisor_report(inputs: _EvalInputs) -> AdvisorReport:
         core_ready=core_ready,
         core_ready_scope=bundle.core_ready_scope,
         step_floor_kind=step_floor_kind,
+        execution=inputs.effective_workload.effective_execution,
+        host_table_hbm_overrides=(
+            inputs.effective_workload.effective_host_table_hbm_overrides
+        ),
+        host_table_summary=_build_host_table_summary(inputs),
         measurements_source=format_measurements_source(inputs.measurements_data),
     )
 
@@ -2921,24 +3006,29 @@ def _format_partition_runs(groups: tuple[int, ...]) -> str:
     )
 
 
+def preset_layer_groups(model_name: str, workload: WorkloadSpec) -> tuple[int, ...]:
+    """Return explicit `workload.layer_groups` or matching preset layer partition."""
+    if workload.layer_groups:
+        return workload.layer_groups
+    preset = DEPLOYMENT_PRESETS.get(model_name.lower())
+    if preset is None:
+        return ()
+    if workload.phase == "prefill":
+        return preset.prefill.layer_groups
+    if workload.dp > 1 and preset.saturation is not None:
+        return preset.saturation.layer_groups
+    return preset.decode.layer_groups
+
+
 def _candidate_layer_partitions(
     model_name: str,
     num_layers: int,
     workload: WorkloadSpec,
+    *,
+    break_layers: tuple[int, ...] = (),
 ) -> tuple[tuple[int, ...], list[tuple[str, tuple[int, ...], bool]]]:
     """Return `(listed_groups, [(label, groups, is_listed), ...])` for `num_layers`."""
-    if workload.layer_groups:
-        listed_groups = workload.layer_groups
-    else:
-        preset = DEPLOYMENT_PRESETS.get(model_name.lower())
-        if preset is None:
-            listed_groups = ()
-        elif workload.phase == "prefill":
-            listed_groups = preset.prefill.layer_groups
-        elif workload.dp > 1 and preset.saturation is not None:
-            listed_groups = preset.saturation.layer_groups
-        else:
-            listed_groups = preset.decode.layer_groups
+    listed_groups = preset_layer_groups(model_name, workload)
 
     partitions: list[tuple[str, tuple[int, ...], bool]] = []
     seen: set[tuple[int, ...]] = set()
@@ -2964,6 +3054,12 @@ def _candidate_layer_partitions(
             base_size, rem = divmod(num_layers, count)
             groups = tuple(base_size + (1 if idx < rem else 0) for idx in range(count))
             _add(f"{count} {'group' if count == 1 else 'groups'}", groups)
+    all_cuts = tuple(
+        sorted(set(stage_layer_cuts(num_layers, workload.pp)) | set(break_layers))
+    )
+    break_groups = fusion_break_layer_groups(num_layers, all_cuts)
+    if break_groups:
+        _add(f"fusion-break {len(break_groups)} groups", break_groups)
     if sum(listed_groups) == num_layers:
         _add(f"listed {len(listed_groups)} groups", listed_groups)
     _add("1 per layer", (1,) * num_layers)
@@ -3135,8 +3231,12 @@ def search_layer_groups(
     mesh_valid = not _mesh_divisibility_reasons(
         model_profile, effective_workload, chip_spec
     )
+    break_layers = active_fusion_break_layers(model_profile, effective_workload)
     listed_groups, partitions = _candidate_layer_partitions(
-        model_profile.name, model_profile.num_layers, effective_workload
+        model_profile.name,
+        model_profile.num_layers,
+        effective_workload,
+        break_layers=break_layers,
     )
     base_eval = _evaluate_scopes_with_context(
         model_profile,

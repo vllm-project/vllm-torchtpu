@@ -1071,11 +1071,19 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
 
 
-@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+@pytest.mark.parametrize(
+    "preset_slug",
+    [
+        model_slug
+        for model_slug in sorted(models.MODEL_PRESETS)
+        if advisor.resolve_model_profile(model_slug).sparse_attn is None
+    ],
+)
 def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
     preset_slug: str,
 ) -> None:
     """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    # Presets with sparse attention are covered in test_advisor_sparse_ced.py.
     profile = advisor.resolve_model_profile(preset_slug)
     isl = constants.DEFAULT_PREFILL_ISL
     kv_dtype = constants.canonical_kv_dtype(profile.kv_dtype)
@@ -1108,10 +1116,10 @@ def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
     state_elem_bytes = constants.DTYPE_BYTES[profile.state_dtype.lower()]
     z_dim = profile.linear_value_heads * profile.linear_value_dim
     qkv_linear = 2 * profile.linear_key_heads * profile.linear_key_dim + z_dim
-    expected_state_wire = (
-        profile.num_linear_layers
-        * (z_dim * profile.linear_key_dim + qkv_linear * profile.linear_conv_kernel)
-        * state_elem_bytes
+    expected_state_wire = profile.num_linear_layers * (
+        z_dim * profile.linear_key_dim + qkv_linear * profile.linear_conv_kernel
+    ) * state_elem_bytes + sum(
+        table.state_bytes_per_request for table in profile.host_tables
     )
 
     sweep = advisor.advise_regimes(profile, "tpu7x")
@@ -4062,11 +4070,10 @@ def test_tailoring_guide_rule2_handles_compute_saturated_and_unequal_ceilings() 
 def test_sweep_header_and_rule1_distinguish_adaptive_ring_from_min_static(
     model_slug: str,
 ) -> None:
-    """Verify header and Rule 1 separate low-batch ring static from min-slot floor."""
+    """Verify header and Rule 1 track adaptive-ring vs fixed-slot static budgets."""
     sweep = advisor.advise_regimes(model_slug, "tpu7x")
     min_static_mib = sweep.vmem_min_static_mib
     assert min_static_mib is not None
-    assert sweep.vmem_static_mib > min_static_mib
 
     table = advisor.format_regime_table(sweep)
     header_line = next(
@@ -4074,34 +4081,53 @@ def test_sweep_header_and_rule1_distinguish_adaptive_ring_from_min_static(
         for line in table.splitlines()
         if line.startswith("Ideal-kernel VMEM ceiling (")
     )
-    assert (
-        f"({sweep.vmem_reference_scope}, min {sweep.dma_buffers}-slot DMA):"
-        in header_line
-    )
-    assert f"low-batch static={sweep.vmem_static_mib:.2f} MiB" in header_line
-    assert (
-        f"min {sweep.dma_buffers}-slot static={min_static_mib:.2f} MiB" in header_line
-    )
-
     fit_match = re.search(r"fit=([0-9]+(?:\.[0-9]+)?) MiB", header_line)
-    min_match = re.search(
-        rf"min {sweep.dma_buffers}-slot static=([0-9]+(?:\.[0-9]+)?) MiB",
-        header_line,
-    )
     assert fit_match is not None
-    assert min_match is not None
     fit_mib = float(fit_match.group(1))
-    parsed_min_static_mib = float(min_match.group(1))
+    rule_one = sweep.tailoring_guide[0]
+
+    if sweep.vmem_static_mib > min_static_mib + 1e-6:
+        assert (
+            f"({sweep.vmem_reference_scope}, min {sweep.dma_buffers}-slot DMA):"
+            in header_line
+        )
+        assert f"low-batch static={sweep.vmem_static_mib:.2f} MiB" in header_line
+        assert (
+            f"min {sweep.dma_buffers}-slot static={min_static_mib:.2f} MiB"
+            in header_line
+        )
+        min_match = re.search(
+            rf"min {sweep.dma_buffers}-slot static=([0-9]+(?:\.[0-9]+)?) MiB",
+            header_line,
+        )
+        assert min_match is not None
+        parsed_static_mib = float(min_match.group(1))
+        assert f"{sweep.dma_buffers}-slot weight staging" not in rule_one
+        assert "adaptive weight ring" in rule_one
+        assert f"{sweep.vmem_static_mib:.1f} MiB" in rule_one
+        assert f"{min_static_mib:.1f} MiB" in rule_one
+    else:
+        assert sweep.vmem_reference_scope in ("layer_group", "single_layer")
+        assert math.isclose(sweep.vmem_static_mib, min_static_mib, abs_tol=1e-6)
+        assert (
+            f"({sweep.vmem_reference_scope}, {sweep.dma_buffers}-slot DMA):"
+            in header_line
+        )
+        assert "low-batch static=" not in header_line
+        assert f"static={sweep.vmem_static_mib:.2f} MiB" in header_line
+        static_match = re.search(r"static=([0-9]+(?:\.[0-9]+)?) MiB", header_line)
+        assert static_match is not None
+        parsed_static_mib = float(static_match.group(1))
+        assert "adaptive weight ring" not in rule_one
+        assert (
+            f"{sweep.vmem_static_mib:.1f} MiB {sweep.dma_buffers}-slot weight staging"
+            in rule_one
+        )
+
     expected_tokens = (
-        int(fit_mib * (1 << 20)) - int(parsed_min_static_mib * (1 << 20))
+        int(fit_mib * (1 << 20)) - int(parsed_static_mib * (1 << 20))
     ) // sweep.per_token_vmem_bytes
     assert expected_tokens == sweep.max_vmem_tokens
-
-    rule_one = sweep.tailoring_guide[0]
-    assert f"{sweep.dma_buffers}-slot weight staging" not in rule_one
-    assert "adaptive weight ring" in rule_one
-    assert f"{sweep.vmem_static_mib:.1f} MiB" in rule_one
-    assert f"{min_static_mib:.1f} MiB" in rule_one
 
 
 def test_sweep_header_keeps_min_static_when_regimes_empty() -> None:
