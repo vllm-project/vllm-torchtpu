@@ -757,12 +757,18 @@ def parse_merge_queue_comments_page(
     return found, latest_extras, latest_actor
 
 
-def prepare_upload_yaml(raw_yaml: str, *, job_priority: int, nightly: bool) -> str:
-    """Prepend `priority:` and substitute `build.env("NIGHTLY")` when needed."""
+def prepare_upload_yaml(
+    raw_yaml: str, *, job_priority: int, nightly: bool, fail_fast: bool = False
+) -> str:
+    """Prepend `priority:` and substitute `build.env("NIGHTLY")` or add -x."""
+
     # build.env("NIGHTLY") is evaluated by Buildkite against the build's initial
     # environment, so a NIGHTLY=1 set by bootstrap (for the run-full-ci label)
     # never reaches it unless substituted before upload.
     body = raw_yaml.replace('build.env("NIGHTLY")', '"1"') if nightly else raw_yaml
+    if not fail_fast:
+        body = re.sub(r"(\bpytest\b[^\n]*?) -x\b", r"\1", body)
+        body = re.sub(r"(?m)^ *cancel_on_build_failing: true\n", "", body)
     return f"priority: {job_priority}\n{body}"
 
 
@@ -1054,6 +1060,7 @@ def upload_with_priority(
     pr_tpu_jobs_per_author: int = PR_TPU_JOBS_PER_AUTHOR,
     env: Mapping[str, str],
     tpu_generation: tpu_generations.TpuGeneration | None = None,
+    fail_fast: bool = False,
 ) -> None:
     """Upload one pipeline YAML file with priority and optional PR TPU capping.
 
@@ -1069,7 +1076,9 @@ def upload_with_priority(
         env = {**env, **tpu_generation.upload_env()}
     print(f"--- :pipeline: Uploading {upload} with priority {job_priority}")
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
-    payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
+    payload = prepare_upload_yaml(
+        raw_yaml, job_priority=job_priority, nightly=nightly, fail_fast=fail_fast
+    )
 
     if tpu_generation is None and not pr_tpu_concurrency_group:
         _agent("pipeline", "upload", input_text=payload, env=env)
@@ -1210,6 +1219,7 @@ def upload_stages(
     job_priority = int(_env_or(child_env, "JOB_PRIORITY", str(PRIORITIES["other"][0])))
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
+    fail_fast = child_env.get("PR_FAIL_FAST") == "1"
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
     # anything goes up, for an uploader run by hand.
@@ -1245,6 +1255,7 @@ def upload_stages(
                 "CI_FLEET",
                 "JOB_PRIORITY",
                 "NIGHTLY",
+                "PR_FAIL_FAST",
                 "PR_TPU_CONCURRENCY_GROUP",
             )
             if child_env.get(k)
@@ -1302,6 +1313,7 @@ def upload_stages(
                 pr_tpu_concurrency_group=concurrency_group,
                 env=child_env,
                 tpu_generation=generation,
+                fail_fast=fail_fast,
             )
             _agent("meta-data", "set", meta_key, "1", env=child_env)
     return 0
@@ -1509,6 +1521,11 @@ def run_bootstrap(
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
+    # Only a PR build fails fast while post-merge and canary builds don't.
+    if ctx.is_pr and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS):
+        child_env["PR_FAIL_FAST"] = "1"
+    else:
+        child_env.pop("PR_FAIL_FAST", None)
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
