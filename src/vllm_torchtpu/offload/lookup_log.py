@@ -355,6 +355,9 @@ def log_lookup(sched, request, local_tokens: int, tier_tokens: int | None) -> No
             cap,
         )
     )
+    tail = sched.__dict__.get("_tail")
+    if tail is not None:
+        line["tail_tokens"] = tail.tail_tokens(request.request_id)
     if draft:
         # q38 DKV-E: the draft's HBM run Dl and its tier window (start, Dx).
         line["draft_local"] = getattr(request, "_q38_draft_local", None)

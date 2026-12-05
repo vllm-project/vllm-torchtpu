@@ -102,7 +102,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.offload import lookup_log, victim
+from vllm_torchtpu.offload import lookup_log, prompt_tail, victim
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -683,6 +683,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED:
             self._enable_supersede()
+        tail_unit = prompt_tail.unit()
+        if tail_unit is not None:
+            self._enable_prompt_tail(tail_unit)
 
     @property
     def restores_state_with_every_load(self) -> bool:
@@ -952,6 +955,117 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             SUPERSEDE_MAP_CAP,
         )
 
+    def _enable_prompt_tail(self, u: int) -> None:
+        """L3-b compact prompt-end tail records in the host tier."""
+        manager = self._raiden_manager
+        configs = self.config.kv_group_configs
+        probe = b"\x02" * 32
+        problems = []
+        if not self.__dict__.get("_victim", False):
+            problems.append(f"{victim.POLICY_ENV}=victim is not set")
+        if self._mamba_align_size is None:
+            problems.append("no offloaded Mamba group in align cache mode")
+        if not self.__dict__.get("_restores_state", False):
+            problems.append("the tier does not hold every recurrent-state group")
+        if (
+            self.config.blocks_per_chunk != 1
+            or len({g.tokens_per_chunk for g in configs}) != 1
+        ):
+            problems.append("the groups do not share one chunk of one block")
+        if any(g.is_eagle_group for g in configs) or any(
+            g.sliding_window_size_in_chunks is not None
+            and not isinstance(g.kv_cache_spec, MambaSpec)
+            for g in configs
+        ):
+            problems.append("an EAGLE or windowed attention group is offloaded")
+        if self.config.supports_partial_tail:
+            problems.append("vLLM's native partial tail (--prefix-match-unit) is on")
+        if isinstance(manager, TieredOffloadingManager) and any(
+            getattr(c, "shard_of", None) is not None for c in manager.classes
+        ):
+            problems.append("TIER-X2 shards hold the classes")
+        if (
+            bytes(make_offload_key(probe, 3))[:-4] != probe
+            or get_offload_group_idx(make_offload_key(probe, 3)) != 3
+        ):
+            problems.append("offload keys are not block hash + group")
+        if problems:
+            raise ValueError(f"{prompt_tail.ENV}={u} refused: " + "; ".join(problems))
+        block = configs[0].tokens_per_chunk
+        state = [
+            i for i, g in enumerate(configs) if isinstance(g.kv_cache_spec, MambaSpec)
+        ]
+        salt = prompt_tail.layout_salt(
+            u,
+            block,
+            [(g.group_idx, type(g.kv_cache_spec).__name__) for g in configs],
+        )
+        tail = prompt_tail.PromptTail(
+            u,
+            block,
+            configs,
+            state,
+            (),
+            make_offload_key,
+            salt,
+            self._victim_min_age,
+            step=configs[0].hashes_per_chunk,
+        )
+        self._tail = tail
+        inner_lookup = self._lookup
+        inner_key = self._make_boundary_key
+
+        def _lookup(req_status, max_num_new_tokens=None):
+            out = inner_lookup(req_status, max_num_new_tokens)
+            ext = tail.extend(self, req_status, out, max_num_new_tokens)
+            if ext != out and tail.draft_idx:
+                from vllm_torchtpu.core import producer_draft_cache as pdc
+
+                window = getattr(req_status.req, pdc.TIER_ATTR, None)
+                if window is not None:
+                    start, dx = int(window[0]), int(window[1])
+                    setattr(
+                        req_status.req,
+                        pdc.TIER_ATTR,
+                        (start, tail.draft_end(self, req_status, start, dx)),
+                    )
+            return ext
+
+        def _make_boundary_key(request, group_idx, boundary_tokens, req_context):
+            key = tail.boundary_key(request.request_id, group_idx, boundary_tokens)
+            if key is None:
+                return inner_key(request, group_idx, boundary_tokens, req_context)
+            req_context.set_offload_key_position(key, boundary_tokens)
+            return key
+
+        self.__dict__["_lookup"] = _lookup
+        self.__dict__["_make_boundary_key"] = _make_boundary_key
+        logger.info(
+            "TPURaidenOffloadingConnector: L3-b prompt-tail records on "
+            "(unit %d, block %d, state groups %s, groups %s)",
+            u,
+            block,
+            [configs[i].group_idx for i in state],
+            [g.group_idx for g in configs],
+        )
+
+    def _tail_store(self, keys: list, device_block_ids: list[int]) -> bool:
+        """Store one tail record synchronously and drain before returning."""
+        manager = self._raiden_manager
+        source = dict(zip(keys, device_block_ids))
+        todo = manager.prepare_victim_store(list(keys))
+        missing = [k for k in keys if k not in todo and not manager.holds(k)]
+        if missing:
+            if todo:
+                manager.on_store_job_cancelled(todo)
+            return False
+        if not todo:
+            return True
+        job_id = self._generate_job_id()
+        manager.submit_store_job(job_id, todo, [source[k] for k in todo])
+        done = manager.drain_jobs({job_id})
+        return any(f.job_id == job_id and f.success for f in done)
+
     def _enable_victim_async(self, reserve: int) -> None:
         """``VLLM_TPU_OFFLOAD_VICTIM_ASYNC=N``: evict ahead up to ``N`` blocks
         per pool and store them asynchronously (see ``_VictimAsync``)."""
@@ -1034,6 +1148,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             line += f" {sup.telemetry()} tier_demote=" + ",".join(
                 f"{k}:{v}" for k, v in stats.items()
             )
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            line += " " + tail.telemetry()
         return line
 
     def _maybe_log_telemetry(self) -> None:
@@ -1139,6 +1256,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tel = self.telemetry
             tel["ck_sup_finished"] = tel.get("ck_sup_finished", 0) + 1
             tel["ck_demote_superseded"] = tel.get("ck_demote_superseded", 0) + demoted
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            tail.on_finished(self, request)
         return out
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
@@ -1192,6 +1312,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> KVConnectorMetadata:
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            # Before the victim store: a fresh block it takes may evict a cached one.
+            tail.plan_capture(self, scheduler_output)
         if self.__dict__.get("_victim", False):
             # Before anything else ships: this step's allocations may reuse
             # the victims' blocks.
