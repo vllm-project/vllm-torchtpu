@@ -382,19 +382,20 @@ def _process_fp8_linear_weights(
     return weight.contiguous(), weight_scale, desired_quant_dtype, requant_block_size
 
 
-def _quantize_and_format_single_moe_weight(
-    w: torch.Tensor,
-    *,
-    name: str,
-    quant_dtype: torch.dtype,
-    block_size: int | None,
-    activation: str = "",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+def _pad_moe_weight_layout(
+    w: torch.Tensor, *, name: Literal["w13", "w2"], activation: str = ""
+) -> torch.Tensor:
+    """Lay out a `[E, out, in]` MoE weight for GMM; returns `[E, out', in']`.
 
-    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
-    block alignment validation, quantization, transpose, and scale reshaping.
+    Deinterleaves swigluoai w13 and zero-pads the intermediate dimension to a
+    multiple of 128: w13 rows (`out`) or w2 columns (`in`). Both act on whole
+    rows or columns, so with per-channel scales they apply to float and
+    already-quantized weights alike. A w13 per-channel scale `[E, out, 1]` can
+    take the same layout; a w2 per-channel scale needs none (its `in` dimension
+    is 1) and must not be passed, since w2 padding would widen it.
     """
+    if name not in ("w13", "w2"):
+        raise ValueError(f"Unknown MoE weight name {name!r}; expected 'w13' or 'w2'.")
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
         w3 = w[:, 1::2, :]
@@ -414,6 +415,43 @@ def _quantize_and_format_single_moe_weight(
         if aligned_inter != inter:
             pad_w = w.new_zeros(w.shape[0], w.shape[1], aligned_inter - inter)
             w = torch.cat([w, pad_w], dim=2).contiguous()
+    return w
+
+
+def _format_moe_weight_for_gmm(
+    w: torch.Tensor, w_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose a quantized MoE weight and reshape its scale for GMM.
+
+    Takes `w` as `[E, out, in]` and `w_scale` as `[E, out, n_blocks]`
+    (`n_blocks` is 1 for per-channel scales). Returns `w` as `[E, in, out]`
+    and the scale as a float32 `[E, n_blocks, 1, out]`.
+    """
+    w = w.transpose(1, 2).contiguous()
+
+    # Reshape scales for GMM kernel.
+    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
+    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
+    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
+    # persistent parameter a plain 4-D buffer of its own.
+    s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
+    return w, fresh_buffer(s.unsqueeze(2))
+
+
+def _quantize_and_format_single_moe_weight(
+    w: torch.Tensor,
+    *,
+    name: Literal["w13", "w2"],
+    quant_dtype: torch.dtype,
+    block_size: int | None,
+    activation: str = "",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+
+    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
+    block alignment validation, quantization, transpose, and scale reshaping.
+    """
+    w = _pad_moe_weight_layout(w, name=name, activation=activation)
 
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
@@ -425,19 +463,7 @@ def _quantize_and_format_single_moe_weight(
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
     )
-
-    w = w.transpose(1, 2).contiguous()
-
-    # Reshape scales for GMM kernel.
-    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
-    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
-    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
-    # persistent parameter a plain 4-D buffer of its own.
-    if w_scale is not None:
-        s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
-        w_scale = fresh_buffer(s.unsqueeze(2))
-
-    return w, w_scale
+    return _format_moe_weight_for_gmm(w, w_scale)
 
 
 def _requantize_expert_chunks(
@@ -446,7 +472,7 @@ def _requantize_expert_chunks(
     dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     zero_padding: Callable[[torch.Tensor], None] | None,
     **format_kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Dequantize, requantize and format ``weight`` a few experts at a time.
 
     The float32 copy of a whole expert tensor can be several times the
@@ -472,14 +498,12 @@ def _requantize_expert_chunks(
         w, w_scale = _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
         del fp32
         if per_chunk < num_experts and w.device.type == "tpu":
-            synchronize_tensors([w] if w_scale is None else [w, w_scale])
+            synchronize_tensors([w, w_scale])
         weights.append(w)
         scales.append(w_scale)
     if len(weights) == 1:
         return weights[0], scales[0]
-    w = torch.cat(weights, dim=0)
-    w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    return w, w_scale
+    return torch.cat(weights, dim=0), torch.cat(scales, dim=0)
 
 
 def _quantize_and_format_moe_weights(
