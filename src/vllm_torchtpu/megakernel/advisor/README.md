@@ -30,11 +30,15 @@ python -m vllm_torchtpu.megakernel.advisor estimate \
 python -m vllm_torchtpu.megakernel.advisor --model qwen3.5-397b --regime-sweep
 python -m vllm_torchtpu.megakernel.advisor --model qwen3.5-397b --tp 8 --ep 8 --search-layer-groups
 python -m vllm_torchtpu.megakernel.advisor --list-models
+python -m vllm_torchtpu.megakernel.advisor calibrate \
+  --trace path/to/trace.xplane.pb --out measurements.json \
+  --chip tpu7x --model qwen3.5-397b --phase decode
 ```
 
 ## Key CLI Flags
 
 Run `python -m vllm_torchtpu.megakernel.advisor --help` for the full flag list.
+Run `python -m vllm_torchtpu.megakernel.advisor calibrate --help` for its flags.
 
 | Flag | Description |
 | --- | --- |
@@ -62,6 +66,18 @@ Run `python -m vllm_torchtpu.megakernel.advisor --help` for the full flag list.
 | `--search-layer-groups` | Compare candidate `layer_group` partitions against `per_op`. |
 | `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity. |
 | `--json [out.json]` | Emit machine-readable JSON output to stdout (when omitted) or `out.json`. |
+
+### `calibrate` Subcommand Flags
+
+| Flag | Description |
+| --- | --- |
+| `--trace` / `--out` | Input `.xplane.pb`, session directory, or Perfetto `.json`/`.json.gz`, and output `advisor.measurements.v1` JSON path. |
+| `--chip` / `--model` | Target TPU chip (`tpu7x`, `v6e`, `auto`) and model preset, local `config.json`, or HF repo (`--model` supplies decoder layers for conserved launch-gap normalization). |
+| `--num-layers` | Explicit per-rank decoder layer count for conserved `us_per_sublayer_boundary` launch-gap normalization (`<= model.num_layers` when `--model` is given). |
+| `--pp` | Pipeline-parallel stage count (`>= 1`). Sets `source.pp` and `source.step_unit = "per_stage"` whenever `pp > 1` (even when `--num-layers` is passed), and divides `--model` layer count when `--num-layers` is omitted. |
+| `--phase` / `--batch` / `--tp` | Serving phase (`decode`, `verify`, `prefill`, `mixed`), active batch size (`>= 1`), and power-of-2 TP degree (fallback collective `group_size`). |
+| `--ep` / `--dp` / `--dcp` / `--pcp` | Optional EP (`>= 1`), DP (`>= 1`), and power-of-2 DCP/PCP layout provenance axes recorded in `source` metadata (omitted when unset). |
+| `--scope` | Optional execution-scope tag recorded in `source.scope` (`per_op`, `megakernel`, `single_layer`, `layer_group`, `whole_step`; only `per_op` or omitted promotes `validated_end_to_end`). |
 
 ## Physics & Drift Gates
 

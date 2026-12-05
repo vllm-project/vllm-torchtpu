@@ -84,6 +84,8 @@ from .specs import (
     ScopeEstimate,
     WorkloadSpec,
     default_double_buffer_ring_plan,
+    load_measurements,
+    measurements_for_workload,
 )
 from .vmem import (
     CoreLegalityContext,
@@ -103,6 +105,7 @@ from .vmem import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from .specs import CollectiveCall
 
@@ -2737,7 +2740,7 @@ def evaluate_scopes(
     profile: ModelProfile | str | Mapping[str, object],
     workload: WorkloadSpec,
     chip_spec: ChipSpec | str,
-    measurements: MeasurementsData | None = None,
+    measurements: MeasurementsData | str | Path | Mapping[str, object] | None = None,
 ) -> tuple[ScopeEstimate, ...]:
     """Evaluate all four fusion scopes from first-principles hardware physics.
 
@@ -2746,9 +2749,26 @@ def evaluate_scopes(
     """
     resolved_profile = resolve_model_profile(profile)
     resolved_chip = resolve_chip_spec(chip_spec)
+    resolved_measurements = (
+        load_measurements(
+            measurements,
+            chip_name=resolved_chip.name,
+            model_name=resolved_profile.name,
+            phase_name=workload.phase,
+        )
+        if measurements is not None
+        else None
+    )
+    scoped_measurements = measurements_for_workload(
+        resolved_measurements,
+        workload,
+        require_source_dims=False,
+        profile=resolved_profile,
+        chip_name=resolved_chip.name,
+    )
     return _evaluate_scopes_with_context(
         resolved_profile,
         workload,
         resolved_chip,
-        measurements=measurements,
+        measurements=scoped_measurements,
     ).estimates
