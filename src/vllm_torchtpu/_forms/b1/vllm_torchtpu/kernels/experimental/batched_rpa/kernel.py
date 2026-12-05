@@ -621,6 +621,15 @@ def rpa_body(
     v = jnp.stack(v_b, axis=0)
 
     k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+    if cfgs.fuse_accum:
+        v = flash_attention.select_fetched_rows(
+            v,
+            [
+                stitch_meta.bkv_sz_frm_cache[b] + stitch_meta.bkv_sz_frm_new[b]
+                for b in range(cfgs.batch_size)
+            ],
+            cfgs,
+        )
 
     # Step 3: Perform compute.
     m_val = m_scratch_ref[...]
@@ -1039,13 +1048,11 @@ def rpa_kernel(
 
             # Initialize KV cache to zeros.
             # When perfomring p * v, we perform causal masking on lhs (p) by zeroing
-            # out columns that should not be processed for a given row. Even if we
-            # don't perform masking on rows of rhs (v), the output is still correct
-            # since reuslt of multiplication will be zero thanks zero on lhs. However,
-            # this assumption does not hold if a row of rhs has NaNs. To avoid this,
-            # we initiallize scratch memory with non-zero values. Even if the scratch
-            # memory is storing kv cache from previous step, as long as the data is
-            # not NaNs, there will be no numeric concerns.
+            # out columns that should not be processed for a given row. The result
+            # is right only while the rows of rhs (v) that p zeroes are finite. The
+            # window starts zeroed; rows a later step does not fetch keep an
+            # earlier step's bytes, which in decode (fuse_accum) rpa_body selects
+            # out of v (flash_attention.select_fetched_rows).
 
             scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 

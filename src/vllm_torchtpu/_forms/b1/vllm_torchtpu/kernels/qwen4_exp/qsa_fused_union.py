@@ -31,10 +31,10 @@ after its last tile), each lane is an independent element of the same batched
 dot, so the packing of items into steps does not enter the arithmetic; the
 inputs are the same values (bf16 -> f32 queries are exact; tile positions
 below the tile's tokens get the same bytes from the same DMAs; the selection
-words are the same words). Positions at or past a tile's tokens hold stale,
-finite VMEM in both kernels (their words are 0): they enter only as
-``0 * v`` or as finite partial sums a later key scales by exactly 0 (the KV
-window is zeroed at kernel start, as RPAd zeroes its own).
+words are the same words). Positions at or past a tile's tokens hold an
+earlier item's bytes (their words are 0); their V rows are selected to zero
+before ``p @ v`` (``flash_attention.select_fetched_rows``), since another
+request's non-finite V would otherwise enter as ``0 * NaN``.
 
 ``issue`` (static): "serial" starts the next step's descriptors before this
 step's compute (RPAd's order); "overlap" puts a next step whose tiles are all
@@ -337,8 +337,8 @@ def _kernel(
 
     # ---- prologue ------------------------------------------------------------
     with _kscope("qsa_attn.meta"):
-        # The KV window holds finite bytes everywhere (positions a tile does not
-        # fetch enter p @ v with weight 0, and 0 * NaN would be NaN).
+        # The KV window starts finite everywhere; rows a later tile does not fetch
+        # keep an earlier item's bytes and are selected out of p @ v in compute.
         _zero_kv(kv_win)
         q_stage[...] = jnp.zeros(q_stage.shape, q_stage.dtype)
         m_scr[...] = jnp.full(m_scr.shape, -jnp.inf, m_scr.dtype)
@@ -626,6 +626,10 @@ def _kernel(
             k = jnp.stack(k_b, axis=0)
             v = jnp.stack(v_b, axis=0)
             k, v, k_scale, v_scale = rpa.get_scale_factors(k, v, cfgs=cfgs)
+            # A last tile fetches rows [0, tokens) only (issue_partial).
+            v = flash_attention.select_fetched_rows(
+                v, [inf(slot, b, I_TOK) for b in range(lanes)], cfgs
+            )
 
             m_val = m_scr[...]
             l_val = l_scr[...]
