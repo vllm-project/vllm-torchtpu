@@ -2128,6 +2128,7 @@ def attend_and_merge_indexed(
             dcp=kwargs["dcp"],
             scale_cache=scale_cache,
             interpret=kwargs.get("interpret", False),
+            decode_rows=kwargs["decode_rows"],
         )
 
     return attend_and_merge(

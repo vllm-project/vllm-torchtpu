@@ -1137,6 +1137,7 @@ def msa_write_and_candidates_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    decode_rows: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
     blocks and pick its candidates.
@@ -1196,6 +1197,7 @@ def msa_write_and_candidates_dcp(
         scale_cache=scale_cache,
         interpret=interpret,
         tokens=(seq_id, pos, valid),
+        decode_rows=decode_rows,
     )
     if fp4:
         return kv_cache, index_cache, scale_cache, packed
@@ -1219,12 +1221,16 @@ def candidates_dcp(
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    decode_rows: int | None = None,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
     2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
-    per page of the KV cache (`msa.page_size`)."""
+    per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
+    rows of a decode request (1 + speculative tokens); a step with more tokens
+    than ``max_num_seqs`` such requests scores per tile class, with no
+    conditional (`msa_indexer.is_prefill_step`)."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1246,7 +1252,11 @@ def candidates_dcp(
         dcp=dcp,
         interpret=interpret,
     )
-    if msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs):
+    if msa_indexer.is_prefill_step(
+        num_heads * num_tokens,
+        max_num_seqs,
+        None if decode_rows is None else num_heads * decode_rows,
+    ):
         packed = _class_candidates(
             index_q,
             index_cache,
