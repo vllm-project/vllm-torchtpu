@@ -944,51 +944,74 @@ class TestLoadJobLifecycle(unittest.TestCase):
 @patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
 class TestPacedLoads(unittest.TestCase):
     """TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS: at most 4 local load sub-blocks in
-    flight; the rest of a job launches as earlier ones land."""
+    flight. An engine iteration is a step output arriving (on_step_started,
+    which launches pieces) and then a scheduling pass (submit, poll)."""
 
     def setUp(self):
         self.store = FakeKVCacheStore()
         self.manager = make_manager(self.store)
         for n in range(3):
             seed_host_entries(self.store, _key(n))
+        self.manager.on_step_started()
 
     def _loads(self):
         return [call.args for call in self.store.calls_named("load")]
 
-    def test_job_launches_in_budget_sized_pieces(self):
+    def _iteration(self):
+        self.manager.on_step_started()
+        return self.manager.poll_finished_jobs()
+
+    def test_pieces_launch_at_step_start_not_in_scheduling(self):
         self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
         self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(self._loads(), [])
+        self.assertEqual(self._iteration(), [])
         first, second = sub_hashes(_key(0)), sub_hashes(_key(1))
         self.assertEqual(self._loads(), [(first, [40, 41, 42, 43])])
 
+        # Lands under the forward; the poll counts it, the next step start
+        # launches the next piece.
         self.store.complete_load(first)
-        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(self._iteration(), [])
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self._iteration(), [])
         self.assertEqual(self._loads()[1], (second, [44, 45, 46, 47]))
 
         self.store.complete_load(second)
-        (finished_job,) = self.manager.poll_finished_jobs()
+        (finished_job,) = self._iteration()
         self.assertTrue(finished_job.success)
         self.assertEqual(finished_job.req_id, "r1")
         self.assertEqual(self.store.pinned_hashes(), {})
         self.assertFalse(self.manager.has_pending_work())
+
+    def test_poll_launches_when_no_step_started_since_the_last_poll(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [])
+        # A pass with no step output in between launches, so loads move.
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [(sub_hashes(_key(0)), [40, 41, 42, 43])])
 
     def test_jobs_launch_in_submission_order(self):
         self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
         self.manager.prepare_load([_key(2)], _ctx("r2"))
         self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
         self.manager.submit_load_job(4, [_key(2)], [12], "r2")
-        self.assertEqual(len(self._loads()), 1)
-
+        self._iteration()
+        self.assertEqual(self._loads()[0][0], sub_hashes(_key(0)))
         self.store.complete_load(sub_hashes(_key(0)))
-        self.manager.poll_finished_jobs()
+        self._iteration()
+        self._iteration()
         self.assertEqual(self._loads()[1][0], sub_hashes(_key(1)))
         self.store.complete_load(sub_hashes(_key(1)))
-        (finished_job,) = self.manager.poll_finished_jobs()
+        (finished_job,) = self._iteration()
         self.assertEqual(finished_job.job_id, 3)
+        self._iteration()
         self.assertEqual(self._loads()[2], (sub_hashes(_key(2)), [48, 49, 50, 51]))
-
         self.store.complete_load(sub_hashes(_key(2)))
-        (finished_job,) = self.manager.poll_finished_jobs()
+        (finished_job,) = self._iteration()
         self.assertEqual(finished_job.job_id, 4)
         self.assertTrue(finished_job.success)
         self.assertEqual(self.store.pinned_hashes(), {})
@@ -996,8 +1019,11 @@ class TestPacedLoads(unittest.TestCase):
     def test_later_launch_failure_fails_job_once_in_flight_part_lands(self):
         self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
         self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self._iteration()
         self.store.fail_load = True
         self.store.complete_load(sub_hashes(_key(0)))
+        self.assertEqual(self._iteration(), [])
+        self.manager.on_step_started()
         (finished_job,) = self.manager.poll_finished_jobs()
         self.assertFalse(finished_job.success)
         self.assertEqual(finished_job.failed_device_block_ids, [10, 11])
@@ -1008,7 +1034,10 @@ class TestPacedLoads(unittest.TestCase):
     def test_failed_piece_drops_the_unlaunched_rest(self):
         self.manager.prepare_load([_key(0), _key(1), _key(2)], _ctx("r1"))
         self.manager.submit_load_job(3, [_key(0), _key(1), _key(2)], [10, 11, 12], "r1")
+        self._iteration()
         self.store.complete_load(sub_hashes(_key(0)), success=False)
+        self._iteration()
+        self.manager.on_step_started()
         (finished_job,) = self.manager.poll_finished_jobs()
         self.assertFalse(finished_job.success)
         self.assertEqual(len(self._loads()), 1)
@@ -1018,9 +1047,11 @@ class TestPacedLoads(unittest.TestCase):
     def test_drain_fails_unlaunched_part_and_never_launches_it(self):
         self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
         self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self._iteration()
         self.store.complete_load(sub_hashes(_key(0)))
         (finished_job,) = self.manager.drain_jobs({3})
         self.assertFalse(finished_job.success)
+        self._iteration()
         self.assertEqual(len(self._loads()), 1)
         self.assertEqual(self.store.pinned_hashes(), {})
         self.assertFalse(self.manager.has_pending_work())
@@ -1030,9 +1061,12 @@ class TestPacedLoads(unittest.TestCase):
         self.manager.prepare_load([_key(1), _key(2)], _ctx("r2"))
         self.manager.submit_load_job(3, [_key(0)], [10], "r1")
         self.manager.submit_load_job(4, [_key(1), _key(2)], [11, 12], "r2")
+        self._iteration()
         self.store.fail_load = True
         self.store.complete_load(sub_hashes(_key(0)))
-        finished = {job.job_id: job for job in self.manager.poll_finished_jobs()}
+        finished = {}
+        for _ in range(3):
+            finished.update({job.job_id: job for job in self._iteration()})
         self.assertTrue(finished[3].success)
         self.assertFalse(finished[4].success)
         self.assertEqual(self.store.pinned_hashes(), {})

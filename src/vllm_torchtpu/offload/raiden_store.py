@@ -136,7 +136,8 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # limit). The rest of a load job waits here and launches as earlier sub-blocks
 # land, so a long tier hit does not queue every later host<->device copy (the
 # step's sampled tokens, input and drafter uploads) behind gigabytes of KV.
-# Launches happen at the scheduler's polls, about once per step, so a job of B
+# Pieces launch when a step starts (on_step_started), so each lands under that
+# step's forward rather than beside its sampled-token copy back; a job of B
 # sub-blocks lands in at least ceil(B / N) steps and keeps its host entries
 # pinned that long: N trades tier-hit latency against step stalls.
 _LOAD_INFLIGHT_BLOCKS = envs.TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS
@@ -435,6 +436,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # and the local load sub-blocks launched and not yet polled terminal.
         self._queued_loads: deque[_QueuedLoad] = deque()
         self._local_loads_in_flight = 0
+        self._step_started_since_poll = False
 
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
@@ -1295,7 +1297,13 @@ class RaidenOffloadingManager(OffloadingManager):
             self._queued_loads.append(
                 _QueuedLoad(admission, local_hashes, dst_device_ids_for_local)
             )
-            self._launch_queued_loads()
+            # Launched by the next on_step_started (or poll).
+
+    def on_step_started(self) -> None:
+        """Launches queued loads when a step's output arrives, which is when
+        the next step has just started its forward on the device."""
+        self._step_started_since_poll = True
+        self._launch_queued_loads()
 
     def _launch_queued_loads(self) -> None:
         """Launches queued local load sub-blocks, oldest job first, while
@@ -1472,7 +1480,6 @@ class RaidenOffloadingManager(OffloadingManager):
             if self._maybe_retry_save(admission):
                 continue
             self._finalize(admission)
-        self._launch_queued_loads()
 
     def _maybe_retry_save(self, admission: Admission) -> bool:
         """Re-issue the failed subset of a store job's save, at most
@@ -1520,6 +1527,13 @@ class RaidenOffloadingManager(OffloadingManager):
     def poll_finished_jobs(self) -> list[FinishedJob]:
         """Poll raiden completion and return newly terminal jobs."""
         self._poll_once()
+        # A scheduling pass runs just before the step in flight ends, so a
+        # piece launched here would cross the host link beside that step's
+        # sampled-token copy back. Launch here only when no step started
+        # since the last pass, so loads still move without step outputs.
+        if not self._step_started_since_poll:
+            self._launch_queued_loads()
+        self._step_started_since_poll = False
         finished = self._finished
         self._finished = []
         return finished
