@@ -964,6 +964,7 @@ def sparse_mla_write_kv_shard(
     dcp_size: int = 1,
     interleave_size: int = 1,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    num_seqs: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Write one step's latents into this shard's nope and rope caches.
 
@@ -989,6 +990,7 @@ def sparse_mla_write_kv_shard(
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            num_seqs=num_seqs,
         )
     return update_sparse_mla_kv_cache(
         kv_cache_nope,
@@ -1000,6 +1002,7 @@ def sparse_mla_write_kv_shard(
         query_start_loc,
         nope_spec=nope_spec,
         rope_spec=rope_spec,
+        num_seqs=num_seqs,
     )
 
 
@@ -1143,6 +1146,7 @@ def sparse_mla_attention(
             query_start_loc_,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
+            num_seqs=request_distribution_[2],
         )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
@@ -1353,6 +1357,7 @@ def sparse_mla_attention_dcp(
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             dcp_axis_name=dcp_axis_name,
+            num_seqs=request_distribution_[2],
         )
 
         # A rank owning none of a token's top-k still has to be handed one
