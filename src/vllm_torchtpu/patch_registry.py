@@ -182,6 +182,11 @@ PATCHES = (
         "vllm_torchtpu.core.admit_off:patch_admit_off",
         ("engine_core",),
     ),
+    # After every patch that wraps SpinCondition.wait: inert unless one did.
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
     # After every patch of the KV cache manager, its groups and the block
     # pool: it checks the functions it encodes as they are installed.
     Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
