@@ -195,6 +195,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
     VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT: str = ""
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
@@ -1319,6 +1320,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED", default=False
     ),
+    # Compact prompt-end tail records in the host tier (128 or 640 token unit;
+    # empty disables L3-b). Host-only.
+    "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT": lambda: os.getenv(
+        "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT", ""
+    ).strip(),
     # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
     # report "divergent local hybrid hits", so the local prefix hit is the
     # attention groups' cached run even when HBM keeps no recurrent-state
