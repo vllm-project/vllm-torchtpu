@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import importlib.util
+import itertools
 import json
 from pathlib import Path
+
+import httpx
+import pytest
 
 
 def _load_toy_proxy_server():
@@ -34,6 +39,7 @@ def _load_toy_proxy_server():
 
 _toy_proxy_server = _load_toy_proxy_server()
 _AsciiSafeStreamEncoder = _toy_proxy_server._AsciiSafeStreamEncoder
+_env_bool = _toy_proxy_server._env_bool
 _replace_prompt_with_rendered_token_ids = (
     _toy_proxy_server._replace_prompt_with_rendered_token_ids
 )
@@ -207,7 +213,12 @@ def test_prepare_decode_request_bypasses_multimodal_and_echo() -> None:
         ],
     }
     assert _has_non_text_chat_content(mm_req["messages"]) is True
-    assert _should_reuse_chat_prompt_token_ids("/v1/chat/completions", mm_req) is False
+    assert (
+        _should_reuse_chat_prompt_token_ids(
+            "/v1/chat/completions", mm_req, enabled=True
+        )
+        is False
+    )
 
     decode_mm, reused_mm = _prepare_decode_request(
         "/v1/chat/completions",
@@ -238,28 +249,151 @@ def test_prepare_decode_request_bypasses_multimodal_and_echo() -> None:
     assert decode_echo["messages"] == echo_req["messages"]
 
 
-def test_prepare_decode_request_handles_missing_or_malformed_token_ids() -> None:
+def test_prepare_decode_request_handles_missing_or_malformed_token_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(_toy_proxy_server, "_WARNED_PROMPT_TOKEN_IDS_FALLBACK", False)
     req_data = {
         "model": "test-model",
         "messages": [{"role": "user", "content": "hello"}],
     }
-    for bad_resp in [
-        {},
-        {"prompt_token_ids": None},
-        {"prompt_token_ids": []},
-        {"prompt_token_ids": [True, 1]},
-        {"prompt_token_ids": [-1, 2]},
-    ]:
+    with caplog.at_level("WARNING", logger=_toy_proxy_server.logger.name):
+        for bad_resp in [
+            {},
+            {"prompt_token_ids": None},
+            {"prompt_token_ids": []},
+            {"prompt_token_ids": [True, 1]},
+            {"prompt_token_ids": [-1, 2]},
+        ]:
+            decode_req, reused = _prepare_decode_request(
+                "/v1/chat/completions",
+                req_data,
+                {"uuid": 11},
+                bad_resp,
+                reuse_prompt_token_ids=True,
+                compact_messages=True,
+            )
+            assert reused is None
+            assert "prompt_token_ids" not in decode_req["kv_transfer_params"]
+            assert decode_req["messages"] == req_data["messages"]
+
+    warnings = [
+        r for r in caplog.records if "PROXY_REUSE_PROMPT_TOKEN_IDS" in r.message
+    ]
+    assert len(warnings) == 1
+    assert "falling back" in warnings[0].message
+
+
+def test_prepare_decode_request_skips_when_prefill_omits_kv_transfer_params() -> None:
+    req_data = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    for empty_kv in (None, {}):
         decode_req, reused = _prepare_decode_request(
             "/v1/chat/completions",
             req_data,
-            {"uuid": 11},
-            bad_resp,
+            empty_kv,
+            {"prompt_token_ids": [1, 2, 3]},
             reuse_prompt_token_ids=True,
             compact_messages=True,
         )
         assert reused is None
+        assert "kv_transfer_params" not in decode_req
+        assert decode_req["messages"] == req_data["messages"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "default", "expected"),
+    [
+        (None, False, False),
+        (None, True, True),
+        ("", False, False),
+        ("   ", True, True),
+        ("0", True, False),
+        ("false", True, False),
+        ("NO", True, False),
+        ("off", True, False),
+        ("1", False, True),
+        ("true", False, True),
+        ("Yes", False, True),
+        ("ON", False, True),
+    ],
+)
+def test_env_bool_parses_explicit_literals_and_empty_default(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str | None,
+    default: bool,
+    expected: bool,
+) -> None:
+    name = "TEST_PROXY_BOOL_FLAG"
+    if raw is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, raw)
+    assert _env_bool(name, default) is expected
+
+
+def test_env_bool_rejects_unrecognized_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_PROXY_BOOL_FLAG", "flase")
+    with pytest.raises(ValueError, match="Invalid boolean value"):
+        _env_bool("TEST_PROXY_BOOL_FLAG", False)
+
+
+@pytest.mark.parametrize(
+    ("reuse_env", "compact_env", "expect_reused", "expect_compacted"),
+    [
+        (None, None, False, False),
+        ("", "", False, False),
+        ("0", "0", False, False),
+        ("false", "off", False, False),
+        ("1", "0", True, False),
+        ("true", "false", True, False),
+        ("1", "1", True, True),
+        ("on", "yes", True, True),
+    ],
+)
+def test_env_vars_control_prepare_decode_request_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    reuse_env: str | None,
+    compact_env: str | None,
+    expect_reused: bool,
+    expect_compacted: bool,
+) -> None:
+    if reuse_env is None:
+        monkeypatch.delenv("PROXY_REUSE_PROMPT_TOKEN_IDS", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_REUSE_PROMPT_TOKEN_IDS", reuse_env)
+    if compact_env is None:
+        monkeypatch.delenv("PROXY_COMPACT_DECODE_MESSAGES", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_COMPACT_DECODE_MESSAGES", compact_env)
+
+    reloaded = _load_toy_proxy_server()
+    req_data = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello world"}],
+    }
+    decode_req, reused = reloaded._prepare_decode_request(
+        "/v1/chat/completions",
+        req_data,
+        {"uuid": 19},
+        {"prompt_token_ids": [10, 20, 30]},
+    )
+
+    if expect_reused:
+        assert reused == 3
+        assert decode_req["kv_transfer_params"]["prompt_token_ids"] == [10, 20, 30]
+    else:
+        assert reused is None
         assert "prompt_token_ids" not in decode_req["kv_transfer_params"]
+
+    if expect_compacted:
+        assert decode_req["messages"] == [{"role": "user", "content": ""}]
+    else:
         assert decode_req["messages"] == req_data["messages"]
 
 
@@ -297,12 +431,9 @@ def test_prepare_decode_request_respects_disable_and_no_compact_flags() -> None:
     assert decode_disabled["messages"] == req_data["messages"]
 
 
-def test_chat_completions_e2e_proxy_reuses_prefill_token_ids() -> None:
-    import asyncio
-    import itertools
-
-    import httpx
-
+def test_chat_completions_e2e_proxy_reuses_prefill_token_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen_prefill: list[dict] = []
     seen_decode: list[dict] = []
 
@@ -332,6 +463,10 @@ def test_chat_completions_e2e_proxy_reuses_prefill_token_ids() -> None:
             headers={"content-type": "text/event-stream"},
         )
 
+    router = _toy_proxy_server._DecodeRouter(1, "round_robin", 0.0)
+    monkeypatch.setattr(_toy_proxy_server, "_REUSE_PROMPT_TOKEN_IDS", True)
+    monkeypatch.setattr(_toy_proxy_server, "_COMPACT_DECODE_MESSAGES", True)
+
     async def _run() -> None:
         app = _toy_proxy_server.app
         prefill_client = httpx.AsyncClient(
@@ -340,14 +475,22 @@ def test_chat_completions_e2e_proxy_reuses_prefill_token_ids() -> None:
         decode_client = httpx.AsyncClient(
             transport=httpx.MockTransport(decode_handler), base_url="http://decode"
         )
-        app.state.prefill_clients = [
-            {"client": prefill_client, "host": "prefill", "port": 8400, "id": 0}
-        ]
-        app.state.decode_clients = [
-            {"client": decode_client, "host": "decode", "port": 9400, "id": 0}
-        ]
-        app.state.prefill_iterator = itertools.cycle([0])
-        app.state.decode_router = _toy_proxy_server._DecodeRouter(1, "round_robin", 0.0)
+        monkeypatch.setattr(
+            app.state,
+            "prefill_clients",
+            [{"client": prefill_client, "host": "prefill", "port": 8400, "id": 0}],
+            raising=False,
+        )
+        monkeypatch.setattr(
+            app.state,
+            "decode_clients",
+            [{"client": decode_client, "host": "decode", "port": 9400, "id": 0}],
+            raising=False,
+        )
+        monkeypatch.setattr(
+            app.state, "prefill_iterator", itertools.cycle([0]), raising=False
+        )
+        monkeypatch.setattr(app.state, "decode_router", router, raising=False)
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://proxy"
@@ -384,5 +527,5 @@ def test_chat_completions_e2e_proxy_reuses_prefill_token_ids() -> None:
     assert "return_token_ids" not in seen_decode[0]
     assert seen_decode[0]["stream"] is True
     assert seen_decode[0]["max_tokens"] == 16
-    assert _toy_proxy_server.app.state.decode_router.inflight == [0]
-    assert _toy_proxy_server.app.state.decode_router.dispatched == [1]
+    assert router.inflight == [0]
+    assert router.dispatched == [1]

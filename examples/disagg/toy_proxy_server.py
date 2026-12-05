@@ -141,11 +141,23 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+_TRUE_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "no", "off"})
+
+
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
-    if val is None:
+    if val is None or not val.strip():
         return default
-    return val.strip().lower() not in ("0", "false", "no", "off", "")
+    normalized = val.strip().lower()
+    if normalized in _TRUE_BOOL_VALUES:
+        return True
+    if normalized in _FALSE_BOOL_VALUES:
+        return False
+    raise ValueError(
+        f"Invalid boolean value for {name}: {val!r} "
+        "(expected one of 1/true/yes/on or 0/false/no/off)"
+    )
 
 
 # Retries here are deliberately limited to failures that provably occur before
@@ -172,8 +184,9 @@ def _env_bool(name: str, default: bool) -> bool:
 _PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _MAX_ATTEMPTS = max(1, _env_int("PROXY_MAX_ATTEMPTS", 5))
 _RETRY_BASE_DELAY_S = _env_float("PROXY_RETRY_BASE_DELAY_S", 0.5)
-_REUSE_PROMPT_TOKEN_IDS = _env_bool("PROXY_REUSE_PROMPT_TOKEN_IDS", True)
-_COMPACT_DECODE_MESSAGES = _env_bool("PROXY_COMPACT_DECODE_MESSAGES", True)
+_REUSE_PROMPT_TOKEN_IDS = _env_bool("PROXY_REUSE_PROMPT_TOKEN_IDS", False)
+_COMPACT_DECODE_MESSAGES = _env_bool("PROXY_COMPACT_DECODE_MESSAGES", False)
+_WARNED_PROMPT_TOKEN_IDS_FALLBACK = False
 
 
 def _log_unsafe_transport_failure(
@@ -332,6 +345,26 @@ def _compact_messages_for_token_reuse(req_data: dict) -> list[dict[str, Any]] | 
     return None
 
 
+def _warn_prompt_token_ids_fallback_once(prefill_response_json: dict) -> None:
+    """Log a one-shot warning when Prefill omits or returns bad prompt_token_ids."""
+    global _WARNED_PROMPT_TOKEN_IDS_FALLBACK
+    if _WARNED_PROMPT_TOKEN_IDS_FALLBACK:
+        return
+    _WARNED_PROMPT_TOKEN_IDS_FALLBACK = True
+    if "prompt_token_ids" not in prefill_response_json:
+        detail = "key 'prompt_token_ids' missing from Prefill response"
+    else:
+        raw = prefill_response_json.get("prompt_token_ids")
+        detail = f"unexpected prompt_token_ids type={type(raw).__name__}"
+        if isinstance(raw, list):
+            detail = f"{detail} len={len(raw)}"
+    logger.warning(
+        "PROXY_REUSE_PROMPT_TOKEN_IDS is enabled, but %s; falling back to "
+        "forwarding full messages to Decode (logged once).",
+        detail,
+    )
+
+
 def _prepare_decode_request(
     api: str,
     req_data: dict,
@@ -346,7 +379,7 @@ def _prepare_decode_request(
     kv_params = dict(kv_transfer_params) if kv_transfer_params else {}
     reused_count: int | None = None
 
-    if _should_reuse_chat_prompt_token_ids(
+    if kv_params and _should_reuse_chat_prompt_token_ids(
         api, req_data, enabled=reuse_prompt_token_ids
     ):
         prompt_token_ids = prefill_response_json.get("prompt_token_ids")
@@ -362,6 +395,8 @@ def _prepare_decode_request(
                 compacted = _compact_messages_for_token_reuse(req_data)
                 if compacted is not None:
                     decode_req_data["messages"] = compacted
+        else:
+            _warn_prompt_token_ids_fallback_once(prefill_response_json)
 
     if kv_params:
         decode_req_data["kv_transfer_params"] = kv_params
@@ -732,7 +767,11 @@ async def _handle_completions(api: str, request: Request):
         )
 
         decode_req_data, reused_prompt_tokens = _prepare_decode_request(
-            api, req_data, kv_transfer_params, response_json
+            api,
+            req_data,
+            kv_transfer_params,
+            response_json,
+            reuse_prompt_token_ids=reuse_token_ids,
         )
         reused_log = (
             f" reused_prompt_tokens={reused_prompt_tokens}"
