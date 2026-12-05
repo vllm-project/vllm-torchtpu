@@ -599,12 +599,20 @@ def fill(
         out[name] = pad(name, torch.stack(words).to(i32))
     # The row quarantine's live rows (word 0): the step's live row count over
     # every rank, the same on each, by which the kernel masks its flag bits
-    # (bit i of a rank's row counts only while shard_row0 + i < it). The
-    # build names the table only when it lays the quarantine.
+    # (bit i of a rank's row counts only while shard_row0 + i < it); word 1:
+    # the call's stamp (mk_tables.stamp, the step program's operand
+    # tables["stamp"]), which the kernel writes into the flag row it raises.
+    # The build names the table only when it lays the quarantine.
     if spec.get("sum_live"):
         name = spec["sum_live"]
+        if "stamp" not in tables:
+            raise ValueError(
+                f"step table {name!r}: the row quarantine's table takes the "
+                "call's stamp (tables['stamp']), and this step has none"
+            )
         words = [torch.zeros((), dtype=i32, device=dev)] * 8
         words[0] = tables["live"][0:1].to(i32).reshape(())
+        words[1] = tables["stamp"][0:1].to(i32).reshape(())
         out[name] = pad(name, torch.stack(words).to(i32))
 
     # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.

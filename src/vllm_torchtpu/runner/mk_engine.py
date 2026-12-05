@@ -372,7 +372,8 @@ def step_model_class() -> type:
             self.check_acc = check_acc
             # The DCP member as a device operand (MT.member_operand).
             self.member = member
-            # Layer 0's entry test of the row quarantine (run_step).
+            # Layer 0's entry test of the row quarantine (run_step); such a
+            # step also takes the call's stamp operand.
             self.entry_test = entry_test
 
         def forward(
@@ -381,11 +382,12 @@ def step_model_class() -> type:
             positions: torch.Tensor,
             scratch: list[torch.Tensor],
             order: torch.Tensor | None = None,
+            stamp: torch.Tensor | None = None,
             inputs_embeds: torch.Tensor | None = None,
         ) -> torch.Tensor:
             del inputs_embeds
             md = get_forward_context().attn_metadata[self.md_layer]
-            return run_step(self, md, input_ids, positions, scratch, order)
+            return run_step(self, md, input_ids, positions, scratch, order, stamp)
 
     _STEP_MODEL_CLS = MkStepModel
     return MkStepModel
@@ -398,6 +400,7 @@ def run_step(
     positions: torch.Tensor,
     scratch: list[torch.Tensor],
     order: torch.Tensor | None = None,
+    stamp: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """A bucket's step (MkStepModel.forward's body): the tables from the
     attention metadata, the embedding, the op and the final norm. With an
@@ -406,7 +409,8 @@ def run_step(
     share-order slots before the tables, and the output rows put back in
     batch order. With the step's `entry_test` (the row quarantine) layer 0's
     rows go through mk_tables.entry_quarantine before the op and the step
-    returns (rows, the entry mask in slot order)."""
+    returns (rows, the entry mask in slot order); `stamp`, int32 [1], is the
+    call's stamp, which the op's fill lays as tables["stamp"]."""
     seq_lens, qsl, block_tables = md.seq_lens, md.query_start_loc, md.block_tables
     if order is not None:
         input_ids, positions, seq_lens, qsl, block_tables = MT.permute_step(
@@ -415,6 +419,8 @@ def run_step(
     tables = MT.fill_tables(
         seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
     )
+    if stamp is not None:
+        tables["stamp"] = stamp
     if envs.TPU_MK_CUT_TABLE_CHECK:
         engine_rows = MT.engine_write_rows(
             seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
@@ -502,6 +508,9 @@ class MkEngine:
     # checkpoint's activation bound failed at bind (_quar_bind).
     quar_buckets: frozenset[int] = frozenset()
     bound_why: str | None = None
+    # Calls made of each row quarantine bucket's program, from which each
+    # call's stamp is taken (mk_tables.stamp).
+    stamp_calls: dict[int, int]
 
     @classmethod
     def maybe_create(cls, runner: Any) -> MkEngine | None:
@@ -565,6 +574,7 @@ class MkEngine:
         self.layer_pools: list = []
         self.logits_fn: Any = None
         self._flag_reads = []
+        self.stamp_calls = {}
         self.order_on = bool(envs.TPU_MK_CUT_SHARE_ORDER)
         self.share_scan = {}
         # Admitted steps the order ran on, those it moved a request in, and
@@ -1082,9 +1092,8 @@ class MkEngine:
             # (the counts a check read, zeroed before this call on the step
             # thread: every step taken before reads them, none after)
             self.ops[bucket].clear_counters()
-        if not self._ordered(bucket):
-            got = self.steps[bucket](input_ids, positions, self.scratch)
-        else:
+        args: list[torch.Tensor | None] = []
+        if self._ordered(bucket):
             key = (bucket, tuple(order or ()))
             memo = self._operand_memo
             if memo is not None and memo[0] == key:
@@ -1093,7 +1102,14 @@ class MkEngine:
                 operand = MT.order_operand(order or [], bucket // MT.ROWS_PER_REQ)
                 dev = torch.from_numpy(operand).to(input_ids.device)
                 self._operand_memo = (key, dev)
-            got = self.steps[bucket](input_ids, positions, self.scratch, dev)
+            args.append(dev)
+        if self._quar(bucket):
+            # (a fresh operand each call: a call still in flight keeps its own)
+            n = self.stamp_calls.get(bucket, 0)
+            self.stamp_calls[bucket] = n + 1
+            st = torch.tensor([MT.stamp(n)], dtype=torch.int32)
+            args += [None] * (1 - len(args)) + [st.to(input_ids.device)]
+        got = self.steps[bucket](input_ids, positions, self.scratch, *args)
         if isinstance(got, tuple):
             # (a bucket with the row quarantine: its rows and layer 0's entry
             # mask, which the step's flag take reads)

@@ -1564,10 +1564,21 @@ class CounterRows:
 # attention input N1, 1 the MoE input N2); a later raise ORs its mask in and
 # keeps both. Only live rows raise: the kernel masks the bits by the step
 # table "sum_live" (word 0, the step's live rows), which `mk_program.fill`
-# lays.
-QUAR_MASK, QUAR_LAYER, QUAR_POINT = 0, 1, 2
+# lays. Word QUAR_STAMP holds the stamp of the call that last wrote the row,
+# sum_live's word 1 (`stamp`); a cleared row holds 0, which no call lays. The
+# check reads every raised mask bit whatever the stamp.
+QUAR_MASK, QUAR_LAYER, QUAR_POINT, QUAR_STAMP = 0, 1, 2, 3
 QUAR_WORDS = 3
 QUAR_POINTS = ("N1", "N2")
+# Stamps run 1 to STAMP_MOD and wrap to 1: positive int32, never 0.
+STAMP_MOD = 0x7FFFFFFF
+
+
+def stamp(n: int) -> int:
+    """The stamp of a bucket's n-th call (n from 0)."""
+    return n % STAMP_MOD + 1
+
+
 # The first layer of a request whose rows layer 0's entry test zeroed.
 QUAR_ENTRY = "entry"
 

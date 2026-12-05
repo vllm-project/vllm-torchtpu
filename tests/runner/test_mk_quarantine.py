@@ -307,11 +307,15 @@ def quar_engine(monkeypatch, g, entry=None, live=12):
     eng._pending_reqs, eng.scratch = live, []
     eng.flag_check, eng._flag_reads = True, []
     eng.quar_buckets = frozenset({64})
+    eng.stamp_calls = {}
     eng._step_ids = {i: f"cmpl-{i}" for i in range(live)}
     n = op.flags.rows
     mask = torch.zeros(64, dtype=torch.int32) if entry is None else entry
+    eng.stamps_seen = []
 
-    def step(ids, pos, scratch):
+    def step(ids, pos, scratch, order, stamp):
+        assert order is None
+        eng.stamps_seen.append(stamp)
         op.flags_dev = torch.from_numpy(g[:n].copy())
         return ids * 2, mask.clone()
 
@@ -607,7 +611,7 @@ def test_exporting_connector_names_a_producer_or_an_offloading_tier():
     )
 
 
-def _fill_with_sum_live(sum_live, seq, qsl):
+def _fill_with_sum_live(sum_live, seq, qsl, stamp=7):
     from vllm_torchtpu.runner import mk_program as MP
 
     world, il, t, page, cap = 4, 4, 4, 256, 4096
@@ -622,6 +626,8 @@ def _fill_with_sum_live(sum_live, seq, qsl):
         torch.tensor(seq, dtype=torch.int32), torch.tensor(qsl, dtype=torch.int32),
         torch.from_numpy(bt), rows, g,
     )  # fmt: skip
+    if stamp is not None:
+        tb["stamp"] = torch.tensor([stamp], dtype=torch.int32)
     spec = {"slots": slots, "req_words": 8, "share_row0": 0, "T": t,
             "world": world, "il": il, "member": 0, "ctx_cap": cap, "nl": [],
             "gscal": [], "trig": [], "grid_pt": 128, "dsa": {},
@@ -637,10 +643,88 @@ def test_fill_lays_sum_live_as_the_steps_live_rows():
     tb, out = _fill_with_sum_live("sum_live", seq, qsl)
     got = out["sum_live"].tolist()
     assert got[0] == int(tb["live"][0]) == 4 * len(seq), got
-    assert got[1:] == [0] * 7, got
+    assert got[1] == 7 and got[2:] == [0] * 6, got
     assert out["sum_live"].dtype == torch.int32
+    _, out = _fill_with_sum_live("sum_live", seq, qsl, stamp=MT.STAMP_MOD)
+    assert out["sum_live"].tolist()[1] == 0x7FFFFFFF
+
+
+def test_fill_refuses_a_quarantine_step_without_its_stamp():
+    with pytest.raises(ValueError, match="stamp"):
+        _fill_with_sum_live("sum_live", [100, 200], [0, 4, 8], stamp=None)
 
 
 def test_fill_lays_no_sum_live_without_the_quarantine():
     _, out = _fill_with_sum_live(None, [100, 200], [0, 4, 8])
     assert "sum_live" not in out
+
+
+# ---------------------------------------------------------------- the stamp
+
+
+def test_stamps_are_positive_int32_never_0_and_wrap_to_1():
+    got = [MT.stamp(n) for n in range(5)]
+    assert got == [1, 2, 3, 4, 5]
+    assert MT.STAMP_MOD == 0x7FFFFFFF == 2**31 - 1
+    assert MT.stamp(MT.STAMP_MOD - 1) == 0x7FFFFFFF
+    assert MT.stamp(MT.STAMP_MOD) == 1
+    assert MT.stamp(2 * MT.STAMP_MOD + 4) == 5
+    for n in (0, 1, MT.STAMP_MOD - 1, MT.STAMP_MOD, 3 * MT.STAMP_MOD - 1):
+        s = MT.stamp(n)
+        assert 0 < s <= 0x7FFFFFFF
+        assert int(torch.tensor([s], dtype=torch.int32)) == s
+
+
+def test_each_call_of_a_quarantine_bucket_takes_a_fresh_stamp(monkeypatch):
+    """Consecutive calls take stamps 1, 2, 3, each in its own int32 [1]
+    operand (a call in flight keeps its own); at the wrap the stamp goes from
+    0x7FFFFFFF to 1, never 0."""
+    g = gathered(union_rows(), quar_rows())
+    eng = quar_engine(monkeypatch, g)
+    ids = torch.zeros(64, dtype=torch.int32)
+    for _ in range(3):
+        eng._run(64, ids, ids, None)
+    seen = eng.stamps_seen
+    assert [int(s) for s in seen] == [1, 2, 3]
+    assert all(s.dtype == torch.int32 and s.shape == (1,) for s in seen)
+    assert len({id(s) for s in seen}) == 3
+    assert seen[0].data_ptr() != seen[1].data_ptr()
+    eng.stamp_calls[64] = MT.STAMP_MOD - 1
+    eng._run(64, ids, ids, None)
+    eng._run(64, ids, ids, None)
+    assert [int(s) for s in seen[3:]] == [0x7FFFFFFF, 1]
+    assert eng.stamp_calls == {64: MT.STAMP_MOD + 1}
+
+
+def test_a_bucket_without_the_quarantine_takes_no_stamp(monkeypatch):
+    g = gathered(union_rows(), quar_rows())
+    eng = quar_engine(monkeypatch, g)
+    eng.quar_buckets = frozenset()
+    calls = []
+    eng.steps = {64: lambda *a: calls.append(a) or a[0]}
+    eng._run(64, torch.zeros(64), torch.zeros(64), None)
+    assert len(calls[0]) == 3 and eng.stamp_calls == {}
+
+
+def test_run_step_hands_the_stamp_to_the_ops_tables(monkeypatch):
+    from vllm_torchtpu import mk_envs as envs
+
+    monkeypatch.setattr(envs, "TPU_MK_CUT_TABLE_CHECK", False)
+    row_req = torch.tensor([0] * 4 + [-1] * 12, dtype=torch.int32)
+    monkeypatch.setattr(MT, "fill_tables", lambda *a, **k: {"row_req": row_req})
+    seen = []
+
+    def op(backbone, h_cols, h_full, tables, scratch):
+        seen.append(dict(tables))
+        return h_full
+
+    step = types.SimpleNamespace(
+        rows=16, geometry=None, backbone=_EntryBackbone(torch.ones((16, 8))),
+        op=op, cols=(0, 4), check_acc=None, member=None, entry_test=True,
+    )  # fmt: skip
+    md = types.SimpleNamespace(seq_lens=None, query_start_loc=None, block_tables=None)
+    st = torch.tensor([9], dtype=torch.int32)
+    mk_engine.run_step(step, md, torch.zeros(16), torch.zeros(16), [], None, st)
+    assert seen[-1]["stamp"] is st
+    mk_engine.run_step(step, md, torch.zeros(16), torch.zeros(16), [])
+    assert "stamp" not in seen[-1]
