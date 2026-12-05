@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 LOAD_FORMAT = "megakernel"
 # Model architectures with megakernel programs: the module whose ``FAMILY``
 # builds them, imported on first use.
-FAMILIES: dict[str, str] = {}
+FAMILIES: dict[str, str] = {
+    "DeepseekV41ForCausalLM": "vllm_torchtpu.megakernel.deepseek_v41.program",
+}
 
 
 def architecture(vllm_config: Any) -> str:
