@@ -435,6 +435,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED": env_bool(
         "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", default=True
     ),
+    "VLLM_TPU_FUSED_DRAFT_ALL_STEPS": env_bool(
+        "VLLM_TPU_FUSED_DRAFT_ALL_STEPS", default=False
+    ),
     "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL": env_bool(
         "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL", default=False
     ),
