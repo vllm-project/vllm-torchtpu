@@ -168,6 +168,18 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # API-server patches, each installed only when its
+    # additional_config["tpu_frontend"] option is on (frontend_options).
+    Patch(
+        "vllm_torchtpu.frontend_options:install_tokenize_prefix_cache",
+        ("platform_activation",),
+        vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.frontend_options:install_detok_prompt_tail",
+        ("platform_activation",),
+        vllm_config=True,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

@@ -11,7 +11,7 @@ call `apply(stage, model_config=..., vllm_config=...)` to apply them.
 | --- | --- | --- |
 | `import` | `env_override.py`, after early environment setup | Import-time prerequisites, currently the JAX Pallas lowering patch. |
 | `pre_register` | `TpuPlatform.pre_register_and_update`, before `EngineArgs` builds the first `VllmConfig` | `VllmConfig` patches whose effect must precede `TpuPlatform.check_and_update_config` in `VllmConfig.__post_init__`. |
-| `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches and model-specific patches with `vllm_config.model_config` and `vllm_config`. |
+| `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches, model-specific patches with `vllm_config.model_config` and `vllm_config`, and patches an engine-config option turns on (with `vllm_config`). |
 | `engine_core` | `_run_engine_core_with_tpu_patches` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point. |
 | `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers. |
 | `model_load` | `TPUWorker.load_model`, before the model runner loads the model | Model-specific patches with `self.model_config` and `self.vllm_config`. |
@@ -52,7 +52,7 @@ Patch(
 | `target` | `module:callable` imports the module and invokes the named callable. A bare module path imports it for its side effects. The exact target string is the completion key. |
 | `stages` | Tuple of supported stage names at which the entry is eligible. |
 | `model_config` | Defaults to `False`. When `True`, the callback receives `model_config` as a keyword argument, possibly `None`. |
-| `vllm_config` | Defaults to `False`. When `True`, the callback receives `vllm_config` as a keyword argument, possibly `None`. |
+| `vllm_config` | Defaults to `False`. When `True`, the callback receives `vllm_config` as a keyword argument, possibly `None`. Return `False` while the option that enables the patch is off, so a later engine config can still turn it on. |
 | `refresh` | Optional lazy target invoked on subsequent eligible calls after the primary target completes. It receives no arguments. |
 
 Prefer an explicit callback for additions. The existing bare-module entry for
