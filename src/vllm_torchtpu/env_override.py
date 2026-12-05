@@ -234,6 +234,7 @@ def _patch_fast_compiled_call() -> None:
         drop_global_state=envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE,
         memo=envs.VLLM_TPU_FAST_CALL_GUARD_MEMO,
         log_every=envs.VLLM_TPU_FAST_CALL_LOG_EVERY,
+        helpers=envs.VLLM_TPU_FAST_CALL_HELPERS,
     )
 
 
