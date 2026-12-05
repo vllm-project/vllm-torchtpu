@@ -60,6 +60,9 @@ from vllm_torchtpu.runner.model_runner_registry import select_model_runner
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker.exos_prefetch_cleanup import (
+    cleanup_exos_prefetch_after_load,
+)
 from vllm_torchtpu.worker.kv_budget_pin import pin_kv_budget
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -596,6 +599,12 @@ class TPUWorker(WorkerBase):
         return bool(pinned)
 
     def determine_available_memory(self) -> int:
+        # Optional (default-OFF) cross-rank-safe Exos prefetch tmpfs cleanup
+        # strictly after load_model() and before KV / host-tier allocation.
+        cleanup_exos_prefetch_after_load(
+            local_rank=self.local_rank,
+            release_heap_fn=_release_free_host_heap,
+        )
         # To determine a reasonable kv_cache_memory_bytes for a specific vllm
         # setup, users can run vllm without this flag, and collect the
         # total_hbm_avail_gb value logged later in this function -- only from

@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
+    VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD: bool = False
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_KV_TRANSFER_PORT: str = "9100"
@@ -1394,6 +1395,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # after loading into TPU HBM.
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
+    ),
+    # Synchronously unlink EXOS_MODEL_PREFETCH_DIR (/dev/shm/exos-model-prefetch*)
+    # and release free host heap (gc + tcmalloc/malloc_trim) after all PP/TP
+    # ranks finish load_model() and strictly before determine_available_memory()
+    # / initialize_from_config() allocates KV host-tier buffers. Default-OFF.
+    "VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD": env_bool(
+        "VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD", default=False
     ),
     # KV transfer / Raiden knobs. Each getter in distributed/utils.py
     # documents what its knob does; this is the parsing and the default.

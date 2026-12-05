@@ -24,6 +24,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.worker.exos_prefetch_cleanup import (
+    cleanup_exos_prefetch_after_load,
+)
 
 
 class TpuMultiprocExecutor(MultiprocExecutor):
@@ -40,6 +43,13 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         return specs
 
     def determine_available_memory(self) -> list[int]:
+        # All worker processes have finished collective_rpc("load_model") by
+        # this point; unlink Exos tmpfs prefetch synchronously (when enabled)
+        # before workers allocate KV / host-tier buffers.
+        cleanup_exos_prefetch_after_load(
+            local_rank=0,
+            use_dist_barrier=False,
+        )
         available = super().determine_available_memory()
         adopt_worker_num_gpu_blocks_override(self)
         return available
