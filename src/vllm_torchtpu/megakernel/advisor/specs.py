@@ -19,11 +19,12 @@ import importlib
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, get_args
+from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, get_args
 
 from vllm_torchtpu.megakernel.core import errors
+from vllm_torchtpu.megakernel.core.exec_spec import Tiles
 
 from .constants import (
     CALIBRATION_DIR,
@@ -33,6 +34,7 @@ from .constants import (
     CORE_MODULE_FAMILIES,
     CORE_SUPPORTED_DTYPES,
     DECODER_COVERAGE_STATEMENT,
+    DEFAULT_PHASE,
     DTYPE_BYTES,
     EFFICIENCY_BRACKETS,
     HBM_UTILIZATION_CAP,
@@ -48,8 +50,6 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
-    from vllm_torchtpu.megakernel.core.exec_spec import Tiles
-
     from .chips import ChipSpec
     from .models import ModelProfile, ParallelLayout
 
@@ -122,11 +122,18 @@ MEASUREMENTS_RING_PLAN_KEYS: frozenset[str] = frozenset(
         "compiler_spill_reserve_bytes",
     }
 )
+ALLOWED_RING_PLAN_KEYS: frozenset[str] = MEASUREMENTS_RING_PLAN_KEYS
+ALLOWED_EFFICIENCY_KEYS: frozenset[str] = frozenset(
+    {"eta_hbm", "eta_dense", "eta_moe_grouped", "eta_ici"}
+)
 MEASUREMENTS_COLLECTIVE_KEYS: frozenset[str] = frozenset(
     {"path", "op", "group_size", "latency_us", "mean_latency_us", "n", "bytes"}
 )
 
 __all__ = [
+    "ALLOWED_EFFICIENCY_KEYS",
+    "ALLOWED_RING_PLAN_KEYS",
+    "ALLOWED_WORKLOAD_MAPPING_KEYS",
     "BUCKET_CONSUMER_STATUS",
     "BUCKET_SCHEDULE_SCHEMA",
     "CORE_MODULE_FAMILIES",
@@ -175,11 +182,18 @@ __all__ = [
     "load_strict_json",
     "measurements_for_phase",
     "measurements_for_workload",
+    "opt_bool_field",
+    "opt_enum_field",
+    "opt_float_field",
+    "opt_int_field",
+    "opt_nullable_float_field",
     "public_calibration_path",
+    "reject_unknown_keys",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
     "scope_ui_status",
+    "workload_spec_from_mapping",
 ]
 
 
@@ -443,7 +457,7 @@ class _ParsedSourceMeta:
     step_unit: StepUnit = ""
 
 
-def _reject_unknown_keys(
+def reject_unknown_keys(
     mapping: Mapping[str, object], allowed: frozenset[str], context: str
 ) -> None:
     """Raise `MegakernelConfigError` when `mapping` contains undocumented keys."""
@@ -479,7 +493,7 @@ def _parse_measurements_source(
 ) -> _ParsedSourceMeta:
     """Parse and validate the `source` metadata block in measurements JSON."""
     source_map = optional_mapping(payload.get("source"), "source")
-    _reject_unknown_keys(source_map, MEASUREMENTS_SOURCE_KEYS, "source")
+    reject_unknown_keys(source_map, MEASUREMENTS_SOURCE_KEYS, "source")
     for text_key in ("desc", "provenance"):
         if text_key in source_map:
             scalar_str(source_map[text_key], f"source.{text_key}")
@@ -877,7 +891,7 @@ def measurements_for_workload(
 def _parse_one_collective_call(idx: int, entry: Mapping[str, object]) -> CollectiveCall:
     """Validate and normalize one collective call mapping from JSON."""
     prefix = f"collectives[{idx}]"
-    _reject_unknown_keys(entry, MEASUREMENTS_COLLECTIVE_KEYS, prefix)
+    reject_unknown_keys(entry, MEASUREMENTS_COLLECTIVE_KEYS, prefix)
     if "latency_us" not in entry:
         msg = f"{prefix} missing required 'latency_us'"
         raise errors.MegakernelConfigError(msg)
@@ -942,7 +956,7 @@ def _parse_ring_plan(ring_plan_raw: object) -> RingPlan | None:
     if ring_plan_raw is None:
         return None
     ring_map = optional_mapping(ring_plan_raw, "ring_plan")
-    _reject_unknown_keys(ring_map, MEASUREMENTS_RING_PLAN_KEYS, "ring_plan")
+    reject_unknown_keys(ring_map, ALLOWED_RING_PLAN_KEYS, "ring_plan")
     defaults = (
         ("dense_slots", 2),
         ("expert_slots", 2),
@@ -1007,7 +1021,7 @@ def _parse_nonneg_quantiles(
     stats_map = optional_mapping(payload.get(field_name), field_name)
     if not stats_map:
         return None, None, 0
-    _reject_unknown_keys(stats_map, allowed_keys, field_name)
+    reject_unknown_keys(stats_map, allowed_keys, field_name)
     if "p50" not in stats_map:
         msg = f"{field_name} requires 'p50' when non-empty"
         raise errors.MegakernelConfigError(msg)
@@ -1037,7 +1051,7 @@ def _parse_step_time(
     if isinstance(step_time_raw, Mapping):
         if not step_time_raw:
             return None
-        _reject_unknown_keys(step_time_raw, MEASUREMENTS_STEP_TIME_KEYS, field_name)
+        reject_unknown_keys(step_time_raw, MEASUREMENTS_STEP_TIME_KEYS, field_name)
         if "p50" not in step_time_raw:
             msg = f"{field_name} mapping requires 'p50'"
             raise errors.MegakernelConfigError(msg)
@@ -1062,7 +1076,7 @@ def _parse_step_coverage(coverage_raw: object) -> float | None:
     coverage_map = optional_mapping(coverage_raw, "step_coverage")
     if not coverage_map:
         return None
-    _reject_unknown_keys(coverage_map, MEASUREMENTS_STEP_COVERAGE_KEYS, "step_coverage")
+    reject_unknown_keys(coverage_map, MEASUREMENTS_STEP_COVERAGE_KEYS, "step_coverage")
     if (cov_n := coverage_map.get("n")) is not None:
         _checked_int(cov_n, "step_coverage.n", lo=0)
     if (cov_basis := coverage_map.get("basis")) is not None:
@@ -1093,7 +1107,7 @@ def load_measurements(
         _validate_source_phase(target.source_phase, phase_name)
         return target
     payload, file_label = _load_measurements_payload(target, chip_name)
-    _reject_unknown_keys(payload, MEASUREMENTS_TOP_LEVEL_KEYS, "measurements")
+    reject_unknown_keys(payload, MEASUREMENTS_TOP_LEVEL_KEYS, "measurements")
     if payload.get("schema") != MEASUREMENTS_SCHEMA:
         msg = (
             f"Unsupported measurements schema {payload.get('schema')!r}; "
@@ -1327,6 +1341,11 @@ class WorkloadSpec:
         )
 
 
+ALLOWED_WORKLOAD_MAPPING_KEYS: frozenset[str] = (
+    frozenset(f.name for f in fields(WorkloadSpec)) | ALLOWED_EFFICIENCY_KEYS
+)
+
+
 @dataclass(frozen=True)
 class ScopeEstimate:
     """Roofline and VMEM capacity estimate for one fusion scope."""
@@ -1369,6 +1388,7 @@ class ScopeEstimate:
     break_even_host_head_delta_us: float = 0.0
     ranking_metric: str = "step_bound_us"
     binding_unit: str = "hbm"
+    vmem_dynamic_mib: float = 0.0
     vmem_min_static_mib: float | None = field(default=None, repr=False)
 
 
@@ -1717,3 +1737,178 @@ class BucketScheduleReport:
             **asdict(self),
             "buckets": [entry.to_dict() for entry in self.buckets],
         }
+
+
+def opt_enum_field(
+    mapping: Mapping[str, object],
+    field_name: str,
+    default: str,
+    allowed: tuple[str, ...],
+) -> str:
+    """Extract an optional case-insensitive enum string field from `mapping`."""
+    raw_value = mapping.get(field_name)
+    if raw_value is None:
+        return default
+    cleaned = scalar_str(raw_value, field_name).strip().lower()
+    if cleaned not in allowed:
+        msg = f"Unsupported {field_name}: {raw_value!r}"
+        raise errors.MegakernelConfigError(msg)
+    return cleaned
+
+
+def opt_int_field(mapping: Mapping[str, object], field_name: str, default: int) -> int:
+    """Extract an optional strict integer field from `mapping`."""
+    raw_value = mapping.get(field_name)
+    return default if raw_value is None else scalar_int(raw_value, field_name)
+
+
+def opt_float_field(
+    mapping: Mapping[str, object], field_name: str, default: float
+) -> float:
+    """Extract an optional finite float field from `mapping`."""
+    raw_value = mapping.get(field_name)
+    return default if raw_value is None else scalar_float(raw_value, field_name)
+
+
+def opt_nullable_float_field(
+    mapping: Mapping[str, object], field_name: str
+) -> float | None:
+    """Extract an optional nullable finite float field from `mapping`."""
+    raw_value = mapping.get(field_name)
+    return None if raw_value is None else scalar_float(raw_value, field_name)
+
+
+def opt_bool_field(
+    mapping: Mapping[str, object], field_name: str, *, default: bool
+) -> bool:
+    """Extract an optional strict boolean field from `mapping`."""
+    raw_value = mapping.get(field_name)
+    return default if raw_value is None else scalar_bool(raw_value, field_name)
+
+
+def _efficiency_from_mapping(payload: Mapping[str, object]) -> EfficiencySpec:
+    """Parse nested `efficiency` mapping or top-level `eta_*` overrides."""
+    defaults = EfficiencySpec()
+    raw_efficiency = payload.get("efficiency")
+    if raw_efficiency is not None:
+        if conflicting := sorted(ALLOWED_EFFICIENCY_KEYS & set(payload)):
+            msg = (
+                "Cannot specify both 'efficiency' and top-level override(s): "
+                f"{', '.join(conflicting)}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        source = optional_mapping(raw_efficiency, "efficiency")
+        reject_unknown_keys(source, ALLOWED_EFFICIENCY_KEYS, "efficiency")
+    else:
+        source = payload
+    return EfficiencySpec(
+        eta_hbm=opt_float_field(source, "eta_hbm", defaults.eta_hbm),
+        eta_dense=opt_float_field(source, "eta_dense", defaults.eta_dense),
+        eta_moe_grouped=opt_float_field(
+            source, "eta_moe_grouped", defaults.eta_moe_grouped
+        ),
+        eta_ici=opt_float_field(source, "eta_ici", defaults.eta_ici),
+    )
+
+
+def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
+    """Construct a validated `WorkloadSpec` from a JSON or serialized mapping."""
+    if not isinstance(payload, Mapping):
+        msg = f"Workload mapping must be a JSON object, got {type(payload).__name__}"
+        raise errors.MegakernelConfigError(msg)
+    reject_unknown_keys(payload, ALLOWED_WORKLOAD_MAPPING_KEYS, "workload")
+    phase = cast(
+        "Phase", opt_enum_field(payload, "phase", DEFAULT_PHASE, get_args(Phase))
+    )
+    defaults = WorkloadSpec(phase=phase)
+    raw_tiles = payload.get("tiles")
+    if raw_tiles is None:
+        tiles_val: Tiles | None = None
+    elif type(raw_tiles) is Tiles:
+        tiles_val = raw_tiles
+    else:
+        msg = (
+            f"WorkloadSpec.tiles must be None or Tiles, got {type(raw_tiles).__name__}"
+        )
+        raise errors.MegakernelConfigError(msg)
+    return WorkloadSpec(
+        phase=phase,
+        batch=opt_int_field(payload, "batch", defaults.batch),
+        isl=opt_int_field(payload, "isl", defaults.isl),
+        osl=opt_int_field(payload, "osl", defaults.osl),
+        context=opt_int_field(payload, "context", defaults.context),
+        prefix_hit_rate=opt_float_field(
+            payload, "prefix_hit_rate", defaults.prefix_hit_rate
+        ),
+        spec_tokens=opt_int_field(payload, "spec_tokens", defaults.spec_tokens),
+        chunk_size=opt_int_field(payload, "chunk_size", defaults.chunk_size),
+        microbatches=opt_int_field(payload, "microbatches", defaults.microbatches),
+        tp=opt_int_field(payload, "tp", defaults.tp),
+        pp=opt_int_field(payload, "pp", defaults.pp),
+        dp=opt_int_field(payload, "dp", defaults.dp),
+        ep=opt_int_field(payload, "ep", defaults.ep),
+        kv_split=opt_int_field(payload, "kv_split", defaults.kv_split),
+        dcp=opt_int_field(payload, "dcp", defaults.dcp),
+        pcp=opt_int_field(payload, "pcp", defaults.pcp),
+        segment_layers=opt_int_field(
+            payload, "segment_layers", defaults.segment_layers
+        ),
+        layer_groups=int_tuple(payload.get("layer_groups"), "layer_groups"),
+        moe_mode=cast(
+            "MoEMode",
+            opt_enum_field(payload, "moe_mode", defaults.moe_mode, get_args(MoEMode)),
+        ),
+        vmem_alias=opt_bool_field(payload, "vmem_alias", default=defaults.vmem_alias),
+        vmem_fit_headroom=opt_bool_field(
+            payload, "vmem_fit_headroom", default=defaults.vmem_fit_headroom
+        ),
+        tiles=tiles_val,
+        op_overhead_us=opt_float_field(
+            payload, "op_overhead_us", defaults.op_overhead_us
+        ),
+        vmem_budget_mib=opt_nullable_float_field(payload, "vmem_budget_mib"),
+        dma_buffers=opt_int_field(payload, "dma_buffers", defaults.dma_buffers),
+        ring_plan=_parse_ring_plan(payload.get("ring_plan")),
+        objective=cast(
+            "ObjectiveMode",
+            opt_enum_field(
+                payload, "objective", defaults.objective, get_args(ObjectiveMode)
+            ),
+        ),
+        hbm_utilization_cap=opt_float_field(
+            payload, "hbm_utilization_cap", defaults.hbm_utilization_cap
+        ),
+        dispatch_regime=cast(
+            "DispatchRegime",
+            opt_enum_field(
+                payload,
+                "dispatch_regime",
+                defaults.dispatch_regime,
+                get_args(DispatchRegime),
+            ),
+        ),
+        efficiency=_efficiency_from_mapping(payload),
+        max_rows_per_call=opt_int_field(
+            payload, "max_rows_per_call", defaults.max_rows_per_call
+        ),
+        host_head_per_op_us=opt_float_field(
+            payload, "host_head_per_op_us", defaults.host_head_per_op_us
+        ),
+        host_head_fused_us=opt_float_field(
+            payload, "host_head_fused_us", defaults.host_head_fused_us
+        ),
+        host_head_explicit=opt_bool_field(
+            payload, "host_head_explicit", default=defaults.host_head_explicit
+        ),
+        per_op_step_us=opt_nullable_float_field(payload, "per_op_step_us"),
+        step_coverage=opt_nullable_float_field(payload, "step_coverage"),
+        batch_explicit=opt_bool_field(
+            payload, "batch_explicit", default=defaults.batch_explicit
+        ),
+        moe_mode_explicit=opt_bool_field(
+            payload, "moe_mode_explicit", default=defaults.moe_mode_explicit
+        ),
+        latent_proj_tp=opt_int_field(
+            payload, "latent_proj_tp", defaults.latent_proj_tp
+        ),
+    )
