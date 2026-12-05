@@ -28,6 +28,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import I32
 from .context import MoEEmit
 
@@ -76,8 +77,9 @@ def kern_route_vec(m: MoEEmit) -> bool:
 
 def _row_on(m: MoEEmit, b: Any) -> Any:
     """Whether row `b` adds routed experts to the hit list."""
-    if getattr(m.ex, "live_rows", 0) and "live_rows" in m.ctx.extra:
-        return m.ctx.extra["live_rows"][b] != 0
+    if live_on(m.ctx):
+        log_moe_live(m.ex)
+        return row_live(m.ctx, b)
     return m.ctx.extra["moe_rows"][b] != 0
 
 
@@ -132,8 +134,7 @@ def kern_route_list(m: MoEEmit, row_on: Any = _row_on) -> Any:
             jnp.clip(m.ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
         )
         live = jnp.where(r2 < n_rows, 1, 0).astype(I32)
-        has_live = bool(getattr(ex, "live_rows", 0) and "live_rows" in m.ctx.extra)
-        if has_live or m.dbg.row_mask:
+        if live_on(m.ctx) or m.dbg.row_mask:
             for b in range(B):
                 on_b = jnp.where(row_on(m, b), 1, 0).astype(I32)
                 live = jnp.where(r2 == b, live * on_b, live)

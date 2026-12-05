@@ -332,9 +332,11 @@ class Qwen38WholeStep(nn.Module):
         _rank = int(getattr(attn0, "tp_rank", -1))
         from .qwen38_k8 import k8_bind_line
         from .qwen38_kern import kern_bind_line
+        from .qwen38_live_rows import live_rows_construct_line
 
         kern_bind_line(_rank)
         k8_bind_line(_rank)
+        live_rows_construct_line(tag, buckets)
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool

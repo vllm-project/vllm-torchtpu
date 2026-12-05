@@ -24,6 +24,7 @@ import jax.numpy as jnp
 from .dma import pool_alias
 from .errors import MegakernelConfigError
 from .exec_spec import ExecSpec
+from .live_rows import live_rows_input
 from .ops import BF16, F32, round_up
 from .spec import ExtraInput, ModelSpec, Module, Spec, StateDecl, SwitchSlot, WeightDecl
 
@@ -541,6 +542,8 @@ def extra_inputs(model_spec: ModelSpec, ex: ExecSpec) -> list[ExtraInput]:
     out: list[ExtraInput] = []
     for m in model_spec.all_modules():
         out.extend(m.extra_inputs(g, ex))
+    if getattr(ex, "live_rows", 0):  # one model-level input, read by any module
+        out.append(live_rows_input(ex))
     names = [x.name for x in out]
     if len(set(names)) != len(names):
         raise MegakernelConfigError(f"duplicate module extra inputs {names}")

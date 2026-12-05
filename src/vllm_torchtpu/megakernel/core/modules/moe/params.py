@@ -282,6 +282,16 @@ def derive_moe_params(
             "MoEDebug.row_mask requires identity expert placement "
             f"(got ecopy=True with moe_tp=False, e_slots={e_slots} > ER={er})"
         )
+    live_rows = bool(getattr(ex, "live_rows", 0))
+    if live_rows and ecopy:
+        raise MegakernelConfigError(
+            "ExecSpec.live_rows requires identity expert placement "
+            f"(got e_slots={e_slots} > ER={er})"
+        )
+    if live_rows and dbg.row_mask:
+        raise MegakernelConfigError(
+            "ExecSpec.live_rows and MoEDebug.row_mask are exclusive row masks"
+        )
     nb_picks = round_up(ex.B * g.TOPK, 128)
     route_vec_checks = (
         ("ecopy", ecopy),  # redundant-expert placement table active
@@ -308,6 +318,7 @@ def derive_moe_params(
         and not ecopy  # `dedup_local` path (no redundant-expert placement)
         and not moe_tp  # EP: ER local experts fit the 128 lanes
         and not dbg.row_mask
+        and not live_rows  # the vector dedup takes no row mask
         and 0 < er <= 128
         and g.TOPK <= 128
         and ex.B * g.TOPK < DEDUP_BIG

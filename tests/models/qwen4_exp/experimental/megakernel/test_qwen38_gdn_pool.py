@@ -215,3 +215,73 @@ def test_pool_gdn_staging_refill_is_exact(monkeypatch, chunk_gather):
     early = _wide_pool_step(monkeypatch, chunk_gather, has_state, state_prefetch=True)
     for k in late:
         np.testing.assert_array_equal(early[k], late[k], err_msg=k)
+
+
+def _live_pool_step(monkeypatch, NS: int, n_live: int, live_rows: int, chunk="0"):
+    """(live rows' residual and checkpoints, pad rows' residual) of a pool segment
+    verify step whose last `NS - n_live` requests are pads (null read block, no
+    prior state), with or without the live-row mask (`ExecSpec.live_rows`)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
+
+    monkeypatch.setattr(qwen38_gdn_pool, "CHUNK_GATHER", chunk)
+    R, L, T = 2, qwen38.SEGMENT_LAYERS - 1, 4
+    B, NL = NS * T, L
+    ex = ExecSpec(
+        R=R, B=B, T=T, ctx=128, interpret=True, tiles=TILES, live_rows=live_rows
+    )
+    spec = qwen38.segment_spec(G, R, L=L, head=True, pool_gdn=True, gdn_prefetch=True)
+    inp = random_segment_inputs(jax.random.PRNGKey(13), G, ex, L, gain=0.25, head=True)
+    rng = np.random.default_rng(6)
+    rb = np.zeros((NL, NS), np.int32)
+    rb[:, :n_live] = 1 + np.arange(NL * n_live, dtype=np.int32).reshape(NL, n_live)
+    has_state = (rb > 0).astype(np.int32)
+    raws = []
+    for _ in range(R):
+        raw = np.zeros(((1 + NL * n_live) * 4, 128, 1, 4, LANES), np.uint8)
+        for li in range(NL):
+            for s in range(n_live):
+                ssm = rng.standard_normal((6, 128, 128)).astype(np.float32) * 0.05
+                conv = rng.standard_normal((3, 1280)).astype(np.float32) * 0.05
+                _encode(raw, rb[li, s], ssm, conv)
+        raws.append(raw)
+    w_mk, _, _ = pack_segment(spec, G, ex, inp, head=True)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    pos, hid, w_mk, st = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, {})
+    tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
+    pool = jnp.concatenate(
+        [jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws]
+    )
+    extras = [
+        jax.device_put(pool, tp),
+        jax.device_put(jnp.asarray(rb), rep),
+        jax.device_put(jnp.asarray(has_state), rep),
+    ]
+    if live_rows:
+        live = np.repeat((np.arange(NS) < n_live).astype(np.int32), T)
+        extras.append(jax.device_put(jnp.asarray(live), rep))
+    step, _ = kernel.make_step(mesh, spec, ex)
+    _, outs = step(pos, hid, w_mk, st, *extras)
+    rows = n_live * T
+    res = np.asarray(outs[RESIDUAL_OUT]).reshape(R, ex.M, -1)
+    rec = np.asarray(outs["rec_ckpt"]).reshape(R, NL, NS, -1)[:, :, :n_live]
+    conv = np.asarray(outs["conv_ckpt"]).reshape(R, NL, NS, -1)[:, :, :n_live]
+    live = {"res": res[:, :rows], "rec_ckpt": rec, "conv_ckpt": conv}
+    return live, res[:, rows:B]
+
+
+@pytest.mark.parametrize(
+    ("NS", "n_live", "chunk"),
+    [(2, 1, "0"), (6, 4, "1")],
+    ids=["whole_state_b8", "chunk_gather_b24"],
+)
+def test_pool_gdn_live_rows_keep_live_rows_bitwise(monkeypatch, NS, n_live, chunk):
+    """X-K-LIVE: pad requests skip their pool copies and pad rows add no routed
+    experts; the live rows' residual and checkpoints are bitwise unchanged."""
+    off, off_pad = _live_pool_step(monkeypatch, NS, n_live, 0, chunk)
+    on, on_pad = _live_pool_step(monkeypatch, NS, n_live, 1, chunk)
+    for k in off:
+        np.testing.assert_array_equal(on[k], off[k], err_msg=k)
+    # The mask engaged: experts only pad rows picked are no longer computed.
+    assert not np.array_equal(on_pad, off_pad)

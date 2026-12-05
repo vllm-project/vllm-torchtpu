@@ -278,6 +278,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # HIX-KERN (K3 route_vec, K8 rec_skip; default off, hashed).
     "VLLM_TPU_MK_KERN_ROUTE_VEC": env_bool("VLLM_TPU_MK_KERN_ROUTE_VEC"),
     "VLLM_TPU_MK_KERN_REC_SKIP": env_bool("VLLM_TPU_MK_KERN_REC_SKIP"),
+    # X-K-LIVE: the whole-step call passes a live-row mask (SMEM int32 [B], from
+    # the query start locations); pad requests skip their GDN pool-state gather
+    # DMAs and pad rows add no routed experts (`core/live_rows.py`).
+    "VLLM_TPU_MK_LIVE_ROWS": env_bool("VLLM_TPU_MK_LIVE_ROWS"),
+    # X-K-LIVE mode 2 (GDN pad requests also skip the recurrence); refused at
+    # bind for buckets above 16 rows (not ported), mode 1 at 16 rows and below.
+    "VLLM_TPU_MK_LIVE_GDN_COMPUTE": env_bool("VLLM_TPU_MK_LIVE_GDN_COMPUTE"),
     # HIX-GLUE (SL sink_layout, GM gdn_meta, PF0 ple_one; default "0", hashed).
     "VLLM_TPU_HXG_SINK_LAYOUT": env_with_choices(
         "VLLM_TPU_HXG_SINK_LAYOUT", "0", ["0", "1"]
