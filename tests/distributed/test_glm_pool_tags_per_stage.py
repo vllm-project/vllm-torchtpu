@@ -61,9 +61,9 @@ SAL_ROWS = 33
 GLM_PP8 = (9, 10, 10, 10, 10, 10, 10, 9)
 NUM_LAYERS = 79
 CLASSES = ("mla.nope", "mla.rope", "dsa.idx")
-# Whether a pipeline stage admits the SEQ_ALONG_LANE indexer page (it does
-# not: outside DCP identity only the DCP decode does).
-STAGE_SAL = False
+# A pipeline TP1 stage feeding a DCP decode at interleave == block size
+# admits the SEQ_ALONG_LANE indexer page.
+STAGE_SAL = True
 
 # GLM-5.2's config.json facts the indexer and draft layers follow. vLLM's
 # IndexCache rule (deepseek_v2.py) gives layer l an indexer iff
@@ -738,6 +738,42 @@ def test_a_pipeline_stage_derives_the_partition_from_its_split(stage):
         _manifest(_stage_layers(stage), stages=GLM_PP8, stage=stage, sal=STAGE_SAL)
     )
     assert _transfer_tags(manifest) == [f"{name}.s{stage}" for name in CLASSES]
+
+
+@pytest.mark.parametrize("order", ["interleaved", "half_split"])
+def test_every_pipeline_stage_registers_the_run_stage_tag_fingerprint(order):
+    # Each PP8 stage's own admission at the default split, then the layout
+    # fingerprint its worker registers with the run's wheels: every stage
+    # registers the stage-tag literal the decode leg registers too.
+    half = order == "half_split"
+    measured = rlf.measured_glm_layout_fingerprint
+
+    def run_wheels(*args, **kwargs):
+        kwargs["package_version"] = _run_wheels
+        return measured(*args, layout_getter=_glm_layout_getter, **kwargs)
+
+    for stage in range(PP):
+        worker = _pp_stage_worker()
+        worker.vllm_config.cache_config.cache_dtype = "auto"
+        manifest, _ = _admit(worker, _stage_layers(stage), stage=stage, per_stage=True)
+        assert _transfer_tags(manifest) == [f"{name}.s{stage}" for name in CLASSES]
+        with (
+            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=False),
+            patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=STAGE_SAL),
+            patch(f"{_MLA_OP}.glm_rope_half_split", return_value=(half, half)),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+            patch.object(rlf, "measured_glm_layout_fingerprint", run_wheels),
+        ):
+            worker._stage3_kimi = False
+            fingerprint, payload, page_tokens = worker._measure_stage3_layout(manifest)
+        assert page_tokens == PAGE
+        assert payload["indexer_layout"] == "seq_along_lane"
+        assert payload["pool_tag_layers"] == {
+            tag: list(layers) for tag, layers in GLM_PP8_TAG_LAYERS.items()
+        }
+        assert fingerprint == STAGE_TAG_GOLDEN[("run", order)]
 
 
 def test_a_pipeline_stage_follows_vllm_pp_layer_partition():

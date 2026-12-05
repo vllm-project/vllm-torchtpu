@@ -2628,6 +2628,12 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             params["src_interleave_size"] = int(
                 parallel_config.cp_kv_cache_interleave_size
             )
+        elif _use_raiden_glm_admission() and _glm_indexer_seq_along_lane(
+            self.vllm_config
+        ):
+            # The decode compares it with its own indexer layout; a DCP
+            # identity pair compares the indexer page in its fingerprint.
+            params[_GLM_INDEXER_LAYOUT_PARAM] = _GLM_INDEXER_LAYOUT_SAL
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -3264,20 +3270,17 @@ class TPURaidenConnectorWorker:
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
         # A SEQ_ALONG_LANE page holds no packed rows, so it only ships whole:
-        # between DCP identity peers, or from a pipeline prefill to this DCP
-        # decode.
+        # between DCP identity peers, or from a pipeline TP1 prefill to a DCP
+        # decode that keeps every page on one rank.
         indexer_seq_along_lane = _glm_indexer_seq_along_lane(self.vllm_config)
         if indexer_seq_along_lane and not _raiden_glm_dcp_identity():
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )
             if dcp_size == 1:
-                raise ValueError(
-                    "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
-                    f"only on a DCP engine, got topology {topology}; set "
-                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
-                )
-            self._validate_glm_seq_along_lane_decode(topology)
+                self._validate_glm_seq_along_lane_producer(topology)
+            else:
+                self._validate_glm_seq_along_lane_decode(topology)
         # Per-stage tags: the stage partition. Off, the manifest call is
         # exactly the per-layer one.
         stages = self._raiden_pool_tag_stages()
@@ -3372,20 +3375,53 @@ class TPURaidenConnectorWorker:
             )
 
     def _validate_glm_seq_along_lane_decode(self, topology: str) -> None:
-        """Admits a SEQ_ALONG_LANE indexer cache outside DCP identity only on a
-        DCP decode.
+        """Admits a SEQ_ALONG_LANE indexer cache on a DCP engine outside DCP
+        identity only as a decode.
 
-        Its producer is a pipeline TP1 prefill; this change adds only the
-        decode half of that transfer. The decode's interleave is checked
-        by the scheduler (`_validate_glm_seq_along_lane_interleave`): by now
-        vLLM has set this worker's copy to the block size, after the kernels
-        captured theirs.
+        Its producer is a pipeline TP1 prefill
+        (`_validate_glm_seq_along_lane_producer`). The decode's interleave is
+        checked by the scheduler (`_validate_glm_seq_along_lane_interleave`):
+        by now vLLM has set this worker's copy to the block size, after the
+        kernels captured theirs.
         """
         if self.is_producer:
             raise ValueError(
                 "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
                 f"only on a DCP decode, got topology {topology}; set "
                 "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+            )
+
+    def _validate_glm_seq_along_lane_producer(self, topology: str) -> None:
+        """Admits a SEQ_ALONG_LANE indexer cache on an engine without DCP.
+
+        Only a pipeline TP1 producer feeding a DCP decode qualifies, and only
+        when the destination interleave is the block size: then every page
+        belongs to one decode rank and ships whole (one unit per page in the
+        manifest, one span per page in lower_glm_dcp_row_spans). A finer
+        interleave would cut each page into strided lane ranges.
+        """
+        if (
+            not self.is_producer
+            or not _engine_is_pipeline(self.vllm_config)
+            or self.tp_size != 1
+            or _raiden_dst_dcp_size(self.vllm_config) == 1
+        ):
+            raise ValueError(
+                "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
+                f"only on a DCP engine, got topology {topology}; a pipeline TP1 "
+                "producer feeding a DCP decode also qualifies. Otherwise set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+            )
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if interleave != page_tokens:
+            raise ValueError(
+                "A pipeline producer ships a SEQ_ALONG_LANE indexer cache to a "
+                "DCP decode only as whole pages, which needs every page on one "
+                "decode rank: set destination_cp_kv_cache_interleave_size (and "
+                "the decode's cp_kv_cache_interleave_size) to the block size "
+                f"{page_tokens}, got {interleave}; or set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has on both legs"
             )
 
     def _raiden_glm_admission_topology(self) -> str:
