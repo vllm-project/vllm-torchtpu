@@ -359,6 +359,17 @@ prereg's own lane folder is not written to). It does not touch the dash: any cha
 PACK disclosure (post-data, 2026-12-01) for the posted FP4 B6 1P1D point j-2cac7223 (56.71 @ 425.82, on q38-1p1d-curve-1125 and q38-pd-ixc-frontier-1118): its exact-form gate pair q38_jxv3gx16f (PASS on both legs, 2026-11-30) compared the FP4 stack, whose decode ran QWEN4_EXP_PACK_MAIN_KV=0 (stack renders d6368218 / 199af5ba), against the reused R2128 record base arms gsm j-c6fd1a16 / j-a86cd68f and lb j-32625492 / j-278293f2 (gate renders b818a940 / da39a721), whose decode ran QWEN4_EXP_PACK_MAIN_KV=1 (paired main-KV page layout; found by B5-CLIMB-11, 2026-12-01). This base-vs-stack delta was not declared in prereg 3a3a3f0f. The key changes only the KV page layout and is believed lossless, which is not proven bitwise (U). It affects only the McNemar comparison against the base; the TWOSIGMA reference (X FP8 G1 stack arms, renders 1341736a / fdd84a26) ran PACK=0 like the stack (M). Under main's ruling (A) of 2026-12-01T17:15Z, decode PACK=1 is accepted as the disclosed R2128 base form; the gate verdict and the posted point are unchanged.
 ```
 
+## VPS verify disclosure (main ruling 2026-12-05T06:15:09Z)
+
+Each hix point that cites its VPS fallback counter carries this wording (300 for 1-seat points, 340 for 2-4-seat points).
+Basis: HIX800-31 code read (reports/runs.md 2026-12-05T06:14:54Z): the counter is cumulative and counts live decode chunks; all
+flagged rows accrue in the first 200 or fewer live chunks (bench warm-up) and the counter is flat over the measured window. A
+positive-control CPU job that proves the counter would register a live flag is being built.
+
+| Point | Disclosure | Read |
+|---|---|---|
+| hix c28s4 `j-4f7cc33d` (posted) | VPS uncovered 0 = no live row flagged after warm-up (counter flat at warm-up value 340). | B6HIX-CLIMB-42, 2026-12-05T06:11Z: all 8 ranks `chunks=708200 flagged_rows=340 covered_rows=340 uncovered_rows=0 max_rows=8` |
+
 ## How to re-run a point
 
 1. **Tree.** Check out this branch and map its `vllm-torchtpu` tree into every leg (`--map-dir <tree>:prefill:...` and decode), as the
