@@ -62,6 +62,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import cp_draft_attention
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP
 from vllm_torchtpu.models.minimax_m3.quant import QUANT_METHOD
 from vllm_torchtpu.spec_decode.vocab_parallel_argmax import (
@@ -605,6 +606,13 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         pair = self.markov_shard_pair(logits_shard, markov_embed)
         gathered = tensor_model_parallel_all_gather(pair, dim=-1)
         return reduce_shard_argmax_pairs(gathered, self.lm_head.tp_size)
+
+    def process_weights_after_loading(self) -> None:
+        """Model-level post-load hook, as the target's: the Gemma RMSNorms'
+        ``1 + w`` once (TPU_MINIMAX_M3_NORM_WEIGHT_HOIST) instead of an XLA
+        fusion per norm per draft forward and context K/V write."""
+        if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
+            norm_hoist.hoist(self.model)
 
     def tpu_precompute_and_store_context_kv(
         self,
