@@ -238,6 +238,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_SELECT_RADIX": env_with_choices(
         "VLLM_TPU_MK_SELECT_RADIX", "1", ["1", "2"]
     ),
+    # Radix-2 selection thresholds over the visible chunk classes only (HXSCAN,
+    # `qsa_full_idx.thresholds_radix2_bounded`; needs SELECT_RADIX=2). Exact.
+    "VLLM_TPU_MK_SCAN_BOUND": env_with_choices(
+        "VLLM_TPU_MK_SCAN_BOUND", "0", ["0", "1"]
+    ),
     "VLLM_TPU_MK_UNION_QSPLIT": env_with_choices(
         "VLLM_TPU_MK_UNION_QSPLIT", "0", ["0", "1", "2"]
     ),
