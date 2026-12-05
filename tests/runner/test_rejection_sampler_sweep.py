@@ -66,6 +66,8 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off.
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        _synthetic_row_rank=None,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -121,6 +123,28 @@ def test_flag_starts_each_local_rank_at_its_share_of_the_sweep(monkeypatch, rank
     # 8 local ranks per host; a local rank past 8 wraps around.
     start = rank % 8 * len(PAIRS) // 8
     assert _sweep(monkeypatch, "1", rank=rank) == PAIRS[start:] + PAIRS[:start]
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_synthetic_row_split_disables_sweep_rotation(monkeypatch, rank):
+    """When _synthetic_row_rank is set in synthetic one-row verify mode,
+    _precompile_synthetic_verify invokes tp_all_gather, so every rank must
+    walk PAIRS in lockstep order even when TPU_PARALLEL_PRECOMPILE=1."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setenv("LOCAL_RANK", str(rank))
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv("TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", "1")
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", "1")
+    runner, _ = _runner()
+    runner.rejection_sampler.synthetic_mode = True
+    runner._synthetic_row_rank = torch.tensor([rank], dtype=torch.int32)
+    seen: list[tuple[int, int]] = []
+    runner._precompile_synthetic_verify = lambda draft_token_ids, *args: seen.append(
+        (draft_token_ids.shape[0], args[3].shape[0])
+    )
+    runner._warm_sampler_variant_names = lambda: ["top_p"]
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    assert seen == PAIRS
 
 
 def _recording(fn, graphs, also=None):
@@ -188,6 +212,8 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
         vocab_size=2 * CANDIDATE_BLOCK if optional_paths else 16,
         _greedy_head_owner=object() if optional_paths else None,
+        _synthetic_row_rank=None,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
