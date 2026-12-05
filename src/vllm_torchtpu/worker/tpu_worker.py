@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+import vllm.envs as vllm_envs
 from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
@@ -135,6 +136,25 @@ def _release_free_host_heap() -> None:
     elif hasattr(process, "malloc_trim"):
         process.malloc_trim(0)
         logger.info("Released free host heap via glibc malloc_trim.")
+
+
+def _barrier_before_kv_connector_registration() -> None:
+    """Synchronize ranks on the world CPU group before deferred connector init.
+
+    Without this barrier after deferred compilation, compile-time skew across
+    ranks can cause fast ranks to enter `register_runner()` and hit
+    `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
+    still compiling.
+    """
+    dist = torch.distributed
+    if (
+        dist.is_available()
+        and dist.is_initialized()
+        and model_parallel_is_initialized()
+    ):
+        world = get_world_group()
+        if world.world_size > 1 and world.cpu_group is not None:
+            dist.barrier(group=world.cpu_group)
 
 
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
@@ -965,6 +985,18 @@ class TPUWorker(WorkerBase):
         CacheArtifactManager.clear()
         # Before freeze_gc_heap(), whose collection then frees the graphs.
         _drop_traced_module_refs()
+        if (
+            has_kv_transfer_group()
+            and envs.VLLM_TPU_DEFER_KV_CONNECTOR_INIT
+            and not vllm_envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        ):
+            # Reclaim dropped traced-module graphs and return freed compiler
+            # heap pages to the OS before connector registration faults host
+            # staging buffers.
+            gc.collect()
+            _release_free_host_heap()
+            _barrier_before_kv_connector_registration()
+            self.model_runner.register_kv_connector_caches()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
@@ -1038,6 +1070,13 @@ class TPUWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        # Elastic EP scale-up skips compile_or_warm_up_model(), so register
+        # eagerly whenever deferred init is disabled or warmup will not run.
+        if (
+            not envs.VLLM_TPU_DEFER_KV_CONNECTOR_INIT
+            or vllm_envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        ):
+            self.model_runner.register_kv_connector_caches()
 
     def sync_weights(
         self,

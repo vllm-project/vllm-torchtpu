@@ -2058,6 +2058,10 @@ class TPUModelRunner(GPUModelRunner):
                 self.vllm_config, self.model, kv_cache_config
             )
 
+    def register_kv_connector_caches(self) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            self.kv_cache_manager.register_kv_connector_caches()
+
     def close_routed_experts(self) -> None:
         """Closes the routed-experts connector at shutdown, as vLLM's runner
         does."""

@@ -75,6 +75,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    LayerKVCache,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
@@ -294,6 +295,9 @@ class KVCacheManager:
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
+        # Saved during initialize_kv_cache so TPUWorker can register KV caches
+        # with the active connector after compilation and heap release.
+        self._pending_kv_caches: dict[str, LayerKVCache] | None = None
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
@@ -1623,13 +1627,11 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            kv_connector.register_kv_caches(kv_caches)
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        self._pending_kv_caches = (
+            cast("dict[str, LayerKVCache]", kv_caches)
+            if has_kv_transfer_group()
+            else None
+        )
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -2289,20 +2291,11 @@ class KVCacheManager:
                 continue
                 # xs.mark_sharding(cache, self.mesh, (None, "x", None, None))
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            # Register KV caches with connector. TPURaidenOffloadingConnector
-            # deduplicates strided views by underlying storage, registering only the
-            # single canonical bundle.
-            kv_connector.register_kv_caches(kv_caches)
-            # TPURaidenConnector takes the named caches from
-            # register_kv_caches and admits its Raiden pools in
-            # register_runner; it has no set_host_xfer_buffer_ops, so only
-            # call that on connectors that expose it.
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        self._pending_kv_caches = (
+            cast("dict[str, LayerKVCache]", kv_caches)
+            if has_kv_transfer_group()
+            else None
+        )
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares
@@ -2349,3 +2342,27 @@ class KVCacheManager:
 
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()
+
+    def register_kv_connector_caches(self) -> None:
+        """Register pending KV caches with the active KV transfer connector."""
+        kv_caches = self._pending_kv_caches
+        self._pending_kv_caches = None
+        if kv_caches is None or not has_kv_transfer_group():
+            return
+        kv_connector = get_kv_transfer_group()
+        # Register KV caches with connector. TPURaidenOffloadingConnector
+        # deduplicates strided views by underlying storage, registering only
+        # the single canonical bundle.
+        kv_connector.register_kv_caches(kv_caches)
+        # TPURaidenConnector takes the named caches from register_kv_caches
+        # and admits its Raiden pools in register_runner; it has no
+        # set_host_xfer_buffer_ops, so only call that on connectors that
+        # expose it.
+        set_host_xfer_buffer_ops = getattr(
+            kv_connector, "set_host_xfer_buffer_ops", None
+        )
+        if set_host_xfer_buffer_ops is not None:
+            set_host_xfer_buffer_ops(copy_kv_blocks)
+        register_runner = getattr(kv_connector, "register_runner", None)
+        if register_runner is not None:
+            register_runner(self.runner)

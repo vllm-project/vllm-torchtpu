@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
 import torch
@@ -1224,6 +1224,188 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registration(
+    monkeypatch,
+):
+    """Deferred KV connector registration runs after capture_model(),
+    post-compile heap release, and a world CPU barrier, and before
+    freeze_gc_heap()."""
+    from vllm_torchtpu.worker import tpu_worker
+
+    monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", "1")
+    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
+    events: list[str] = []
+    cpu_group = object()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            capture_model=lambda: events.append("capture_model"),
+            register_kv_connector_caches=lambda: events.append(
+                "register_kv_connector_caches"
+            ),
+        ),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+    )
+
+    with (
+        patch.object(
+            tpu_worker.CacheArtifactManager,
+            "clear",
+            side_effect=lambda: events.append("cache_clear"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs",
+            side_effect=lambda: events.append("drop_traced_refs"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.gc.collect",
+            side_effect=lambda: events.append("gc_collect"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: events.append("release_free_host_heap"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_world_group",
+            return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
+        ),
+        patch(
+            "torch.distributed.barrier",
+            side_effect=lambda group=None: events.append(
+                f"cpu_barrier:{group is cpu_group}"
+            ),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.freeze_gc_heap",
+            side_effect=lambda: events.append("freeze_gc_heap"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback",
+            side_effect=lambda: events.append("gc_debug_callback"),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    assert events == [
+        "capture_model",
+        "cache_clear",
+        "drop_traced_refs",
+        "gc_collect",
+        "release_free_host_heap",
+        "cpu_barrier:True",
+        "register_kv_connector_caches",
+        "freeze_gc_heap",
+        "gc_debug_callback",
+        "release_free_host_heap",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("defer_env", "elastic_ep", "expect_eager"),
+    [
+        pytest.param(None, "0", False, id="default-deferred"),
+        pytest.param("1", "0", False, id="explicit-deferred"),
+        pytest.param("0", "0", True, id="opt-out-eager"),
+        pytest.param("1", "1", True, id="elastic-ep-scale-up-eager"),
+    ],
+)
+def test_initialize_from_config_defers_or_eagerly_registers_kv_connector(
+    monkeypatch, defer_env, elastic_ep, expect_eager
+):
+    """initialize_from_config defers connector registration by default, but
+    registers eagerly when opted out or under VLLM_ELASTIC_EP_SCALE_UP_LAUNCH."""
+    if defer_env is None:
+        monkeypatch.delenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", defer_env)
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.cache_config = MagicMock(num_gpu_blocks=None)
+    worker.vllm_config = MagicMock()
+    worker.model_runner = MagicMock()
+    kv_cache_config = MagicMock(num_blocks=2048)
+
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.helper_cache.configure_if_enabled"),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_kv_transfer_initialized"),
+    ):
+        worker.initialize_from_config(kv_cache_config)
+
+    if expect_eager:
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+            call.register_kv_connector_caches(),
+        ]
+    else:
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+        ]
+
+
+def test_defer_kv_connector_env_ignored_by_compile_hash_and_propagated():
+    """VLLM_TPU_DEFER_KV_CONNECTOR_INIT is ignored by compile hashing and
+    propagated to workers via TpuPlatform.additional_env_vars."""
+    from vllm_torchtpu.compilation import tpu_compiler
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert "VLLM_TPU_DEFER_KV_CONNECTOR_INIT" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "VLLM_TPU_DEFER_KV_CONNECTOR_INIT" in TpuPlatform.additional_env_vars
+
+
+@pytest.mark.parametrize(
+    ("has_kv", "defer_env", "elastic_ep"),
+    [
+        pytest.param(False, "1", "0", id="no-kv-connector"),
+        pytest.param(True, "0", "0", id="defer-disabled"),
+        pytest.param(True, "1", "1", id="elastic-ep-scale-up"),
+    ],
+)
+def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
+    monkeypatch, has_kv, defer_env, elastic_ep
+):
+    """Skip pre-registration GC, heap release, barrier, and registration when
+    deferred KV connector initialization does not apply."""
+    monkeypatch.setenv("VLLM_TPU_DEFER_KV_CONNECTOR_INIT", defer_env)
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", elastic_ep)
+    register_kv_connector_caches = MagicMock()
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            capture_model=MagicMock(),
+            register_kv_connector_caches=register_kv_connector_caches,
+        ),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+    )
+
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap") as release,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._barrier_before_kv_connector_registration"
+        ) as barrier,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
+            return_value=has_kv,
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    barrier.assert_not_called()
+    register_kv_connector_caches.assert_not_called()
+    release.assert_called_once_with()
 
 
 if __name__ == "__mp_main__":

@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
+    VLLM_TPU_DEFER_KV_CONNECTOR_INIT: bool = True
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1021,6 +1022,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `TpuCompilerAdaptor._reload_compiled` and `compilation/executable_reload.py`.
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE": env_bool(
         "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE", default=False
+    ),
+    # Defer KV connector cache registration (register_kv_caches,
+    # set_host_xfer_buffer_ops, register_runner) until after capture_model()
+    # and post-compile heap release so connector host staging buffers do not
+    # overlap with the XLA compilation host DRAM peak. Setting 0 restores
+    # eager registration in initialize_from_config();
+    # VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration.
+    "VLLM_TPU_DEFER_KV_CONNECTOR_INIT": env_bool(
+        "VLLM_TPU_DEFER_KV_CONNECTOR_INIT", default=True
     ),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
     # Cutting the flat token axis into `chunk_tokens`-sized pieces lets each

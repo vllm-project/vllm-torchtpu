@@ -257,6 +257,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
+    # Host-side startup sequencing only: defers KV connector cache registration
+    # until after warmup compilation without changing any compiled program.
+    "VLLM_TPU_DEFER_KV_CONNECTOR_INIT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
