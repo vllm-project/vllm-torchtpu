@@ -30,6 +30,7 @@ from .raiden_test_utils import (
     dsv4_materialization,
     glm_named_kv_caches,
     kimi_pool_manifest,
+    minimax_m3_named_kv_caches,
 )
 
 
@@ -1360,3 +1361,90 @@ def test_kimi_manifest_rejects_a_pool_it_cannot_describe(shape, itemsize, dtype,
     pool = FakeTensor(shape, itemsize, dtype=dtype)
     with pytest.raises(rpm.ManifestError, match=match):
         kimi_pool_manifest(3, pool=pool)
+
+
+class TestMiniMaxM3PoolManifest:
+    def test_int4_with_dspark_and_shared_scales(self):
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=8, num_layers=4, num_draft_layers=2, int4=True, shared_scales=2
+        )
+        manifest = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        assert manifest.binding == rpm.BINDING_PRIVATE_TYPED
+        assert rpm.verify_storage_binding(manifest, caches, ()) == len(
+            manifest.storages
+        )
+        assert manifest.tag_counts() == {
+            rpm.TAG_MM3_KV: 4,
+            rpm.TAG_MM3_IDX: 4,
+            rpm.TAG_MM3_SCALE: 2,
+            rpm.TAG_MM3_DRAFT: 2,
+        }
+        geo = manifest.geometry_by_tag()
+        assert list(geo.keys()) == [
+            rpm.TAG_MM3_KV,
+            rpm.TAG_MM3_IDX,
+            rpm.TAG_MM3_SCALE,
+            rpm.TAG_MM3_DRAFT,
+        ]
+        assert geo[rpm.TAG_MM3_KV]["block_stride_bytes"] == 16 * 4 * 512
+        assert geo[rpm.TAG_MM3_IDX]["block_stride_bytes"] == 17 * 4 * 128
+        assert geo[rpm.TAG_MM3_SCALE]["block_stride_bytes"] == 8 * 128 * 4
+        assert geo[rpm.TAG_MM3_DRAFT]["block_stride_bytes"] == 128 * 1 * 4 * 128
+
+    def test_deduplicates_aliased_shared_scale_storage(self):
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=6,
+            num_layers=4,
+            num_draft_layers=0,
+            int4=True,
+            shared_scales=2,
+            alias_shared_scales=True,
+        )
+        manifest = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        assert manifest.tag_counts() == {
+            rpm.TAG_MM3_KV: 4,
+            rpm.TAG_MM3_IDX: 4,
+            rpm.TAG_MM3_SCALE: 2,
+        }
+        assert rpm.verify_storage_binding(manifest, caches, ()) == 10
+
+    def test_fp8_without_dspark(self):
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=4, num_layers=2, num_draft_layers=0, int4=False, dcp_kv_heads=1
+        )
+        manifest = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        assert manifest.tag_counts() == {rpm.TAG_MM3_KV: 2, rpm.TAG_MM3_IDX: 2}
+        assert (
+            manifest.geometry_by_tag()[rpm.TAG_MM3_KV]["block_stride_bytes"]
+            == 32 * 4 * 256
+        )
+
+    def test_rejects_bad_alignment_or_missing_index_cache(self):
+        import torch
+
+        bad_caches = {
+            "model.layers.0.self_attn.attn": torch.zeros(
+                (4, 16, 4, 256), dtype=torch.uint8
+            ),
+        }
+        with pytest.raises(rpm.ManifestError, match="index_cache"):
+            rpm.build_minimax_m3_pool_manifest(
+                named_kv_caches=bad_caches, raw_tensors=(), block_size_tokens=128
+            )
+
+        bad_width = minimax_m3_named_kv_caches(
+            num_blocks=4, num_layers=1, num_draft_layers=0
+        )
+        bad_width["model.layers.0.self_attn.attn"] = torch.zeros(
+            (4, 16, 4, 192), dtype=torch.uint8
+        )
+        with pytest.raises(rpm.ManifestError, match="128-lane aligned"):
+            rpm.build_minimax_m3_pool_manifest(
+                named_kv_caches=bad_width, raw_tensors=(), block_size_tokens=128
+            )

@@ -43,6 +43,14 @@ TAG_DSV4_STATE_CSA = "dsv4.state.csa"
 TAG_DSV4_STATE_IDX = "dsv4.state.idx"
 TAG_DSV4_STATE_HCA = "dsv4.state.hca"
 
+# MiniMax M3. Heterogeneous private typed KV cache classes under one unified
+# block table (plus a single packed-staging pool when packed Stage-3 is on).
+MM3_TAG_PREFIX = "mm3."
+TAG_MM3_KV = "mm3.kv"
+TAG_MM3_IDX = "mm3.idx"
+TAG_MM3_SCALE = "mm3.scale"
+TAG_MM3_DRAFT = "mm3.draft"
+
 
 def dsv4_group_tag(base_tag: str, group_index: int) -> str:
     """``dsv4.swa`` + group 3 -> ``dsv4.swa.g3``."""

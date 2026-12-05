@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -36,6 +37,10 @@ from .pool_manifest import (
     TAG_GDN_SSM,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
+    TAG_MM3_DRAFT,
+    TAG_MM3_IDX,
+    TAG_MM3_KV,
+    TAG_MM3_SCALE,
     PoolManifest,
     gdn_state_unit_bytes,
 )
@@ -52,16 +57,17 @@ def _row_major_minor_to_major(rank: int) -> tuple[int, ...]:
     return tuple(range(rank - 1, -1, -1))
 
 
-# FA storages are rank 5, the packed-row page caches rank 4. Block-major pools
-# prepend the per-block region axis, adding a 6th major dimension.
+# FA storages are rank 5 (6 with a leading block-major region axis); packed-row
+# page caches are rank >= 4 (plus rank-3 word rows), checked via
+# `_row_major_minor_to_major(len(shape))`.
 EXPECTED_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(5)
 EXPECTED_BLOCK_MAJOR_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(6)
-ROW_CACHE_MINOR_TO_MAJOR = _row_major_minor_to_major(4)
 EXPECTED_FA_TILES = ((4, 128), (4, 1))
 FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
+MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-raw-layout-fingerprint-v1"
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -352,9 +358,10 @@ def _measure_packed_row_layouts(
     """Validate live packed-row storage for the model-specific fingerprints.
 
     The transfer copies raw bytes, so a prefix of rows must also be a byte
-    prefix of the page. That only holds for the natural
-    [blocks, rows, packing, width] physical order, so reject anything else --
-    for every pool, since one odd layer would corrupt just that layer.
+    prefix of the page. That only holds for the natural row-major
+    [blocks, rows, ..., packing, width] physical order (rank >= 4), so reject
+    anything else -- for every pool, since one odd layer would corrupt just
+    that layer.
 
     Pass ``page_tokens`` when every tag shares one page, which GLM and Kimi do
     and DSv4 does not. DSv4's CSA arrays are rank-3 int32 word rows instead,
@@ -376,9 +383,9 @@ def _measure_packed_row_layouts(
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
         word_rows = len(shape) == 3 and int(tensor.element_size()) == 4
-        if len(shape) != 4 and not word_rows:
+        if len(shape) < 4 and not word_rows:
             raise RuntimeError(
-                f"admitted {pool.tag} storage must be rank-4: shape={shape}"
+                f"admitted {pool.tag} storage must be rank>=4: shape={shape}"
             )
         known = shape_by_tag.setdefault(tag, shape)
         if known != shape:
@@ -397,7 +404,7 @@ def _measure_packed_row_layouts(
         # the dtype is authoritative.
         element_bits = 8 * int(tensor.element_size())
         rows, width = shape[1], shape[-1]
-        packing = 1 if word_rows else shape[2]
+        packing = 1 if word_rows else shape[-2]
         if page_tokens is not None:
             if tag == TAG_MLA_NOPE:
                 page_rows_tokens = rows
@@ -410,9 +417,7 @@ def _measure_packed_row_layouts(
                     f"{pool.tag} page geometry {rows}x{packing} does not "
                     f"match page_tokens {page_tokens}"
                 )
-        expected_order = (
-            _row_major_minor_to_major(3) if word_rows else ROW_CACHE_MINOR_TO_MAJOR
-        )
+        expected_order = _row_major_minor_to_major(len(shape))
         if minor_to_major != expected_order:
             raise RuntimeError(
                 "Packed-row transfers require the natural physical order: "
@@ -423,25 +428,131 @@ def _measure_packed_row_layouts(
             # A row prefix is a byte prefix only under one tile level that
             # spans the row and divides the page. XLA shrinks the (8, 128)
             # tile on pages under 8 rows rather than padding them.
-            tiles_ok = len(tiles) == 1 and tiles[0][1] == width
-            tiles_ok = tiles_ok and rows % tiles[0][0] == 0
+            tiles_ok = _word_row_tiles_valid(tiles, rows, width)
         else:
-            tiles_ok = tiles == ((packing, 128), (packing, 1))
+            tiles_ok = _packed_row_tiles_valid(tiles, packing)
         if not tiles_ok:
             raise RuntimeError(
                 "Packed-row transfers require the packed tile shape "
                 f"(({packing},128),({packing},1)): tag={pool.tag}, "
                 f"layer={pool.layer_name}, tiles={tiles}"
             )
-        measured = per_tag.setdefault(
-            tag,
-            {
-                "row_bytes": packing * width * element_bits // 8,
-                "minor_to_major": list(minor_to_major),
-                "tiles": [list(tile) for tile in tiles],
-                "element_size_in_bits": element_bits,
-            },
-        )
+        entry: dict[str, Any] = {
+            "row_bytes": math.prod(shape[2:]) * element_bits // 8,
+            "minor_to_major": list(minor_to_major),
+            "tiles": [list(tile) for tile in tiles],
+            "element_size_in_bits": element_bits,
+        }
         if include_page_shape:
-            measured["page_shape"] = [rows, packing, width]
+            entry["page_shape"] = (
+                [rows, packing, width] if word_rows else list(shape[1:])
+            )
+        existing = per_tag.get(tag)
+        if existing is None:
+            per_tag[tag] = entry
+        elif existing != entry:
+            raise RuntimeError(
+                f"admitted {pool.tag} ({pool.layer_name}) physical layout "
+                f"diverges within tag: {existing} vs {entry}"
+            )
     return per_tag
+
+
+def _word_row_tiles_valid(
+    tiles: tuple[tuple[int, ...], ...], rows: int, width: int
+) -> bool:
+    return (
+        len(tiles) == 1
+        and len(tiles[0]) == 2
+        and tiles[0][0] > 0
+        and tiles[0][1] == width
+        and rows % tiles[0][0] == 0
+    )
+
+
+def _packed_row_tiles_valid(tiles: tuple[tuple[int, ...], ...], packing: int) -> bool:
+    return tiles == ((packing, 128), (packing, 1))
+
+
+def measured_minimax_m3_layout_fingerprint(
+    manifest: PoolManifest,
+    *,
+    page_tokens: int,
+    tp_size: int,
+    dcp_size: int,
+    interleave_size: int,
+    layout_getter: Callable[[Any], Any] | None = None,
+    package_version: Callable[[str], str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Measure every MiniMax M3 pool's physical TPU layout and hash it.
+
+    Fails closed if any pool has unexpected physical tiling, padding, or
+    dimension order, or if producer and consumer differ in TP/DCP/interleave,
+    cache dtype, shared-scale grouping, or DSpark presence.
+    """
+    if not isinstance(manifest, PoolManifest):
+        raise TypeError("manifest must be a PoolManifest")
+    if page_tokens <= 0 or tp_size <= 0 or dcp_size <= 0:
+        raise ValueError(
+            f"page_tokens={page_tokens}, tp_size={tp_size}, dcp_size={dcp_size} "
+            "must be positive"
+        )
+    if dcp_size > 1 and interleave_size <= 0:
+        raise ValueError(f"interleave_size must be positive when dcp_size={dcp_size}")
+
+    expected_ranks = {
+        TAG_MM3_SCALE: 3,
+        TAG_MM3_KV: 4,
+        TAG_MM3_IDX: 4,
+        TAG_MM3_DRAFT: 5,
+    }
+    pool_counts: dict[str, int] = {}
+    pool_meta: dict[str, tuple[int, str]] = {}
+    for pool in manifest.pools:
+        tag = class_tag(pool.tag)
+        expected_rank = expected_ranks.get(tag)
+        if expected_rank is None:
+            raise RuntimeError(f"Unsupported MiniMax M3 pool tag {pool.tag!r}")
+        tensor = manifest.storages[pool.storage_index]
+        shape = tuple(int(dim) for dim in tensor.shape)
+        if len(shape) != expected_rank or (
+            tag == TAG_MM3_SCALE and int(tensor.element_size()) != 4
+        ):
+            raise RuntimeError(
+                f"MiniMax M3 {pool.tag} ({pool.layer_name}) expected rank-"
+                f"{expected_rank} storage, got shape={shape}, "
+                f"element_size={int(tensor.element_size())}"
+            )
+        pool_counts[tag] = pool_counts.get(tag, 0) + 1
+        meta = (pool.block_stride_bytes, pool.dtype_tag)
+        known_meta = pool_meta.setdefault(tag, meta)
+        if known_meta != meta:
+            raise RuntimeError(
+                f"MiniMax M3 {pool.tag} ({pool.layer_name}) metadata diverges "
+                f"within tag: {known_meta} vs {meta}"
+            )
+
+    per_tag = _measure_packed_row_layouts(
+        manifest,
+        page_tokens=None,
+        layout_getter=layout_getter,
+        include_page_shape=True,
+    )
+    for tag, count in pool_counts.items():
+        block_stride_bytes, dtype_tag = pool_meta[tag]
+        per_tag[tag]["block_stride_bytes"] = block_stride_bytes
+        per_tag[tag]["dtype_tag"] = dtype_tag
+        per_tag[tag]["pool_count"] = count
+
+    version = package_version or importlib.metadata.version
+    payload: dict[str, Any] = {
+        "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "page_tokens": page_tokens,
+        "tp_size": tp_size,
+        "dcp_size": dcp_size,
+        "interleave_size": interleave_size if dcp_size > 1 else 0,
+        "layouts": per_tag,
+    }
+    return canonical_layout_fingerprint(payload), payload

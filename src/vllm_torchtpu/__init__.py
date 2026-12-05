@@ -1232,7 +1232,7 @@ _OFFLOADING_CONNECTORS = frozenset(
 )
 
 
-def _is_offloading_connector(kv_transfer_config) -> bool:
+def is_offloading_connector(kv_transfer_config) -> bool:
     return getattr(kv_transfer_config, "kv_connector", None) in _OFFLOADING_CONNECTORS
 
 
@@ -1304,7 +1304,7 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
         # P/D connectors consume block hashes at block granularity.
         or (
             vllm_config.kv_transfer_config is not None
-            and not _is_offloading_connector(vllm_config.kv_transfer_config)
+            and not is_offloading_connector(vllm_config.kv_transfer_config)
         )
         or len(groups) != 1
     ):

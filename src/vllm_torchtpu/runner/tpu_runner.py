@@ -1290,16 +1290,26 @@ class TPUModelRunner(GPUModelRunner):
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
         # The producer populates draft context KV without generating proposals.
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            raiden_connector_extra_config,
+            supports_dspark_pd_producer_without_unified_pool,
+        )
+
         self._is_dspark_pd_producer = bool(
             transfer_config is not None
-            and transfer_config.kv_connector == "TPURaidenConnector"
             and transfer_config.is_kv_producer
+            and raiden_connector_extra_config(self.vllm_config) is not None
             and speculative_config is not None
             and speculative_config.method == "dspark"
         )
         if self._is_dspark_pd_producer:
-            if not self._unified_kv_layout:
-                raise ValueError("DSpark PD requires the unified block pool.")
+            if not self._unified_kv_layout and not (
+                supports_dspark_pd_producer_without_unified_pool(self.vllm_config)
+            ):
+                raise ValueError(
+                    "DSpark PD requires the unified block pool or an admitted "
+                    "Stage-3 connector with --disable-hybrid-kv-cache-manager."
+                )
             if self.scheduler_config.async_scheduling:
                 raise ValueError(
                     "DSpark PD producer currently requires sync scheduling."
@@ -7598,9 +7608,13 @@ class TPUModelRunner(GPUModelRunner):
 
     def _verify_logits_paddings(self) -> list[int]:
         """Row counts a verify chunk's logits and its target rows are padded
-        to; empty when no step verifies drafts. Prefill-only MTP skips
-        _precompile_rejection_sampler(), so it has none either."""
-        if self.speculative_config is None or self._mtp_prefill_only:
+        to; empty when no step verifies drafts. Prefill-only MTP and DSpark PD
+        producers skip _precompile_rejection_sampler(), so they have none."""
+        if (
+            self.speculative_config is None
+            or self._mtp_prefill_only
+            or self._is_dspark_pd_producer
+        ):
             return []
         max_target_rows = (
             self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0]
@@ -8709,6 +8723,13 @@ class TPUModelRunner(GPUModelRunner):
                 # drafter, and a stage that raised first would leave the
                 # others waiting at the warmup's hand-off barrier.
                 self._check_draft_buckets()
+            elif self._is_dspark_pd_producer:
+                if self._is_async_drafter:
+                    self._async_drafter.precompile()
+                    logger.info(
+                        "Skipping rejection replay and decode/verify warmup "
+                        "for DSpark PD producer"
+                    )
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()

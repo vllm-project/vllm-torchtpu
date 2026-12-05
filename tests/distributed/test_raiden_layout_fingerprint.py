@@ -18,7 +18,12 @@ import pytest
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
-from .raiden_test_utils import FakeTensor, dsv4_materialization, glm_named_kv_caches
+from .raiden_test_utils import (
+    FakeTensor,
+    dsv4_materialization,
+    glm_named_kv_caches,
+    minimax_m3_named_kv_caches,
+)
 
 
 def _manifest(*, page_tokens=4096):
@@ -527,3 +532,146 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
+
+
+def _fake_minimax_layout_getter(tensor):
+    shape = tuple(tensor.shape)
+    order = tuple(range(len(shape) - 1, -1, -1))
+    if len(shape) == 3:
+        if tensor.element_size() == 1:
+            return ((2, 1, 0), ((8, 128), (4, 1)), 8)
+        return (order, ((8, 128),), 32)
+    if len(shape) == 4:
+        p = shape[2]
+        return (order, ((p, 128), (p, 1)), 8 * tensor.element_size())
+    if len(shape) == 5:
+        p = shape[3]
+        return (order, ((p, 128), (p, 1)), 8 * tensor.element_size())
+    raise AssertionError(f"unexpected shape {shape}")
+
+
+def _fake_minimax_versions(name: str) -> str:
+    return {"torch_tpu": "2.9.0", "libtpu": "0.1.0"}[name]
+
+
+class TestMiniMaxM3AndPackedLayoutFingerprint:
+    def test_raw_same_encoding_different_num_blocks_matches(self):
+        m_prefill = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(num_blocks=8),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        m_decode = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(num_blocks=24),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        fp_p, _ = rlf.measured_minimax_m3_layout_fingerprint(
+            m_prefill,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            layout_getter=_fake_minimax_layout_getter,
+            package_version=_fake_minimax_versions,
+        )
+        fp_d, payload_d = rlf.measured_minimax_m3_layout_fingerprint(
+            m_decode,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            layout_getter=_fake_minimax_layout_getter,
+            package_version=_fake_minimax_versions,
+        )
+        assert fp_p == fp_d
+        assert payload_d["layouts"][rpm.TAG_MM3_DRAFT]["pool_count"] == 2
+
+    def test_raw_diverges_on_dspark_or_dcp_or_bad_tiles(self):
+        m_with = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(num_draft_layers=2),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        m_without = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(num_draft_layers=0),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        fp_with, _ = rlf.measured_minimax_m3_layout_fingerprint(
+            m_with,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            layout_getter=_fake_minimax_layout_getter,
+            package_version=_fake_minimax_versions,
+        )
+        fp_without, _ = rlf.measured_minimax_m3_layout_fingerprint(
+            m_without,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            layout_getter=_fake_minimax_layout_getter,
+            package_version=_fake_minimax_versions,
+        )
+        fp_dcp2, _ = rlf.measured_minimax_m3_layout_fingerprint(
+            m_with,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=2,
+            interleave_size=128,
+            layout_getter=_fake_minimax_layout_getter,
+            package_version=_fake_minimax_versions,
+        )
+        assert fp_with != fp_without
+        assert fp_with != fp_dcp2
+
+        def _bad_scale_tile(t):
+            if t.ndim == 3:
+                return ((2, 1, 0), ((16, 128),), 32)
+            return _fake_minimax_layout_getter(t)
+
+        with pytest.raises(RuntimeError, match="tile shape"):
+            rlf.measured_minimax_m3_layout_fingerprint(
+                m_with,
+                page_tokens=128,
+                tp_size=8,
+                dcp_size=4,
+                interleave_size=128,
+                layout_getter=_bad_scale_tile,
+                package_version=_fake_minimax_versions,
+            )
+
+    def test_default_layout_getter_uses_tpu_torch_compile(self, monkeypatch):
+        """Production calls pass layout_getter=None and must resolve the real
+        torch_tpu._internal.compile.tpu_torch_compile getter."""
+        from torch_tpu._internal.compile import tpu_torch_compile
+
+        calls: list[tuple[int, ...]] = []
+
+        def _spy_getter(tensor):
+            calls.append(tuple(tensor.shape))
+            return _fake_minimax_layout_getter(tensor)
+
+        monkeypatch.setattr(
+            tpu_torch_compile, "get_device_layout_if_materialized", _spy_getter
+        )
+        raw = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=4, num_layers=1, num_draft_layers=0
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        raw_fp, _ = rlf.measured_minimax_m3_layout_fingerprint(
+            raw,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            package_version=_fake_minimax_versions,
+        )
+        assert raw_fp
+        assert len(calls) == len(raw.pools)

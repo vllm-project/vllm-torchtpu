@@ -99,6 +99,7 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Engine replica identifier for Raiden KV transfer. |
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of parallel DMA transfer streams in `TpuRaidenConnector`. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
+| `TPU_RAIDEN_MINIMAX_ADMISSION` | `False` | Enables explicit Stage-3 Raiden KV pool admission for MiniMax M3 heterogeneous KV caches (requires `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1` and `TPU_KV_RESHARD_TRANSPORT=raiden`). |
 | `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | Transport protocol (`"zmq"` or `"tcp"`) for host-side KV resharding. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Port used by `TPUConnector` for KV cache transfer. |
 | `TPU_SIDE_CHANNEL_PORT` | `"9600"` | Port used by `TPUConnector` for side-channel handshake metadata. |

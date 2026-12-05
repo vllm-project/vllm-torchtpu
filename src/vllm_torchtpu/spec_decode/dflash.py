@@ -884,7 +884,10 @@ class DFlashProposer:
                         )
 
                 # Context-KV updates allow short chunks;
-                # draft forward needs a full block.
+                # draft forward needs a full block. A DSpark PD producer only
+                # runs prepare_prefill_handoff() and never calls propose().
+                if runner._is_dspark_pd_producer:
+                    continue
                 if not block_size <= num_tokens <= max_draft_tokens:
                     continue
                 if fold_pairs is not None:

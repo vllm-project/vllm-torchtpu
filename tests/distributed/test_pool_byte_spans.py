@@ -30,6 +30,8 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     lower_gdn_state_shard_spans,
     lower_glm_row_spans,
     lower_kda_state_shard_spans,
+    lower_symmetric_identity_spans,
+    tag_page_skip_bytes,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
     measured_kimi_k3_layout_fingerprint,
@@ -802,3 +804,105 @@ def test_glm_row_spans_validation_failures():
             assert message in str(exc), (overrides, exc)
         else:
             raise AssertionError(f"accepted invalid input: {overrides}")
+
+
+class TestSymmetricIdentitySpansAndPageSkip:
+    @pytest.mark.parametrize(
+        "tp_size,dcp_size,num_tokens,skip_pages",
+        [
+            (8, 4, 511, 0),
+            (8, 4, 512, 0),
+            (8, 4, 1537, 2),
+            (8, 2, 769, 1),
+            (4, 1, 385, 2),
+            (1, 1, 257, 1),
+        ],
+    )
+    def test_identity_span_and_per_tag_skip_replay(
+        self, tp_size: int, dcp_size: int, num_tokens: int, skip_pages: int
+    ):
+        page_tokens = 128
+        logical_block = page_tokens * dcp_size
+        num_pages = (num_tokens + logical_block - 1) // logical_block
+        src_ids = [10 + i for i in range(num_pages)]
+        dst_all_ids = [100 + i for i in range(num_pages)]
+        tag_strides = {
+            "mm3.kv": 32768,
+            "mm3.idx": 8704,
+            "mm3.scale": 4096,
+            "mm3.draft": 65536,
+        }
+        tag_geometry = {t: (s, s) for t, s in tag_strides.items()}
+        transfer_tags = list(tag_strides)
+        skip_tokens = skip_pages * logical_block
+        dst_skip = tag_page_skip_bytes(
+            tag_geometry=tag_geometry,
+            transfer_tags=transfer_tags,
+            skip_tokens=skip_tokens,
+            page_tokens=page_tokens,
+            dcp_size=dcp_size,
+        )
+        assert dst_skip == [skip_pages * tag_strides[t] for t in transfer_tags]
+
+        rng = np.random.default_rng(42 + tp_size * 10 + dcp_size)
+        for tag, clip_bytes in zip(transfer_tags, dst_skip, strict=True):
+            stride = tag_strides[tag]
+            src_mem = {
+                r: {
+                    bid: rng.integers(0, 255, size=stride, dtype=np.uint8)
+                    for bid in src_ids
+                }
+                for r in range(tp_size)
+            }
+            dst_suffix_ids = dst_all_ids[skip_pages:]
+            dst_mem = {
+                r: {bid: np.zeros(stride, dtype=np.uint8) for bid in dst_suffix_ids}
+                for r in range(tp_size)
+            }
+            for rank in range(tp_size):
+                reg = lower_symmetric_identity_spans(
+                    tag=tag,
+                    num_tokens=num_tokens,
+                    page_tokens=page_tokens,
+                    dcp_size=dcp_size,
+                    transfer_rank=rank,
+                    transfer_parallelism=tp_size,
+                    live_bytes_per_block=stride,
+                    block_ids=src_ids,
+                )
+                assert reg.dst_space_version == 1
+                assert reg.declared_bytes == num_pages * stride
+                for span in reg.spans:
+                    target_rank = 0 if tp_size == 1 else span.dst_unit_ordinal
+                    assert target_rank == rank
+                    span_start = span.dst_offset_bytes
+                    span_end = span_start + span.size_bytes
+                    if span_end <= clip_bytes:
+                        continue
+                    eff_start = max(span_start, clip_bytes)
+                    rel_dst = eff_start - clip_bytes
+                    dst_page_idx, dst_off = divmod(rel_dst, stride)
+                    src_off = span.src_offset_bytes + (eff_start - span_start)
+                    take = span_end - eff_start
+                    dst_bid = dst_suffix_ids[dst_page_idx]
+                    src_bid = reg.block_ids[span.src_block_ordinal]
+                    dst_mem[target_rank][dst_bid][dst_off : dst_off + take] = src_mem[
+                        rank
+                    ][src_bid][src_off : src_off + take]
+
+            for rank in range(tp_size):
+                for p_idx, dst_bid in enumerate(dst_suffix_ids):
+                    src_bid = src_ids[skip_pages + p_idx]
+                    np.testing.assert_array_equal(
+                        dst_mem[rank][dst_bid], src_mem[rank][src_bid]
+                    )
+
+    def test_rejects_unaligned_skip_tokens(self):
+        with pytest.raises(ValueError, match="aligned to page_tokens \\* dcp_size"):
+            tag_page_skip_bytes(
+                tag_geometry={"mm3.kv": (32768, 32768)},
+                transfer_tags=["mm3.kv"],
+                skip_tokens=128,
+                page_tokens=128,
+                dcp_size=4,
+            )
