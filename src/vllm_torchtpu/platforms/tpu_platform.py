@@ -51,6 +51,7 @@ from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
 )
 from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.platforms.dcp_validation import DcpStaticSupportValidator
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     effective_step_token_budget,
@@ -1223,6 +1224,7 @@ class TpuPlatform(Platform):
                 "represented as a JAX mesh axis."
             )
         validate_pipeline_parallel_config(vllm_config)
+        DcpStaticSupportValidator.validate_platform_config(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
             # get the hand-off's engine side here; engine-core processes
