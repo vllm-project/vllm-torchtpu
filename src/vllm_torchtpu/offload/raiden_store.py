@@ -137,6 +137,9 @@ _DEFAULT_CONTROLLER_PORT = 51515
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
+# The same, per worker rank in config order (pipeline stages hold different
+# layers, so their shares differ). Empty until recorded.
+_per_rank_kv_bytes_per_block: tuple[int, ...] = ()
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -157,14 +160,20 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     over the per-worker configs is what one worker's figure times the world
     size cannot give.
     """
-    global _all_ranks_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    global _all_ranks_kv_bytes_per_block, _per_rank_kv_bytes_per_block
+    per_rank = tuple(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    total = sum(per_rank)
     _all_ranks_kv_bytes_per_block = total
+    _per_rank_kv_bytes_per_block = per_rank
     return total
 
 
 def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
+
+
+def per_rank_kv_bytes_per_block() -> tuple[int, ...]:
+    return _per_rank_kv_bytes_per_block
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):

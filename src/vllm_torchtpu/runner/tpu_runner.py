@@ -3575,7 +3575,10 @@ class TPUModelRunner(GPUModelRunner):
         num_reqs = self.input_batch.num_reqs
         assert num_reqs > 0
         assert start_index < num_reqs
-        self._wait_input_staging_fence()
+        # Host time blocked on the previous chunk's input uploads (the fence is
+        # recorded before that chunk's forward is dispatched).
+        with self._stage_timing.host_stage("input_staging_fence_wait"):
+            self._wait_input_staging_fence()
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -5965,7 +5968,12 @@ class TPUModelRunner(GPUModelRunner):
         eagle3_drafts = None
         if self._is_async_drafter and combined_selected_tokens:
             if is_spec_step:
-                with self._stage_timing.stage("draft_propose"):
+                # draft_propose_host: the drafter's host time, which the device
+                # stage's log leaves out once the stage has device timings.
+                with (
+                    self._stage_timing.host_stage("draft_propose_host"),
+                    self._stage_timing.stage("draft_propose"),
+                ):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
                         discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
@@ -5986,7 +5994,10 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     ]
                 )
-                with self._stage_timing.stage("draft_propose"):
+                with (
+                    self._stage_timing.host_stage("draft_propose_host"),
+                    self._stage_timing.stage("draft_propose"),
+                ):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=[],
                         discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
@@ -6187,7 +6198,10 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if not self.scheduler_config.async_scheduling:
-            final_output = async_output.get_output()
+            # Host time blocked until the sampled tokens reach the host: the
+            # copy back can queue behind other host<->device traffic.
+            with self._stage_timing.host_stage("sampled_token_wait"):
+                final_output = async_output.get_output()
             if not self.is_pooling_model:
                 for i, req_state, seq_len, req_id in request_seq_lens:
                     if i in discard_sampled_tokens_req_indices:

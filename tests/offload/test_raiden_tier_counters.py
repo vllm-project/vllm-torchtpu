@@ -60,6 +60,7 @@ def test_store_created_launched_completed():
     assert tier.counts["store_launched"] == 0  # one rank of two
     flow._ack(sched, [7])
     assert tier.counts["store_launched"] == 1
+    assert tier.counts["store_launched_blocks"] == 1  # one block, for the DMA bytes
     store.complete_save(rso.sub_hashes(rso._key(0)))
     flow._build_meta(sched, flow._stock_meta())
     assert tier.counts["store_completed"] == 1
@@ -259,8 +260,13 @@ def test_interval_line_carries_counts_and_resets():
         store_lookups=9,
         store_lookup_keys=72,
     )
+    tier.counts.update(store_launched_blocks=3)
     lines = []
-    with patch.object(rc.logger, "info", lambda fmt, *a: lines.append(fmt % a)):
+    with (
+        patch.object(rc.logger, "info", lambda fmt, *a: lines.append(fmt % a)),
+        patch.object(rc, "all_ranks_kv_bytes_per_block", return_value=8_000_000),
+        patch.object(rc, "per_rank_kv_bytes_per_block", return_value=(1_500_000,) * 4),
+    ):
         tier.maybe_emit(manager, None)
         manager.store_lookups, manager.store_lookup_keys = 10, 80
         tier.emit(time.perf_counter(), manager, None)
@@ -274,6 +280,10 @@ def test_interval_line_carries_counts_and_resets():
         "drains n=1 wait_sum=4.000ms wait_max=4.000ms",
         "host build_meta calls=1 sum=3.000ms max=3.000ms base_sum=1.000ms",
         "poll calls=1 sum=2.000ms max=2.000ms",
+        # Derived DMA bytes: blocks x bytes per block, all ranks and the
+        # rank with the largest share.
+        "dma store_blocks=3 store_all=24.0MB store_max_rank=4.5MB "
+        "load_blocks=4 load_all=32.0MB load_max_rank=6.0MB",
     ):
         assert part in line, (part, line)
     # The next interval reports deltas and zeroed sums.
@@ -331,3 +341,24 @@ def test_compile_key_ignores_the_counter_interval():
             control_b = compute_tpu_compilation_hash(config)
     assert off == on
     assert control_a != control_b
+
+
+def test_per_rank_bytes_per_block_are_recorded(monkeypatch):
+    from vllm_torchtpu.offload import raiden_store
+
+    # Module-level records: restore them for the tests that follow.
+    monkeypatch.setattr(raiden_store, "_all_ranks_kv_bytes_per_block", None)
+    monkeypatch.setattr(raiden_store, "_per_rank_kv_bytes_per_block", ())
+
+    def cfg(tensor_bytes, blocks):
+        return SimpleNamespace(
+            num_blocks=blocks, kv_cache_tensors=[SimpleNamespace(size=tensor_bytes)]
+        )
+
+    # Pipeline stages hold different layers: different shares per rank.
+    total = raiden_store.record_all_ranks_kv_bytes_per_block(
+        [cfg(1000 * 10, 10), cfg(1500 * 10, 10), cfg(0, 0)]
+    )
+    assert total == 2500
+    assert raiden_store.per_rank_kv_bytes_per_block() == (1000, 1500, 0)
+    assert raiden_store.all_ranks_kv_bytes_per_block() == 2500
