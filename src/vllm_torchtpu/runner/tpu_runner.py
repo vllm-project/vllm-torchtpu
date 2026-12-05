@@ -679,6 +679,7 @@ def _vps_verify_fb_impl(
     fb_u: torch.Tensor | None,
     topk_keys: bool = False,
     topk_cutoff: bool = False,
+    verify_fuse: bool = False,
     ro_groups: list[torch.Tensor] | None = None,
     ro_num_reqs: torch.Tensor | None = None,
     ro_dtype: torch.dtype | None = None,
@@ -713,6 +714,7 @@ def _vps_verify_fb_impl(
         fb_u=fb_u,
         topk_keys=topk_keys,
         topk_cutoff=topk_cutoff,
+        verify_fuse=verify_fuse,
     )
     if ro_groups is None:
         return out
@@ -752,6 +754,7 @@ def _vps_verify_rng_impl(
     full_vocab: int,
     topk_keys: bool = False,
     topk_cutoff: bool = False,
+    verify_fuse: bool = False,
     ro_groups: list[torch.Tensor] | None = None,
     ro_num_reqs: torch.Tensor | None = None,
     ro_dtype: torch.dtype | None = None,
@@ -796,6 +799,7 @@ def _vps_verify_rng_impl(
             draws=draws,
             topk_keys=topk_keys,
             topk_cutoff=topk_cutoff,
+            verify_fuse=verify_fuse,
         )
     else:
         res = vp_sampler.vp_verify_from_local(
@@ -811,19 +815,22 @@ def _vps_verify_rng_impl(
         out = res
         stats = torch.zeros(3, dtype=torch.int32, device=out.device)
     rows = out.shape[0]
-    active = torch.arange(rows, device=out.device) < num_active.reshape(()).to(
-        torch.int64
-    )
-    emitted = (out != INVALID_TOKEN_ID).sum(dim=1)
-    dl = draft_lengths[:rows].to(torch.int64)
-    spec = active & (dl > 0)
-    al = torch.stack(
-        [
-            torch.where(spec, (emitted - 1).clamp(min=0), 0).sum(),
-            torch.where(active, dl, 0).sum(),
-            spec.sum(),
-        ]
-    ).to(torch.int32)
+    if verify_fuse:
+        al = vp_sampler.accept_stats_i32(out, num_active, draft_lengths, rows)
+    else:
+        active = torch.arange(rows, device=out.device) < num_active.reshape(()).to(
+            torch.int64
+        )
+        emitted = (out != INVALID_TOKEN_ID).sum(dim=1)
+        dl = draft_lengths[:rows].to(torch.int64)
+        spec = active & (dl > 0)
+        al = torch.stack(
+            [
+                torch.where(spec, (emitted - 1).clamp(min=0), 0).sum(),
+                torch.where(active, dl, 0).sum(),
+                spec.sum(),
+            ]
+        ).to(torch.int32)
     if ro_groups is None:
         return out, stats, al, counter + 1
     assert ro_num_reqs is not None and ro_dtype is not None
@@ -866,6 +873,7 @@ def _vfy_one_impl(
     fb_u: torch.Tensor | None,
     topk_keys: bool,
     topk_cutoff: bool,
+    verify_fuse: bool,
     ro_groups: list[torch.Tensor],
     ro_num_reqs: torch.Tensor,
     ro_dtype: torch.dtype,
@@ -905,6 +913,7 @@ def _vfy_one_impl(
         fb_u,
         topk_keys,
         topk_cutoff,
+        verify_fuse,
         ro_groups,
         ro_num_reqs,
         ro_dtype,
@@ -939,6 +948,7 @@ def _vfy_one_rng_impl(
     fallback_rows: int,
     topk_keys: bool,
     topk_cutoff: bool,
+    verify_fuse: bool,
     ro_groups: list[torch.Tensor],
     ro_num_reqs: torch.Tensor,
     ro_dtype: torch.dtype,
@@ -974,6 +984,7 @@ def _vfy_one_rng_impl(
         vh.full_vocab,
         topk_keys,
         topk_cutoff,
+        verify_fuse,
         ro_groups,
         ro_num_reqs,
         ro_dtype,
@@ -2437,6 +2448,7 @@ class TPUModelRunner(GPUModelRunner):
         self._vps_cand_draws = vps_wiring.cand_draws()
         self._vps_topk_keys = envs.VLLM_TPU_VPS_TOPK_KEYS
         self._vps_topk_cutoff = envs.VLLM_TPU_VPS_TOPK_CUTOFF
+        self._vps_verify_fuse = vps_wiring.verify_fuse()
         self._vrng: _l4_samp2.VrngCtl | None = None
         self._vps_fb_stats: torch.Tensor | None = None
         self._vps_fb_chunks = 0
@@ -8094,6 +8106,7 @@ class TPUModelRunner(GPUModelRunner):
             vh.full_vocab,
             self._vps_topk_keys,
             self._vps_topk_cutoff,
+            self._vps_verify_fuse,
             *(ro or ()),
         )
         if ro is None:
@@ -8169,6 +8182,7 @@ class TPUModelRunner(GPUModelRunner):
                 vh.full_vocab,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
                 *(ro or ()),
             )
             if ro is None:
@@ -8189,6 +8203,7 @@ class TPUModelRunner(GPUModelRunner):
                 fb_u,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
             )
         else:
             out, stats, ro_idx, ro_vals = _vps_verify_fb_compiled(
@@ -8201,6 +8216,7 @@ class TPUModelRunner(GPUModelRunner):
                 fb_u,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
                 *ro,
             )
             self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
@@ -8318,6 +8334,7 @@ class TPUModelRunner(GPUModelRunner):
                 vh.full_vocab,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
                 *(ro or ()),
             )
             if ro is None:
@@ -8338,6 +8355,7 @@ class TPUModelRunner(GPUModelRunner):
                 fb_u,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
             )
         else:
             out, stats, ro_idx, ro_vals = _vps_verify_fb_compiled(
@@ -8350,6 +8368,7 @@ class TPUModelRunner(GPUModelRunner):
                 fb_u,
                 self._vps_topk_keys,
                 self._vps_topk_cutoff,
+                self._vps_verify_fuse,
                 *ro,
             )
             self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
@@ -8438,6 +8457,7 @@ class TPUModelRunner(GPUModelRunner):
             fallback_rows,
             self._vps_topk_keys,
             self._vps_topk_cutoff,
+            self._vps_verify_fuse,
             *ro,
             acc,
         )
@@ -8630,6 +8650,7 @@ class TPUModelRunner(GPUModelRunner):
             fb_u,
             self._vps_topk_keys,
             self._vps_topk_cutoff,
+            self._vps_verify_fuse,
             *ro,
             acc,
         )
@@ -9582,6 +9603,16 @@ class TPUModelRunner(GPUModelRunner):
                         self._vps_head.full_vocab,
                         self._vps_head.tp_size,
                     )
+                    if self._vps_verify_fuse:
+                        if self._vps_fb_path or self._vrng is not None:
+                            logger.info(vps_wiring.VERIFY_FUSE_ENGAGED)
+                        else:
+                            logger.warning(
+                                "VLLM_TPU_HXS_VERIFY_FUSE=1 is inert: it packs the "
+                                "fallback verify (VLLM_TPU_VPS_FALLBACK_ROWS > 0 or "
+                                "VLLM_TPU_VPS_DRAWS=candidate) and the in-graph RNG "
+                                "verify (VLLM_TPU_VPS_INGRAPH_RNG) only"
+                            )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -11745,6 +11776,7 @@ class TPUModelRunner(GPUModelRunner):
                     fb_u,
                     self._vps_topk_keys,
                     self._vps_topk_cutoff,
+                    self._vps_verify_fuse,
                     *ro,
                 )
                 synchronize_tensors(out)
@@ -11761,6 +11793,7 @@ class TPUModelRunner(GPUModelRunner):
                     fb_u,
                     self._vps_topk_keys,
                     self._vps_topk_cutoff,
+                    self._vps_verify_fuse,
                 )
                 synchronize_tensors(out)
                 synchronize_tensors(stats)
@@ -11803,6 +11836,7 @@ class TPUModelRunner(GPUModelRunner):
             vh.full_vocab,
             self._vps_topk_keys,
             self._vps_topk_cutoff,
+            self._vps_verify_fuse,
             *(ro or ()),
         )
         synchronize_tensors(res)
@@ -11995,6 +12029,7 @@ class TPUModelRunner(GPUModelRunner):
                             fb_u,
                             self._vps_topk_keys,
                             self._vps_topk_cutoff,
+                            self._vps_verify_fuse,
                             groups,
                             self._num_reqs_tensor(1),
                             buf_dtype,
