@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED: bool = False
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
@@ -1557,6 +1558,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 100% lossless; default off. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim and the tier classes:
+    # supersede-aware recurrent-state checkpoints (offload/supersede.py). A
+    # checkpoint HBM evicts is not stored when a later boundary of the same
+    # prefix chain is resident (HBM or tier), and when a request finishes, the
+    # older boundaries of its chain that the tier holds are demoted: they still
+    # answer lookups, but each class evicts them (KVCacheStore.evict) before any
+    # live entry when it needs room. Counters ck_skip_superseded /
+    # ck_demote_superseded on the offload-tier telemetry line. Needs a Raiden
+    # build with KVCacheStore.evict; refuses VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED,
+    # VLLM_TPU_OFFLOAD_VICTIM_ASYNC and an SLRU evict policy. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED", default=False
     ),
     # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
     # report "divergent local hybrid hits", so the local prefix hit is the
