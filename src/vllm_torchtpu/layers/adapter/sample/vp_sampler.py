@@ -631,6 +631,115 @@ def _full_target(
     return acc, torch.where(greedy | ~mass, argmax_t, rec)
 
 
+# VLLM_TPU_HXS_VERIFY_FUSE: `vp_verify_fb`'s glue in fewer gathers, every value
+# bit for bit. The six candidate-row index_selects become one index_select of
+# the three tensors packed as int32 columns (a row gather copies bits), the
+# per-row parameter gathers become one packed gather per index vector, and the
+# flag arithmetic runs in int32 (row counts, slots and draft lengths < 2**31).
+def _pack_i32(t: torch.Tensor) -> tuple[torch.Tensor, tuple[Any, ...]]:
+    """``t`` as int32 ``[rows, cols]`` holding its bits, and how to restore it."""
+    shape = t.shape
+    t2 = t.reshape(shape[0], -1)
+    if t.dtype in (torch.int32, torch.float32):
+        return t2.view(torch.int32), (t.dtype, shape, "view32")
+    if t.dtype in (torch.bfloat16, torch.float16, torch.int16):
+        return t2.view(torch.int16).to(torch.int32), (t.dtype, shape, "view16")
+    if t.dtype in (torch.int64, torch.uint8, torch.int8, torch.bool):
+        # Lengths, top-k values and flags: exact in int32.
+        return t2.to(torch.int32), (t.dtype, shape, "cast")
+    raise TypeError(f"VLLM_TPU_HXS_VERIFY_FUSE: cannot pack {t.dtype}")
+
+
+def _unpack_i32(p: torch.Tensor, how: tuple[Any, ...], rows: int) -> torch.Tensor:
+    dtype, shape, mode = how
+    out_shape = (rows, *shape[1:])
+    if mode == "view32":
+        return p.contiguous().view(dtype).reshape(out_shape)
+    if mode == "view16":
+        return p.to(torch.int16).view(dtype).reshape(out_shape)
+    return p.to(dtype).reshape(out_shape)
+
+
+def _gather_packed(
+    index: torch.Tensor, tensors: tuple[torch.Tensor, ...], select: bool
+) -> list[torch.Tensor]:
+    """``[t[index] for t in tensors]`` (``torch.index_select(t, 0, index)``
+    with ``select``) from one gather of the packed rows."""
+    packs = [_pack_i32(t) for t in tensors]
+    packed = torch.cat([p for p, _ in packs], dim=1)
+    g = torch.index_select(packed, 0, index) if select else packed[index]
+    out, lo = [], 0
+    for p, how in packs:
+        w = p.shape[1]
+        out.append(_unpack_i32(g[:, lo : lo + w], how, g.shape[0]))
+        lo += w
+    return out
+
+
+def _packed_rows(
+    cands: tuple[torch.Tensor, ...],
+    bonus_idx: torch.Tensor,
+    target_idx: torch.Tensor,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """The bonus and target rows of ``cands`` from one index_select."""
+    nb = bonus_idx.shape[0]
+    idx = torch.cat([bonus_idx, target_idx.to(bonus_idx.dtype)])
+    rows = _gather_packed(idx, cands, select=True)
+    return tuple(r[:nb] for r in rows), tuple(r[nb:] for r in rows)
+
+
+def _packed_take(index: torch.Tensor, *tensors: torch.Tensor) -> tuple[Any, ...]:
+    """``tuple(t[index] for t in tensors)`` from one packed gather."""
+    return tuple(_gather_packed(index, tensors, select=False))
+
+
+def _flags_i32(
+    num_active: torch.Tensor,
+    num_bonus: int,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    """`vp_verify_fb`'s flag block in int32 with one packed gather at seg_c."""
+    na = num_active.reshape(()).to(torch.int32)
+    active_b = torch.arange(num_bonus, device=device, dtype=torch.int32) < na
+    seg = segment_ids.to(torch.int32)
+    seg_ok = (seg >= 0) & (seg < num_bonus)
+    seg_c = seg.clamp(min=0, max=num_bonus - 1)
+    temps_t, top_k_t, top_p_t, dl_t = _packed_take(
+        seg_c, temperatures, top_k, top_p, draft_lengths.to(torch.int32)
+    )
+    active_t = seg_ok & (seg_c < na) & (group_indices.to(torch.int32) < dl_t)
+    return na.to(torch.int64), active_b, seg_c, active_t, temps_t, top_k_t, top_p_t
+
+
+def accept_stats_i32(
+    out: torch.Tensor,
+    num_active: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    rows: int,
+) -> torch.Tensor:
+    """``[accepted drafts, drafted tokens, spec rows]`` over the active rows
+    with int32 sums (each at most ``rows * (K + 1) < 2**31``)."""
+    active = torch.arange(rows, device=out.device, dtype=torch.int32) < (
+        num_active.reshape(()).to(torch.int32)
+    )
+    emitted = (out != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    dl = draft_lengths[:rows].to(torch.int32)
+    spec = active & (dl > 0)
+    return torch.stack(
+        [
+            torch.where(spec, (emitted - 1).clamp(min=0), 0).sum(dtype=torch.int32),
+            torch.where(active, dl, 0).sum(dtype=torch.int32),
+            spec.sum(dtype=torch.int32),
+        ]
+    )
+
+
 def vp_verify_fb(
     local_logits: torch.Tensor,
     shard_offset: int,
@@ -660,9 +769,13 @@ def vp_verify_fb(
     *,
     topk_keys: bool = False,
     topk_cutoff: bool = False,
+    verify_fuse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """VPS verify with per-row full-vocabulary fallback and optional candidate or
     in-graph counter draws.
+
+    ``verify_fuse`` (VLLM_TPU_HXS_VERIFY_FUSE) packs the glue gathers; the
+    result is the same bit for bit.
 
     Returns ``(next_tokens [B, K + 1] int32, stats [3] int32)`` where ``stats``
     is ``[flagged_rows, covered_rows, uncovered_rows]``.
@@ -676,12 +789,17 @@ def vp_verify_fb(
     num_target = target_logits_indices.shape[0]
     device = local_logits.device
 
-    bonus_c = torch.index_select(cv, 0, bonus_logits_indices)
-    bonus_ci = torch.index_select(ci, 0, bonus_logits_indices)
-    bonus_s = torch.index_select(cs, 0, bonus_logits_indices)
-    target_c = torch.index_select(cv, 0, target_logits_indices)
-    target_ci = torch.index_select(ci, 0, target_logits_indices)
-    target_s = torch.index_select(cs, 0, target_logits_indices)
+    if verify_fuse:
+        (bonus_c, bonus_ci, bonus_s), (target_c, target_ci, target_s) = _packed_rows(
+            (cv, ci, cs), bonus_logits_indices, target_logits_indices
+        )
+    else:
+        bonus_c = torch.index_select(cv, 0, bonus_logits_indices)
+        bonus_ci = torch.index_select(ci, 0, bonus_logits_indices)
+        bonus_s = torch.index_select(cs, 0, bonus_logits_indices)
+        target_c = torch.index_select(cv, 0, target_logits_indices)
+        target_ci = torch.index_select(ci, 0, target_logits_indices)
+        target_s = torch.index_select(cs, 0, target_logits_indices)
     if draws is not None:
         bonus_u_c, accept_draw, recover_u_c = _counter_draws(
             draws, bonus_ci, target_ci, draft_token_ids
@@ -695,17 +813,30 @@ def vp_verify_fb(
         accept_draw = accept_u
         recover_u_c = torch.gather(recover_u, 1, target_ci.long())
 
-    num_active = num_active.reshape(()).to(torch.int64)
-    active_b = torch.arange(num_bonus, device=device) < num_active
-    seg64 = segment_ids.to(torch.int64)
-    seg_ok = (seg64 >= 0) & (seg64 < num_bonus)
-    seg_c = seg64.clamp(min=0, max=num_bonus - 1)
-    active_t = (
-        seg_ok
-        & (seg_c < num_active)
-        & (group_indices.to(torch.int64) < draft_lengths.to(torch.int64)[seg_c])
-    )
-    temps_t, top_k_t, top_p_t = temperatures[seg_c], top_k[seg_c], top_p[seg_c]
+    if verify_fuse:
+        num_active, active_b, seg_c, active_t, temps_t, top_k_t, top_p_t = _flags_i32(
+            num_active,
+            num_bonus,
+            segment_ids,
+            group_indices,
+            draft_lengths,
+            temperatures,
+            top_k,
+            top_p,
+            device,
+        )
+    else:
+        num_active = num_active.reshape(()).to(torch.int64)
+        active_b = torch.arange(num_bonus, device=device) < num_active
+        seg64 = segment_ids.to(torch.int64)
+        seg_ok = (seg64 >= 0) & (seg64 < num_bonus)
+        seg_c = seg64.clamp(min=0, max=num_bonus - 1)
+        active_t = (
+            seg_ok
+            & (seg_c < num_active)
+            & (group_indices.to(torch.int64) < draft_lengths.to(torch.int64)[seg_c])
+        )
+        temps_t, top_k_t, top_p_t = temperatures[seg_c], top_k[seg_c], top_p[seg_c]
     range_b, tie_b = _need_full(
         _scaled_bonus(bonus_c, temperatures),
         _scaled_bonus(bonus_s, temperatures),
@@ -795,6 +926,14 @@ def vp_verify_fb(
     else:
         num_covered = torch.zeros((), dtype=torch.int32, device=device)
 
+    if verify_fuse:
+        temps_s, top_k_s, top_p_s = _packed_take(
+            segment_ids, temperatures, top_k, top_p
+        )
+    else:
+        temps_s = temperatures[segment_ids]
+        top_k_s = top_k[segment_ids]
+        top_p_s = top_p[segment_ids]
     next_tokens = _vp_reject(
         draft_token_ids,
         target_c,
@@ -804,9 +943,9 @@ def vp_verify_fb(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        temperatures[segment_ids],
-        top_k[segment_ids],
-        top_p[segment_ids],
+        temps_s,
+        top_k_s,
+        top_p_s,
         accept_draw,
         recover_u_c,
         synthetic_conditional_rates,
