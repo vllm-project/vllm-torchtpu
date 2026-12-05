@@ -25,6 +25,7 @@ import torch
 from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs as top_envs
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -517,6 +518,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
             and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
+            and top_envs.VLLM_TPU_L6_ADAPT_CARRY.strip() in ("", "0")
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
@@ -648,6 +650,13 @@ class Qwen4ExpAdapter(ModelAdapter):
 
         if self.__dict__.get("_host_ple") is not None:
             ple_offload.clear_host_ids()
+
+        from vllm_torchtpu.runner import adapt_carry as _adapt_carry
+
+        if _adapt_carry.on():
+            adc_out = _adapt_carry.adapter_prepare(self, snapshot)
+            if adc_out is not None:
+                return adc_out
 
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx

@@ -374,6 +374,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_FENCE_SKIP: str = ""
     VLLM_TPU_L6_DECODE_CARRY: str = ""
     VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_ADAPT_CARRY: str = ""
+    VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
     VLLM_TPU_L6_AB_STEPS: int = 0
@@ -2270,6 +2272,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_DECODE_CARRY": env_str("VLLM_TPU_L6_DECODE_CARRY", ""),
     "VLLM_TPU_L6_DECODE_CARRY_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_DECODE_CARRY_CHECK", 0
+    ),
+    # Merged post-forward/carry + Qwen4 adapter step-inputs program
+    # (runner/adapt_carry.py): runs subtract/substitute/extract and
+    # fused_step_inputs as one compiled program and reuses steady-state
+    # row-map scalars and n-gram windows. An L6 lever: 0 / 1 / ab:<classes>.
+    "VLLM_TPU_L6_ADAPT_CARRY": env_str("VLLM_TPU_L6_ADAPT_CARRY", ""),
+    "VLLM_TPU_L6_ADAPT_CARRY_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_ADAPT_CARRY_CHECK", 0
     ),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /

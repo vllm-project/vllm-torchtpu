@@ -192,6 +192,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
@@ -4075,6 +4076,7 @@ class TPUModelRunner(GPUModelRunner):
         num_scheduled_tokens_per_req: np.ndarray,
         spec_decode_metadata: Any,
         l6: Any = None,
+        adc: Any = None,
     ) -> torch.Tensor:
         """Run deferred rejected-draft subtraction, substitution, and draft
         extraction as one compiled program; fall back to separate calls if
@@ -4090,6 +4092,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_scheduled_tokens_per_req,
                 spec_decode_metadata,
                 l6,
+                adc=adc,
             )
         num_rejected, seq_idx, pos_idx = pending
         pre = self._pre_async_results
@@ -4097,6 +4100,8 @@ class TPUModelRunner(GPUModelRunner):
             start_index, num_reqs, num_scheduled_tokens_per_req
         )
         args = None
+        key: Any = None
+        warm: Any = None
         if (
             spec_decode_metadata is not None
             and len(cur_np) > 0
@@ -4131,8 +4136,13 @@ class TPUModelRunner(GPUModelRunner):
                 seq_lens, self.position_ids, num_rejected, seq_idx, pos_idx
             )
         else:
+            merged = (
+                _adapt_carry.run_merged(self, adc, "postfwd", args, key)
+                if adc is not None
+                else None
+            )
             seq_lens, self.position_ids, input_ids, draft_token_ids = (
-                _postfwd_subst_fused(*args)
+                merged if merged is not None else _postfwd_subst_fused(*args)
             )
             warm.add(key)
             stats[0] += 1
@@ -5610,6 +5620,18 @@ class TPUModelRunner(GPUModelRunner):
             request_distribution = combined_device[0:3]
             mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
+        adc = (
+            _adapt_carry.begin(
+                self,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                nsched=num_scheduled_tokens_per_req,
+                query_start_loc=query_start_loc,
+                state_indices=mamba_state_indices,
+            )
+            if _adapt_carry.on()
+            else None
+        )
         if postfwd_pending is not None:
             seq_lens = self._postfwd_fused_prepare(
                 seq_lens,
@@ -5619,6 +5641,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_scheduled_tokens_per_req,
                 spec_decode_metadata,
                 l6=l6,
+                adc=adc,
             )
         elif l6 is not None and l6.carry is not None:
             seq_lens = _decode_carry.late_upload(self, l6)
@@ -12242,6 +12265,9 @@ class TPUModelRunner(GPUModelRunner):
                 if _decode_carry.flag_set():
                     with self._precompile_timed("L6 decode carry"):
                         _decode_carry.precompile(self)
+                if _adapt_carry.flag_set():
+                    with self._precompile_timed("L6 adapt carry"):
+                        _adapt_carry.precompile(self)
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
 
