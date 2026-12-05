@@ -246,6 +246,72 @@ def test_measured_glm_layout_fingerprint_golden():
     )
 
 
+def test_glm_fingerprint_tells_the_indexer_layouts_apart():
+    sal_manifest = rpm.build_glm_mla_pool_manifest(
+        named_kv_caches=glm_named_kv_caches(idx_shape=(16, 33, 4, 1024)),
+        raw_tensors=(),
+        block_size_tokens=1024,
+        indexer_seq_along_lane=True,
+    )
+    sal_fingerprint, sal_payload = rlf.measured_glm_layout_fingerprint(
+        sal_manifest,
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+        indexer_seq_along_lane=True,
+    )
+    has_fingerprint, has_payload = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(),
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+
+    assert sal_payload["layouts"]["dsa.idx"]["page_shape"] == [33, 4, 1024]
+    assert sal_payload["layouts"]["mla.nope"] == has_payload["layouts"]["mla.nope"]
+    assert sal_fingerprint != has_fingerprint
+
+
+@pytest.mark.parametrize("hash_indexer", [True, False])
+def test_glm_fingerprint_declares_seq_along_lane_only_without_the_measured_page(
+    hash_indexer,
+):
+    # Per-layer pool tags drop the measured indexer page (hash_indexer=False),
+    # so a SEQ_ALONG_LANE payload declares the layout instead. A packed-row
+    # payload never gains the key, so its fingerprint stays as it was.
+    def fingerprint(manifest, sal):
+        return rlf.measured_glm_layout_fingerprint(
+            manifest,
+            page_tokens=1024,
+            layout_getter=_glm_layout_getter,
+            package_version=_glm_versions,
+            hash_indexer=hash_indexer,
+            indexer_seq_along_lane=sal,
+        )
+
+    sal_manifest = rpm.build_glm_mla_pool_manifest(
+        named_kv_caches=glm_named_kv_caches(idx_shape=(16, 33, 4, 1024)),
+        raw_tensors=(),
+        block_size_tokens=1024,
+        indexer_seq_along_lane=True,
+    )
+    sal_fingerprint, sal_payload = fingerprint(sal_manifest, True)
+    has_fingerprint, has_payload = fingerprint(_glm_manifest(), False)
+
+    keys = {"schema", "torch_tpu", "libtpu", "page_tokens", "layouts"}
+    assert set(has_payload) == keys
+    assert ("dsa.idx" in has_payload["layouts"]) == hash_indexer
+    if hash_indexer:
+        assert set(sal_payload) == keys
+        assert sal_payload["layouts"]["dsa.idx"]["page_shape"] == [33, 4, 1024]
+    else:
+        assert set(sal_payload) == keys | {"indexer_layout"}
+        assert sal_payload["indexer_layout"] == "seq_along_lane"
+        assert "dsa.idx" not in sal_payload["layouts"]
+    assert sal_payload["layouts"]["mla.nope"] == has_payload["layouts"]["mla.nope"]
+    assert sal_fingerprint != has_fingerprint
+
+
 def test_glm_fingerprint_rejects_shape_divergence_within_tag():
     manifest = _glm_manifest()
     divergent = _glm_manifest(rope_shape=(16, 256, 4, 256))
