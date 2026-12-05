@@ -699,6 +699,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
 
     patch_registry.apply("engine_core")
+    from vllm_torchtpu.core.engine_step_timing import (
+        patch_engine_core_for_step_timing,
+    )
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.core.pp_early_load_completion import (
         patch_engine_core_for_early_load_completion,
@@ -721,6 +724,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_engine_core_for_pp_mtp_prefill_kv(vllm_config)
     patch_engine_core_for_early_load_completion(vllm_config)
     patch_engine_core_for_scheduler_completion(vllm_config)
+    # Last: its EngineCore.__init__ wrapper must wrap the step function the
+    # patches above install.
+    patch_engine_core_for_step_timing(vllm_config)
 
     from vllm.v1.engine.core import EngineCoreProc
 

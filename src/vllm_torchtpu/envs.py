@@ -227,6 +227,7 @@ if TYPE_CHECKING:
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
+    TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -2202,6 +2203,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every runner logs per-window sums of its stage timings that no TPU KV
     # connector exports (runner/stage_timing_log.py).
     "TPU_STAGE_TIMING_LOG_INTERVAL": env_float("TPU_STAGE_TIMING_LOG_INTERVAL", 0.0),
+    # Seconds; 0 (default) disables. The engine core logs, once per interval,
+    # the host time of its step function, schedule(), the KV connector's
+    # build_connector_meta(), update_from_output() and its waits on device
+    # results, aggregated; nothing per step (core/engine_step_timing.py).
+    "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL": env_float(
+        "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL", 0.0
+    ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
