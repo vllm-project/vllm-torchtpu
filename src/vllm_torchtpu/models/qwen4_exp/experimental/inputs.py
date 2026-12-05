@@ -376,9 +376,13 @@ class Qwen4ExpAdapter(ModelAdapter):
         draft = getattr(drafter, "draft_model", None)
         if isinstance(draft, torch.nn.Module):
             # pyrefly: ignore[missing-import]
-            from .moe_decode import arm_model
+            from .moe_decode import arm_model, mark_lean_draft
 
             arm_model(draft, "draft model")
+            from . import hxsmall
+
+            if hxsmall.on("VLLM_TPU_HXS_LEAN_DRAFT"):
+                mark_lean_draft(draft)
 
     def _compressed_owner(self, attention: str) -> str:
         """Cache group name addressing a QSA layer's compressed keys.
