@@ -400,11 +400,11 @@ def test_no_races(monkeypatch, kind, rows):
 def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
-    monkeypatch.setattr(par.kernel, "all_reduce", lambda x, r, n, d=0: calls.append("pallas") or x)
+    monkeypatch.setattr(par.kernel, "all_reduce", lambda x, r, n, d=0, e=False: calls.append("pallas") or x)
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, e=False: calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))
@@ -440,7 +440,7 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1: calls.append("rh") or x)
+                        lambda x, r, t, m="f32", p=1, e=False: calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
     devs = _devices(range(N))

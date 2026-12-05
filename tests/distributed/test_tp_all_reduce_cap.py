@@ -78,7 +78,7 @@ def test_size_routing_with_qar_and_direct_rows(monkeypatch, rows, qar_min, want)
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(
-        par.kernel, "all_reduce", lambda x, r, n, d=0: calls.append(("pallas", d)) or x
+        par.kernel, "all_reduce", lambda x, r, n, d=0, e=False: calls.append(("pallas", d)) or x
     )
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append(("qar",)) or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum",)) or x)

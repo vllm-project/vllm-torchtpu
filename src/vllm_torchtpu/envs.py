@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     USE_MOE_TP_DECODE_KERNEL: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
@@ -1364,6 +1365,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # time), which the MiniMax M3 index-split decode path uses. Same bits.
     "TPU_TP_PALLAS_SMALL_ALL_GATHER": env_bool(
         "TPU_TP_PALLAS_SMALL_ALL_GATHER", default=False
+    ),
+    # The draft model's Pallas all-reduces (`pallas_all_reduce` draft op:
+    # flat and RH kernels) state their duration to XLA as a cost estimate, so
+    # memory-space assignment can prefetch the next draft layer's weights
+    # under them instead of streaming them from HBM after. Same bits.
+    "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
     ),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the

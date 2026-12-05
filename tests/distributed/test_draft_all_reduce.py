@@ -31,13 +31,13 @@ ROWS = [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 448, 512, 1024, 2048
 def _route(monkeypatch, body, rows):
     calls = []
     monkeypatch.setattr(par.kernel, "all_reduce",
-                        lambda x, r, n, d=0: calls.append(("flat",)) or x)
+                        lambda x, r, n, d=0, e=False: calls.append(("flat",)) or x)
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d, m: calls.append(("hier",)) or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2",
                         lambda x, r, t: calls.append(("qar",)) or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, mode, parts: calls.append(("rh", mode)) or x)
+                        lambda x, r, t, mode, parts, e=False: calls.append(("rh", mode)) or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum",)) or x)
     monkeypatch.setattr(par, "_qdq", lambda x: calls.append(("qdq",)) or x)
     body(np.zeros((rows, HIDDEN), np.float32), None)

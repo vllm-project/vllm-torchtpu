@@ -120,7 +120,10 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0):
+          rh_max_rows: int = 0, estimate: bool = False):
+    """``estimate``: the flat and RH kernel calls state their duration to XLA
+    (`kernel.cost_estimate`; the two-level kernel always does)."""
+
     def body(x, rank):
         rows, hidden = x.shape
         rh_min = rh_min_rows if rh_tab is not None else 0
@@ -148,13 +151,13 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
-                out = kernel.all_reduce(x, rank, n, direct_rows)
+                out = kernel.all_reduce(x, rank, n, direct_rows, estimate)
         else:
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
@@ -303,7 +306,7 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
              rh_tab: np.ndarray | None = None,
-             rh_mode: str | None = None):
+             rh_mode: str | None = None, estimate: bool = False):
     """The op's per-device body over (x, rank) (`_make_op`'s arguments).
     `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op)."""
     axis = mesh.axis_names[0]
@@ -316,21 +319,21 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
              rh_tab: np.ndarray | None = None,
-             rh_mode: str | None = None, tag: str = ""):
+             rh_mode: str | None = None, tag: str = "", estimate: bool = False):
     axis = mesh.axis_names[0]
     rh_mode = rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         _op_body(mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows,
-                 hier_tab, rh_tab, rh_mode),
+                 hier_tab, rh_tab, rh_mode, estimate),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -353,6 +356,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + ("_qar" if qar_min_rows else "")
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
+        + ("_est" if estimate else "")
         + tag,
         fn,
         mesh=mesh,
@@ -996,22 +1000,30 @@ def _make_draft_op(op, op_args: tuple, rank, mesh_index: int, n: int, hidden: in
     draft at the precision it ships in, so it never takes the int8 payload
     modes the target may use (TPU_TP_QAR_MIN_TOKENS, TPU_TP_AR_QDQ_ROWS,
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs): the same op with those off and
-    the RH kernel in bf16. The target op is unchanged."""
+    the RH kernel in bf16. With TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
+    its kernel calls also state their duration (`_body` ``estimate``). The
+    target op is unchanged."""
     rh_mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
-    if not target_ar_quantized(op_args, rh_mode):
+    estimate = envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
+    if not (estimate or target_ar_quantized(op_args, rh_mode)):
         logger.info("draft AR: %s (the target all-reduce has no int8 payload mode;"
                     " the draft shares it)", "bf16" if op_args[6] is None else
                     f"bf16 wire, RH {rh_mode}")
         return op
     draft_op = _make_op(*draft_op_args(op_args), rh_mode=draft_rh_mode(rh_mode),
-                        tag="_draft")
+                        tag="_draft", estimate=estimate)
     failures = _gather(_selftest(draft_op, rank, mesh_index, n, hidden, device))
     if any(failures):
         raise RuntimeError(f"tp_all_reduce (draft): self-test failed (rows per rank): {failures}")
+    if not target_ar_quantized(op_args, rh_mode):
+        logger.info("draft AR: the target's kernels with cost estimates"
+                    " (TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE); self-test passed")
+        return draft_op
     logger.info(
         "draft AR: bf16 (excluded from quantized AR): target keeps qar >= %d rows,"
-        " qdq >= %d rows, RH %s; draft RH %s, no qar/qdq; self-test passed",
-        op_args[4], op_args[3], rh_mode, draft_rh_mode(rh_mode),
+        " qdq >= %d rows, RH %s; draft RH %s, no qar/qdq, cost estimates %s;"
+        " self-test passed",
+        op_args[4], op_args[3], rh_mode, draft_rh_mode(rh_mode), estimate,
     )
     return draft_op
 

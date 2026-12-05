@@ -68,13 +68,6 @@ _PARTS = 2
 # order): the diagonal chip first, then the two neighbours. Starting the
 # diagonal transfers first measured 0.3 us faster per call than pos + 1, 2, 3.
 _PEERS = (3, 1, 2)
-# The call's duration as XLA should see it, fitted on served tpu7x decode
-# captures of bf16[m, 6144] in mode full (fastest core: 15.2 us at 48 rows,
-# 22.8 us at 96); a scheduling hint for other shapes and mode ag.
-_EST_FIXED_US = 8.0
-_EST_US_PER_MIB = 12.5
-# tpu7x bf16 MXU rate per TensorCore, the rate XLA converts flops to time at.
-_PEAK_FLOPS_PER_US = 1.155e9
 # Rows of the layout table: sibling core, chip position, core index, then the
 # core with this core's index on chip position 0..3.
 SIB, POS, CORE, AT = 0, 1, 2, 3
@@ -125,21 +118,6 @@ def _parts(w: int) -> int:
     """Column parts each owned chunk of width w is pipelined in: as many as
     _PARTS while every part stays whole lane tiles."""
     return next(p for p in range(_PARTS, 0, -1) if w % (p * _LANES) == 0)
-
-
-def _cost_estimate(view_bytes: int) -> pl.CostEstimate:
-    """The call's expected duration, stated as flops: XLA times a custom call
-    by its flops alone (bytes_accessed and remote_bytes_transferred left the
-    schedule unchanged in a deviceless tpu7x compile). Without it the call
-    looks free, and memory-space assignment drops weight prefetches that would
-    overlap it (96 rows: the next layer's QKV weight read from HBM).
-    bytes_accessed (input and output) is kept for cost analyses that read it."""
-    us = _EST_FIXED_US + _EST_US_PER_MIB * view_bytes / (1 << 20)
-    return pl.CostEstimate(
-        flops=int(us * _PEAK_FLOPS_PER_US),
-        transcendentals=0,
-        bytes_accessed=2 * view_bytes,
-    )
 
 
 @functools.cache
@@ -328,7 +306,7 @@ def _call(m: int, h: int, full: bool):
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
         ),
-        cost_estimate=_cost_estimate(view),
+        cost_estimate=flat.cost_estimate(view),
         name=f"tp_all_reduce_hier_{'full' if full else 'ag'}-m_{m}-h_{h}",
     )
 

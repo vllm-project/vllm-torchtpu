@@ -202,7 +202,7 @@ def test_supported():
 def test_size_routing(monkeypatch, rows, hier_rows, direct_rows, want, min_rows):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
-    monkeypatch.setattr(par.kernel, "all_reduce", lambda x, r, n, d=0: calls.append("pallas") or x)
+    monkeypatch.setattr(par.kernel, "all_reduce", lambda x, r, n, d=0, e=False: calls.append("pallas") or x)
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
@@ -226,7 +226,7 @@ def test_cost_estimate_states_the_call_duration():
     # XLA reads the call's time from its flops: 96 rows should price at the
     # fitted ~22 us, and the price should grow with the payload.
     rows = (48, 96, 160)
-    flops = [hier._cost_estimate(r * 6144 * 2).flops for r in rows]
-    us = [f / hier._PEAK_FLOPS_PER_US for f in flops]
+    flops = [flat.cost_estimate(r * 6144 * 2).flops for r in rows]
+    us = [f / flat.PEAK_FLOPS_PER_US for f in flops]
     assert 14 < us[0] < us[1] < us[2]
     assert abs(us[1] - 22.0) < 1.5

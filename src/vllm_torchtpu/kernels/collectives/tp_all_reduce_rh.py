@@ -148,7 +148,8 @@ def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
 
 
 @functools.cache
-def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
+def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
+          estimate: bool = False):
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
@@ -314,6 +315,9 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=vmem_bytes(m, h, mode, fused) + (4 << 20),
+        ),
+        cost_estimate=(
+            flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
         ),
         name=f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}-m_{m}-h_{h}-p_{parts}",
     )
@@ -559,11 +563,12 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
 
 
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
-               parts: int = 1) -> jax.Array:
+               parts: int = 1, estimate: bool = False) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
-    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16."""
+    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16.
+    estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
@@ -574,7 +579,7 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
         if q_supported(rows):
             return _call_q(rows, hidden, parts, mode == "i8")(*args)
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, False, 0.0)(*args)
+    return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
