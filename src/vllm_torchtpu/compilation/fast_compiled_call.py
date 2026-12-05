@@ -36,6 +36,9 @@ module skips everything above the transformed frame:
   thread's global state differs. The graphs are unchanged.
 * ``VLLM_TPU_FAST_CALL_LOG_EVERY=N``: with the fast call on, each rank logs a
   ``D98FAST`` engagement line every N runner steps (``step_tick``).
+* ``VLLM_TPU_FAST_CALL_HELPERS=1``: also treat the helper-cache backends
+  (``compilation/helper_cache.backend``, which compile like "tpu") as
+  eligible, so ``helper_compile`` helpers take both options above too.
 
 All flags are host-only and listed in ``_TPU_COMPILE_ENV_IGNORED``.
 
@@ -63,6 +66,9 @@ logger = init_logger(__name__)
 
 # Backends whose helpers are wrapped (tests add CPU stand-ins).
 ELIGIBLE_BACKENDS: tuple[Any, ...] = ("tpu",)
+# Set on a backend that compiles like "tpu" (helper_cache.backend); such
+# backends are eligible too with VLLM_TPU_FAST_CALL_HELPERS.
+HELPER_BACKEND_ATTR = "_d98_helper_backend"
 # Only functions defined in these packages are wrapped.
 MODULE_PREFIXES: tuple[str, ...] = ("vllm_torchtpu",)
 
@@ -94,6 +100,7 @@ _DYN_ATTRS = (
 _UNSAFE_PART = re.compile(r"L\['[^']*'\](?:\[[^\]]*\])*\.|check_overlapping")
 
 _INSTALLED = False
+_HELPERS = False
 _LOG_EVERY = 0
 _RANK = -1
 _STEPS = 0
@@ -554,9 +561,13 @@ def _drop_global_state(entries: Any) -> list[bool]:
 
 
 def _eligible(model: Any, kwargs: dict) -> bool:
+    backend = kwargs.get("backend")
     return (
         isinstance(model, types.FunctionType)
-        and kwargs.get("backend") in ELIGIBLE_BACKENDS
+        and (
+            backend in ELIGIBLE_BACKENDS
+            or (_HELPERS and getattr(backend, HELPER_BACKEND_ATTR, False) is True)
+        )
         and kwargs.get("fullgraph") is True
         and kwargs.get("dynamic") is False
         and not kwargs.get("disable", False)
@@ -600,13 +611,20 @@ def install(
     drop_global_state: bool = False,
     memo: str = "",
     log_every: int = 0,
+    helpers: bool = False,
 ) -> bool:
     """Hook ``torch.compile`` (and torch_tpu's captured copy). Idempotent."""
-    global _INSTALLED, _MEMO_MODE, _LOG_EVERY
+    global _INSTALLED, _MEMO_MODE, _LOG_EVERY, _HELPERS
     _MEMO_MODE = parse_memo_mode(memo) if fast else ""
     _LOG_EVERY = max(0, int(log_every))
     if not (fast or drop_global_state):
         return False
+    if helpers and not _HELPERS:
+        _HELPERS = True
+        logger.info(
+            "D98 fast compiled call: helper_compile helpers are eligible too "
+            "(VLLM_TPU_FAST_CALL_HELPERS)"
+        )
     changed = False
     if not getattr(torch.compile, "_d98_hook", False):
         torch.compile = make_hook(torch.compile, fast, drop_global_state)
