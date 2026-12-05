@@ -57,6 +57,7 @@ Compare against GPUs only at 3600 s.
 | + `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330` (no connection resets; errors 0.11% → 0.00%), this README's one command | 3600 | 1016.3 | 119.6 |
 | + `--renderer-num-workers 8` | 900 | 821.5 | 118.7 |
 | + `--api-server-count 4`, sharing one prefix table (the full recipe) | 900 | 846.4 | 118.3 |
+| the full recipe, this README's one command | 3600 | 1061.1 | 119.0 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
