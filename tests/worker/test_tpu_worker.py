@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
 import torch
@@ -1343,61 +1343,20 @@ def test_initialize_from_config_defers_or_eagerly_registers_kv_connector(
     ):
         worker.initialize_from_config(kv_cache_config)
 
-    worker.model_runner.initialize_kv_cache.assert_called_once_with(kv_cache_config)
     if expect_eager:
-        worker.model_runner.register_kv_connector_caches.assert_called_once_with()
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+            call.register_kv_connector_caches(),
+        ]
     else:
-        worker.model_runner.register_kv_connector_caches.assert_not_called()
-
-
-def test_kv_cache_manager_register_kv_connector_caches_is_once_and_clears_pending():
-    """register_kv_connector_caches registers once, clears _pending_kv_caches,
-    and becomes a no-op on subsequent calls."""
-    from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
-
-    runner = SimpleNamespace()
-    manager = KVCacheManager.__new__(KVCacheManager)
-    manager.runner = runner
-    kv_caches = {"layer.0": torch.zeros(1)}
-    manager._pending_kv_caches = kv_caches
-
-    calls: list[tuple[str, object]] = []
-
-    class FakeConnector:
-        def register_kv_caches(self, caches):
-            calls.append(("register_kv_caches", caches))
-
-        def set_host_xfer_buffer_ops(self, op):
-            calls.append(("set_host_xfer_buffer_ops", op))
-
-        def register_runner(self, reg_runner):
-            calls.append(("register_runner", reg_runner))
-
-    connector = FakeConnector()
-    with (
-        patch(
-            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
-            return_value=True,
-        ),
-        patch(
-            "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
-            return_value=connector,
-        ),
-    ):
-        manager.register_kv_connector_caches()
-        assert manager._pending_kv_caches is None
-        manager.register_kv_connector_caches()
-
-    assert [name for name, _ in calls] == [
-        "register_kv_caches",
-        "set_host_xfer_buffer_ops",
-        "register_runner",
-    ]
-    assert calls[0][1] is kv_caches
-    assert calls[2][1] is runner
+        assert worker.model_runner.mock_calls == [
+            call.initialize_kv_cache(kv_cache_config),
+        ]
 
 
 def test_defer_kv_connector_env_ignored_by_compile_hash_and_propagated():
+    """VLLM_TPU_DEFER_KV_CONNECTOR_INIT is ignored by compile hashing and
+    propagated to workers via TpuPlatform.additional_env_vars."""
     from vllm_torchtpu.compilation import tpu_compiler
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 

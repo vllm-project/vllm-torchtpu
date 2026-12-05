@@ -1627,7 +1627,11 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        self._pending_kv_caches = kv_caches if has_kv_transfer_group() else None
+        self._pending_kv_caches = (
+            cast("dict[str, LayerKVCache]", kv_caches)
+            if has_kv_transfer_group()
+            else None
+        )
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1

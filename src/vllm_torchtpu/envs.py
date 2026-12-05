@@ -1023,7 +1023,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Defer KV connector cache registration (register_kv_caches,
     # set_host_xfer_buffer_ops, register_runner) until after capture_model()
     # and post-compile heap release so connector host staging buffers do not
-    # overlap with the XLA compilation host DRAM peak.
+    # overlap with the XLA compilation host DRAM peak. Setting 0 restores
+    # eager registration in initialize_from_config();
+    # VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration.
     "VLLM_TPU_DEFER_KV_CONNECTOR_INIT": env_bool(
         "VLLM_TPU_DEFER_KV_CONNECTOR_INIT", default=True
     ),
