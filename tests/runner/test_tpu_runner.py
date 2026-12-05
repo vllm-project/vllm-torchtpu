@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -2363,10 +2364,24 @@ class TestMambaSlotReadOffsets:
     def _make_runner(self, num_blocks=8):
         runner = MagicMock(spec=TPUModelRunner)
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
+        runner.device = torch.device("cpu")
+        runner._num_reqs_device = {}
+        runner._num_reqs_tensor = TPUModelRunner._num_reqs_tensor.__get__(runner)
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
         )
         return runner
+
+    def test_num_reqs_tensor_caches_one_tensor_per_value(self):
+        """The fused update's 0-d `num_reqs` is uploaded once per value."""
+        runner = self._make_runner()
+        two = runner._num_reqs_tensor(2)
+        assert two.dtype == torch.int32 and two.shape == () and int(two) == 2
+        assert runner._num_reqs_tensor(2) is two
+        three = runner._num_reqs_tensor(3)
+        assert three is not two and int(three) == 3
+        assert runner._num_reqs_tensor(3) is three
+        assert set(runner._num_reqs_device) == {2, 3}
 
     def test_noop_when_offsets_disabled(self):
         """No slot buffer (spec decode disabled) -> nothing to scatter."""
@@ -2435,6 +2450,130 @@ class TestMambaSlotReadOffsets:
         runner = self._make_runner(num_blocks=8)
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
+
+    @pytest.mark.parametrize("num_groups", [1, 2])
+    @pytest.mark.parametrize(
+        "width,rows,num_reqs",
+        [
+            (4, 2, 2),  # rows < width, num_reqs < width
+            (4, 3, 2),  # rows < width, extra row past num_reqs
+            (4, 4, 4),  # rows == width, full batch
+            (4, 6, 3),  # rows > width, num_reqs < width
+        ],
+    )
+    def test_update_read_offsets_impl_matches_eager(
+        self, num_groups, width, rows, num_reqs
+    ):
+        """Fused _update_read_offsets_impl matches the eager scatter across
+        1 vs 2 groups, rows < / == / > width, and num_reqs < width."""
+        num_blocks = 24
+        # Distinct active slots per group; positions >= num_reqs use slot 0.
+        raw_slots = [[2, 5, 8, 11], [14, 17, 19, 22]]
+        groups = []
+        for g in range(num_groups):
+            slots = [raw_slots[g][i] if i < num_reqs else 0 for i in range(width)]
+            groups.append(torch.tensor(slots, dtype=torch.int32))
+
+        token_rows = [
+            [10, 11, 12, 13],  # 4 valid -> offset 3
+            [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID, INVALID_TOKEN_ID],  # -> 0
+            [30, 31, INVALID_TOKEN_ID, INVALID_TOKEN_ID],  # -> 1
+            [40, 41, 42, INVALID_TOKEN_ID],  # -> 2
+            [50, 51, 52, 53],  # truncated when rows > width
+            [INVALID_TOKEN_ID] * 4,
+        ]
+        next_tokens = torch.tensor(token_rows[:rows], dtype=torch.int32)
+
+        runner = self._make_runner(num_blocks=num_blocks)
+        runner.mamba_slot_read_offsets.fill_(7)
+        runner.mamba_slot_read_offsets[0] = 0
+        runner._update_mamba_slot_read_offsets(groups, next_tokens, num_reqs)
+        expected = runner.mamba_slot_read_offsets.clone()
+
+        for fn in (
+            tpu_runner._update_read_offsets_impl,
+            torch.compile(
+                tpu_runner._update_read_offsets_impl, backend="eager", fullgraph=True
+            ),
+        ):
+            actual = torch.full((num_blocks,), 7, dtype=torch.int32)
+            actual[0] = 0
+            fn(
+                actual,
+                groups,
+                next_tokens,
+                torch.tensor(num_reqs, dtype=torch.int32),
+            )
+            assert torch.equal(actual, expected)
+
+    def test_update_read_offsets_num_reqs_is_a_value(self):
+        """`num_reqs` enters as a 0-d tensor, not a shape: two request counts
+        at one shape reuse one trace."""
+        from torch._dynamo.testing import CompileCounter
+
+        counter = CompileCounter()
+        fn = torch.compile(
+            tpu_runner._update_read_offsets_impl,
+            backend=counter,
+            fullgraph=True,
+            dynamic=False,
+        )
+        groups = [torch.tensor([2, 5, 8, 0], dtype=torch.int32)]
+        next_tokens = torch.tensor(
+            [[10, 11], [20, INVALID_TOKEN_ID], [30, 31], [40, 41]],
+            dtype=torch.int32,
+        )
+        for num_reqs, expected in ((2, [1, 0, 0, 0]), (3, [1, 0, 1, 0])):
+            buf = torch.zeros(10, dtype=torch.int32)
+            out = fn(
+                buf, groups, next_tokens, torch.tensor(num_reqs, dtype=torch.int32)
+            )
+            assert out.tolist() == expected
+        assert counter.frame_count == 1
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_fused_update_runs_the_compiled_body(self, monkeypatch, enabled):
+        """With `SharedFeatures.fused_read_offset_update` on, a verify chunk
+        runs `_update_read_offsets_impl`, the body of the compiled program (a
+        CPU buffer runs it eagerly, as the tpu backend cannot trace it); off
+        (the default), the eager scatter. Both write the same buffer and
+        return the same offsets."""
+        turn_on(monkeypatch, fused_read_offset_update=enabled)
+        compiled = MagicMock()
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_compiled", compiled)
+        impl = MagicMock(wraps=tpu_runner._update_read_offsets_impl)
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_impl", impl)
+        runner = self._make_runner(num_blocks=8)
+        runner.device = torch.device("cpu")
+        next_tokens = torch.tensor(
+            [
+                [10, 11, INVALID_TOKEN_ID],
+                [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID],
+                [30, 31, 32],  # past num_reqs: offset 0
+            ]
+        )
+        out = runner._update_mamba_slot_read_offsets(
+            [torch.tensor([1, 4, 0], dtype=torch.int32)], next_tokens, 2
+        )
+        compiled.assert_not_called()
+        assert impl.called is enabled
+        assert runner.mamba_slot_read_offsets.tolist() == [0, 1, 0, 0, 0, 0, 0, 0]
+        assert out.tolist() == [1, 0, 0]
+
+    def test_fused_update_keeps_eager_scatter_for_non_verify_chunks(self, monkeypatch):
+        """A non-verify chunk (offsets all 0) keeps the eager scatter with the
+        feature on."""
+        turn_on(monkeypatch, fused_read_offset_update=True)
+        impl = MagicMock(wraps=tpu_runner._update_read_offsets_impl)
+        monkeypatch.setattr(tpu_runner, "_update_read_offsets_impl", impl)
+        runner = self._make_runner(num_blocks=8)
+        runner.mamba_slot_read_offsets[1] = 3
+        out = runner._update_mamba_slot_read_offsets(
+            [torch.tensor([1, 4], dtype=torch.int32)], None, 2
+        )
+        impl.assert_not_called()
+        assert runner.mamba_slot_read_offsets.tolist() == [0] * 8
+        assert out.tolist() == [0, 0]
 
 
 class TestReadOffsetsClearedOnReallocation:
@@ -2581,6 +2720,7 @@ class TestUnifiedReadOffsetMigration:
             "_pad_dev_to_bucket",
             "_expand_pool_split",
             "_spec_seed_sources",
+            "_spec_seed_copies",
             "_mamba_column_stride",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -2918,6 +3058,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
 
     runner = SimpleNamespace(
         device=torch.device("cpu"),
+        model_adapter=None,
         max_model_len=64,
         max_num_tokens=64,
         max_num_reqs=4,
@@ -4571,7 +4712,8 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         device_config=SimpleNamespace(device=real_device("cpu")),
         device=real_device("cpu"),
         vllm_config=SimpleNamespace(device_config=None, quant_config=None),
-        model_config=SimpleNamespace(quantization=None, seed=42),
+        model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
     )
@@ -4757,3 +4899,212 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
     [(source, _)] = runner._unfenced_h2d_sources
     assert source is seen["mask"]
+
+
+# A K=7 drafter at max_num_seqs 48: the served token
+# buckets, a 8192-token budget.
+SERVED_PADDINGS = [4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512]
+SERVED_PADDINGS += [1024, 2048, 3072, 4096, 8192]
+
+
+def _glue_runner(
+    chunk_reqs: int = 48,
+    max_seqs: int = 48,
+    K: int = 7,
+    num_tokens_paddings: list[int] = SERVED_PADDINGS,
+):
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, async_scheduling=True),
+        _is_async_drafter=True,
+        max_num_reqs=max(max_seqs, tpu_runner.MIN_NUM_SEQS),
+        num_reqs_max_model_len=chunk_reqs,
+        num_reqs_most_model_len=None,
+        most_model_len=None,
+        num_tokens_paddings=num_tokens_paddings,
+        uses_mrope=False,
+        device=torch.device("cpu"),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _mtp_prefill_only=False,
+    )
+    # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
+    # padded to a token bucket.
+    max_target_rows = tpu_runner._get_padded_token_len(
+        num_tokens_paddings,
+        min(runner.max_num_reqs * (1 + K), num_tokens_paddings[-1]),
+    )
+    runner.structured_decoding_manager = SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
+    )
+    for name in (
+        "_chunk_request_capacities",
+        "_async_spec_source_rows",
+        "_async_spec_glue_shapes",
+        "_park_async_spec_source",
+        "_verify_logits_paddings",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    return runner
+
+
+def _shapes(*tensors: torch.Tensor) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+    """(shape, dtype) of each input: the compiled glue is keyed on both."""
+    return tuple((tuple(t.shape), t.dtype) for t in tensors)
+
+
+def _record_glue(monkeypatch) -> tuple[set, set]:
+    """Record the inputs the precompile hands the compiled glue."""
+    warmed_subtract: set = set()
+    warmed_extract: set = set()
+
+    def record_subtract(*args):
+        warmed_subtract.add(_shapes(*args))
+        return args[0], args[1]
+
+    def record_packed(packed, num_seq, *args):
+        # Non-mrope steps: seq_lens and positions packed in one input.
+        warmed_subtract.add(("packed", *_shapes(packed), num_seq, *_shapes(*args)))
+        return packed[:num_seq], packed[num_seq:]
+
+    def record_extract(*args):
+        warmed_extract.add(_shapes(*args))
+        return args[1]
+
+    monkeypatch.setattr(
+        tpu_runner, "compiled_subtract_num_rejected_tokens", record_subtract
+    )
+    monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
+    monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
+    return warmed_subtract, warmed_extract
+
+
+def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
+    """Every step a served batch can take -- any verify request count next to
+    a prefill chunk landing in any token bucket -- hands the subtract and
+    extract glue a shape the precompile warmed. The real spec-decode warmup
+    pairs large token buckets with one request only (a serving run compiled
+    tt_jit_sub / tt_jit_index mid-serving)."""
+    runner = _glue_runner()
+    K = runner.speculative_config.num_speculative_tokens
+    pads = runner.num_tokens_paddings
+    warmed_subtract, warmed_extract = _record_glue(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(runner)
+
+    manager_runner = MagicMock()
+    manager_runner.device = torch.device("cpu")
+    manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
+    manager_runner.num_tokens_paddings = pads
+    manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
+    manager = SpeculativeDecodingManager(manager_runner)
+
+    rows = runner._async_spec_source_rows()
+    chunk_reqs = runner.num_reqs_max_model_len
+    counts = [11, 15, *range(20, 32), 34, 35, *range(38, 49), 1, 8, 33]
+    for num_verify in counts:
+        verify_tokens = num_verify * (1 + K)
+        # Decode-only, then a prefill chunk filling each larger token bucket.
+        totals = [verify_tokens] + [t for t in pads if t > verify_tokens]
+        for total in totals:
+            num_tokens = tpu_runner._get_padded_token_len(pads, total)
+            num_reqs = num_verify + (total > verify_tokens)
+            if num_reqs > runner.scheduler_config.max_num_seqs:
+                continue
+            # `_prepare_inputs` hands every request of the chunk: a prefill
+            # request has no drafts and adds its own logits row.
+            drafts = [K] * num_verify
+            scheduled = [1 + K] * num_verify
+            if total > verify_tokens:
+                drafts.append(0)
+                scheduled.append(total - verify_tokens)
+            md = manager.get_spec_decode_metadata(
+                num_draft_tokens=np.array(drafts, dtype=np.int32),
+                cu_num_scheduled_tokens=np.cumsum(np.array(scheduled, dtype=np.int32)),
+                padded_num_reqs=tpu_runner._get_padded_num_reqs_with_upper_limit(
+                    num_reqs, runner.max_num_reqs
+                ),
+            )
+            final, target = md.final_logits_indices, md.target_logits_indices
+            assert final.shape == target.shape
+            input_ids = ((num_tokens,), torch.int32)
+            assert (input_ids, *_shapes(final, target)) in warmed_extract, (
+                num_verify,
+                total,
+            )
+            int32 = torch.int32
+            # `_stage_seq_lens_positions`: seq_lens then positions.
+            assert (
+                "packed",
+                ((chunk_reqs + num_tokens,), int32),
+                chunk_reqs,
+                ((rows,), int32),
+                ((chunk_reqs,), int32),
+                ((num_tokens,), int32),
+            ) in warmed_subtract, (num_verify, total)
+
+
+def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):
+    """A token bucket of 1 (`compile_sizes` can hold 1) is never a verify
+    logits length: a verify step has at least two logits rows, and the extract
+    reads `target_logits_indices + 1`, past a length-1 input."""
+    runner = _glue_runner(num_tokens_paddings=[1, *SERVED_PADDINGS])
+    _, extract = runner._async_spec_glue_shapes()
+    assert (1, 1) not in extract and all(length >= 2 for _, length in extract)
+    # The logits lengths are the verify logits paddings, nothing else.
+    verify = set(runner._verify_logits_paddings())
+    assert {length for _, length in extract} == verify - {1}
+    assert any(t == 1 for t, _ in runner._async_spec_glue_shapes()[0])
+    _, warmed_extract = _record_glue(monkeypatch)
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    assert all(shapes[1][0][0] >= 2 for shapes in warmed_extract)
+
+
+@pytest.mark.parametrize("chunk_reqs", [48, 33, 20, 9])
+def test_async_spec_source_rows_hold_every_chunk_split(chunk_reqs):
+    """The parked substitution source and rejected counts are padded to one
+    row count; it must hold every chunk split's padded rows, or a split step
+    parks an odd length and the next step compiles the glue mid-serving."""
+    runner = _glue_runner(chunk_reqs=chunk_reqs)
+    rows = runner._async_spec_source_rows()
+    max_seqs = runner.scheduler_config.max_num_seqs
+    for num_reqs in range(1, max_seqs + 1):
+        full, rest = divmod(num_reqs, chunk_reqs)
+        chunks = [chunk_reqs] * full + ([rest] if rest else [])
+        parked = sum(
+            tpu_runner._get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs)
+            for n in chunks
+        )
+        assert parked <= rows, (num_reqs, chunks)
+
+
+@pytest.mark.parametrize("chunk_reqs", [48, 20, 9])
+def test_park_async_spec_source_has_one_length(chunk_reqs):
+    """`sample_tokens` parks the substitution source and the rejected counts
+    at one length whatever chunks the step had: single chunk, several chunks,
+    and a full single chunk (whose source is a flattened view, copied into a
+    fresh buffer so the next step reads a plain tensor like the precompile's).
+    The real values stay in front; the tail is padding."""
+    runner = _glue_runner(chunk_reqs=chunk_reqs)
+    K = runner.speculative_config.num_speculative_tokens
+    rows = runner._async_spec_source_rows()
+    bound = rows * (1 + K)
+    sources = {"single_chunk": [torch.arange(8 * (1 + K), dtype=torch.int32)]}
+    if chunk_reqs < runner.scheduler_config.max_num_seqs:
+        # A full chunk, then the remaining requests in a second chunk.
+        sources["multi_chunk"] = [
+            torch.arange(n * (1 + K), dtype=torch.int32) for n in (chunk_reqs, 8)
+        ]
+    for name, chunks in sources.items():
+        source = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        num_rejected = torch.ones(sum(c.shape[0] for c in chunks) // (1 + K))
+        parked, parked_rejected = runner._park_async_spec_source(source, num_rejected)
+        assert parked.shape == (bound,), name
+        assert parked_rejected.shape == (rows,), name
+        assert torch.equal(parked[: source.shape[0]], source), name
+        assert torch.equal(parked_rejected[: num_rejected.shape[0]], num_rejected)
+    # A full chunk: already `bound` long, a view of the [rows, 1 + K] source.
+    full = torch.arange(bound, dtype=torch.int32).view(rows, 1 + K).flatten()
+    assert full._base is not None
+    parked, parked_rejected = runner._park_async_spec_source(full, torch.ones(rows))
+    assert parked.shape == (bound,) and parked._base is None
+    assert torch.equal(parked, full)
+    assert parked_rejected.shape == (rows,)
