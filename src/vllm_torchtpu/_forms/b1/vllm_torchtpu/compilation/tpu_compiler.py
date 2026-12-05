@@ -484,6 +484,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     # q38 PSTEP-VASYNC: when victim stores run (scheduler only).
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+    # Which victim stores may copy a freed block (scheduler only).
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD",
     # Scheduler-side arrival pins and host-tier refresh only.
     "VLLM_TPU_ARRIVAL_TOUCH",
     "VLLM_TPU_ARRIVAL_TOUCH_HBM_FRAC",

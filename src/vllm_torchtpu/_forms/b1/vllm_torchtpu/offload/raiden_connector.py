@@ -808,6 +808,30 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             sorted(self._victim_groups),
             self._victim_min_age,
         )
+        if tpu_envs.VLLM_TPU_OFFLOAD_YOUNG_GUARD == "written":
+            self._enable_written_guard()
+
+    def _enable_written_guard(self) -> None:
+        """VLLM_TPU_OFFLOAD_YOUNG_GUARD=written: keeps a freed block young until
+        the engine has taken the model output of every pass that may have
+        written it (offload/victim.py). A block freed while pass N is built, or
+        after pass N-1, is old once pass N's output is taken. Passes built and
+        not yet answered, empty ones included, age nothing, so the guard holds
+        at any number of passes in flight."""
+        self._victim_written = True
+        self._victim_min_age = 1
+        victim.patch_scheduler_outputs()
+        logger.info(
+            "TPURaidenOffloadingConnector: young-block guard written (a freed block "
+            "is stored only after the engine has taken the output of the pass that "
+            "freed it, VLLM_TPU_OFFLOAD_YOUNG_GUARD=written)"
+        )
+
+    def _victim_ref(self) -> int:
+        """The pass count a free stamp ages against: passes built (passes
+        guard) or passes whose output the engine has taken (written guard)."""
+        tap = self._victim_tap
+        return tap.done if self.__dict__.get("_victim_written", False) else tap.step
 
     def _enable_exclusive_restore(self) -> None:
         """VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: a landed load's host copy is
@@ -860,11 +884,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block before its bytes reach the host."""
         tap = self._victim_tap
         keep, counts = victim.select_victims(
-            tap.take(), tap.step, self._victim_min_age, self._victim_groups
+            tap.take(), self._victim_ref(), self._victim_min_age, self._victim_groups
         )
         tel = self.telemetry
         for name, n in counts.items():
             tel[name] = tel.get(name, 0) + n
+        if self.__dict__.get("_victim_written", False):
+            # Passes built whose output the engine has not taken: the steps in
+            # flight (12 on a PP8 ring prefill). Growing without bound means
+            # the output hook never fires and nothing is stored.
+            tel["victim_passes_unanswered"] = tap.step - tap.done
         if keep:
             manager = self._raiden_manager
             source = dict(keep)
@@ -905,7 +934,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         vasync = self.__dict__.get("_vasync")
         if vasync is not None:
             # After this pass's own victims drained, before its metadata ships.
-            vasync.top_up(tap.step)
+            vasync.top_up(self._victim_ref())
         tap.advance()
 
     # Cumulative host-tier counters, logged every VLLM_TPU_OFFLOAD_TELEMETRY_S
@@ -982,6 +1011,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
         if self.__dict__.get("_victim", False):
+            if self.__dict__.get("_victim_written", False):
+                # The pass this output belongs to, before _store_victims ends it.
+                self._victim_tap.tag(scheduler_output)
             # Before anything else ships: this step's allocations may reuse
             # the victims' blocks.
             self._store_victims()

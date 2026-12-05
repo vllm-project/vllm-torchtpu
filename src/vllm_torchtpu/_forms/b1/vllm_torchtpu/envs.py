@@ -397,6 +397,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_X2_READ_ROOM_MARGIN: int = 16
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
+    VLLM_TPU_OFFLOAD_YOUNG_GUARD: str = "passes"
     VLLM_TPU_ARRIVAL_TOUCH: bool = False
     VLLM_TPU_ARRIVAL_TOUCH_HBM_FRAC: float = 0.25
     VLLM_TPU_ARRIVAL_TOUCH_MIN_FREE_FRAC: float = 0.10
@@ -2845,6 +2846,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # _VictimAsync); device programs unchanged.
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
         "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
+    ),
+    # With QWEN4_EXP_HOST_TIER_POLICY=victim: when a freed block is old enough
+    # for a victim store (either path) to copy it. "passes" (default):
+    # pipeline_parallel_size + 2 connector passes since the free. "written":
+    # the engine has taken the model output of the pass the block was freed in
+    # (or the next one, for a free between passes); the last stage replies only
+    # after the copy gate, so every stage's writes of that pass have run, at any
+    # number of passes in flight. A young block is skipped, never waited on.
+    # Scheduler-only (offload/victim.py, offload/raiden_connector.py).
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD": env_with_choices(
+        "VLLM_TPU_OFFLOAD_YOUNG_GUARD", "passes", ["passes", "written"]
     ),
     # Scheduler: when a request enters the waiting queue, pin its cached HBM
     # prefix blocks until it is scheduled or ends, and refresh the host-tier

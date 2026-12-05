@@ -27,12 +27,25 @@ Mechanism (engine-core process only; the scheduler and the block pool live there
   block freed recently may still be written by a batch in flight), stores them, and drains the store
   synchronously before the step's metadata ships, i.e. before the new owner's forward pass can write the
   block (``select_victims``).
+* ``VLLM_TPU_OFFLOAD_YOUNG_GUARD`` picks what ``min_age`` counts. ``passes``
+  (default): connector passes built since the free, ``pipeline_parallel_size + 2``
+  of them. ``written``: passes whose model output the engine has taken
+  (``Scheduler.update_from_output``, ``patch_scheduler_outputs``); a block is old
+  once the pass it was freed in (or the next one, for a free between passes) is
+  among them. The last pipeline stage replies with a pass's tokens only after the
+  copy gate (``AsyncTPUCopyState.copy_ready_event``, re-armed behind the drafter),
+  the gate a register-ahead Stage-3 consumer's pull waits on; the gate's event
+  covers every write the stage dispatched before it, and each earlier stage hands
+  a pass on only after its own fence (``pp_ring.end_forward``). So the output of
+  pass N follows every stage's writes of passes up to N, at any number of passes
+  in flight and whether or not a pass carries tokens. A young block is skipped,
+  never waited on.
 """
 
 from __future__ import annotations
 
 import os
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +78,26 @@ class VictimTap:
     step: int = 0
     freed_at: dict[int, int] = field(default_factory=dict)
     pending: list[Victim] = field(default_factory=list)
+    # Written guard only: passes whose model output the engine has taken (every
+    # pass below ``done``), and the passes built and not yet taken, oldest first,
+    # as (scheduler output, pass).
+    done: int = 0
+    outstanding: deque = field(default_factory=deque)
+
+    def tag(self, scheduler_output) -> None:
+        """Records ``scheduler_output`` as the scheduler output of pass ``step``."""
+        self.outstanding.append((scheduler_output, self.step))
+
+    def on_output(self, scheduler_output) -> None:
+        """Marks the pass of ``scheduler_output`` and every earlier one done: the
+        engine took its model output. An output this tap did not tag changes
+        nothing."""
+        for i, (tagged, n) in enumerate(self.outstanding):
+            if tagged is scheduler_output:
+                for _ in range(i + 1):
+                    self.outstanding.popleft()
+                self.done = max(self.done, n + 1)
+                return
 
     def on_freed(self, block_ids) -> None:
         for block_id in block_ids:
@@ -163,6 +196,26 @@ def _patch_free_queue_stamps() -> None:
 
         setattr(FreeKVCacheBlockQueue, name, wrapped)
     FreeKVCacheBlockQueue._q38_victim_stamp = True
+
+
+def patch_scheduler_outputs() -> None:
+    """Tells the active tap each time the engine takes a pass's model output
+    (written guard). The engine calls ``Scheduler.update_from_output`` once per
+    scheduled pass, in pass order, with the pass's own scheduler output, after
+    every worker's reply for it. Idempotent; inert unless a tap is active."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if Scheduler.__dict__.get("_q38_victim_output_patch", False):
+        return
+    orig = Scheduler.update_from_output
+
+    def update_from_output(self, scheduler_output, *args, **kwargs):
+        if _TAP is not None:
+            _TAP.on_output(scheduler_output)
+        return orig(self, scheduler_output, *args, **kwargs)
+
+    Scheduler.update_from_output = update_from_output
+    Scheduler._q38_victim_output_patch = True
 
 
 def select_victims(
