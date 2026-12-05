@@ -28,7 +28,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackendImpl,
+    PallasBatchedRPAAttentionBackendImpl,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -275,6 +278,10 @@ class DFlashProposer:
         else:
             raise RuntimeError("Draft model does not support get_draft_attn_causal")
 
+        # Under DCP the draft keeps its KV whole on every rank: its context KV
+        # write and its block attention see the full context through the
+        # target's logical block table, with no DCP merge.
+        dcp = self.vllm_config.parallel_config.decode_context_parallel_size
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
@@ -289,7 +296,34 @@ class DFlashProposer:
                 if isinstance(attn_impl, PallasAttentionBackendImpl):
                     attn_impl.layer_idx = i
                     attn_impl.use_causal_mask = layer_causal_list[i]
+                    attn_impl.kv_replicated_over_dcp = dcp > 1
+                    # A tp=1 (REPLICATED) draft runs the LOCAL kernel
+                    # (`_initialize_attention_kernels`), which applies the
+                    # causal flag, not the batched one.
+                    if not self._draft_replicated:
+                        self._reject_non_causal_on_batched_kernel(attn_impl)
                     attn_impl.initialize_kernel(attn_obj)
+
+    @staticmethod
+    def _reject_non_causal_on_batched_kernel(
+        attn_impl: PallasAttentionBackendImpl,
+    ) -> None:
+        """The batched RPA kernel (``--attention-backend CUSTOM``, head_size
+        other than 64, which runs the hd64 kernel) only supports causal
+        attention: it raises at the first forward for a non-causal draft
+        layer. Reject that layer at load instead. A tp=1 draft attends through
+        the LOCAL kernel, not this kernel, so `load_model` skips the check for
+        it."""
+        if (
+            isinstance(attn_impl, PallasBatchedRPAAttentionBackendImpl)
+            and attn_impl.head_size != 64
+            and not attn_impl.use_causal_mask
+        ):
+            raise NotImplementedError(
+                f"Draft layer {attn_impl.layer_idx} is non-causal, but the "
+                "batched RPA kernel of --attention-backend CUSTOM only supports "
+                f"causal attention (head_size {attn_impl.head_size})."
+            )
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
