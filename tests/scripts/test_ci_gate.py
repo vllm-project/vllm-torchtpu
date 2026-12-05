@@ -35,19 +35,23 @@ SHA = "0" * 40
 BUILDS = "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/"
 
 
-def build(number, state):
+def _builds(context):
+    return f"https://buildkite.com/vllm/{context.removeprefix('buildkite/')}/builds/"
+
+
+def build(number, state, context=ci_gate.CONTEXT):
     return {
-        "context": ci_gate.CONTEXT,
+        "context": context,
         "state": state,
-        "target_url": f"{BUILDS}{number}",
+        "target_url": f"{_builds(context)}{number}",
     }
 
 
-def step(number, name, state):
+def step(number, name, state, context=ci_gate.CONTEXT):
     return {
-        "context": f"{ci_gate.CONTEXT}/{name}",
+        "context": f"{context}/{name}",
         "state": state,
-        "target_url": f"{BUILDS}{number}#01a15db0-{name}",
+        "target_url": f"{_builds(context)}{number}#01a15db0-{name}",
     }
 
 
@@ -170,6 +174,108 @@ class TestCiGate(unittest.TestCase):
                 "state": "success",
                 "target_url": f"{BUILDS}10#y",
             },
+        ]
+        url, _ = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+
+
+FUNCTIONAL = ci_gate.FUNCTIONAL_CONTEXT
+PERFORMANCE = ci_gate.PERFORMANCE_CONTEXT
+NIGHTLY = ci_gate.NIGHTLY_CONTEXT
+
+
+class TestCiGateNightlyWorkflows(unittest.TestCase):
+    """vllm-torchtpu-nightly, or functional and performance, vouch too."""
+
+    def test_green_nightly_aggregator_passes(self) -> None:
+        statuses = [build(7, "success", NIGHTLY)]
+        self.assertEqual(ci_gate.check(SHA, statuses), (f"{_builds(NIGHTLY)}7", None))
+
+    def test_green_functional_and_performance_pass(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        self.assertEqual(
+            ci_gate.check(SHA, statuses),
+            (f"{_builds(FUNCTIONAL)}3 and {_builds(PERFORMANCE)}5", None),
+        )
+
+    def test_functional_without_nightly_v7x_step_rejected(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, "v6e-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"{FUNCTIONAL} passed on {SHA}, but no nightly v7x", reason)
+        self.assertIn("no buildkite/vllm-torchtpu-ci build", reason)
+
+    def test_failed_performance_rejected(self) -> None:
+        statuses = [
+            build(5, "failure", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
+
+    def test_functional_alone_rejected(self) -> None:
+        statuses = [
+            build(3, "success", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"no {PERFORMANCE} build", reason)
+
+    def test_performance_without_heavy_v7x_step_rejected(self) -> None:
+        # A green but empty (or light-only) performance build can't vouch.
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-general-suite", "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"{PERFORMANCE} passed on {SHA}, but no nightly v7x", reason)
+
+    def test_performance_alone_reports_missing_functional(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"no {FUNCTIONAL} build", reason)
+
+    def test_failed_nightly_falls_back_to_legacy_ci(self) -> None:
+        statuses = [
+            build(7, "failure", NIGHTLY),
+            build(10, "success"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
+        ]
+        self.assertEqual(ci_gate.check(SHA, statuses), (f"{BUILDS}10", None))
+
+    def test_failed_nightly_and_no_ci_rejected(self) -> None:
+        url, reason = ci_gate.check(SHA, [build(7, "failure", NIGHTLY)])
+        self.assertIsNone(url)
+        self.assertIn(f"newest {NIGHTLY} build of {SHA} is failure", reason)
+        self.assertIn("no buildkite/vllm-torchtpu-ci build", reason)
+
+    def test_functional_step_of_another_build_ignored(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
+            build(4, "success", FUNCTIONAL),
+            build(3, "failure", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
         ]
         url, _ = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)

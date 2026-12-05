@@ -19,8 +19,11 @@
 #   version   RELEASE_VERSION (an rc, e.g. v0.30.0rc1) if set, else the branch:
 #             releases/v0.30.0 -> 0.30.0. Every later step reads it from the
 #             meta-data set here, so the images and wheels can't disagree.
-#   CI        vllm-torchtpu-ci passed a full (NIGHTLY=1) run of this commit
-#             (ci_gate.py). RELEASE_SKIP_CI_GATE=1 skips it, with a warning.
+#   CI        CI passed a full nightly-style run of this commit: a
+#             vllm-torchtpu-nightly build, the vllm-torchtpu-functional and
+#             vllm-torchtpu-performance builds, or a NIGHTLY=1
+#             vllm-torchtpu-ci build (ci_gate.py). RELEASE_SKIP_CI_GATE=1
+#             skips it, with a warning.
 #   PyPI      neither vllm-torchtpu-core nor vllm-torchtpu has this version yet.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +34,7 @@ echo "--- :label: Release version"
 VERSION="$(resolve_release_version)"
 echo "vllm-torchtpu ${VERSION} at ${BUILDKITE_COMMIT}"
 
-echo "--- :white_check_mark: vllm-torchtpu-ci on ${BUILDKITE_COMMIT:0:12}"
+echo "--- :white_check_mark: CI gate on ${BUILDKITE_COMMIT:0:12}"
 if [[ "${RELEASE_SKIP_CI_GATE:-0}" == "1" ]]; then
     CI_LINE="**skipped** (RELEASE_SKIP_CI_GATE=1)"
     buildkite-agent annotate --style warning --context release-ci-gate \
@@ -53,6 +56,6 @@ buildkite-agent meta-data set release-prerelease "${PRE}"
 buildkite-agent annotate --style info --context release-plan <<EOF
 **vllm-torchtpu ${VERSION}** from \`${BUILDKITE_BRANCH}\` at \`${BUILDKITE_COMMIT:0:12}\` (pre-release: ${PRE})
 
-- vllm-torchtpu-ci: ${CI_LINE}
+- CI gate: ${CI_LINE}
 - Builds the ci, dev and prod images (staged in GAR) and both wheels, then waits for approval before anything reaches Docker Hub or PyPI.
 EOF
