@@ -657,6 +657,9 @@ class TPUModelRunner(GPUModelRunner):
     # The decode megakernel adapter (runner/mk_engine.py), set at load_model
     # under TPU_MK_ENGINE.
     _mk_engine: Any = None
+    # The served plant of the row quarantine's rehearsals (runner/mk_plant.py),
+    # set at load_model under TPU_MK_PLANT, megakernel or not.
+    _mk_plant: Any = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1626,13 +1629,9 @@ class TPUModelRunner(GPUModelRunner):
             world_group = get_world_group()
             if int(world_group.world_size) > 1:
                 dev_id = _get_tpu_global_device_id()
-                dev_by_id = {
-                    int(getattr(d, "id", -1)): d for d in all_devices
-                }
+                dev_by_id = {int(getattr(d, "id", -1)): d for d in all_devices}
                 my_dev = dev_by_id.get(dev_id, local_devices[0])
-                my_coords = [
-                    int(c) for c in tuple(getattr(my_dev, "coords", ()) or ())
-                ]
+                my_coords = [int(c) for c in tuple(getattr(my_dev, "coords", ()) or ())]
                 my_core = int(getattr(my_dev, "core_on_chip", 0) or 0)
                 local_entry = (
                     int(torch.distributed.get_rank()),
@@ -2821,7 +2820,9 @@ class TPUModelRunner(GPUModelRunner):
             skip_prompt_enable = (
                 None
                 if "VLLM_TPU_DECODE_SKIP_PROMPT_COPY" in os.environ
-                else bool(kv_cfg is not None and getattr(kv_cfg, "is_kv_consumer", False))
+                else bool(
+                    kv_cfg is not None and getattr(kv_cfg, "is_kv_consumer", False)
+                )
             )
             install_decode_skip_prompt_copy(
                 input_batch,
@@ -3153,7 +3154,7 @@ class TPUModelRunner(GPUModelRunner):
 
         raw_rej = (dl.to(torch.int32) - num_valid.to(torch.int32) + 1).clamp(min=0)
         rej_m = torch.where(req_active, raw_rej, 0)
-        if M < max_num_reqs:
+        if max_num_reqs > M:
             rej_padded = torch.nn.functional.pad(rej_m, (0, max_num_reqs - M))
         else:
             rej_padded = rej_m[:max_num_reqs]
@@ -3255,9 +3256,7 @@ class TPUModelRunner(GPUModelRunner):
             extract_draft_token_ids,
         )
 
-        return extract_draft_token_ids(
-            input_ids, logits_indices, target_logits_indices
-        )
+        return extract_draft_token_ids(input_ids, logits_indices, target_logits_indices)
 
     def _assemble_async_prefill_bootstrap(
         self, drafts, combined_selected_tokens, combined_real_lens
@@ -4178,6 +4177,8 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_num_chunks = target_num_chunks
         if self._mk_engine is not None:
             self._mk_engine.begin_step(self, scheduler_output, target_num_chunks)
+        if self._mk_plant is not None:
+            self._mk_plant.begin_step(self, scheduler_output, target_num_chunks)
         host_phases.mark("reorder_count")
 
         # Run the multimodal (vision) encoder. vLLM's base
@@ -6020,9 +6021,10 @@ class TPUModelRunner(GPUModelRunner):
 
         mk_capture.install(self)
 
-        from vllm_torchtpu.runner import mk_engine
+        from vllm_torchtpu.runner import mk_engine, mk_plant
 
         self._mk_engine = mk_engine.maybe_create(self)
+        self._mk_plant = mk_plant.maybe_create()
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
@@ -7023,7 +7025,10 @@ class TPUModelRunner(GPUModelRunner):
                     li = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
                     tli = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
                     for num_tokens in self.num_tokens_paddings:
-                        if num_tokens < logits_len or (num_tokens, logits_len) in seen_extract:
+                        if (
+                            num_tokens < logits_len
+                            or (num_tokens, logits_len) in seen_extract
+                        ):
                             continue
                         seen_extract.add((num_tokens, logits_len))
                         ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -7628,6 +7633,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._pp_wave.warmup()
         if self.enforce_eager:
+            if self._mk_plant is not None:
+                self._mk_plant.bind(self)
             return
         with self.maybe_setup_dummy_loras(self.lora_config):
             with self._precompile_timed("model backbone"):
@@ -7671,6 +7678,9 @@ class TPUModelRunner(GPUModelRunner):
             if self._mk_engine is not None:
                 with self._precompile_timed("decode megakernel step programs"):
                     self._mk_engine.warmup(self)
+        # After every warmup step: the plant counts served steps from here.
+        if self._mk_plant is not None:
+            self._mk_plant.bind(self)
 
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.
@@ -8522,6 +8532,23 @@ class TPUModelRunner(GPUModelRunner):
         padding_state.update(num_valid_tokens, num_tokens_padded)
 
     def forward_model(
+        self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
+    ):
+        plant = self._mk_plant
+        if plant is not None and plant.entry_due() and input_ids is not None:
+            # (the served plant's entry form: this forward only)
+            input_ids, put_back = plant.entry(self, input_ids)
+            try:
+                return self._forward_model(
+                    input_ids, positions, inputs_embeds, intermediate_tensors
+                )
+            finally:
+                put_back()
+        return self._forward_model(
+            input_ids, positions, inputs_embeds, intermediate_tensors
+        )
+
+    def _forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
     ):
         if self._mk_engine is not None:
