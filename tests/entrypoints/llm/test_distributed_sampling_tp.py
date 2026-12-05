@@ -120,6 +120,16 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
                 SamplingParams(temperature=1.0, max_tokens=6),
             ],
         )
+        out_search_topp = llm.generate(
+            ["Explain nucleus sampling in one sentence."],
+            sampling_params=SamplingParams(temperature=0.8, top_p=0.95, max_tokens=6),
+        )
+        out_search_topk_topp = llm.generate(
+            ["List five colors."],
+            sampling_params=SamplingParams(
+                temperature=0.8, top_k=200, top_p=0.95, max_tokens=6
+            ),
+        )
         out_greedy = llm.generate(
             ["2 + 2 ="],
             sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
@@ -140,11 +150,20 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             else:
                 os.environ[k] = val
 
-    for outs in (out_topk, out_pure, out_mixed, out_greedy):
+    for outs in (
+        out_topk,
+        out_pure,
+        out_mixed,
+        out_search_topp,
+        out_search_topk_topp,
+        out_greedy,
+    ):
         assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
 
     rank0_counts = mode_counts[0]
     assert rank0_counts.get(DistributedSamplingMode.TOPK_TOPP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.PURE_TEMP.value, 0) > 0
     assert rank0_counts.get(DistributedSamplingMode.MIXED.value, 0) > 0
+    assert rank0_counts.get(DistributedSamplingMode.SEARCH_TOPP.value, 0) > 0
+    assert rank0_counts.get(DistributedSamplingMode.SEARCH_TOPK_TOPP.value, 0) > 0
     assert greedy_steps[0] > 0
