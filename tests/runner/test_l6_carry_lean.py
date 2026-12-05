@@ -206,7 +206,13 @@ def test_lean_matches_stock_through_batch_changes(env, kind):
     # lean accept is recorded in place.
     assert fast_steps <= carried, sorted(fast_steps - carried)
     assert inplace_steps == fast_steps
-    assert len(fast_steps) >= CHANGE_STEPS // 2, sorted(fast_steps)
+    # Lean accepts are a subset of stock carries, so the bar is relative to
+    # what the stock check carries in this stream (13 of 30 steps on the CPU
+    # run j-72f592d1), with an absolute floor so the test cannot pass empty.
+    assert len(fast_steps) >= max(3, len(carried) // 2), (
+        sorted(fast_steps),
+        sorted(carried),
+    )
     # The remapped results (step 23's, consumed at 24): the mapping differs from
     # the recorded copy, so the lean check hands the step over and the stock
     # check carries it with rebuilt indices.
@@ -320,7 +326,7 @@ def test_lean_refuses_every_stock_refusal(env, kind, name):
     perturb, why = REFUSALS[name]
     seen = []
     _probe(env, kind, lambda r, st, args: perturb(r, st, args), seen)
-    lean, stock = seen[0]
+    lean, stock, _ = seen[0]
     assert stock == (None, why), stock
     assert lean is None
 
@@ -348,14 +354,18 @@ def test_lean_hands_over_what_only_the_stock_check_accepts(env, kind, name):
     the stock check (map_same True) and handed over by the lean check."""
     seen = []
     _probe(env, kind, LEAN_ONLY[name], seen)
-    lean, stock = seen[0]
+    lean, stock, stock_map_same = seen[0]
     assert lean is None
-    assert stock[1] == "" and stock[0] is not None and stock[0].map_same is True, stock
+    assert stock[1] == "" and stock[0] is not None and stock_map_same is True, (
+        stock,
+        stock_map_same,
+    )
 
 
 def _probe(env, kind, perturb, seen):
     """At step 3 (a state both checks accept), call the lean and the stock
-    check under `perturb` and record (lean result, stock result)."""
+    check under `perturb` and record (lean result, stock result, the stock
+    state's map_same at that moment)."""
     real_fast, real_check = l6_carry_lean.fast, decode_carry._check
 
     def fast(*args):
@@ -369,7 +379,13 @@ def _probe(env, kind, perturb, seen):
             pargs = list(args)
             undo = perturb(pargs[0], out, pargs)
             try:
-                seen.append((real_fast(*pargs), real_check(*pargs)))
+                lean_r = real_fast(*pargs)
+                stock_r = real_check(*pargs)
+                # Snapshot map_same now: lean and stock return the same
+                # CarryState object, and later steps record into it in place.
+                seen.append(
+                    (lean_r, stock_r, getattr(stock_r[0], "map_same", None))
+                )
             finally:
                 undo()
             out = real_fast(*args)
