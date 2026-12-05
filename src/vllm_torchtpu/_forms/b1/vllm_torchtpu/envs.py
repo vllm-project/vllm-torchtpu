@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     QWEN4_EXP_PD_BATCHED_ADMISSION: bool = False
     QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES: int = 0
     QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK: int = 0
+    QWEN4_EXP_PD_LOCAL_ADMISSION: bool = False
     QWEN4_EXP_PD_FAST_ADMIT: bool = False
     VLLM_TPU_PD_GATHER_BULK: bool = False
     VLLM_TPU_PD_STAGING_FOLD: bool = False
@@ -1993,6 +1994,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the same admission and expiry decisions, in the same order. Host-side
     # only (q38 D-MK; FR1b c48 spent ~14 ms per step in 16 such all-reduces).
     "QWEN4_EXP_PD_BATCHED_ADMISSION": env_bool("QWEN4_EXP_PD_BATCHED_ADMISSION"),
+    # A staged Qwen4Exp decode admits Stage-3 loads without the TP CPU
+    # collectives of the submit pass (q38 r3 ADMIT-LOCAL,
+    # models/vllm/qwen4_exp/admit_local.py): staging pages are released only in
+    # an engine-named step, each rank reserves from its own free map with the
+    # engine's clock for parked deadlines, followers stage no submit task, and
+    # the engine compares a per-pass digest of every rank's admission state.
+    # The outcome broadcast stays. Host-only.
+    "QWEN4_EXP_PD_LOCAL_ADMISSION": env_bool("QWEN4_EXP_PD_LOCAL_ADMISSION"),
     # A staged Qwen4Exp decode's admission and landing host work, faster with
     # identical results (models/vllm/qwen4_exp/pd_staging.py): staging page
     # counts computed once per (tokens, prefix) and per cache kind, reserve

@@ -32,6 +32,7 @@ import math
 import threading
 import time
 import types
+import zlib
 from collections.abc import Sequence
 
 import numpy as np
@@ -2461,6 +2462,9 @@ class StagedConsumer:
                 if reduced_free is not None:
                     reduced_free[owner_pages] = 0
         self.reservations[uuid] = pages
+        if self.__dict__.get("_digest_takes"):
+            # q38 r3 ADMIT-LOCAL: the reservation's pages, by their CRC (admit_local.state_digest).
+            self.__dict__.setdefault("_take_crcs", {})[uuid] = self.__dict__.pop("_last_take_crc", None)
         self.skips[uuid] = (skip_tokens, first)
         # Per-load token counts (shared loads' clips); created on first use so
         # a consumer assembled without __init__ (D-MK's admission tests) works.
@@ -2493,6 +2497,8 @@ class StagedConsumer:
         self.free.numpy()[take] = 0
         if reduced_free is not None:
             reduced_free.numpy()[take] = 0
+        if self.__dict__.get("_digest_takes"):
+            self._last_take_crc = zlib.crc32(np.ascontiguousarray(take).tobytes())
         return pages
 
     def destination(self, uuid: int) -> tuple[list[str], list[int], list[int]]:
@@ -2552,12 +2558,15 @@ class StagedConsumer:
         getattr(self, "tokens", {}).pop(uuid, None)
         self.__dict__.get("draft_zero", {}).pop(uuid, None)
         pages = self.reservations.pop(uuid, None)
+        crc = self.__dict__.get("_take_crcs", {}).pop(uuid, None)
         if pages is not None:
             held = [int(p) for owner_pages in pages.values() for p in owner_pages]
             steps = quarantine_steps()
             if steps > 0 and held:
-                # Created on first use (consumers assembled without __init__).
-                self.__dict__.setdefault("quarantine", []).append([steps, held])
+                # Created on first use (consumers assembled without __init__);
+                # the third item is the reservation's CRC under ADMIT-LOCAL.
+                entry = [steps, held] if crc is None else [steps, held, crc]
+                self.__dict__.setdefault("quarantine", []).append(entry)
             elif held:
                 self._mark_free(held)
         return pages

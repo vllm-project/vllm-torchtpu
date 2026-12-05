@@ -5891,6 +5891,10 @@ class TPURaidenConnectorWorker:
         tp_group = None
         if self._stage3_sharded_consumer():
             tp_group = get_tp_group() if self._stage3_kimi else self._stage3_tp_group()
+        local = self._stage3_local_admission()
+        if local:
+            # q38 r3 ADMIT-LOCAL: parked deadlines read the engine's clock.
+            self._stage3_engine_now = getattr(metadata, "qwen_engine_time", None)
 
         # Loads parked for destination room go first, oldest first, then
         # this step's new ones.
@@ -5984,6 +5988,11 @@ class TPURaidenConnectorWorker:
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             batched = admission is not None and destination_req_id in admission
+            if local and not batched:
+                raise RuntimeError(
+                    "QWEN4_EXP_PD_LOCAL_ADMISSION: load "
+                    f"{destination_req_id} reached admission outside the batched pass"
+                )
             if (
                 admission.reserve(
                     destination_req_id,
@@ -6152,7 +6161,19 @@ class TPURaidenConnectorWorker:
                 defer_deadline=(None if defer_wait_s is None else now + defer_wait_s),
                 first_attempt_s=now,
             )
-            if tp_group is not None:
+            if tp_group is not None and local:
+                # q38 r3 ADMIT-LOCAL: no staged check. Every rank enters the load
+                # in _stage3_tp_submits now; a follower stages nothing, and a
+                # leader staging failure reaches the followers through the
+                # outcome broadcast in this step's poll.
+                self._stage3_tp_submits.add(destination_req_id)
+                if self.tp_rank != 0:
+                    self._stage3_inflight_submits.add(destination_req_id)
+                    continue
+                pending.task = self._stage_stage3_submit_task(pending, synchronous)
+                if pending.task is None:
+                    continue
+            elif tp_group is not None:
                 from vllm_torchtpu.distributed.kv_transfer import stage3_admission as adm
 
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
@@ -6174,6 +6195,8 @@ class TPURaidenConnectorWorker:
                 self._dispatch_stage3_load_submit(pending, synchronous)
 
         self._stage3_admission_after_pass(admission)
+        if local and admission is not None:
+            self._stage3_local_pass_done(admission)
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
 
@@ -6333,6 +6356,15 @@ class TPURaidenConnectorWorker:
         applies its outcome at once; otherwise the RPC rides a submit worker
         and the outcome is applied by the poll that drains the mailbox.
         """
+        if (
+            self.tp_rank != 0
+            and self._stage3_local_admission()
+            and self._stage3_sharded_consumer()
+        ):
+            # q38 r3 ADMIT-LOCAL: a follower never stages a submit task.
+            self._stage3_tp_submits.add(pending.destination_req_id)
+            self._stage3_inflight_submits.add(pending.destination_req_id)
+            return
         task = pending.task
         if task is None:
             task = self._stage_stage3_submit_task(pending, synchronous)
@@ -6725,19 +6757,41 @@ class TPURaidenConnectorWorker:
             if self._stage3_admission_checks_left > 0
             else None
         )
+        local = self._stage3_local_admission()
+        # q38 r3 ADMIT-LOCAL: no collective; each rank decides from its own free
+        # map (the same on every rank) at the engine's clock.
         admission = adm.prepare(
             candidates,
             self._stage3_admission_free_map(),
             self._stage3_destination_waits,
             0.5 * float(dist_utils.get_p2p_wait_pull_timeout()),
-            time.time(),
-            tp_group,
-            wait_hook=self._stage3_admission_wait_hook(),
+            self._stage3_engine_clock() if local else time.time(),
+            None if local else tp_group,
+            wait_hook=None if local else self._stage3_admission_wait_hook(),
         )
         if reference is not None:
             admission.reference = reference
         self._stage3_last_admission = admission
         return admission
+
+    def _stage3_local_admission(self) -> bool:
+        """q38 r3 ADMIT-LOCAL engaged on this worker; the Qwen PD consumer
+        overrides it."""
+        return False
+
+    def _stage3_local_pass_done(self, admission: Any) -> None:
+        """q38 r3 ADMIT-LOCAL: after a pass with candidates; the Qwen PD
+        consumer overrides it with its state digest."""
+
+    def _stage3_engine_clock(self) -> float:
+        """The engine's time stamped into this step's metadata (ADMIT-LOCAL):
+        every rank decides parked-load expiry at the same instant."""
+        now = getattr(self, "_stage3_engine_now", None)
+        if now is None:
+            raise RuntimeError(
+                "QWEN4_EXP_PD_LOCAL_ADMISSION: the step's metadata carries no engine time"
+            )
+        return float(now)
 
     def _stage3_admission_wait_hook(self) -> Any:
         """Host work run while the batched admission's collective is in flight

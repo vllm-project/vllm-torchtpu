@@ -91,6 +91,8 @@ _PER_LOAD = frozenset(
         "_verify_main_total",
         "_packed_ops",
         "_packed_ok",
+        "_take_crcs",
+        "_last_take_crc",
     }
 )
 _SAFE_ROOTS = frozenset(
