@@ -207,10 +207,34 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     per shard plus cross-shard logsumexp sampling.
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
+- `"flash_nucleus"` runs a single-pass lane-parallel certified monoid
+  (`kernels/flash_nucleus/`, `layers/adapter/sample/flash_nucleus.py`) on
+  `TP=1` (including `DP+EP` with `TP=1`) and 1D `TP > 1` for greedy,
+  `top_p`-only, `top_k` (up to the merged candidate count), pure-temperature,
+  and mixed chunks. On `TP > 1`, logits remain sharded across TP without a
+  full-vocabulary all-gather. When a shard's `[batch, shard_vocab]` float32
+  logits reach 4× per-core VMEM and `shard_vocab % 512 == 0`, the fused Pallas
+  kernel avoids materializing `[batch, shard_vocab]` logits in HBM; smaller
+  shapes use the fused XLA monoid. Uncertified rows (and under `logprobs=0`,
+  certified rows whose sampled logit falls at or below the global ceiling so
+  their inclusive rank cannot be certified from candidates alone) run an exact
+  on-device micro-batched `lax.cond` fallback without resampling certified
+  tokens. Supports `bf16` and `fp32` `lm_head` weights (including mixed `bf16`
+  hidden states with `fp32` weights and `head_dtype="float32"` without copying
+  `bf16` weights to `fp32` in HBM), and serves sampled-token `logprobs=0`
+  directly when every active request is greedy or has
+  `|temperature - 1.0| <= 1e-5` (matching vLLM's raw unscaled
+  log-probabilities) and `top_k <= merged_candidates`. Requires an
+  unquantized, unbiased LM head; ineligible configs log one warning at load and
+  fall back to full logits.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), chunks
+with `top_k > merged_candidates` (under `"flash_nucleus"`, or the full step
+when `logprobs=0` is active), steps with `logprobs > 0` (or `logprobs=0` under
+`"all"`, or `logprobs=0` with non-greedy `temperature != 1.0` under
+`"flash_nucleus"`), structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
+configs (`TP == 1` or EP lockstep under `"all"`, EP lockstep with `TP > 1`
+under `"flash_nucleus"`, speculative decoding, LoRA LM heads,
+`TPU_DP_VOCAB_PARALLEL`, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.

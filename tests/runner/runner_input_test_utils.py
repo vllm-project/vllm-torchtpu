@@ -406,6 +406,7 @@ def _make_sample_runner(
         _routed_experts=None,
         _greedy_head_owner=object() if top_tokens else None,
         _distributed_sampling_owner=None,
+        _flash_nucleus_spec=None,
         speculative_config=spec_cfg,
         rejection_sampler=(
             None

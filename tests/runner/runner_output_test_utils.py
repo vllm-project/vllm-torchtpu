@@ -94,6 +94,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _adaptive_verification=None,
         _thinking_budget=None,
         _routed_experts=None,
+        _flash_nucleus_spec=None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(
@@ -274,6 +275,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _is_async_drafter=False,
         _greedy_top_tokens_this_step=lambda: False,
         _distributed_sampling_step_eligible=lambda: False,
+        _flash_nucleus_spec=None,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(begin_step=lambda _batch: False),
         vllm_config=SimpleNamespace(),
