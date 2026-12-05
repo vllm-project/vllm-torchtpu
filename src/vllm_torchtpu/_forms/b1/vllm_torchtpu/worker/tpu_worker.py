@@ -78,6 +78,14 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
+        if (
+            envs.VLLM_TPU_AFFINITY_MAIN
+            or envs.VLLM_TPU_AFFINITY_STEP
+            or envs.VLLM_TPU_AFFINITY_RAIDEN
+        ):
+            from vllm_torchtpu.worker import cpu_pinning
+
+            cpu_pinning.affinity_at_start(rank, local_rank)
         from vllm_torchtpu import patch_registry
 
         patch_registry.apply("worker_init")
@@ -835,7 +843,13 @@ class TPUWorker(WorkerBase):
 
             # Called on the step thread, which the sampler then watches.
             py_sampler.start(self.rank)
-        if envs.VLLM_TPU_CPU_PIN != "off" or envs.VLLM_TPU_CPU_PROBE_S > 0:
+        if (
+            envs.VLLM_TPU_CPU_PIN != "off"
+            or envs.VLLM_TPU_CPU_PROBE_S > 0
+            or envs.VLLM_TPU_AFFINITY_MAIN
+            or envs.VLLM_TPU_AFFINITY_STEP
+            or envs.VLLM_TPU_AFFINITY_RAIDEN
+        ):
             from vllm_torchtpu.worker import cpu_pinning
 
             cpu_pinning.apply(self.rank, self.local_rank)

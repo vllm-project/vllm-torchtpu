@@ -29,12 +29,20 @@ their own affinity) and each API-server process (at its first chat or
 completion request) to the cores the worker slices leave free on every node
 with TPU devices; ``reserved:<node>`` to that node's free cores. ``off``
 (default) changes nothing and imports nothing.
+
+VLLM_TPU_AFFINITY_* (placement hook, all unset by default; see affinity_config):
+explicit CPU lists for each worker's main thread and helpers, its step thread,
+raiden's socket threads, the EngineCore and the API server. MAIN takes effect
+when the worker process is created and again at the end of warmup, in place of
+the VLLM_TPU_CPU_PIN plan.
 """
 
+import collections
 import glob
 import os
 import threading
 import time
+from dataclasses import dataclass
 
 from vllm_torchtpu.logger import init_logger
 
@@ -231,13 +239,23 @@ def apply(rank: int, local_rank: int) -> None:
             name="cpu-irq-dump",
             daemon=True,
         ).start()
-    if mode == "off":
-        return
-    if mode not in ("numa", "slice"):
+    if mode not in ("off", "numa", "slice"):
         raise ValueError(f"VLLM_TPU_CPU_PIN={mode!r}: expected off, numa or slice")
-    if mode == "slice":
+    aff = affinity_config()
+    if aff is not None and aff.main is not None:
+        _pin_main(rank, local_rank, aff, mode)
+    elif mode == "slice":
         _apply_slice(rank, local_rank, envs.VLLM_TPU_CPU_PIN_RESERVE)
-        return
+    elif mode == "numa":
+        _apply_numa(rank, local_rank)
+    if aff is not None:
+        start_placement(rank, local_rank, aff)
+
+
+def _apply_numa(rank: int, local_rank: int) -> None:
+    from vllm_torchtpu import envs
+
+    mode = "numa"
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if len(nodes) != 1 or min(nodes) < 0:
@@ -482,6 +500,12 @@ def patch_engine_core_cpu_pin() -> None:
     Same install shape as q38 SV-KNOB's patch_engine_core_for_host_knobs (core/host_knobs.py, credited): the wrapper
     runs after EngineCore.__init__, whose executor has spawned and warmed the workers (which have already pinned
     themselves), so they never inherit this mask. Off by default: nothing is imported or patched."""
+    # VLLM_TPU_AFFINITY_ENGINE pins the process now, at engine-core start: each worker
+    # it spawns is created on its own VLLM_TPU_AFFINITY_MAIN CPUs, so none inherits it.
+    aff = affinity_config()
+    if aff is not None and aff.engine is not None:
+        pin_process("engine_core", aff.engine)
+        return
     target = engine_target()
     if target is None:
         return
@@ -537,3 +561,505 @@ def patch_api_server_cpu_pin() -> None:
         "OpenAIServingCompletion.create_completion (target %s)",
         sorted(target),
     )
+
+
+# ---------------------------------------------------------------------------
+# Placement hook (VLLM_TPU_AFFINITY_*).
+#
+# A CPU set is a cpulist whose ranges are joined by "+" (recipe env lists cannot carry
+# commas), e.g. "24-31+136-143". A per-rank key holds one set per local rank, joined by
+# ";", or a single set that every rank takes.
+#
+#   MAIN    per rank: every thread of the worker except raiden's socket threads.
+#           Applied when the engine core creates the worker process (the child
+#           inherits the forking thread's mask, so its heap is first touched there),
+#           again at the top of TPUWorker.__init__, and at the end of warmup in place
+#           of the VLLM_TPU_CPU_PIN plan.
+#   STEP    per rank: the step (main) thread alone, set at the end of warmup after
+#           the main/helper pin.
+#   RAIDEN  per rank: raiden's socket threads (see ThreadPlacement).
+#   ENGINE  the EngineCore process, pinned at engine-core start.
+#   API     the API-server process, pinned at platform activation.
+#
+# (each key is VLLM_TPU_AFFINITY_<name>). ENGINE and API need MAIN: without it the
+# workers would start on the engine's CPUs.
+# ---------------------------------------------------------------------------
+
+AFFINITY_KEYS = (
+    "VLLM_TPU_AFFINITY_MAIN",
+    "VLLM_TPU_AFFINITY_STEP",
+    "VLLM_TPU_AFFINITY_RAIDEN",
+    "VLLM_TPU_AFFINITY_ENGINE",
+    "VLLM_TPU_AFFINITY_API",
+)
+# Thread-count check period of the socket-thread scan, and the control-line schedule
+# (seconds after the warmup-end pin, then every period; plus one a delay after the first
+# socket threads are found).
+SCAN_S = 2.0
+CONTROL_DELAY_S = 60.0
+CONTROL_PERIOD_S = 600.0
+
+
+def parse_cpus(text: str) -> set[int]:
+    """Parses one CPU set ("24-31+136-143"); empty or malformed text raises."""
+    cpus = set(_cpulist(text.strip().replace("+", ",")))
+    if not cpus:
+        raise ValueError(f"empty CPU set {text!r}")
+    return cpus
+
+
+def parse_rank_cpus(text: str) -> list[set[int]] | None:
+    """Parses a per-rank key: sets joined by ";" by local rank, or one set for all."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    return [parse_cpus(part) for part in text.split(";")]
+
+
+def cpus_for(per_rank: list[set[int]], local_rank: int, key: str) -> set[int]:
+    """The set a local rank takes from a parsed per-rank key."""
+    if len(per_rank) == 1:
+        return per_rank[0]
+    if not 0 <= local_rank < len(per_rank):
+        raise SlicePinError(
+            f"{key}: {len(per_rank)} sets, none for local rank {local_rank}"
+        )
+    return per_rank[local_rank]
+
+
+def cpus_text(cpus) -> str:
+    """Formats a CPU set as ranges joined by "+" (the key syntax)."""
+    out: list[str] = []
+    run: list[int] = []
+    for cpu in sorted(cpus):
+        if run and cpu == run[-1] + 1:
+            run.append(cpu)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [cpu]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return "+".join(out)
+
+
+def pod_cpus() -> set[int]:
+    """CPUs the container may use (cgroup v2, then v1 cpuset; else every CPU)."""
+    for path in (
+        "/sys/fs/cgroup/cpuset.cpus.effective",
+        "/sys/fs/cgroup/cpuset/cpuset.effective_cpus",
+    ):
+        try:
+            cpus = set(_cpulist(_read(path)))
+        except (OSError, ValueError):
+            continue
+        if cpus:
+            return cpus
+    return set(range(os.cpu_count() or 1))
+
+
+@dataclass(frozen=True)
+class Affinity:
+    main: list[set[int]] | None
+    step: list[set[int]] | None
+    raiden: list[set[int]] | None
+    engine: set[int] | None
+    api: set[int] | None
+
+
+def affinity_config(allowed: set[int] | None = None) -> Affinity | None:
+    """Parsed VLLM_TPU_AFFINITY_* keys, None when all are unset; refuses bad ones."""
+    from vllm_torchtpu import envs
+
+    raw = {key: (getattr(envs, key) or "").strip() for key in AFFINITY_KEYS}
+    if not any(raw.values()):
+        return None
+    try:
+        main = parse_rank_cpus(raw["VLLM_TPU_AFFINITY_MAIN"])
+        step = parse_rank_cpus(raw["VLLM_TPU_AFFINITY_STEP"])
+        raiden = parse_rank_cpus(raw["VLLM_TPU_AFFINITY_RAIDEN"])
+        engine = (
+            parse_cpus(raw["VLLM_TPU_AFFINITY_ENGINE"])
+            if raw["VLLM_TPU_AFFINITY_ENGINE"]
+            else None
+        )
+        api = (
+            parse_cpus(raw["VLLM_TPU_AFFINITY_API"])
+            if raw["VLLM_TPU_AFFINITY_API"]
+            else None
+        )
+    except ValueError as exc:
+        raise SlicePinError(f"VLLM_TPU_AFFINITY_*: {exc}") from exc
+    if (engine is not None or api is not None) and main is None:
+        raise SlicePinError(
+            "VLLM_TPU_AFFINITY_ENGINE / _API need VLLM_TPU_AFFINITY_MAIN"
+        )
+    if (engine is not None or api is not None) and (
+        envs.VLLM_TPU_CPU_PIN_ENGINE or "off"
+    ).strip() not in ("", "off"):
+        raise SlicePinError(
+            "VLLM_TPU_AFFINITY_ENGINE / _API and VLLM_TPU_CPU_PIN_ENGINE are both set"
+        )
+    allowed = pod_cpus() if allowed is None else allowed
+    for key, sets in (
+        ("VLLM_TPU_AFFINITY_MAIN", main),
+        ("VLLM_TPU_AFFINITY_STEP", step),
+        ("VLLM_TPU_AFFINITY_RAIDEN", raiden),
+        ("VLLM_TPU_AFFINITY_ENGINE", [engine] if engine else None),
+        ("VLLM_TPU_AFFINITY_API", [api] if api else None),
+    ):
+        for cpus in sets or ():
+            if not cpus <= allowed:
+                outside = cpus_text(cpus - allowed)
+                raise SlicePinError(
+                    f"{key}: CPUs {outside} are outside the pod's {cpus_text(allowed)}"
+                )
+    return Affinity(main, step, raiden, engine, api)
+
+
+def _tids(task_dir: str = "/proc/self/task") -> list[int]:
+    return [int(t) for t in os.listdir(task_dir)]
+
+
+def _num_threads() -> int:
+    return int(_read("/proc/self/stat").rsplit(")", 1)[1].split()[17])
+
+
+def _last_cpu(tid: int, task_dir: str = "/proc/self/task") -> int:
+    try:
+        return int(_read(f"{task_dir}/{tid}/stat").rsplit(")", 1)[1].split()[36])
+    except (OSError, IndexError, ValueError):
+        return -1
+
+
+def python_thread_ids() -> set[int]:
+    """Native ids of the threads the threading module started.
+
+    A native thread that once called into Python shows up as a _DummyThread and does
+    not count."""
+    dummy = threading._DummyThread  # type: ignore[attr-defined]
+    return {
+        t.native_id
+        for t in threading.enumerate()
+        if t.native_id is not None and not isinstance(t, dummy)
+    }
+
+
+def pin_process(role: str, cpus: set[int]) -> None:
+    """Pins every thread of this process to ``cpus`` (affinity_config checked them)."""
+    n = pin_exact(cpus)
+    logger.info(
+        "CPU pin engine: role=%s pid=%d cpus %s (%d threads read back)",
+        role,
+        os.getpid(),
+        sorted(cpus),
+        n,
+    )
+
+
+def patch_worker_spawn_affinity() -> None:
+    """engine_core stage: creates each worker process on its MAIN CPUs.
+
+    The forking thread takes the rank's set for the length of make_worker_process and
+    gets its own mask back after, so the child starts on those CPUs and first-touches
+    its heap there. Off by default: nothing is imported or patched."""
+    aff = affinity_config()
+    if aff is None or aff.main is None:
+        return
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    if getattr(WorkerProc, "_q38_affinity_spawn", False):
+        return
+    orig = WorkerProc.make_worker_process
+    main = aff.main
+
+    def wrapped(vllm_config, local_rank, rank, *args, **kwargs):
+        want = cpus_for(main, local_rank, "VLLM_TPU_AFFINITY_MAIN")
+        before = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, want)
+        try:
+            return orig(vllm_config, local_rank, rank, *args, **kwargs)
+        finally:
+            os.sched_setaffinity(0, before)
+
+    WorkerProc.make_worker_process = staticmethod(wrapped)
+    WorkerProc._q38_affinity_spawn = True
+    logger.info(
+        "VLLM_TPU_AFFINITY_MAIN: workers are created on their own CPUs (%d sets)",
+        len(main),
+    )
+
+
+def patch_api_server_affinity() -> None:
+    """platform_activation stage: pins the API server to VLLM_TPU_AFFINITY_API.
+
+    This runs before the API server starts the engine core, and only in the root
+    process: processes started through multiprocessing (engine core, workers) are left
+    alone. Off by default."""
+    aff = affinity_config()
+    if aff is None or aff.api is None:
+        return
+    import multiprocessing
+
+    if multiprocessing.parent_process() is not None:
+        return
+    pin_process("api_server", aff.api)
+
+
+def affinity_at_start(rank: int, local_rank: int) -> None:
+    """TPUWorker.__init__: checks the keys and pins the worker to its MAIN CPUs.
+
+    It logs the mask the worker was created with. The check here makes a key that does
+    not fit the host fail at startup rather than at the end of warmup."""
+    aff = affinity_config()
+    if aff is None:
+        return
+    for key, sets in (
+        ("VLLM_TPU_AFFINITY_MAIN", aff.main),
+        ("VLLM_TPU_AFFINITY_STEP", aff.step),
+        ("VLLM_TPU_AFFINITY_RAIDEN", aff.raiden),
+    ):
+        if sets is not None:
+            cpus_for(sets, local_rank, key)
+    inherited = os.sched_getaffinity(0)
+    nodes = []
+    for path in sorted(glob.glob("/sys/devices/system/node/node[0-9]*/cpulist")):
+        try:
+            nodes.append(cpus_text(_cpulist(_read(path))))
+        except (OSError, ValueError):
+            continue
+    want = (
+        cpus_for(aff.main, local_rank, "VLLM_TPU_AFFINITY_MAIN")
+        if aff.main is not None
+        else None
+    )
+    n = pin_exact(want) if want is not None else 0
+    logger.info(
+        "AFFINITY start: rank %d local_rank %d created on %s; main %s "
+        "(%d threads read back); nodes %s",
+        rank,
+        local_rank,
+        cpus_text(inherited),
+        cpus_text(want) if want is not None else "unchanged",
+        n,
+        " / ".join(nodes),
+    )
+
+
+def _pin_main(rank: int, local_rank: int, aff: Affinity, mode: str) -> None:
+    assert aff.main is not None
+    want = cpus_for(aff.main, local_rank, "VLLM_TPU_AFFINITY_MAIN")
+    n = pin_exact(want)
+    logger.info(
+        "CPU pin: rank %d local_rank %d mode affinity cpus %s (%d threads read back); "
+        "VLLM_TPU_AFFINITY_MAIN in place of VLLM_TPU_CPU_PIN=%s",
+        rank,
+        local_rank,
+        sorted(want),
+        n,
+        mode,
+    )
+
+
+class ThreadPlacement:
+    """Finds raiden's socket threads in a worker and keeps them on their CPUs.
+
+    A socket thread is one raiden's listener spawned per accepted connection
+    (RawBufferTransport::ConnectionWorker). It has no name of its own, so it carries
+    the comm the worker had when the listener started. The rule: a thread that did
+    not exist at the warmup-end pin (``snapshot``), whose comm equals the main
+    thread's, and that is neither the main thread nor a Python thread. New threads
+    that are not socket threads and inherited the narrower step mask go back to the
+    helper set.
+    """
+
+    def __init__(
+        self,
+        comm: str,
+        main_tid: int,
+        snapshot,
+        helpers: set[int],
+        raiden: set[int] | None = None,
+        step: set[int] | None = None,
+        task_dir: str = "/proc/self/task",
+    ):
+        self.comm = comm
+        self.main_tid = main_tid
+        self.known = set(snapshot)
+        self.snapshot_size = len(self.known)
+        self.helpers = set(helpers)
+        self.raiden = None if raiden is None else set(raiden)
+        self.step = None if step is None else set(step)
+        self.task_dir = task_dir
+        self.raiden_tids: set[int] = set()
+        self.raiden_seen = 0
+        self.helpers_fixed = 0
+        self.first_raiden_t: float | None = None
+
+    def is_socket_thread(self, tid: int, python_tids: set[int]) -> bool:
+        if tid == self.main_tid or tid in python_tids:
+            return False
+        try:
+            return _read(f"{self.task_dir}/{tid}/comm") == self.comm
+        except OSError:
+            return False
+
+    def scan(self, python_tids: set[int] | None = None) -> int:
+        """Classifies threads new since the last scan; returns new socket threads."""
+        tids = _tids(self.task_dir)
+        if python_tids is None:
+            python_tids = python_thread_ids()
+        new = [tid for tid in tids if tid not in self.known]
+        self.known = set(tids)
+        added = 0
+        for tid in new:
+            if self.is_socket_thread(tid, python_tids):
+                if self.raiden is not None:
+                    try:
+                        os.sched_setaffinity(tid, self.raiden)
+                    except OSError:
+                        continue
+                self.raiden_tids.add(tid)
+                added += 1
+            elif self.step is not None:
+                try:
+                    if os.sched_getaffinity(tid) == self.step:
+                        os.sched_setaffinity(tid, self.helpers)
+                        self.helpers_fixed += 1
+                except OSError:
+                    continue
+        self.raiden_tids &= self.known
+        self.raiden_seen += added
+        if added and self.first_raiden_t is None:
+            self.first_raiden_t = time.monotonic()
+        return added
+
+    def control_line(self, rank: int, at: str) -> str:
+        """The AFFINITY line: the main thread's mask and thread counts per mask."""
+        main_mask = os.sched_getaffinity(self.main_tid)
+        raiden_sets: collections.Counter = collections.Counter()
+        reset = 0
+        for tid in sorted(self.raiden_tids):
+            try:
+                mask = os.sched_getaffinity(tid)
+                if self.raiden is not None and mask != self.raiden:
+                    os.sched_setaffinity(tid, self.raiden)
+                    reset += 1
+                    mask = self.raiden
+            except OSError:
+                continue
+            raiden_sets[frozenset(mask)] += 1
+        others: collections.Counter = collections.Counter()
+        for i, tid in enumerate(_tids(self.task_dir)):
+            if tid == self.main_tid or tid in self.raiden_tids:
+                continue
+            if i % 64 == 63:
+                time.sleep(0)
+            try:
+                others[frozenset(os.sched_getaffinity(tid))] += 1
+            except OSError:
+                continue
+
+        def tally(counter: collections.Counter, top: int) -> str:
+            return (
+                "["
+                + " ".join(f"{cpus_text(s)} x{n}" for s, n in counter.most_common(top))
+                + "]"
+            )
+
+        main_cpu = _last_cpu(self.main_tid, self.task_dir)
+        return (
+            f"AFFINITY rank={rank} at={at} main={cpus_text(main_mask)} "
+            f"main_cpu={main_cpu} raiden={sum(raiden_sets.values())} "
+            f"{tally(raiden_sets, 4)} raiden_seen={self.raiden_seen} "
+            f"raiden_reset={reset} others={sum(others.values())} {tally(others, 4)} "
+            f"helpers_fixed={self.helpers_fixed} snapshot={self.snapshot_size} "
+            f"comm={self.comm}"
+        )
+
+
+def start_placement(rank: int, local_rank: int, aff: Affinity) -> ThreadPlacement:
+    """End of warmup, after the main pin: narrows the step thread, starts the scan."""
+    main_tid = threading.main_thread().native_id or os.getpid()
+    helpers = os.sched_getaffinity(main_tid)
+    step = (
+        cpus_for(aff.step, local_rank, "VLLM_TPU_AFFINITY_STEP") if aff.step else None
+    )
+    raiden = (
+        cpus_for(aff.raiden, local_rank, "VLLM_TPU_AFFINITY_RAIDEN")
+        if aff.raiden
+        else None
+    )
+    tracker = ThreadPlacement(
+        comm=_read(f"/proc/self/task/{main_tid}/comm"),
+        main_tid=main_tid,
+        snapshot=_tids(),
+        helpers=helpers,
+        raiden=raiden,
+        step=step,
+    )
+    # Started before the step thread narrows, so the scan thread keeps the helper mask.
+    threading.Thread(
+        target=_placement_loop,
+        args=(tracker, rank, time.monotonic()),
+        name="affinity-scan",
+        daemon=True,
+    ).start()
+    if step is not None:
+        os.sched_setaffinity(main_tid, step)
+    logger.info(
+        "AFFINITY placement: rank %d local_rank %d main+helpers %s step %s raiden %s; "
+        "comm %r, %d threads at the pin",
+        rank,
+        local_rank,
+        cpus_text(helpers),
+        cpus_text(step) if step else "-",
+        cpus_text(raiden) if raiden else "-",
+        tracker.comm,
+        tracker.snapshot_size,
+    )
+    return tracker
+
+
+def _placement_loop(tracker: ThreadPlacement, rank: int, t_pin: float) -> None:
+    os.sched_setaffinity(0, tracker.helpers)
+    next_periodic = t_pin + CONTROL_DELAY_S
+    load_due: float | None = None
+    last_n = -1
+    failed = False
+    i = 0
+    while True:
+        time.sleep(SCAN_S)
+        i += 1
+        try:
+            n = _num_threads()
+            # An unchanged thread count can hide a new thread beside an exit, so every
+            # 15th pass scans anyway.
+            if n != last_n or i % 15 == 0:
+                last_n = n
+                added = tracker.scan()
+                if added:
+                    if load_due is None and tracker.first_raiden_t is not None:
+                        load_due = tracker.first_raiden_t + CONTROL_DELAY_S
+                    logger.info(
+                        "AFFINITY rank=%d socket threads +%d (%d alive) -> %s",
+                        rank,
+                        added,
+                        len(tracker.raiden_tids),
+                        cpus_text(tracker.raiden)
+                        if tracker.raiden is not None
+                        else "unchanged",
+                    )
+            now = time.monotonic()
+            if load_due is not None and now >= load_due:
+                load_due = float("inf")
+                since = now - (tracker.first_raiden_t or now)
+                logger.info("%s", tracker.control_line(rank, f"load+{since:.0f}s"))
+            if now >= next_periodic:
+                at = f"pin+{now - t_pin:.0f}s"
+                logger.info("%s", tracker.control_line(rank, at))
+                next_periodic += CONTROL_PERIOD_S
+        except Exception:
+            if not failed:
+                logger.exception("AFFINITY rank=%d scan failed; it keeps running", rank)
+                failed = True
