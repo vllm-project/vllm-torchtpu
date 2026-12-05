@@ -245,6 +245,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     "VLLM_TPU_L6_FENCE_SKIP",
+    "VLLM_TPU_L6_DECODE_CARRY",
+    "VLLM_TPU_L6_DECODE_CARRY_CHECK",
     # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
     # bound, read per step, never at trace time.
     "VLLM_TPU_L6_AB_PERIOD_MS",

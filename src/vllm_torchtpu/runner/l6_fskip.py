@@ -11,12 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Skip recording an input-staging fence when no non-blocking H2D upload
-occurred since the previous fence site (VLLM_TPU_L6_FENCE_SKIP, default off;
-host-only, compile-ignored).
+"""Skip recording the input-staging fence of a carried chunk that issued no
+non-blocking H2D upload since the previous fence site (VLLM_TPU_L6_FENCE_SKIP,
+default off; host-only, compile-ignored).
 
+Rule (at the record site, once per chunk, ``skip()``): skip iff the lever is
+on, the chunk was carried (``S.carried``: the decode carry skipped the input
+id / position / sequence-length uploads from the staging tensors) and
+``S.n == 0``. ``S.n`` counts upload statements since the previous record-site
+visit and is reset there, with ``S.carried``, whether the flag is on or off.
+The count is conservative: any non-blocking H2D upload (and any non-empty
+``_unfenced_h2d_sources`` list) increments ``S.n``, so over-counting only adds
+fences and never misses one.
 The flag is the L6 lever ``fskip`` (core/l6_ab.py): 0 / 1 / ab:<classes>.
-Engagement on the L6AB window line: ``fskip.skip`` and ``fskip.rec_up``.
+Engagement on the L6AB window line: ``fskip.skip``, ``fskip.rec_up`` (an
+upload was counted) and ``fskip.rec_nocarry`` (the chunk was not carried).
 """
 
 from __future__ import annotations
@@ -27,10 +36,12 @@ LEVER = "fskip"
 
 
 class S:
-    """Per-process upload counter (one model runner per worker process)."""
+    """Per-process counters (one model runner per worker process)."""
 
     # Host-to-device uploads counted since the previous record site.
     n = 0
+    # The current chunk was carried (set by the decode carry).
+    carried = False
 
 
 def enabled() -> bool:
@@ -40,14 +51,15 @@ def enabled() -> bool:
 def skip() -> bool:
     """Called once per chunk at the record site: whether to skip the fence.
 
-    Resets ``S.n`` for the next chunk either way.
+    Resets the counters for the next chunk either way.
     """
-    n = S.n
+    n, carried = S.n, S.carried
     S.n = 0
+    S.carried = False
     if not enabled():
         return False
-    if n == 0:
+    if carried and n == 0:
         _l6_ab.note(LEVER, "skip")
         return True
-    _l6_ab.note(LEVER, "rec_up")
+    _l6_ab.note(LEVER, "rec_up" if n else "rec_nocarry")
     return False
