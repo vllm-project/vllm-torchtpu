@@ -23,9 +23,16 @@ Runner contract (runner/tpu_runner.py):
 - `try_forward` inside forward_model: runs the admitted step's program and
   returns its hidden states, or None for the stock backbone;
 - `attach_host_read` in sample_tokens, with the step's sampled-token copy: the
-  cut op's flag rows of every rank (the union's counts, ruling 120.2, and the
-  own-token patch's flags, design 23.4), copied to the host behind the step,
+  cut op's flag rows of every rank (the union's counts, ruling 120.2, the
+  own-token patch's flags, design 23.4, and the row quarantine's rows with
+  layer 0's entry mask, spec-rowquar), copied to the host behind the step,
   are checked once that copy has landed, and a raised flag stops the engine.
+
+Where a bucket's op returns the row quarantine's rows, its step program also
+applies the kernel's row test to layer 0's rows (mk_tables.entry_quarantine):
+a failing row is zeroed before the op lays the rows through the first layer's
+input norm, and the step returns the mask of failing live rows beside its
+hidden states, which the step's flag read takes.
 
 Each bucket's program is compiled the way vLLM compiles the backbone (vLLM's
 compile wrapper, guards dropped, the TPU compiler adaptor), with only that
@@ -249,6 +256,76 @@ def make_ops(op_name: str, rows: list[int]) -> dict[int, Any]:
 _STEP_MODEL_CLS: Any = None
 
 
+def exporting_connector(kv_transfer_config: Any) -> str | None:
+    """The configured KV connector that can export blocks to a store or a
+    peer (a producer or both-ways role, an offloading connector, or either
+    under a multi-connector), named with its role, or None."""
+    if kv_transfer_config is None:
+        return None
+    name, role = kv_transfer_config.kv_connector, kv_transfer_config.kv_role
+    if role in ("kv_producer", "kv_both") or "Offloading" in str(name):
+        return f"{name} ({role})"
+    extra = kv_transfer_config.kv_connector_extra_config or {}
+    for c in extra.get("connectors", ()):
+        sub, sub_role = c.get("kv_connector"), c.get("kv_role")
+        if sub_role in ("kv_producer", "kv_both") or "Offloading" in str(sub):
+            return f"{sub} ({sub_role}) under {name}"
+    return None
+
+
+def activation_inputs(
+    named: dict[str, torch.Tensor], config: Any, layers: Any
+) -> dict[int, dict[str, tuple[float, dict[str, float], int]]]:
+    """Each layer's MLP bound inputs (MT.check_activation_bounds) from the
+    weights as the engine holds them on this rank: the post-attention norm's
+    max |gain|, and for each MLP kind of the layer (the dense MLP, the routed
+    experts, the shared expert) the max of its gate, up and down scales and
+    its intermediate size. Gate and up share one scale tensor, so each takes
+    the max of both. A layer with no dense MLP and no routed experts, or with
+    routed experts and no shared expert where the model has one, raises."""
+
+    def mx(name: str) -> float:
+        if name not in named:
+            raise ValueError(f"no {name} among the engine's weights")
+        return float(named[name].detach().abs().max().float().item())
+
+    shared_n = int(config.n_shared_experts or 0)
+    out: dict[int, dict[str, tuple[float, dict[str, float], int]]] = {}
+    for li in layers:
+        p = f"model.layers.{li}."
+        nw = mx(p + "post_attention_layernorm.weight")
+        kinds: dict[str, tuple[float, dict[str, float], int]] = {}
+        if p + "mlp.gate_up_proj.weight_scale" in named:
+            gu = mx(p + "mlp.gate_up_proj.weight_scale")
+            down = mx(p + "mlp.down_proj.weight_scale")
+            kinds["dense"] = (
+                nw,
+                {"gate": gu, "up": gu, "down": down},
+                int(config.intermediate_size),
+            )
+        routed = p + "mlp.experts.routed_experts."
+        if routed + "w13_weight_scale_inv" in named:
+            gu = mx(routed + "w13_weight_scale_inv")
+            down = mx(routed + "w2_weight_scale_inv")
+            inter = int(config.moe_intermediate_size)
+            kinds["routed"] = (nw, {"gate": gu, "up": gu, "down": down}, inter)
+            if shared_n:
+                gu = mx(p + "mlp.shared_experts.gate_up_proj.weight_scale")
+                down = mx(p + "mlp.shared_experts.down_proj.weight_scale")
+                kinds["shared"] = (
+                    nw,
+                    {"gate": gu, "up": gu, "down": down},
+                    inter * shared_n,
+                )
+        if not kinds:
+            raise ValueError(
+                f"layer {li}: neither a dense MLP's nor routed experts' scales "
+                "among the engine's weights"
+            )
+        out[int(li)] = kinds
+    return out
+
+
 def step_model_class() -> type:
     """The bucket program's module, defined on first use so that importing
     this file needs no vLLM."""
@@ -279,6 +356,7 @@ def step_model_class() -> type:
             cols: tuple[int, int],
             check_acc: torch.Tensor,
             member: torch.Tensor,
+            entry_test: bool = False,
         ) -> None:
             super().__init__()
             del vllm_config
@@ -294,6 +372,8 @@ def step_model_class() -> type:
             self.check_acc = check_acc
             # The DCP member as a device operand (MT.member_operand).
             self.member = member
+            # Layer 0's entry test of the row quarantine (run_step).
+            self.entry_test = entry_test
 
         def forward(
             self,
@@ -324,7 +404,9 @@ def run_step(
     order operand (TPU_MK_CUT_SHARE_ORDER, mk_tables.order_operand) the
     step's tokens, positions and metadata are laid with the requests at their
     share-order slots before the tables, and the output rows put back in
-    batch order."""
+    batch order. With the step's `entry_test` (the row quarantine) layer 0's
+    rows go through mk_tables.entry_quarantine before the op and the step
+    returns (rows, the entry mask in slot order)."""
     seq_lens, qsl, block_tables = md.seq_lens, md.query_start_loc, md.block_tables
     if order is not None:
         input_ids, positions, seq_lens, qsl, block_tables = MT.permute_step(
@@ -339,6 +421,9 @@ def run_step(
         )
         step.check_acc.add_(MT.check_counts(tables, positions, engine_rows))
     h = step.backbone.embed_input_ids(input_ids)
+    entry = None
+    if step.entry_test:
+        h, entry = MT.entry_quarantine(h, tables["row_req"])
     h_cols = h[:, step.cols[0] : step.cols[1]]
     got = step.op(step.backbone, h_cols, h, tables, scratch)
     if isinstance(got, torch.Tensor):
@@ -350,7 +435,18 @@ def run_step(
         out, _ = step.backbone.norm(hidden, residual)
     if order is not None:
         out = MT.restore_rows(out, order, step.rows)
-    return out
+    return out if entry is None else (out, entry)
+
+
+@dataclasses.dataclass
+class StepRead:
+    """What a step's flag read keeps of its own step: its live rows, each
+    scheduled request's id by its input batch index, and layer 0's entry mask
+    with its host copy (None where the bucket has no row quarantine)."""
+
+    live_rows: int
+    req_ids: dict[int, str]
+    entry: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclasses.dataclass
@@ -397,6 +493,15 @@ class MkEngine:
     # order repeat the last one's reuses them.
     _order_memo: tuple | None = None
     _operand_memo: tuple | None = None
+    # The admitted step's requests by input batch index (the order the
+    # attention metadata lays them in), and the last call's layer 0 entry mask
+    # (run_step) until its flag take.
+    _step_ids: dict[int, str] = {}
+    _entry: torch.Tensor | None = None
+    # The buckets whose op returns the row quarantine's rows, and why the
+    # checkpoint's activation bound failed at bind (_quar_bind).
+    quar_buckets: frozenset[int] = frozenset()
+    bound_why: str | None = None
 
     @classmethod
     def maybe_create(cls, runner: Any) -> MkEngine | None:
@@ -540,6 +645,9 @@ class MkEngine:
             )
         self.reload_guard(runner.model)
         self.flag_check = any(op.flags is not None for op in self._unique_ops())
+        why = self._quar_bind(runner)
+        if why is not None:
+            return why
         self.counted = {
             r: op.flags.counters
             for r, op in self.ops.items()
@@ -600,6 +708,61 @@ class MkEngine:
             None,
         )
 
+    def _quar(self, rows: int) -> bool:
+        """Whether the bucket's op returns the row quarantine's rows."""
+        return rows in self.quar_buckets
+
+    def _quar_bind(self, runner: Any) -> str | None:
+        """Notes the buckets whose op returns the row quarantine's rows and
+        zeroes those rows; asserts the checkpoint's activation bound on this
+        rank's weights (MT.check_activation_bounds), returning why it failed.
+        Logs once whether the instance's KV connector can export blocks: a
+        flagged step's blocks, and those of the step in flight behind it, can
+        reach a store before the engine stops."""
+        self.quar_buckets = frozenset(
+            r
+            for r, op in self.ops.items()
+            if op.flags is not None and op.flags.quar is not None
+        )
+        self.bound_why = None
+        if not self.quar_buckets:
+            return None
+        for op in self._unique_ops():
+            if op.flags is not None and op.flags.quar is not None:
+                op.clear_own_flags()
+        bb = self.backbone
+        cfg = bb.config
+        try:
+            inputs = activation_inputs(
+                dict(runner.model.named_parameters(remove_duplicate=False)),
+                cfg,
+                range(bb.start_layer, bb.end_layer),
+            )
+            worst = MT.check_activation_bounds(
+                inputs,
+                int(cfg.hidden_size),
+                n_pick=int(cfg.num_experts_per_tok),
+                route_max=float(cfg.routed_scaling_factor),
+            )
+        except ValueError as e:
+            self.bound_why = (
+                f"rank {self.rank}: the checkpoint's activation bound failed "
+                f"(spec-rowquar I11): {e}"
+            )
+            logger.error("Decode megakernel adapter: %s", self.bound_why)
+            return self.bound_why
+        if self.rank == 0:
+            logger.info(
+                "Decode megakernel adapter: row quarantine on buckets %s (a "
+                "quarantined row stops the engine); activation bound's worst "
+                "ratio to its limit %.3g (layer %s %s %s); KV connector that "
+                "can export blocks: %s",
+                sorted(self.quar_buckets),
+                *worst,
+                exporting_connector(runner.vllm_config.kv_transfer_config) or "none",
+            )
+        return None
+
     def _ordered(self, rows: int) -> bool:
         """Whether the bucket's step runs in the share order."""
         return rows in self.share_scan
@@ -652,6 +815,7 @@ class MkEngine:
                 cols=self.cols,
                 check_acc=self.check_acc,
                 member=self.member,
+                entry_test=self._quar(rows),
             )
 
     def warmup(self, runner: Any) -> None:
@@ -663,6 +827,10 @@ class MkEngine:
         if not _all_ranks(why is None):
             self.unbound = why or "another rank is not bound"
             logger.warning("Decode megakernel adapter not bound: %s", self.unbound)
+            if self.bound_why is not None:
+                # (an assert: weights that can overflow a finite row stop the
+                # start, after every rank has passed the collective above)
+                raise ValueError(self.bound_why)
             return
         for rows in self.rows:
             self.steps[rows] = self._build(runner, rows)
@@ -723,6 +891,7 @@ class MkEngine:
                 if f.name != "member"
             },
             "share_order": self._ordered(rows),
+            "entry_test": self._quar(rows),
             "table_check": envs.TPU_MK_CUT_TABLE_CHECK,
             "split_op": getattr(self.ops[rows], "split_op", None),
             "tp": cfg.parallel_config.tensor_parallel_size,
@@ -864,6 +1033,12 @@ class MkEngine:
             if self._ordered(d.bucket):
                 self._order = self._step_order(runner, scheduler_output, d.bucket)
             step_record.code("admit")
+            if self._quar(d.bucket):
+                ib = runner.input_batch
+                self._step_ids = {
+                    int(ib.req_id_to_index[r]): r
+                    for r in scheduler_output.num_scheduled_tokens
+                }
         self._probe_run = self.probes is not None and self.probes.begin(
             d.bucket is not None, d.reason
         )
@@ -908,16 +1083,22 @@ class MkEngine:
             # thread: every step taken before reads them, none after)
             self.ops[bucket].clear_counters()
         if not self._ordered(bucket):
-            return self.steps[bucket](input_ids, positions, self.scratch)
-        key = (bucket, tuple(order or ()))
-        memo = self._operand_memo
-        if memo is not None and memo[0] == key:
-            dev = memo[1]
+            got = self.steps[bucket](input_ids, positions, self.scratch)
         else:
-            operand = MT.order_operand(order or [], bucket // MT.ROWS_PER_REQ)
-            dev = torch.from_numpy(operand).to(input_ids.device)
-            self._operand_memo = (key, dev)
-        return self.steps[bucket](input_ids, positions, self.scratch, dev)
+            key = (bucket, tuple(order or ()))
+            memo = self._operand_memo
+            if memo is not None and memo[0] == key:
+                dev = memo[1]
+            else:
+                operand = MT.order_operand(order or [], bucket // MT.ROWS_PER_REQ)
+                dev = torch.from_numpy(operand).to(input_ids.device)
+                self._operand_memo = (key, dev)
+            got = self.steps[bucket](input_ids, positions, self.scratch, dev)
+        if isinstance(got, tuple):
+            # (a bucket with the row quarantine: its rows and layer 0's entry
+            # mask, which the step's flag take reads)
+            got, self._entry = got
+        return got
 
     def try_forward(
         self,
@@ -1214,7 +1395,8 @@ class MkEngine:
         whose output the engine takes stops on any of them: the worker loop
         only logs an exception raised on another rank. `order`: the step's
         share order, kept with the copy so the check names requests by batch
-        index."""
+        index; with it the step's own live rows, request ids and layer 0's
+        entry mask (StepRead), for the row quarantine's read."""
         from vllm.distributed import tensor_model_parallel_all_gather
 
         op = self.ops[bucket]
@@ -1222,7 +1404,15 @@ class MkEngine:
             return
         g = tensor_model_parallel_all_gather(op.take_flags(), dim=0)
         assert self._flag_reads is not None
-        self._flag_reads.append((bucket, g, g.to("cpu", non_blocking=True), order))
+        entry, self._entry = self._entry, None
+        read = StepRead(
+            self._pending_reqs * MT.ROWS_PER_REQ,
+            self._step_ids,
+            None if entry is None else (entry, entry.to("cpu", non_blocking=True)),
+        )
+        self._flag_reads.append(
+            (bucket, g, g.to("cpu", non_blocking=True), order, read)
+        )
         cr = self.counted.get(bucket)
         if cr is not None:
             cr.taken()
@@ -1257,7 +1447,7 @@ class MkEngine:
         overflow flag); logs each bucket's per-minute summary of max live
         tiles on rank 0. The counters are read first (a count stops
         nothing)."""
-        for bucket, _dev, host, order in reads:
+        for bucket, _dev, host, order, read in reads:
             flags = self.ops[bucket].flags
             if flags.guard is not None:
                 self._guard_hits(bucket, flags, host.numpy(), order)
@@ -1265,7 +1455,14 @@ class MkEngine:
                 self._core_hits(bucket, flags, host.numpy())
             if flags.counters is not None:
                 self._counters_read(bucket, flags, host.numpy())
-            line = flags.check(host.numpy(), f"b{bucket} step", order=order)
+            line = flags.check(
+                host.numpy(),
+                f"b{bucket} step",
+                order=order,
+                live_rows=read.live_rows,
+                req_ids=read.req_ids,
+                entry=None if read.entry is None else read.entry[1].numpy(),
+            )
             if line is not None and self.rank == 0:
                 logger.info("Decode megakernel adapter b%d: %s", bucket, line)
             if envs.TPU_MK_CUT_FLAGS_LOG and self.rank == 0:

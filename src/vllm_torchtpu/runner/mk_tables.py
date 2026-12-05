@@ -40,13 +40,15 @@ order.
 union's counts rows (`UnionFlags`, ruling 120.2: a member whose selection
 passed the gathered read's tile cap skipped requests), the own-token
 patch's flags (`OwnFlags`, design 23.4), the DSA index guards
-(`GuardFlags`, ruling 279) and the MLA cores' overflow flags (`CoreFlags`);
-the engine stops on a raised one.
+(`GuardFlags`, ruling 279), the MLA cores' overflow flags (`CoreFlags`) and
+the row quarantine's rows (`QuarFlags`, spec-rowquar); the engine stops on a
+raised one.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -903,6 +905,17 @@ class CoreFlagRaised(StepFlagRaised):
     the cap."""
 
 
+class RowQuarantined(StepFlagRaised):
+    """The row quarantine zeroed a request's non-finite rows on a step (at a
+    layer's norm in the kernel, or at layer 0's entry): the step's output is
+    not delivered."""
+
+
+class RowQuarantineDefect(StepFlagRaised):
+    """A quarantine bit on no live row of the step: a bit past the rank's
+    rows, or on a row at or past the step's live rows."""
+
+
 def _union_message(bad: list[str], where: str) -> str:
     more = len(bad) - UNION_NAMED
     return (
@@ -1536,16 +1549,325 @@ class CounterRows:
             }
 
 
+# ---------------------------------------------------------------- row quarantine
+
+# The row quarantine's flag row (spec-rowquar r2 part 4, serving-roofline
+# operand "row_quar_flag", CutServe.quar_flag_rows): one persistent row a rank
+# that each part writes in place by a gated read-modify-write where a norm
+# zeroed a live row, copied into the step's flags output after the digest
+# rows, and cleared only by clear_own_flags. Word QUAR_MASK holds a bit for
+# each of the rank's rows that was zeroed (bit i: the rank's i-th row of the
+# bucket, in slot order), word QUAR_LAYER the run layer (0 to 77) of the
+# first raise and word QUAR_POINT its norm point (QUAR_POINTS: 0 the
+# attention input N1, 1 the MoE input N2); a later raise ORs its mask in and
+# keeps both.
+QUAR_MASK, QUAR_LAYER, QUAR_POINT = 0, 1, 2
+QUAR_WORDS = 3
+QUAR_POINTS = ("N1", "N2")
+# The first layer of a request whose rows layer 0's entry test zeroed.
+QUAR_ENTRY = "entry"
+
+
+def nonfinite_rows(x: torch.Tensor) -> torch.Tensor:
+    """Marks each row of `x` whose mean of squares in f32 is not finite (its
+    exponent bits all ones), the kernel's row test at a norm (spec-rowquar r2
+    part 1): bool [rows]."""
+    ms = x.to(torch.float32).square().mean(dim=-1)
+    return (ms.view(torch.int32) & 0x7F800000) == 0x7F800000
+
+
+def entry_quarantine(
+    h: torch.Tensor, row_req: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Layer 0's rows under the row quarantine: every row of `h` (the bucket's
+    rows in slot order, before the first layer's input norm) that fails
+    `nonfinite_rows` zeroed, live or not, and int32 [rows] holding 1 at each
+    failing live row (`row_req` >= 0, as fill_tables lays it)."""
+    bad = nonfinite_rows(h)
+    h = torch.where(bad[:, None], torch.zeros_like(h), h)
+    return h, (bad & (row_req >= 0)).to(torch.int32)
+
+
+def _quar_point(point: int) -> str:
+    return QUAR_POINTS[point] if 0 <= point < len(QUAR_POINTS) else f"point {point}"
+
+
+class QuarFlags:
+    """The row quarantine's rows of every rank after a step: one row a
+    quarantine operand (`names`), its words QUAR_MASK, QUAR_LAYER and
+    QUAR_POINT. Rank r holds the `rows // ranks` consecutive rows of the
+    bucket's `rows` from r x (rows // ranks), in slot order, so its bit i is
+    that row plus i, and a request's ROWS_PER_REQ rows can fall on two ranks
+    (6 a rank at 96 rows)."""
+
+    def __init__(self, names: Sequence[str], rows: int, ranks: int) -> None:
+        self.names = [str(n) for n in names]
+        self.rows, self.ranks = int(rows), int(ranks)
+        if self.rows % self.ranks:
+            raise ValueError(
+                f"quarantine rows: a {self.rows}-row bucket does not split over "
+                f"{self.ranks} ranks"
+            )
+        self.per_rank = self.rows // self.ranks
+
+    def raised(self, rows) -> bool:
+        """Whether any mask word of `rows` ([ranks, names, words]) is set."""
+        return bool((np.asarray(rows)[..., QUAR_MASK] != 0).any())
+
+    def _rows(self, rows, ranks: int) -> np.ndarray:
+        a = np.asarray(rows)
+        n = len(self.names)
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < QUAR_WORDS:
+            raise ValueError(
+                f"quarantine rows {list(a.shape)}: not [{ranks} x {n}, >= {QUAR_WORDS}]"
+            )
+        return a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+
+    def faults(self, rows, rank: int | None = None) -> list[str]:
+        """Each raised row as a line, unmapped: rank, operand, mask, first
+        layer and norm point. `rows` holds every rank's rows in rank order,
+        or with `rank` that rank's alone."""
+        a = self._rows(rows, self.ranks if rank is None else 1)
+        first = 0 if rank is None else int(rank)
+        out = []
+        for i, j in zip(*np.nonzero(a[:, :, QUAR_MASK])):
+            mask = int(a[i, j, QUAR_MASK]) & 0xFFFFFFFF
+            out.append(
+                f"rank {first + int(i)} ({self.names[j]}): mask {mask:#x}, first "
+                f"layer {int(a[i, j, QUAR_LAYER])} "
+                f"{_quar_point(int(a[i, j, QUAR_POINT]))}"
+            )
+        return out
+
+    def named(
+        self,
+        rows,
+        live_rows: int | None = None,
+        order: Sequence[int] | None = None,
+        req_ids: dict[int, str] | None = None,
+        entry=None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """The requests the step's quarantine names, and its defects. `rows`
+        holds every rank's rows in rank order; `entry` is layer 0's entry
+        mask (int32 [rows], entry_quarantine). Each set bit's row maps to its
+        slot (row // ROWS_PER_REQ), the slot to its batch index under the
+        step's share order `order`, and the batch index to its request id in
+        `req_ids`. A bit past the rank's rows, or on a row at or past the
+        step's `live_rows`, is a defect. One record a request: its batch index,
+        slot, id, rows, ranks and first raise (QUAR_ENTRY for the entry test,
+        else the least (layer, norm point) of its ranks' rows)."""
+        a = self._rows(rows, self.ranks)
+        live = self.rows if live_rows is None else int(live_rows)
+        by: dict[int, dict[str, Any]] = {}
+        defects: list[str] = []
+
+        def put(row: int, rank: int | None, first: tuple[int, int] | str) -> None:
+            where = f"rank {rank}" if rank is not None else "layer 0's entry"
+            if row >= live:
+                defects.append(
+                    f"row {row} ({where}) at or past the step's {live} live rows"
+                )
+                return
+            slot = row // ROWS_PER_REQ
+            req = int(order[slot]) if order is not None and slot < len(order) else slot
+            rec = by.setdefault(
+                req,
+                {
+                    "request": req,
+                    "slot": slot,
+                    "id": (req_ids or {}).get(req),
+                    "rows": set(),
+                    "ranks": set(),
+                    "first": None,
+                },
+            )
+            rec["rows"].add(row)
+            if rank is not None:
+                rec["ranks"].add(rank)
+            f = rec["first"]
+            if first == QUAR_ENTRY or f == QUAR_ENTRY:
+                rec["first"] = QUAR_ENTRY
+            elif f is None or first < f:
+                rec["first"] = first
+
+        for r, j in zip(*np.nonzero(a[:, :, QUAR_MASK])):
+            mask = int(a[r, j, QUAR_MASK]) & 0xFFFFFFFF
+            first = (int(a[r, j, QUAR_LAYER]), int(a[r, j, QUAR_POINT]))
+            for bit in range(32):
+                if not (mask >> bit) & 1:
+                    continue
+                if bit >= self.per_rank:
+                    defects.append(
+                        f"rank {int(r)} ({self.names[j]}): bit {bit} past its "
+                        f"{self.per_rank} rows"
+                    )
+                    continue
+                put(int(r) * self.per_rank + bit, int(r), first)
+        if entry is not None:
+            e = np.asarray(entry).reshape(-1)
+            if e.shape[0] != self.rows:
+                raise ValueError(
+                    f"layer 0's entry mask has {e.shape[0]} rows, the bucket "
+                    f"{self.rows}"
+                )
+            for row in np.nonzero(e)[0]:
+                put(int(row), None, QUAR_ENTRY)
+        out = []
+        for req in sorted(by):
+            rec = by[req]
+            rec["rows"], rec["ranks"] = sorted(rec["rows"]), sorted(rec["ranks"])
+            out.append(rec)
+        return out, defects
+
+    @staticmethod
+    def lines(named: list[dict[str, Any]], ordered: bool) -> list[str]:
+        """Each named request as a line (`named`)."""
+        out = []
+        for h in named:
+            req = f"request {h['request']}"
+            if h["id"] is not None:
+                req += f" ({h['id']})"
+            if ordered:
+                req += f", slot {h['slot']}"
+            first = h["first"]
+            at = (
+                f"first layer {QUAR_ENTRY}"
+                if first == QUAR_ENTRY
+                else f"first layer {first[0]} {_quar_point(first[1])}"
+            )
+            out.append(f"{req}: rows {h['rows']} on ranks {h['ranks']}, {at}")
+        return out
+
+
+# The checkpoint's activation bounds (spec-rowquar r2 check I11), asserted at
+# bind: a row that is finite after its norm stays finite through the MLP. A
+# normed row has rms 1 before its gain, so its L1 norm is at most H x
+# max|gain|; an e4m3 weight times its scale is at most 448 x scale, block or
+# per-channel scales alike; ACT_SLACK covers the bf16 and e4m3 roundings at
+# each stage (the wire's activation quantization raises a dequantized value at
+# most 2^-8 above its block's max). Gate and up stay below sqrt(bf16 max) so
+# their product is finite.
+ACT_F8_MAX = 448.0
+ACT_BF16_MAX = float.fromhex("0x1.fep127")
+ACT_GU_LIMIT = math.sqrt(ACT_BF16_MAX)
+ACT_SLACK = 1.1
+
+
+def activation_bound(
+    norm_max_w: float,
+    scale_max: dict[str, float],
+    H: int,
+    inter: int,
+    *,
+    w_max: float = ACT_F8_MAX,
+    route_max: float = 2.5,
+) -> dict[str, float]:
+    """Bounds one MLP kind's gate, up, SwiGLU output (`hmid`), down output and
+    routed-weighted output. `norm_max_w` is the max |gain| of the norm that
+    feeds the MLP; `scale_max` the largest weight scale of "gate", "up" and
+    "down" over the kind's experts; `H` the hidden size and `inter` the
+    kind's intermediate size; `w_max` the largest weight value before its scale;
+    `route_max` the largest routing weight one pick carries."""
+    x1 = ACT_SLACK * H * norm_max_w
+    gate = x1 * w_max * scale_max["gate"]
+    up = x1 * w_max * scale_max["up"]
+    hmid = ACT_SLACK * gate * up
+    down = ACT_SLACK * inter * hmid * w_max * scale_max["down"]
+    return {
+        "x_l1": x1,
+        "gate": gate,
+        "up": up,
+        "hmid": hmid,
+        "down": down,
+        "weighted": ACT_SLACK * route_max * down,
+    }
+
+
+def check_activation_bounds(
+    layers: dict[int, dict[str, tuple[float, dict[str, float], int]]],
+    H: int,
+    *,
+    n_pick: int = 8,
+    route_max: float = 2.5,
+    margin: float = 1.0,
+) -> tuple[float, int | None, str | None, str | None]:
+    """Asserts every layer's MLP activations stay finite: raises ValueError
+    naming the first layer and kind whose bound reaches its limit over
+    `margin`, a NaN or inf input included. `layers` maps a layer to
+    {kind: (norm_max_w, scale_max, inter)}, kind "dense", "routed" or
+    "shared";
+    the routed combine (`n_pick` weighted routed outputs plus the shared
+    output) is checked a layer. Returns the worst ratio of bound to limit,
+    with its layer, kind and quantity."""
+    worst: tuple[float, int | None, str | None, str | None] = (0.0, None, None, None)
+    limits = (
+        ("gate", ACT_GU_LIMIT),
+        ("up", ACT_GU_LIMIT),
+        ("hmid", ACT_BF16_MAX),
+        ("down", ACT_BF16_MAX),
+        ("weighted", ACT_BF16_MAX),
+    )
+    for layer, kinds in layers.items():
+        b = {}
+        for kind, (nw, sm, inter) in kinds.items():
+            b[kind] = activation_bound(
+                nw, sm, H, inter, route_max=route_max if kind == "routed" else 1.0
+            )
+            for q, lim in limits:
+                v = b[kind][q]
+                if not v < lim / margin:
+                    raise ValueError(
+                        f"layer {layer} {kind}: {q} bound {v:.4g} reaches "
+                        f"{lim:.4g} / {margin:g}; norm max |w| {nw!r}, scale max "
+                        f"{sm!r}"
+                    )
+                if v / lim > worst[0]:
+                    worst = (v / lim, layer, kind, q)
+        if "routed" in b:
+            comb = ACT_SLACK * (
+                n_pick * b["routed"]["weighted"]
+                + (b["shared"]["down"] if "shared" in b else 0.0)
+            )
+            if not comb < ACT_BF16_MAX / margin:
+                raise ValueError(
+                    f"layer {layer}: combine bound {comb:.4g} reaches "
+                    f"{ACT_BF16_MAX:.4g} / {margin:g}"
+                )
+            if comb / ACT_BF16_MAX > worst[0]:
+                worst = (comb / ACT_BF16_MAX, layer, "combine", "sum")
+    return worst
+
+
+def _quar_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: the row quarantine zeroed non-finite rows of "
+        f"{len(bad)} requests on a {where} (spec-rowquar): "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+def _quar_defect_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: quarantine bits on no live row on a {where} (a "
+        f"kernel defect), {len(bad)} bits: "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
 class StepFlags:
     """A step's flag rows of one rank as the engine gathers them, `width`
     words a row: the union's counts rows (`union`), then one row a patching
     kind's own-token flag (`own`), then one row an indexer kind's DSA index
     guard (`guard`), then one row a per-lane kind's counters (`counters`),
-    then `digests` rows of the selection digests, then one row an MLA kind's
-    core overflow flag (`core`); any may be None or nought. `check` takes
-    every rank's rows in rank order and stops on a raised one of the union's,
-    own-token, guard or core rows; the counters and digests rows raise
-    nothing."""
+    then `digests` rows of the selection digests, then one row a quarantine
+    operand (`quar`), then one row an MLA kind's core overflow flag (`core`);
+    any may be None or nought. `check` takes every rank's rows in rank order
+    and stops on a raised one of the union's, own-token, guard, core or
+    quarantine rows; the counters and digests rows raise nothing."""
 
     def __init__(
         self,
@@ -1556,22 +1878,26 @@ class StepFlags:
         counters: CounterRows | None = None,
         digests: int = 0,
         core: CoreFlags | None = None,
+        quar: QuarFlags | None = None,
     ) -> None:
         self.union, self.own, self.guard = union, own, guard
-        self.counters, self.core = counters, core
+        self.counters, self.core, self.quar = counters, core, quar
         self.width = int(width)
         self.n_union = len(union.labels) if union is not None else 0
         self.n_own = len(own.names) if own is not None else 0
         self.n_guard = len(guard.names) if guard is not None else 0
         self.n_counter = len(counters.names) if counters is not None else 0
         self.n_digest = int(digests)
+        self.n_quar = len(quar.names) if quar is not None else 0
         self.n_core = len(core.names) if core is not None else 0
-        # (the core rows' first row: after the digests)
-        self.core_at = (
+        # (the quarantine rows' first row: after the digests; the core rows'
+        # after the quarantine rows)
+        self.quar_at = (
             self.n_union + self.n_own + self.n_guard + self.n_counter + self.n_digest
         )
+        self.core_at = self.quar_at + self.n_quar
         self.rows = self.core_at + self.n_core
-        for reader in (union, own, guard, core):
+        for reader in (union, own, guard, core, quar):
             if reader is not None:
                 self.ranks = reader.ranks
                 break
@@ -1610,8 +1936,8 @@ class StepFlags:
         return a.reshape(r, self.rows, a.shape[1])[:, g : g + self.n_counter]
 
     def _raised(self, a: np.ndarray) -> bool:
-        """Whether any of the union's, own-token, guard or core rows of `a`
-        (every rank's, [ranks, rows, words]) is raised."""
+        """Whether any of the union's, own-token, guard, core or quarantine
+        rows of `a` (every rank's, [ranks, rows, words]) is raised."""
         n = self.n_union + self.n_own
         u, o = a[:, : self.n_union], a[:, self.n_union : n]
         g = a[:, n : n + self.n_guard]
@@ -1620,11 +1946,23 @@ class StepFlags:
             or (self.own is not None and self.own.raised(o))
             or (self.guard is not None and self.guard.raised(g))
             or (self.core is not None and self.core.raised(a[:, self.core_at :]))
+            or (
+                self.quar is not None
+                and self.quar.raised(a[:, self.quar_at : self.core_at])
+            )
         )
+
+    def quar_rows(self, flags, ranks: int | None = None) -> np.ndarray:
+        """The quarantine rows, [ranks * quarantine rows, words]: every
+        rank's, or with `ranks` 1 one rank's alone."""
+        r = self.ranks if ranks is None else int(ranks)
+        a = np.asarray(flags)
+        a = a.reshape(r, self.rows, a.shape[-1])[:, self.quar_at : self.core_at]
+        return a.reshape(-1, a.shape[-1])
 
     def raised(self, flags) -> bool:
         """Whether `check` stops on the step's rows (every rank's): a union,
-        own-token, guard or core row raised."""
+        own-token, guard, core or quarantine row raised."""
         a = np.asarray(flags)
         return self._raised(a.reshape(self.ranks, self.rows, a.shape[-1]))
 
@@ -1642,9 +1980,14 @@ class StepFlags:
         self, flags, rank: int | None = None, order: Sequence[int] | None = None
     ) -> list[str]:
         """Every raised row of any reader (`UnionFlags.faults`,
-        `OwnFlags.faults`, `GuardFlags.faults`, `CoreFlags.faults`)."""
+        `OwnFlags.faults`, `GuardFlags.faults`, `CoreFlags.faults`,
+        `QuarFlags.faults`)."""
         bad_u, bad_o, bad_g, bad_c = self._faults(flags, rank, order)
-        return bad_g + bad_u + bad_c + bad_o
+        bad_q = []
+        if self.quar is not None:
+            q = self.quar_rows(flags, None if rank is None else 1)
+            bad_q = self.quar.faults(q, rank)
+        return bad_g + bad_u + bad_c + bad_o + bad_q
 
     def guard_hits(
         self, flags, rank: int | None = None, order: Sequence[int] | None = None
@@ -1665,15 +2008,25 @@ class StepFlags:
         return self.core.hits(c, rank)
 
     def check(
-        self, flags, where: str = "step", order: Sequence[int] | None = None
+        self,
+        flags,
+        where: str = "step",
+        order: Sequence[int] | None = None,
+        *,
+        live_rows: int | None = None,
+        req_ids: dict[int, str] | None = None,
+        entry=None,
     ) -> str | None:
         """Raises IndexGuardRaised (a guard row raised: the step's tables are
         short for a request), else UnionOverflow (the union's rows raised),
         else CoreFlagRaised (an MLA core's overflow flag raised), else
-        OwnFlagRaised (only own-token flags raised), the message naming every
-        raised row of all four (requests by batch index under the step's
-        share order `order`); otherwise the union's window summary when it
-        closes (UnionFlags.check)."""
+        OwnFlagRaised (an own-token flag raised), else RowQuarantineDefect (a
+        quarantine bit on no live row), else RowQuarantined (the quarantine
+        rows, or layer 0's entry mask `entry`, named requests), the message
+        naming every raised row of all of them (requests by batch index under
+        the step's share order `order`, and by id where `req_ids` holds it;
+        `live_rows` the step's live rows); otherwise the union's window
+        summary when it closes (UnionFlags.check)."""
         a = np.asarray(flags)
         if a.ndim != 2 or a.shape[0] != self.ranks * self.rows:
             raise ValueError(
@@ -1682,13 +2035,24 @@ class StepFlags:
             )
         a = a.reshape(self.ranks, self.rows, a.shape[1])
         u = a[:, : self.n_union]
-        if self._raised(a):
+        entry_raised = (
+            self.quar is not None and entry is not None and bool(np.any(entry))
+        )
+        if self._raised(a) or entry_raised:
             bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order)
+            named, defects = [], []
+            if self.quar is not None:
+                named, defects = self.quar.named(
+                    self.quar_rows(flags), live_rows, order, req_ids, entry
+                )
+            bad_q = QuarFlags.lines(named, order is not None)
             parts = (
                 ([_guard_message(bad_g, where)] if bad_g else [])
                 + ([_union_message(bad_u, where)] if bad_u else [])
                 + ([_core_message(bad_c, where)] if bad_c else [])
                 + ([_own_message(bad_o, where)] if bad_o else [])
+                + ([_quar_defect_message(defects, where)] if defects else [])
+                + ([_quar_message(bad_q, where)] if bad_q else [])
             )
             kind = (
                 IndexGuardRaised
@@ -1698,6 +2062,10 @@ class StepFlags:
                 else CoreFlagRaised
                 if bad_c
                 else OwnFlagRaised
+                if bad_o or not (defects or bad_q)
+                else RowQuarantineDefect
+                if defects
+                else RowQuarantined
             )
             raise kind(" | ".join(parts))
         if self.union is None:
