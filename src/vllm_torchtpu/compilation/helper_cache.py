@@ -46,6 +46,7 @@ import torch
 import torch.fx as fx
 import vllm.envs as vllm_envs
 
+from vllm_torchtpu.compilation.fast_compiled_call import HELPER_BACKEND_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.utils import HELPER_COMPILE_CACHE_KEY
 
@@ -154,6 +155,7 @@ def backend(name: str) -> Callable[[fx.GraphModule, list[Any]], Any]:
         return adaptor.compile_keyed(graph, example_inputs, key)
 
     compile_helper.__name__ = f"tpu_helper_{name}"
+    setattr(compile_helper, HELPER_BACKEND_ATTR, True)
     return compile_helper
 
 
