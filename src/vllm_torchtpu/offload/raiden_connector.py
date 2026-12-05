@@ -143,6 +143,7 @@ if TYPE_CHECKING:
         SchedulerOffloadConfig,
     )
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -284,6 +285,9 @@ class _LazyOffload:
     stats: Counter = field(default_factory=Counter)
     logged_stats: Counter = field(default_factory=Counter)
     last_log: float = 0.0
+    # Candidate blocks the scan has seen over all steps; read by the
+    # TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S counters.
+    scanned: int = 0
 
 
 @dataclass
@@ -350,6 +354,141 @@ class _FlushTiming:
         self.start = now
 
 
+# First lookups remembered per request id, oldest dropped past this count.
+_TIER_COUNTERS_MAX_SEEN = 65536
+
+
+@dataclass
+class _TierCounters:
+    """Per-interval host-tier counters, kept only when
+    TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S > 0 and logged as one INFO line per
+    interval. Log-only: nothing here changes what is stored, loaded or
+    scheduled.
+
+    Store jobs count from creation (eager per-request stores and lazy scan
+    stores alike): a created job is launched once every rank has fenced, or
+    cancelled before that, or drained when its blocks are reused in flight;
+    completed / failed count its finished poll. Host evictions are the store's
+    LRU sweeps (`RaidenOffloadingManager._on_eviction`): `keys` counts blocks
+    that stopped being whole, `sub_blocks` every sub-hash dropped. A lookup is
+    one `get_num_new_matched_tokens` call; the first per request also adds its
+    HBM-computed and tier-matched tokens and its delay since arrival.
+    """
+
+    interval_s: float
+    start: float
+    counts: Counter = field(default_factory=Counter)
+    first_delay_s: float = 0.0
+    scan_s: float = 0.0
+    scan_max_s: float = 0.0
+    seen: dict = field(default_factory=dict)
+    evicted_keys_base: int = 0
+    evicted_sub_base: int = 0
+    lazy_scanned_base: int = 0
+    lazy_refreshed_base: int = 0
+    # Host cost of the emits so far (perf_counter seconds), for the tests.
+    emit_s: float = 0.0
+    emits: int = 0
+
+    @classmethod
+    def from_env(cls) -> _TierCounters | None:
+        interval_s = tpu_envs.TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S
+        if interval_s <= 0:
+            return None
+        return cls(interval_s=interval_s, start=time.perf_counter())
+
+    def note_lookup(self, request: Any, num_computed_tokens: int, matched: Any) -> None:
+        counts = self.counts
+        counts["lookup_calls"] += 1
+        if matched is None:
+            counts["lookup_deferred"] += 1
+            return
+        req_id = request.request_id
+        if req_id in self.seen:
+            return
+        self.seen[req_id] = None
+        if len(self.seen) > _TIER_COUNTERS_MAX_SEEN:
+            self.seen.pop(next(iter(self.seen)))
+        counts["lookup_first"] += 1
+        counts["hbm_hit_tokens"] += int(num_computed_tokens)
+        counts["tier_hit_tokens"] += int(matched)
+        arrival = getattr(request, "arrival_time", None)
+        if arrival is not None:
+            self.first_delay_s += max(0.0, time.time() - arrival)
+
+    def note_scan(self, seconds: float) -> None:
+        self.counts["scan_steps"] += 1
+        self.scan_s += seconds
+        self.scan_max_s = max(self.scan_max_s, seconds)
+
+    def note_finished(self, finished_jobs: Iterable[FinishedJob]) -> None:
+        counts = self.counts
+        for job in finished_jobs:
+            op = "store" if job.op == AdmissionOp.STORE else "load"
+            counts[f"{op}_{'completed' if job.success else 'failed'}"] += 1
+
+    def maybe_emit(
+        self, manager: RaidenOffloadingManager, lazy: _LazyOffload | None
+    ) -> None:
+        now = time.perf_counter()
+        if now - self.start >= self.interval_s:
+            self.emit(now, manager, lazy)
+
+    def emit(
+        self,
+        now: float,
+        manager: RaidenOffloadingManager,
+        lazy: _LazyOffload | None,
+    ) -> None:
+        t0 = time.perf_counter()
+        counts = self.counts
+        evicted_keys = getattr(manager, "host_evicted_keys", 0)
+        evicted_sub = getattr(manager, "host_evicted_sub_hashes", 0)
+        scanned = lazy.scanned if lazy is not None else 0
+        refreshed = lazy.stats["refreshed"] if lazy is not None else 0
+        logger.info(
+            "TPURaidenOffloadingConnector: tier counters | wall=%.3fs | "
+            "store jobs=%d blocks=%d launched=%d completed=%d failed=%d "
+            "cancelled=%d drained=%d | load jobs=%d blocks=%d completed=%d "
+            "failed=%d | host_evict keys=%d sub_blocks=%d | lookup calls=%d "
+            "deferred=%d first=%d hbm_hit_tokens=%d tier_hit_tokens=%d "
+            "first_delay_sum=%.1fms | scan steps=%d blocks=%d sum=%.3fms "
+            "max=%.3fms refreshed=%d",
+            now - self.start,
+            counts["store_jobs"],
+            counts["store_blocks"],
+            counts["store_launched"],
+            counts["store_completed"],
+            counts["store_failed"],
+            counts["store_cancelled"],
+            counts["store_drained"],
+            counts["load_jobs"],
+            counts["load_blocks"],
+            counts["load_completed"],
+            counts["load_failed"],
+            evicted_keys - self.evicted_keys_base,
+            evicted_sub - self.evicted_sub_base,
+            counts["lookup_calls"],
+            counts["lookup_deferred"],
+            counts["lookup_first"],
+            counts["hbm_hit_tokens"],
+            counts["tier_hit_tokens"],
+            self.first_delay_s * 1e3,
+            counts["scan_steps"],
+            scanned - self.lazy_scanned_base,
+            self.scan_s * 1e3,
+            self.scan_max_s * 1e3,
+            refreshed - self.lazy_refreshed_base,
+        )
+        counts.clear()
+        self.first_delay_s = self.scan_s = self.scan_max_s = 0.0
+        self.evicted_keys_base, self.evicted_sub_base = evicted_keys, evicted_sub
+        self.lazy_scanned_base, self.lazy_refreshed_base = scanned, refreshed
+        self.start = now
+        self.emit_s += time.perf_counter() - t0
+        self.emits += 1
+
+
 # TODO(vllm-project/vllm#52735): Remove TPU_OFFLOAD_KEEP_EAGLE_TAIL and
 # keep_unannotated_eagle_tail once the pinned vLLM includes
 # vllm-project/vllm#52771.
@@ -407,6 +546,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _scheduler: Any = None
     # Flush counters; None unless TPU_ENGINE_STEP_TIMING_LOG_INTERVAL > 0.
     _flush_timing: _FlushTiming | None = None
+    # Host-tier counters; None unless TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S > 0.
+    _tier_counters: _TierCounters | None = None
 
     def __init__(
         self,
@@ -443,6 +584,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
             self._enable_refresh_resident()
         self._flush_timing = _FlushTiming.from_env()
+        self._tier_counters = _TierCounters.from_env()
 
     def _enable_refresh_resident(self) -> None:
         """Refresh the tier's copy of a block HBM is about to evict.
@@ -680,6 +822,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             block_ids.append(block.block_id)
             if is_partial:
                 partial_keys.add(key)
+        lazy.scanned += len(keys)
         if not keys:
             lazy.refreshed = {}
             return set()
@@ -880,7 +1023,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finished_jobs = self._raiden_manager.poll_finished_jobs()
         if not finished_jobs:
             return 0
+        if self._tier_counters is not None:
+            self._tier_counters.note_finished(finished_jobs)
         return self._complete_jobs_directly(scheduler, finished_jobs)
+
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if self._tier_counters is not None:
+            self._tier_counters.note_lookup(request, num_computed_tokens, result[0])
+        return result
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -889,6 +1042,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(meta, OffloadingConnectorMetadata)
 
         manager = self._raiden_manager
+        tier = self._tier_counters
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
@@ -905,6 +1059,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
+            if tier is not None:
+                tier.counts["store_jobs"] += 1
+                tier.counts["store_blocks"] += len(device_block_ids)
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
@@ -925,6 +1082,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 new_fence_ids.discard(job_id)
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["cancelled"] += 1
+                if tier is not None:
+                    tier.counts["store_cancelled"] += 1
                 logger.debug(
                     "TPURaidenOffloadingConnector: cancelled fence-pending "
                     "store job %d (source blocks reused)",
@@ -934,6 +1093,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 launched_flush_ids.add(job_id)
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["drained"] += 1
+        if tier is not None:
+            tier.counts["store_drained"] += len(launched_flush_ids)
         timing = self._flush_timing
         drain_wait_s: float | None = None
         if timing is not None and launched_flush_ids:
@@ -964,6 +1125,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 job.req_id,
                 pinned=src_spec.pinned,
             )
+            if tier is not None:
+                tier.counts["load_jobs"] += 1
+                tier.counts["load_blocks"] += len(device_block_ids)
         if timing is not None:
             # finished_store_ids holds only the stores cancelled above so far.
             timing.note(
@@ -973,6 +1137,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
 
         finished_jobs = list(drained) + manager.poll_finished_jobs()
+        if tier is not None:
+            tier.note_finished(finished_jobs)
 
         if self._scheduler is not None:
             # Complete on the scheduler; only failed loads ride the echo.
@@ -999,8 +1165,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if lazy is not None:
             # After the flush above: every block this step allocated has left
             # the free queue, so the scan sees only blocks still free.
-            new_fence_ids.update(self._schedule_lazy_stores())
+            if tier is not None:
+                t_scan = time.perf_counter()
+                lazy_ids = self._schedule_lazy_stores()
+                tier.note_scan(time.perf_counter() - t_scan)
+                tier.counts["store_jobs"] += len(lazy_ids)
+                tier.counts["store_blocks"] += len(lazy_ids)
+            else:
+                lazy_ids = self._schedule_lazy_stores()
+            new_fence_ids.update(lazy_ids)
             self._maybe_log_lazy_stats()
+        if tier is not None:
+            tier.maybe_emit(manager, lazy)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -1029,6 +1205,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     self._raiden_manager.submit_store_job(
                         job_id, parked.keys, parked.device_block_ids
                     )
+                    if self._tier_counters is not None:
+                        self._tier_counters.counts["store_launched"] += 1
         if (
             self._lazy is not None
             and isinstance(meta, OffloadingWorkerMetadata)

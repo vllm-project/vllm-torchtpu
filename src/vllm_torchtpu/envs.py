@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
+    TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -2083,6 +2084,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # results, aggregated; nothing per step (core/engine_step_timing.py).
     "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL": env_float(
         "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL", 0.0
+    ),
+    # Seconds; 0 (default) disables. The Raiden offloading scheduler logs, once
+    # per interval, aggregate host-tier counters: store jobs created / launched /
+    # completed / failed / cancelled / drained, loads, host LRU evictions,
+    # lookups (HBM-computed and tier-matched tokens, delay since arrival) and
+    # the lazy scan's time. Log-only and host-side, so it is listed in
+    # _TPU_COMPILE_ENV_IGNORED (compilation/tpu_compiler.py).
+    "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S": env_float(
+        "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S", 0.0
     ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
