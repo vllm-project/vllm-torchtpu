@@ -221,6 +221,7 @@ if TYPE_CHECKING:
     VLLM_TPU_VPS_INGRAPH_RNG: bool = False
     VLLM_TPU_VPS_TOPK_CUTOFF: bool = False
     VLLM_TPU_VPS_TOPK_KEYS: bool = False
+    VLLM_TPU_HXS_VERIFY_FUSE: str = "0"
     VLLM_TPU_VPS_STATS_EVERY: int = 1000
     VLLM_TPU_VFY_WARM_ALIAS: bool = False
     VLLM_TPU_L4_SAMP_FB_ORDER: bool = False
@@ -1421,6 +1422,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use tie-free int32 key top-k in VPS local candidate preselection for bf16
     # logits (exact match to stable descending sort).
     "VLLM_TPU_VPS_TOPK_KEYS": env_bool("VLLM_TPU_VPS_TOPK_KEYS", default=False),
+    # "1": the VPS fallback verify's glue gathers run packed (one candidate-row
+    # gather, one parameter gather per index vector, int32 flag math and
+    # accept-length sums); bitwise identical. Also in the megakernel registry
+    # (HXSMALL armed line).
+    "VLLM_TPU_HXS_VERIFY_FUSE": env_with_choices(
+        "VLLM_TPU_HXS_VERIFY_FUSE", "0", ["0", "1"]
+    ),
     # Log VPS_FALLBACK stats every N fallback chunks (0 disables). Host-only.
     "VLLM_TPU_VPS_STATS_EVERY": env_nonnegative_int("VLLM_TPU_VPS_STATS_EVERY", 1000),
     # Warm VFY-ONE seed programs with serving's draft_lengths tensor aliasing.
