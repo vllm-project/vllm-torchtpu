@@ -24,6 +24,7 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group
 from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 
 from .collective_ops import FusedPrefillCollectives
@@ -136,13 +137,14 @@ class KimiMoE(LatentMoE):
                 latent, weights, ids, num_experts=self.gate.output_size
             )
             output = method.apply_with_routing(routed, latent, weights, ids)
+            output = group.reduce_scatter(output, dim=0)
         else:
-            output = routed.quant_method.apply_monolithic(routed, latent, router_logits)
-        output = (
-            group.reduce_scatter(output, dim=0)
-            if sequence_parallel
-            else group.all_reduce(output)
-        )
+            output = cast(
+                torch.Tensor,
+                routed.quant_method.apply_monolithic(routed, latent, router_logits),
+            )
+            if not fused_moe_ep_supported(routed.quant_method):
+                output = group.all_reduce(output)
         if self.routed_expert_norm is not None:
             output = self.routed_expert_norm(output)
         if self.routed_expert_up_proj is not None:

@@ -242,8 +242,23 @@ def _routed_gating(mesh, seed, *, tokens, e_total, topk, expert_rows):
     )
 
 
+def _reference_act(gate, up, act_fn):
+    """Independent FFN activation for the dense reference."""
+    if act_fn == "silu":
+        return jax.nn.silu(gate) * up
+    if act_fn.startswith("situ:"):
+        _, beta_str, linear_beta_str = act_fn.split(":")
+        beta = float(beta_str)
+        gate_act = beta * jnp.tanh(gate / beta) * jax.nn.sigmoid(gate)
+        if linear_beta_str == "none":
+            return gate_act * up
+        linear_beta = float(linear_beta_str)
+        return gate_act * (linear_beta * jnp.tanh(up / linear_beta))
+    raise ValueError(f"Unsupported reference activation: {act_fn!r}")
+
+
 def _dense_reference(
-    mesh, x, w1, w2, w1_scale, w2_scale, gating, *, topk, hash_ids=None
+    mesh, x, w1, w2, w1_scale, w2_scale, gating, *, topk, hash_ids=None, act_fn="silu"
 ):
     """The plain MoE: softmax, top-k, dense per-expert FFN, weighted sum.
 
@@ -294,7 +309,7 @@ def _dense_reference(
                 jnp.where(topk_idx == first + e, topk_weights, 0.0), axis=-1
             )[:, None]
             acc1 = x32 @ w1e
-            row = (jax.nn.silu(acc1[:, :inter]) * acc1[:, inter:]) @ w2e
+            row = _reference_act(acc1[:, :inter], acc1[:, inter:], act_fn) @ w2e
             return acc + weight * row
 
         mine = lax.fori_loop(0, g_local, expert, jnp.zeros_like(x32))
@@ -1515,13 +1530,18 @@ def test_any_mesh_axis_name_works():
     )
 
 
-def test_fp4_block512_tracks_dense_reference_and_routing_plan():
+@pytest.mark.parametrize("act_fn", ["silu", "situ:4.0:25.0", "situ:4.0:none"])
+def test_fp4_block512_tracks_dense_reference_and_routing_plan(act_fn):
     """FP4 block scales and FP8 transport, including a single-block W2."""
     mesh = _mesh()
     weights, scales, decoded = _make_fp4_weights(
         mesh, 42, hidden=1024, inter=512, e_total=32, rhs_qb=512
     )
     x, gating = _make_inputs(mesh, 43, tokens=256, hidden=1024, e_total=32)
+    if act_fn.startswith("situ:"):
+        # Widen gate/up pre-activations past beta=4.0 and linear_beta=25.0 so
+        # SiTU diverges strongly from plain SiLU and exercises tanh clamping.
+        x = (x.astype(jnp.float32) * 40.0).astype(jnp.bfloat16)
     common = dict(
         topk=4,
         renormalize=True,
@@ -1529,18 +1549,24 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
         capacity=CAPACITY,
         weight_format=WeightFormat.FP4,
         rhs_qb=512,
+        act_fn=act_fn,
     )
     out = fused_ep_moe_v2(x, *weights, *scales, gating, sharded_plan=True, **common)
     replicated = fused_ep_moe_v2(
         x, *weights, *scales, gating, sharded_plan=False, **common
     )
     np.testing.assert_array_equal(np.asarray(out), np.asarray(replicated))
-    ref = _dense_reference(mesh, x, *decoded, None, None, gating, topk=4)
+    ref = _dense_reference(mesh, x, *decoded, None, None, gating, topk=4, act_fn=act_fn)
     error = _relative_l2(out, ref)
     worst = _worst_token_relative_l2(out, ref)
-    print(f"FP4 block512 relative_l2={error} worst_token={worst}")
+    print(f"FP4 block512 ({act_fn}) relative_l2={error} worst_token={worst}")
     assert error < FP8_RELATIVE_BOUND
     assert worst < FP8_TOKEN_BOUND
+    if act_fn.startswith("situ:"):
+        silu_ref = _dense_reference(
+            mesh, x, *decoded, None, None, gating, topk=4, act_fn="silu"
+        )
+        assert _relative_l2(out, silu_ref) > FP8_RELATIVE_BOUND
     wrong = _dense_reference(
         mesh,
         x,
@@ -1550,6 +1576,7 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
         None,
         gating,
         topk=4,
+        act_fn=act_fn,
     )
     assert _relative_l2(out, wrong) > ROTATED_CONTROL_FACTOR * error
 

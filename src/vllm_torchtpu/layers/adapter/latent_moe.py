@@ -27,6 +27,10 @@ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
+from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+    fused_moe_ep_supported,
+    register_score_bias_buffer,
+)
 from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import make_latent_projection
 from vllm_torchtpu.layers.adapter.moe_hierarchical import (
     hierarchical_moe_parallel_config,
@@ -251,6 +255,16 @@ class LatentMoE(nn.Module):
         with torch.no_grad():
             for param, value in updates:
                 param.copy_(value)
+        if self.use_score_correction_bias:
+            # Model-level process_weights_after_loading runs after child hooks,
+            # so an armed fused EP layer staged the pre-init bias before it was
+            # populated. Re-stage it now that the dummy router bias is ready.
+            experts = getattr(self, "experts", None)
+            routed = getattr(experts, "routed_experts", None)
+            if routed is not None and fused_moe_ep_supported(
+                getattr(routed, "quant_method", None)
+            ):
+                register_score_bias_buffer(routed)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
