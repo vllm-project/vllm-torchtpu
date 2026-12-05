@@ -76,6 +76,8 @@ def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
+    from vllm_torchtpu.models.qwen3_5.settings import ARCHITECTURES as QWEN3_5_ARCHS
     from vllm_torchtpu.models.qwen4_exp.config import (
         QWEN4_MOE_ARCHITECTURES,
         TPUQwen4ExpConfig,
@@ -104,6 +106,9 @@ def register_models() -> None:
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
+    # Qwen3.5 serving defaults and settings; see models/qwen3_5/hooks.py.
+    for arch in QWEN3_5_ARCHS:
+        MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),

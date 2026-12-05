@@ -26,16 +26,35 @@ that needs it:
 
 - `kernels/`: Qwen3.5-only kernels and model-owned copies of reference kernels
   (each copy records its source path and commit hash in its header).
-- `settings.py`: settings that apply only to Qwen3.5.
-- `hooks.py`: this model's implementation of the shared-core hooks.
+- `settings.py`: settings that apply only to Qwen3.5. They are read from
+  `--additional-config '{"qwen3_5": {...}}'` for
+  `Qwen3_5MoeForConditionalGeneration`, whose config hook parses them at
+  engine start, so unknown keys and wrongly typed values fail there; other
+  models do not read the section. A setting is added by the change that
+  implements it (see [Settings](#settings)).
+- `hooks.py`: this model's implementation of the shared-core hooks. Its config
+  hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
+  Qwen3.5 checks, validates the settings, and fills TPU serving defaults the user
+  left unset where they were measured (see its docstring).
 - `validation/`: serving configs, golden outputs, and accuracy and performance
-  baselines for this model's production configs.
+  baselines for this model's production configs. The first entries are the
+  1P1D accuracy gates and the serving configs of the two prefill/decode
+  disaggregated decode layouts whose legs they run (see
+  `validation/README.md`). The other InferenceX AgentX submission points are
+  in `scripts/vllm/benchmark/inferencex/qwen3.5/agentx/`.
 - `experimental/`: hill-climbing kernels and features that are not yet part of
   the production configs.
 
 The compile cache key covers the paths in `_RUNTIME_CACHE_KEY_PATHS` plus
 every `kernels/` and `ops/` directory under `vllm_torchtpu/models/`, so keep
 custom-op bridges and kernel copies in those directories.
+
+## Settings
+
+| Setting | Type | Default | What it does |
+| --- | --- | --- | --- |
+
+No setting exists yet. Each change that adds one adds its row here.
 
 ## Production Configs
 
