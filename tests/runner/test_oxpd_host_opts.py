@@ -381,15 +381,22 @@ def test_l6_fence_skip_off_and_on(monkeypatch):
     assert l6_fskip.skip() is False
     assert l6_fskip.S.n == 0
 
-    # Enabled ON (an L6 lever, read per step): skips iff S.n == 0.
+    # Enabled ON (an L6 lever, read per step): skips iff the chunk was carried
+    # and S.n == 0; both counters reset at every record site.
     monkeypatch.setenv("VLLM_TPU_L6_FENCE_SKIP", "1")
     l6_ab._resolve()
     l6_ab.begin_step()
     l6_fskip.S.n = 0
+    assert l6_fskip.skip() is False  # not carried
+    l6_fskip.S.carried = True
+    l6_fskip.S.n = 0
     assert l6_fskip.skip() is True
+    assert l6_fskip.S.carried is False
+    l6_fskip.S.carried = True
     l6_fskip.S.n = 1
     assert l6_fskip.skip() is False
     assert l6_fskip.S.n == 0
+    assert l6_fskip.S.carried is False
 
     # Runner _record_input_staging_fence integration.
     recorded = []
@@ -407,6 +414,7 @@ def test_l6_fence_skip_off_and_on(monkeypatch):
         _input_staging_fence=None,
     )
     l6_fskip.S.n = 0
+    l6_fskip.S.carried = True
     TPUModelRunner._record_input_staging_fence(runner)
     assert recorded == []
     assert runner._input_staging_fence is None
@@ -415,11 +423,16 @@ def test_l6_fence_skip_off_and_on(monkeypatch):
     cb = Mock()
     runner._unfenced_h2d_sources.append((torch.zeros(1), cb))
     l6_fskip.S.n = 0
+    l6_fskip.S.carried = True
     TPUModelRunner._record_input_staging_fence(runner)
     assert len(recorded) == 1
     assert runner._input_staging_fence is recorded[0]
     assert runner._unfenced_h2d_sources == []
     assert len(runner._fenced_h2d_sources) == 1
-    assert l6_ab._state["counts"] == {"fskip.skip": 2, "fskip.rec_up": 2}
+    assert l6_ab._state["counts"] == {
+        "fskip.skip": 2,
+        "fskip.rec_up": 2,
+        "fskip.rec_nocarry": 1,
+    }
     monkeypatch.delenv("VLLM_TPU_L6_FENCE_SKIP")
     l6_ab._resolve()
