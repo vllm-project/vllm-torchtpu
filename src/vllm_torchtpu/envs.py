@@ -1292,8 +1292,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TORCH_TPU_TIER2_COMPILATION_CACHE": lambda: os.getenv(
         "TORCH_TPU_TIER2_COMPILATION_CACHE", ""
     ),
-    # Directory for the on-disk TorchTPU compilation cache; read raw because
-    # env_override.py copies it verbatim into the TORCH_TPU_INTERNAL_* vars.
+    # Directory for the on-disk TorchTPU compilation cache; passed directly to
+    # TorchTPU as a raw path string.
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": lambda: os.getenv(
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", ""
     ),

@@ -59,10 +59,7 @@ PACKAGE_WRITTEN_ENV_VARS = frozenset(
         "TORCH_TPU_DP_MASTER_PORT",
         "TORCH_TPU_DP_SIZE",
         "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
-        "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
-        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-        "TORCH_TPU_TIER2_COMPILATION_CACHE",
         "TORCH_TPU_TOPOLOGY",
         "TORCH_TPU_XPROF_SESSION_ID",
         "TPU_NUM_HOSTS",
@@ -77,6 +74,15 @@ PACKAGE_WRITTEN_ENV_VARS = frozenset(
         "WORLD_SIZE",
     }
 )
+
+# Deprecated env var names that torch_tpu / this package no longer read,
+# mapped to their public replacements so stale deployments still get warned.
+RENAMED_ENV_VARS: dict[str, str] = {
+    "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "TORCH_TPU_TIER2_COMPILATION_CACHE",
+    "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": (
+        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -140,6 +146,9 @@ def find_unread_env_vars(
     unread = []
     for name in sorted(set(set_names) - known):
         if name.startswith(external_prefixes):
+            continue
+        if name in RENAMED_ENV_VARS:
+            unread.append(UnreadEnvVar(name, RENAMED_ENV_VARS[name]))
             continue
         if name.startswith("VLLM_"):
             unread.append(UnreadEnvVar(name, _closest(name, known_vllm)))

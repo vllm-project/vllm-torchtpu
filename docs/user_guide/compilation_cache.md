@@ -16,7 +16,7 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
 
 2. **`TORCH_TPU_TIER2_COMPILATION_CACHE`** (Host Shared-Memory PJRT Cache):
     - **Purpose**: Shares serialized PJRT executables across ranks on the same host under `/dev/shm/torch_tpu_cache/<name>`.
-    - **Default Behavior**: Enabled automatically (`"default"`) when `world_size > 1`, or set to `"tpu_tier2_cache"` when `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT` is configured. Disabled by default on single-rank (`world_size == 1`) runs without Tier-3. Setting `"disabled"` turns off **both** Tier-2 and Tier-3.
+    - **Default Behavior**: Enabled automatically (`"default"`) when `world_size > 1` or when `TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT` is configured. Disabled by default on single-rank (`world_size == 1`) runs without Tier-3. Any non-empty name selects that `/dev/shm` cache directory; setting `"disabled"` turns off **both** Tier-2 and Tier-3.
 
 3. **`TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT`** (Persistent On-Disk PJRT Binaries):
     - **Purpose**: Controls the persistent root directory for native C++ PJRT compiled binary executables (`.bin` files) across restarts (requires Tier-2 to remain enabled).
