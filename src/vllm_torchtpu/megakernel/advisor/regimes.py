@@ -38,6 +38,7 @@ from .constants import (
     SATURATION_BATCH_CAP,
     TP_CANDIDATE_DEGREES,
     TURBOQUANT_DEFAULT_PAGE_SIZE,
+    ExecutionMode,
     canonical_kv_dtype,
 )
 from .models import (
@@ -50,7 +51,10 @@ from .models import (
     indexer_record_bytes,
     resolve_model_profile,
 )
-from .roofline import kv_bytes_per_token
+from .roofline import (
+    kv_bytes_per_token,
+    owner_record_bytes,
+)
 from .specs import (
     AdvisorReport,
     AdvisorSweepReport,
@@ -78,6 +82,7 @@ from .vmem import (
     effective_tp,
     is_slice_topology_supported,
     max_ici_slice_cores,
+    synthesize_homogeneous_owners,
 )
 
 if TYPE_CHECKING:
@@ -106,10 +111,21 @@ class ParallelismSearchOptions:
     phase: Phase = DEFAULT_PHASE
     tp: int | None = None
     base_workload: WorkloadSpec | None = None
+    execution: ExecutionMode | None = None
     kv_page_size: int | None = None
 
     def _validate_override_fields(self) -> None:
-        """Validate KV page size."""
+        """Validate execution mode and KV page size."""
+        allowed_execution_modes = get_args(ExecutionMode)
+        if self.execution is not None and (
+            type(self.execution) is not str
+            or self.execution not in allowed_execution_modes
+        ):
+            msg = (
+                "ParallelismSearchOptions.execution must be one of "
+                f"{list(allowed_execution_modes)}, got {self.execution!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
         if self.kv_page_size is not None and (
             type(self.kv_page_size) is not int or self.kv_page_size < 1
         ):
@@ -331,6 +347,7 @@ def _build_parallelism_recommendation(
         auto_selected=auto_selected,
         source=source,
         layer_groups=layout.layer_groups,
+        execution=layout.effective_execution,
         spec_tokens=layout.spec_tokens,
     )
 
@@ -470,6 +487,9 @@ def recommend_parallelism(
                     if search.kv_page_size is None
                     else search.kv_page_size
                 ),
+                execution=(
+                    base.execution if search.execution is None else search.execution
+                ),
             )
             evaluated = _evaluate_parallelism_candidate(profile, chip_spec, workload)
             if evaluated is None:
@@ -506,8 +526,12 @@ def _layout_recommendation(
         ),
     )
     base_report = advise(profile, eval_workload, chip_spec)
-    return _build_parallelism_recommendation(
+    effective_layout = replace(
         layout,
+        execution=eval_workload.effective_execution,
+    )
+    return _build_parallelism_recommendation(
+        effective_layout,
         base_report,
         _slice_topology(chip_spec, layout, effective_pcp(eval_workload)),
         auto_selected=False,
@@ -597,10 +621,54 @@ def _select_layouts(
             options=replace(
                 requested,
                 base_workload=replace(base, batch_explicit=False),
+                execution=(
+                    requested.execution
+                    if requested.execution is not None
+                    else base.execution
+                ),
                 kv_page_size=base.kv_page_size,
             ),
         )
     )
+
+
+def _sparse_wire_payload_bytes(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    isl: int,
+    kv_dtype: str,
+    kv_bytes: float,
+) -> tuple[bool, float]:
+    """Compute `(replaces_dense_kv, sparse_kv_wire_bytes)` for `SparseAttnSpec`."""
+    sparse_attn = profile.sparse_attn
+    if sparse_attn is None:
+        return False, 0.0
+    kv_owners, index_owners = synthesize_homogeneous_owners(
+        sparse_attn, profile, profile.num_attention_layers
+    )
+    kv_cache_config = (kv_dtype, kv_bytes, 1, profile.num_kv_heads, False)
+    index_cache_config = (kv_dtype, kv_bytes, 1, profile.num_kv_heads, True)
+    sparse_kv = 0.0
+    for owner in kv_owners:
+        record_tokens = max(1.0, owner.record_tokens)
+        record_bytes = owner_record_bytes(owner, profile, workload, kv_cache_config)
+        sparse_kv += (isl / record_tokens) * record_bytes
+    for owner in index_owners:
+        record_tokens = max(1.0, owner.record_tokens)
+        record_bytes = owner_record_bytes(owner, profile, workload, index_cache_config)
+        sparse_kv += (isl / record_tokens) * record_bytes
+    window_layer_count = (
+        len(sparse_attn.window_layers)
+        if sparse_attn.window_layers
+        else (profile.num_attention_layers if sparse_attn.has_separate_window else 0)
+    )
+    sparse_kv += (
+        window_layer_count
+        * min(isl, sparse_attn.window_tokens)
+        * sparse_attn.window_bytes_per_token
+    )
+    sparse_kv += float(sparse_attn.kv_owner_ring_bytes_per_req)
+    return bool(kv_owners or sparse_attn.has_separate_window), sparse_kv
 
 
 def _disagg_wire_payload_bytes(
@@ -624,6 +692,13 @@ def _disagg_wire_payload_bytes(
             * isl
             * indexer_record_bytes(profile.index_head_dim)
         )
+    replaces_dense, sparse_kv_wire = _sparse_wire_payload_bytes(
+        profile, workload, isl, kv_dtype, kv_bytes
+    )
+    if replaces_dense:
+        kv_wire = sparse_kv_wire
+    else:
+        kv_wire += sparse_kv_wire
     z_dim = profile.linear_value_heads * profile.linear_value_dim
     qkv_linear = 2 * profile.linear_key_heads * profile.linear_key_dim + z_dim
     state_wire = (
@@ -871,7 +946,12 @@ def _evaluate_sweep_workloads(
             if scope_est.scope == advisor_report.recommended_scope
         )
         workload_dict = asdict(
-            replace(workload, context=advisor_report.effective_context, tiles=None)
+            replace(
+                workload,
+                context=advisor_report.effective_context,
+                tiles=None,
+                execution=workload.effective_execution,
+            )
         )
         workload_dict["layer_groups"] = list(workload.layer_groups)
         entries.append(

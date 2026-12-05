@@ -34,10 +34,13 @@ from typing import NoReturn, TypedDict, Unpack, cast, get_args
 from vllm_torchtpu.megakernel.core import errors
 
 from .constants import (
+    BF16_BYTES,
     BITS_FP8,
     CANONICAL_WEIGHT_BLOCK_K,
+    CED_HALF_DEPTH_MODEL_TYPES,
     DTYPE_BYTES,
     FP8_DTYPES,
+    FP32_BYTES,
     FP32_RECURRENT_STATE_MODEL_TYPES,
     INDEXER_SCALE_BLOCK_SIZE,
     KDA_MODEL_TYPES,
@@ -57,11 +60,16 @@ from .constants import (
     VALID_LAYER_TOKENS,
     WORD_ALIGN_BYTES,
     DcpSpan,
+    ExecutionMode,
     HyperConnectionKind,
+    SparseAttnKind,
+    SparseCacheReplication,
     canonical_kv_dtype,
 )
 from .specs import (
     HyperConnectionSpec,
+    SparseAttnSpec,
+    SparseCacheOwner,
     _checked_int,
     as_mapping,
     as_scalar_number,
@@ -109,11 +117,55 @@ SUPPORTED_QUANT_SCHEMES: frozenset[tuple[str, str | None]] = frozenset(
 PRESET_HYPER_CONNECTION_KEYS: frozenset[str] = frozenset(
     {"kind", "num_streams", "lowrank_dim", "sinkhorn_iters", "has_final_mixer"}
 )
+PRESET_SPARSE_ATTN_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "window_tokens",
+        "window_bytes_per_token",
+        "window_layers",
+        "select_tokens",
+        "index_heads",
+        "index_kv_heads",
+        "index_dim",
+        "index_compress_ratio",
+        "kv_owners",
+        "index_owners",
+        "shared_kv_mqa",
+        "kv_owner_ring_bytes_per_req",
+    }
+)
+PRESET_SPARSE_OWNER_KEYS: frozenset[str] = frozenset(
+    {
+        "layer",
+        "record_tokens",
+        "record_elems",
+        "elem_bytes",
+        "record_overhead_bytes",
+        "replication",
+        "users",
+        "max_scan_records",
+    }
+)
+HF_SPARSE_ATTENTION_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "sparse_attention_freq",
+        "sparse_block_size",
+        "sparse_disable_index_value",
+        "sparse_index_dim",
+        "sparse_init_block",
+        "sparse_local_block",
+        "sparse_num_index_heads",
+        "sparse_score_type",
+        "sparse_topk_blocks",
+        "use_sparse_attention",
+    }
+)
 QUANT_SUB_8BIT_WEIGHT_DTYPES: frozenset[str] = FP8_DTYPES | frozenset(
     {"nvfp4", "mxfp4", "fp4"}
 )
 DTYPE_BASIS_PHRASES: Mapping[str, str] = {"config": "dtypes from the cited config"}
 PRESET_DTYPE_BASES: frozenset[str] = frozenset(DTYPE_BASIS_PHRASES)
+VALID_EXECUTION_MODES: frozenset[str] = frozenset(get_args(ExecutionMode))
 PRESET_REQUIRED_INT_KEYS: tuple[str, ...] = (
     "num_layers",
     "hidden_size",
@@ -146,6 +198,7 @@ PRESET_OPTIONAL_INT_DEFAULTS: Mapping[str, int] = {
     "weight_block_k": 0,
     "o_lora_rank": 0,
     "o_groups": 1,
+    "ced_boundary": 0,
     "residual_streams": 1,
 }
 
@@ -182,6 +235,7 @@ class _ProfileIntFields(TypedDict):
     weight_block_k: int
     o_lora_rank: int
     o_groups: int
+    ced_boundary: int
     residual_streams: int
 
 
@@ -261,8 +315,10 @@ class ModelProfile:
     dtype_source: str = ""
     o_lora_rank: int = 0
     o_groups: int = 1
+    ced_boundary: int = 0
     dcp_span: DcpSpan = "kv_heads"
     expert_act_dtype: str = ""
+    sparse_attn: SparseAttnSpec | None = None
     hyper_connection: HyperConnectionSpec | None = None
     expert_weight_block_k: int | None = None
 
@@ -328,7 +384,9 @@ def _first_str(
 
 
 def has_dsa_profile(profile: ModelProfile) -> bool:
-    """Return whether `profile` carries sparse attention and indexer geometry."""
+    """Return whether `profile` carries legacy DSA sparse attention geometry."""
+    if profile.sparse_attn is not None:
+        return False
     return (
         profile.index_topk > 0
         and profile.index_n_heads > 0
@@ -344,6 +402,15 @@ def indexer_record_bytes(index_head_dim: int) -> int:
     return ((raw_bytes + WORD_ALIGN_BYTES - 1) // WORD_ALIGN_BYTES) * WORD_ALIGN_BYTES
 
 
+def _attention_layer_family(profile: ModelProfile) -> str:
+    """Return canonical attention family tag from `profile` geometry."""
+    if profile.sparse_attn is not None:
+        return profile.sparse_attn.kind
+    if has_dsa_profile(profile):
+        return "dsa"
+    return "mla" if profile.kv_lora_rank > 0 else "gqa"
+
+
 def _hyper_connection_family(profile: ModelProfile) -> str | None:
     """Return hyper-connection family tag when residual streams exceed 1."""
     if profile.hyper_connection is not None:
@@ -357,11 +424,7 @@ def _derive_layer_families(
     """Derive canonical layer families from resolved model layer counts."""
     families: list[str] = []
     if attn_layers > 0:
-        families.append(
-            "dsa"
-            if has_dsa_profile(profile)
-            else ("mla" if profile.kv_lora_rank > 0 else "gqa")
-        )
+        families.append(_attention_layer_family(profile))
     if profile.num_linear_layers > 0:
         normalized_model_type = profile.model_type.strip().lower()
         families.append("kda" if normalized_model_type in KDA_MODEL_TYPES else "gdn")
@@ -421,6 +484,73 @@ def _validate_dtype_fields(profile: ModelProfile) -> None:
             _cfg_err(f"{bk_name} must be >= 0, got {bk_val}")
 
 
+def _validate_layer_index_list(
+    layer_indices: Sequence[int],
+    field_name: str,
+    num_layers: int,
+) -> None:
+    """Validate that `layer_indices` holds unique layer IDs in `[0, num_layers)`."""
+    seen: set[int] = set()
+    for layer_index in layer_indices:
+        if not (0 <= layer_index < num_layers):
+            msg = (
+                f"{field_name} contains out-of-range layer index {layer_index}; "
+                f"expected [0, num_layers={num_layers})"
+            )
+            _cfg_err(msg)
+        if layer_index in seen:
+            msg = f"{field_name} contains duplicate layer index {layer_index}"
+            _cfg_err(msg)
+        seen.add(layer_index)
+
+
+def _validate_owner_list_layers(
+    owners: Sequence[SparseCacheOwner],
+    field_name: str,
+    num_layers: int,
+) -> None:
+    """Validate owner layers and user lists lie uniquely in `[0, num_layers)`."""
+    seen_owners: set[int] = set()
+    for index, owner in enumerate(owners):
+        if not (0 <= owner.layer < num_layers):
+            msg = (
+                f"{field_name}[{index}].layer ({owner.layer}) out of range "
+                f"[0, num_layers={num_layers})"
+            )
+            _cfg_err(msg)
+        if owner.layer in seen_owners:
+            msg = f"{field_name} contains duplicate owner layer {owner.layer}"
+            _cfg_err(msg)
+        seen_owners.add(owner.layer)
+        _validate_layer_index_list(
+            owner.users,
+            f"{field_name}[{index}].users",
+            num_layers,
+        )
+
+
+def _validate_profile_layer_refs(profile: ModelProfile) -> None:
+    """Validate sparse-attention layer IDs against `num_layers`."""
+    num_layers = profile.num_layers
+    sparse_attn = profile.sparse_attn
+    if sparse_attn is not None:
+        _validate_layer_index_list(
+            sparse_attn.window_layers,
+            f"Model {profile.name!r} sparse_attn.window_layers",
+            num_layers,
+        )
+        _validate_owner_list_layers(
+            sparse_attn.kv_owners,
+            f"Model {profile.name!r} sparse_attn.kv_owners",
+            num_layers,
+        )
+        _validate_owner_list_layers(
+            sparse_attn.index_owners,
+            f"Model {profile.name!r} sparse_attn.index_owners",
+            num_layers,
+        )
+
+
 def _validate_profile_scalars(profile: ModelProfile) -> None:
     """Validate direct scalar bounds and enum invariants on `profile`."""
     num_layers = profile.num_layers
@@ -428,6 +558,11 @@ def _validate_profile_scalars(profile: ModelProfile) -> None:
         _cfg_err(
             f"Model {profile.name!r} num_linear_layers ({profile.num_linear_layers}) "
             f"must lie in [0, num_layers={num_layers}]"
+        )
+    if num_layers > 0 and not (0 <= profile.ced_boundary < num_layers):
+        _cfg_err(
+            f"Model {profile.name!r} ced_boundary ({profile.ced_boundary}) "
+            f"must lie in [0, num_layers={num_layers})"
         )
     allowed_dcp_spans = get_args(DcpSpan)
     if profile.dcp_span not in allowed_dcp_spans:
@@ -454,10 +589,28 @@ def _validate_profile_scalars(profile: ModelProfile) -> None:
             f"Model {profile.name!r} expert_weight_block_k must be >= 0, "
             f"got {profile.expert_weight_block_k}"
         )
+    if (
+        profile.sparse_attn is not None
+        and profile.sparse_attn.kind in ("qsa", "msa")
+        and profile.ced_boundary > 0
+    ):
+        _cfg_err(
+            f"Model {profile.name!r} ced_boundary > 0 is not supported for "
+            f"sparse_attn kind={profile.sparse_attn.kind!r}"
+        )
 
 
 def finalize_model_profile(profile: ModelProfile) -> ModelProfile:
     """Return an immutable ModelProfile with derived layer metadata populated."""
+    if profile.sparse_attn is not None:
+        profile = replace(
+            profile,
+            index_topk=0,
+            index_head_dim=0,
+            index_n_heads=0,
+            num_indexer_layers=0,
+            kv_compress_factor=1.0,
+        )
     profile = replace(
         profile,
         residual_streams=(
@@ -469,6 +622,18 @@ def finalize_model_profile(profile: ModelProfile) -> ModelProfile:
     )
     num_layers = profile.num_layers
     _validate_profile_scalars(profile)
+    _validate_profile_layer_refs(profile)
+    if (
+        profile.sparse_attn is not None
+        and profile.sparse_attn.kind == "csa"
+        and not (
+            profile.sparse_attn.kv_owners or profile.sparse_attn.has_separate_window
+        )
+    ):
+        _cfg_err(
+            f"Model {profile.name!r} sparse_attn kind='csa' requires "
+            "non-empty kv_owners or a separate sliding window"
+        )
     has_exp = profile.num_experts > 0
     attn_layers = profile.num_attention_layers or (
         num_layers - profile.num_linear_layers
@@ -625,7 +790,13 @@ def _validated_layer_indices(
     raw_indices: object, key: str, num_layers: int
 ) -> list[int] | None:
     """Validate non-empty 0-based layer index sequences, or return None."""
+    if raw_indices is None:
+        return None
     seq = as_sequence(raw_indices)
+    if seq is None:
+        _arch_err(
+            f"{key} must be a sequence of integers, got {type(raw_indices).__name__}"
+        )
     if not seq:
         return None
     validated: list[int] = []
@@ -1246,6 +1417,376 @@ def _reject_none_hc_fields(text_config: Mapping[str, object]) -> None:
             _arch_err(f"{key} must be an integer, got None")
 
 
+def _hf_int_tuple(raw_entry: object, field_name: str) -> tuple[int, ...]:
+    """Parse an integer sequence via `specs.int_tuple`, raising architecture errors."""
+    try:
+        return int_tuple(raw_entry, field_name)
+    except errors.MegakernelConfigError as exc:
+        msg = str(exc)
+        raise UnsupportedArchitectureError(msg) from exc
+
+
+def _build_csa_owners(
+    sources: Sequence[int],
+    field_name: str,
+    ratios: Sequence[int],
+    num_layers: int,
+    owner_spec: tuple[int, int, int, float | None],
+) -> tuple[SparseCacheOwner, ...]:
+    """Construct CSA2 KV or index owner descriptors across consumer layer ranges."""
+    record_elems, candidate_source_layer, candidate_scan_cap, elem_bytes = owner_spec
+    validated_sources = _validated_layer_indices(sources, field_name, num_layers)
+    if validated_sources is None:
+        return ()
+    sorted_source_layers = sorted(validated_sources)
+    owners: list[SparseCacheOwner] = []
+    for position, source_layer in enumerate(sorted_source_layers):
+        stop = (
+            sorted_source_layers[position + 1]
+            if position + 1 < len(sorted_source_layers)
+            else num_layers
+        )
+        users = tuple(
+            layer_idx
+            for layer_idx in range(source_layer, stop)
+            if not ratios or (layer_idx < len(ratios) and ratios[layer_idx] > 0)
+        )
+        ratio = (
+            float(ratios[source_layer])
+            if source_layer < len(ratios) and ratios[source_layer] > 0
+            else 1.0
+        )
+        max_scan_records = (
+            candidate_scan_cap
+            if (candidate_scan_cap > 0 and source_layer > candidate_source_layer)
+            else None
+        )
+        owners.append(
+            SparseCacheOwner(
+                layer=source_layer,
+                record_tokens=ratio,
+                record_elems=record_elems,
+                elem_bytes=elem_bytes,
+                record_overhead_bytes=float(WORD_ALIGN_BYTES),
+                replication="per_rank",
+                users=users,
+                max_scan_records=max_scan_records,
+            )
+        )
+    return tuple(owners)
+
+
+def _parse_hf_qsa(
+    text_config: Mapping[str, object], index_budget: int
+) -> tuple[SparseAttnSpec, DcpSpan, int]:
+    """Parse Query-Selected Sparse Attention (QSA) from HF `text_config`."""
+    ratio = _hf_int_scalar(text_config, "indexer_compress_ratio", default=4, lo=1)
+    try:
+        spec = SparseAttnSpec(
+            kind="qsa",
+            window_tokens=0,
+            # QSA rounds indexer_budget up to the next compressed-block boundary
+            # minus the current token (e.g., (2048 // 4 + 1) * 4 - 1 = 2051),
+            # unlike MSA's topk_blocks * block_size.
+            select_tokens=(index_budget // ratio + 1) * ratio - 1,
+            index_heads=_hf_int_scalar(text_config, "indexer_n_heads", default=4, lo=1),
+            index_kv_heads=_hf_int_scalar(
+                text_config, "indexer_kv_heads", default=1, lo=1
+            ),
+            index_dim=_hf_int_scalar(
+                text_config, "indexer_head_dim", default=128, lo=1
+            ),
+            index_compress_ratio=ratio,
+        )
+    except errors.MegakernelConfigError as exc:
+        msg = str(exc)
+        raise UnsupportedArchitectureError(msg) from exc
+    return spec, "kv_heads", 0
+
+
+def _validated_csa_compress_ratios(
+    raw_ratios: object, num_layers: int
+) -> tuple[int, ...]:
+    """Validate optional CSA compress ratios (`>= 0`, length `>= num_layers`)."""
+    ratios = _hf_int_tuple(raw_ratios, "compress_ratios")
+    for ratio_value in ratios:
+        if ratio_value < 0:
+            _arch_err(
+                f"compress_ratios entries must be non-negative, got {ratio_value}"
+            )
+    if ratios and len(ratios) < num_layers:
+        _arch_err(
+            f"compress_ratios length ({len(ratios)}) must be >= "
+            f"num_hidden_layers ({num_layers})"
+        )
+    return ratios[:num_layers]
+
+
+def _parse_hf_csa(
+    text_config: Mapping[str, object],
+    attention_geometry: tuple[int, int, int, int],
+    kv_sources: Sequence[int],
+    *,
+    model_type: str = "",
+) -> tuple[SparseAttnSpec, DcpSpan, int]:
+    """Parse Compressed Sparse Attention v2 (CSA2) with Sliding Window Attention (SWA).
+
+    Extracts CSA2 and SWA geometry plus Chunked Encoder-Decoder (CED) boundary
+    from the HF `text_config` mapping.
+    """
+    num_layers, num_kv_heads, head_dim, o_lora_rank = attention_geometry
+    index_source_layers = _hf_int_tuple(
+        text_config.get("index_source_layer_ids"), "index_source_layer_ids"
+    )
+    ratios = _validated_csa_compress_ratios(
+        text_config.get("compress_ratios"), num_layers
+    )
+    shared_mqa = num_kv_heads == 1 and o_lora_rank > 0
+    kv_record_elements = (1 if shared_mqa else 2) * max(1, num_kv_heads) * head_dim
+    index_head_dim = _hf_int_scalar(text_config, "index_head_dim", default=128, lo=1)
+    candidate_source_layer = _hf_int_scalar(
+        text_config, "candidate_source_layer_id", default=0, lo=0
+    )
+    if num_layers > 0 and candidate_source_layer >= num_layers:
+        _arch_err(
+            f"candidate_source_layer_id ({candidate_source_layer}) must lie in "
+            f"[0, num_layers={num_layers})"
+        )
+    candidate_topk_blocks = _hf_int_scalar(
+        text_config, "candidate_topk_blocks", default=0, lo=0
+    )
+    candidate_block_size = _hf_int_scalar(
+        text_config, "candidate_block_size", default=0, lo=0
+    )
+    candidate_scan_cap = candidate_topk_blocks * candidate_block_size
+    kv_owners = _build_csa_owners(
+        kv_sources,
+        "kv_source_layer_ids",
+        ratios,
+        num_layers,
+        (kv_record_elements, 0, 0, None),
+    )
+    if ratios and any(not owner.users for owner in kv_owners):
+        _arch_err(
+            "compress_ratios assigns zero active user layers to a "
+            "kv_source_layer_ids owner"
+        )
+    index_owners = _build_csa_owners(
+        index_source_layers,
+        "index_source_layer_ids",
+        ratios,
+        num_layers,
+        (index_head_dim, candidate_source_layer, candidate_scan_cap, 1.0),
+    )
+    sliding_window_tokens = _hf_int_scalar(
+        text_config, "sliding_window", default=0, lo=0
+    )
+    window_bytes_per_token = (
+        float(kv_record_elements * BF16_BYTES) if sliding_window_tokens > 0 else 0.0
+    )
+    ring_bytes_per_request = (
+        sum(
+            ceil(owner.record_tokens)
+            for owner in kv_owners
+            if owner.record_tokens > 1.0
+        )
+        * kv_record_elements
+        * FP32_BYTES
+    )
+    resolved_model_type = (
+        (model_type or str(text_config.get("model_type") or ""))
+        .strip()
+        .lower()
+        .removesuffix("_text")
+    )
+    default_ced_boundary = (
+        num_layers // 2
+        if num_layers > 0 and resolved_model_type in CED_HALF_DEPTH_MODEL_TYPES
+        else 0
+    )
+    ced_boundary_layer = _hf_int_scalar(
+        text_config, "ced_boundary", default=default_ced_boundary, lo=0
+    )
+    if num_layers > 0 and ced_boundary_layer >= num_layers:
+        _arch_err(
+            f"ced_boundary ({ced_boundary_layer}) must lie in "
+            f"[0, num_layers={num_layers})"
+        )
+    try:
+        spec = SparseAttnSpec(
+            kind="csa",
+            window_tokens=sliding_window_tokens,
+            window_bytes_per_token=window_bytes_per_token,
+            window_layers=tuple(range(num_layers)) if sliding_window_tokens > 0 else (),
+            select_tokens=_hf_int_scalar(text_config, "index_topk", default=0, lo=0),
+            index_heads=_hf_int_scalar(text_config, "index_n_heads", default=0, lo=0),
+            index_dim=index_head_dim,
+            kv_owners=kv_owners,
+            index_owners=index_owners,
+            shared_kv_mqa=shared_mqa,
+            kv_owner_ring_bytes_per_req=ring_bytes_per_request,
+        )
+    except errors.MegakernelConfigError as exc:
+        msg = str(exc)
+        raise UnsupportedArchitectureError(msg) from exc
+    return spec, "kv_heads", ced_boundary_layer
+
+
+def _msa_nonneg_int(sparse_map: Mapping[str, object], key: str, default: int) -> int:
+    """Return present non-None MSA integer field (>= 0), or `default`."""
+    return _hf_int_scalar(
+        sparse_map,
+        key,
+        default=default,
+        lo=0,
+        field_name=f"sparse_attention_config.{key}",
+    )
+
+
+def _validate_hf_msa_freq_and_options(
+    sparse_attn_config: Mapping[str, object], *, use_sparse: bool
+) -> None:
+    """Validate optional HF `sparse_attention_config` frequency and score keys."""
+    if (raw_freq := sparse_attn_config.get("sparse_attention_freq")) is not None:
+        freq = _hf_int_tuple(raw_freq, "sparse_attention_config.sparse_attention_freq")
+        if not freq or any(entry < 0 for entry in freq):
+            _arch_err(
+                "sparse_attention_config.sparse_attention_freq must be "
+                "non-empty non-negative integers"
+            )
+        if use_sparse and sum(freq) == 0:
+            _arch_err(
+                "sparse_attention_config.sparse_attention_freq cannot be "
+                "all zero when use_sparse_attention is True"
+            )
+    if (
+        raw_disable := sparse_attn_config.get("sparse_disable_index_value")
+    ) is not None and not isinstance(raw_disable, bool):
+        disable_flags = _hf_int_tuple(
+            raw_disable, "sparse_attention_config.sparse_disable_index_value"
+        )
+        if not disable_flags or any(flag not in (0, 1) for flag in disable_flags):
+            _arch_err(
+                "sparse_attention_config.sparse_disable_index_value must be a "
+                "boolean or non-empty sequence of 0/1 integers"
+            )
+    if (raw_score := sparse_attn_config.get("sparse_score_type")) is not None:
+        score_type = scalar_str(raw_score, "sparse_attention_config.sparse_score_type")
+        if not score_type.strip():
+            _arch_err("sparse_attention_config.sparse_score_type must be non-empty")
+
+
+def _validate_hf_msa_mapping(
+    raw_sparse_config: object,
+) -> tuple[bool, Mapping[str, object] | None]:
+    """Validate optional HF `sparse_attention_config` and return `(enabled, map)`."""
+    if raw_sparse_config is None:
+        return False, None
+    sparse_attn_config = as_mapping(raw_sparse_config)
+    if sparse_attn_config is None:
+        _arch_err(
+            "sparse_attention_config must be a mapping, "
+            f"got {type(raw_sparse_config).__name__}"
+        )
+    try:
+        reject_unknown_keys(
+            sparse_attn_config,
+            HF_SPARSE_ATTENTION_CONFIG_KEYS,
+            "sparse_attention_config",
+        )
+        raw_use_sparse = sparse_attn_config.get("use_sparse_attention")
+        if raw_use_sparse is None:
+            _arch_err("sparse_attention_config missing required 'use_sparse_attention'")
+        use_sparse = scalar_bool(
+            raw_use_sparse, "sparse_attention_config.use_sparse_attention"
+        )
+        _validate_hf_msa_freq_and_options(sparse_attn_config, use_sparse=use_sparse)
+    except errors.MegakernelConfigError as exc:
+        msg = str(exc)
+        raise UnsupportedArchitectureError(msg) from exc
+    return use_sparse, sparse_attn_config
+
+
+def _parse_hf_msa(
+    sparse_map: Mapping[str, object],
+) -> tuple[SparseAttnSpec, DcpSpan, int]:
+    """Parse Multi-Scale Sparse Attention (MSA) from HF `sparse_attention_config`."""
+    block_size = _hf_int_scalar(
+        sparse_map,
+        "sparse_block_size",
+        default=128,
+        lo=1,
+        field_name="sparse_attention_config.sparse_block_size",
+    )
+    forced_blocks = _msa_nonneg_int(
+        sparse_map, "sparse_init_block", 0
+    ) + _msa_nonneg_int(sparse_map, "sparse_local_block", 1)
+    topk_blocks = max(
+        forced_blocks, _msa_nonneg_int(sparse_map, "sparse_topk_blocks", 16)
+    )
+    index_heads = _msa_nonneg_int(sparse_map, "sparse_num_index_heads", 4)
+    index_dim = _msa_nonneg_int(sparse_map, "sparse_index_dim", 128)
+    spec = SparseAttnSpec(
+        kind="msa",
+        window_tokens=0,
+        select_tokens=topk_blocks * block_size,
+        index_heads=index_heads,
+        index_dim=index_dim,
+    )
+    return spec, "tp_group", 0
+
+
+def _parse_hf_sparse_attn(
+    text_config: Mapping[str, object],
+    attention_geometry: tuple[int, int, int, int],
+    *,
+    model_type: str = "",
+) -> tuple[SparseAttnSpec | None, DcpSpan, int]:
+    """Parse sparse attention geometry (QSA, CSA2+SWA, or MSA) from HF config."""
+    num_layers = attention_geometry[0]
+    index_budget_tokens = _hf_int_scalar(text_config, "indexer_budget", default=0, lo=0)
+    kv_source_layers = _hf_int_tuple(
+        text_config.get("kv_source_layer_ids"), "kv_source_layer_ids"
+    )
+    use_msa, sparse_attn_config = _validate_hf_msa_mapping(
+        text_config.get("sparse_attention_config")
+    )
+    has_qsa = index_budget_tokens > 0
+    has_csa = bool(kv_source_layers)
+    if sum((has_qsa, has_csa, use_msa)) > 1:
+        _arch_err(
+            "Conflicting sparse attention specs: configure at most one of "
+            "QSA ('indexer_budget'), CSA ('kv_source_layer_ids'), or "
+            "MSA ('sparse_attention_config')"
+        )
+    if has_csa:
+        return _parse_hf_csa(
+            text_config,
+            attention_geometry,
+            kv_source_layers,
+            model_type=model_type,
+        )
+    ced_boundary_val = _hf_int_scalar(text_config, "ced_boundary", default=0, lo=0)
+    if num_layers > 0 and ced_boundary_val >= num_layers:
+        _arch_err(
+            f"ced_boundary ({ced_boundary_val}) must lie in "
+            f"[0, num_layers={num_layers})"
+        )
+    if has_qsa:
+        if ced_boundary_val > 0:
+            _arch_err(
+                "ced_boundary > 0 is not supported for sparse attention kind 'qsa'"
+            )
+        return _parse_hf_qsa(text_config, index_budget_tokens)
+    if use_msa and sparse_attn_config is not None:
+        if ced_boundary_val > 0:
+            _arch_err(
+                "ced_boundary > 0 is not supported for sparse attention kind 'msa'"
+            )
+        return _parse_hf_msa(sparse_attn_config)
+    return None, "kv_heads", ced_boundary_val
+
+
 def _parse_hf_hyper_connection(
     text_config: Mapping[str, object],
 ) -> HyperConnectionSpec | None:
@@ -1398,9 +1939,16 @@ def parse_hf_config_profile(
     )
     o_lora_rank = _hf_int_scalar(text_config, "o_lora_rank", default=0, lo=0)
     o_groups = _hf_int_scalar(text_config, "o_groups", default=1, lo=1)
+    sparse_attn, dcp_span, ced_boundary = _parse_hf_sparse_attn(
+        text_config,
+        (num_layers, num_kv_heads, head_dim, o_lora_rank),
+        model_type=model_type,
+    )
     hyper_connection = _parse_hf_hyper_connection(text_config)
-    idx_topk, index_head_dim, idx_nheads, idx_layers = _resolve_dsa_fields(
-        text_config, num_layers, attn_layers
+    idx_topk, index_head_dim, idx_nheads, idx_layers = (
+        (0, 0, 0, 0)
+        if sparse_attn is not None
+        else _resolve_dsa_fields(text_config, num_layers, attn_layers)
     )
     w_dtype, exp_dtype, dtype_src = _infer_quant_dtypes_with_source(quant)
     attn_gate = _hf_bool_field(text_config, "attn_output_gate")
@@ -1501,11 +2049,134 @@ def parse_hf_config_profile(
         dtype_source=dtype_src,
         o_lora_rank=o_lora_rank,
         o_groups=o_groups,
+        ced_boundary=ced_boundary,
+        dcp_span=dcp_span,
         expert_act_dtype=resolved_expert_act_dtype,
+        sparse_attn=sparse_attn,
         hyper_connection=hyper_connection,
     )
     _validate_hf_profile(profile, raw_layer_types)
     return finalize_model_profile(profile)
+
+
+def _parse_preset_owner(
+    raw_entry: Mapping[str, object], *, field_name: str = "owner"
+) -> SparseCacheOwner:
+    """Parse one `SparseCacheOwner` entry from `models.json`."""
+    reject_unknown_keys(raw_entry, PRESET_SPARSE_OWNER_KEYS, field_name)
+    if "layer" not in raw_entry:
+        msg = f"{field_name} missing required 'layer'"
+        _cfg_err(msg)
+    raw_elem_bytes = raw_entry.get("elem_bytes")
+    raw_max_scan_records = raw_entry.get("max_scan_records")
+    return SparseCacheOwner(
+        layer=scalar_int(raw_entry["layer"], f"{field_name}.layer"),
+        record_tokens=scalar_float(
+            raw_entry.get("record_tokens", 1.0), f"{field_name}.record_tokens"
+        ),
+        record_elems=scalar_int(
+            raw_entry.get("record_elems", 0), f"{field_name}.record_elems"
+        ),
+        elem_bytes=(
+            scalar_float(raw_elem_bytes, f"{field_name}.elem_bytes")
+            if raw_elem_bytes is not None
+            else None
+        ),
+        record_overhead_bytes=scalar_float(
+            raw_entry.get("record_overhead_bytes", 0.0),
+            f"{field_name}.record_overhead_bytes",
+        ),
+        replication=cast(
+            "SparseCacheReplication",
+            scalar_str(
+                raw_entry.get("replication", "per_rank"), f"{field_name}.replication"
+            ).strip(),
+        ),
+        users=int_tuple(raw_entry.get("users"), f"{field_name}.users"),
+        max_scan_records=(
+            scalar_int(raw_max_scan_records, f"{field_name}.max_scan_records")
+            if raw_max_scan_records is not None
+            else None
+        ),
+    )
+
+
+def _parse_preset_owner_list(
+    raw_entries: object, field_name: str
+) -> tuple[SparseCacheOwner, ...]:
+    """Parse an optional sequence of `SparseCacheOwner` mappings from JSON."""
+    if raw_entries is None:
+        return ()
+    seq = as_sequence(raw_entries)
+    if seq is None:
+        msg = f"{field_name} must be a sequence, got {type(raw_entries).__name__}"
+        _cfg_err(msg)
+    owners: list[SparseCacheOwner] = []
+    for index, item in enumerate(seq):
+        owner_map = as_mapping(item)
+        if owner_map is None:
+            msg = f"{field_name}[{index}] must be a mapping, got {type(item).__name__}"
+            _cfg_err(msg)
+        owners.append(
+            _parse_preset_owner(owner_map, field_name=f"{field_name}[{index}]")
+        )
+    return tuple(owners)
+
+
+def _parse_preset_sparse_attn(raw_entry: object) -> SparseAttnSpec | None:
+    """Parse optional `SparseAttnSpec` dictionary from `models.json`."""
+    if raw_entry is None:
+        return None
+    mapping = as_mapping(raw_entry)
+    if mapping is None:
+        msg = f"sparse_attn must be a mapping, got {type(raw_entry).__name__}"
+        _cfg_err(msg)
+    if "kind" not in mapping:
+        msg = "sparse_attn missing required 'kind'"
+        _cfg_err(msg)
+    reject_unknown_keys(mapping, PRESET_SPARSE_ATTN_KEYS, "sparse_attn")
+    kv_owners = _parse_preset_owner_list(
+        mapping.get("kv_owners"), "sparse_attn.kv_owners"
+    )
+    index_owners = _parse_preset_owner_list(
+        mapping.get("index_owners"), "sparse_attn.index_owners"
+    )
+    return SparseAttnSpec(
+        kind=cast("SparseAttnKind", scalar_str(mapping["kind"], "sparse_attn.kind")),
+        window_tokens=scalar_int(
+            mapping.get("window_tokens", 0), "sparse_attn.window_tokens"
+        ),
+        window_bytes_per_token=scalar_float(
+            mapping.get("window_bytes_per_token", 0.0),
+            "sparse_attn.window_bytes_per_token",
+        ),
+        window_layers=int_tuple(
+            mapping.get("window_layers"), "sparse_attn.window_layers"
+        ),
+        select_tokens=scalar_int(
+            mapping.get("select_tokens", 0), "sparse_attn.select_tokens"
+        ),
+        index_heads=scalar_int(
+            mapping.get("index_heads", 0), "sparse_attn.index_heads"
+        ),
+        index_kv_heads=scalar_int(
+            mapping.get("index_kv_heads", 1), "sparse_attn.index_kv_heads"
+        ),
+        index_dim=scalar_int(mapping.get("index_dim", 0), "sparse_attn.index_dim"),
+        index_compress_ratio=scalar_int(
+            mapping.get("index_compress_ratio", 1),
+            "sparse_attn.index_compress_ratio",
+        ),
+        kv_owners=kv_owners,
+        index_owners=index_owners,
+        shared_kv_mqa=scalar_bool(
+            mapping.get("shared_kv_mqa", False), "sparse_attn.shared_kv_mqa"
+        ),
+        kv_owner_ring_bytes_per_req=scalar_int(
+            mapping.get("kv_owner_ring_bytes_per_req", 0),
+            "sparse_attn.kv_owner_ring_bytes_per_req",
+        ),
+    )
 
 
 def parse_preset_hyper_connection(raw_entry: object) -> HyperConnectionSpec | None:
@@ -1592,6 +2263,7 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
             dtype_source=f"preset ({slug})",
             expert_weight_block_k=expert_block_k,
             dcp_span=cast("DcpSpan", dcp_span_value),
+            sparse_attn=_parse_preset_sparse_attn(entry.get("sparse_attn")),
             hyper_connection=parse_preset_hyper_connection(
                 entry.get("hyper_connection")
             ),
@@ -1682,14 +2354,24 @@ class ParallelLayout:
     pcp: int = 1
     spec_tokens: int = 0
     layer_groups: tuple[int, ...] = ()
+    execution: ExecutionMode = "full"
 
     def __post_init__(self) -> None:
-        """Validate positive mesh degrees, non-negative spec tokens, and groups."""
+        """Validate mesh degrees, spec tokens, groups, and execution mode."""
         for name in ("tp", "ep", "dp", "pp", "dcp", "pcp"):
             _checked_int(getattr(self, name), f"ParallelLayout.{name}", lo=1)
         _checked_int(self.spec_tokens, "ParallelLayout.spec_tokens", lo=0)
         for idx, count in enumerate(self.layer_groups):
             _checked_int(count, f"ParallelLayout.layer_groups[{idx}]", lo=1)
+        if self.execution not in VALID_EXECUTION_MODES:
+            valid = sorted(VALID_EXECUTION_MODES)
+            msg = f"ParallelLayout.execution must be in {valid}, got {self.execution!r}"
+            _cfg_err(msg)
+
+    @property
+    def effective_execution(self) -> ExecutionMode:
+        """Return this layout's step execution mode."""
+        return self.execution
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -1726,9 +2408,17 @@ class DeploymentPreset:
 def parse_parallel_layout(raw: Mapping[str, object]) -> ParallelLayout:
     """Parse a 6-axis `ParallelLayout` mapping from `deployments.json`."""
     axes = ("tp", "ep", "dp", "pp", "dcp", "pcp")
+    raw_execution_mode = raw.get("execution", "full")
+    normalized_execution_mode = (
+        scalar_str(raw_execution_mode, "execution").strip().lower()
+    )
+    if normalized_execution_mode not in VALID_EXECUTION_MODES:
+        valid = sorted(VALID_EXECUTION_MODES)
+        _cfg_err(f"execution must be one of {valid}, got {raw_execution_mode!r}")
     return ParallelLayout(
         spec_tokens=scalar_int(raw.get("spec_tokens", 0), "spec_tokens"),
         layer_groups=int_tuple(raw.get("layer_groups"), "layer_groups"),
+        execution=cast("ExecutionMode", normalized_execution_mode),
         **{k: scalar_int(raw.get(k, 1), k) for k in axes},
     )
 
