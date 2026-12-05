@@ -146,11 +146,6 @@ its reshard store in-process and does not use
    - `TPU_RAIDEN_ADVERTISE_HOST`: the address the other engines reach this
      engine's reshard store at, which store mode requires at startup.
    - `TPU_RAIDEN_ENGINE_ID`, the engine id the deployment assigns.
-
-   With `HND`, this tree binds each prefill leg's TP1 MTP draft to the local
-   attention kernel, which cannot read the `HND` pages, so the prefill engine
-   refuses to start. The prefill legs need the change that keeps a tp=1 draft
-   on the target's kernel in that case (vllm-torchtpu #3975).
 3. Run `vllm serve` with the leg's `serve_args`, `$MODEL` and
    `$SERVED_MODEL` replaced, and, if the leg's `additional_config` is not
    empty, `--additional-config '<that mapping as JSON>'`. Drop the serve
