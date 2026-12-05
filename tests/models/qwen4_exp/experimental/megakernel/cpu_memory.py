@@ -33,9 +33,8 @@ def has_tpu_vfio_devices(vfio_dir: str = "/dev/vfio") -> bool:
 
 
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-_CPU_JAX_GROUP_RSS_LIMIT_MIB = int(
-    os.environ.get("VLLM_TPU_CPU_TEST_GROUP_RSS_MIB", "2400")
-)
+_RSS_LIMIT_ENV = "VLLM_TPU_CPU_TEST_GROUP_RSS_MIB"
+_CPU_JAX_GROUP_RSS_LIMIT_MIB = int(os.environ.get(_RSS_LIMIT_ENV, "2400"))
 _MALLOC_TRIM_FN = None
 _MALLOC_TRIM_RESOLVED = False
 

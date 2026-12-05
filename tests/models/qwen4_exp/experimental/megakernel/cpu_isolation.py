@@ -36,6 +36,11 @@ from typing import Any
 
 import pytest
 
+from tests.models.qwen4_exp.experimental.megakernel.cpu_memory import (
+    _RSS_LIMIT_ENV,
+    _reclaim_cpu_jax_memory,
+)
+
 _PLUGIN_NAME = "qwen4_exp_megakernel_cpu_xla"
 _ENV_ACTIVE = "_QWEN4_EXP_MK_SUBPROC_ACTIVE"
 _ENV_NODEIDS = "_QWEN4_EXP_MK_SUBPROC_NODEIDS"
@@ -265,8 +270,16 @@ class _ParentIsolationPlugin:
             json.dump(wanted, f)
         r_fd, w_fd = os.pipe()
         fd_log, log_str = tempfile.mkstemp(prefix="mk_subproc_", suffix=".log")
+        # Hand the parent's XLA:CPU caches back first: parent and child share
+        # the CI pod's memory.
+        _reclaim_cpu_jax_memory()
         env = dict(os.environ)
         env["XLA_FLAGS"] = _with_mk_xla_flags(env.get("XLA_FLAGS", ""))
+        # The parent may hold the libtpu lockfile (the AOT TPU-topology tests
+        # load the plugin in the child).
+        env.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+        # Reclaim the child's caches sooner than in a whole-process run.
+        env.setdefault(_RSS_LIMIT_ENV, "1600")
         env[_ENV_ACTIVE] = "1"
         env[_ENV_NODEIDS] = nodeids_str
         env[_ENV_STREAM_FD] = str(w_fd)
@@ -356,6 +369,9 @@ class _ParentIsolationPlugin:
                     )
                 )
         ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
+        # The item never ran setup here; tear down what the previous in-process
+        # item left that the next one does not share, as runtestprotocol does.
+        item.session._setupstate.teardown_exact(nextitem)
         return True
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
