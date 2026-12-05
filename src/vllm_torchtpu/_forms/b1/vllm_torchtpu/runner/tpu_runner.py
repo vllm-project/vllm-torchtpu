@@ -156,6 +156,7 @@ from vllm_torchtpu.runner import host_phases
 from vllm_torchtpu.runner import gc_worker  # q38 SV-KVGC WORKER-GC (VLLM_TPU_GC_WORKER, default off)
 from vllm_torchtpu.runner import hostdiet  # q38 SV-HOSTDIET (VLLM_TPU_HD_*, default off)
 from vllm_torchtpu.runner import pam_incr
+from vllm_torchtpu.runner import inbuild_seed  # q38 ix-r3 INBUILD (VLLM_TPU_INBUILD)
 from vllm_torchtpu.runner import newreq_refresh
 from vllm_torchtpu.core import newreq_blkarr
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
@@ -1306,6 +1307,9 @@ class TPUModelRunner(GPUModelRunner):
         # q38 SV-PAM PAM-INCR (runner/pam_incr.py): a no-op unless VLLM_TPU_PAM_INCR
         # is set (nothing is patched).
         pam_incr.patch_pam_incr()
+        # q38 ix-r3 INBUILD (runner/inbuild_seed.py): a no-op unless VLLM_TPU_INBUILD
+        # is set; refuses a collector whose source differs from the one it transcribes.
+        inbuild_seed.install()
         # q38 SV-NEWREQ2 S1 / S2 (core/newreq_blkarr.py, runner/newreq_refresh.py):
         # no-ops unless VLLM_TPU_NEWREQ_BLKARR / VLLM_TPU_NEWREQ_REFRESH_SKIP is set
         # (nothing is patched).
@@ -2437,6 +2441,10 @@ class TPUModelRunner(GPUModelRunner):
             if 0 <= prev != curr:
                 crossings.append((row, prev, curr))
         if not crossings:
+            return
+        if inbuild_seed.ENABLED and inbuild_seed.stage(self, crossings):
+            # q38 ix-r3 INBUILD: the same plan built from arrays, staged with
+            # the same uploads and programs (speculative checkpoint path only).
             return
 
         # Speculative decoding: the checkpoint group slides with the state

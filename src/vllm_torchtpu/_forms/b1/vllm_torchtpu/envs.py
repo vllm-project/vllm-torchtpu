@@ -456,6 +456,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_PAM_INCR: bool = False
     VLLM_TPU_PAM_INCR_AB_MS: int = 0
+    VLLM_TPU_INBUILD: bool = False
+    VLLM_TPU_INBUILD_CHECK: int = 0
     VLLM_TPU_NEWREQ_BLKARR: bool = False
     VLLM_TPU_NEWREQ_BLKARR_AB_MS: int = 0
     VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
@@ -3111,6 +3113,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # In-process A/B of VLLM_TPU_PAM_INCR in wall-clock windows of this many ms
     # (incremental pack in even windows); 0 is off. Host-only.
     "VLLM_TPU_PAM_INCR_AB_MS": env_nonnegative_int("VLLM_TPU_PAM_INCR_AB_MS", 0),
+    # q38 ix-r3 INBUILD (runner/inbuild_seed.py): a GDN block-edge crossing
+    # step builds its seed-copy plan with numpy over the groups' host block
+    # tables; the uploads, shapes and compiled calls are the stock ones. Host-only.
+    "VLLM_TPU_INBUILD": env_bool("VLLM_TPU_INBUILD", default=False),
+    # Every N-th crossing step under VLLM_TPU_INBUILD also runs the stock
+    # loop up to its upload operands and compares the two call lists exactly
+    # (a mismatch dispatches the stock list); 0 is off. Host-only.
+    "VLLM_TPU_INBUILD_CHECK": env_nonnegative_int("VLLM_TPU_INBUILD_CHECK", 0),
     # q38 SV-NEWREQ2 S1 BLOCKIDS-ARR (core/newreq_blkarr.py): the engine core
     # pickles a new request's block ids as one int32 buffer (packed from the
     # scheduler's lists at pickle time); workers get per-group int32 arrays,

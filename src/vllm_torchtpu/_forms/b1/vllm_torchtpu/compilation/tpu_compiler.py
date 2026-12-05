@@ -338,6 +338,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # only, the staged bytes are the stock pack's (runner/pam_incr.py).
     "VLLM_TPU_PAM_INCR",
     "VLLM_TPU_PAM_INCR_AB_MS",
+    # Array build of a crossing step's GDN seed-copy plan (q38 ix-r3 INBUILD):
+    # host only, the same uploads and programs (runner/inbuild_seed.py).
+    "VLLM_TPU_INBUILD",
+    "VLLM_TPU_INBUILD_CHECK",
     # New requests' block ids as one int32 buffer, and the skipped unread
     # sampling-metadata rebuild (q38 SV-NEWREQ2 S1 / S2): host only, the model
     # inputs are the stock ones (core/newreq_blkarr.py, runner/newreq_refresh.py).
