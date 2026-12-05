@@ -90,10 +90,34 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
+    # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
+    # disables the guard check after a fresh aot_compile.
+    Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # Split graphs and their pieces skip nn.Module.__call__ when no hook could
+    # run (model_features split_direct_call, off by default).
+    # TODO(DRZDONG): remove once the pinned torch_tpu calls its split pieces
+    # without nn.Module.__call__ when no hook can run.
+    Patch(
+        "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
+        _ACTIVE,
+    ),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # API server: reasoning token count without the tool re-parse
+    # (model_features reasoning_count_skip_tools, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71723): Remove once the pinned
+    # vLLM counts reasoning tokens without re-parsing tool calls.
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
+        _ACTIVE,
+    ),
+    # API server: segment-cached prompt tokenization (model_features
+    # segment_tokenize, off by default); before the renderer is built.
+    # TODO(https://github.com/vllm-project/vllm/issues/71724): Remove once the pinned
+    # vLLM renderer caches tokenized prompt segments.
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
@@ -107,6 +131,9 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for model-internal DCP (model_features
+    # qsa_dcp_fine_prefix, off by default).
+    Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
@@ -152,6 +179,9 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
+    # Hybrid coordinator speedups (inert unless a model directory turns them
+    # on); after the Mamba manager patches, whose methods they call.
+    Patch("vllm_torchtpu.core.kv_coord_replay:patch_kv_coord", _ENGINE),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.

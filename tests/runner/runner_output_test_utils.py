@@ -107,6 +107,10 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
+        # Multi-chunk async sources keep their concatenated rows here;
+        # test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count
+        # runs the real padding.
+        _pad_substitute_source=lambda next_tokens: next_tokens,
         _stage_timing=MagicMock(),
     )
     runner._stage_timing.take_samples.return_value = ([], [])
@@ -246,6 +250,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         empty = torch.empty(0, dtype=torch.int32)
         logits_indices = torch.tensor(np.cumsum(counts) - 1)
         end_index = start_index + len(chunk)
+        # The real `_prepare_inputs` leaves each chunk's host input ids here.
+        runner._step_input_ids_cpu = torch.zeros(bucket, dtype=torch.int32)
         return (None, logits_indices, len(chunk), len(chunk), end_index, empty,
                 empty, None, None, None)  # fmt: skip
 
@@ -302,6 +308,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_args: None,
         input_ids=torch.zeros(bucket, dtype=torch.int32),
+        _step_input_ids_cpu=torch.zeros(bucket, dtype=torch.int32),
         _apply_async_token_substitution=lambda ids, *_args: ids,
         _record_input_staging_fence=lambda: None,
         _get_model_inputs=lambda ids, _mm: (ids, None),
@@ -329,6 +336,18 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
+        # The adapter path forwards through _forward_model_with_kwargs; route it
+        # to the same stand-in so tests see the adapter's kwargs.
+        _forward_model_with_kwargs=lambda ids, pos, embeds, inter, kw: (
+            forward_model(
+                input_ids=ids,
+                positions=pos,
+                inputs_embeds=embeds,
+                intermediate_tensors=inter,
+                model_kwargs=kw,
+            )
+        ),
+        model_adapter=None,
     )
     attributes.update(overrides)
     runner = SimpleNamespace(**attributes)

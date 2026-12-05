@@ -72,6 +72,32 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _reset_compile_cache_key_registry():
+    """`compute_tpu_compilation_hash` marks the compile cache key registry as
+    in use for the life of the process, so without this a test that registers
+    a model directory passes or fails depending on what ran before it.
+
+    Looked up in sys.modules rather than imported, so tests that never touch
+    the compiler do not pay for (or depend on) its torch_tpu and vLLM imports;
+    a module first imported during the test is restored to its import state.
+    """
+    name = "vllm_torchtpu.compilation.tpu_compiler"
+    before = sys.modules.get(name)
+    paths = dict(before._MODEL_CACHE_KEY_PATHS) if before else {}
+    factors = dict(before._MODEL_ENV_FACTORS) if before else {}
+    computed = before._COMPILE_HASH_COMPUTED if before else False
+    yield
+    tpu_compiler = sys.modules.get(name)
+    if tpu_compiler is None:
+        return
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.clear()
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.update(paths)
+    tpu_compiler._MODEL_ENV_FACTORS.clear()
+    tpu_compiler._MODEL_ENV_FACTORS.update(factors)
+    tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True)
 def _reset_warning_once():
     """`warning_once` dedups by message for the life of the process, so without
     this a test passes or fails depending on what ran before it."""
@@ -114,6 +140,26 @@ def _reset_ep_device_placement():
         if ep_mesh is not None:
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_features():
+    """`model_features.configure` keeps the first config with a model for the
+    rest of the process, and `TpuPlatform.check_and_update_config` and
+    `TPUWorker.__init__` call it. Start and end every test with no features
+    collected, so one test's config does not set another's features.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        features = sys.modules.get("vllm_torchtpu.model_features")
+        if features is not None:
+            features.reset()
 
     reset()
     yield

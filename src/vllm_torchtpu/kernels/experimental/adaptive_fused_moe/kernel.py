@@ -133,7 +133,7 @@ def _apply_act(gate, up, act_fn):
     )
 
 
-def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
+def tile_height_rungs(tile_m, rows_alloc, g_local, ep, prefill_rungs=False):
     """The ascending static tile heights a build emits, ending at tile_m.
 
     Equally spaced so that a tail tile's rounding-up waste is bounded by one
@@ -148,13 +148,14 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     every tile is the tail: `rows_alloc` bounds the shard slab for the case
     of every routed row landing on one shard, so `ep` shards' worth of it is
     what a shard's `g_local` experts actually expect to hold.
+    ``prefill_rungs`` emits the rungs on prefill-sized builds too.
     """
     step = tile_m // HEIGHT_RUNGS
     if (
         HEIGHT_RUNGS < 2
         or step % ROWBLK
         or step * HEIGHT_RUNGS != tile_m
-        or rows_alloc > ep * g_local * tile_m
+        or (rows_alloc > ep * g_local * tile_m and not prefill_rungs)
     ):
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
@@ -524,8 +525,12 @@ def _build_fused_ep_moe_kernel(
     act_fn="silu",
     has_w1_bias=False,
     has_w2_bias=False,
+    prefill_rungs=False,
 ):
-    """Build the pallas_call and the function that invokes it."""
+    """Build the pallas_call and the function that invokes it.
+
+    ``prefill_rungs``: tail-tile height rungs on prefill-sized builds too
+    (`tile_height_rungs`)."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -648,7 +653,9 @@ def _build_fused_ep_moe_kernel(
     # kernel converts between them with a shift.
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
-    height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_local, ep)
+    height_rungs = tile_height_rungs(
+        tile_m, ragged_rows_alloc, g_local, ep, prefill_rungs
+    )
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local

@@ -513,11 +513,47 @@ def _patch_vllm_compile_all_ranges() -> None:
 
             compile_entry(backend, range_entry)
 
+    def compile_rank_dependent(pairs, local_rank: int) -> None:
+        """A rank-dependent graph's artifacts are salted with the rank (see
+        graph_fingerprint), so no peer replays them: every rank compiles every
+        range itself, then the ranks agree, so one rank failing alone (say, a
+        single-rank VMEM OOM) fails all of them instead of leaving its peers
+        running an SPMD program it never joins."""
+        from vllm_torchtpu.compilation.tpu_compiler import agree_all_ranks
+
+        ok = True
+        try:
+            compile_rotated(pairs, local_rank)
+        except Exception:
+            ok = False
+            agree_all_ranks(False)
+            raise
+        if not agree_all_ranks(ok):
+            raise RuntimeError(
+                "Compiling a rank-dependent graph failed on another rank; "
+                "see that rank's log."
+            )
+
     def compile_ranges(pairs) -> None:
         local_rank = int(os.environ["LOCAL_RANK"])
         if not envs.TPU_PRECOMPILE_PEER_REPLAY:
             compile_rotated(pairs, local_rank)
             return
+        from vllm_torchtpu.compilation.graph_fingerprint import (
+            graph_is_rank_dependent,
+        )
+
+        # Under TPU_PRECOMPILE_TRACE_FIRST one call can bring the ranges of
+        # several graphs: only the rank-dependent ones skip the owner split.
+        backends = {id(b): b for b, _ in pairs}
+        dependent = {k for k, b in backends.items() if graph_is_rank_dependent(b.graph)}
+        if dependent:
+            compile_rank_dependent(
+                [p for p in pairs if id(p[0]) in dependent], local_rank
+            )
+            pairs = [p for p in pairs if id(p[0]) not in dependent]
+            if not pairs:
+                return
         # Peers hand a compiled range over through vLLM's compile cache
         # (TpuCompilerAdaptor saves and replays the cache artifact), so with
         # the cache disabled there is nothing to replay: an owner/waiter split
@@ -780,8 +816,11 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu import model_features, patch_registry
 
+    # Before the engine-core patches: some install only for the features the
+    # served model directory turns on (model_features).
+    model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
@@ -1572,6 +1611,12 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     cls.find_longest_cache_hit = find_longest_cache_hit
     cls._tpu_dcp_fine_prefix_patch = True
     logger.info("Applied TPU patch: DCP single-group fine-grained prefix hits.")
+
+
+def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
+    from vllm_torchtpu.core.qsa_dcp_fine_prefix import patch_qsa_dcp_fine_prefix_hits
+
+    patch_qsa_dcp_fine_prefix_hits()
 
 
 def _patch_vllm_merge_multimodal_embeddings() -> None:
