@@ -371,7 +371,13 @@ if TYPE_CHECKING:
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
     VLLM_TPU_SAMPLING_COPY_FULL: bool = False
-    VLLM_TPU_L6_FENCE_SKIP: bool = False
+    VLLM_TPU_L6_FENCE_SKIP: str = ""
+    VLLM_TPU_L6_AB_PERIOD_MS: int = 0
+    VLLM_TPU_L6_AB_CLASSES: int = 2
+    VLLM_TPU_L6_AB_STEPS: int = 0
+    VLLM_TPU_L6_AB_CONFIRM: int = 16
+    VLLM_TPU_L6_AB_DIR: str = ""
+    VLLM_TPU_L6_CHECK_STEPS: int = 0
 
 
 def env_with_choices(
@@ -2254,7 +2260,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Skip recording _record_input_staging_fence when no non-blocking H2D
     # upload occurred since the previous fence site (runner/l6_fskip.py).
-    "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_FENCE_SKIP": env_str("VLLM_TPU_L6_FENCE_SKIP", ""),
+    # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
+    # process, read per step, never at trace time). A lever value is 0 / 1 /
+    # ab:<classes>: the A/B window clock (period in ms, or a step count; set
+    # one), the class count, the lockstep confirm distance D (steps) and the
+    # lockstep fingerprint directory.
+    "VLLM_TPU_L6_AB_PERIOD_MS": env_nonnegative_int("VLLM_TPU_L6_AB_PERIOD_MS", 0),
+    "VLLM_TPU_L6_AB_CLASSES": env_nonnegative_int("VLLM_TPU_L6_AB_CLASSES", 2),
+    "VLLM_TPU_L6_AB_STEPS": env_nonnegative_int("VLLM_TPU_L6_AB_STEPS", 0),
+    "VLLM_TPU_L6_AB_CONFIRM": env_nonnegative_int("VLLM_TPU_L6_AB_CONFIRM", 16),
+    "VLLM_TPU_L6_AB_DIR": env_str("VLLM_TPU_L6_AB_DIR", ""),
+    # Bound every L6 lever's CHECK mode to the first N worker steps (0 =
+    # unbounded).
+    "VLLM_TPU_L6_CHECK_STEPS": env_nonnegative_int("VLLM_TPU_L6_CHECK_STEPS", 0),
 }
 
 

@@ -25,7 +25,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.core import kv_twin_groups
+from vllm_torchtpu.core import kv_twin_groups, l6_ab
 from vllm_torchtpu.layers.core import attention_metadata as am
 from vllm_torchtpu.runner import l6_fskip, sampling_copy_full
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -47,7 +47,7 @@ def test_all_four_flags_default_off_and_compile_ignored(monkeypatch):
     assert envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK == 0
     assert envs.VLLM_TPU_KV_TWIN_GROUPS is False
     assert envs.VLLM_TPU_SAMPLING_COPY_FULL is False
-    assert envs.VLLM_TPU_L6_FENCE_SKIP is False
+    assert envs.VLLM_TPU_L6_FENCE_SKIP == ""
 
 
 def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
@@ -373,14 +373,18 @@ def test_sampling_copy_full_1d_and_2d_fallback(monkeypatch):
 def test_l6_fence_skip_off_and_on(monkeypatch):
     # Default OFF: never skips, still resets S.n.
     monkeypatch.delenv("VLLM_TPU_L6_FENCE_SKIP", raising=False)
+    l6_ab._resolve()
+    l6_ab.begin_step()
     l6_fskip.S.n = 0
     assert l6_fskip.skip() is False
     l6_fskip.S.n = 3
     assert l6_fskip.skip() is False
     assert l6_fskip.S.n == 0
 
-    # Enabled ON: skips iff S.n == 0.
+    # Enabled ON (an L6 lever, read per step): skips iff S.n == 0.
     monkeypatch.setenv("VLLM_TPU_L6_FENCE_SKIP", "1")
+    l6_ab._resolve()
+    l6_ab.begin_step()
     l6_fskip.S.n = 0
     assert l6_fskip.skip() is True
     l6_fskip.S.n = 1
@@ -416,3 +420,6 @@ def test_l6_fence_skip_off_and_on(monkeypatch):
     assert runner._input_staging_fence is recorded[0]
     assert runner._unfenced_h2d_sources == []
     assert len(runner._fenced_h2d_sources) == 1
+    assert l6_ab._state["counts"] == {"fskip.skip": 2, "fskip.rec_up": 2}
+    monkeypatch.delenv("VLLM_TPU_L6_FENCE_SKIP")
+    l6_ab._resolve()
