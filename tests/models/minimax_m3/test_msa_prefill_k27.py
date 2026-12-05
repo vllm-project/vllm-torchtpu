@@ -118,7 +118,7 @@ def run(args, sc, slots=128):
     return np.asarray(o.astype(jnp.float32)), np.asarray(l)
 
 
-@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1", "w64+i4+u2+b2+p1", "w64+i4+u4+b2+g1+q2", "w64+i4+u2+b1+g1+q3+h1", "w64+i4+u4+b1+g1+q3+h1+r1+t1", "w64+i4+u4+b1+g1+q3+h1+r1+t1+s1+c2"])
+@pytest.mark.parametrize("spec", ["w64+i4+u4+b2+n2", "w32+i2+u3+b1+n1", "w64+i4+u2+b2+p1", "w64+i4+u4+b2+g1+q2", "w64+i4+u2+b1+g1+q3+h1", "w64+i4+u4+b1+g1+q3+h1+r1+t1", "w64+i4+u4+b1+g1+q3+h1+r1+t1+s1+c2", "w64+i4+u4+b1+g1+q3+h1+r1+t1+s2+f4+c2", "w128+i4+u4+b1+g1+q3+h1+r1+t1+s2+f8+c2"])
 def test_k27_close(served, spec):
     args, sc = make(128, 7)
     served(None)
@@ -152,7 +152,7 @@ def test_k27_pow2_pad(served):
     assert rel < 1e-2, rel
 
 
-@pytest.mark.parametrize("spec", ["w32+i4+u2", "w32+i4+u2+b1+g1+q3+h1+r1+t1+c2"])
+@pytest.mark.parametrize("spec", ["w32+i4+u2", "w32+i4+u2+b1+g1+q3+h1+r1+t1+c2", "w64+i4+u2+b1+g1+q3+h1+r1+t1+s2+f4+c2"])
 def test_k27_overflow_falls_back(served, spec):
     args, sc = make(64, 3)
     served(None)
