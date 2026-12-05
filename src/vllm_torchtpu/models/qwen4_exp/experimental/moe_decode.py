@@ -812,15 +812,20 @@ def _shared_slice(runner, why: list | None = None) -> tuple | None:
         if envs.QWEN4_EXP_FP4_DENSE:
             # FP4 shared expert: e2m1 + f32 [1, N] per-output-channel scales,
             # W4A16 in the kernel (accumulate_unquantized_shared widens).
+            from vllm_torchtpu.utils import fresh_buffer
+
             from .fp4pc import quant_kn
 
             q1, s1 = quant_kn(w1)
             q2, s2 = quant_kn(w2)
+            # fresh_buffer, not .clone(): a [1, N] view of the 1-D scale (clone may
+            # alias it) is re-materialized by an eager as_strided program before
+            # every step, ~58 per step at c160 (j-e1707c8c-f748-48ca-8739, +2.2 ms idle).
             return (
                 q1,
-                s1.reshape(1, -1).clone(),
+                fresh_buffer(s1.reshape(1, -1)),
                 q2,
-                s2.reshape(1, -1).clone(),
+                fresh_buffer(s2.reshape(1, -1)),
                 None if shared_gate_weight is None else shared_gate_weight.data,
             )
         return (
