@@ -391,18 +391,31 @@ def generate_mask(
     """Generates the per-batch-lane QK masks.
 
     Causal attention combines the causal, sliding-window and attention-scope
-    masks. Non-causal attention bounds keys by the tile's valid KV count only.
+    masks. Non-causal attention bounds keys by the tile's valid KV count and,
+    with a sliding window, covers keys from `q - W + 1` to the end of the
+    sequence.
     """
     b, k_heads, tq, s = shape
 
     kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
+    sliding_window = cfgs.model.sliding_window
     if not cfgs.model.causal:
-        # Every query sees its sequence's whole KV range. The causal mask stops
-        # keys at each query's position, which also keeps them off the stale
-        # tail of a partial last tile; this bound does that instead. Sliding
-        # window and attention scopes are rejected for non-causal in
-        # `RpaConfigs.validate_inputs`.
-        return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
+        # The causal mask stops keys at each query's position, which also keeps
+        # them off the stale tail of a partial last tile; this bound does that
+        # instead. Attention scopes are rejected in `RpaConfigs.validate_inputs`.
+        masks = [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
+        if sliding_window is None:
+            return masks
+        q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
+        q_iota //= cfgs.aligned_num_q_heads_per_kv_head
+        q_kv_diff = q_iota - kv_iota
+        return [
+            jnp.logical_and(
+                masks[b_idx],
+                q_kv_diff < sliding_window + step_meta.causal_offset[b_idx] - bq_start,
+            )
+            for b_idx in range(b)
+        ]
 
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
@@ -422,7 +435,7 @@ def generate_mask(
         #   offset = causal_offset - bq_start
         offset = step_meta.causal_offset[b_idx] - bq_start
         mask_b = q_kv_diff >= offset
-        if (sliding_window := cfgs.model.sliding_window) is not None:
+        if sliding_window is not None:
             mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
 
         if step_meta.local_k_start is not None:
