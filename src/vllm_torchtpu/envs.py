@@ -201,8 +201,11 @@ if TYPE_CHECKING:
     TORCH_TPU_BASE_PORT: int = 8070
     TORCH_TPU_MP_RENDEZVOUS_PORT: int | None = None
     VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
+    VLLM_TPU_DEVICE_DECODE: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
+    VLLM_TPU_DEVICE_DECODE_SAMPLERS: tuple[str, ...] | None = None
+    VLLM_TPU_DEVICE_DECODE_LOGPROBS: tuple[str, ...] | None = None
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -257,6 +260,31 @@ def env_with_choices(
         return value
 
     return _get_validated_env
+
+
+def env_choice_list(
+    env_name: str, choices: tuple[str, ...]
+) -> Callable[[], tuple[str, ...] | None]:
+    """Comma-separated subset of `choices`, any case, as a sorted tuple; None
+    when unset or when it names nothing (empty, blanks or only commas). An
+    unknown name raises, as in ``env_bool``."""
+
+    def _get_choice_list_env() -> tuple[str, ...] | None:
+        value = os.getenv(env_name)
+        if value is None:
+            return None
+        names = {name.strip().lower() for name in value.split(",") if name.strip()}
+        if not names:
+            return None
+        unknown = sorted(names - set(choices))
+        if unknown:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: unknown {unknown}. "
+                f"Valid options: {list(choices)}, comma-separated."
+            )
+        return tuple(sorted(names))
+
+    return _get_choice_list_env
 
 
 _TRUE_STRINGS = ("true", "1", "yes", "on")
@@ -1305,6 +1333,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enables steady-state fast path token substitution (direct device slicing
     # and persistent index caching) in TPUModelRunner._apply_async_token_substitution.
     "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_bool("VLLM_TPU_FAST_TOKEN_SUBSTITUTION"),
+    # Opt-in: run pure-decode steps from device-resident per-request state
+    # (runner/device_decode/); every other step stays on the stock path.
+    # Random sampling then draws its noise from a (seed, position) keyed RNG,
+    # so random token streams differ from the default (greedy ones do not).
+    "VLLM_TPU_DEVICE_DECODE": env_bool("VLLM_TPU_DEVICE_DECODE"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
@@ -1319,6 +1352,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1 <= top_k <= value // 2 and no grammar mask applies.
     "TPU_SAMPLER_TOPK_CANDIDATES": env_nonnegative_int(
         "TPU_SAMPLER_TOPK_CANDIDATES", 0
+    ),
+    # With VLLM_TPU_DEVICE_DECODE: compile the device-decode head only for
+    # these sampler graphs and logprob widths (unset: every one this
+    # configuration can reach). A batch needing another runs on the stock
+    # path. The names are device_decode.head's SAMPLER_KINDS / LOGPROB_KINDS.
+    "VLLM_TPU_DEVICE_DECODE_SAMPLERS": env_choice_list(
+        "VLLM_TPU_DEVICE_DECODE_SAMPLERS", ("greedy", "random", "top_k_top_p")
+    ),
+    "VLLM_TPU_DEVICE_DECODE_LOGPROBS": env_choice_list(
+        "VLLM_TPU_DEVICE_DECODE_LOGPROBS", ("none", "sampled", "top")
     ),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the

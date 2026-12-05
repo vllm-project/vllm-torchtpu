@@ -94,6 +94,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _adaptive_verification=None,
         _thinking_budget=None,
         _routed_experts=None,
+        _device_decode=None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(
@@ -116,6 +117,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
+        "_finish_sampled_step",
         "_update_placeholder",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -252,6 +254,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     num_reqs = len(req_ids)
     attributes = dict(
         _routed_experts=None,
+        _device_decode=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
         _pp_is_first=True,
@@ -342,6 +345,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
+        "_finish_sampled_step",
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",

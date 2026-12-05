@@ -98,6 +98,7 @@ def _make_runner(
     runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state
     runner.dp_size = dp_size
     runner.dp_rank = dp_rank
+    runner._device_decode = None
     runner.scheduler_config = SimpleNamespace(
         async_scheduling=False,
         max_num_batched_tokens=max_num_tokens,
@@ -425,6 +426,7 @@ def _make_sample_runner(
         _is_async_drafter=is_eagle3,
         _async_drafter=SimpleNamespace(draft_chunks=None, bucketed_drafts=False),
         _adaptive_verification=None,
+        _device_decode=None,
         _mtp_prefill_only=False,
         _tp_rank0_mask=None,
         _fence_spec_kv_under_token_copy=False,
@@ -451,7 +453,6 @@ def _make_sample_runner(
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
         TPUModelRunner._distributed_sampling_step_eligible,
-        TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
         TPUModelRunner._update_placeholder,
@@ -472,6 +473,7 @@ def _make_sample_runner(
         TPUModelRunner.maybe_wait_for_kv_save,
         TPUModelRunner.get_finished_kv_transfers,
         TPUModelRunner._build_kv_connector_output,
+        TPUModelRunner._finish_sampled_step,
     ):
         setattr(runner, fn.__name__, fn.__get__(runner))
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
