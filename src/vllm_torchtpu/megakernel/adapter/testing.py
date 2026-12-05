@@ -58,6 +58,8 @@ def fake_runner(
     lora_config: Any = None,
     mesh: Any = None,
     kv_cache_initialized: bool = True,
+    return_routed_experts: bool = False,
+    megakernel_forward: bool = True,
     **extra: Any,
 ) -> SimpleNamespace:
     """A CPU runner stand-in; `extra` sets (or overrides) any attribute.
@@ -110,6 +112,7 @@ def fake_runner(
         kv_transfer_config=kv_transfer_config,
         lora_config=lora_config,
         additional_config=add_cfg,
+        aux_output_config=SimpleNamespace(enabled=bool(return_routed_experts)),
     )
     runner = SimpleNamespace(
         vllm_config=vllm_cfg,
@@ -137,11 +140,13 @@ def fake_runner(
         enforce_eager=bool(enforce_eager),
         _unified_kv_layout=bool(unified_kv_layout),
         supports_mm_inputs=bool(supports_mm_inputs),
+        megakernel_forward=bool(megakernel_forward),
         lora_config=lora_config,
         _pp_is_first=True,
         _pp_is_last=True,
         _pcp_enabled=False,
         _dp_lockstep_enabled=lambda: False,
+        _megakernel=None,
     )
     for k, v in extra.items():
         setattr(runner, k, v)
