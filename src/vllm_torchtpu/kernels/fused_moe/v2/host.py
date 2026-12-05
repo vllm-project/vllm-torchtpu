@@ -186,6 +186,57 @@ WIDENED_BLOCK_BUFFERS = 2
 # a row's bytes instead.
 
 
+# The two-rung ladder's short rung: a multiple of this many rows, and no
+# shorter than LOW_RUNG_MIN (the shortest height measured on the fp4 path).
+LOW_RUNG_ALIGN = 16
+LOW_RUNG_MIN = 32
+
+
+def tile_height_rungs(
+    tile_m, rows_alloc, g_local, ep, *, num_rungs, prefill_rungs=False
+):
+    """The ascending static tile heights a build emits, ending at tile_m.
+
+    Shared by the fused_moe/v2 kernel and the experimental adaptive fused MoE
+    kernel; each passes its own `num_rungs`.
+
+    Equally spaced so that a tail tile's rounding-up waste is bounded by one
+    step. A tile height must be a whole number of ROWBLK -- it is the unit
+    every commit offset is in -- so a tile_m that does not divide into whole
+    ROWBLK steps keeps the single full height it had.
+
+    Only a TAIL tile is short, so the rungs pay in proportion to the share of
+    tiles that are tails, while their cost -- a copy of the FFN body in the
+    program text per rung -- is paid by every tile. A build gets them only
+    where a routed expert is expected to fit inside one tile, which is where
+    every tile is the tail: `rows_alloc` bounds the shard slab for the case
+    of every routed row landing on one shard, so `ep` shards' worth of it is
+    what a shard's `g_local` experts actually expect to hold.
+    `prefill_rungs` drops that bound and emits the rungs on prefill-sized
+    builds too.
+
+    A two-rung ladder puts its short rung at the expected per-expert load
+    (mean plus two standard deviations of a uniform routing, rounded up to
+    LOW_RUNG_ALIGN rows and at least LOW_RUNG_MIN) when that is below the
+    half-tile, since at decode almost every expert is a single short tile.
+    """
+    step = tile_m // num_rungs
+    if (
+        num_rungs < 2
+        or step % ROWBLK
+        or step * num_rungs != tile_m
+        or (rows_alloc > ep * g_local * tile_m and not prefill_rungs)
+    ):
+        return (tile_m,)
+    if num_rungs == 2:
+        mean = rows_alloc / (ep * g_local)
+        low = -(-int(math.ceil(mean + 2 * math.sqrt(mean))) // LOW_RUNG_ALIGN)
+        low = max(low * LOW_RUNG_ALIGN, LOW_RUNG_MIN)
+        if low < step and low % ROWBLK == 0:
+            return (low, tile_m)
+    return tuple(range(step, tile_m + 1, step))
+
+
 def align_up(v, m):
     return -(-v // m) * m
 
