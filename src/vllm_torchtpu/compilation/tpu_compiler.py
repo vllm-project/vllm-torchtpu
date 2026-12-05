@@ -246,6 +246,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    # Sizes the GLM producer's host staging arena; host memory only.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     # Stage-3 load submit after the forward dispatch (same submits).
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
