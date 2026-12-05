@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 from vllm_torchtpu.kernels.experimental.batched_rpa.schedule import SmemWrapper
+
+_LOG2_E = 1.0 / math.log(2.0)
 
 
 def flash_attention_qk_softmax(
@@ -36,14 +40,56 @@ def flash_attention_qk_softmax(
     """Flash attention kernel."""
     b, k_heads, tq, h_size = q.shape
 
+    is_decode = cfgs.mode == configs.RpaCase.DECODE
+    use_fp8_pv = cfgs.serve.use_fp8_pv(is_decode)
+    p_scale = float(cfgs.serve.fp8_p_scale)
+    # Require an exact power-of-two p_scale for the log2 shift so
+    # log2(p_scale) is exact in BF16 and cannot round up past E4M3 max (448).
+    p_scale_is_pow2 = p_scale > 0.0 and math.log2(p_scale).is_integer()
+    use_log2_fp8_softmax = (
+        use_fp8_pv
+        and p_scale_is_pow2
+        and cfgs.model.soft_cap is None
+        and not cfgs.serve.return_lse
+        and not cfgs.serve.per_token_scale
+    )
+
+    q_scale_dyn = None
     if cfgs.serve.scale_q is not None:
-        q = q / cfgs.serve.scale_q
+        if float(cfgs.serve.scale_q) != 1.0:
+            q = q / cfgs.serve.scale_q
         if jnp.issubdtype(k.dtype, jnp.floating):
             dtype_info = jnp.finfo(k.dtype)
             minval = float(dtype_info.min)
             maxval = float(dtype_info.max)
             q = jnp.clip(q, min=minval, max=maxval)
         q = q.astype(k.dtype)
+    elif cfgs.serve.use_fp8_qk(is_decode):
+        q_mode = (cfgs.serve.fp8_q_mode or "dynamic").strip().lower()
+        dtype_info = jnp.finfo(k.dtype)
+        minval = float(dtype_info.min)
+        maxval = float(dtype_info.max)
+        if q_mode == "static1":
+            q = jnp.clip(q, min=minval, max=maxval).astype(k.dtype)
+        elif q_mode == "dynamic":
+            # Keep per-row Q scaling in Q's native dtype (e.g. BF16) to minimize
+            # VPU cycles and fuse q_scale * sm_scale into one FP32 QK multiply.
+            q_abs_max = jnp.max(jnp.abs(q), axis=-1, keepdims=True)
+            q_scale_q = q_abs_max * jnp.asarray(1.0 / maxval, dtype=q.dtype)
+            q_scale_safe = jnp.where(
+                q_scale_q == 0, jnp.asarray(1.0, dtype=q.dtype), q_scale_q
+            )
+            q_scale_inv = jnp.where(
+                q_scale_q == 0,
+                jnp.asarray(0.0, dtype=q.dtype),
+                jnp.asarray(1.0, dtype=q.dtype) / q_scale_safe,
+            )
+            q = (q * q_scale_inv).astype(k.dtype)
+            q_scale_dyn = q_scale_q.astype(jnp.float32)
+        else:
+            raise ValueError(
+                f"Unsupported batched_rpa fp8_q_mode={cfgs.serve.fp8_q_mode!r}"
+            )
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         s = k.shape[-1]
@@ -63,10 +109,22 @@ def flash_attention_qk_softmax(
         )
     qk = qk.reshape(b, k_heads, tq, s)
 
-    qk *= cfgs.model.sm_scale
+    # Fuse scalar multipliers (sm_scale, static scale_q, static k_scale, and
+    # optional log2(e)) into a single FP32 VPU multiply on qk.
+    scalar_scale = float(cfgs.model.sm_scale)
+    if use_log2_fp8_softmax:
+        scalar_scale *= _LOG2_E
     if cfgs.serve.scale_q is not None:
-        qk *= cfgs.serve.scale_q
-    if k_scale is not None:
+        scalar_scale *= float(cfgs.serve.scale_q)
+    scalar_k_scale = isinstance(k_scale, (int, float))
+    if scalar_k_scale:
+        scalar_scale *= float(k_scale)
+
+    if q_scale_dyn is not None:
+        qk *= q_scale_dyn * scalar_scale
+    elif scalar_scale != 1.0:
+        qk *= scalar_scale
+    if k_scale is not None and not scalar_k_scale:
         qk *= k_scale
 
     # We convert to the output dtype after scaling, because especially for very
@@ -87,16 +145,27 @@ def flash_attention_qk_softmax(
     alpha_list = []
     m_next_list = []
 
+    exp_fn = jnp.exp2 if use_log2_fp8_softmax else jnp.exp
     for b_idx in range(cfgs.block.batch_size):
         m_curr_b = m_curr[b_idx]
         m_next_b = jnp.maximum(m_prev, m_curr_b)
-        alpha_b = jnp.exp(m_prev - m_next_b)
+        alpha_b = exp_fn(m_prev - m_next_b)
         alpha_list.append(alpha_b)
         m_next_list.append(m_next_b)
         m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
 
     m_next = jnp.stack(m_next_list, axis=0)
-    p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
+    if use_log2_fp8_softmax and float(cfgs.serve.fp8_p_scale) != 1.0:
+        # Fold fp8_p_scale directly into m_next via log2 shift (e.g. -8.0 for
+        # 256x). Both l_next and o_next scale by fp8_p_scale and cancel exactly
+        # in the final o / l division, avoiding both P * scale and PV / scale
+        # VPU passes on every KV tile.
+        p_log2_shift = jnp.asarray(
+            math.log2(float(cfgs.serve.fp8_p_scale)), dtype=m_next.dtype
+        )
+        p = jnp.exp2(qk - utils.broadcast_minor(m_next - p_log2_shift, qk.shape))
+    else:
+        p = exp_fn(qk - utils.broadcast_minor(m_next, qk.shape))
     p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
 
     l_next_list = []
@@ -144,6 +213,23 @@ def flash_attention_pv(
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
 
+    is_decode = cfgs.mode == configs.RpaCase.DECODE
+    use_fp8_pv = cfgs.serve.use_fp8_pv(is_decode)
+    p_scale = float(cfgs.serve.fp8_p_scale)
+    p_scale_is_pow2 = p_scale > 0.0 and math.log2(p_scale).is_integer()
+    p_folded_in_softmax = (
+        use_fp8_pv
+        and p_scale_is_pow2
+        and cfgs.model.soft_cap is None
+        and not cfgs.serve.return_lse
+        and not cfgs.serve.per_token_scale
+    )
+    if use_fp8_pv:
+        if not p_folded_in_softmax and p_scale != 1.0:
+            p = (p * jnp.asarray(p_scale, dtype=p.dtype)).astype(v.dtype)
+        else:
+            p = p.astype(v.dtype)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]
         pv = lax.dot(
@@ -160,10 +246,23 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
+    if use_fp8_pv:
+        v_s = float(cfgs.serve.scale_v) if cfgs.serve.scale_v is not None else 1.0
+        combined_v_scale = (
+            v_s if p_folded_in_softmax else (v_s / float(cfgs.serve.fp8_p_scale))
+        )
+        if combined_v_scale != 1.0:
+            pv = pv * combined_v_scale
+        pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
+    else:
+        pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
 
-    if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
-        pv *= cfgs.serve.scale_v
+        if (
+            not cfgs.serve.per_token_scale
+            and cfgs.serve.scale_v is not None
+            and float(cfgs.serve.scale_v) != 1.0
+        ):
+            pv *= cfgs.serve.scale_v
 
     o_next_list = []
     for b_idx in range(cfgs.block.batch_size):
