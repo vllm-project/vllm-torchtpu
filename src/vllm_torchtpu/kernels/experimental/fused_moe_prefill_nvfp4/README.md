@@ -42,6 +42,29 @@ out = fused_moe_prefill_nvfp4(
 )  # -> [T, H] bf16, all-reduced, identical on every rank
 ```
 
+### One core (whole experts, TP1)
+
+```python
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+    fused_moe_prefill_nvfp4_one_core,
+    fused_moe_prefill_nvfp4_one_core_unsupported_reason,
+)
+
+out = fused_moe_prefill_nvfp4_one_core(
+    x, w1, w2, w1_scale, w2_scale,  # whole experts: [E, H, 2*I] / [E, I, H]
+    topk_weights, topk_ids,
+    routed_scale=2.5,               # ONE_CORE_NVFP4: act_mode="w4a8", i_chunk=512
+)  # -> [T, H] bf16, routed experts only, summed on this core (no mesh)
+```
+
+`i_chunk` (default `None` = the build above) splits each routed tile into
+`I / i_chunk` chunk steps: a ring slot holds one chunk (gate columns, up columns,
+`w2` rows and their scales), and an `F32 [tile_rows, H]` VMEM accumulator sums
+the chunks before the BF16 slab rows are written. At `i_chunk = I / 4` each
+chunk is one TP4 rank's slice, with the same per-row intermediate requant. The
+shared expert stays with the caller (`shared_* = None`), invalid routes read a
+zero row the kernel writes, and `axis_name=None` sums each token locally.
+
 ## Activation Modes
 
 - **`act_mode="w4a16"` (Default / Primary)**: Gathers BF16 token rows into VMEM,
