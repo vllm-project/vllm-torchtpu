@@ -655,6 +655,15 @@ def fill(
         ).reshape(-1)
         pg = ptab.reshape(-1)[flat].reshape(cap, pieces)
         pg = torch.where(live_t[:, None] & (col < ct_cap), pg, torch.zeros_like(pg))
+        if d.get("spread"):
+            # The tile tables laid by serving-roofline bottomup/templates/qsa_tiles.py
+            # index_tables_spread, the bench's own lay: a tile's pieces past its
+            # request's scanned pages and the padding tiles on pages apart from the
+            # copies around them; every value kept.
+            QT = importlib.import_module("bottomup.templates.qsa_tiles")
+            pages_q = -(-owned // d["cpage"])
+            live = QT.tile_live(pages_q[tjc], tk, pieces, torch)
+            pg, itile = QT.index_tables_spread(pg, itile, live, nraw, ntiles)
         pi_, pm_, pr_ = d["prefix_i"], d["prefix_m"], d["prefix_r"]
         out[f"{pi_}_req"] = pad(f"{pi_}_req", req)
         out[f"{pi_}_itile"] = pad(f"{pi_}_itile", itile)
