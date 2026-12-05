@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.qsa_decode_cases import (  # noqa: F401
     Q_HEADS,
     RATIO,
@@ -138,7 +139,7 @@ def test_schedule_lands_tile_pages_consecutively(monkeypatch):
         np.testing.assert_array_equal(tile[:, 1], i * page)
 
 
-@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("offset", ci_cases([0, 1], 1))
 def test_lean_fetch_lowers_for_tpu7x(monkeypatch, offset):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: TPU7X)
     monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_LEAN_FETCH", True)
@@ -165,7 +166,7 @@ def test_lean_fetch_lowers_for_tpu7x(monkeypatch, offset):
     assert 'kernel_name = "RPAm' not in text
 
 
-@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("offset", ci_cases([0, 1]))
 def test_fast_fetch_lowers_for_tpu7x(monkeypatch, offset):
     """The full-tile (fast) fetch lowers to Mosaic."""
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: TPU7X)

@@ -28,6 +28,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa
 
 streamindex = importlib.import_module(
@@ -201,7 +202,7 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("chunk", [4, 8])
+@pytest.mark.parametrize("chunk", ci_cases([4, 8]))
 def test_token_windows_cut_requests_and_keep_positions(monkeypatch, interpret, chunk):
     """Windows smaller than a step split requests across scan iterations."""
     q_lens, context, tokens = CASES["ragged_1_to_4"]
@@ -340,7 +341,7 @@ def test_single_token_block_only_on_single_token_steps(monkeypatch, tokens, expe
         ("VLLM_TPU_QSA_INDEXER_HOIST_META", "VLLM_TPU_QSA_INDEXER_MIXED_ONLY"),
     ],
 )
-@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize("case", ci_cases(sorted(CASES), "ragged_1_to_4"))
 def test_indexer_step_flags_keep_the_selection(monkeypatch, interpret, case, flags):
     """Hoisting the step metadata and scoring every request in the mixed pass
     select exactly the blocks the default shared stream selects."""
@@ -390,10 +391,10 @@ def test_pool_page_ids_match_the_expanded_table(slot):
                 assert int(got) == int(want), (seq, k)
 
 
-@pytest.mark.parametrize("chunk", [1 << 20, 4])
-@pytest.mark.parametrize("slot", [0, 1, 7])
-@pytest.mark.parametrize("kv_block", [256, 1024])
-@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize("chunk", ci_cases([1 << 20, 4], 4))
+@pytest.mark.parametrize("slot", ci_cases([0, 1, 7], 1))
+@pytest.mark.parametrize("kv_block", ci_cases([256, 1024]))
+@pytest.mark.parametrize("case", ci_cases(sorted(CASES), "ragged_1_to_4"))
 def test_pool_page_table_keeps_the_selection(
     monkeypatch, interpret, case, kv_block, slot, chunk
 ):

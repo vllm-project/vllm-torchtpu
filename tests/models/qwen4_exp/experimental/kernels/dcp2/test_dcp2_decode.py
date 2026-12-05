@@ -30,6 +30,7 @@ import jax
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     DEFAULT_TOL,
     ON_TPU,
@@ -197,7 +198,7 @@ def check_case(case, attend=reference_attend, combine=None, check_partials=True)
 
 
 @pytest.mark.parametrize("adapter", list(ADAPTERS.values()), ids=list(ADAPTERS))
-@pytest.mark.parametrize("rows", sorted(SEATS))
+@pytest.mark.parametrize("rows", ci_cases(sorted(SEATS), 8))
 def test_decode_dcp_matches_replicated(rpa_stand_in, interpret, rows, adapter):
     case = decode_case(np.random.default_rng(rows), SEATS[rows], pad_rows=PAD_ROWS)
     assert len(case.lengths) == rows + PAD_ROWS
@@ -238,7 +239,7 @@ DECODE_FAULTS = {
 }
 
 
-@pytest.mark.parametrize("fault", sorted(DECODE_FAULTS))
+@pytest.mark.parametrize("fault", ci_cases(sorted(DECODE_FAULTS)))
 def test_decode_fault_controls_are_detected(rpa_stand_in, interpret, fault):
     case = decode_case(np.random.default_rng(32), SEATS[32], pad_rows=PAD_ROWS)
     # Only the final gated comparison against the replicated oracle decides.
@@ -289,7 +290,7 @@ def _dcp_metadata_implemented():
     not _dcp_metadata_implemented(),
     reason="virtual_page_metadata(dcp=...) not landed (set6)",
 )
-@pytest.mark.parametrize("rows", [32, 96])
+@pytest.mark.parametrize("rows", ci_cases([32, 96]))
 def test_production_dcp_metadata_is_exact(interpret, rows):
     case = decode_case(np.random.default_rng(rows + 1), SEATS[rows], pad_rows=PAD_ROWS)
     for r in range(D):

@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     D,
     build_layout,
@@ -205,12 +206,13 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("main_slot", [-1, 0, 1])
-@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize("main_slot", ci_cases([-1, 0, 1], 0))
+@pytest.mark.parametrize("case", ci_cases(sorted(CASES), "verify"))
 def test_owned_writes_match_replicated(interpret, case, main_slot):
     check_dcp_writes(production_writes, *CASES[case], main_slot=main_slot)
 
 
+@pytest.mark.nightly
 def test_owned_writes_prefill_chunk_2048(interpret):
     """A 2048-token chunk on a 1152-token cached prefix (not a multiple of B;
     128-aligned so the bulk tile writer runs, as for served chunks; the
@@ -221,7 +223,7 @@ def test_owned_writes_prefill_chunk_2048(interpret):
 
 @pytest.mark.parametrize(
     "fault",
-    [writes_also_unowned, writes_flipped_owner, writes_replicated_span],
+    ci_cases([writes_also_unowned, writes_flipped_owner, writes_replicated_span]),
     ids=lambda f: f.__name__,
 )
 def test_write_fault_controls_are_detected(interpret, fault):

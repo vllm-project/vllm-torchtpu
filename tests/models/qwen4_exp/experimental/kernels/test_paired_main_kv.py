@@ -29,6 +29,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa, qsa_rpa
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill import (  # noqa: E501
     block_sparse_gqa_attention,
@@ -91,7 +92,8 @@ WRITE_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(WRITE_CASES))
+# The bulk-tile and per-row cases cost over a minute each in interpret mode.
+@pytest.mark.parametrize("case", ci_cases(sorted(WRITE_CASES), "decode"))
 def test_paired_writes_match_unpacked_rows_and_keep_partner(interpret, case):
     starts, context = WRITE_CASES[case]
     table = np.asarray([[3, 5], [1, 4], [2, 0]], np.int32)[: len(context)]

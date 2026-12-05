@@ -37,6 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     D,
     build_layout,
@@ -106,7 +107,7 @@ def _reference_route(original, monkeypatch, name):
     monkeypatch.setattr(qsa_rpa, name, route)
 
 
-@pytest.fixture(params=["reference", "production"])
+@pytest.fixture(params=ci_cases(["reference", "production"], "production"))
 def partial_kernels(request, monkeypatch):
     if request.param == "production":
         if not _implemented():
@@ -246,7 +247,7 @@ OP_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(OP_CASES))
+@pytest.mark.parametrize("case", ci_cases(sorted(OP_CASES), "verify"))
 def test_dcp_op_matches_replicated_op(
     interpret, rpa_stand_in, monkeypatch, partial_kernels, case
 ):

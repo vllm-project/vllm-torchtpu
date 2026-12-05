@@ -18,6 +18,7 @@ import jax
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.qsa_step_harness import (  # noqa: F401 (fixture)
     LAYOUTS,
     interpret,
@@ -53,9 +54,11 @@ def written(monkeypatch, run_write, args, options):
 
 
 @pytest.mark.parametrize(
-    "layout", ["fp8_paired_slot1_packed_k", "fp8_whole_rows", "bf16_whole_rows"]
+    "layout",
+    ci_cases(["fp8_paired_slot1_packed_k", "fp8_whole_rows", "bf16_whole_rows"]),
 )
-@pytest.mark.parametrize("case", sorted(CASES))
+# One per-pair (verify) and one tiled (prefill) step in the PR CPU step.
+@pytest.mark.parametrize("case", ci_cases(sorted(CASES), "verify", "prefill_aligned"))
 def test_run_writer_matches_write_compressed(
     interpret,  # noqa: F811
     monkeypatch,

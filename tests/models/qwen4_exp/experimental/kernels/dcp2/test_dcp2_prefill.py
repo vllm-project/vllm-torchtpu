@@ -28,6 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     D,
     check_gated,
@@ -76,7 +77,7 @@ def check_prefill(case, attend=None, combine=None, check_partials=True):
     return reports
 
 
-@pytest.mark.parametrize("name", sorted(CHUNKS))
+@pytest.mark.parametrize("name", ci_cases(sorted(CHUNKS), "c2048_p1234"))
 def test_prefill_dcp_matches_replicated(name):
     spec = CHUNKS[name]
     case = prefill_case(
@@ -94,7 +95,7 @@ PREFILL_FAULTS = {
 }
 
 
-@pytest.mark.parametrize("fault", sorted(PREFILL_FAULTS))
+@pytest.mark.parametrize("fault", ci_cases(sorted(PREFILL_FAULTS), "owner_flipped"))
 def test_prefill_fault_controls_are_detected(fault):
     case = prefill_case(np.random.default_rng(11), [(1234, 2048)], budget=128)
     with pytest.raises(AssertionError):
