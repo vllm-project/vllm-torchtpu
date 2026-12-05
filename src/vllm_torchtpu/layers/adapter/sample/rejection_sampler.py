@@ -1345,8 +1345,7 @@ def _gather_rank_tokens_and_assemble(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def synthetic_sample_rows_and_assemble_keyed(
+def _synthetic_sample_rows_and_assemble_keyed_impl(
     logit_rows: torch.Tensor,
     rank: torch.Tensor,
     recover_draft: torch.Tensor,
@@ -1393,6 +1392,11 @@ def synthetic_sample_rows_and_assemble_keyed(
         max_draft_tokens,
     )
     return out, rng_counter + 1
+
+
+synthetic_sample_rows_and_assemble_keyed = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_synthetic_sample_rows_and_assemble_keyed_impl)
 
 
 # ---------------------------------------------------------------------------

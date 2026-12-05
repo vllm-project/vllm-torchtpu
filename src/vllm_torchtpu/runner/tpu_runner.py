@@ -133,6 +133,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
     _synthetic_sample_and_assemble_rng_impl,
+    _synthetic_sample_rows_and_assemble_keyed_impl,
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
     random_rejection_sample_keyed,
@@ -5433,7 +5434,7 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = self._sampler_applies_topk_topp()
         apply_top_k = self._sampler_applies_top_k()
         self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
-        out, self._synthetic_rng_counter = self.synthetic_verify_head(
+        head_args = (
             hidden_states,
             md.draft_token_ids,
             md.draft_lengths,
@@ -5444,6 +5445,8 @@ class TPUModelRunner(GPUModelRunner):
             md.final_logits_indices,
             self._get_synthetic_rng_counter(),
             self.rejection_sampler.synthetic_conditional_rates,
+        )
+        sample_args = (
             temperatures,
             top_k,
             top_p,
@@ -5452,6 +5455,14 @@ class TPUModelRunner(GPUModelRunner):
             apply_topk_topp,
             apply_top_k,
         )
+        if self._synthetic_head_rows_split(md.draft_lengths.shape[0]):
+            out, self._synthetic_rng_counter = self.synthetic_verify_head_rows(
+                *head_args, self._synthetic_row_rank, *sample_args
+            )
+        else:
+            out, self._synthetic_rng_counter = self.synthetic_verify_head(
+                *head_args, *sample_args
+            )
         md.synthetic_output = out
         return out
 
@@ -8379,18 +8390,21 @@ class TPUModelRunner(GPUModelRunner):
             if envs.TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS
             else target_logits_indices
         )
+        head_args = (
+            hidden,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            target_logits_indices,
+            bonus_logits_indices,
+            final_logits_indices,
+            counter,
+            self.rejection_sampler.synthetic_conditional_rates,
+        )
+        split = self._synthetic_head_rows_split(num_reqs)
         for variant in variants:
-            out, _ = self.synthetic_verify_head(
-                hidden,
-                draft_token_ids,
-                draft_lengths,
-                segment_ids,
-                group_indices,
-                target_logits_indices,
-                bonus_logits_indices,
-                final_logits_indices,
-                counter,
-                self.rejection_sampler.synthetic_conditional_rates,
+            sample_args = (
                 temps,
                 top_k,
                 top_p,
@@ -8399,6 +8413,12 @@ class TPUModelRunner(GPUModelRunner):
                 variant.get("apply_topk_topp", True),
                 variant.get("apply_top_k", True),
             )
+            if split:
+                out, _ = self.synthetic_verify_head_rows(
+                    *head_args, self._synthetic_row_rank, *sample_args
+                )
+            else:
+                out, _ = self.synthetic_verify_head(*head_args, *sample_args)
             synchronize_tensors(out)
 
     def _precompile_spec_glue(self) -> None:
@@ -10293,6 +10313,12 @@ class TPUModelRunner(GPUModelRunner):
         rank's block of the selected rows (block ``rank`` of ``tp``), full
         vocabulary. Each rank's LM head shard of every row goes out in one
         all-to-all, 1/tp of the all-gather's bytes."""
+        return self._selected_logit_rows(hidden_states, indices_do_sample)
+
+    def _selected_logit_rows(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        """`compute_selected_logit_rows`' body, for the programs that hold it."""
         from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group
 
@@ -10410,6 +10436,72 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def synthetic_verify_head_rows(
+        self,
+        hidden_states: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        final_logits_indices: torch.Tensor,
+        rng_counter: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor,
+        rank: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        max_draft_tokens: int,
+        topk_candidates: int,
+        apply_topk_topp: bool,
+        apply_top_k: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`synthetic_verify_head` with the rows split over the TP ranks
+        (`_synthetic_rows_split`, TPU_SAMPLER_KEYED_RNG):
+        synthetic_verify_rows_rng, compute_selected_logit_rows on its rows,
+        then synthetic_sample_rows_and_assemble_keyed, in one program."""
+        accepted_count, rows, recover_draft, rng_counter = (
+            _synthetic_verify_rows_rng_impl(
+                draft_token_ids,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                target_logits_indices,
+                bonus_logits_indices,
+                final_logits_indices,
+                rng_counter,
+                synthetic_conditional_rates,
+            )
+        )
+        logit_rows = self._selected_logit_rows(hidden_states, rows)
+        return _synthetic_sample_rows_and_assemble_keyed_impl(
+            logit_rows,
+            rank,
+            recover_draft,
+            accepted_count,
+            temperatures.to(logit_rows.dtype),
+            top_k,
+            top_p,
+            rng_counter,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+
+    def _synthetic_head_rows_split(self, padded_num_reqs: int) -> bool:
+        """Whether the fused synthetic verify head splits its rows over the
+        TP ranks: the row split applies and its sampler is the keyed one."""
+        return bool(envs.TPU_SAMPLER_KEYED_RNG) and self._synthetic_rows_split(
+            padded_num_reqs
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

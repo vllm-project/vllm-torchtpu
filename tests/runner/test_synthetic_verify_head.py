@@ -24,14 +24,14 @@ from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     _synthetic_sample_and_assemble_rng_impl,
+    _synthetic_sample_rows_and_assemble_keyed_impl,
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
-def _head_body():
-    fn = TPUModelRunner.synthetic_verify_head
+def _head_body(fn=TPUModelRunner.synthetic_verify_head):
     return getattr(fn, "_torchdynamo_orig_callable", fn)
 
 
@@ -104,6 +104,66 @@ def test_fused_head_matches_three_programs(num_reqs, padded_reqs, padded_len, va
         assert torch.equal(out, ref)
         assert int(c3) == int(c2) == int(counter) + 2
         counter = c3
+
+
+@pytest.mark.parametrize("tp,num_reqs,padded_reqs,padded_len", [(8, 5, 8, 48), (8, 11, 16, 96)])
+def test_fused_rows_head_matches_split_programs(monkeypatch, tp, num_reqs, padded_reqs, padded_len):
+    """With the rows split over the TP ranks, every rank's fused head
+    (synthetic_verify_head_rows) samples the block the three-program split
+    sequence samples (synthetic_verify_rows_rng, its rows of the logits,
+    synthetic_sample_rows_and_assemble_keyed), bit for bit, and advances the
+    counter the same."""
+    k, hidden, vocab = 7, 64, 512
+    gen = torch.Generator().manual_seed(tp * 1000 + padded_len)
+    w = torch.randn(hidden, vocab, generator=gen).to(torch.bfloat16)
+    hs = torch.randn(padded_len, hidden, generator=gen).to(torch.bfloat16)
+    draft, lens, seg, grp, target, bonus, final = _inputs(
+        num_reqs, padded_reqs, k, padded_len, gen
+    )
+    rates = torch.tensor(
+        unconditional_to_conditional_rates([0.82, 0.66, 0.5, 0.38, 0.29, 0.22, 0.17]),
+        dtype=torch.float32,
+    )
+    temps_req = torch.ones(padded_reqs)
+    temps_req[:num_reqs] = torch.linspace(0.3, 1.3, num_reqs)
+    top_k = torch.zeros((padded_reqs, 1), dtype=torch.int32)
+    top_p = torch.ones((padded_reqs, 1))
+    top_p[:num_reqs] = 0.95
+    counter = torch.tensor(initial_rng_counter(3), dtype=torch.int32)
+    per_rank = padded_reqs // tp
+    blocks: list[torch.Tensor] = []
+
+    def fake_gather(x, dim=0):
+        blocks.append(x.clone())
+        return torch.zeros(padded_reqs, dtype=x.dtype)
+
+    import vllm_torchtpu.distributed.pallas_all_reduce as par
+
+    monkeypatch.setattr(par, "tp_all_gather", fake_gather)
+    for rank in range(tp):
+        rank_t = torch.tensor([rank], dtype=torch.int32)
+
+        def rank_rows(h, rows, rank=rank):
+            logits = torch.index_select(h, 0, rows) @ w
+            return logits[rank * per_rank : (rank + 1) * per_rank]
+
+        acc, rows, rec, c1 = _synthetic_verify_rows_rng_impl(
+            draft, lens, seg, grp, target, bonus, final, counter, rates
+        )
+        logit_rows = rank_rows(hs, rows)
+        _, c2 = _synthetic_sample_rows_and_assemble_keyed_impl(
+            logit_rows, rank_t, rec, acc, temps_req.to(logit_rows.dtype).unsqueeze(1),
+            top_k, top_p, c1, draft, lens, seg, grp, k, apply_top_k=False,
+        )
+        fake_self = types.SimpleNamespace(_selected_logit_rows=rank_rows)
+        _, c3 = _head_body(TPUModelRunner.synthetic_verify_head_rows)(
+            fake_self, hs, draft, lens, seg, grp, target, bonus, final, counter, rates,
+            rank_t, temps_req.to(torch.float32).unsqueeze(1), top_k, top_p, k,
+            0, True, False,
+        )
+        assert int(c3) == int(c2) == int(counter) + 2
+        ref_block, fused_block = blocks[-2:]
+        assert torch.equal(fused_block, ref_block)
 
 
 def test_fusion_applies_only_to_decode_only_chunks(monkeypatch):
