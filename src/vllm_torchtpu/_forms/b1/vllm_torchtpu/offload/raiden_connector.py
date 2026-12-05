@@ -891,8 +891,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tel[name] = tel.get(name, 0) + n
         if self.__dict__.get("_victim_written", False):
             # Passes built whose output the engine has not taken: the steps in
-            # flight (12 on a PP8 ring prefill). Growing without bound means
-            # the output hook never fires and nothing is stored.
+            # flight before this one (11 on a loaded PP8 ring prefill). Growing
+            # without bound means the output hook never fires and nothing is
+            # stored.
             tel["victim_passes_unanswered"] = tap.step - tap.done
         if keep:
             manager = self._raiden_manager
