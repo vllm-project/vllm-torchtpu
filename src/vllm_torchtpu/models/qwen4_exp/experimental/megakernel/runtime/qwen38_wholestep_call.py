@@ -105,6 +105,7 @@ _IDX_LOGGED: set[str] = set()
 _GDNINK_RF_LOGGED: set[int] = set()
 _QX_LOGGED = False
 _SELLOOP_LOGGED = False
+_SCAN_LOGGED = False
 _KVW_LOGGED = False
 
 
@@ -196,7 +197,40 @@ def _idx_options() -> dict[str, Any]:
             " ".join(f"{k}={v}" for k, v in sorted(out.items())),
             envs.VLLM_TPU_MK_TABLE_SLIM,
         )
-    return dict(out, **_qx_options())
+    return dict(out, **_qx_options(), **_scan_options(out))
+
+
+def scan_bound_on(idx: dict[str, Any]) -> bool:
+    """`VLLM_TPU_MK_SCAN_BOUND=1` (HXSCAN) for the indexer options `idx`; refused
+    without the radix-2 thresholds or with `VLLM_TPU_MK_INDEXER_FAST_THR` (another
+    threshold search)."""
+    if str(envs.VLLM_TPU_MK_SCAN_BOUND) != "1":
+        return False
+    if idx.get("radix_bits") != 2:
+        raise ValueError(
+            "q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND=1 needs VLLM_TPU_MK_SELECT_RADIX=2 "
+            "(the radix-2 thresholds)"
+        )
+    if envs.VLLM_TPU_MK_INDEXER_FAST_THR:
+        raise ValueError(
+            "q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND=1 replaces the threshold search; "
+            "unset VLLM_TPU_MK_INDEXER_FAST_THR"
+        )
+    return True
+
+
+def _scan_options(idx: dict[str, Any]) -> dict[str, Any]:
+    """`{"scan_bound": 1}` when `scan_bound_on(idx)`, with one engagement line."""
+    global _SCAN_LOGGED
+    if not scan_bound_on(idx):
+        return {}
+    if not _SCAN_LOGGED:
+        _SCAN_LOGGED = True
+        logging.getLogger("vllm." + __name__).info(
+            "q38 HXSCAN whole step: VLLM_TPU_MK_SCAN_BOUND=1 (chunk-bounded radix-2 "
+            "thresholds, 16 classes, rolled passes)"
+        )
+    return {"scan_bound": 1}
 
 
 def _selloop_options() -> dict[str, Any]:

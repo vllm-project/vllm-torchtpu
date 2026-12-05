@@ -67,7 +67,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, bswitch
 from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
 from vllm_torchtpu.megakernel.core.spec import ScratchReq
 
@@ -127,6 +127,87 @@ def thresholds_radix2(bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G:
         t = jnp.where(cnt(eq & (ids < cand)) < need, cand, t)
     tmax = jnp.where(over & (cnt(eq) > need), t, G)
     return thr, tmax
+
+
+def scan_rows(S: int) -> int:
+    """Sublane rows per HXSCAN class: S / 16, at least one (8, 128) tile."""
+    return min(S, max(8, S // 16))
+
+
+def thresholds_radix2_rolled(
+    bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int
+):
+    """`thresholds_radix2` with the value and tie passes as fori_loops: the same
+    candidates, counts and selects in the same order, so identical `(thr, tmax)`."""
+    cnt = lambda m: jnp.sum(m.astype(I32), axis=(1, 2), keepdims=True)  # noqa: E731
+    over = nv > K
+    one = jnp.int32(1)
+
+    def vpass(i: Any, lo: jax.Array) -> jax.Array:
+        b = 29 - 2 * i
+        c1 = lo | jnp.left_shift(one, b)
+        c2 = lo | jnp.left_shift(one * 2, b)
+        c3 = lo | jnp.left_shift(one * 3, b)
+        n1, n2, n3 = cnt(bits >= c1), cnt(bits >= c2), cnt(bits >= c3)
+        return jnp.where(
+            n3 >= K, c3, jnp.where(n2 >= K, c2, jnp.where(n1 >= K, c1, lo))
+        )
+
+    lo = jax.lax.fori_loop(0, 15, vpass, jnp.zeros(nv.shape, I32))
+    cand = lo | 1
+    lo = jnp.where(cnt(bits >= cand) >= K, cand, lo)
+    thr = jnp.where(over, lo, 0)
+    eq = bits == thr
+    need = K - cnt(bits > thr)
+    nb = int(G - 1).bit_length()
+    npass = len(range(nb - 2, -1, -2))
+
+    def tpass(i: Any, t: jax.Array) -> jax.Array:
+        b = (nb - 2) - 2 * i
+        c1 = t | jnp.left_shift(one, b)
+        c2 = t | jnp.left_shift(one * 2, b)
+        c3 = t | jnp.left_shift(one * 3, b)
+        n1 = cnt(eq & (ids < c1))
+        n2 = cnt(eq & (ids < c2))
+        n3 = cnt(eq & (ids < c3))
+        return jnp.where(
+            n3 < need, c3, jnp.where(n2 < need, c2, jnp.where(n1 < need, c1, t))
+        )
+
+    t = jnp.zeros(nv.shape, I32)
+    if npass:
+        t = jax.lax.fori_loop(0, npass, tpass, t)
+    if nb % 2:
+        cand = t | 1
+        t = jnp.where(cnt(eq & (ids < cand)) < need, cand, t)
+    tmax = jnp.where(over & (cnt(eq) > need), t, G)
+    return thr, tmax
+
+
+def thresholds_radix2_bounded(
+    bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int
+):
+    """q38 HXSCAN (`scan_bound`, VLLM_TPU_MK_SCAN_BOUND): `thresholds_radix2` over the
+    first `scan_rows(S) * k` sublane rows only, `k` the class covering the rows'
+    largest visible count; groups past it hold -1 and never count, so identical
+    `(thr, tmax)`. The classes are static widths picked by `bswitch`; each runs the
+    rolled passes, so the 16 classes cost about one unrolled copy of code."""
+    n, S, _ = bits.shape
+    CR = scan_rows(S)
+    NC = S // CR
+    assert S % CR == 0, (S, CR)
+    key = (n, S, NC)
+    SCAN_TRACES[key] = SCAN_TRACES.get(key, 0) + 1
+    k = jnp.clip((jnp.max(nv) + (CR * 128 - 1)) // (CR * 128), 1, NC)
+
+    def cls(j: int) -> Any:
+        sv = CR * (j + 1)
+        return lambda: thresholds_radix2_rolled(bits[:, :sv], ids[:, :sv], nv, K, G)
+
+    return bswitch(k - 1, [cls(j) for j in range(NC)])
+
+
+SCAN_TRACES: dict = {}  # (rows, S, classes) -> traced bounded thresholds (tests)
 
 
 def _union_pass_rows(
@@ -201,6 +282,7 @@ class _IdxMixin:
         radix_bits: int = 1,
         union_qsplit: int = 0,
         table_prefetch: bool = False,
+        scan_bound: int = 0,
         **kw: Any,
     ) -> None:
         super().__init__(**kw)
@@ -209,7 +291,12 @@ class _IdxMixin:
             int(union_qsplit),
             bool(table_prefetch),
         )
+        self.scan_bound = int(scan_bound)
         assert self.radix_bits in (1, 2), radix_bits
+        assert not self.scan_bound or self.radix_bits == 2, (
+            "scan_bound needs the radix-2 thresholds",
+            radix_bits,
+        )
         assert self.union_qsplit in (0, 1, 2), union_qsplit
         assert not self.table_prefetch or (self.hbm_tables and self.n_layers > 0), (
             "prefetch: per-layer HBM tables"
@@ -222,6 +309,8 @@ class _IdxMixin:
         if self.fast_thr and bits.shape[1] <= 1023:
             return ix.thresholds(bits, ids, nv, K, G, fast=True)
         if self.radix_bits == 2:
+            if self.scan_bound:
+                return thresholds_radix2_bounded(bits, ids, nv, K, G)
             return thresholds_radix2(bits, ids, nv, K, G)
         return ix.thresholds(bits, ids, nv, K, G)
 
