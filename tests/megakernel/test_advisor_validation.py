@@ -27,6 +27,13 @@ from typing import cast
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    ADVISOR_DATA_DIR,
+    ROUND_HALF_UNIT_US,
+    build_preset_workload,
+    minimal_valid_core_layout,
+    scope_by_name,
+)
 from tests.megakernel.test_advisor_bounds import (
     case_chips,
     case_layouts,
@@ -59,9 +66,7 @@ from vllm_torchtpu.megakernel.advisor.verdict import _scope_sync_boundaries
 from vllm_torchtpu.megakernel.core import errors
 from vllm_torchtpu.megakernel.core.exec_spec import Tiles
 
-MEASURED_CORPUS_PATH = (
-    Path(__file__).resolve().parent / "data" / "advisor" / "measured_points.json"
-)
+MEASURED_CORPUS_PATH = ADVISOR_DATA_DIR / "measured_points.json"
 REQUIRED_MEASURED_KEYS = frozenset(
     {
         "id",
@@ -103,7 +108,6 @@ ALL_SCOPES = ("per_op", "single_layer", "layer_group", "whole_step")
 COMPARISON_WORKLOAD = advisor.WorkloadSpec(
     phase="decode", batch=16, context=4096, objective="both"
 )
-ROUND_HALF_UNIT_US = 0.005
 ROUND_EPS_US = 1e-9
 TWO_FIELD_ROUND_TOL_US = 2 * ROUND_HALF_UNIT_US + ROUND_EPS_US
 THREE_FIELD_ROUND_TOL_US = 3 * ROUND_HALF_UNIT_US + ROUND_EPS_US
@@ -167,13 +171,6 @@ def _build_workload_from_point(point: dict[str, object]) -> advisor.WorkloadSpec
         pcp=int(str(workload_raw.get("pcp", defaults.pcp))),
         moe_mode=MOE_MODES[moe_str],
     )
-
-
-def _scope_by_name(
-    report: advisor.AdvisorReport, name: advisor.FusionScope
-) -> advisor.ScopeEstimate:
-    """Return the `ScopeEstimate` matching `name` from `report`."""
-    return next(scope_est for scope_est in report.scopes if scope_est.scope == name)
 
 
 def _install_counting_eval(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -311,23 +308,25 @@ def _small_dense_profile() -> advisor.ModelProfile:
 def test_floor_ordering_and_monotonicity_across_models(model_slug: str) -> None:
     """Verify band ordering and batch/context monotonicity across shipped presets."""
     decode_layout = advisor.DEPLOYMENT_PRESETS[model_slug].decode
-    small_batch = 4
-    large_batch = 32
     short_context = 8192
     long_context = 32768
-    workload_small = advisor.WorkloadSpec(
-        phase="decode",
-        batch=small_batch,
+    workload_small = build_preset_workload(
+        model_slug,
+        "decode",
+        use_decode_layout=True,
+        batch=4,
         context=short_context,
         osl=1,
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
-        pp=decode_layout.pp,
-        dcp=decode_layout.dcp,
-        pcp=decode_layout.pcp,
     )
-    workload_large_batch = dataclasses.replace(workload_small, batch=large_batch)
+    assert workload_small.batch % decode_layout.dp == 0
+    workload_large_batch = build_preset_workload(
+        model_slug,
+        "decode",
+        use_decode_layout=True,
+        batch=max(32, workload_small.batch * 2),
+        context=short_context,
+        osl=1,
+    )
     workload_long_context = dataclasses.replace(workload_small, context=long_context)
 
     report_small = advisor.advise(model_slug, workload_small, "tpu7x")
@@ -345,9 +344,9 @@ def test_floor_ordering_and_monotonicity_across_models(model_slug: str) -> None:
             )
             assert scope_est.step_achievable_us <= scope_est.step_achievable_upper_us
 
-    small_per_op = _scope_by_name(report_small, "per_op")
-    large_per_op = _scope_by_name(report_large_batch, "per_op")
-    long_per_op = _scope_by_name(report_long_context, "per_op")
+    small_per_op = scope_by_name(report_small, "per_op")
+    large_per_op = scope_by_name(report_large_batch, "per_op")
+    long_per_op = scope_by_name(report_long_context, "per_op")
     assert small_per_op.step_floor_strict_us < large_per_op.step_floor_strict_us
     assert small_per_op.step_floor_strict_us <= long_per_op.step_floor_strict_us
 
@@ -366,17 +365,14 @@ def test_all_scopes_satisfy_band_ordering_and_empirical_bracket(
     )
     chunk_size = 1024 if phase in ("prefill", "mixed") else 0
     pcp = 2 if phase in ("prefill", "mixed") else 1
-    workload = advisor.WorkloadSpec(
-        phase=phase,
+    workload = build_preset_workload(
+        model_slug,
+        phase,
+        use_decode_layout=True,
         batch=1 if phase == "prefill" else 16,
         isl=4096,
         chunk_size=chunk_size,
         spec_tokens=spec_tokens,
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
-        pp=decode_layout.pp,
-        dcp=decode_layout.dcp,
         pcp=pcp,
         layer_groups=(profile.num_layers,),
     )
@@ -416,7 +412,7 @@ def test_measured_corpus_empirical_bracket() -> None:
         )
         assert report.ranking_metric == "step_bound_us"
         assert report.active_tokens == int(str(point["rows"]))
-        target_scope = _scope_by_name(report, point["scope"])
+        target_scope = scope_by_name(report, point["scope"])
         measured_step_us = float(str(point["step_time_us"]))
         assert (
             target_scope.step_floor_strict_us
@@ -661,7 +657,7 @@ def test_layout_comparison_rows_print_chips(
             ),
             chip,
         )
-        stage_bound_us = _scope_by_name(
+        stage_bound_us = scope_by_name(
             stage_rep, stage_rep.recommended_scope
         ).step_bound_us
         expected_tput = (total_batch / expected_chips) / (stage_bound_us * 1e-6)
@@ -753,8 +749,8 @@ def test_asymptotic_decode_intensity_and_vmem_fit_headroom() -> None:
         "tpu7x",
     )
     assert q_b16_long.ridge_tokens <= q_b16.ridge_tokens
-    b16_weight_gb = _scope_by_name(q_b16, "per_op").step_weight_gb
-    b128_weight_gb = _scope_by_name(q_b128, "per_op").step_weight_gb
+    b16_weight_gb = scope_by_name(q_b16, "per_op").step_weight_gb
+    b128_weight_gb = scope_by_name(q_b128, "per_op").step_weight_gb
     routed_weight_ratio = b128_weight_gb / b16_weight_gb
     assert q_b128.ridge_tokens <= round(q_b16.ridge_tokens * routed_weight_ratio) + 1
 
@@ -793,9 +789,9 @@ def test_asymptotic_decode_intensity_and_vmem_fit_headroom() -> None:
     )
     assert r_alias.vmem_budget_mib == expected_vmem_mib
     assert r_no_alias.vmem_budget_mib == advisor.fit_vmem_budget_bytes() / (1 << 20)
-    whole_alias = _scope_by_name(r_alias, "whole_step")
-    whole_no_alias = _scope_by_name(r_no_alias, "whole_step")
-    whole_dispatched = _scope_by_name(r_no_alias_disp, "whole_step")
+    whole_alias = scope_by_name(r_alias, "whole_step")
+    whole_no_alias = scope_by_name(r_no_alias, "whole_step")
+    whole_dispatched = scope_by_name(r_no_alias_disp, "whole_step")
     assert whole_alias.num_vmem_splits == 1
     assert whole_no_alias.num_vmem_splits > 1
     assert whole_no_alias.critical_weight_gb is not None
@@ -822,7 +818,7 @@ def _check_qwen_core_and_dense_scopes(
     assert "kv_or_state_dtype_not_in_core" in r_fp32.core_blockers
     assert r_fp32.build_megakernel is True
     assert "hypothetical_best" not in r_fp32.to_dict()
-    whole_fp32 = _scope_by_name(r_fp32, "whole_step")
+    whole_fp32 = scope_by_name(r_fp32, "whole_step")
     assert whole_fp32.support == "outside_core_limits"
     assert "kv_or_state_dtype_not_in_core" in whole_fp32.blockers
 
@@ -836,7 +832,7 @@ def _check_qwen_core_and_dense_scopes(
     assert r_dec.core_ready_scope == "whole_step"
     assert r_dec.recommended_moe_mode == "masked_on_chip"
     assert r_dec.build_megakernel is True
-    assert _scope_by_name(r_dec, "whole_step").support == "within_core_limits"
+    assert scope_by_name(r_dec, "whole_step").support == "within_core_limits"
 
     r_b32 = advisor.advise(
         qwen_bf16, advisor.WorkloadSpec(phase="decode", batch=32, tp=8, ep=8), "tpu7x"
@@ -868,19 +864,19 @@ def _check_cliff_single_and_group_scopes(
         moe_mode="masked_on_chip",
         moe_mode_explicit=True,
     )
-    cliff_max_tok = _scope_by_name(
+    cliff_max_tok = scope_by_name(
         advisor.advise(qwen_bf16, cliff_base, "tpu7x"), "whole_step"
     ).max_vmem_tokens
     r_cliff_7x = advisor.advise(
         qwen_bf16, dataclasses.replace(cliff_base, batch=cliff_max_tok + 1), "tpu7x"
     )
     assert r_cliff_7x.recommended_scope == "per_op"
-    assert _scope_by_name(r_cliff_7x, "whole_step").num_vmem_splits > 1
+    assert scope_by_name(r_cliff_7x, "whole_step").num_vmem_splits > 1
 
     sat_base = advisor.WorkloadSpec(
         phase="decode", batch=16, tp=2, dp=4, ep=8, tiles=Tiles()
     )
-    sat_max_tok = _scope_by_name(
+    sat_max_tok = scope_by_name(
         advisor.advise(qwen_bf16, sat_base, "tpu7x"), "whole_step"
     ).max_vmem_tokens
     r_ep8_sat = advisor.advise(
@@ -921,7 +917,7 @@ def _check_cliff_single_and_group_scopes(
     )
     assert r_seg.recommended_scope == "layer_group"
     expected_ops_per_step = (qwen_bf16.num_layers // 10) * 3
-    assert _scope_by_name(r_seg, "layer_group").ops_per_step == expected_ops_per_step
+    assert scope_by_name(r_seg, "layer_group").ops_per_step == expected_ops_per_step
     r_16k = advisor.advise(
         qwen_bf16,
         advisor.WorkloadSpec(phase="prefill", batch=8, isl=16384, tp=1, pp=8),
@@ -1032,8 +1028,8 @@ def test_gain_split_sums_to_total_and_fact_part_ignores_priors() -> None:
         host_head_fused_us=0.0,
     )
     signed_report = advisor.advise(model_profile, signed_wl, "tpu7x")
-    per_op_est = _scope_by_name(signed_report, "per_op")
-    fastest_est = _scope_by_name(signed_report, signed_report.recommended_scope)
+    per_op_est = scope_by_name(signed_report, "per_op")
+    fastest_est = scope_by_name(signed_report, signed_report.recommended_scope)
     assert fastest_est.roof_floor_us > per_op_est.roof_floor_us
     assert fastest_est.step_bound_us < per_op_est.step_bound_us
     assert float(signed_report.metrics["boundary_cost_us"]["value"]) == pytest.approx(
@@ -1089,7 +1085,7 @@ def test_recommended_scope_metrics_and_hbm_oom_zero_tps() -> None:
     assert invalid_report.core_ready is False
     assert invalid_report.core_blockers == ()
     assert invalid_report.core_ready_scope == "per_op"
-    per_op_bad = _scope_by_name(invalid_report, "per_op")
+    per_op_bad = scope_by_name(invalid_report, "per_op")
     assert float(invalid_report.metrics["step_floor_us"]["value"]) == pytest.approx(
         per_op_bad.step_bound_us, abs=0.01
     )
@@ -1114,7 +1110,7 @@ def test_recommended_scope_metrics_and_hbm_oom_zero_tps() -> None:
     assert rep_k3.core_ready is False
     assert rep_k3.core_ready_scope == "per_op"
     assert len(rep_k3.core_blockers) >= 1
-    whole_k3 = _scope_by_name(rep_k3, "whole_step")
+    whole_k3 = scope_by_name(rep_k3, "whole_step")
     assert float(rep_k3.metrics["step_floor_us"]["value"]) == pytest.approx(
         whole_k3.step_bound_us, abs=0.01
     )
@@ -1306,7 +1302,7 @@ def test_fastest_tiled_scope_arithmetic_intensity_streams_weights_once() -> None
     chip_tpu7x = advisor.resolve_chip_spec("tpu7x")
     report = advisor.advise(model_profile, workload, chip_tpu7x)
     assert report.recommended_scope == "whole_step"
-    best = _scope_by_name(report, report.recommended_scope)
+    best = scope_by_name(report, report.recommended_scope)
     assert best.num_vmem_splits > 1
     oracle = _qwen35_oracle_bytes_and_flops(
         model_profile, workload, chip_tpu7x, num_vmem_splits=best.num_vmem_splits
@@ -1653,9 +1649,9 @@ def test_moe_mode_selection_falls_back_when_expert_dtype_empty() -> None:
     assert report.recommended_moe_mode == "masked_on_chip"
     assert explicit_report.recommended_moe_mode == "masked_on_chip"
     assert explicit_bfloat16_report.recommended_moe_mode == "grouped_on_chip"
-    fallback_scope = _scope_by_name(report, "per_op")
-    explicit_float8_scope = _scope_by_name(explicit_report, "per_op")
-    explicit_bfloat16_scope = _scope_by_name(explicit_bfloat16_report, "per_op")
+    fallback_scope = scope_by_name(report, "per_op")
+    explicit_float8_scope = scope_by_name(explicit_report, "per_op")
+    explicit_bfloat16_scope = scope_by_name(explicit_bfloat16_report, "per_op")
     assert fallback_scope.step_bound_us == explicit_float8_scope.step_bound_us
     assert fallback_scope.step_weight_gb == explicit_float8_scope.step_weight_gb
     assert explicit_bfloat16_scope.step_bound_us != explicit_float8_scope.step_bound_us
@@ -1678,7 +1674,7 @@ def test_mixed_phase_throughput_prices_decode_once_and_divides_by_pcp() -> None:
         pcp=4,
     )
     report = advisor.advise(qwen_profile, mixed_wl, chip_tpu7x)
-    recommended_estimate = _scope_by_name(report, report.recommended_scope)
+    recommended_estimate = scope_by_name(report, report.recommended_scope)
     decode_tokens = mixed_wl.batch
     chunk_tokens = mixed_wl.chunk_size // mixed_wl.pcp
     expected_tokens_per_chip = (
@@ -1694,7 +1690,7 @@ def test_mixed_phase_throughput_prices_decode_once_and_divides_by_pcp() -> None:
 
     decode_pcp_wl = advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8, pcp=2)
     dec_report = advisor.advise(qwen_profile, decode_pcp_wl, chip_tpu7x)
-    dec_rec = _scope_by_name(dec_report, dec_report.recommended_scope)
+    dec_rec = scope_by_name(dec_report, dec_report.recommended_scope)
     dec_tokens_per_chip = (
         decode_pcp_wl.batch
         * chip_tpu7x.devices_per_chip
@@ -1760,7 +1756,7 @@ def test_advise_matches_evaluate_scopes_with_measurements_ring_plan(
     report = advisor.advise(qwen_profile, workload, "tpu7x", measurements=meas)
     assert call_counts[0] == 1
     assert report.scopes == expected_scopes
-    whole = _scope_by_name(report, "whole_step")
+    whole = scope_by_name(report, "whole_step")
     expected_dense_slots = 4
     expected_expert_slots = 3
     assert whole.selected_dense_slots == expected_dense_slots
@@ -1781,7 +1777,6 @@ def test_scope_assumption_sensitivities_match_roofline_upper_deltas(
 ) -> None:
     """Verify boundary hop and collective call sensitivities match roofline."""
     profile = advisor.resolve_model_profile(model_slug)
-    preset = advisor.DEPLOYMENT_PRESETS[model_slug]
     chip_tpu7x = advisor.resolve_chip_spec("tpu7x")
     if mode == "pp_decode":
         fitting_pp = next(
@@ -1800,29 +1795,12 @@ def test_scope_assumption_sensitivities_match_roofline_upper_deltas(
             phase="decode", batch=16, tp=1, ep=1, pp=fitting_pp
         )
     elif mode == "prefill":
-        layout = preset.prefill
-        workload = advisor.WorkloadSpec(
-            phase="prefill",
-            batch=1,
-            isl=4096,
-            tp=layout.tp,
-            ep=layout.ep,
-            dp=layout.dp,
-            pp=layout.pp,
-            dcp=layout.dcp,
-            pcp=layout.pcp,
+        workload = build_preset_workload(
+            model_slug, "prefill", per_replica_batch=1, isl=4096
         )
     else:
-        layout = preset.decode
-        workload = advisor.WorkloadSpec(
-            phase="decode",
-            batch=16,
-            tp=layout.tp,
-            ep=layout.ep,
-            dp=layout.dp,
-            pp=layout.pp,
-            dcp=layout.dcp,
-            pcp=layout.pcp,
+        workload = build_preset_workload(
+            model_slug, "decode", use_decode_layout=True, batch=16
         )
 
     report = advisor.advise(profile, workload, chip_tpu7x)
@@ -2079,11 +2057,13 @@ def test_entry_points_reject_same_inputs(model_slug: str) -> None:
     chip_default = case_chips()[0][1]
     max_core_rank = 16
     profile = advisor.resolve_model_profile(model_slug)
-    dec = advisor.DEPLOYMENT_PRESETS[model_slug].decode
+    core_layout = minimal_valid_core_layout(
+        advisor.DEPLOYMENT_PRESETS[model_slug].decode, max_rank=max_core_rank
+    )
     core_axes = {
-        "tp": min(dec.tp, max_core_rank),
-        "ep": min(dec.ep, max_core_rank),
-        "dp": 1,
+        "tp": core_layout.tp,
+        "ep": core_layout.ep,
+        "dp": core_layout.dp,
         "pp": 1,
         "dcp": 1,
         "pcp": 1,
@@ -2112,11 +2092,13 @@ def test_unused_axis_keeps_throughput_per_chip(
     chip_default = case_chips()[0][1]
     max_core_rank = 16
     profile = advisor.resolve_model_profile(model_slug)
-    dec = advisor.DEPLOYMENT_PRESETS[model_slug].decode
+    core_layout = minimal_valid_core_layout(
+        advisor.DEPLOYMENT_PRESETS[model_slug].decode, max_rank=max_core_rank
+    )
     core_axes = {
-        "tp": min(dec.tp, max_core_rank),
-        "ep": min(dec.ep, max_core_rank),
-        "dp": 1,
+        "tp": core_layout.tp,
+        "ep": core_layout.ep,
+        "dp": core_layout.dp,
         "pp": 1,
         "dcp": 1,
         "pcp": 1,
@@ -2133,8 +2115,12 @@ def test_unused_axis_keeps_throughput_per_chip(
     tput1 = float(rep_pcp1.metrics["throughput_tok_s_per_chip"]["value"])
     tput2 = float(rep_pcp2.metrics["throughput_tok_s_per_chip"]["value"])
     assert abs(tput1 - tput2) <= TWO_FIELD_ROUND_TOL_US, label
-    lay1 = advisor.ParallelLayout(tp=core_axes["tp"], ep=core_axes["ep"], pcp=1)
-    lay2 = advisor.ParallelLayout(tp=core_axes["tp"], ep=core_axes["ep"], pcp=2)
+    lay1 = advisor.ParallelLayout(
+        tp=core_layout.tp, ep=core_layout.ep, dp=core_layout.dp, pcp=1
+    )
+    lay2 = advisor.ParallelLayout(
+        tp=core_layout.tp, ep=core_layout.ep, dp=core_layout.dp, pcp=2
+    )
     comp = advisor.compare_parallelism_candidates(
         profile, [lay1, lay2], chip=chip_default, base_workload=wl_pcp1
     )
@@ -2343,7 +2329,7 @@ def test_microbatch_unequal_splits_boundary_sync_matches_roofline_fd() -> None:
         vmem_budget_mib=20.0,
     )
     default_report = advisor.advise(profile, default_workload, chip)
-    default_whole = _scope_by_name(default_report, "whole_step")
+    default_whole = scope_by_name(default_report, "whole_step")
     assert default_whole.num_vmem_splits == expected_unequal_splits
     assert default_whole.ops_per_step == expected_two_call_ops
     evaluated_default, default_deltas = _roofline_boundary_sync_fd_deltas(
@@ -2419,7 +2405,7 @@ def test_max_rows_per_call_caps_layer_group_scope(
         else 1
     )
     expected_cap = (row_cap // tokens_per_request) * tokens_per_request
-    uncapped = _scope_by_name(
+    uncapped = scope_by_name(
         advisor.advise(qwen_profile, uncapped_workload, "tpu7x"), "layer_group"
     )
     assert uncapped.feasible
@@ -2430,7 +2416,7 @@ def test_max_rows_per_call_caps_layer_group_scope(
         dataclasses.replace(uncapped_workload, max_rows_per_call=row_cap),
         "tpu7x",
     )
-    capped = _scope_by_name(capped_report, "layer_group")
+    capped = scope_by_name(capped_report, "layer_group")
     assert capped.max_vmem_tokens == expected_cap
     assert capped.num_vmem_splits == math.ceil(
         capped_report.active_tokens / expected_cap
@@ -2452,8 +2438,8 @@ def test_max_rows_per_call_microbatches_layer_group_ops_and_step() -> None:
     single_call_workload = dataclasses.replace(base_workload, batch=16)
     single_call_report = advisor.advise(profile, single_call_workload, chip_tpu7x)
     microbatched_report = advisor.advise(profile, base_workload, chip_tpu7x)
-    single_lg = _scope_by_name(single_call_report, "layer_group")
-    micro_lg = _scope_by_name(microbatched_report, "layer_group")
+    single_lg = scope_by_name(single_call_report, "layer_group")
+    micro_lg = scope_by_name(microbatched_report, "layer_group")
     num_calls = 8
     assert micro_lg.num_vmem_splits == num_calls
     assert micro_lg.ops_per_step == num_calls * single_lg.ops_per_step
@@ -2472,8 +2458,8 @@ def test_max_rows_per_call_microbatches_layer_group_ops_and_step() -> None:
         ),
         chip_tpu7x,
     )
-    default_lg = _scope_by_name(default_capped, "layer_group")
-    default_ws = _scope_by_name(default_capped, "whole_step")
+    default_lg = scope_by_name(default_capped, "layer_group")
+    default_ws = scope_by_name(default_capped, "whole_step")
     expected_default_ops = 24
     assert default_lg.num_vmem_splits == num_calls
     assert default_lg.ops_per_step == default_ws.ops_per_step == expected_default_ops
@@ -2546,7 +2532,7 @@ def test_pipeline_parallel_e2e_step_floor_throughput_and_gpipe_prefill() -> None
         advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=1, ep=1, pp=8),
         "tpu7x",
     )
-    pp8_rec = _scope_by_name(pp8_report, pp8_report.recommended_scope)
+    pp8_rec = scope_by_name(pp8_report, pp8_report.recommended_scope)
     pp8_e2e_us = float(pp8_report.metrics["step_floor_us"]["value"])
     assert 7.0 * pp8_rec.step_bound_us < pp8_e2e_us < 8.0 * pp8_rec.step_bound_us
     assert "60 layers + 7 handoffs" in pp8_report.metrics["step_floor_us"]["source"]
@@ -2571,7 +2557,7 @@ def test_pipeline_parallel_e2e_step_floor_throughput_and_gpipe_prefill() -> None
         advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=1, ep=1, pp=8),
         "tpu7x",
     )
-    pp8_64_rec = _scope_by_name(pp8_64, pp8_64.recommended_scope)
+    pp8_64_rec = scope_by_name(pp8_64, pp8_64.recommended_scope)
     pp8_64_e2e = float(pp8_64.metrics["step_floor_us"]["value"])
     assert 7.9 * pp8_64_rec.step_bound_us < pp8_64_e2e < 8.0 * pp8_64_rec.step_bound_us
     assert "64 layers + 7 handoffs" in pp8_64.metrics["step_floor_us"]["source"]
@@ -2604,8 +2590,8 @@ def test_pipeline_parallel_e2e_step_floor_throughput_and_gpipe_prefill() -> None
         ),
         "tpu7x",
     )
-    mb1_rec = _scope_by_name(mb1, mb1.recommended_scope)
-    mb8_rec = _scope_by_name(mb8, mb8.recommended_scope)
+    mb1_rec = scope_by_name(mb1, mb1.recommended_scope)
+    mb8_rec = scope_by_name(mb8, mb8.recommended_scope)
     assert "60 layers + 7 handoffs" in mb1.metrics["step_floor_us"]["source"]
     assert "+ 7 slowest-stage slots" in mb8.metrics["step_floor_us"]["source"]
     mb1_64 = advisor.advise(
@@ -2636,7 +2622,7 @@ def test_pipeline_parallel_e2e_step_floor_throughput_and_gpipe_prefill() -> None
         ),
         "tpu7x",
     )
-    mb8_64_rec = _scope_by_name(mb8_64, mb8_64.recommended_scope)
+    mb8_64_rec = scope_by_name(mb8_64, mb8_64.recommended_scope)
     mb8_64_e2e = float(mb8_64.metrics["step_floor_us"]["value"])
     mb1_64_e2e = float(mb1_64.metrics["step_floor_us"]["value"])
     assert mb8_64_e2e - mb1_64_e2e == pytest.approx(
@@ -3059,14 +3045,14 @@ def test_single_pp_microbatched_unchunked_prefill_scales_e2e_step_floor() -> Non
         "tpu7x",
     )
 
-    pp8_single_stage = _scope_by_name(
+    pp8_single_stage = scope_by_name(
         pp8_single, pp8_single.recommended_scope
     ).step_bound_us
-    pp8_stage = _scope_by_name(pp8_multi, pp8_multi.recommended_scope).step_bound_us
-    tp8_single_stage = _scope_by_name(
+    pp8_stage = scope_by_name(pp8_multi, pp8_multi.recommended_scope).step_bound_us
+    tp8_single_stage = scope_by_name(
         tp8_single, tp8_single.recommended_scope
     ).step_bound_us
-    tp8_stage = _scope_by_name(tp8_multi, tp8_multi.recommended_scope).step_bound_us
+    tp8_stage = scope_by_name(tp8_multi, tp8_multi.recommended_scope).step_bound_us
     assert (
         7 * pp8_single_stage
         < float(pp8_single.metrics["step_floor_us"]["value"])
@@ -3103,7 +3089,7 @@ def test_single_pp_microbatched_unchunked_prefill_scales_e2e_step_floor() -> Non
     pp8_64_multi = advisor.advise(
         qwen64, dataclasses.replace(base_wl, tp=1, ep=1, pp=8), "tpu7x"
     )
-    pp8_64_stage = _scope_by_name(
+    pp8_64_stage = scope_by_name(
         pp8_64_multi, pp8_64_multi.recommended_scope
     ).step_bound_us
     pp8_64_multi_e2e = float(pp8_64_multi.metrics["step_floor_us"]["value"])
@@ -3340,7 +3326,7 @@ def test_per_op_step_us_inequality_uses_unrounded_measurement() -> None:
         phase="decode", batch=4, context=4096, tp=8, ep=8, dcp=4
     )
     uncal = advisor.advise(profile, base, chip)
-    ws_ach = _scope_by_name(uncal, "whole_step").step_achievable_us
+    ws_ach = scope_by_name(uncal, "whole_step").step_achievable_us
     # Strictly below ws_ach by 0.004 us, which rounds up to ws_ach at 2 decimals.
     slightly_faster = ws_ach - 0.004
     gated = advisor.advise(
@@ -3495,7 +3481,7 @@ def test_real_step_tokens_pcp_unaligned_and_saturation_objective_both() -> None:
             phase="prefill", batch=1, isl=isl_val, chunk_size=0, tp=8, ep=8, pcp=4
         )
         rep = advisor.advise(profile, wl, chip)
-        rec = _scope_by_name(rep, rep.recommended_scope)
+        rec = scope_by_name(rep, rep.recommended_scope)
         expected = (float(isl_val) * chip.devices_per_chip / 32) / (
             rec.step_bound_us * 1e-6
         )
@@ -3835,7 +3821,7 @@ def _assert_canonical_sharding_helpers() -> None:
         q35,
         chip,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+        advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=2),
         None,
     )
     assert sel.decode.tp == expected_dcp_four
@@ -3844,7 +3830,7 @@ def _assert_canonical_sharding_helpers() -> None:
         q35,
         chip,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=1),
+        advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=1),
         None,
     )
     assert sel_pcp1.decode.tp == expected_dcp_four
@@ -3852,7 +3838,7 @@ def _assert_canonical_sharding_helpers() -> None:
         q35,
         chip,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=8, dcp=4, pcp=2),
+        advisor.ParallelismSearchOptions(phase="decode", tp=8, dcp=4, pcp=2),
         None,
     )
     assert sel_tp8.decode.tp == expected_tp_eight
@@ -3880,7 +3866,7 @@ def _assert_canonical_sharding_helpers() -> None:
             q35,
             chip,
             specs.WorkloadSpec(phase="mixed"),
-            advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+            advisor.ParallelismSearchOptions(phase="mixed", tp=1, dcp=4, pcp=2),
             None,
         )
 

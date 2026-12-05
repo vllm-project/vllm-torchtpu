@@ -47,6 +47,7 @@ from .constants import (
     MIN_VMEM_MIB,
     PUBLIC_MEASUREMENT_ALIASES,
     RECOMMEND_DEFAULT_BATCH,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
     VALID_DMA_BUFFERS,
 )
 from .models import (
@@ -439,6 +440,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
             ("--ep", "Expert-parallel degree."),
             ("--dcp", "Decode context parallelism degree."),
             ("--kv-split", "KV head split factor."),
+            ("--kv-page-size", "KV cache page size in tokens (TurboQuant 4-bit)."),
         ),
     )
     _add_int_flags(
@@ -682,6 +684,7 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--ep",
         "--dcp",
         "--kv-split",
+        "--kv-page-size",
         "--dp",
         "--pp",
         "--pcp",
@@ -774,6 +777,7 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
         "--spec-tokens",
         "--layer-groups",
         "--kv-split",
+        "--kv-page-size",
         "--dma-buffers",
         "--moe-mode",
         "--measurements",
@@ -1045,6 +1049,11 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
         hbm_utilization_cap=args.hbm_utilization_cap,
         dispatch_regime=args.dispatch_regime,
         objective=args.objective,
+        kv_page_size=(
+            TURBOQUANT_DEFAULT_PAGE_SIZE
+            if args.kv_page_size is None
+            else args.kv_page_size
+        ),
     )
 
 
@@ -1285,6 +1294,7 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
+            kv_page_size=args.kv_page_size,
         )
         recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
         tp_degree, dcp_degree, ep_degree = (
