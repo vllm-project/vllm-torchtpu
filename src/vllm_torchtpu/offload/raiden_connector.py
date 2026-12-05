@@ -135,6 +135,8 @@ from vllm_torchtpu.offload.raiden_store import (
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
+    all_ranks_kv_bytes_per_block,
+    per_rank_kv_bytes_per_block,
 )
 
 if TYPE_CHECKING:
@@ -475,6 +477,13 @@ class _TierCounters:
     one `get_num_new_matched_tokens` call; the first per request also adds its
     HBM-computed and tier-matched tokens and its delay since arrival.
 
+    DMA bytes are derived, not timed: blocks launched (stores, once every rank
+    fenced) and submitted (loads) times the host bytes per block, summed over
+    the ranks (`all`) and for the rank with the largest share (`max_rank`;
+    pipeline stages hold different layers). vLLM's own offload byte metrics
+    stay 0 here: the Raiden workers are passive DMA endpoints, handed no
+    load or store jobs, so its worker-side transfer stats never run.
+
     Engine-thread cost: `probes` counts the manager's directory lookups
     (KVCacheStore.lookup calls and the sub-hashes they asked about), in all and
     inside the lazy scan; `drains` the synchronous drains of launched stores
@@ -581,6 +590,10 @@ class _TierCounters:
         refreshed = lazy.stats["refreshed"] if lazy is not None else 0
         lookups = getattr(manager, "store_lookups", 0)
         lookup_keys = getattr(manager, "store_lookup_keys", 0)
+        all_bpb = all_ranks_kv_bytes_per_block() or 0
+        max_bpb = max(per_rank_kv_bytes_per_block(), default=0)
+        store_dma = counts["store_launched_blocks"]
+        load_dma = counts["load_blocks"]
         logger.info(
             "TPURaidenOffloadingConnector: tier counters | wall=%.3fs | "
             "store jobs=%d blocks=%d launched=%d completed=%d failed=%d "
@@ -591,7 +604,9 @@ class _TierCounters:
             "max=%.3fms refreshed=%d | probes lookups=%d keys=%d "
             "scan_lookups=%d scan_keys=%d | drains n=%d wait_sum=%.3fms "
             "wait_max=%.3fms | host build_meta calls=%d sum=%.3fms max=%.3fms "
-            "base_sum=%.3fms poll calls=%d sum=%.3fms max=%.3fms",
+            "base_sum=%.3fms poll calls=%d sum=%.3fms max=%.3fms | dma "
+            "store_blocks=%d store_all=%.1fMB store_max_rank=%.1fMB "
+            "load_blocks=%d load_all=%.1fMB load_max_rank=%.1fMB",
             now - self.start,
             counts["store_jobs"],
             counts["store_blocks"],
@@ -631,6 +646,12 @@ class _TierCounters:
             counts["poll_calls"],
             self.poll_s * 1e3,
             self.poll_max_s * 1e3,
+            store_dma,
+            store_dma * all_bpb / 1e6,
+            store_dma * max_bpb / 1e6,
+            load_dma,
+            load_dma * all_bpb / 1e6,
+            load_dma * max_bpb / 1e6,
         )
         counts.clear()
         self.first_delay_s = self.scan_s = self.scan_max_s = 0.0
@@ -743,6 +764,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_incremental_scan()
         self._flush_timing = _FlushTiming.from_env()
         self._tier_counters = _TierCounters.from_env()
+        if self._tier_counters is not None:
+            logger.info(
+                "TPURaidenOffloadingConnector: tier counters every %.1f s; host "
+                "bytes per offloaded block by rank %s (all ranks %s)",
+                self._tier_counters.interval_s,
+                list(per_rank_kv_bytes_per_block()),
+                all_ranks_kv_bytes_per_block(),
+            )
 
     def _enable_refresh_resident(self) -> None:
         """Refresh the tier's copy of a block HBM is about to evict.
@@ -1452,6 +1481,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     )
                     if self._tier_counters is not None:
                         self._tier_counters.counts["store_launched"] += 1
+                        self._tier_counters.counts["store_launched_blocks"] += len(
+                            parked.device_block_ids
+                        )
         if (
             self._lazy is not None
             and isinstance(meta, OffloadingWorkerMetadata)
