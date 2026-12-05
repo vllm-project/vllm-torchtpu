@@ -105,6 +105,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_ATTN_FP8_QUERY: bool = False
+    TPU_ATTN_FP8_PV: bool = False
+    TPU_ATTN_FP8_DECODE: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -521,6 +524,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # With an FP8 KV cache, cast the queries to FP8 too (scale 1.0), so the
+    # batched RPA kernel runs QK as an FP8 x FP8 matmul in prefill and mixed
+    # steps instead of BF16 x FP8. Decode keeps BF16 queries.
+    "TPU_ATTN_FP8_QUERY": env_bool("TPU_ATTN_FP8_QUERY", default=False),
+    # With an FP8 KV cache, cast the softmax weights to FP8 too, so the
+    # batched RPA kernel runs PV as an FP8 x FP8 matmul in prefill and mixed
+    # steps instead of BF16 x FP8. Decode keeps BF16 weights.
+    "TPU_ATTN_FP8_PV": env_bool("TPU_ATTN_FP8_PV", default=False),
+    # Apply TPU_ATTN_FP8_QUERY and TPU_ATTN_FP8_PV to decode steps too.
+    "TPU_ATTN_FP8_DECODE": env_bool("TPU_ATTN_FP8_DECODE", default=False),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

@@ -174,6 +174,9 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    # Run PV with FP8 softmax weights (see flash_attention.P_SCALE). Set only
+    # with an FP8 KV cache and per-tensor scales.
+    fp8_pv: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:

@@ -27,6 +27,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
@@ -302,7 +303,8 @@ def forward_with_dcp(
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
 
-    q_scale = None
+    # TPU_ATTN_FP8_QUERY: scale 1.0 casts the queries to FP8 in the kernel.
+    q_scale = 1.0 if kv_cache_quantized_dtype and envs.TPU_ATTN_FP8_QUERY else None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
 

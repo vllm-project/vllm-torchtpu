@@ -13,6 +13,7 @@
 # limitations under the License.
 """Wrapper for RPA kernel to match expected interface."""
 
+import dataclasses
 from typing import cast
 
 import jax
@@ -20,6 +21,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -526,6 +528,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "fp8_pv",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -571,6 +574,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    fp8_pv: bool | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -638,6 +642,9 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        fp8_pv: If True, the prefill and mixed kernels run PV with FP8 softmax
+            weights when the KV cache is FP8 with per-tensor scales. Defaults
+            to None (TPU_ATTN_FP8_PV).
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -735,6 +742,12 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        fp8_pv=(
+            (envs.TPU_ATTN_FP8_PV if fp8_pv is None else fp8_pv)
+            and jnp.issubdtype(kv_cache.dtype, jnp.floating)
+            and jnp.dtype(kv_cache.dtype).itemsize == 1
+            and not use_per_token_scale
+        ),
     )
 
     if prepared_inputs is None:
@@ -847,10 +860,17 @@ def ragged_paged_attention(
         else:
             effective_blocks = prefill_block_sizes or default_prefill
 
+        # Decode keeps the activation dtype for queries and softmax weights
+        # unless TPU_ATTN_FP8_DECODE extends the FP8 paths to it.
+        mode_serve_cfgs = (
+            dataclasses.replace(serve_cfgs, scale_q=None, fp8_pv=False)
+            if mode == configs.RpaCase.DECODE and not envs.TPU_ATTN_FP8_DECODE
+            else serve_cfgs
+        )
         cfgs = configs.RpaConfigs(
             block=effective_blocks,
             model=model_cfgs,
-            serve=serve_cfgs,
+            serve=mode_serve_cfgs,
             vmem_limit_bytes=vmem_limit_bytes,
             mode=mode,
         )

@@ -26,6 +26,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
+    flash_attention,
     utils,
     wrapper,
 )
@@ -96,6 +97,7 @@ def ref_ragged_paged_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    fp8_pv: bool = False,
 ):
     if out_dtype is None:
         out_dtype = jnp.float32 if queries.dtype == jnp.float32 else jnp.bfloat16
@@ -182,9 +184,18 @@ def ref_ragged_paged_attention(
             if sliding_window is not None:
                 mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
             attn = jnp.where(mask, attn, mask_value)
-        attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
-
-        out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
+        if fp8_pv and i >= distribution[0]:
+            # The prefill and mixed kernels cast exp(s - max) * P_SCALE to
+            # FP8 and divide by P_SCALE times the sum of the unscaled weights.
+            p = jnp.exp(attn - jnp.max(attn, axis=-1, keepdims=True))
+            p_sum = jnp.sum(p, axis=-1, keepdims=True, dtype=jnp.float32)
+            p = (p * flash_attention.P_SCALE).astype(v.dtype)
+            out = jnp.einsum("hqk,khd->qhd", p, v, preferred_element_type=jnp.float32)
+            out = out / jnp.swapaxes(p_sum * flash_attention.P_SCALE, 0, 1)
+            out = out.astype(out_dtype)
+        else:
+            attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
+            out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
         if v_scale is not None:
             out *= v_scale
 
@@ -223,6 +234,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_kv_seq_idx: int | None = None,
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
+        fp8_pv: bool = False,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -348,6 +360,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             "q_scale": q_scale,
             "k_scale": k_scale,
             "v_scale": v_scale,
+            "fp8_pv": fp8_pv,
         }
 
         expected, expected_kv_cache = ref_ragged_paged_attention(
@@ -607,6 +620,37 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+        )
+
+    @parameterized.product(
+        kv_dtype=[jnp.float8_e5m2, jnp.float8_e4m3fn],
+        kv_scales=[(0.5, 0.5), (None, None)],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_ragged_paged_attention_fp8_pv(self, kv_dtype, kv_scales, kv_layout):
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        # Two decode sequences, which keep BF16 softmax weights, then three
+        # mixed-kernel sequences, which take FP8 ones.
+        seq_lens = [(1, 200), (1, 77), (192, 328), (128, 180), (64, 255)]
+        k_scale, v_scale = kv_scales
+
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_layout=kv_layout,
+            distribution=jnp.array([2, 2, len(seq_lens)], dtype=jnp.int32),
+            fp8_pv=True,
         )
 
     @parameterized.product(

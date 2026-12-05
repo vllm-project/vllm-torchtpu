@@ -19,6 +19,13 @@ from jax import lax
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 from vllm_torchtpu.kernels.experimental.batched_rpa.schedule import SmemWrapper
 
+# The softmax weights p lie in [0, 1]. The FP8 PV path casts p * P_SCALE, so
+# small weights keep FP8's full precision instead of going subnormal or to
+# zero. A power of two scales exactly and keeps 1 * P_SCALE below the FP8
+# maximum. The PV accumulator carries the factor; the final division by l,
+# which sums the unscaled weights, removes it.
+P_SCALE = 256.0
+
 
 def flash_attention_qk_softmax(
     step: jax.Array,
@@ -143,6 +150,8 @@ def flash_attention_pv(
         # We can scale p or v, and because p will be smaller especially for decode
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
+    elif cfgs.serve.fp8_pv:
+        p = (p * jnp.asarray(P_SCALE, p.dtype)).astype(v.dtype)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]

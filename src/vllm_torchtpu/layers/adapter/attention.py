@@ -1062,6 +1062,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
         cls._kernel_instance_counter += 1
         return kernel_instance_id
 
+    @staticmethod
+    def _fp8_query_scale() -> float | None:
+        """The query scale with TPU_ATTN_FP8_QUERY set (queries cast to FP8
+        unscaled), else None (queries stay in their activation dtype)."""
+        return 1.0 if envs.TPU_ATTN_FP8_QUERY else None
+
     def _build_rpa_kernel(
         self,
         q_scale: float | None,
@@ -1467,6 +1473,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
+            q_scale = self._fp8_query_scale()
         # Pre-allocate layer index tensor on device to avoid per-step
         # Host-to-Device copies.
         self._bundle_layer_idx_tensor = torch.tensor(
@@ -1488,6 +1495,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
+            q_scale = self._fp8_query_scale()
         # KV-sharing (cross-layer) layers reuse the target layer's K/V already
         # written into the shared cache, so their kernel must attend without
         # writing. See `PallasAttentionBackendImpl.__init__` and the runner's
@@ -1730,7 +1738,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             assert parallel_config is not None
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         rpa_kernel = self._build_rpa_kernel(
-            None,
+            self._fp8_query_scale() if self.kv_cache_quantized_dtype else None,
             layer._k_scale_float if self.kv_cache_quantized_dtype else None,
             layer._v_scale_float if self.kv_cache_quantized_dtype else None,
             skip_kv_update=skip_kv_update,
