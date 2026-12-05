@@ -1042,11 +1042,11 @@ class TestTouchAndMisc(unittest.TestCase):
     def test_touch_refreshes_resident_keys_only(self):
         seed_host_entries(self.store, _key(0))
         # The directory decides: the lookup pins whatever it finds and the
-        # release hands it straight back, which is the touch. An absent key
-        # matches nothing, so nothing is pinned or released for it.
-        self.manager.touch([_key(0), _key(1)], _ctx())
+        # release hands it straight back, head last, which is the touch. An
+        # absent key matches nothing, so nothing is pinned or released for it.
+        self.manager.touch([_key(0), _key(1)])
         (release,) = self.store.calls_named("release")
-        self.assertEqual(release.args[0], sub_hashes(_key(0)))
+        self.assertEqual(release.args[0], sub_hashes(_key(0))[::-1])
         self.assertEqual(self.store.pinned_hashes(), {})
         self.store.calls.clear()
 
@@ -1057,9 +1057,9 @@ class TestTouchAndMisc(unittest.TestCase):
         self.manager.poll_finished_jobs()
         self.store.calls.clear()
 
-        self.manager.touch([_key(2), _key(1)], _ctx())
+        self.manager.touch([_key(2), _key(1)])
         (release,) = self.store.calls_named("release")
-        self.assertEqual(release.args[0], sub_hashes(_key(2)))
+        self.assertEqual(release.args[0], sub_hashes(_key(2))[::-1])
         self.assertEqual(self.store.pinned_hashes(), {})
 
     def test_probes_do_not_reorder_lru(self):
@@ -1079,7 +1079,7 @@ class TestTouchAndMisc(unittest.TestCase):
 
         # touch, by contrast, deliberately does take one and give it back.
         self.store.calls.clear()
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         (probe,) = self.store.calls_named("lookup")
         self.assertTrue(probe.args[2])
         self.assertEqual(len(self.store.calls_named("release")), 1)
@@ -1095,14 +1095,14 @@ class TestTouchAndMisc(unittest.TestCase):
         displace_entries(self.store, _key(0))
         self.store.calls.clear()
 
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         # The candidates were left untouched (not resurrected, not pinned).
         for h in sub_hashes(_key(0)):
             self.assertTrue(self.store.entries[h].is_candidate)
         self.assertEqual(self.store.pinned_hashes(), {})
         # Still true on a repeat touch: probe again, still see nothing.
         self.store.calls.clear()
-        self.manager.touch([_key(0)], _ctx())
+        self.manager.touch([_key(0)])
         self.assertEqual(len(self.store.calls_named("lookup")), 1)
         self.assertEqual(self.store.pinned_hashes(), {})
 
@@ -2495,7 +2495,7 @@ class TestStorageTierLookups(unittest.TestCase):
         batch = sub_hashes(key)
         self.store.entries[batch[1]] = _Entry(status=FakeBlockStatus.HOST, pin_count=1)
         seed_storage_entries(self.store, key)
-        self.manager.touch([key], _ctx())
+        self.manager.touch([key])
         self.assertEqual(self.store.calls_named("release"), [])
         self.assertEqual(self.store.pinned_hashes(), {batch[1]: 1})
 
@@ -2505,7 +2505,7 @@ class TestStorageTierLookups(unittest.TestCase):
         self.store.entries[batch[0]] = _Entry(status=FakeBlockStatus.HOST)
         self.store.entries[batch[2]] = _Entry(status=FakeBlockStatus.HOST, pin_count=1)
         seed_storage_entries(self.store, key)
-        self.manager.touch([key], _ctx())
+        self.manager.touch([key])
         (release,) = self.store.calls_named("release")
         self.assertEqual(release.args[0], batch[:1])
         self.assertEqual(self.store.pinned_hashes(), {batch[2]: 1})
@@ -3289,7 +3289,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
     # K/V layer, padded as the TPU backends pad them.
     PAGES = (163840, 32768, 65536)
 
-    def _worker_config(self, draft_layers=1):
+    def _worker_config(self, draft_layers=1, sliding_window=None):
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
             MLAAttentionSpec,
@@ -3324,6 +3324,8 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 num_kv_heads=1,
                 head_size=128,
                 dtype=dtype,
+                sliding_window=sliding_window,
+                is_draft=True,
                 page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                     block, 1, 128, dtype
                 ),
@@ -3431,7 +3433,14 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         after = self._spec(scheduler_config, [other_worker] * 4)
         self.assertNotEqual(before.key_namespace, after.key_namespace)
 
-    def _register(self, worker_config, dense_backend=None, arrays=()):
+    def _register(
+        self,
+        worker_config,
+        dense_backend=None,
+        arrays=(),
+        skip_draft_kv=False,
+        staging_blocks=0,
+    ):
         """Allocate `worker_config` as the TPU runner does (`arrays` replaces
         the arrays of some layers by name), register it with the connector
         and build the worker; returns the canonical caches, the runner's
@@ -3467,22 +3476,49 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         kv_caches.update(arrays)
 
         captured = []
-        connector = SimpleNamespace(
-            connector_worker=SimpleNamespace(
-                kv_cache_config=worker_config, _init_worker=captured.append
-            ),
-            _vllm_config=MagicMock(),
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        connector.connector_worker = SimpleNamespace(
+            kv_cache_config=worker_config,
+            spec=SimpleNamespace(skip_draft_kv=skip_draft_kv),
+            _init_worker=captured.append,
         )
+        connector._vllm_config = MagicMock()
+        connector._staging_blocks = staging_blocks
         registered = []
-        with (
-            patch.object(
-                rs.RaidenStoreOffloadingWorker,
-                "_init_registration",
-                lambda self, tensors, *args: registered.append(tensors),
-            ),
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
-            _full_attention_backend_patches(dense_backend=dense_backend),
-        ):
+        with contextlib.ExitStack() as stack:
+            if staging_blocks:
+                from tests.offload.test_raiden_staging import _torch_programs
+                from vllm_torchtpu.offload import raiden_connector, raiden_staging
+
+                def cpu_buffer(*args, **kwargs):
+                    return raiden_staging.StagingBuffer(
+                        *args, programs=_torch_programs, **kwargs
+                    )
+
+                stack.enter_context(
+                    patch.object(raiden_connector, "StagingBuffer", cpu_buffer)
+                )
+                stack.enter_context(
+                    patch.object(
+                        raiden_connector,
+                        "staging_hbm_reserve_bytes",
+                        return_value=1 << 40,
+                    )
+                )
+                stack.enter_context(patch("vllm_torchtpu.utils.synchronize_tensors"))
+            stack.enter_context(
+                patch.object(
+                    rs.RaidenStoreOffloadingWorker,
+                    "_init_registration",
+                    lambda self, tensors, *args: registered.append(tensors),
+                )
+            )
+            stack.enter_context(
+                patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None)
+            )
+            stack.enter_context(
+                _full_attention_backend_patches(dense_backend=dense_backend)
+            )
             rs.record_all_ranks_leaf_kv_cache_specs([worker_config] * 4)
             TPURaidenOffloadingConnector.register_kv_caches(connector, kv_caches)
             (canonical,) = captured
@@ -3512,6 +3548,187 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             [cache.untyped_storage().data_ptr() for cache in kv_caches.values()],
         )
         self.assertEqual(sum(t.page_size_bytes for t in canonical.tensors), 262144)
+
+    def test_staging_registers_the_one_staging_tensor(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+        from vllm_torchtpu.offload.raiden_staging import padded_row_bytes
+
+        rows = 8
+        canonical, kv_caches, registered = self._register(
+            self._worker_config(),
+            dense_backend=PallasAttentionBackend,
+            staging_blocks=rows,
+        )
+        # Raiden sees only the staging rows, every array's page of a block in
+        # one row, instead of one tensor per array.
+        row_bytes = padded_row_bytes(sum(self.PAGES))
+        (tensor,) = canonical.tensors
+        self.assertEqual(tuple(tensor.tensor.shape), (rows, row_bytes))
+        self.assertEqual(tensor.page_size_bytes, row_bytes)
+        (device_tensors,) = registered
+        self.assertEqual([tuple(t.shape) for t in device_tensors], [(rows, row_bytes)])
+
+    def test_skip_draft_kv_registers_only_the_target_arrays(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        canonical, kv_caches, registered = self._register(
+            self._worker_config(sliding_window=4096),
+            dense_backend=PallasAttentionBackend,
+            skip_draft_kv=True,
+        )
+        (device_tensors,) = registered
+        # The MLA latent and indexer arrays only: the drafter's array stays
+        # out of the host store.
+        self.assertEqual(
+            [tuple(t.shape) for t in device_tensors],
+            [(self.NUM_BLOCKS, page) for page in self.PAGES[:2]],
+        )
+        self.assertEqual(
+            [t.untyped_storage().data_ptr() for t in device_tensors],
+            [
+                kv_caches[name].untyped_storage().data_ptr()
+                for name in ("layers.0.attn", "layers.0.indexer")
+            ],
+        )
+        self.assertEqual(
+            sum(t.page_size_bytes for t in canonical.tensors), sum(self.PAGES[:2])
+        )
+
+    def test_skip_draft_kv_rejects_a_drafter_sharing_storage(self):
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+        from vllm_torchtpu.offload import raiden_connector
+
+        worker_config = self._worker_config(sliding_window=4096)
+        latent = torch.zeros(self.NUM_BLOCKS, self.PAGES[0], dtype=torch.int8)
+        with (
+            patch.object(raiden_connector, "check_kv_leaves_registered"),
+            self.assertRaisesRegex(
+                ValueError,
+                r"drafter layers \['draft.layers.0.attn'\] share storage with "
+                r"offloaded layers \['layers.0.attn'\]",
+            ),
+        ):
+            self._register(
+                worker_config,
+                dense_backend=PallasAttentionBackend,
+                arrays={"layers.0.attn": latent, "draft.layers.0.attn": latent[:, :1]},
+                skip_draft_kv=True,
+            )
+
+    def test_skip_draft_kv_rejects_drafter_layers_without_arrays(self):
+        # One of two drafter layers has an empty array: the check runs before
+        # check_kv_leaves_registered, so it raises ValueError (also under
+        # python -O) and names the layer.
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"drafter layers \['draft.layers.1.attn'\] in the KV config but not "
+            r"in kv_caches",
+        ):
+            self._register(
+                self._worker_config(draft_layers=2, sliding_window=4096),
+                dense_backend=PallasAttentionBackend,
+                arrays={"draft.layers.1.attn": torch.zeros(0)},
+                skip_draft_kv=True,
+            )
+
+    def test_skip_draft_kv_reads_the_flag_from_the_worker_spec(self):
+        # Without skip_draft_kv on connector_worker.spec the drafter's array
+        # is registered with the others.
+        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+        _, _, registered = self._register(
+            self._worker_config(sliding_window=4096),
+            dense_backend=PallasAttentionBackend,
+            skip_draft_kv=False,
+        )
+        (device_tensors,) = registered
+        self.assertEqual(
+            [tuple(t.shape) for t in device_tensors],
+            [(self.NUM_BLOCKS, page) for page in self.PAGES],
+        )
+
+    def _skip_draft_kv_spec(self, worker_config, speculative_config, skip=True):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with (
+            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", None),
+            patch.object(rs, "_all_ranks_kv_bytes_per_block", None),
+            _full_attention_backend_patches(),
+        ):
+            rs.record_all_ranks_leaf_kv_cache_specs([worker_config] * 4)
+            total = rs.record_all_ranks_kv_bytes_per_block([worker_config] * 4)
+            # _build_spec clears the recorded total for pp_size=1.
+            with patch.object(rs, "all_ranks_kv_bytes_per_block", return_value=total):
+                return _build_spec(
+                    {"cpu_bytes_to_use": 1 << 30, "skip_draft_kv": skip},
+                    tp_size=4,
+                    kv_cache_config=worker_config,
+                    worker_kv_bytes_per_block=rs._worker_kv_bytes_per_block(
+                        worker_config
+                    ),
+                    tokens_per_block=self.BLOCK_SIZE,
+                    patch_geometry=False,
+                    speculative_config=speculative_config,
+                )
+
+    def test_skip_draft_kv_sizes_the_host_pool_without_the_drafter(self):
+        drafter = MagicMock()
+        spec = self._skip_draft_kv_spec(
+            self._worker_config(sliding_window=4096), drafter
+        )
+        self.assertTrue(spec.skip_draft_kv)
+        # 1 GiB / (4 ranks x the two MLA pages), not the drafter's page too.
+        capacity = (1 << 30) // (4 * sum(self.PAGES[:2]))
+        self.assertEqual(spec.offload_logical_blocks_capacity, capacity)
+        # The same engine with the drafter's arrays on host keys its blocks
+        # under another namespace.
+        stored = self._skip_draft_kv_spec(
+            self._worker_config(sliding_window=4096), drafter, skip=False
+        )
+        self.assertFalse(stored.skip_draft_kv)
+        self.assertNotEqual(spec.key_namespace, stored.key_namespace)
+
+    def test_skip_draft_kv_needs_a_drafter(self):
+        with self.assertRaisesRegex(ValueError, "needs a speculative drafter"):
+            self._skip_draft_kv_spec(self._worker_config(sliding_window=4096), None)
+
+    def test_skip_draft_kv_needs_sliding_window_drafter_layers(self):
+        # A full-attention drafter (no window) is not skipped: nothing to drop.
+        with self.assertRaisesRegex(
+            ValueError, "found no sliding-window drafter K/V layers"
+        ):
+            self._skip_draft_kv_spec(self._worker_config(), MagicMock())
+
+    def test_skip_draft_kv_needs_a_single_kv_cache_group(self):
+        # The planned bytes per block cover one group, the drafter's pages
+        # every group: with two groups the host pool could exceed
+        # cpu_bytes_to_use.
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+        from tests.offload.test_multi_shapes_kv import _config
+
+        (group,) = self._worker_config(sliding_window=4096).kv_cache_groups
+        leaves = group.kv_cache_spec.kv_cache_specs
+        draft = {"draft.layers.0.attn": leaves["draft.layers.0.attn"]}
+        target = {k: v for k, v in leaves.items() if k not in draft}
+
+        two_groups = _config(
+            [
+                (
+                    ",".join(names),
+                    UniformTypeKVCacheSpecs(
+                        block_size=self.BLOCK_SIZE, kv_cache_specs=names
+                    ),
+                )
+                for names in (target, draft)
+            ]
+        )
+        with self.assertRaisesRegex(
+            ValueError, r"needs a single KV cache group \(.*\), got 2"
+        ):
+            self._skip_draft_kv_spec(two_groups, MagicMock())
 
     def test_worker_rejects_a_kv_page_no_array_holds(self):
         # A hashed K/V page from a backend other than the one that allocated
@@ -3851,6 +4068,7 @@ def _worker_config(bytes_per_block, *, num_blocks=1):
         num_blocks=num_blocks,
         hisparse_host_num_blocks=None,
         kv_cache_tensors=[SimpleNamespace(size=bytes_per_block * num_blocks)],
+        kv_cache_groups=[],
     )
 
 
@@ -5050,6 +5268,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
         get_manager=lambda: manager,
+        staging_blocks=0,
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(

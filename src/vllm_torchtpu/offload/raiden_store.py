@@ -76,6 +76,7 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import itertools
@@ -84,9 +85,10 @@ import os
 import socket
 import threading
 import time
-from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -125,6 +127,11 @@ from vllm_torchtpu.offload.block_major_layout import (
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
+from vllm_torchtpu.offload.raiden_staging import (
+    STAGING_BLOCKS_KEY,
+    parse_extra_config_int,
+    parse_staging_blocks,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -146,6 +153,99 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+@dataclass(frozen=True)
+class HostStoreTuning:
+    """Host-store tuning of the Raiden offload connector: optional
+    `kv_connector_extra_config` keys of the same names, all off by default.
+
+    - host_order_dma: `prepare_load` reports each sub-hash's host block, the
+      scheduler hands a load's fresh device blocks to its keys in host-block
+      order, the local load runs in host-block order (`_dma_order`) and stores
+      run in device-block order, so runs consecutive on both sides move as
+      one copy per KV array. The fresh blocks are aligned only when one KV
+      cache group is offloaded; with more (attention plus Mamba, say) they
+      keep allocation order (logged once) and only the copy order applies.
+    - contiguous_alloc_scan_factor: the scheduler's block pool hands out fresh
+      blocks as the longest runs of consecutive ids among the oldest
+      min(factor x n, max(n, write-back window)) free blocks
+      (`contiguous_alloc`); <= 1 leaves the pool alone.
+    - max_inflight_load_mib: MiB of one worker's KV that local offload loads
+      may have in flight at once (0: no bound); a larger load lands over
+      several scheduler steps (`_launch_queued_loads`).
+    - max_inflight_store_mib: MiB of one worker's KV that offload saves may
+      have in flight at once (0: no bound); a store job runs as pieces
+      (`_launch_queued_stores`).
+    - max_inflight_load_runs: Raiden copies (runs of host- and
+      HBM-consecutive sub-blocks) local loads may have in flight at once
+      (0: no bound); applies only with max_inflight_load_mib on.
+    - lru_refresh: host-LRU refresh of chains a request finds resident. The
+      store skips a resident key without touching it, and a key served from
+      HBM is never looked up on the host, so the head of a long-lived prefix
+      ages out of the host LRU first and strands the rest of the chain behind
+      a miss. 1 refreshes the resident keys a store skips (head released
+      last, `touch`); 2 also refreshes a finished request's
+      resident leading chain, as vLLM's CPU offload manager touches at finish.
+    - touch_on_finish: the same refresh as lru_refresh 2, timed by the store
+      policy: at the request's finish (write-through) or at its write-back
+      flush.
+    - flush_real_reuse: flush (cancel a fence-pending / drain a launched)
+      offload store only for blocks the block pool really hands out fresh
+      this step. vLLM's offload scheduler counts a new request's prefix-hit
+      blocks as allocated too, so a prefix hit on a chain whose store is
+      still parked would cancel that whole store.
+    """
+
+    host_order_dma: bool = False
+    contiguous_alloc_scan_factor: int = 1
+    max_inflight_load_mib: int = 0
+    max_inflight_store_mib: int = 0
+    max_inflight_load_runs: int = 0
+    lru_refresh: int = 0
+    touch_on_finish: bool = False
+    flush_real_reuse: bool = False
+
+    @classmethod
+    def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
+        values: dict[str, Any] = {}
+        for f in fields(cls):
+            what = f"kv_connector_extra_config.{f.name}"
+            raw = extra_config.get(f.name)
+            default = f.default
+            if isinstance(default, bool):
+                values[f.name] = _parse_storage_flag(raw, default=default, what=what)
+            else:
+                assert isinstance(default, int), f
+                values[f.name] = parse_extra_config_int(raw, default=default, what=what)
+        return cls(**values)
+
+    def non_default(self) -> dict[str, bool | int]:
+        """The keys set away from their defaults (for the startup log)."""
+        return {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if getattr(self, f.name) != f.default
+        }
+
+    def __post_init__(self) -> None:
+        """An explicit value that cannot take effect raises, naming its key."""
+        where = "TPURaidenOffloadingConnector: kv_connector_extra_config"
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if not isinstance(value, bool) and value < 0:
+                raise ValueError(f"{where}.{f.name} must be >= 0, got {value}")
+        if self.lru_refresh not in (0, 1, 2):
+            raise ValueError(
+                f"{where}.lru_refresh must be 0, 1 or 2, got {self.lru_refresh}"
+            )
+        if self.max_inflight_load_runs and not self.max_inflight_load_mib:
+            raise ValueError(
+                f"{where}.max_inflight_load_runs needs max_inflight_load_mib "
+                "(it bounds only paced loads)"
+            )
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -189,6 +289,15 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     return sum(
         _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
+    )
+
+
+def parse_skip_draft_kv(extra_config: Mapping[str, Any]) -> bool:
+    """`kv_connector_extra_config["skip_draft_kv"]`, default false."""
+    return _parse_storage_flag(
+        extra_config.get("skip_draft_kv"),
+        default=False,
+        what="kv_connector_extra_config.skip_draft_kv",
     )
 
 
@@ -251,6 +360,62 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
             "cannot see every layer"
         )
     return leaves
+
+
+def is_draft_kv_leaf(leaf: Any) -> bool:
+    """A speculative drafter's sliding-window K/V leaf, which `skip_draft_kv`
+    keeps off host: non-MLA attention whose spec has `is_draft` (the runner
+    sets it on each drafter layer in `KVCacheManager.get_kv_cache_spec`) and
+    a `sliding_window`. In the runner's per-layer specs that is a
+    `SlidingWindowSpec`; with the hybrid manager off, the KV cache config
+    holds it as a `FullAttentionSpec` that keeps both fields."""
+    from vllm.v1.kv_cache_interface import (
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+        SlidingWindowSpec,
+    )
+
+    if isinstance(leaf, MLAAttentionSpec | SlidingWindowMLASpec):
+        return False
+    return (
+        isinstance(leaf, FullAttentionSpec | SlidingWindowSpec)
+        and leaf.is_draft
+        and leaf.sliding_window is not None
+    )
+
+
+def all_ranks_draft_kv_bytes_per_block() -> int:
+    """The drafter's share of `all_ranks_kv_bytes_per_block`: the page bytes
+    of every `is_draft_kv_leaf` leaf in the specs recorded by
+    `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none were)."""
+    return sum(
+        leaf.page_size_bytes
+        for leaf in _require_all_ranks_leaf_kv_cache_specs()
+        if is_draft_kv_leaf(leaf)
+    )
+
+
+def iter_named_kv_leaves(
+    layer_names: Iterable[str], kv_cache_spec: Any
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` behind `kv_cache_spec`, the spec of
+    `layer_names`: a `UniformTypeKVCacheSpecs` names its own per-layer
+    leaves, any other spec is the leaf of every name."""
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        yield from kv_cache_spec.kv_cache_specs.items()
+    else:
+        for name in layer_names:
+            yield name, kv_cache_spec
+
+
+def iter_kv_cache_config_leaves(
+    kv_cache_config: KVCacheConfig,
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` over every group of `kv_cache_config`."""
+    for group in kv_cache_config.kv_cache_groups:
+        yield from iter_named_kv_leaves(group.layer_names, group.kv_cache_spec)
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -324,6 +489,10 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
 
     `key_sources` has, for each key of a pinned load, the tier that the load
     reads each of its sub-blocks from.
+
+    `host_block_ids` (loads, with `HostStoreTuning.host_order_dma`): the host
+    block of each sub-hash of `keys` (expanded, in order), -1 for one not in
+    the local host pool; None if unknown.
     """
 
     def __init__(
@@ -331,10 +500,12 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
         keys: list[OffloadKey],
         pinned: bool = True,
         key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+        host_block_ids: list[int] | None = None,
     ):
         self.keys = keys
         self.pinned = pinned
         self.key_sources = key_sources or {}
+        self.host_block_ids = host_block_ids
 
     def __repr__(self) -> str:
         return (
@@ -404,6 +575,118 @@ class FinishedJob:
 
 
 @dataclass
+class _PacedStore:
+    """A store job split into pieces of whole keys."""
+
+    queued: deque[tuple[list[OffloadKey], list[int]]]
+    live: set[int] = field(default_factory=set)
+    failed: bool = False
+
+
+@dataclass
+class _QueuedLoad:
+    """The not yet launched part of an admitted local load. `run_starts[i]`:
+    pair i begins a new copy (not consecutive with pair i-1 on both host and
+    device, `_run_starts`); empty when the copy bound is off."""
+
+    admission: Admission
+    hashes: list[bytes]
+    device_ids: list[int]
+    run_starts: list[bool] = field(default_factory=list)
+
+
+def _run_starts(device_ids: list[int], host_ids: list[int]) -> list[bool]:
+    """Per (device, host) pair in DMA order: whether Raiden starts a new copy
+    there, i.e. the pair does not extend the previous one's run on both sides
+    (with the host block unknown, -1, on the device side only)."""
+    return [
+        i == 0
+        or device_ids[i] != device_ids[i - 1] + 1
+        or (host_ids[i] >= 0 and host_ids[i] != host_ids[i - 1] + 1)
+        for i in range(len(device_ids))
+    ]
+
+
+def _prefix_within_runs(run_starts: list[bool], limit: int, runs: int) -> int:
+    """The longest prefix (at most `limit`, at least 1) of a queued load whose
+    pairs start at most `runs` copies, its first pair counting as one."""
+    used = 1
+    for i in range(1, limit):
+        used += run_starts[i]
+        if used > runs:
+            return i
+    return limit
+
+
+class _LoadStats:
+    """`max_inflight_load_runs`: launched local-load pieces,
+    sub-blocks and copies, logged once a minute. Copies per sub-block show how
+    well loads coalesce; the submitted loads' runs on each side alone show
+    which side scatters."""
+
+    PERIOD_S = 60.0
+
+    def __init__(self) -> None:
+        self._reset()
+
+    def _reset(self) -> None:
+        self.pieces = self.sub_blocks = self.runs = self.capped = 0
+        self.submitted = self.device_runs = self.host_runs = 0
+        self.since = time.monotonic()
+
+    def add(self, sub_blocks: int, runs: int) -> None:
+        self.pieces += 1
+        self.sub_blocks += sub_blocks
+        self.runs += runs
+
+    def add_submitted(self, device_ids: list[int], host_ids: list[int]) -> None:
+        """A local load in DMA order: its runs of consecutive ids per side."""
+        self.submitted += len(device_ids)
+        self.device_runs += sum(_run_starts(device_ids, [-1] * len(device_ids)))
+        self.host_runs += sum(_run_starts(host_ids, [-1] * len(host_ids)))
+
+    def maybe_log(self) -> None:
+        now = time.monotonic()
+        if now - self.since < self.PERIOD_S:
+            return
+        if self.pieces:
+            logger.info(
+                "TPURaidenOffloadingConnector: load pacing %.0fs: %d pieces, %d "
+                "sub-blocks, %d copies (%.1f sub-blocks/copy), %d capped polls; "
+                "submitted %d sub-blocks in %d HBM runs, %d host runs",
+                now - self.since,
+                self.pieces,
+                self.sub_blocks,
+                self.runs,
+                self.sub_blocks / max(self.runs, 1),
+                self.capped,
+                self.submitted,
+                self.device_runs,
+                self.host_runs,
+            )
+        self._reset()
+
+
+def _dma_order(
+    sub_hashes: list[bytes], device_ids: list[int], host_ids: list[int]
+) -> tuple[list[bytes], list[int], list[int]]:
+    """Order a local load's (sub-hash, device block) pairs by host block.
+
+    Raiden moves a run of pairs consecutive on both host and device as one
+    copy per KV array, and every other pair as a copy of its own; each copy
+    holds the core's in-order DMA/launch queue, so a scattered 100k-token load
+    parks every kernel behind it ~30x longer than a contiguous one. The pairs
+    are independent, so their order in one call is free.
+    """
+    order = sorted(range(len(sub_hashes)), key=host_ids.__getitem__)
+    return (
+        [sub_hashes[i] for i in order],
+        [device_ids[i] for i in order],
+        [host_ids[i] for i in order],
+    )
+
+
+@dataclass
 class _ReadBatch:
     """The arguments of one read_remote call, index-aligned: the sub-hashes,
     the slices naming where each lives, and each one's destination block."""
@@ -431,6 +714,29 @@ class RaidenOffloadingManager(OffloadingManager):
     (`poll_finished_jobs`).
     """
 
+    # `HostStoreTuning.host_order_dma`. Class-level so instances built without
+    # __init__ (tests) work.
+    _host_order_dma: bool = False
+    # `HostStoreTuning.lru_refresh` >= 1: `prepare_store` refreshes the
+    # resident keys it skips.
+    _lru_refresh_on_store: bool = False
+
+    # Request id -> the only keys `prepare_store` offers for that request,
+    # while `only_store_keys` is active (write-back per block).
+    _store_keys_by_req: Mapping[str, Set[OffloadKey]] = MappingProxyType({})
+
+    @contextlib.contextmanager
+    def only_store_keys(
+        self, keys_by_req: Mapping[str, Set[OffloadKey]]
+    ) -> Iterator[None]:
+        """Within the block, `prepare_store` for a request in `keys_by_req`
+        stores only the keys listed for it."""
+        self._store_keys_by_req = keys_by_req
+        try:
+            yield
+        finally:
+            self._store_keys_by_req = MappingProxyType({})
+
     def __init__(
         self,
         *,
@@ -448,6 +754,21 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
+        # `HostStoreTuning.host_order_dma`: report host blocks from
+        # `prepare_load`, load in host-block and store in device-block order.
+        host_order_dma: bool = False,
+        # `HostStoreTuning.lru_refresh` >= 1 (see `touch`).
+        lru_refresh_on_store: bool = False,
+        # Most local load sub-blocks in flight at once (0: no bound); see
+        # `_launch_queued_loads`.
+        max_inflight_load_sub_blocks: int = 0,
+        # Most local load copies (runs of host- and HBM-consecutive
+        # sub-blocks) in flight at once, with the sub-block bound on (0: no
+        # bound); see `_launch_queued_loads`.
+        max_inflight_load_runs: int = 0,
+        # Most save sub-blocks in flight at once (0: no bound); see
+        # `_launch_queued_stores`.
+        max_inflight_store_sub_blocks: int = 0,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -574,6 +895,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # holds nothing for the key. Every other store/skip/touch decision
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
+        self._host_order_dma = host_order_dma
+        self._lru_refresh_on_store = lru_refresh_on_store
 
         # Per request: keys whose load failed (could not pin, or the transfer
         # failed). That request's lookups answer MISS for them so it
@@ -600,6 +923,30 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions: dict[int, Admission] = {}
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
+
+        # Load pacing: launched-but-unresolved local load sub-hashes, and the
+        # local loads still waiting for room.
+        self._max_inflight_loads = max_inflight_load_sub_blocks
+        self._inflight_loads: set[bytes] = set()
+        self._queued_loads: deque[_QueuedLoad] = deque()
+        # Copies in flight (the in-flight sub-hashes that start one), bounded
+        # by `_max_inflight_load_runs` (0: no bound). A copy holds the core's
+        # in-order queue whatever its size, so once host and HBM blocks
+        # scatter, the same bytes cost many more copies and the byte bound
+        # alone lets the step wait grow. A copy counts as landed with its
+        # first sub-hash: Raiden resolves a copy's sub-blocks together.
+        self._max_inflight_load_runs = max_inflight_load_runs
+        self._inflight_run_starts: set[bytes] = set()
+        self._load_stats = _LoadStats()
+
+        # Store pacing: a store job runs as pieces, each its own admission
+        # (insert + save) under a negative piece id, launched while fewer than
+        # `_max_inflight_stores` sub-blocks are saving.
+        self._max_inflight_stores = max_inflight_store_sub_blocks
+        self._store_jobs: dict[int, _PacedStore] = {}
+        self._piece_parent: dict[int, int] = {}
+        self._piece_sub_blocks: dict[int, int] = {}
+        self._next_piece_id = -1
 
     # -- sub-hash / block-id expansion ----------------------------------
 
@@ -787,29 +1134,48 @@ class RaidenOffloadingManager(OffloadingManager):
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
 
-    def touch(self, keys, req_context: ReqContext) -> None:
-        # A lookup pins what it finds and releasing drops the entry back at
-        # the Most Recently Used position, so probe-then-release is the touch:
-        # it refreshes LRU order and leaves the entry evictable again, holding
-        # nothing. A partially resident chain needs no special case — only the
-        # entries that were actually found move, and prepare_store re-offers
-        # the key on its next appearance.
-        #
-        # Only host-pool entries were pinned. A SHARED_STORAGE entry holds no
-        # pin, and it must not be released: the storage tier answers for the
-        # hashes past the first host-pool miss without the host pool having
-        # been asked about them, so the pool may still hold the same hash,
-        # pinned by an in-flight job, and a release would drop that job's pin.
-        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
-        for key in keys:
-            sub_hashes = self._sub_hashes(key)
-            held = [
-                sub_hash
-                for sub_hash, block in self._store.lookup(sub_hashes)
-                if block.status not in skip
-            ]
-            if held:
-                self._store.release(held)
+    def touch(self, keys: Sequence[OffloadKey]) -> int:
+        """Move the host-resident leading run of `keys` to the LRU's MRU end.
+
+        A lookup pins what it finds and releasing drops the entry back at the
+        Most Recently Used position, so probe-then-release is the touch: it
+        refreshes LRU order and leaves the entry evictable again, holding
+        nothing. One pinned lookup over the chain's sub-hashes (it stops at
+        the first one that is not resident, which is also where a prefix
+        lookup would stop), then one release in reverse, so the chain head is
+        released last and is the last of the chain to be evicted: without it
+        the head, stored first and then served from HBM where the host is
+        never asked, ages out first and strands the rest of the chain behind
+        a miss. Entries a store or load holds keep their pins (the lookup's
+        pin is handed straight back).
+
+        Only host-pool entries were pinned. A SHARED_STORAGE (or REMOTE)
+        entry holds no pin, and it must not be released: the storage tier
+        answers for the hashes past the first host-pool miss without the host
+        pool having been asked about them, so the pool may still hold the
+        same hash, pinned by an in-flight job, and a release would drop that
+        job's pin. Returns the entries refreshed.
+        """
+        if not keys:
+            return 0
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        held: list[bytes] = []
+        stop = False
+        for sub_hash, block in self._store.lookup(self._expand_keys(list(keys))):
+            # The lookup pinned every local hit; give back the ones past the
+            # host run (an in-flight save's HBM entry) right away, unrefreshed.
+            if stop or block.status not in host:
+                stop = True
+                if block.status not in (
+                    self._block_status.REMOTE,
+                    self._block_status.SHARED_STORAGE,
+                ):
+                    self._store.release([sub_hash])
+                continue
+            held.append(sub_hash)
+        if held:
+            self._store.release(held[::-1])
+        return len(held)
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
@@ -844,6 +1210,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # left the host pool after `lookup` — it is read from storage.
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
+        host_block_of: dict[bytes, int] = {}
         idx = 0
         while idx < len(sub_hashes):
             matched = self._store.lookup(sub_hashes[idx:])
@@ -856,6 +1223,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
             )
             local_hashes.extend(sub_hash for sub_hash, _ in matched[:local_run])
+            if self._host_order_dma:
+                host_block_of.update(
+                    (sub_hash, block.host_block_id)
+                    for sub_hash, block in matched[:local_run]
+                )
             idx += local_run
             if idx == len(sub_hashes):
                 break
@@ -897,7 +1269,13 @@ class RaidenOffloadingManager(OffloadingManager):
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
         return RaidenLoadStoreSpec(
-            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
+            keys,
+            key_sources=self._key_sources(keys, sub_hashes, remote_slices),
+            host_block_ids=(
+                [host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes]
+                if self._host_order_dma
+                else None
+            ),
         )
 
     def _key_sources(
@@ -945,12 +1323,16 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
+        only = self._store_keys_by_req.get(req_context.req_id)
+        if only is not None:
+            keys = [key for key in keys if key in only]
         keys_to_store: list[OffloadKey] = []
         resident_statuses = (
             self._block_status.HOST,
             self._block_status.HOST_AND_HBM,
             self._block_status.REMOTE,
         )
+        resident_keys: list[OffloadKey] = []
         for key in keys:
             if key in self._inflight_store_keys:
                 continue
@@ -959,8 +1341,16 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
+                if all(
+                    block.status != self._block_status.REMOTE for _, block in matches
+                ):
+                    resident_keys.append(key)
                 continue
             keys_to_store.append(key)
+        if self._lru_refresh_on_store and resident_keys:
+            # The store skips these, and nothing else refreshes them while HBM
+            # serves the chain; this flush is the last look before HBM evicts it.
+            self.touch(resident_keys)
         if len(keys_to_store) > self._capacity_keys:
             return None
         # Atomic admission happens at job-submit time via insert; in-flight
@@ -1048,19 +1438,119 @@ class RaidenOffloadingManager(OffloadingManager):
         )
 
     def has_pending_work(self) -> bool:
-        return bool(self._admissions)
+        return bool(self._admissions) or bool(self._store_jobs)
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
         # must not fire into a half-torn-down manager while jobs drain.
         if self._supports_eviction_callback:
             self._store.set_eviction_callback(None)
-        if self._admissions:
-            self.drain_jobs(set(self._admissions.keys()))
+        if self._admissions or self._store_jobs:
+            self.drain_jobs(set(self._admissions) | set(self._store_jobs))
 
     # -- job submission bridge (called by the connector scheduler) --------
 
     def submit_store_job(
+        self,
+        job_id: int,
+        keys: list[OffloadKey],
+        device_block_ids: list[int],
+        *,
+        paced: bool = True,
+    ) -> None:
+        """Admit and launch a store job, as pieces when saves are paced.
+
+        `paced=False` launches it whole: a store that must finish before this
+        step's forward (write-back late store, drained by this step's flush)
+        cannot leave pieces queued, since the flush cancels queued pieces."""
+        if not paced or self._max_inflight_stores <= 0 or not keys:
+            self._submit_store_batch(job_id, keys, device_block_ids)
+            return
+        keys_per_piece = max(
+            self._max_inflight_stores // self._device_block_size_factor, 1
+        )
+        # Device-block order, so each piece keeps runs of consecutive blocks.
+        device_block_ids, keys = map(
+            list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
+        )
+        self._store_jobs[job_id] = _PacedStore(
+            deque(
+                (keys[i : i + keys_per_piece], device_block_ids[i : i + keys_per_piece])
+                for i in range(0, len(keys), keys_per_piece)
+            )
+        )
+        self._launch_queued_stores()
+
+    def _launch_queued_stores(self) -> None:
+        """Launch store pieces while fewer than `_max_inflight_stores`
+        sub-blocks are saving.
+
+        A save reads the KV pool from HBM while the next forward writes it, and
+        the forward waits for every read already issued, so one large save
+        stalls every running request for its whole duration. Each piece is
+        its own insert + save, so the store's host-capacity check covers
+        exactly what the piece saves.
+        """
+        self._fold_store_pieces()
+        for job_id, job in list(self._store_jobs.items()):
+            while job.queued:
+                if sum(self._piece_sub_blocks.values()) >= self._max_inflight_stores:
+                    return
+                keys, device_block_ids = job.queued.popleft()
+                piece_id = self._next_piece_id
+                self._next_piece_id -= 1
+                self._piece_parent[piece_id] = job_id
+                self._piece_sub_blocks[piece_id] = (
+                    len(keys) * self._device_block_size_factor
+                )
+                job.live.add(piece_id)
+                self._submit_store_batch(piece_id, keys, device_block_ids)
+                # A piece can finish inside the submit (insert rejected,
+                # nothing new to save): give its room back at once.
+                self._fold_store_pieces()
+
+    def _fold_store_pieces(self) -> None:
+        """Replace finished pieces by their job's finish, once its last piece
+        is done."""
+        kept: list[FinishedJob] = []
+        for finished in self._finished:
+            job_id = self._piece_parent.pop(finished.job_id, None)
+            if job_id is None:
+                kept.append(finished)
+                continue
+            self._piece_sub_blocks.pop(finished.job_id, None)
+            job = self._store_jobs[job_id]
+            job.live.discard(finished.job_id)
+            job.failed |= not finished.success
+            if not job.live and not job.queued:
+                del self._store_jobs[job_id]
+                kept.append(
+                    FinishedJob(
+                        job_id=job_id, op=AdmissionOp.STORE, success=not job.failed
+                    )
+                )
+        self._finished = kept
+
+    def _cancel_queued_store_pieces(self, job_ids: set[int]) -> set[int]:
+        """Drop the unlaunched pieces of `job_ids` (their source blocks are
+        about to be reused); return the ids of their launched pieces."""
+        pieces: set[int] = set()
+        for job_id in job_ids & self._store_jobs.keys():
+            job = self._store_jobs[job_id]
+            if job.queued:
+                job.failed = True
+                for keys, _ in job.queued:
+                    self._inflight_store_keys.difference_update(keys)
+                job.queued.clear()
+            if not job.live:
+                del self._store_jobs[job_id]
+                self._finished.append(
+                    FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=False)
+                )
+            pieces |= job.live
+        return pieces
+
+    def _submit_store_batch(
         self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
     ) -> None:
         """Admit and launch a store job after all worker ranks acknowledge
@@ -1074,6 +1564,13 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        if self._host_order_dma and keys:
+            # Device-block order: the store hands out host blocks in insert
+            # order, so a run of consecutive device blocks lands on
+            # consecutive host blocks and moves as one copy (`_dma_order`).
+            device_block_ids, keys = map(
+                list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
+            )
         # A live load (a peer or storage-tier read) owns these sub-hashes in
         # `_hash_to_admission`; admitting them would steal its completions.
         held_keys = {
@@ -1185,8 +1682,12 @@ class RaidenOffloadingManager(OffloadingManager):
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: Sequence[int] | None = None,
     ) -> None:
-        """Launch a load job; entries were pinned in prepare_load."""
+        """Launch a load job; entries were pinned in prepare_load.
+
+        `host_block_ids` (from the spec `prepare_load` returned, with
+        `host_order_dma`) orders the local transfer for `_dma_order`."""
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
         if not pinned:
             # prepare_load lost the pin race; nothing is held, so fail the
@@ -1216,11 +1717,13 @@ class RaidenOffloadingManager(OffloadingManager):
         storage_batch = _ReadBatch()
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
-        for sub_hash, dev_id in zip(sub_hashes, device_ids):
+        local_host_ids: list[int] = []
+        for i, (sub_hash, dev_id) in enumerate(zip(sub_hashes, device_ids)):
             block: Any = self._pending_remote_slices.pop(sub_hash, None)
             if block is None:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
+                local_host_ids.append(host_block_ids[i] if host_block_ids else -1)
             elif block.status == self._block_status.REMOTE:
                 peer_batches[block.raiden_id].add(sub_hash, block, dev_id)
             else:  # SHARED_STORAGE
@@ -1278,6 +1781,35 @@ class RaidenOffloadingManager(OffloadingManager):
             # matching a polled failure.
             self._finalize(admission)
 
+        if host_block_ids and local_hashes:
+            local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
+                local_hashes, dst_device_ids_for_local, local_host_ids
+            )
+        if not remote_batches and self._max_inflight_loads > 0:
+            # Local only: paced (`_launch_queued_loads`).
+            admission = Admission(
+                job_id=job_id,
+                op=AdmissionOp.LOAD,
+                keys=keys,
+                sub_hashes=sub_hashes,
+                pending=set(sub_hashes),
+                req_id=req_id,
+                dst_device_block_ids=list(device_block_ids),
+            )
+            self._admissions[job_id] = admission
+            for sub_hash in sub_hashes:
+                self._hash_to_admission[sub_hash] = admission
+            run_starts: list[bool] = []
+            if self._max_inflight_load_runs > 0:
+                self._load_stats.add_submitted(dst_device_ids_for_local, local_host_ids)
+                run_starts = _run_starts(dst_device_ids_for_local, local_host_ids)
+            self._queued_loads.append(
+                _QueuedLoad(
+                    admission, local_hashes, dst_device_ids_for_local, run_starts
+                )
+            )
+            self._launch_queued_loads()
+            return
         if local_hashes and not self._store.load(
             local_hashes, dst_device_ids_for_local
         ):
@@ -1310,13 +1842,28 @@ class RaidenOffloadingManager(OffloadingManager):
         for sub_hash in sub_hashes:
             self._hash_to_admission[sub_hash] = admission
 
+    def abandon_load(self, keys: list[OffloadKey]) -> None:
+        """Give back what `prepare_load` took for keys that will never load.
+
+        Staged loads launch in parts (`raiden_staging`); when one part fails,
+        the parts not yet launched are dropped. Their local sub-hashes still
+        hold the lookup pins and their peer or storage sub-hashes still have
+        stashed slices: release the one, forget the other.
+        """
+        local: list[bytes] = []
+        for sub_hash in self._expand_keys(list(keys)):
+            if self._pending_remote_slices.pop(sub_hash, None) is None:
+                local.append(sub_hash)
+        if local:
+            self._store.release(local)
+
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
         self._inflight_store_keys.difference_update(keys)
 
     def is_job_launched(self, job_id: int) -> bool:
         """Whether a job has been admitted+launched and is not yet terminal."""
-        return job_id in self._admissions
+        return job_id in self._admissions or job_id in self._store_jobs
 
     # -- finalizer --------------------------------------------------------
 
@@ -1455,6 +2002,11 @@ class RaidenOffloadingManager(OffloadingManager):
             results.append((done, failed))
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
+            self._inflight_loads.difference_update(done)
+            self._inflight_loads.difference_update(failed)
+            if self._inflight_run_starts:
+                self._inflight_run_starts.difference_update(done)
+                self._inflight_run_starts.difference_update(failed)
             results.append((done, failed))
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
@@ -1487,6 +2039,76 @@ class RaidenOffloadingManager(OffloadingManager):
             if self._maybe_retry_save(admission):
                 continue
             self._finalize(admission)
+
+    def _launch_queued_loads(self) -> None:
+        """Launch queued local loads while fewer than `_max_inflight_loads`
+        sub-blocks are in flight, splitting a load at the bound.
+
+        A host->HBM copy shares the device's host-transfer path with the
+        step's own input uploads, which wait behind everything issued before
+        them, so one large load stalls every running request for its whole
+        duration. Bounding what is in flight bounds that wait; a load larger
+        than the bound lands over several scheduler steps.
+        """
+        runs_bound = self._max_inflight_load_runs > 0
+        while self._queued_loads:
+            room = self._max_inflight_loads - len(self._inflight_loads)
+            if room <= 0:
+                self._load_stats.capped += runs_bound
+                break
+            head = self._queued_loads[0]
+            take = min(room, len(head.hashes))
+            starts: list[bool] = []
+            if runs_bound and head.run_starts:
+                # `max_inflight_load_runs`: also bound the copies.
+                runs_room = self._max_inflight_load_runs - len(
+                    self._inflight_run_starts
+                )
+                if runs_room <= 0:
+                    self._load_stats.capped += 1
+                    break
+                take = _prefix_within_runs(head.run_starts, take, runs_room)
+                # A piece's first pair begins a copy wherever the cut falls.
+                starts = [True, *head.run_starts[1:take]]
+                head.run_starts = head.run_starts[take:]
+            hashes, device_ids = head.hashes[:take], head.device_ids[:take]
+            head.hashes, head.device_ids = head.hashes[take:], head.device_ids[take:]
+            if not head.hashes:
+                self._queued_loads.popleft()
+            if self._store.load(hashes, device_ids):
+                self._inflight_loads.update(hashes)
+                if starts:
+                    self._inflight_run_starts.update(
+                        h for h, start in zip(hashes, starts, strict=True) if start
+                    )
+                    self._load_stats.add(len(hashes), sum(starts))
+                continue
+            unlaunched = hashes + head.hashes
+            logger.error(
+                "TPURaidenOffloadingConnector: load job %d: load() launch failed "
+                "for %d sub-blocks",
+                head.admission.job_id,
+                len(unlaunched),
+            )
+            if head.hashes:
+                self._queued_loads.popleft()
+            self._fail_unlaunched_load(head.admission, unlaunched)
+        if runs_bound:
+            self._load_stats.maybe_log()
+
+    def _fail_unlaunched_load(self, admission: Admission, hashes: list[bytes]) -> None:
+        admission.failed = True
+        admission.failed_sub_hashes.extend(hashes)
+        admission.pending.difference_update(hashes)
+        if not admission.pending:
+            self._finalize(admission)
+
+    def _cancel_queued_loads(self, job_ids: set[int]) -> None:
+        """Fail the unlaunched pieces of the loads among `job_ids`: their
+        destination blocks are being reclaimed."""
+        for item in [q for q in self._queued_loads if q.admission.job_id in job_ids]:
+            self._queued_loads.remove(item)
+            self._fail_unlaunched_load(item.admission, item.hashes)
 
     def _maybe_retry_save(self, admission: Admission) -> bool:
         """Re-issue the failed subset of a store job's save, at most
@@ -1534,6 +2156,8 @@ class RaidenOffloadingManager(OffloadingManager):
     def poll_finished_jobs(self) -> list[FinishedJob]:
         """Poll raiden completion and return newly terminal jobs."""
         self._poll_once()
+        self._launch_queued_loads()
+        self._launch_queued_stores()
         finished = self._finished
         self._finished = []
         return finished
@@ -1553,7 +2177,9 @@ class RaidenOffloadingManager(OffloadingManager):
         """
         # Suppress retries for draining jobs: source blocks are being reclaimed,
         # so subsequent reads would transfer invalid/overwritten data.
-        for job_id in job_ids:
+        self._cancel_queued_loads(set(job_ids))
+        waits = set(job_ids) | self._cancel_queued_store_pieces(set(job_ids))
+        for job_id in waits:
             admission = self._admissions.get(job_id)
             if admission is not None:
                 admission.retries_left = 0
@@ -1561,11 +2187,13 @@ class RaidenOffloadingManager(OffloadingManager):
         drained: list[FinishedJob] = []
         while True:
             self._poll_once()
+            self._launch_queued_loads()
+            self._launch_queued_stores()
             drained.extend(f for f in self._finished if f.job_id in job_ids)
             self._finished = [f for f in self._finished if f.job_id not in job_ids]
             live = [
                 job_id
-                for job_id in job_ids
+                for job_id in waits
                 if job_id in self._admissions and not self._admissions[job_id].poisoned
             ]
             if not live:
@@ -1573,6 +2201,7 @@ class RaidenOffloadingManager(OffloadingManager):
             if time.perf_counter() >= deadline:
                 for job_id in live:
                     self._admissions[job_id].poisoned = True
+                self._cancel_queued_loads(set(live))
                 logger.error(
                     "TPURaidenOffloadingConnector: drain timed out after %.1fs; "
                     "poisoned jobs %s (%d keys): their transfers are still in flight "
@@ -1601,6 +2230,8 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
+    skip_draft_kv: bool = False,
+    staged_rows: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1677,6 +2308,13 @@ def derive_offload_namespace(
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
+    if skip_draft_kv:
+        # Host blocks without the drafter's arrays are a different layout.
+        material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if staged_rows:
+        # Staged multi-shape offload (`raiden_staging`): a host block is one
+        # row of every page back to back, not one slot per array.
+        material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2001,20 +2639,24 @@ def _iter_named_kv_leaves(
 ) -> Iterator[tuple[str, FullAttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
-            ):
-                yield name, leaf
+    for name, leaf in iter_kv_cache_config_leaves(kv_cache_config):
+        if isinstance(leaf, FullAttentionSpec) and not isinstance(
+            leaf, MLAAttentionSpec
+        ):
+            yield name, leaf
+
+
+def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
+    """The K/V layers of `kv_cache_config` that `skip_draft_kv` leaves out
+    of the host store: the drafter's sliding-window layers
+    (`is_draft_kv_leaf`)."""
+    return {
+        name
+        for name, leaf in _iter_named_kv_leaves(kv_cache_config)
+        if is_draft_kv_leaf(leaf)
+    }
 
 
 def check_kv_leaves_registered(
@@ -2845,7 +3487,48 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+        # skip_draft_kv: keep the speculative drafter's K/V out of the host
+        # store. Its layers are sliding-window, so after a host hit only its
+        # last window is missing and the cost is draft acceptance on that
+        # request; the target output is unaffected. Workers skip registering
+        # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
+        # the host bytes per block shrink by the same amount on every rank.
+        self.skip_draft_kv = parse_skip_draft_kv(self.extra_config)
+        if self.skip_draft_kv:
+            if vllm_config.speculative_config is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a "
+                    "speculative drafter (--speculative-config)"
+                )
+            # The planned bytes per block cover one group's allocation, while
+            # the drafter's pages are summed over every group; the two agree
+            # only with a single group.
+            if len(kv_cache_config.kv_cache_groups) != 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a single "
+                    "KV cache group (--disable-hybrid-kv-cache-manager), got "
+                    f"{len(kv_cache_config.kv_cache_groups)}"
+                )
+            if all_ranks_kv_bytes_per_block() is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs the "
+                    "per-worker KV bytes per block recorded before the spec "
+                    "is built"
+                )
+            draft_bytes = all_ranks_draft_kv_bytes_per_block()
+            if not draft_bytes:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv found no "
+                    "sliding-window drafter K/V layers (KVCacheSpec.is_draft) "
+                    "in the recorded KV cache specs"
+                )
+            bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
+        # What one worker moves per sub-block (`max_inflight_*_mib`).
+        self._sub_block_bytes = bytes_per_block_all_ranks // (
+            self.world_size * self.device_block_size_factor
+        )
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
         )
@@ -2870,6 +3553,21 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+
+        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
+        # block moves as one DMA of a staging row instead of one per array.
+        self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Optional host-store tuning keys (`HostStoreTuning`), all off by default.
+        self.host_store = HostStoreTuning.from_extra_config(self.extra_config)
+        if self.staging_blocks:
+            if not is_multi_shapes_geometry(per_block_shape):
+                raise ValueError(
+                    f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} is for "
+                    "multi-shape KV caches; this layout registers one array "
+                    "per block already (see VLLM_TPU_BLOCK_MAJOR_KV)"
+                )
+            assert self.block_major_contract is None
+            assert self.device_block_size_factor == 1, self.device_block_size_factor
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -2896,6 +3594,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
+            skip_draft_kv=self.skip_draft_kv,
+            staged_rows=self.staging_blocks > 0,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3009,8 +3709,23 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
+                host_order_dma=self.host_store.host_order_dma,
+                lru_refresh_on_store=self.host_store.lru_refresh >= 1,
+                max_inflight_load_sub_blocks=self._sub_blocks(
+                    self.host_store.max_inflight_load_mib
+                ),
+                max_inflight_store_sub_blocks=self._sub_blocks(
+                    self.host_store.max_inflight_store_mib
+                ),
+                max_inflight_load_runs=self.host_store.max_inflight_load_runs,
             )
         return self._manager
+
+    def _sub_blocks(self, mib: int) -> int:
+        """`mib` MiB of one worker's offloaded KV in sub-blocks (0 stays 0)."""
+        if mib <= 0:
+            return 0
+        return max(1, (mib << 20) // max(self._sub_block_bytes, 1))
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         if self._worker is None:

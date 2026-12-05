@@ -114,6 +114,7 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
             head_size=head_dim,
             dtype=torch.float8_e4m3fn,
             sliding_window=4096,
+            is_draft=True,
             page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                 block, 1, head_dim, torch.float8_e4m3fn
             ),
@@ -347,3 +348,76 @@ def test_geometry_on_worker_and_flattened_scheduler_config(layout):
             MagicMock(), scheduler
         )
     assert (worker_geometry, scheduler_geometry) == _EXPECTED_GEOMETRY[layout]
+
+
+@pytest.mark.parametrize("int4", [True, False])
+def test_draft_kv_layer_names_minimax_m3(int4):
+    # The DSpark drafter's sliding-window K/V leaves next to the MLA caches.
+    config = _minimax_m3(int4=int4)
+    assert raiden_store.draft_kv_layer_names(config) == {
+        "draft_model.layers.0.self_attn.attn",
+        "draft_model.layers.1.self_attn.attn",
+    }
+
+
+@pytest.mark.parametrize("layout", ["deepseek_v3", "deepseek_v3_eagle", "llama"])
+def test_draft_kv_layer_names_without_sliding_window_drafter(layout):
+    assert raiden_store.draft_kv_layer_names(_LAYOUTS[layout]) == set()
+
+
+def test_draft_kv_layer_names_keeps_target_sliding_window_layers():
+    # A target sliding-window K/V layer next to MLA caches, promoted to full
+    # attention under --disable-hybrid-kv-cache-manager, is not the
+    # drafter's (no KVCacheSpec.is_draft): it stays in the host store.
+    window = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=4096,
+    )
+    mla = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    config = _config([_uniform(128, {"l0.attn": mla, "l1.attn": window})])
+    assert raiden_store.draft_kv_layer_names(config) == set()
+
+
+def test_draft_kv_bytes_from_the_recorded_leaf_specs():
+    worker = _minimax_m3(int4=True)
+    with (
+        patch.object(raiden_store, "_all_ranks_kv_bytes_per_block", None),
+        patch.object(raiden_store, "_all_ranks_leaf_kv_cache_specs", None),
+    ):
+        total = raiden_store.record_all_ranks_kv_bytes_per_block([worker] * 8)
+        raiden_store.record_all_ranks_leaf_kv_cache_specs([worker] * 8)
+        draft = raiden_store.all_ranks_draft_kv_bytes_per_block()
+    (group,) = worker.kv_cache_groups
+    leaves = group.kv_cache_spec.kv_cache_specs
+    per_worker = sum(
+        leaves[name].page_size_bytes
+        for name in raiden_store.draft_kv_layer_names(worker)
+    )
+    assert draft == 8 * per_worker
+    assert 0 < draft < total
+
+
+def test_skip_draft_kv_salts_the_namespace():
+    cfg = MagicMock()
+    cfg.model_config.model = "m"
+    cfg.model_config.revision = "r"
+    cfg.model_config.quantization = None
+    cfg.cache_config.prefix_caching_hash_algo = "sha256"
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 512),
+        kv_dtype="uint8",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=8,
+    )
+    base = raiden_store.derive_offload_namespace(cfg, **kwargs)
+    skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
+    assert base != skipped
+    assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
