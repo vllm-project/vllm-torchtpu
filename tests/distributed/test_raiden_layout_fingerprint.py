@@ -644,10 +644,130 @@ class TestMiniMaxM3AndPackedLayoutFingerprint:
                 package_version=_fake_minimax_versions,
             )
 
+    def test_packed_cross_size_fingerprint_match_and_rejections(self):
+        import torch
+
+        from vllm_torchtpu.offload.raiden_staging import layout_from_tensors
+
+        raw_p = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=8, num_layers=4, num_draft_layers=2
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        raw_d = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=24, num_layers=4, num_draft_layers=2
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        layout_p = layout_from_tensors(
+            [raw_p.storages[p.storage_index] for p in raw_p.pools],
+            num_blocks=8,
+            rows=16,
+        )
+        layout_d = layout_from_tensors(
+            [raw_d.storages[p.storage_index] for p in raw_d.pools],
+            num_blocks=24,
+            rows=12,
+        )
+        assert layout_p.row_bytes == layout_d.row_bytes
+        packed_p = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros(layout_p.staging_shape, dtype=torch.int8),
+            staging_rows=16,
+            row_bytes=layout_p.row_bytes,
+        )
+        packed_d = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros(layout_d.staging_shape, dtype=torch.int8),
+            staging_rows=12,
+            row_bytes=layout_d.row_bytes,
+        )
+
+        def _measure_packed(
+            raw_m, packed_m, layout, getter=_fake_minimax_layout_getter
+        ):
+            raw_fp, raw_payload = rlf.measured_minimax_m3_layout_fingerprint(
+                raw_m,
+                page_tokens=128,
+                tp_size=8,
+                dcp_size=4,
+                interleave_size=128,
+                layout_getter=getter,
+                package_version=_fake_minimax_versions,
+            )
+            return rlf.measured_packed_staging_layout_fingerprint(
+                schema=rlf.MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+                tag=rpm.TAG_MM3_PACKED,
+                raw_manifest=raw_m,
+                packed_manifest=packed_m,
+                staging_layout=layout,
+                raw_fingerprint=raw_fp,
+                raw_payload=raw_payload,
+                page_tokens=128,
+                tp_size=8,
+                dcp_size=4,
+                interleave_size=128,
+                layout_getter=getter,
+                package_version=_fake_minimax_versions,
+            )
+
+        fp_p, payload_p = _measure_packed(raw_p, packed_p, layout_p)
+        fp_d, _ = _measure_packed(raw_d, packed_d, layout_d)
+        assert fp_p == fp_d
+        assert payload_p["row_bytes"] == layout_p.row_bytes
+        assert len(payload_p["packed_entries"]) == len(raw_p.pools)
+
+        raw_no_draft = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=8, num_layers=4, num_draft_layers=0
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        layout_no_draft = layout_from_tensors(
+            [raw_no_draft.storages[p.storage_index] for p in raw_no_draft.pools],
+            num_blocks=8,
+            rows=16,
+        )
+        packed_no_draft = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros(layout_no_draft.staging_shape, dtype=torch.int8),
+            staging_rows=16,
+            row_bytes=layout_no_draft.row_bytes,
+        )
+        fp_no_draft, _ = _measure_packed(raw_no_draft, packed_no_draft, layout_no_draft)
+        assert fp_p != fp_no_draft
+
+        def _bad_order(t):
+            if t.ndim == 3 and t.dtype == torch.int8:
+                return ((0, 1, 2), ((8, 128), (4, 1)), 8)
+            return _fake_minimax_layout_getter(t)
+
+        with pytest.raises(RuntimeError, match="physical order"):
+            _measure_packed(raw_p, packed_p, layout_p, getter=_bad_order)
+
+        def _bad_tiles(t):
+            if t.ndim == 3 and t.dtype == torch.int8:
+                return ((2, 1, 0), ((7, 128),), 8)
+            return _fake_minimax_layout_getter(t)
+
+        with pytest.raises(RuntimeError, match="inter-row padding"):
+            _measure_packed(raw_p, packed_p, layout_p, getter=_bad_tiles)
+
     def test_default_layout_getter_uses_tpu_torch_compile(self, monkeypatch):
         """Production calls pass layout_getter=None and must resolve the real
         torch_tpu._internal.compile.tpu_torch_compile getter."""
+        import torch
         from torch_tpu._internal.compile import tpu_torch_compile
+
+        from vllm_torchtpu.offload.raiden_staging import layout_from_tensors
 
         calls: list[tuple[int, ...]] = []
 
@@ -665,7 +785,19 @@ class TestMiniMaxM3AndPackedLayoutFingerprint:
             raw_tensors=(),
             block_size_tokens=128,
         )
-        raw_fp, _ = rlf.measured_minimax_m3_layout_fingerprint(
+        layout = layout_from_tensors(
+            [raw.storages[p.storage_index] for p in raw.pools],
+            num_blocks=4,
+            rows=8,
+        )
+        packed = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros(layout.staging_shape, dtype=torch.int8),
+            staging_rows=8,
+            row_bytes=layout.row_bytes,
+        )
+        raw_fp, raw_payload = rlf.measured_minimax_m3_layout_fingerprint(
             raw,
             page_tokens=128,
             tp_size=8,
@@ -673,5 +805,21 @@ class TestMiniMaxM3AndPackedLayoutFingerprint:
             interleave_size=128,
             package_version=_fake_minimax_versions,
         )
-        assert raw_fp
-        assert len(calls) == len(raw.pools)
+        packed_fp, _ = rlf.measured_packed_staging_layout_fingerprint(
+            schema=rlf.MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+            tag=rpm.TAG_MM3_PACKED,
+            raw_manifest=raw,
+            packed_manifest=packed,
+            staging_layout=layout,
+            raw_fingerprint=raw_fp,
+            raw_payload=raw_payload,
+            page_tokens=128,
+            tp_size=8,
+            dcp_size=4,
+            interleave_size=128,
+            package_version=_fake_minimax_versions,
+        )
+        assert raw_fp and packed_fp
+        # Called for every raw pool plus the packed staging tensor.
+        assert len(calls) == len(raw.pools) + 1
+        assert calls[-1] == layout.staging_shape

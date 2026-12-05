@@ -6743,18 +6743,28 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _raiden_staging_hbm_reserve_bytes(self) -> int:
-        """The Raiden offload staging rows (`offload.raiden_staging`), which
-        its connector allocates in register_kv_caches, after the profile."""
+        """The Raiden staging rows allocated in register_kv_caches /
+        register_runner, after the memory profile."""
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            pd_staging_hbm_reserve_bytes,
+            pd_staging_rows,
+        )
         from vllm_torchtpu.offload.raiden_staging import (
             runner_staging_hbm_reserve_bytes,
             staging_extra_config,
         )
 
-        if staging_extra_config(self.vllm_config) is None:
+        need_offload = staging_extra_config(self.vllm_config) is not None
+        need_pd = pd_staging_rows(self.vllm_config) > 0
+        if not need_offload and not need_pd:
             return 0
-        return runner_staging_hbm_reserve_bytes(
-            self.vllm_config, self.get_kv_cache_spec()
-        )
+        kv_cache_spec = self.get_kv_cache_spec()
+        reserve = 0
+        if need_offload:
+            reserve += runner_staging_hbm_reserve_bytes(self.vllm_config, kv_cache_spec)
+        if need_pd:
+            reserve += pd_staging_hbm_reserve_bytes(self.vllm_config, kv_cache_spec)
+        return reserve
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()

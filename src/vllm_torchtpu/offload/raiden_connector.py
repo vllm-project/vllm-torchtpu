@@ -115,6 +115,12 @@ from vllm_torchtpu.offload.raiden_store import (
     TPURaidenStoreOffloadingSpec,
     draft_kv_layer_names,
 )
+from vllm_torchtpu.utils import (
+    event_is_retired as _event_is_retired,
+)
+from vllm_torchtpu.utils import (
+    record_fence_event as _record_fence_event,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -133,31 +139,6 @@ def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     from torch_tpu._internal import sync
 
     sync.synchronize(pool_tensors, wait=False)
-
-
-def _record_fence_event() -> torch.Event:
-    """Records a TPU stream event to track completion of enqueued device operations.
-
-    The event orders after work already submitted to the stream, so callers
-    enqueue the writes they need fenced (via `_enqueue_pool_writes`) before
-    recording.
-    """
-    event = torch.tpu.Event()
-    event.record()
-    return event
-
-
-def _event_is_retired(event: torch.Event) -> bool:
-    """Non-blockingly verifies fence event completion and surfaces deferred errors.
-
-    `event.query()` polls device status without blocking the host thread. Once
-    execution terminates, calling `event.synchronize()` returns immediately and
-    raises any deferred asynchronous runtime errors before acknowledging the fence.
-    """
-    if not event.query():
-        return False
-    event.synchronize()
-    return True
 
 
 @dataclass

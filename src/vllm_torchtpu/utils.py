@@ -378,6 +378,21 @@ def synchronize_tensors(
     sync.synchronize(tensors=tensors, wait=wait)
 
 
+def record_fence_event() -> torch.Event:
+    """Record a TPU stream event tracking already-enqueued device operations."""
+    event = torch.tpu.Event()
+    event.record()
+    return event
+
+
+def event_is_retired(event: torch.Event) -> bool:
+    """Non-blockingly check fence retirement and surface deferred errors."""
+    if not event.query():
+        return False
+    event.synchronize()
+    return True
+
+
 # Copied by `fresh_buffer` through bfloat16, which holds each of their non-NaN
 # values exactly. Not `float4_e2m1fn_x2`: it packs two values per element, and
 # a bfloat16 round trip corrupts it.

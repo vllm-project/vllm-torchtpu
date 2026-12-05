@@ -8413,6 +8413,7 @@ class TestMiniMaxConnectorIntegration:
     def test_is_minimax_m3_and_raiden_extra_config_helpers(self, monkeypatch):
         from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
             _is_minimax_m3,
+            pd_staging_rows,
             raiden_connector_extra_config,
             supports_dspark_pd_producer_without_unified_pool,
         )
@@ -8431,6 +8432,7 @@ class TestMiniMaxConnectorIntegration:
         assert raiden_connector_extra_config(mm3_cfg) == {  # type: ignore[arg-type]
             "packed_staging_rows": 512
         }
+        assert pd_staging_rows(mm3_cfg) == 512  # type: ignore[arg-type]
 
         multi_cfg = SimpleNamespace(
             kv_transfer_config=SimpleNamespace(
@@ -8446,7 +8448,7 @@ class TestMiniMaxConnectorIntegration:
                 },
             )
         )
-        assert raiden_connector_extra_config(multi_cfg) == {"packed_staging_rows": 256}  # type: ignore[arg-type]
+        assert pd_staging_rows(multi_cfg) == 256  # type: ignore[arg-type]
 
         other_cfg = SimpleNamespace(
             model_config=SimpleNamespace(
@@ -8457,6 +8459,7 @@ class TestMiniMaxConnectorIntegration:
         )
         assert not _is_minimax_m3(other_cfg)  # type: ignore[arg-type]
         assert raiden_connector_extra_config(other_cfg) is None  # type: ignore[arg-type]
+        assert pd_staging_rows(other_cfg) == 0  # type: ignore[arg-type]
 
         monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "0")
         monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "0")
@@ -8624,6 +8627,7 @@ class TestMiniMaxConnectorIntegration:
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
             build_minimax_m3_pool_manifest,
+            build_packed_pool_manifest,
         )
 
         monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
@@ -8646,3 +8650,115 @@ class TestMiniMaxConnectorIntegration:
         assert worker._raiden_staging_blocks_per_pool(manifest, [group]) == [512] * len(
             manifest.pools
         )
+
+        # Also applies to the packed MiniMax staging pool tag.
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import TAG_MM3_PACKED
+
+        row_bytes = 4096 * 4
+        packed_manifest = build_packed_pool_manifest(
+            tag=TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros((8, row_bytes // 128, 128), dtype=torch.int8),
+            staging_rows=8,
+            row_bytes=row_bytes,
+        )
+        assert worker._raiden_staging_blocks_per_pool(packed_manifest, [group]) == [512]
+
+    def test_admit_guards_packed_rows_config_and_hbm_budget(self, monkeypatch):
+        from tests.distributed.raiden_test_utils import (
+            minimax_m3_named_kv_caches,
+            minimax_m3_vllm_config,
+        )
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "10.0.0.1:47700")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_world_size", lambda: 8)
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest.materialize_storages",
+            lambda _m: None,
+        )
+
+        # Guard 0: packed_staging_rows > 0 without TPU_RAIDEN_MINIMAX_ADMISSION
+        # fails closed, even if another admission (e.g. Qwen) is active.
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "0")
+        monkeypatch.setenv("TPU_RAIDEN_QWEN35_ADMISSION", "1")
+        qwen_packed_cfg = minimax_m3_vllm_config(
+            is_producer=True, packed_staging_rows=128
+        )
+        qwen_packed_cfg.model_config.architecture = "Qwen3_5ForCausalLM"
+        worker_qwen = TPURaidenConnectorWorker(qwen_packed_cfg)
+        with pytest.raises(ValueError, match="TPU_RAIDEN_MINIMAX_ADMISSION"):
+            worker_qwen.register_runner(SimpleNamespace())  # type: ignore[arg-type]
+
+        monkeypatch.setenv("TPU_RAIDEN_QWEN35_ADMISSION", "0")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=8, num_layers=2, num_draft_layers=1, int4=True, shared_scales=2
+        )
+
+        # Guard 1: packed_rows < max_request_blocks (65536 / 512 = 128).
+        worker_small = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=True,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=64,
+            )
+        )
+        worker_small.named_kv_caches = dict(caches)
+        with pytest.raises(ValueError, match="max_request_blocks"):
+            worker_small._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=None)  # type: ignore[arg-type]
+            )
+
+        # Guard 2: runner.kv_cache_config is None when packed staging is on.
+        worker_no_cfg = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=True,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=128,
+            )
+        )
+        worker_no_cfg.named_kv_caches = dict(caches)
+        with pytest.raises(RuntimeError, match="kv_cache_config"):
+            worker_no_cfg._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=None)  # type: ignore[arg-type]
+            )
+
+        # Guard 3: allocated > reserved raises RuntimeError before allocating.
+        worker_under = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(
+                is_producer=True,
+                dcp_size=4,
+                tp_size=8,
+                max_model_len=65536,
+                packed_staging_rows=128,
+            )
+        )
+        worker_under.named_kv_caches = dict(caches)
+        incomplete_leaves = {
+            name: SimpleNamespace(
+                page_size_bytes=(tensor.numel() * tensor.element_size()) // 8
+            )
+            for name, tensor in caches.items()
+            if tensor.ndim != 5
+        }
+        kv_cache_cfg = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs=incomplete_leaves),
+                    layer_names=list(incomplete_leaves),
+                )
+            ]
+        )
+        with pytest.raises(RuntimeError, match="uncounted"):
+            worker_under._admit_raiden_minimax_kv_cache(
+                SimpleNamespace(kv_cache_raw_tensors=(), kv_cache_config=kv_cache_cfg)  # type: ignore[arg-type]
+            )

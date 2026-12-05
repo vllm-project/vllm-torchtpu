@@ -68,6 +68,7 @@ GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-raw-layout-fingerprint-v1"
+MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-packed-layout-fingerprint-v1"
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -554,5 +555,123 @@ def measured_minimax_m3_layout_fingerprint(
         "dcp_size": dcp_size,
         "interleave_size": interleave_size if dcp_size > 1 else 0,
         "layouts": per_tag,
+    }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def measured_packed_staging_layout_fingerprint(
+    *,
+    schema: str,
+    tag: str,
+    raw_manifest: PoolManifest,
+    packed_manifest: PoolManifest,
+    staging_layout: Any,
+    raw_fingerprint: str,
+    raw_payload: dict[str, Any],
+    page_tokens: int,
+    tp_size: int,
+    dcp_size: int,
+    interleave_size: int,
+    layout_getter: Callable[[Any], Any] | None = None,
+    package_version: Callable[[str], str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Measure and hash a 1-storage packed staging buffer over a raw fingerprint.
+
+    Independent of ``num_blocks`` and ``staging_rows`` so producer and consumer
+    can size their KV pools and staging depths independently while failing
+    closed on any mismatch in per-page byte order, offsets, padding, tiling,
+    or underlying raw pool geometry.
+    """
+    from vllm_torchtpu.offload.raiden_staging import STAGING_LANES
+
+    if not isinstance(packed_manifest, PoolManifest) or len(packed_manifest.pools) != 1:
+        raise ValueError("packed_manifest must be a 1-pool PoolManifest")
+    packed_pool = packed_manifest.pools[0]
+    if packed_pool.tag != tag:
+        raise ValueError(
+            f"packed_manifest tag must be {tag!r}, got {packed_pool.tag!r}"
+        )
+    if len(raw_manifest.pools) != len(staging_layout.pools):
+        raise ValueError(
+            "raw_manifest pool count disagrees with staging_layout: "
+            f"{len(raw_manifest.pools)} vs {len(staging_layout.pools)}"
+        )
+
+    getter = layout_getter or _default_layout_getter
+    version = package_version or importlib.metadata.version
+    staging_tensor = packed_manifest.storages[packed_pool.storage_index]
+    shape = tuple(int(dim) for dim in staging_tensor.shape)
+    element_bits = 8 * int(staging_tensor.element_size())
+    row_bytes = int(staging_layout.row_bytes)
+    expected_tail = (row_bytes // STAGING_LANES, STAGING_LANES)
+    if len(shape) != 3 or element_bits != 8 or shape[1:] != expected_tail:
+        raise RuntimeError(
+            f"Packed staging storage shape={shape} bits={element_bits} "
+            f"does not match expected (_, {expected_tail[0]}, {expected_tail[1]}) i8"
+        )
+    layout = getter(staging_tensor)
+    if layout is None:
+        raise RuntimeError(
+            "Admitted packed staging storage has no materialized TPU layout"
+        )
+    raw_minor_to_major, raw_tiles, _ = layout
+    minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
+    tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
+    if minor_to_major != _row_major_minor_to_major(3):
+        raise RuntimeError(
+            "Packed staging failed physical order check: "
+            f"measured={minor_to_major}, expected=(2, 1, 0)"
+        )
+    row_dim = shape[1]
+    tiles_ok = (
+        len(tiles) >= 1
+        and len(tiles[0]) == 2
+        and tiles[0][1] == STAGING_LANES
+        and tiles[0][0] > 0
+        and row_dim % tiles[0][0] == 0
+        and all(
+            len(sub) == 2 and sub[0] > 0 and sub[1] == 1 and tiles[0][0] % sub[0] == 0
+            for sub in tiles[1:]
+        )
+    )
+    if not tiles_ok:
+        raise RuntimeError(
+            f"Packed staging tiles {tiles} introduce inter-row padding on shape {shape}"
+        )
+
+    packed_entries = [
+        {
+            "tag": class_tag(pool.tag),
+            "page_shape": list(geom.shape[1:]),
+            "dtype": str(geom.dtype),
+            "itemsize": int(geom.itemsize),
+            "offset_bytes": int(off),
+            "page_bytes": int(pbytes),
+        }
+        for pool, geom, off, pbytes in zip(
+            raw_manifest.pools,
+            staging_layout.pools,
+            staging_layout.offsets,
+            staging_layout.page_bytes,
+            strict=True,
+        )
+    ]
+    payload: dict[str, Any] = {
+        "schema": schema,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "raw_fingerprint": raw_fingerprint,
+        "raw_payload": raw_payload,
+        "page_tokens": page_tokens,
+        "tp_size": tp_size,
+        "dcp_size": dcp_size,
+        "interleave_size": interleave_size if dcp_size > 1 else 0,
+        "payload_bytes": int(staging_layout.payload_bytes),
+        "row_bytes": row_bytes,
+        "staging_page_shape": list(expected_tail),
+        "staging_dtype_tag": packed_pool.dtype_tag,
+        "staging_minor_to_major": list(minor_to_major),
+        "staging_tiles": [list(tile) for tile in tiles],
+        "packed_entries": packed_entries,
     }
     return canonical_layout_fingerprint(payload), payload
