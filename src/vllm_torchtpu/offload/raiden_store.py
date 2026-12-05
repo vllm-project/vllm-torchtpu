@@ -423,6 +423,10 @@ class RaidenOffloadingManager(OffloadingManager):
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
+        # Totals of host LRU evictions for TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S:
+        # keys that stopped being whole, and every sub-hash dropped.
+        self.host_evicted_keys = 0
+        self.host_evicted_sub_hashes = 0
         self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
         self._evicted_keys_queue: list[OffloadKey] = []
         # `set_eviction_callback` landed in a recent Raiden wheel; on older
@@ -1021,6 +1025,7 @@ class RaidenOffloadingManager(OffloadingManager):
     def _on_eviction(self, evicted_hashes: list[bytes]) -> None:
         """Callback invoked by Raiden C++ store upon host LRU cache eviction."""
         with self._eviction_lock:
+            self.host_evicted_sub_hashes += len(evicted_hashes)
             for sub_hash in evicted_hashes:
                 parsed = self._sub_hash_to_offload_key(sub_hash)
                 if parsed is None:
@@ -1031,6 +1036,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     # Report eviction on the first sub-block loss: the logical
                     # block is no longer intact or retrievable from host cache.
                     self._evicted_keys_queue.append(key)
+                    self.host_evicted_keys += 1
                 sub_indices.add(sub_idx)
                 if len(sub_indices) >= self._device_block_size_factor:
                     self._evicted_sub_hashes.pop(key, None)
