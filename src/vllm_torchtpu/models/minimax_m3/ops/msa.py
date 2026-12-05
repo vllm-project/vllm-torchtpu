@@ -735,6 +735,7 @@ def get_msa_dcp_op(
             local_blocks=local_blocks,
             rank=dcp_rank,
             dcp=dcp,
+            decode_rows=decode_rows,
         )
 
     def _attend_jax(
@@ -1166,6 +1167,7 @@ def _get_msa_dcp_fp4_op(
                 dcp=dcp,
                 scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
                 **({"return_scores": True} if return_scores else {}),
+                decode_rows=decode_rows,
             )
         )
         return (
