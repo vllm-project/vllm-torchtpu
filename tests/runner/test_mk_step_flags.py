@@ -873,6 +873,8 @@ def bind_through(
     digest_rows=(),
     digest_form="serve",
     core_rows=(),
+    core_reads=None,
+    flag_or=True,
 ):
     """CutOp.bind on a fake build whose step's flags output holds the union's
     4 rows, `own_rows`, `guard_rows`, `counter_rows` and the rows of each of
@@ -882,7 +884,9 @@ def bind_through(
     (digest_form "serve": digest_flag_rows and digest_readback) or on its
     step function alone ("fn": fn.digest_rows, rows from part_ops). The step
     takes the MLA core flags `core_rows` as operands (no row of its flags
-    output). Returns the op and the rows the build saw."""
+    output), each kind's read form `core_reads` ({kind: read}, default
+    gathered), on a builder whose mla_core has flag_or (`flag_or`) or not.
+    Returns the op and the rows the build saw."""
     import importlib
     import json
     import re
@@ -958,10 +962,16 @@ def bind_through(
         sv.fn = types.SimpleNamespace(digest_rows=dig)
         sv.part_ops = {n: ((r, 128), "int32") for n, r in digest_rows}
     cfgs = {
-        c: types.SimpleNamespace(req_cap=32, T=4, tiles_cap=cap)
+        c: types.SimpleNamespace(
+            req_cap=32, T=4, tiles_cap=cap, read=(core_reads or {}).get(c, "gathered")
+        )
         for c, cap in CAPS.items()
     }
+    mc = types.SimpleNamespace(FLAG_ORDINAL=1)
+    if flag_or:
+        mc.flag_or = lambda cfg: cfg.read in ("spans", "grid")
     fakes = {
+        "bottomup.templates.mla_core": mc,
         "bottomup.compose.mk_serve": types.SimpleNamespace(
             CutServe=lambda *a, **k: sv,
             link_share=lambda p: [],
@@ -1578,3 +1588,60 @@ def test_a_key_without_the_core_flag_binds_as_before(monkeypatch, tmp_path, core
     op2.roles = [(n, "scratch", None, None, None) for n in ["x", *CORE]]
     op2._flags_bind()
     assert op2.flags.rows == len(CORE) and op2.core_pos == (1, 2, 3)
+
+
+def test_a_span_kinds_core_flag_names_its_raising_layers():
+    """A span kind's flag (t3, word 1 the raising layer's ordinal) raised on
+    rank 4 at ordinal 1 and on rank 7 at ordinal 0 names layers 9 and 6 of its
+    layers [6, 9]; a gathered kind's flag (t1~t1, every word the bit) names
+    its layers, the last one's test. Control: reading word 1 as an ordinal for
+    every kind names t1~t1's layer 5 (its word 1 is the bit, not an ordinal),
+    which is why only the OR kinds take it."""
+    rows = np.zeros((RANKS * len(CORE), 8), np.int32)
+    rows[4 * len(CORE) + 2] = [1, 1, 1, 1, 1, 1, 1, 1]
+    rows[7 * len(CORE) + 2] = [1, 0, 1, 1, 1, 1, 1, 1]
+    rows[9 * len(CORE) + 1] = 1
+    core = MT.CoreFlags(CORE, CORE_LAYERS, MEMBERS, RANKS, ordinals={"mla_t3_flag": 1})
+    hits = {h["kind"]: h for h in core.hits(rows)}
+    assert hits["t3"]["ordinals"] == [1, 0] and hits["t3"]["raised_layers"] == [6, 9]
+    assert "ordinals" not in hits["t1~t1"]
+    lines = core.faults(rows)
+    assert any(
+        "kind t3 layers [6, 9] raised (ordinals [1, 0]) of layers [6, 9]" in ln
+        and "rank 4 member 0, rank 7 member 3" in ln
+        for ln in lines
+    ), lines
+    assert any(
+        "kind t1~t1 layers [4, 5, 7, 8] (mla_t1~t1_flag, the kind's last layer's test)"
+        in ln
+        for ln in lines
+    ), lines
+    # Control: an ordinal read for every kind.
+    bad = MT.CoreFlags(
+        CORE, CORE_LAYERS, MEMBERS, RANKS, ordinals=dict.fromkeys(CORE, 1)
+    )
+    got = {h["kind"]: h for h in bad.hits(rows)}
+    assert got["t1~t1"]["raised_layers"] == [5]
+
+
+@pytest.mark.parametrize("flag_or", [True, False], ids=["or-builder", "control"])
+def test_bind_takes_the_ordinal_word_of_span_and_grid_kinds_only(
+    monkeypatch, tmp_path, flag_or
+):
+    """Through CutOp.bind on a builder with mla_core.flag_or: of the three core
+    flags, the span kind t3's reads its raising layer's ordinal from word
+    FLAG_ORDINAL and the grid kind t1's too; the gathered kind t1~t1's reads
+    none. Control, a builder before the OR (no flag_or): no flag takes an
+    ordinal, as the reader bound before."""
+    op, _seen = bind_through(
+        monkeypatch,
+        tmp_path,
+        OWN,
+        GUARDS,
+        core_rows=CORE,
+        core_reads={"t3": "spans", "t1": "grid"},
+        flag_or=flag_or,
+    )
+    want = {"mla_t3_flag": 1, "mla_t1_flag": 1} if flag_or else {}
+    assert op.flags.core.ordinals == want
+    assert op.info.get("core_flag_ordinals", []) == sorted(want)

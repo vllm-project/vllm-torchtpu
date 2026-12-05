@@ -1437,6 +1437,9 @@ class CutOp(ProgramOp):
     # empty where an operand is no int32 matrix that wide).
     core_flag_rows: tuple[str, ...] = ()
     core_layers: dict | None = None
+    # (the word of each core flag whose kind ORs its layers that holds the
+    # raising layer's ordinal: mla_core.flag_or and FLAG_ORDINAL)
+    core_ordinals: dict | None = None
     core_pos: tuple[int, ...] = ()
     core_views: list[torch.Tensor] | None = None
     export_meta: dict | None = None
@@ -1861,7 +1864,7 @@ class CutOp(ProgramOp):
         such operand."""
         DM = importlib.import_module("bottomup.compose.decode_mla")
         order = set(sv.order)
-        names, layers = [], {}
+        names, layers, kinds = [], {}, {}
         for c in sv.kinds:
             if not DM.is_mla(sv.db, c):
                 continue
@@ -1869,9 +1872,24 @@ class CutOp(ProgramOp):
             if n in order:
                 names.append(n)
                 layers[n] = [int(x) for x in sv.layers_by_kind[c]]
+                kinds[n] = c
         self.core_flag_rows, self.core_layers = tuple(names), layers
-        if names:
-            self.info["core_flag_rows"] = list(names)
+        self.core_ordinals = {}
+        if not names:
+            return
+        self.info["core_flag_rows"] = list(names)
+        MC = importlib.import_module("bottomup.templates.mla_core")
+        # (a builder before the span and grid reads' OR writes every kind's
+        # test into every word: no word holds an ordinal)
+        flag_or = getattr(MC, "flag_or", None)
+        if flag_or is not None:
+            self.core_ordinals = {
+                n: int(MC.FLAG_ORDINAL)
+                for n, c in kinds.items()
+                if flag_or(DM.cfg_of(sv.db, c))
+            }
+        if self.core_ordinals:
+            self.info["core_flag_ordinals"] = sorted(self.core_ordinals)
 
     @staticmethod
     def _digest_rows(sv) -> tuple[tuple[str, int], ...]:
@@ -2102,7 +2120,11 @@ class CutOp(ProgramOp):
             if missing:
                 raise ValueError(f"core flags {missing}: no operand of the step")
             core = MT.CoreFlags(
-                k_names, self.core_layers or {}, spec["world"], ranks=16
+                k_names,
+                self.core_layers or {},
+                spec["world"],
+                ranks=16,
+                ordinals=self.core_ordinals,
             )
             self.core_pos = tuple(pos[n] for n in k_names)
         if self.union is None and own is None and core is None:

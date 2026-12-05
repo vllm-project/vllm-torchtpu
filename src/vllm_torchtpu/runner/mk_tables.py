@@ -1301,10 +1301,14 @@ class GuardFlags:
 
 
 # The MLA core's overflow flag (serving-roofline mla_core, the step's
-# "mla_<kind>_flag" operand, 8 x 128 int32 a rank): the core's prologue writes
-# its test (the records' live tiles past the cap, or the records' flag set)
-# into every word as 0 or 1, so the word holds a bit, not a count. Every layer
-# of the kind writes it, so after a step it holds the kind's last layer's test.
+# "mla_<kind>_flag" operand, 8 x 128 int32 a rank): its test is the records'
+# live tiles past the cap, or the records' flag set, a bit, not a count. A
+# gathered read writes the test into every word at every layer, so after a
+# step the flag holds the kind's last layer's test; the union's rows carry
+# the same test for every lane call, so no layer goes unread. A span or grid
+# read (mla_core.flag_or) writes its row only at a layer whose test is raised,
+# word mla_core.FLAG_ORDINAL the layer's ordinal, so the flag holds the OR of
+# the kind's layers and names the last raising one.
 CORE_RAISED = 0
 
 
@@ -1319,9 +1323,10 @@ class CoreFlags:
     """The MLA cores' overflow flags of every rank after a step: one row an
     MLA kind's flag operand (`names`, its first row as the operand holds it
     after the call), word CORE_RAISED its bit; `layers` the model layers of
-    each kind. A row whose word CORE_RAISED is set is raised: the kind's core
-    on that rank counted more live tiles than its cap and read none past
-    it."""
+    each kind; `ordinals` the word that holds the raising layer's ordinal for
+    each flag whose kind ORs its layers (a span or grid read), none for the
+    others. A row whose word CORE_RAISED is set is raised: the kind's core on
+    that rank counted more live tiles than its cap and read none past it."""
 
     def __init__(
         self,
@@ -1329,10 +1334,14 @@ class CoreFlags:
         layers: dict[str, list[int]],
         members: int,
         ranks: int,
+        ordinals: dict[str, int] | None = None,
     ) -> None:
         self.names = [str(n) for n in names]
         self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
         self.members, self.ranks = int(members), int(ranks)
+        self.ordinals = {
+            str(n): int(w) for n, w in (ordinals or {}).items() if n in self.layers
+        }
 
     def raised(self, rows: np.ndarray) -> bool:
         """Whether any of `rows` (every rank's, [ranks, flags, words]) is
@@ -1346,11 +1355,13 @@ class CoreFlags:
         order, or with `rank` that rank's alone."""
         a = np.asarray(rows)
         n, ranks = len(self.names), self.ranks if rank is None else 1
-        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] <= CORE_RAISED:
+        width = max([CORE_RAISED, *self.ordinals.values()]) + 1
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < width:
             raise ValueError(
-                f"core flags {list(a.shape)}: not [{ranks} x {n}, > {CORE_RAISED}]"
+                f"core flags {list(a.shape)}: not [{ranks} x {n}, >= {width}]"
             )
-        w = a.reshape(ranks, n, a.shape[1])[:, :, CORE_RAISED].astype(np.int64)
+        a = a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+        w = a[:, :, CORE_RAISED]
         first = 0 if rank is None else int(rank)
         out = []
         for j, name in enumerate(self.names):
@@ -1358,18 +1369,26 @@ class CoreFlags:
             if not hit.size:
                 continue
             on = [first + int(i) for i in hit]
-            out.append(
-                {
-                    "kind": core_kind(name),
-                    "flag": name,
-                    "layers": list(self.layers[name]),
-                    "ranks": on,
-                    "members": [p % self.members for p in on],
-                    "count": len(on),
-                    "of": ranks,
-                    "sum": int(w[:, j].sum()),
-                }
-            )
+            h = {
+                "kind": core_kind(name),
+                "flag": name,
+                "layers": list(self.layers[name]),
+                "ranks": on,
+                "members": [p % self.members for p in on],
+                "count": len(on),
+                "of": ranks,
+                "sum": int(w[:, j].sum()),
+            }
+            if name in self.ordinals:
+                # (the last raising layer of the kind on each raising rank)
+                ls = self.layers[name]
+                ords = [int(a[i, j, self.ordinals[name]]) for i in hit]
+                h["ordinals"] = ords
+                h["raised_layers"] = sorted(
+                    {ls[o] if 0 <= o < len(ls) else None for o in ords},
+                    key=lambda x: -1 if x is None else x,
+                )
+            out.append(h)
         return out
 
     def faults(self, rows, rank: int | None = None) -> list[str]:
@@ -1379,9 +1398,14 @@ class CoreFlags:
             ranks = ", ".join(
                 f"rank {p} member {m}" for p, m in zip(h["ranks"], h["members"])
             )
+            where = (
+                f"layers {h['raised_layers']} raised (ordinals {h['ordinals']}) "
+                f"of layers {h['layers']} ({h['flag']}, its layers' OR)"
+                if "ordinals" in h
+                else f"layers {h['layers']} ({h['flag']}, the kind's last layer's test)"
+            )
             out.append(
-                f"kind {h['kind']} layers {h['layers']} ({h['flag']}, the kind's "
-                f"last layer's test), raised on {h['count']} of {h['of']} "
+                f"kind {h['kind']} {where}, raised on {h['count']} of {h['of']} "
                 f"ranks: {ranks}"
             )
         return out
