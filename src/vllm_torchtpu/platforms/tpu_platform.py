@@ -34,6 +34,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import (
     additional_config_flags,
+    additional_config_sections,
     envs,
     patch_registry,
     rope_in_graph_flag,
@@ -1112,6 +1113,10 @@ class TpuPlatform(Platform):
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
+        # Fails at engine start, for every model, on a tpu_* (or model
+        # folder) section that no reader in this build claims, instead of
+        # running without it.
+        additional_config_sections.check(vllm_config.additional_config)
         from vllm_torchtpu.compilation import helper_cache
 
         _validate_phased_profiling_config(vllm_config)
