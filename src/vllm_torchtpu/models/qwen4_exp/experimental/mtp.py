@@ -512,21 +512,35 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden = hidden.reshape(tokens, self.hc_count, self.hidden_size)
         return (hidden + embeds.unsqueeze(1)).reshape(tokens, -1)
 
-    def _step_inputs(self, input_ids, positions, hidden_states, inputs_embeds, step):
+    def _step_inputs(
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        inputs_embeds,
+        step,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+    ):
         """`(fused input, layer, starts, seq_lens, context, block tables)` of a step."""
         hidden = self.fuse_inputs(input_ids, hidden_states, inputs_embeds)
         layer = cast(Qwen4ExpDecoderLayer, self.layers[step % len(self.layers)])
         metadata = cast(
             dict[str, AttentionMetadata], get_forward_context().attn_metadata
         )[layer.self_attn.prefix]
-        starts = cast(torch.Tensor, metadata.query_start_loc)
-        seq_lens = cast(torch.Tensor, metadata.seq_lens)
+        starts = cast(
+            torch.Tensor,
+            metadata.query_start_loc if query_start_loc is None else query_start_loc,
+        )
+        seq_lens_t = cast(
+            torch.Tensor, metadata.seq_lens if seq_lens is None else seq_lens
+        )
         # The same ragged geometry the target adapter derives: context is the
         # length before this chunk. Loop steps advance seq_lens in place.
         idx_dtype = torch.int32 if self.meta_i32 else torch.int64
-        context = (seq_lens - (starts[1:] - starts[:-1])).to(idx_dtype)
+        context = (seq_lens_t - (starts[1:] - starts[:-1])).to(idx_dtype)
         tables = cast(torch.Tensor, metadata.block_tables)
-        return hidden, layer, starts, seq_lens, context, tables
+        return hidden, layer, starts, seq_lens_t, context, tables
 
     @staticmethod
     def _tail_attention(
@@ -589,11 +603,26 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         return tail.greedy(hidden, attention)
 
     def forward(
-        self, input_ids, positions, hidden_states, inputs_embeds, step, rows=None
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        inputs_embeds,
+        step,
+        rows=None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
     ):
-        hidden, layer, starts, seq_lens, context, tables = self._step_inputs(
-            input_ids, positions, hidden_states, inputs_embeds, step
+        hidden, layer, starts, seq_lens_t, context, tables = self._step_inputs(
+            input_ids,
+            positions,
+            hidden_states,
+            inputs_embeds,
+            step,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
         )
+        seq_lens = seq_lens_t
         idx_dtype = torch.int32 if self.meta_i32 else torch.int64
         tail = self.mk_tail
         # No branch on the token count: vLLM rejects a traced graph that does
@@ -679,6 +708,9 @@ class Qwen4ExpMTP(nn.Module):
     # draft then writes its QSA caches for every token but evaluates the
     # layer, and returns both outputs, at those rows only.
     supports_draft_rows = True
+    # VLLM_TPU_FUSED_DRAFT_ALL_STEPS: forward accepts optional explicit
+    # query_start_loc / seq_lens for loop steps inside the all-steps program.
+    supports_explicit_step_metadata = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
     # A pipeline producer runs this draft (prefill-only, K = 1) whole on its
@@ -725,6 +757,8 @@ class Qwen4ExpMTP(nn.Module):
         inputs_embeds=None,
         spec_step_idx: int = 0,
         draft_rows: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
     ):
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp MTP runs whole on one stage")
@@ -735,6 +769,8 @@ class Qwen4ExpMTP(nn.Module):
             inputs_embeds,
             spec_step_idx,
             draft_rows,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
         )
 
     def bind_replicated_embedding(self) -> bool:
