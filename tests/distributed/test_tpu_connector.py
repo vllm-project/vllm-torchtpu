@@ -21,6 +21,7 @@ TPU.
 """
 
 import contextlib
+import dataclasses
 import sys
 import threading
 import time
@@ -7792,3 +7793,34 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+def test_release_only_supersedes_parked_destination_wait():
+    worker = _make_raiden_worker(is_producer=False)
+    worker._raiden_transfer_engine = _FakeRaidenEngine()
+    worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+    worker._raiden_controller_address = "decode:27000"
+    worker._raiden_work_unit = SimpleNamespace()
+    parked_meta = LoadMeta(
+        uuid=55,
+        source_req_id="src-1",
+        local_block_ids=[1],
+        num_tokens=16,
+        src_controller_address="prefill:27000",
+        src_job_name="prefill",
+        src_engine_id="p0",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    worker._stage3_destination_waits["dst-1"] = (parked_meta, time.time() + 60.0)
+    released = []
+    worker._stage3_release_producer_registration = (
+        lambda dest, meta, synchronous=False: released.append((dest, meta.uuid))
+    )
+    meta = TPUConnectorMetadata()
+    meta.reqs_to_load["dst-1"] = dataclasses.replace(
+        parked_meta, release_only=True, report_completion=True
+    )
+    worker._submit_stage3_loads(meta, worker._raiden_transfer_engine)
+    assert "dst-1" not in worker._stage3_destination_waits
+    assert released == [("dst-1", 55)]
