@@ -272,6 +272,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only GC scheduling knobs: never affect compiled model graphs.
+    "VLLM_TPU_GC_AT_WAITS",
+    "VLLM_TPU_GC_FREEZE",
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    "VLLM_TPU_GC_GEN2_PERIOD_S",
+    "VLLM_TPU_GC_CENSUS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

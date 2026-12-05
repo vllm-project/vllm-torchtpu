@@ -212,6 +212,12 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_GC_AT_WAITS: bool = False
+    VLLM_TPU_GC_FREEZE: bool = False
+    VLLM_TPU_GC_UNTRACK_TOKEN_LISTS: bool = False
+    VLLM_TPU_GC_GEN2_THRESHOLD: int = 0
+    VLLM_TPU_GC_GEN2_PERIOD_S: float = 0.0
+    VLLM_TPU_GC_CENSUS: str = ""
 
 
 def env_with_choices(
@@ -1368,6 +1374,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Engine core and workers: run due garbage collections while the main
+    # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
+    # Host-only.
+    "VLLM_TPU_GC_AT_WAITS": env_bool("VLLM_TPU_GC_AT_WAITS", default=False),
+    # Engine core: gc.freeze() once the engine core is built, before the busy
+    # loop (runner/gc_at_waits.py). Host-only.
+    "VLLM_TPU_GC_FREEZE": env_bool("VLLM_TPU_GC_FREEZE", default=False),
+    # Engine core: untrack a request's prompt and all-token lists when the
+    # Request is built. Host-only.
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS": env_bool(
+        "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS", default=False
+    ),
+    # Engine core: generation-2 threshold set with the freeze; 0 keeps
+    # CPython's. Host-only.
+    "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
+    # Engine core: seconds between generation-2 collections run at a
+    # message-queue wait; 0 leaves generation 2 to CPython. Host-only.
+    "VLLM_TPU_GC_GEN2_PERIOD_S": env_float("VLLM_TPU_GC_GEN2_PERIOD_S", 0.0),
+    # Engine core: held-request counts separated by colons or commas
+    # ("0:60:90:120"); the first wait at or above each logs a census of the
+    # tracked heap and the length of one generation-2 pass. "" is off.
+    # Host-only.
+    "VLLM_TPU_GC_CENSUS": env_str("VLLM_TPU_GC_CENSUS", ""),
 }
 
 
