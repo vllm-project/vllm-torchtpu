@@ -18,12 +18,14 @@
 #   unpack_halves), packed FP8 LHS carrier (pack_fp8_rows), and fused
 #   gmm_mlp_v2 with optional aliased out_buffer / out_row_offset.
 
+from __future__ import annotations
+
 import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -87,7 +89,7 @@ def interleave_lane(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
     num_chunks = lhs.shape[-1] // chunk_size
     lhs_chunks = jnp.split(lhs, num_chunks, axis=-1)
     rhs_chunks = jnp.split(rhs, num_chunks, axis=-1)
-    interleaved = []
+    interleaved: list[jax.Array] = []
     for i in range(num_chunks):
         interleaved += [lhs_chunks[i], rhs_chunks[i]]
     return jnp.concat(interleaved, axis=-1)
@@ -103,7 +105,7 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
-def apply_act_fn(acc: jax.Array, fuse_act: str | None):
+def apply_act_fn(acc: jax.Array, fuse_act: str | None) -> jax.Array:
     """Applies a fused activation function to the accumulator.
 
     This function is used when an activation function is fused with the matrix
@@ -146,7 +148,7 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 
 
-def align_to(x, a):
+def align_to(x: int, a: int) -> int:
     return pl.cdiv(x, a) * a
 
 
@@ -203,16 +205,19 @@ class RhsRef(ABC):
     @abstractmethod
     def get_global_scale(self) -> jax.Array: ...
 
+    @abstractmethod
+    def select(self, i: int | jax.Array) -> RhsRef: ...
+
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class WeightsRef(RhsRef):
     """Dataclass for a single weights."""
 
-    weight: Any
-    scale: Any | None
-    bias: Any | None
-    global_scale: Any | None = None
+    weight: jax.Ref | jax.Array | pl.BlockSpec
+    scale: jax.Ref | jax.Array | pl.BlockSpec | None
+    bias: jax.Ref | jax.Array | pl.BlockSpec | None
+    global_scale: jax.Ref | jax.Array | pl.BlockSpec | None = None
 
     def get_weight(self) -> jax.Array:
         return self.weight[...]
@@ -240,7 +245,7 @@ class WeightsRef(RhsRef):
         assert self.global_scale is not None
         return self.global_scale[...]
 
-    def select(self, i: int) -> "WeightsRef":
+    def select(self, i: int | jax.Array) -> WeightsRef:
         """Expert ``i`` of a multi-expert block (leading dim), as a plain ref."""
         return WeightsRef(
             weight=self.weight.at[i],
@@ -280,18 +285,18 @@ class FusedWeightsRef(RhsRef):
         g_up = self.up.get_global_scale()
         return interleave_lane(g_gate, g_up)
 
-    def select(self, i: int) -> "FusedWeightsRef":
+    def select(self, i: int | jax.Array) -> FusedWeightsRef:
         return FusedWeightsRef(gate=self.gate.select(i), up=self.up.select(i))
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MetadataRef:
-    gm_id_to_group_id: Any
-    gm_id_to_m_offset: Any
+    gm_id_to_group_id: jax.Ref | pltpu.SMEM
+    gm_id_to_m_offset: jax.Ref | pltpu.SMEM
     # experts_per_visit > 1: global row bounds of each expert of a visit's
     # block, E + 1 per gm tile; unused (size 1) otherwise.
-    gm_id_to_sub_bounds: Any
+    gm_id_to_sub_bounds: jax.Ref | pltpu.SMEM
 
 
 @dataclasses.dataclass(frozen=True)
@@ -384,7 +389,7 @@ class GmmConfigs:
 TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
 
 
-def lhs_tile_cols(cfgs: "GmmConfigs") -> int:
+def lhs_tile_cols(cfgs: GmmConfigs) -> int:
     """Columns of one lhs tile as stored: tile_k, or the packed carrier's
     words per row (a packed lhs has a single k tile)."""
     if cfgs.lhs_cfgs.packed_fp8:
@@ -399,8 +404,8 @@ class IndexMaps:
         self,
         metadata_ref: MetadataRef,
         cfgs: GmmConfigs,
-        out_row_block_offset=None,
-    ):
+        out_row_block_offset: jax.Array | int | None = None,
+    ) -> None:
         self.metadata_ref = metadata_ref
         self.cfgs = cfgs
         # Output rows start this many sublane blocks into the output
@@ -408,7 +413,9 @@ class IndexMaps:
         # offset. None leaves the output unshifted.
         self.out_row_block_offset = out_row_block_offset
 
-    def lhs_index_map(self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array):
+    def lhs_index_map(
+        self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array
+    ) -> tuple[pl.Slice, int, jax.Array]:
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
 
@@ -418,15 +425,24 @@ class IndexMaps:
 
         return (pl.ds(row_start, row_size), 0, k_id)
 
-    def rhs_weight_index_map(self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array):
+    def rhs_weight_index_map(
+        self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
         return (group_id, k_id, n_id)
 
-    def rhs_bias_index_map(self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array):
+    def rhs_bias_index_map(
+        self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array
+    ) -> tuple[jax.Array, int, jax.Array]:
         group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
         return (group_id, 0, n_id)
 
-    def rhs_scale_index_map(self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array):
+    def rhs_scale_index_map(
+        self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array
+    ) -> (
+        tuple[jax.Array, jax.Array, jax.Array]
+        | tuple[jax.Array, jax.Array, int, jax.Array]
+    ):
         group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
         # Simply multiplying k_id by num_quant_blocks_per_tile_k will not work
         # since a single quant block could be shared along multiple k tile.
@@ -437,7 +453,9 @@ class IndexMaps:
             return (group_id, b_tile_id, n_id)
         return (group_id, b_tile_id, 0, n_id)
 
-    def out_index_map(self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array):
+    def out_index_map(
+        self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array
+    ) -> tuple[pl.Slice, int, jax.Array]:
         is_last_gm = gm_id == (pl.num_programs(1) - 1)
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
@@ -454,7 +472,9 @@ class IndexMaps:
 
 
 def generate_block_specs(
-    metadata_ref: MetadataRef, cfgs: GmmConfigs, out_row_block_offset=None
+    metadata_ref: MetadataRef,
+    cfgs: GmmConfigs,
+    out_row_block_offset: jax.Array | int | None = None,
 ) -> tuple[tuple[pl.BlockSpec, WeightsRef], pl.BlockSpec]:
     """Generates block specs for the given lhs, rhs, and out refs."""
 
@@ -623,9 +643,10 @@ def pack_fp8_rows(
     mp = align_to(m, tr)
     xp = jnp.pad(x, ((0, mp - m), (0, 0))) if mp != m else x
 
-    def kernel(x_ref, o_ref):
+    def kernel(x_ref: jax.Ref, o_ref: jax.Ref) -> None:
         xv = x_ref[...]
-        qs, ss = [], []
+        qs: list[jax.Array] = []
+        ss: list[jax.Array] = []
         for b in range(nblk):
             q, s = quantize_lhs_block(
                 xv[:, b * LHS_QUANT_BLOCK : (b + 1) * LHS_QUANT_BLOCK], q_dt
@@ -639,11 +660,14 @@ def pack_fp8_rows(
             ss + [jnp.zeros((tr, LHS_PACK_PAD_WORDS - nblk), jnp.float32)], axis=1
         )
 
+    def _row_index_map(i: jax.Array) -> tuple[jax.Array, int]:
+        return (i, 0)
+
     out = pl.pallas_call(
         kernel,
         grid=(mp // tr,),
-        in_specs=[pl.BlockSpec((tr, k), lambda i: (i, 0))],
-        out_specs=pl.BlockSpec((tr, lhs_packed_width(k)), lambda i: (i, 0)),
+        in_specs=[pl.BlockSpec((tr, k), _row_index_map)],
+        out_specs=pl.BlockSpec((tr, lhs_packed_width(k)), _row_index_map),
         out_shape=jax.ShapeDtypeStruct((mp, lhs_packed_width(k)), jnp.float32),
         name=f"pack_fp8_rows-m_{mp}-k_{k}-tr_{tr}",
     )(xp)
@@ -667,7 +691,7 @@ def inner_kernel(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
-):
+) -> None:
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
     tiled_lhs_ref and tiled_out_ref points to rows [m_start:m_end] of lhs and out.
@@ -703,7 +727,7 @@ def inner_kernel(
         bucket_m: int,
         rhs_ref: RhsRef | None = None,
         row_start: jax.Array | None = None,
-    ):
+    ) -> jax.Array | None:
         # Sub-expert mode (experts_per_visit > 1): rows [row_start,
         # row_start + bucket_m) against one expert of the block; returns the
         # pre-epilogue accumulator (single k step), the caller merges.
@@ -905,23 +929,23 @@ def inner_kernel(
             assert acc_ref is not None
             acc_ref[:acc_m] = acc
 
-    def run_matmul_step(bucket_idx: int):
+    def run_matmul_step(bucket_idx: int) -> None:
         bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
 
         @jax.named_scope(f"bm{bucket_m}_first_last")
-        def matmul_first_last():
+        def matmul_first_last() -> None:
             _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
 
         @jax.named_scope(f"bm{bucket_m}_first")
-        def matmul_first():
+        def matmul_first() -> None:
             _matmul(is_first_k_step=True, is_last_k_step=False, bucket_m=bucket_m)
 
         @jax.named_scope(f"bm{bucket_m}_mid")
-        def matmul_mid():
+        def matmul_mid() -> None:
             _matmul(is_first_k_step=False, is_last_k_step=False, bucket_m=bucket_m)
 
         @jax.named_scope(f"bm{bucket_m}_last")
-        def matmul_last():
+        def matmul_last() -> None:
             _matmul(is_first_k_step=False, is_last_k_step=True, bucket_m=bucket_m)
 
         num_k = pl.num_programs(2)
@@ -967,7 +991,14 @@ def inner_kernel(
     lax.switch(bucket_idx, branches)
 
 
-def sub_expert_window(lo, hi, *, sublane: int, bucket_base: int, tile_m: int):
+def sub_expert_window(
+    lo: int | jax.Array,
+    hi: int | jax.Array,
+    *,
+    sublane: int,
+    bucket_base: int,
+    tile_m: int,
+) -> tuple[int | jax.Array, int | jax.Array]:
     """Row window [start, start + bucket) of one sub-expert's rows [lo, hi).
 
     start is lo rounded down to the sublane tile; the bucket is the smallest
@@ -988,19 +1019,30 @@ def sub_expert_window(lo, hi, *, sublane: int, bucket_base: int, tile_m: int):
     return bucket_idx, start
 
 
+class _SubMatmulFn(Protocol):
+    def __call__(
+        self,
+        is_first_k_step: bool,
+        is_last_k_step: bool,
+        bucket_m: int,
+        rhs_ref: RhsRef | None = None,
+        row_start: jax.Array | None = None,
+    ) -> jax.Array | None: ...
+
+
 def _multi_expert_visit(
-    matmul,
-    tiled_rhs_ref,
-    tiled_out_ref,
-    partial_out_ref,
-    metadata_ref,
+    matmul: _SubMatmulFn,
+    tiled_rhs_ref: RhsRef,
+    tiled_out_ref: jax.Array,
+    partial_out_ref: jax.Array,
+    metadata_ref: MetadataRef,
     *,
-    gm_id,
-    m_offset,
-    m_start_local,
-    m_end_local,
+    gm_id: jax.Array,
+    m_offset: jax.Array,
+    m_start_local: jax.Array,
+    m_end_local: jax.Array,
     cfgs: GmmConfigs,
-):
+) -> None:
     """One pipeline step over a block of E consecutive experts' rows.
 
     Each sub-expert s with rows [lo, hi) in this tile runs the base matmul on
@@ -1031,10 +1073,10 @@ def _multi_expert_visit(
     # +0.0 that the compiler cannot fold away (x + 0.0 -> x drops the sign rule).
     dyn_zero = jnp.where(gm_id < 0, 1.0, 0.0).astype(cfgs.out_dtype)
 
-    def gbound(j):
+    def gbound(j: int | jax.Array) -> jax.Array:
         return metadata_ref.gm_id_to_sub_bounds[gm_id * sub + j]
 
-    def sub_expert(s, carry):
+    def sub_expert(s: jax.Array, carry: int) -> int:
         # A loop, not an unrolled block: one copy of the bucketed matmul for
         # all E sub-experts keeps the kernel's code size near the base's.
         gstart = gbound(s)
@@ -1043,16 +1085,17 @@ def _multi_expert_visit(
         hi = jnp.clip(gend - m_offset, m_start_local, m_end_local)
         rhs_s = tiled_rhs_ref.select(s)
 
-        def run_sub(bucket_idx):
+        def run_sub(bucket_idx: int) -> None:
             bucket_m = bucket_base * (bucket_idx + 1)
 
             @jax.named_scope(f"bm{bucket_m}_sub")
-            def body():
+            def body() -> None:
                 _, start = sub_expert_window(
                     lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
                 )
                 start = pl.multiple_of(cast(jax.Array, start), sublane)
                 acc = matmul(True, True, bucket_m, rhs_ref=rhs_s, row_start=start)
+                assert acc is not None
                 if cfgs.rhs_cfgs.has_global_scale:
                     acc = acc.astype(jnp.float32) * rhs_s.get_global_scale()
                 if cfgs.rhs_cfgs.has_bias:
@@ -1081,7 +1124,7 @@ def _multi_expert_visit(
             body()
 
         @pl.when(hi > lo)
-        def _():
+        def _() -> None:
             bucket_idx, _ = sub_expert_window(
                 lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
             )
@@ -1143,7 +1186,13 @@ def fill_metadata(
     metadata_ref.gm_id_to_m_offset[0] = 0
 
     @jax.named_scope("inner_tm_loop")
-    def inner_tm_loop(tm_id, curr_m_offset, *, end_m_offset, group_id):
+    def inner_tm_loop(
+        tm_id: jax.Array,
+        curr_m_offset: jax.Array,
+        *,
+        end_m_offset: jax.Array,
+        group_id: jax.Array,
+    ) -> jax.Array:
         local_offset = curr_m_offset % cfgs.dims.size_lhs_sublane
         tm_size = jnp.minimum(
             cfgs.tiles.tile_m - local_offset, end_m_offset - curr_m_offset
@@ -1158,7 +1207,9 @@ def fill_metadata(
         return next_m_offset
 
     @jax.named_scope("outer_group_loop")
-    def outer_group_loop(lhs_group_id, carry):
+    def outer_group_loop(
+        lhs_group_id: jax.Array, carry: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
         num_gm, start_m_offset = carry
 
         group_id = lhs_group_id - group_offset
@@ -1222,7 +1273,9 @@ def fill_metadata_blocks(
     sub = e + 1
     metadata_ref.gm_id_to_m_offset[0] = 0
 
-    def outer_block_loop(block_id, carry):
+    def outer_block_loop(
+        block_id: jax.Array, carry: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
         num_gm, start_m_offset = carry
         sizes = [lhs_group_sizes_ref[block_id * e + j] for j in range(e)]
         block_size = functools.reduce(lambda a, b: a + b, sizes)
@@ -1232,7 +1285,7 @@ def fill_metadata_blocks(
         curr_num_gm = jnp.where(block_size > 0, curr_num_gm, 0)
         next_num_gm = num_gm + curr_num_gm
 
-        def tm_loop(tm_id, curr_m_offset):
+        def tm_loop(tm_id: jax.Array, curr_m_offset: jax.Array) -> jax.Array:
             lo = curr_m_offset % cfgs.dims.size_lhs_sublane
             tm_size = jnp.minimum(cfgs.tiles.tile_m - lo, end_m_offset - curr_m_offset)
             metadata_ref.gm_id_to_group_id[tm_id] = block_id
@@ -1260,7 +1313,7 @@ def zero_out_start(
     num_gm: jax.Array,
     *,
     dims: Dimensions,
-):
+) -> jax.Array:
     """Zero out output rows that are not used in the computation."""
 
     num_lanes = pltpu.get_tpu_info().num_lanes
@@ -1284,7 +1337,13 @@ def zero_out_start(
     right_zero_size = right_zero_end - right_zero_start
     right_num_loops = pl.cdiv(right_zero_size, row_size)
 
-    def fill_zero(i, zero_size, *, start, end):
+    def fill_zero(
+        i: jax.Array,
+        zero_size: jax.Array,
+        *,
+        start: int | jax.Array,
+        end: int | jax.Array,
+    ) -> jax.Array:
         dma_start = start + i * row_size
         dma_end = jnp.minimum(dma_start + row_size, end)
         dma_size = dma_end - dma_start
@@ -1301,11 +1360,11 @@ def zero_out_start(
         return zero_size + dma_size
 
     @jax.named_scope("left_fill_zero")
-    def left_fill_zero(i, zero_size):
+    def left_fill_zero(i: jax.Array, zero_size: jax.Array) -> jax.Array:
         return fill_zero(i, zero_size, start=left_zero_start, end=left_zero_end)
 
     @jax.named_scope("right_fill_zero")
-    def right_fill_zero(i, zero_size):
+    def right_fill_zero(i: jax.Array, zero_size: jax.Array) -> jax.Array:
         return fill_zero(i, zero_size, start=right_zero_start, end=right_zero_end)
 
     zero_size = lax.fori_loop(0, left_num_loops, left_fill_zero, 0)
@@ -1319,7 +1378,7 @@ def zero_out_end(
     zero_size: jax.Array,
     *,
     dims: Dimensions,
-):
+) -> None:
     out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
     pltpu.make_async_copy(
         src_ref=out_dma.at[pl.ds(0, zero_size)],
@@ -1345,7 +1404,7 @@ def kernel_main(
     semaphore_ref: jax.Array | None,  # [1]
     *,
     cfgs: GmmConfigs,
-):
+) -> None:
     """Entry point for GMM kernel.
 
     Computes metadata to determine which rows of lhs needs processing and how
@@ -1410,7 +1469,11 @@ def kernel_main(
 
     rhs_in: RhsRef = rhs_ref
     if cfgs.fuse_act is not None:
-        rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
+
+        def _slice_up(x: jax.Ref) -> jax.Ref:
+            return x.at[..., cfgs.out_size_n :]
+
+        rhs_up_ref = jax.tree.map(_slice_up, rhs_ref)
         rhs_in = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
         rhs_spec = FusedWeightsRef(
@@ -1457,7 +1520,7 @@ def fused_mlp_kernel_main(
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
     out_row_offset: bool = False,
-):
+) -> None:
     """Fused expert MLP (gmm1 + activation + gmm2) in one pipeline: each step
     loads one expert's w1 and w2 and runs both GMMs on that visit's rows.
 
@@ -1476,21 +1539,25 @@ def fused_mlp_kernel_main(
         group_offset_ref[1] // cfgs2.dims.size_lhs_sublane if out_row_offset else None
     )
     (_, rhs2_spec), out_spec = generate_block_specs(metadata_ref, cfgs2, out_off)
-    rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs1.out_size_n :], rhs1_ref)
+
+    def _slice_up(x: jax.Ref) -> jax.Ref:
+        return x.at[..., cfgs1.out_size_n :]
+
+    rhs_up_ref = jax.tree.map(_slice_up, rhs1_ref)
     rhs1_in: RhsRef = FusedWeightsRef(gate=rhs1_ref, up=rhs_up_ref)
     rhs1_spec = FusedWeightsRef(gate=rhs1_spec, up=rhs1_spec)
     sub = cfgs1.dims.size_lhs_sublane
 
     def body(
-        tiled_lhs_ref,
-        tiled_rhs1_ref,
-        tiled_rhs2_ref,
-        tiled_out_ref,
-        p1,
-        act,
-        p2,
-        md,
-    ):
+        tiled_lhs_ref: jax.Array,
+        tiled_rhs1_ref: RhsRef,
+        tiled_rhs2_ref: RhsRef,
+        tiled_out_ref: jax.Array,
+        p1: jax.Array,
+        act: jax.Array,
+        p2: jax.Array,
+        md: MetadataRef,
+    ) -> None:
         inner_kernel(tiled_lhs_ref, tiled_rhs1_ref, act, p1, None, md, cfgs=cfgs1)
         inner_kernel(act, tiled_rhs2_ref, tiled_out_ref, p2, None, md, cfgs=cfgs2)
 
@@ -1512,17 +1579,21 @@ def fused_mlp_kernel_main(
 
 
 def _fused_mlp_kernel_out_alias(
-    gs_ref,
-    goff_ref,
-    lhs_ref,
-    rhs1_ref,
-    rhs2_ref,
-    out_alias_ref,
-    out_ref,
-    *scratch,
+    gs_ref: jax.Array,
+    goff_ref: jax.Array,
+    lhs_ref: jax.Array,
+    rhs1_ref: WeightsRef,
+    rhs2_ref: WeightsRef,
+    out_alias_ref: jax.Array,
+    out_ref: jax.Array,
+    partial1_ref: jax.Array,
+    act_ref: jax.Array,
+    partial2_ref: jax.Array,
+    metadata_ref: MetadataRef,
+    *,
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
-):
+) -> None:
     """fused_mlp_kernel_main writing into an aliased output buffer at a row offset."""
     del out_alias_ref
     fused_mlp_kernel_main(
@@ -1532,7 +1603,10 @@ def _fused_mlp_kernel_out_alias(
         rhs1_ref,
         rhs2_ref,
         out_ref,
-        *scratch,
+        partial1_ref,
+        act_ref,
+        partial2_ref,
+        metadata_ref,
         cfgs1=cfgs1,
         cfgs2=cfgs2,
         out_row_offset=True,
@@ -1548,8 +1622,8 @@ def gmm_mlp_v2(
     w2_scale: jax.Array | None,
     *,
     fuse_act: str = "silu",
-    tile_info1: "TileSizes | TileFn | None" = None,
-    tile_info2: "TileSizes | TileFn | None" = None,
+    tile_info1: TileSizes | TileFn | None = None,
+    tile_info2: TileSizes | TileFn | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     pack_out: bool = False,
     vmem_limit_bytes: int | None = None,
@@ -1584,14 +1658,6 @@ def gmm_mlp_v2(
             f"gmm_mlp_v2 requires w1.shape[2] == 2 * w2_k, "
             f"got w1.shape[2]={w1.shape[2]} vs 2 * {w2_k}"
         )
-    common = dict(
-        vmem_limit_bytes=vmem_limit_bytes,
-        acc_dtype=None,
-        maybe_quantize_lhs=True,
-        zero_initialize=False,
-        rhs_quant_dtype=rhs_quant_dtype,
-        experts_per_visit=experts_per_visit,
-    )
     cfgs1 = make_gmm_configs(
         lhs_desc,
         w1,
@@ -1600,10 +1666,15 @@ def gmm_mlp_v2(
         group_sizes,
         group_offset,
         tile_info=tile_info1,
+        vmem_limit_bytes=vmem_limit_bytes,
         out_dtype=lhs_desc.dtype,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=False,
         fuse_act=fuse_act,
+        rhs_quant_dtype=rhs_quant_dtype,
+        experts_per_visit=experts_per_visit,
         lhs_packed_fp8=lhs_packed_dtype is not None,
-        **common,
     )
     act_shape = jax.ShapeDtypeStruct((lhs.shape[0], inter), lhs_desc.dtype)
     cfgs2 = make_gmm_configs(
@@ -1614,9 +1685,14 @@ def gmm_mlp_v2(
         group_sizes,
         group_offset,
         tile_info=tile_info2,
+        vmem_limit_bytes=vmem_limit_bytes,
         out_dtype=lhs_desc.dtype,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=False,
+        rhs_quant_dtype=rhs_quant_dtype,
+        experts_per_visit=experts_per_visit,
         pack_out=pack_out,
-        **common,
     )
     if cfgs1.rhs_cfgs.has_compact_scale or cfgs2.rhs_cfgs.has_compact_scale:
         raise ValueError("gmm_mlp_v2 does not support compact uint8 scales")
@@ -1664,19 +1740,19 @@ def gmm_mlp_v2(
         ),
     ]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    in_specs: list[Any] = [
+    in_specs: list[pl.BlockSpec | WeightsRef] = [
         hbm,
         WeightsRef(weight=hbm, scale=hbm if w1_scale is not None else None, bias=None),
         WeightsRef(weight=hbm, scale=hbm if w2_scale is not None else None, bias=None),
     ]
-    args: list[Any] = [
+    args: list[jax.Array | WeightsRef] = [
         group_sizes,
         group_offset,
         lhs,
         WeightsRef(weight=w1, scale=w1_scale, bias=None),
         WeightsRef(weight=w2, scale=w2_scale, bias=None),
     ]
-    kernel: Callable[..., Any] = functools.partial(
+    kernel: Callable[..., None] = functools.partial(
         fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2
     )
     name = "gmm_mlp_v2-" + get_scope_name(cfgs1) + "+" + get_scope_name(cfgs2)
@@ -1716,7 +1792,6 @@ def gmm_mlp_v2(
             num_scalar_prefetch=2,
             in_specs=in_specs,
             out_specs=hbm,
-            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1845,7 +1920,7 @@ def calculate_tiling(
             tile_k = align_to(dims.size_k, num_k_tiles * num_lanes) // num_k_tiles
 
     if rhs_cfgs.has_compact_scale:
-        qbs = cast(int, rhs_cfgs.quant_block_size)
+        qbs = rhs_cfgs.quant_block_size
         if not compact_scale_tile_fits(tile_k, qbs, dims.size_k):
             # Split K evenly into tiles that hold a multiple of the uint8 sublane
             # tiling in quant blocks, none larger than the tile_k chosen above.
@@ -1939,7 +2014,7 @@ def validate_inputs(
     )
 
 
-def get_cost_estimate(cfgs: GmmConfigs):
+def get_cost_estimate(cfgs: GmmConfigs) -> pl.CostEstimate:
     """Returns the cost estimate for the GMM kernel."""
 
     dims = cfgs.dims
@@ -2010,7 +2085,7 @@ def make_gmm_configs(
     experts_per_visit: int = 1,
     pack_out: bool = False,
     lhs_packed_fp8: bool = False,
-):
+) -> GmmConfigs:
     """Fills the GMM config for the GMM kernel.
 
     lhs_packed_fp8: ``lhs`` describes the logical rows ([size_m, size_k] in the
@@ -2344,7 +2419,7 @@ def gmm_v2(
             f"splits size_k={dims.size_k}"
         )
     if cfgs.rhs_cfgs.has_compact_scale and not compact_scale_tile_fits(
-        tiles.tile_k, cast(int, cfgs.rhs_cfgs.quant_block_size), dims.size_k
+        tiles.tile_k, cfgs.rhs_cfgs.quant_block_size, dims.size_k
     ):
         raise ValueError(
             f"Compact E4M3 scales need tile_k to cover all {dims.size_k} rows or a "
@@ -2450,7 +2525,6 @@ def gmm_v2(
                 ),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2459,7 +2533,6 @@ def gmm_v2(
         ),
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
-        # pyrefly: ignore[bad-argument-type]
         metadata=get_metadata(cfgs),
     )(group_sizes, group_offset, lhs, rhs_weights)[
         :size_m, : cfgs.out_size_n // 2 if cfgs.pack_out else cfgs.out_size_n

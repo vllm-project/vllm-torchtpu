@@ -24,10 +24,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch_tpu._internal import pallas
+
+if TYPE_CHECKING:
+    import jax.typing as jt
 
 from .fused_moe_gmm import fused_moe_func, resolve_onehot_permute_threshold
 from .ragged_gather_reduce_v3 import normalize_dense_mode
@@ -102,7 +105,18 @@ class NonepMoEConfig:
 _DEFAULT_CONFIG = NonepMoEConfig()
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, NonepMoEConfig], Callable
+    tuple[
+        int,
+        str,
+        bool,
+        jt.DTypeLike | None,
+        bool,
+        bool,
+        bool,
+        bool,
+        NonepMoEConfig,
+    ],
+    Callable[..., torch.Tensor],
 ] = {}
 
 
@@ -119,11 +133,11 @@ def _build_fused_moe_custom_op(
     activation: str,
     use_ep: bool,
     skip_padded_tokens: bool,
-    rhs_quant_dtype=None,
+    rhs_quant_dtype: jt.DTypeLike | None = None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     config: NonepMoEConfig = _DEFAULT_CONFIG,
-) -> Callable:
+) -> Callable[..., torch.Tensor]:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::qwen4_exp_nonep_fused_moe_{kernel_instance_id}"
 
@@ -154,7 +168,9 @@ def _build_fused_moe_custom_op(
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
 
-    def _fake_fused_moe(hidden_states, *args, **kwargs):
+    def _fake_fused_moe(
+        hidden_states: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
         if return_rows:
             num_tokens, hidden_size = hidden_states.shape
             return hidden_states.new_empty((num_tokens, topk, hidden_size))
@@ -169,13 +185,13 @@ def _get_fused_moe_custom_op(
     topk: int,
     activation: str,
     use_ep: bool,
-    rhs_quant_dtype=None,
+    rhs_quant_dtype: jt.DTypeLike | None = None,
     skip_padded_tokens: bool,
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     config: NonepMoEConfig = _DEFAULT_CONFIG,
-) -> Callable:
+) -> Callable[..., torch.Tensor]:
     cache_key = (
         topk,
         activation,
@@ -208,7 +224,7 @@ def prebuild_fused_moe_kernel(
     topk: int,
     activation: str,
     use_ep: bool = False,
-    rhs_quant_dtype=None,
+    rhs_quant_dtype: jt.DTypeLike | None = None,
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
@@ -243,7 +259,7 @@ def fused_moe_gmm(
     experts_start: torch.Tensor | None,
     topk: int,
     activation: str,
-    rhs_quant_dtype=None,
+    rhs_quant_dtype: jt.DTypeLike | None = None,
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
