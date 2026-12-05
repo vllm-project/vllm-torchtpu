@@ -253,6 +253,7 @@ def _build_fused_core(
                 prefill_only=prefill_only,
             )
 
+        total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
         if num_spec_tokens > 0:
             window_end = window_distribution[0]
             empty_out = jnp.zeros((num_tokens, num_heads * head_v_dim), mixed_qkv.dtype)
@@ -262,7 +263,6 @@ def _build_fused_core(
                 lambda: ((conv_state, recurrent_state), empty_out),
             )
             first_prefill_token = query_start_loc[window_end]
-            total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
             ((new_conv_state, new_pool), prefill_out) = jax.lax.cond(
                 first_prefill_token < total_tokens,
                 lambda: run_kernel(*verify_states, prefill_only=True),
@@ -276,9 +276,16 @@ def _build_fused_core(
         else:
             (new_conv_state, new_pool), out = run_kernel(conv_state, recurrent_state)
 
+        # `fused_conv1d_gdn` allocates an uninitialized HBM output buffer and
+        # only writes `[0, total_tokens)`. Clear padded tail rows before the
+        # fp32 output norm so recycled high-exponent / NaN HBM bytes cannot
+        # overflow `output * output` or propagate into downstream MXU ops.
+        valid_row = jnp.arange(num_tokens) < total_tokens
+        out = jnp.where(valid_row[:, None], out, 0)
+        safe_gate = jnp.where(valid_row[:, None], output_gate, 0)
         output = out.reshape(num_tokens, num_heads, head_v_dim)
         output = _gated_output_norm(
-            output, output_gate, norm_weight, eps, mixed_qkv.dtype
+            output, safe_gate, norm_weight, eps, mixed_qkv.dtype
         )
         return output, new_conv_state, new_pool
 
