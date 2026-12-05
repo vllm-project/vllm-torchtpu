@@ -116,10 +116,21 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     unsupported = None
     remedy = ""
-    if parallel_config.tensor_parallel_size > 1:
-        # On torch_tpu (dev20260813) a stage's TP collectives stall on the
-        # first serving step, when the other stages are not launching the
-        # same collectives; warmup, where every stage runs them, passes.
+    # Standalone PP4 x TP4 with EP has served real prefill requests on a
+    # runtime with stage-local meshes. Other TP stage layouts and KV
+    # connectors have separate collective and hand-off requirements.
+    standalone_tp4 = (
+        parallel_config.pipeline_parallel_size == 4
+        and parallel_config.tensor_parallel_size == 4
+        and parallel_config.data_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.enable_expert_parallel
+        and vllm_config.kv_transfer_config is None
+    )
+    if parallel_config.tensor_parallel_size > 1 and not (
+        standalone_tp4 and _torch_tpu_builds_stage_meshes()
+    ):
         unsupported = "tensor parallelism inside a stage"
         remedy = " Use --tensor-parallel-size 1."
     elif (

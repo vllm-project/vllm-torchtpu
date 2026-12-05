@@ -31,12 +31,14 @@ def _config(
     dp=1,
     ep=False,
     index_topk=None,
+    dcp=1,
 ):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pp,
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
             data_parallel_size=dp,
             enable_expert_parallel=ep,
         ),
@@ -205,6 +207,22 @@ def test_rejects_tensor_parallel_stages():
 def stage_meshes(monkeypatch):
     """A torch_tpu that builds meshes over a stage's process group."""
     monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: True)
+
+
+def test_accepts_standalone_tp4_prefill(stage_meshes):
+    validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True))
+
+
+def test_rejects_tp4_prefill_on_world_size_meshes(monkeypatch):
+    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
+    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
+        validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True))
+
+
+@pytest.mark.parametrize("extra", [{"kv_transfer": RAIDEN}, {"dcp": 2}, {"dp": 2}])
+def test_rejects_other_tp4_layouts(stage_meshes, extra):
+    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
+        validate_pipeline_parallel_config(_config(pp=4, tp=4, ep=True, **extra))
 
 
 def test_accepts_context_parallel_stages(stage_meshes):

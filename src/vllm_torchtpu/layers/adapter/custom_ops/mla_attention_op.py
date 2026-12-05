@@ -14,6 +14,7 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
+from functools import partial
 from typing import Any, ClassVar, cast
 
 import jax
@@ -58,6 +59,9 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     config as streamidx_config,
+)
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    select_with_glm52_prefill_window,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
@@ -448,9 +452,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self.kv_cache_mode = _explicit_indexer_kv_cache_mode()
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
-        self.topk_op = self._build_streamidx_op()
-
         vllm_config = get_current_vllm_config_or_none()
+        hf_config = getattr(
+            getattr(vllm_config, "model_config", None), "hf_config", None
+        )
+        is_glm = getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+        self.topk_op = self._build_streamidx_op(glm52_prefill=is_glm)
+
         parallel_config = getattr(vllm_config, "parallel_config", None)
         max_model_len = getattr(
             getattr(vllm_config, "model_config", None), "max_model_len", None
@@ -467,14 +475,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             assert parallel_config is not None
             self.interleave_size = parallel_config.cp_kv_cache_interleave_size
             self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, self.interleave_size
+                dcp_size,
+                self.interleave_size,
+                glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
             )
         if self.pcp_kv_gather:
             self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(
                 dcp_size, pcp_size, self.interleave_size, max_model_len
             )
 
-    def _build_streamidx_op(self):
+    def _build_streamidx_op(self, *, glm52_prefill: bool = False):
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -524,14 +534,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
                 q.shape[0], *small_bucket
             )
-            topk_indices = streamindex_topk(
+            select = partial(
+                streamindex_topk,
                 q,
                 weights,
                 cache_kv,
                 seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -543,6 +553,22 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     scheduling_group_slot, q.shape[0], chunk_tokens
                 ),
             )
+            if (
+                glm52_prefill
+                and topk == 2048
+                and q.shape[0] in (256, 512, 1024)
+                and kv_layout == KVLayout.SEQ_ALONG_LANE
+                and cache_kv.shape[-1] == 1024
+                and kv_pages_per_block == STREAMIDX_KV_PAGES_PER_BLOCK
+            ):
+                topk_indices = select_with_glm52_prefill_window(
+                    partial(select, stream_long_glm_prefill=True),
+                    page_indices,
+                    seq_lens,
+                    distribution,
+                )
+            else:
+                topk_indices = select(page_indices)
             return cache_kv, topk_indices
 
         jax_op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
@@ -562,7 +588,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self._streamidx_op = op
         return op
 
-    def _build_streamidx_dcp_op(self, dcp_size: int, interleave_size: int):
+    def _build_streamidx_dcp_op(
+        self,
+        dcp_size: int,
+        interleave_size: int,
+        *,
+        glm_dcp_block_selector: bool = False,
+    ):
         """The DCP twin of `_build_streamidx_op`.
 
         DCP shards the KV cache and leaves the *queries*
@@ -638,6 +670,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 num_queries_per_block=queries_per_block,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
+                glm_dcp_block_selector=glm_dcp_block_selector,
+                local_window=(
+                    envs.TPU_DCP_INDEXER_LOCAL_WINDOW if q.shape[0] <= 128 else 0
+                ),
                 a2a_merge=_dcp_indexer_a2a_for_bucket(
                     q.shape[0], a2a_merge, a2a_min_tokens
                 ),
@@ -1097,8 +1133,8 @@ class VllmTPUMLAAttention(MLAAttention):
         )
 
         if original_mla_get_backend is not None:
-            mla_attention.get_mla_prefill_backend = (
-                lambda config: TPUDummyMLAPrefillBackend
+            mla_attention.get_mla_prefill_backend = lambda config: (
+                TPUDummyMLAPrefillBackend
             )
         if original_selector_get_backend is not None:
             selector.get_mla_prefill_backend = lambda config: TPUDummyMLAPrefillBackend
