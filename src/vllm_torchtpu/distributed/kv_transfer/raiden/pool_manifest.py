@@ -52,6 +52,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
     derive_pooled_gdn_state_layout,
@@ -490,10 +492,32 @@ def gdn_state_unit_bytes(manifest: PoolManifest) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _layer_spec(group_spec: Any, layer_name: str) -> Any:
+    """The per-layer spec behind a cache group.
+
+    A `UniformTypeKVCacheSpecs` group carries one spec per layer. The wrapper
+    itself has no `num_kv_heads`, `head_size`, `tokens_per_state`, or state
+    `shapes`, its `block_size` is the uncompressed page, and its
+    `page_size_bytes` is the sum over its layers, so geometry read off it is
+    wrong for every layer. `TPUModelRunner._per_layer_spec` unwraps the same
+    way before allocating.
+    """
+    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
+        return group_spec
+    specs = group_spec.kv_cache_specs
+    try:
+        return specs[layer_name]
+    except KeyError:
+        raise ManifestError(
+            f"layer {layer_name} is not in its own cache group's "
+            f"spec map (has {sorted(specs)})"
+        ) from None
+
+
 def _group_spec_for_layer(kv_cache_groups: Sequence[Any], layer_name: str) -> Any:
     for group in kv_cache_groups:
         if layer_name in group.layer_names:
-            return group.kv_cache_spec
+            return _layer_spec(group.kv_cache_spec, layer_name)
     raise ManifestError(f"layer {layer_name} is in no kv cache group")
 
 
@@ -1459,26 +1483,6 @@ def _dsv4_row_region(*, row_bytes: int, num_rows: int) -> tuple[RegionSpec, ...]
     )
 
 
-def _dsv4_layer_spec(group_spec: Any, layer_name: str) -> Any:
-    """The per-layer spec behind a DSv4 cache group.
-
-    The group's spec is a `UniformTypeKVCacheSpecs` wrapper whose `block_size`
-    is the uncompressed page and which has no `tokens_per_state`, so reading
-    role geometry off it reports every layer as an uncompressed HCA page.
-    `TPUModelRunner._per_layer_spec` unwraps the same way before allocating.
-    """
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs is None:
-        return group_spec
-    try:
-        return specs[layer_name]
-    except KeyError:
-        raise ManifestError(
-            f"DSv4 layer {layer_name} is not in its own cache group's "
-            f"spec map (has {sorted(specs)})"
-        ) from None
-
-
 def _dsv4_spec_field(spec: Any, field: str, layer_name: str) -> int:
     """One geometry field off a per-layer spec, or a hard failure.
 
@@ -1549,7 +1553,7 @@ def _dsv4_classify(
             if "swa_cache" in layer_name:
                 continue
             kv_tag_by_layer[layer_name] = _dsv4_kv_tag(
-                layer_name, _dsv4_layer_spec(group.kv_cache_spec, layer_name)
+                layer_name, _layer_spec(group.kv_cache_spec, layer_name)
             )
 
     entries: list[Dsv4LayerEntry] = []
@@ -1614,7 +1618,7 @@ def _dsv4_classify(
                 _dsv4_check_role_rows(
                     kv_tag,
                     layer_name,
-                    _dsv4_layer_spec(group.kv_cache_spec, layer_name),
+                    _layer_spec(group.kv_cache_spec, layer_name),
                     arrays,
                 )
     return entries

@@ -27,6 +27,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
 from .raiden_test_utils import (
     FakeTensor,
+    FakeUniformTypeSpecs,
     dsv4_materialization,
     glm_named_kv_caches,
     kimi_pool_manifest,
@@ -206,6 +207,99 @@ def test_pcp8_manifest_matches_live_geometry():
         ssm_region.unit_bytes,
         ssm_region.num_units,
     ) == (0, 65_536, 65_536, 64)
+
+
+def _wrapped(groups):
+    """The same groups with every spec under the upstream wrapper type.
+
+    Each wrapper also holds, first, another layer with a different spec. So
+    a builder gets the right geometry only by reading the spec under its own
+    layer's name: the wrapper has no heads or state shapes, its
+    `page_size_bytes` is a sum over its members, and its first member is the
+    other layer.
+    """
+    other = types.SimpleNamespace(
+        block_size=7,
+        num_kv_heads=99,
+        head_size=3,
+        page_size_bytes=12_345,
+        shapes=((1, 1),),
+        dtypes=("torch.float32",),
+    )
+    wrapped = []
+    for group in groups:
+        members = {"some.other.layer": other}
+        members.update(dict.fromkeys(group.layer_names, group.kv_cache_spec))
+        wrapped.append(
+            types.SimpleNamespace(
+                layer_names=group.layer_names,
+                kv_cache_spec=FakeUniformTypeSpecs(members),
+            )
+        )
+    return tuple(wrapped)
+
+
+def test_qwen35_manifest_reads_through_wrapped_group_specs():
+    named, plain = _build_pcp8()
+    groups = _qwen35_groups(named, block_size=4096, num_kv_heads=2, head_size=256)
+    manifest = rpm.build_qwen35_pool_manifest(
+        named_kv_caches=named,
+        kv_cache_groups=_wrapped(groups),
+        raw_tensors=(),
+        gdn_geometry=PCP8_GEOMETRY,
+    )
+    assert manifest.pools == plain.pools
+
+
+def test_unified_pool_manifest_reads_through_wrapped_group_specs():
+    geometry = rpm.GdnHeadGeometry(
+        local_key_heads=4,
+        local_value_heads=8,
+        key_head_dim=64,
+        value_head_dim=32,
+        conv_kernel_size=3,
+    )
+    pool = FakeTensor((4, 128, 1, 4, 256), 1, dtype="torch.float8_e4m3fn")
+    gdn_layer, fa_layer = "model.layers.0.linear_attn", "model.layers.1.self_attn.attn"
+    groups = (
+        _pooled_gdn_group(
+            [gdn_layer],
+            shapes=((2, 768), (8, 64, 32)),
+            dtypes=("torch.bfloat16", "torch.float32"),
+            page_size_bytes=131_072,
+        ),
+        _fa_group([fa_layer], block_size=128, num_kv_heads=2, head_size=256),
+    )
+
+    def build(kv_cache_groups):
+        return rpm.build_qwen35_pool_manifest(
+            named_kv_caches={gdn_layer: [pool], fa_layer: pool},
+            kv_cache_groups=kv_cache_groups,
+            raw_tensors=(pool,),
+            gdn_geometry=geometry,
+            mamba_group_ordinal_by_layer={gdn_layer: 0},
+        )
+
+    assert build(_wrapped(groups)).pools == build(groups).pools
+
+
+def test_kimi_manifest_reads_through_wrapped_group_specs():
+    assert kimi_pool_manifest(3, wrap_groups=_wrapped).pools == (
+        kimi_pool_manifest(3).pools
+    )
+
+
+def test_wrapped_group_without_the_layer_is_rejected():
+    group = types.SimpleNamespace(
+        layer_names=("a", "b"),
+        kv_cache_spec=FakeUniformTypeSpecs({"a": types.SimpleNamespace()}),
+    )
+    with pytest.raises(rpm.ManifestError, match="not in its own cache group"):
+        rpm._group_spec_for_layer([group], "b")
+    # Only the upstream wrapper type is looked through.
+    lookalike = types.SimpleNamespace(kv_cache_specs={"a": object()})
+    plain = types.SimpleNamespace(layer_names=("a",), kv_cache_spec=lookalike)
+    assert rpm._group_spec_for_layer([plain], "a") is lookalike
 
 
 def test_per_layer_tags_name_each_layer_and_fold_into_class_geometry():

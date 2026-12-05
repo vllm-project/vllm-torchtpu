@@ -512,7 +512,8 @@ def _can_allocate_attention_cache_directly(
     )
 
 
-def _select_representative_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
+def select_representative_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
+    """The spec of a group's layers: the first member of a uniform-type wrapper."""
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         try:
             return next(iter(kv_cache_spec.kv_cache_specs.values()))
@@ -531,7 +532,7 @@ def build_kernel_block_size_by_group_id(
     kernel_block_size_by_gid: dict[int, int] = {}
     next_kernel_block_size_index = 0
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = _select_representative_kv_cache_spec(group.kv_cache_spec)
+        spec = select_representative_kv_cache_spec(group.kv_cache_spec)
         if isinstance(spec, EncoderOnlyAttentionSpec):
             continue
         if not isinstance(spec, (AttentionSpec, MambaSpec)):
