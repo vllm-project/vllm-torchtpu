@@ -53,6 +53,15 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Worker: reuse the KV byte budget an earlier start with the same compile
+    # hash recorded, when it fits and is within this fraction of the measured
+    # budget (worker/kv_budget_pin.py); 0 is off.
+    # Off by default: it writes a record under the compile cache root and serves a
+    # budget measured by an earlier start. TODO(DRZDONG): default once the pin key
+    # covers every compile-hash factor (see the PR follow-ups) and two served models
+    # hit the pin across restarts with no KV-page change; then the field is removed.
+    kv_budget_pin_tolerance: float = 0.0
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
