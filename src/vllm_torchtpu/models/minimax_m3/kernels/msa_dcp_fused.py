@@ -75,10 +75,9 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     calls do).
 #   pair: one-group tiles run two at a time (`msa_attention_lse._pair_loop`,
 #     a ring of 4 group slots); with "rows" its table rows stream too.
-#   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
-#     sublanes, tokens on lanes; each pick reduces on the VPU instead of
-#     across lanes on the XLU): the same picks in the same order (c16 int4
-#     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
+#   mt: the candidate merge runs transposed (slots on sublanes, tokens on
+#     lanes), its picks ranked at once (`msa_dcp._merge_kernel_rank_t`): the
+#     same picks in the same order.
 #   rls: 4-bit pages read through their u32 words (`msa_attention_lse.k16_levers`
 #     "rls": no relayout of the page rows) in the attention body.
 #   one: 4-bit max-free calls run one step body per width for one-group and
@@ -427,7 +426,7 @@ def _body(
     if given:
         sel_ref[...] = cand_ref[...]
     else:
-        merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
+        merge = msa_dcp._merge_kernel_rank_t if merge_t else msa_dcp._merge_kernel
         merge(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
     if sel_out_ref is not None:
@@ -437,11 +436,15 @@ def _body(
     keys = jnp.where(mine, base + (sel >> 1), -1)
     keys_ref[...] = keys
     if not given:
-        for t in range(num_tokens):
-            tile, slot = divmod(t, _BLOCK_Q)
-            rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
-                t : t + 1, :
-            ]
+        # Each tile's keys on one row (slot-major): its slots' rows by
+        # sublane-strided loads, side by side.
+        rows_ref[...] = jnp.concatenate(
+            [
+                keys_ref[pl.ds(slot, tiles, stride=_BLOCK_Q), :]
+                for slot in range(_BLOCK_Q)
+            ],
+            axis=1,
+        )
         page_ids = None
         if ids_build:
             for t in range(tiles):
