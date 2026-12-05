@@ -164,6 +164,7 @@ def _store_server_ip(store_server_ip: str) -> str:
     `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
     the same fix covers the bare host that `ReshardStore`
     (`distributed/kv_transfer/tpu_connector.py`) passes today.
+    Tracked in https://github.com/google/tpu-sync/issues/1704.
     """
     if not store_server_ip:
         return "127.0.0.1"
