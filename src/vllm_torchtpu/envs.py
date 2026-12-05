@@ -247,6 +247,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
+    VLLM_TPU_REASONING_COUNT_FAST: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_VERIFY: bool = False
@@ -1757,6 +1758,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": env_bool(
         "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS"
     ),
+    # API server: count a finished stream's reasoning tokens from the counting
+    # engine's feed and finish only, without building its deltas
+    # (core/reasoning_count_patch.py). Same count.
+    "VLLM_TPU_REASONING_COUNT_FAST": env_bool("VLLM_TPU_REASONING_COUNT_FAST"),
     # API server: tokenize a prompt by its chat-template segments with a cache
     # of segment tokenizations (segment_tokenize.py); multi-turn prompts then
     # re-tokenize only their new segments.
