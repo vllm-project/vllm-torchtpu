@@ -196,7 +196,17 @@ The rule in detail:
 file before the change as `--previous-baseline`, omit `--previous-baseline` for
 a new baseline file, or omit `--baseline` for a deleted baseline file. The
 check compares the files and does not open `reference`, so a reviewer confirms
-the approval there. No CI step runs the check yet.
+the approval there.
+
+GitHub Actions (`.github/workflows/baseline-freeze.yml`) runs
+`check_baseline_updates.py` on pull requests and merge groups to check every
+added, modified, deleted, or renamed `baselines/**/*.baseline.json` file. Run
+it locally against `origin/main` before pushing:
+
+```bash
+python3 scripts/vllm/benchmarking/check_baseline_updates.py \
+  --base-ref "$(git merge-base origin/main HEAD)"
+```
 
 It exits `0` when the change follows the policy and `1` when a frozen baseline
 changed or was deleted without owner approval. It exits `2` when a file cannot
