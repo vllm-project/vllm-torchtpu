@@ -46,8 +46,17 @@ FP8 = kernel.FP8
 FP8_MAX = kernel.FP8_MAX
 # Rows of an expert's gathered slab; an expert routed more rows takes the dense
 # finish. 32 covers every expert at decode row counts up to 192 for nearly all
-# steps while keeping the slab buffers small.
-R_SLAB = 32
+# steps while keeping the slab buffers small. TPU_MOE_TP_DECODE_RG_SLAB
+# overrides it (a multiple of 8): at 128 rows over 256 experts an expert averages
+# 4 rows, so 16 rows halve the slab matmuls with the dense finish still rare.
+def _r_slab() -> int:
+    from vllm_torchtpu import envs
+
+    r = int(envs.TPU_MOE_TP_DECODE_RG_SLAB)
+    return r if r > 0 and r % 8 == 0 else 32
+
+
+R_SLAB = _r_slab()
 
 
 def _pad_rows(m):
