@@ -574,6 +574,39 @@ def test_sal_producer_check_refuses_a_decode_without_dcp():
 
 
 @pytest.mark.parametrize(
+    ("tp_size", "pp_size", "is_producer", "refused"),
+    [
+        (1, PP, True, False),
+        # One condition fails in each case below; the DCP destination keeps
+        # every page on one rank, so only that condition refuses.
+        (2, PP, True, True),
+        (1, 1, True, True),
+        (1, PP, False, True),
+    ],
+)
+def test_sal_producer_check_refuses_each_condition_alone(
+    tp_size, pp_size, is_producer, refused
+):
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=tp_size,
+        pp_size=pp_size,
+        is_producer=is_producer,
+        block_size=PAGE,
+    )
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
+        "destination_cp_kv_cache_interleave_size": PAGE,
+    }
+    with patch(f"{_MOD}._raiden_dst_shards", return_value=DCP):
+        if not refused:
+            worker._validate_glm_seq_along_lane_producer("tp1_prefill")
+            return
+        with pytest.raises(ValueError, match="a pipeline TP1 producer feeding a DCP"):
+            worker._validate_glm_seq_along_lane_producer("tp1_prefill")
+
+
+@pytest.mark.parametrize(
     ("dcp", "interleave", "sal", "identity", "refused"),
     [
         (DCP, PAGE, True, False, False),
@@ -719,9 +752,9 @@ def test_pp_dcp_mixed_rope_orders_never_pair(sal):
 
 
 def test_pp_dcp_fingerprints_with_the_run_wheels():
-    # The fingerprint a GLM-5.2 P/D run's legs log at boot (SEQ_ALONG_LANE,
-    # torch_tpu / libtpu as installed there): 668dd54c... with the interleaved
-    # order on both legs, d8eedc4f... once both legs permute both kinds.
+    # The fingerprint for these torch_tpu / libtpu versions (SEQ_ALONG_LANE):
+    # 668dd54c... with the interleaved order on both legs, d8eedc4f... once
+    # both legs permute both kinds.
     def run_wheels(package):
         return {
             "torch_tpu": "0.1.1+release.2026.9.22.20261003154636",
