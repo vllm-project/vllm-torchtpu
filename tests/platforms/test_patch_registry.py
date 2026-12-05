@@ -274,6 +274,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_defer_fin",
         "patch_fanin_late",
         "patch_admit_off",
+        "patch_spin_until_readable",
         "patch_kv_cache_manager_for_twins",
         "_patch_vllm_merge_multimodal_embeddings",
     ]

@@ -135,6 +135,11 @@ PATCHES = (
         "vllm_torchtpu.core.admit_off:patch_admit_off",
         ("engine_core",),
     ),
+    # After every patch that wraps SpinCondition.wait: inert unless one did.
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
     Patch(
         "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
         ("engine_core",),

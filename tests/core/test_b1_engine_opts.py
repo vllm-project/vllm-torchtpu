@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import array
 import collections
+import contextlib
+import inspect
 import pickle
 import queue
 import threading
@@ -25,6 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.distributed.device_communicators import shm_broadcast
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
@@ -36,6 +39,7 @@ from vllm_torchtpu.core import (
     fanin_late,
     newreq_blkarr,
     preproc_in_wait,
+    spin_wait,
 )
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
     BlockTable,
@@ -402,6 +406,85 @@ class TestPreprocInWait:
         assert wave == 7
         assert built_req.block_hashes == expected
         assert built_req._block_hasher is fake_hasher
+
+
+class TestSpinWait:
+    """The step-output spin yields through SpinCondition.wait, so in-wait hooks run."""
+
+    @staticmethod
+    def _reader(written_after_waits: int):
+        """A local reader whose reply lands after ``written_after_waits`` waits."""
+        metadata = [0, 0]
+        waits: list[int | None] = []
+
+        class _Cond:
+            def wait(self, timeout_ms=None):
+                waits.append(timeout_ms)
+                if len(waits) >= written_after_waits:
+                    metadata[0] = 1
+
+        @contextlib.contextmanager
+        def get_metadata(idx):
+            assert idx == 3
+            yield metadata
+
+        reader = SimpleNamespace(
+            _is_remote_reader=False,
+            _spin_condition=_Cond(),
+            local_reader_rank=0,
+            current_idx=3,
+            buffer=SimpleNamespace(get_metadata=get_metadata),
+        )
+        return reader, waits
+
+    @staticmethod
+    def _spin(orig=None):
+        return spin_wait.make_spin_until_readable(orig, memory_fence=lambda: None)
+
+    def test_vllm_spin_until_readable_sha256_matches(self):
+        stock = inspect.unwrap(shm_broadcast.MessageQueue.spin_until_readable)
+        assert spin_wait.source_sha256(stock) == spin_wait.SOURCE_SHA256
+
+    def test_spin_waits_through_condition_until_reply_is_written(self):
+        reader, waits = self._reader(written_after_waits=3)
+        self._spin()(reader, [], time.monotonic() + 10)
+        assert waits == [spin_wait.IDLE_WAIT_MS] * 3
+
+    def test_spin_returns_without_waiting_on_input_or_deadline(self):
+        reader, waits = self._reader(written_after_waits=1)
+        self._spin()(reader, ["input"], time.monotonic() + 10)
+        self._spin()(reader, [], time.monotonic() - 1)
+        assert waits == []
+
+    def test_remote_reader_keeps_vllm_spin(self):
+        calls = []
+        reader, waits = self._reader(written_after_waits=1)
+        reader._is_remote_reader = True
+        self._spin(orig=lambda *args: calls.append(args))(reader, [], 1.0)
+        assert calls == [(reader, [], 1.0)]
+        assert waits == []
+
+    def test_patch_installs_only_over_a_wrapped_wait(self, monkeypatch):
+        queue_cls, cond_cls = shm_broadcast.MessageQueue, shm_broadcast.SpinCondition
+        stock_spin = inspect.unwrap(queue_cls.spin_until_readable)
+        stock_wait = inspect.unwrap(cond_cls.wait)
+        monkeypatch.setattr(queue_cls, "spin_until_readable", stock_spin)
+        monkeypatch.setattr(cond_cls, "wait", stock_wait)
+
+        spin_wait.patch_spin_until_readable()
+        assert queue_cls.spin_until_readable is stock_spin
+
+        def wait(self, timeout_ms=None):
+            return stock_wait(self, timeout_ms)
+
+        wait.__dict__["__wrapped__"] = stock_wait
+        monkeypatch.setattr(cond_cls, "wait", wait)
+        spin_wait.patch_spin_until_readable()
+        patched = queue_cls.spin_until_readable
+        assert getattr(patched, spin_wait._PATCH_FLAG, False)
+        assert inspect.unwrap(patched) is stock_spin
+        spin_wait.patch_spin_until_readable()
+        assert queue_cls.spin_until_readable is patched
 
 
 class TestNewreqBlkarr:
