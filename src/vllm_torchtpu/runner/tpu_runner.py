@@ -212,6 +212,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    step_buckets,
     thinking_budget_tracker,
     token_id_logprobs,
     vocab_shard_verify,
@@ -6654,6 +6655,7 @@ class TPUModelRunner(GPUModelRunner):
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
+            step_buckets.count(num_tokens_padded)
             intermediate_tensors = None
             if self._pp_forward_handoff is not None:
                 intermediate_tensors = self._pp_forward_handoff.start_forward(
