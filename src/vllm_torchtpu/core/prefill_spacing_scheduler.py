@@ -88,6 +88,7 @@ Select with ``--scheduler-cls``
 import json
 import time
 from itertools import chain, islice
+from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
@@ -99,6 +100,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_NORMAL,
     PrefixAwareScheduler,
+    SyncPrefixAwareScheduler,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -186,7 +188,9 @@ class StepMixSink:
                 f.write("\n".join(self.lines) + "\n")
         except OSError as e:  # logging must never stop the engine
             self.failed = True
-            logger.warning("VLLM_TPU_STEP_MIX_FILE %s: %s (file sink off)", self.path, e)
+            logger.warning(
+                "VLLM_TPU_STEP_MIX_FILE %s: %s (file sink off)", self.path, e
+            )
         self.lines.clear()
 
 
@@ -247,13 +251,21 @@ def step_mix(
         mix.items.append(f"{ctx}:{new}:{repeat}")
         mix.rows.append((ctx, new, repeat))
     return mix
+
+
 # Prefill tokens per step a deferred step may still carry (priced TPOT hold),
 # each timed by its own moving average.
 _FIT_BINS = (512, 1024, 2048, 4096)
 
 
-class PrefillSpacingScheduler(PrefixAwareScheduler):
-    """Shortest remaining prefill first; decode-only steps after long chunks."""
+if TYPE_CHECKING:
+    _PrefillSpacingBase = SyncPrefixAwareScheduler
+else:
+    _PrefillSpacingBase = object
+
+
+class _PrefillSpacingMixin(_PrefillSpacingBase):
+    """Shared SRPT and prefill-spacing policy for sync and async schedulers."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -536,9 +548,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         waiting = (
             r for r in queue or () if not self._is_blocked_waiting_status(r.status)
         )
-        chunks = (
-            r for r in self.running if include_chunks and r.is_prefill_chunk
-        )
+        chunks = (r for r in self.running if include_chunks and r.is_prefill_chunk)
         return min(
             (
                 r.arrival_time
@@ -795,3 +805,50 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
     @staticmethod
     def _remaining(request: Request) -> int:
         return request.num_tokens - request.num_computed_tokens
+
+
+class PrefillSpacingScheduler(_PrefillSpacingMixin, PrefixAwareScheduler):
+    """Shortest remaining prefill first; decode-only steps after long chunks."""
+
+
+class SyncPrefillSpacingScheduler(_PrefillSpacingMixin, SyncPrefixAwareScheduler):
+    """Synchronous counterpart of PrefillSpacingScheduler for ``--no-async-scheduling``.
+
+    Select with ``--scheduler-cls
+    vllm_torchtpu.core.prefill_spacing_scheduler.SyncPrefillSpacingScheduler``.
+    Because synchronous steps execute sequentially (``schedule() -> execute ->
+    update_from_output()``), step durations are measured from ``schedule()``
+    return to ``update_from_output()`` so spacing, TPOT-target, and priced-hold
+    policies remain active without async step overlap.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._sync_step_start_t: dict[int, float] = {}
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        output = super().schedule(throttle_prefills)
+        if id(output) in self._pending_kinds:
+            if len(self._sync_step_start_t) >= _MAX_PENDING_STEPS:
+                self._sync_step_start_t.clear()
+            self._sync_step_start_t[id(output)] = time.monotonic()
+        return output
+
+    def update_from_output(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
+        now = time.monotonic()
+        out_id = id(scheduler_output)
+        kind = self._pending_kinds.pop(out_id, None)
+        fit_bin = self._pending_bins.pop(out_id, None)
+        start_t = self._sync_step_start_t.pop(out_id, None)
+        if kind is not None and start_t is not None:
+            dt = now - start_t
+            self._time_step(self._step_s, kind, dt)
+            if fit_bin is not None:
+                self._time_step(self._bin_s, fit_bin, dt)
+        return SyncPrefixAwareScheduler.update_from_output(
+            self, scheduler_output, model_runner_output
+        )

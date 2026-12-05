@@ -51,7 +51,7 @@ Enable with:
 
 import time
 from itertools import chain, islice
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -62,6 +62,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
@@ -92,8 +93,14 @@ _EXTERNAL_PROBE_REFRESH_STEPS = 8
 _HOLD_EXPIRED = float("-inf")
 
 
-class PrefixAwareScheduler(AsyncScheduler):
-    """Admit ready requests prioritizing fewest uncached prompt tokens."""
+if TYPE_CHECKING:
+    _PrefixAwareBase = Scheduler
+else:
+    _PrefixAwareBase = object
+
+
+class _PrefixAwareMixin(_PrefixAwareBase):
+    """Shared prefix-aware admission policy for sync and async vLLM schedulers."""
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
@@ -451,6 +458,18 @@ class PrefixAwareScheduler(AsyncScheduler):
                 len(queue),
                 self._paw_aged,
             )
+
+
+class PrefixAwareScheduler(_PrefixAwareMixin, AsyncScheduler):
+    """Admit ready requests prioritizing fewest uncached prompt tokens."""
+
+
+class SyncPrefixAwareScheduler(_PrefixAwareMixin, Scheduler):
+    """Synchronous counterpart of PrefixAwareScheduler for ``--no-async-scheduling``.
+
+    Select with ``--scheduler-cls
+    vllm_torchtpu.core.prefix_aware_scheduler.SyncPrefixAwareScheduler``.
+    """
 
 
 def _max_wait_from_config(vllm_config: Any) -> float:
