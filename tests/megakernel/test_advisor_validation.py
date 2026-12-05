@@ -385,7 +385,24 @@ def test_all_scopes_satisfy_band_ordering_and_empirical_bracket(
     report = advisor.advise(profile, workload, "tpu7x")
     assert report.ranking_metric == "step_bound_us"
     assert tuple(scope_est.scope for scope_est in report.scopes) == ALL_SCOPES
-    assert all(scope_est.feasible for scope_est in report.scopes)
+    # Presets without host-table or CED fusion breaks fit all 4 scopes;
+    # deepseek-v4.1-flash crosses Engram breaks with layer_groups=(40,).
+    infeasible_scopes_by_preset: dict[str, dict[advisor.FusionScope, str]] = {
+        "deepseek-v4.1-flash": {
+            "layer_group": "Layer groups cross active host-table or CED fusion break",
+            "whole_step": "Fusion break at host-table or CED boundary",
+        },
+    }
+    expected_infeasible = infeasible_scopes_by_preset.get(model_slug, {})
+    assert {
+        scope_est.scope for scope_est in report.scopes if not scope_est.feasible
+    } == set(expected_infeasible)
+    for scope_est in report.scopes:
+        if scope_est.scope in expected_infeasible:
+            assert scope_est.reason == expected_infeasible[scope_est.scope]
+            assert "fusion_break" in scope_est.blockers
+        else:
+            assert scope_est.feasible is True
     for scope_est in report.scopes:
         assert (
             scope_est.step_floor_strict_us
