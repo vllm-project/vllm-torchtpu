@@ -296,3 +296,27 @@ def test_pairs_few_query_heads(prefill_config, heads):
     out, lse = attend(x["q"][:, :heads], *args)
     np.testing.assert_array_equal(np.asarray(out), np.asarray(full_out)[:heads])
     np.testing.assert_array_equal(np.asarray(lse), np.asarray(full_lse)[:heads])
+
+
+@pytest.mark.parametrize(
+    "width,key_bound", [(4096, 1 << 12), (16384, 1 << 17), (4096, 1 << 20)]
+)
+def test_page_starts_one_word_or_two_operands(width, key_bound):
+    """The page starts sorted as one word (index and key fit 31 bits, as served:
+    14 + 17) or as a two-operand sort (they do not) give the same pages in the
+    same order."""
+    rng = np.random.default_rng(7)
+    key = np.sort(rng.integers(0, key_bound, size=(2, width)), axis=1).astype(np.int32)
+    key[:, -101] = key_bound - 1  # the largest key, on the last page
+    new = np.concatenate([np.ones((2, 1), bool), key[:, 1:] != key[:, :-1]], axis=1)
+    new[:, -100:] = False  # pairs past the last page
+    index = jnp.arange(width, dtype=jnp.int32)[None]
+    starts, page_keys = msa_prefill_pairs._page_starts(
+        jnp.asarray(new), index, jnp.asarray(key), key_bound
+    )
+    for row in range(2):
+        first = np.flatnonzero(new[row])
+        np.testing.assert_array_equal(np.asarray(starts[row, : first.size]), first)
+        np.testing.assert_array_equal(
+            np.asarray(page_keys[row, : first.size]), key[row, first]
+        )
