@@ -34,12 +34,18 @@ MoE selector for this model: the hook refuses any `--moe-backend` other than
 Each entry is added by the first change that needs it:
 
 - `config.py`: the serving policy and its config checks.
-- `kernels/` and `ops/`: DeepSeek-V4.1 kernels and custom-op bridges. The
-  compile cache key covers every `kernels/` and `ops/` directory under
-  `vllm_torchtpu/models/`.
+- `kernels/`: DeepSeek-V4.1 JAX and Pallas kernels (attention preprocessing,
+  CSA2 attention, cache writers, hyper-connection mixing, DSpark sampling).
+- `adapter/`: the PyTorch-to-JAX op bridges of the hyper-connection mixing.
+- `ops/`: stateless PyTorch helpers (RoPE, FP8 activation quantization,
+  RMSNorm).
+- `upstream_bindings.py`: binds TPU implementations into reused vLLM code.
 - `experimental/`: kernels and features still being measured, selected by a
   model plan; they move to the top level once their end-to-end results are
   validated.
+
+The compile cache key covers every `kernels/`, `ops/` and `adapter/` directory
+under `vllm_torchtpu/models/`.
 
 ## Production Configs
 
