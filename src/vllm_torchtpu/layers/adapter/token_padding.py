@@ -17,8 +17,17 @@ from dataclasses import dataclass
 import torch
 
 _padding_state: "TokenPaddingState | None" = None
+# Rows past the largest bucket (see `TokenPaddingState.create`). One row would
+# keep `[:num_tokens]` inside the buffer; a whole 128-row block (one TPU lane
+# tile) keeps the buffer length a multiple of 128 whenever the largest bucket
+# is, since `pallas::moe_tp_decode` takes the whole buffer as an operand.
+_SPARE_ROWS = 128
 
 
+# TODO(DRZDONG): move this state onto vLLM's `ForwardContext.is_padding` (the
+# runner slices that buffer before the forward and the compile marks dim 0
+# dynamic), which also drops the spare rows; done when the MoE layers read the
+# mask from the forward context.
 @dataclass
 class TokenPaddingState:
     """Track token padding."""
@@ -32,6 +41,13 @@ class TokenPaddingState:
     # step and TP rank r owns rows [r * n, (r + 1) * n) of it.
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
+    # The largest step, in rows. `create` adds spare rows past it; a state
+    # built with the constructor has none (0: the whole mask).
+    max_local_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.max_local_tokens:
+            self.max_local_tokens = self.local_padding_mask.shape[0]
 
     @classmethod
     def create(
@@ -43,8 +59,13 @@ class TokenPaddingState:
         sequence_parallel_rank: int | None = None,
         sequence_parallel_size: int = 1,
     ) -> "TokenPaddingState":
+        # `_SPARE_ROWS` past the largest bucket: get_local_padding_mask()
+        # then never slices the whole buffer, so Dynamo guards the token count
+        # from above only. Slicing the full buffer at the largest bucket made
+        # it guard num_tokens >= max and specialize the dynamic dim when that
+        # bucket is also the profile-run size (--max-num-batched-tokens 4096).
         local_padding_mask = torch.zeros(
-            max_local_tokens, dtype=torch.bool, device=device
+            max_local_tokens + _SPARE_ROWS, dtype=torch.bool, device=device
         )
         local_valid_tokens = (
             torch.zeros(1, dtype=torch.int32, device=device)
@@ -63,10 +84,18 @@ class TokenPaddingState:
             local_valid_tokens=local_valid_tokens,
             sequence_parallel_rank=rank,
             sequence_parallel_size=sequence_parallel_size,
+            max_local_tokens=max_local_tokens,
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask (and valid count if enabled)."""
+        if local_padded_tokens > self.max_local_tokens:
+            # The runner sizes the state for its largest step (drafter
+            # included): a longer one would spill into the spare rows.
+            raise ValueError(
+                f"Token padding step of {local_padded_tokens} rows exceeds the "
+                f"largest step ({self.max_local_tokens})."
+            )
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
@@ -120,7 +149,8 @@ def _local_padding_mask(
             "sequence_parallel_rank."
         )
     tp_size = state.sequence_parallel_size
-    mask_len = state.local_padding_mask.shape[0]
+    # The spare rows past the largest bucket are not step rows.
+    mask_len = state.max_local_tokens
     if mask_len < tp_size * num_tokens:
         raise ValueError(
             f"Sequence-parallel MoE padding mask length ({mask_len}) cannot "

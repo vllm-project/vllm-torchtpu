@@ -324,3 +324,65 @@ def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
             )
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_mask_has_spare_rows_that_are_never_padding():
+    # Spare rows past the largest bucket: slicing the mask at the largest
+    # bucket never takes the whole buffer.
+    max_tokens = 256
+    state = TokenPaddingState.create(max_tokens, device=torch.device("cpu"))
+    assert state.local_padding_mask.shape == (max_tokens + token_padding._SPARE_ROWS,)
+    state.update(max_tokens - 3, max_tokens)
+    assert not state.local_padding_mask[max_tokens:].any()
+    mask = state.get_local_padding_mask(max_tokens)
+    assert mask.shape == (max_tokens,) and mask.sum() == 3
+    # A view strictly inside the buffer, even at the largest bucket.
+    assert mask.numel() < state.local_padding_mask.numel()
+
+
+def test_largest_step_is_stored_on_the_state():
+    """`create` records the largest step; a constructor-built state (no
+    spare rows) takes its whole mask, so the sequence-parallel check is not
+    128 rows short, and a step longer than the largest one is refused
+    instead of spilling into the spare rows."""
+    state = TokenPaddingState.create(256, device=torch.device("cpu"))
+    assert state.max_local_tokens == 256
+    with pytest.raises(ValueError, match="exceeds the largest step"):
+        state.update(0, 257)
+
+    plain = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        sequence_parallel_rank=torch.tensor([1]),
+        sequence_parallel_size=2,
+    )
+    assert plain.max_local_tokens == 8
+    plain.update(6, 8)
+    assert token_padding._local_padding_mask(plain, 4, True).tolist() == [
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_compiled_mask_slice_keeps_one_graph_across_buckets():
+    # The profile run comes first at the largest bucket; smaller buckets must
+    # reuse the same dynamic graph under fullgraph compilation.
+    from torch._dynamo.testing import CompileCounter
+
+    max_tokens = 256
+    state = TokenPaddingState.create(max_tokens, device=torch.device("cpu"))
+
+    def zero_padding(x):
+        mask = state.get_local_padding_mask(x.shape[0])
+        return x.masked_fill(mask[:, None], 0.0)
+
+    counter = CompileCounter()
+    compiled = torch.compile(zero_padding, backend=counter, fullgraph=True)
+    for n in (max_tokens, 128, 64, 192):
+        x = torch.ones(n, 4)
+        torch._dynamo.mark_dynamic(x, 0)
+        state.update(n - 3, n)
+        out = compiled(x)
+        assert out[n - 3 :].sum() == 0 and out[: n - 3].sum() == (n - 3) * 4
+    assert counter.frame_count == 1
