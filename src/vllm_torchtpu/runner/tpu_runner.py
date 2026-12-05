@@ -86,7 +86,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.helper_cache import helper_compile
@@ -186,6 +186,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    spec_seed_rows,
     thinking_budget_tracker,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
@@ -340,10 +341,43 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
+def _update_read_offsets_impl(
+    read_offsets: torch.Tensor,
+    groups: list[torch.Tensor],
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    """Post-verify read-offset scatter for every mamba group in one program.
+    Each of `groups` is a [width] slot tensor; `next_tokens` the rejection
+    sampler output ([>= num_reqs, K+1], INVALID_TOKEN_ID-padded); `num_reqs`
+    a 0-d tensor, so it enters as a value, not a shape. Rows past it take
+    offset 0 (their slots are the null block). Counts, offsets and the slot
+    indices stay int32: int64 compiles to paired 32-bit ops on the TPU.
+    Returns the offsets, one per batch position."""
+    width = groups[0].shape[0]
+    rows = next_tokens.shape[0]
+    if rows >= width:
+        next_tokens = next_tokens[:width]
+    else:
+        next_tokens = torch.nn.functional.pad(
+            next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
+        )
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
+    valid = (
+        torch.arange(width, dtype=torch.int32, device=read_offsets.device) < num_reqs
+    )
+    offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(read_offsets.dtype)
+    indices = torch.cat(groups, dim=0) if len(groups) > 1 else groups[0]
+    read_offsets.index_put_((indices,), offsets.repeat(len(groups)))
+    return offsets
+
+
 _tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 _reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
+_update_read_offsets_compiled = _tpu_compile(_update_read_offsets_impl)
 _rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
+_spec_seed_rows_compiled = _tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 
 
 def _reset_read_offsets(
@@ -358,6 +392,23 @@ def _reset_read_offsets(
         else _reset_read_offsets_impl
     )
     fn(read_offsets, keep_dev, stacked_groups, null)
+
+
+def _update_read_offsets(
+    read_offsets: torch.Tensor,
+    groups: list[torch.Tensor],
+    next_tokens: torch.Tensor,
+    num_reqs: torch.Tensor,
+) -> torch.Tensor:
+    """`_update_read_offsets_impl`, compiled on TPU buffers. The tpu backend
+    cannot trace CPU tensors, so the CPU unit tests run the same body eagerly.
+    """
+    fn = (
+        _update_read_offsets_compiled
+        if read_offsets.device.type == "tpu"
+        else _update_read_offsets_impl
+    )
+    return fn(read_offsets, groups, next_tokens, num_reqs)
 
 
 def _rollback_offsets_seed(read_offsets: torch.Tensor, dst_t: torch.Tensor) -> None:
@@ -1559,6 +1610,7 @@ class TPUModelRunner(GPUModelRunner):
         # see rows in that segment; see static_verify_q_len for why.
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
+        self._num_reqs_device: dict[int, torch.Tensor] = {}
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -2390,7 +2442,7 @@ class TPUModelRunner(GPUModelRunner):
         # checkpoint the request is about to resume from — which becomes
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
-        # the device-side gather in `_spec_seed_sources`.
+        # the device-side gather in `_spec_seed_sources` / `_spec_seed_copies`.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
 
@@ -2398,6 +2450,14 @@ class TPUModelRunner(GPUModelRunner):
         # the same buffers are seeded by one program.
         per_raw: dict[
             tuple[int, ...], tuple[list[torch.Tensor], list[int], list[int]]
+        ] = {}
+        # SharedFeatures.spec_seed_rows_compiled: speculative crossings of
+        # every group on the same buffers, as `spec_seed_rows.spec_row` rows: one
+        # upload and one program per buffer set. Off: each group's sources
+        # are selected eagerly (`_spec_seed_sources`) and concatenated.
+        fused_seed = spec_seed and model_features.current().spec_seed_rows_compiled
+        per_raw_spec: dict[
+            tuple[int, ...], tuple[list[torch.Tensor], list[list[int]]]
         ] = {}
         per_raw_dev: dict[
             tuple[int, ...],
@@ -2412,6 +2472,7 @@ class TPUModelRunner(GPUModelRunner):
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
             pairs: list[tuple[int, int]] = []
+            spec_rows: list[list[int]] = []
             state_srcs: list[int] = []
             new_owners: list[bool] = []
             ckpt_rows: list[list[int]] = []
@@ -2422,8 +2483,7 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 pairs.append((src, dst))
                 if spec_seed:
-                    state_srcs.append(src)
-                    new_owners.append(req_ids[row] not in self._mamba_offset_seeded)
+                    new_owner = req_ids[row] not in self._mamba_offset_seeded
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -2435,8 +2495,20 @@ class TPUModelRunner(GPUModelRunner):
                         col = prev + t
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
-                    ckpt_rows.append(row_ckpts)
+                    if fused_seed:
+                        spec_rows.append(
+                            spec_seed_rows.spec_row(src, new_owner, dst, row_ckpts)
+                        )
+                    else:
+                        state_srcs.append(src)
+                        new_owners.append(new_owner)
+                        ckpt_rows.append(row_ckpts)
             if not pairs:
+                continue
+            if fused_seed:
+                spec_dsts.extend(d for _, d in pairs)
+                key = tuple(id(raw) for raw in raws)
+                per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
                 continue
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
@@ -2462,6 +2534,13 @@ class TPUModelRunner(GPUModelRunner):
             entry = per_raw.setdefault(key, (raws, [], []))
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
+
+        # Select the sources before `_rollback_offsets_seed` zeroes the
+        # destinations' offsets, as the eager path does above: a destination
+        # block can be another crossing's state block.
+        for raws, rows in per_raw_spec.values():
+            src_t, dst_t = self._spec_seed_copies(rows, window)
+            self._pending_mamba_state_copies.append((raws, src_t, dst_t))
 
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
@@ -2571,6 +2650,25 @@ class TPUModelRunner(GPUModelRunner):
         new_owner_t = stage_h2d_upload(self, torch.tensor(new_owners, dtype=torch.bool))
         off = torch.where(new_owner_t, 0, off)
         return ckpt_t.gather(1, off.unsqueeze(1)).squeeze(1)
+
+    def _spec_seed_copies(
+        self, rows: list[list[int]], window: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Seed-copy (src, dst) for speculative crossings in one upload and one
+        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`)."""
+        offsets = self.mamba_slot_read_offsets
+        assert offsets is not None
+        split = self._pool_block_split
+        out_len = self._bucket_len(len(rows) * split)
+        packed = stage_h2d_upload(
+            self, spec_seed_rows.pack_rows(rows, out_len, split, window)
+        )
+        fn = (
+            _spec_seed_rows_compiled
+            if packed.device.type == "tpu"
+            else spec_seed_rows.spec_seed_rows_impl
+        )
+        return fn(offsets, packed, split, out_len)
 
     def _mamba_column_stride(self) -> int:
         """Logical (whole-sequence) tokens per mamba block-table column, the
@@ -4178,7 +4276,11 @@ class TPUModelRunner(GPUModelRunner):
             self._fenced_h2d_sources.clear()
 
     def _upload_unless_unchanged(
-        self, slot: str, host: torch.Tensor, non_blocking: bool = True
+        self,
+        slot: str,
+        host: torch.Tensor,
+        non_blocking: bool = True,
+        values: bytes | None = None,
     ) -> torch.Tensor:
         """`host.to(self.device)`, reusing `slot`'s previous upload when the
         values have not changed.
@@ -4190,8 +4292,13 @@ class TPUModelRunner(GPUModelRunner):
         non-blocking upload may still be reading it. Code that runs after the
         input-staging fence, such as `sample_tokens()`, passes
         `non_blocking=False`.
+
+        `values` replaces the key bytes `host.numpy().tobytes()`, for dtypes
+        numpy cannot view (bfloat16).
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        if values is None:
+            values = host.numpy().tobytes()
+        key = (host.dtype, tuple(host.shape), values)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
@@ -5353,6 +5460,18 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
             return None
+        # With SharedFeatures.fused_read_offset_update on, verify chunks take
+        # one compiled program; non-verify chunks (offsets all 0) keep the
+        # eager scatter below.
+        if model_features.current().fused_read_offset_update and (
+            next_tokens is not None
+        ):
+            return _update_read_offsets(
+                self.mamba_slot_read_offsets,
+                list(indices_per_group),
+                next_tokens,
+                self._num_reqs_tensor(num_reqs),
+            )
         offsets = torch.zeros(
             indices_per_group[0].shape[0],
             dtype=torch.int32,
@@ -5374,6 +5493,15 @@ class TPUModelRunner(GPUModelRunner):
             all_offsets = offsets.repeat(len(indices_per_group))
             self.mamba_slot_read_offsets.index_put_((all_indices,), all_offsets)
         return offsets
+
+    def _num_reqs_tensor(self, num_reqs: int) -> torch.Tensor:
+        """A cached 0-d int32 device tensor holding `num_reqs` (read-only), so
+        the per-step read-offset update does not upload a fresh scalar."""
+        t = self._num_reqs_device.get(num_reqs)
+        if t is None:
+            t = torch.tensor(num_reqs, dtype=torch.int32, device=self.device)
+            self._num_reqs_device[num_reqs] = t
+        return t
 
     def _mamba_state_index_groups(self) -> list[torch.Tensor] | None:
         """This chunk's mamba state slot/block ids, one tensor per group.
@@ -6190,7 +6318,20 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
-        if self.scheduler_config.async_scheduling:
+        # The previous step's sampled-token copy is enqueued by the previous
+        # `sample_tokens` (`AsyncTPUCopyState.from_device_chunks`), behind the
+        # previous forward, so waiting on it here holds the draft's host-side
+        # preparation and launch until that copy lands. With
+        # SharedFeatures.draft_before_prev_copy_wait (for models whose draft
+        # reads nothing the rollback feeds: it seeds on device, and host
+        # tokens are read for partial prefills only, i.e. from the prompt)
+        # wait after the launch instead. Either way the wait runs before the
+        # KV connector's save below.
+        defer_prev_wait = (
+            model_features.current().draft_before_prev_copy_wait
+            and self.scheduler_config.async_scheduling
+        )
+        if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -6260,6 +6401,9 @@ class TPUModelRunner(GPUModelRunner):
                     )
         if self._adaptive_verification is not None:
             self._record_draft_confidences()
+
+        if defer_prev_wait:
+            self._modify_prev_results()
 
         if self._is_dspark_pd_producer:
             assert isinstance(self.drafter, DFlashProposer)
@@ -8850,6 +8994,20 @@ class TPUModelRunner(GPUModelRunner):
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
                 n *= 4
+            window = self._mamba_ckpt_window
+            if (
+                window > 1
+                and self._mamba_copy_plan
+                and model_features.current().spec_seed_rows_compiled
+            ):
+                split = self._pool_block_split
+                spec_limit = self._bucket_len(num_groups * self.max_num_reqs * split)
+                out_len = 8
+                while out_len <= spec_limit:
+                    shape = spec_seed_rows.packed_shape(out_len, split, window)
+                    packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
+                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    out_len *= 4
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
@@ -9961,11 +10119,30 @@ class TPUModelRunner(GPUModelRunner):
         *,
         temp_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            logits.shape[0],
+            temp_dtype or logits.dtype,
+            logits.device,
+        )
+
+    def _padded_sampling_params(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-request (temperature, top_k, top_p), each [padded_num_reqs, 1].
+
+        Padding rows get temperature 1, top_k 0 (no cutoff) and top_p 1.
+        """
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
+        temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -9984,10 +10161,39 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        # torch_tpu gives each tensor an indexed device (tpu:0) while
+        # self.device has no index, so compare the device types.
+        if (
+            model_features.current().sampling_params_reuse
+            and device.type == self.device.type
+        ):
+            # Requests' sampling parameters rarely change between steps: reuse
+            # the previous uploads while the values match (temperatures keyed
+            # in float32, as numpy has no bfloat16). One slot set per chunk
+            # start, as sample_tokens() calls this once per chunk. This runs
+            # after the input-staging fence, hence blocking copies.
+            return (
+                self._upload_unless_unchanged(
+                    f"sampling_temps_{cur_start_idx}",
+                    temps_cpu.unsqueeze(1),
+                    non_blocking=False,
+                    values=temps_cpu.float().numpy().tobytes(),
+                ),
+                self._upload_unless_unchanged(
+                    f"sampling_top_k_{cur_start_idx}",
+                    top_k_cpu.unsqueeze(1),
+                    non_blocking=False,
+                ),
+                self._upload_unless_unchanged(
+                    f"sampling_top_p_{cur_start_idx}",
+                    top_p_cpu.unsqueeze(1),
+                    non_blocking=False,
+                ),
+            )
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            temps_cpu.unsqueeze(1).to(device, non_blocking=True),
+            top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
+            top_p_cpu.unsqueeze(1).to(device, non_blocking=True),
         )
 
     def _topk_candidate_blocks(self) -> int:

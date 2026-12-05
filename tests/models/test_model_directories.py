@@ -34,6 +34,7 @@ _FRAMEWORKS = ("torch", "torch_tpu", "jax", "jaxlib", "vllm", "numpy")
 # against stand-ins that record what it registers.
 _CHECK = """
 import importlib
+import os
 import sys
 import types
 for name in {frameworks!r}:
@@ -68,13 +69,45 @@ for mod_name, attrs in stubs.items():
     mod.__dict__.update(attrs)
     sys.modules[mod_name] = mod
 register()
-# An import inside register() still runs at plugin load, so register() must
-# not pull in the package's experimental code either.
+# shared_features() runs in every process for every served model: same
+# import rules as register(), and {{}} for a model the directory does not own.
+shared_features = package.__dict__.get("shared_features")
+if shared_features is not None:
+    assert callable(shared_features), "shared_features is not callable"
+    unrelated = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            architectures=["_UnrelatedForCausalLM"],
+            architecture="_UnrelatedForCausalLM",
+        )
+    )
+    # shared_features() reads only vllm_config, never the environment.
+    environ = os.environ
+
+    class _NoEnviron(dict):
+        def __getitem__(self, key):
+            raise AssertionError(f"shared_features() read os.environ[{{key!r}}]")
+
+        def get(self, key, default=None):
+            raise AssertionError(f"shared_features() read os.environ[{{key!r}}]")
+
+        def __contains__(self, key):
+            raise AssertionError(f"shared_features() read os.environ[{{key!r}}]")
+
+    os.environ = _NoEnviron()
+    try:
+        asked = shared_features(unrelated)
+    finally:
+        os.environ = environ
+    assert asked == {{}}, f"shared_features() asks {{asked!r}} for an unrelated model"
+# An import inside register() or shared_features() still runs in every
+# process, so neither may pull in the package's experimental code.
 experimental = f"{{package.__name__}}.experimental"
 loaded = [
     m for m in sys.modules if m == experimental or m.startswith(experimental + ".")
 ]
-assert not loaded, f"register() imported experimental code: {{loaded}}"
+assert not loaded, (
+    f"register() or shared_features() imported experimental code: {{loaded}}"
+)
 print(sorted(registered))
 """
 
@@ -245,7 +278,100 @@ def test_import_free_check_fails_when_register_imports_experimental(
 
     res = _check_import_free("_test_exp", str(tmp_path))
     assert res.returncode != 0, res.stdout
-    assert "register() imported experimental code" in res.stderr, res.stderr[-3000:]
+    assert "imported experimental code" in res.stderr, res.stderr[-3000:]
+
+
+_SHARED_FEATURES = (
+    "def register():\n    pass\ndef shared_features(vllm_config):\n    {body}\n"
+)
+
+
+def _shared_features_dir(tmp_path, name: str, body: str) -> None:
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "__init__.py").write_text(_SHARED_FEATURES.format(body=body))
+
+
+def test_import_free_check_passes_when_shared_features_skips_other_models(
+    tmp_path,
+) -> None:
+    _shared_features_dir(
+        tmp_path,
+        "_test_sf_ok",
+        "if 'XForCausalLM' not in vllm_config.model_config.architectures:\n"
+        "        return {}\n"
+        "    return {'some_feature': True}",
+    )
+
+    res = _check_import_free("_test_sf_ok", str(tmp_path))
+    assert res.returncode == 0, res.stderr[-3000:]
+
+
+def test_import_free_check_fails_when_shared_features_asks_for_other_models(
+    tmp_path,
+) -> None:
+    _shared_features_dir(tmp_path, "_test_sf_all", "return {'some_feature': True}")
+
+    res = _check_import_free("_test_sf_all", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "for an unrelated model" in res.stderr, res.stderr[-3000:]
+
+
+@pytest.mark.parametrize("framework", ("jax", "torch_tpu", "torch"))
+def test_import_free_check_fails_when_shared_features_imports_framework(
+    tmp_path, framework
+) -> None:
+    _shared_features_dir(
+        tmp_path, "_test_sf_fw", f"import {framework}\n    return {{}}"
+    )
+
+    res = _check_import_free("_test_sf_fw", str(tmp_path))
+    assert res.returncode != 0 and framework in res.stderr, res.stderr[-3000:]
+
+
+@pytest.mark.parametrize(
+    "read", ("os.environ['TPU_X']", "os.environ.get('TPU_X')", "os.getenv('TPU_X')")
+)
+def test_import_free_check_fails_when_shared_features_reads_the_environment(
+    tmp_path, read
+) -> None:
+    _shared_features_dir(
+        tmp_path, "_test_sf_env", f"import os\n    {read}\n    return {{}}"
+    )
+
+    res = _check_import_free("_test_sf_env", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "shared_features() read os.environ['TPU_X']" in res.stderr, res.stderr[
+        -3000:
+    ]
+
+
+def test_import_free_check_fails_when_shared_features_imports_experimental(
+    tmp_path,
+) -> None:
+    pkg = tmp_path / "_test_sf_exp"
+    (pkg / "experimental").mkdir(parents=True)
+    (pkg / "experimental" / "__init__.py").write_text("")
+    (pkg / "experimental" / "plan.py").write_text("X = 1\n")
+    (pkg / "__init__.py").write_text(
+        _SHARED_FEATURES.format(body="from .experimental import plan\n    return {}")
+    )
+
+    res = _check_import_free("_test_sf_exp", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "imported experimental code" in res.stderr, res.stderr[-3000:]
+
+
+def test_import_free_check_fails_when_shared_features_is_not_callable(
+    tmp_path,
+) -> None:
+    (tmp_path / "_test_sf_dict").mkdir()
+    (tmp_path / "_test_sf_dict" / "__init__.py").write_text(
+        "def register():\n    pass\nshared_features = {}\n"
+    )
+
+    res = _check_import_free("_test_sf_dict", str(tmp_path))
+    assert res.returncode != 0, res.stdout
+    assert "shared_features is not callable" in res.stderr, res.stderr[-3000:]
 
 
 def test_import_free_check_fails_without_register(tmp_path) -> None:
@@ -258,7 +384,8 @@ def test_import_free_check_fails_without_register(tmp_path) -> None:
 
 @pytest.mark.parametrize("name", MODEL_DIRECTORIES)
 def test_model_directory_defines_register_import_free(name: str) -> None:
-    # Every listed model directory: its __init__ and register() import no
-    # framework, and register() runs against vLLM's registries.
+    # Every listed model directory: its __init__, register() and optional
+    # shared_features() import no framework, register() runs against vLLM's
+    # registries, and shared_features() returns {} for an unrelated model.
     res = _check_import_free(name)
     assert res.returncode == 0, res.stderr[-3000:]
