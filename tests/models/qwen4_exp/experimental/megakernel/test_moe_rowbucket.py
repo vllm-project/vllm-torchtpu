@@ -333,6 +333,7 @@ def test_row_bucket_resolution():
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 @pytest.mark.parametrize("B", [32, 64, 96])
 def test_row_bucket_bitwise_vs_dense(B: int):
     """c32 decode sizes: experts hold 1..~15 rows (16-row block, a few 32-row chunks)."""
@@ -340,12 +341,14 @@ def test_row_bucket_bitwise_vs_dense(B: int):
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 def test_row_bucket_b16_is_dense():
     """b16: RB stays off (one 16-row block is the dense loop); outputs unchanged."""
     _check(16)
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 @pytest.mark.parametrize("B,direct0", [(64, False), (96, True), (48, False)])
 def test_row_bucket_hot_expert_bitwise(B: int, direct0: bool):
     """One expert routed by (almost) every row: the chunked path (2-3 chunks)."""

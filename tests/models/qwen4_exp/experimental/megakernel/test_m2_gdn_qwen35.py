@@ -169,8 +169,8 @@ def test_m2_gdn_block_invariants_and_layout():
     [
         (2, 1, 0),
         (4, 2, 0),
-        pytest.param(20, 1, 8, marks=pytest.mark.slow),
-        pytest.param(20, 2, 8, marks=pytest.mark.slow),
+        pytest.param(20, 1, 8, marks=(pytest.mark.slow, pytest.mark.nightly)),
+        pytest.param(20, 2, 8, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_m2_gdn_block_standalone_interpret(B: int, T: int, gdn_rows: int):
@@ -405,8 +405,8 @@ def test_m2_gdn_block_standalone_interpret(B: int, T: int, gdn_rows: int):
         (1, 2, 1, False, 0),
         (1, 4, 2, True, 0),
         (2, 2, 1, False, 0),
-        pytest.param(2, 4, 2, False, 0, marks=pytest.mark.slow),
-        pytest.param(2, 20, 1, False, 8, marks=pytest.mark.slow),
+        pytest.param(2, 4, 2, False, 0, marks=(pytest.mark.slow, pytest.mark.nightly)),
+        pytest.param(2, 20, 1, False, 8, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_m2_qwen35_hybrid_pack_and_step_vs_logical_reference(
@@ -498,6 +498,7 @@ def test_m2_qwen35_hybrid_pack_and_step_vs_logical_reference(
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 @pytest.mark.parametrize("T", [1, 2])
 def test_m2_qwen35_hybrid_r8_multi_rank_interpret(T: int):
     """Verify 4-layer hybrid (`3 GDN + 1 GQA`) at `R=8` with `split=True, hier=1`."""
@@ -604,8 +605,8 @@ def test_m2_tpu7x_aot_compile_full_ep_hybrid(B: int):
     [
         (2, 1, 0),
         (4, 2, 0),
-        pytest.param(20, 1, 8, marks=pytest.mark.slow),
-        pytest.param(20, 2, 8, marks=pytest.mark.slow),
+        pytest.param(20, 1, 8, marks=(pytest.mark.slow, pytest.mark.nightly)),
+        pytest.param(20, 2, 8, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_m2_bit_exact_vs_frozen_qwen35_hybrid(B: int, T: int, gdn_rows: int):

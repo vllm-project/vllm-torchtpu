@@ -13,12 +13,12 @@
 # limitations under the License.
 """The MTP draft tail past the largest bucket runs in bucket-row chunks and
 matches the L=1 segment call built at the full rows count.
-Run: JAX_PLATFORMS=cpu PYTHONPATH=src pytest --noconftest <this file>
+Run: JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
+  PYTHONPATH=src pytest --noconftest <this file>
 """
 
 from __future__ import annotations
 
-import os
 import sys
 import types
 
@@ -31,8 +31,6 @@ except ImportError:
     _vllm.envs = _envs
     sys.modules.setdefault("vllm", _vllm)
     sys.modules.setdefault("vllm.envs", _envs)
-
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402

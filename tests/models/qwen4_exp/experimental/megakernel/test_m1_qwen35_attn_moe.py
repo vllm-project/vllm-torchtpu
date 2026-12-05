@@ -26,6 +26,7 @@ import pytest
 from jax.experimental import topologies
 from jax.sharding import Mesh
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.megakernel.megakernel_helpers import (
     with_tile_fields,
 )
@@ -91,7 +92,7 @@ def test_m1_recorded_full_ep_build_invariants():
         (1, 2, 1, 1, False),
         (1, 4, 2, 1, True),
         (2, 2, 1, 1, False),
-        pytest.param(2, 4, 2, 1, False, marks=pytest.mark.slow),
+        pytest.param(2, 4, 2, 1, False, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_m1_qwen35_pack_and_step_vs_logical_reference(
@@ -159,6 +160,7 @@ def test_m1_qwen35_pack_and_step_vs_logical_reference(
 
 
 @pytest.mark.slow
+@pytest.mark.nightly
 def test_m1_qwen35_r8_multi_rank_interpret():
     """Verify 2-layer, 8-rank EP + `G=4` split GQA + `HIER=1` AR in `interpret=True`."""
     devs = jax.devices("cpu")
@@ -494,7 +496,7 @@ def test_m5_dense_acc_pair_takes_paired_path(m5_flag_base):
     )
 
 
-@pytest.mark.parametrize("R_test", [2, 4])
+@pytest.mark.parametrize("R_test", ci_cases([2, 4]))
 def test_m5_hier3_butterfly_all_reduce(R_test: int):
     """HIER=3 butterfly all-reduce at power-of-2 R != 8 vs the flat ring."""
     devs = jax.devices("cpu")

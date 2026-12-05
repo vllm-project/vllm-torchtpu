@@ -30,6 +30,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.qsa_attn.block import (
     MICRO,
     TILE,
@@ -148,7 +149,12 @@ def _kernel_rows(
 
 
 @pytest.mark.parametrize(
-    "off,fold,slots", [(0, False, 2), (1, False, 4), (1, True, 3), (0, False, 8)]
+    "off,fold,slots",
+    ci_cases(
+        [(0, False, 2), (1, False, 4), (1, True, 3), (0, False, 8)],
+        (0, False, 2),
+        (1, True, 3),
+    ),
 )
 def test_attend_row_matches_reference(off, fold, slots):
     pool, pages, kv_len, q, gate = _inputs(3 + off)

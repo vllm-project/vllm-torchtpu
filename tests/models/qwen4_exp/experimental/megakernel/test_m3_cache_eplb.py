@@ -19,8 +19,6 @@ import os
 from dataclasses import replace
 from typing import Any
 
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -28,6 +26,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from vllm_torchtpu.models.qwen4_exp.experimental import megakernel as mk
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen35_profile import (
@@ -267,7 +266,7 @@ def test_states_to_pool_roundtrip(att_every: int, use_2d_ckpt: bool):
 
 @pytest.mark.parametrize(
     "T,NS,att_every",
-    [(1, 1, 4), (1, 2, 4), (1, 3, 3), (1, 4, 4), (1, 5, 3), (2, 2, 4)],
+    ci_cases([(1, 1, 4), (1, 2, 4), (1, 3, 3), (1, 4, 4), (1, 5, 3), (2, 2, 4)]),
 )
 def test_gather_gdn_states_cpu_interpret(T: int, NS: int, att_every: int):
     """Verify `gather_gdn_states` across `NS=1..5` (`n_pairs>1`) and `from_ckpt`."""
@@ -347,7 +346,7 @@ def test_gather_gdn_states_cpu_interpret(T: int, NS: int, att_every: int):
                 c_bad.block_until_ready()
 
 
-@pytest.mark.parametrize("T,B", [(1, 2), (2, 4)])
+@pytest.mark.parametrize("T,B", ci_cases([(1, 2), (2, 4)], (2, 4)))
 def test_paged_gqa_make_step_cpu_interpret(T: int, B: int):
     """Verify `GQABlock` with `paged_kv=True`, `G=2`, `NATT=2`, and permuted pages."""
     mesh = _cpu_mesh(2)
@@ -662,7 +661,7 @@ def test_long_context_128k_page_table_plan_and_interpret():
     )
 
 
-@pytest.mark.parametrize("T,B", [(1, 2), (2, 4)])
+@pytest.mark.parametrize("T,B", ci_cases([(1, 2), (2, 4)]))
 def test_pallas_writer_pooled_step_cpu_interpret(T: int, B: int):
     """Verify `PallasWriter`, `make_flat_pooled_step`, and scattered states."""
     mesh = _cpu_mesh(2)
@@ -814,7 +813,9 @@ def test_pallas_writer_pooled_step_cpu_interpret(T: int, B: int):
         )
 
 
-@pytest.mark.parametrize("NS,att_every", [(1, 4), (2, 4), (3, 3), (4, 4), (5, 4)])
+@pytest.mark.parametrize(
+    "NS,att_every", ci_cases([(1, 4), (2, 4), (3, 3), (4, 4), (5, 4)])
+)
 def test_scatter_pool_states_multi_ns_and_from_ckpt(NS: int, att_every: int):
     """Verify `scatter_pool_states` across `NS=1..5`, `att_every`, and `from_ckpt`."""
     L = 4 if att_every == 4 else 6
@@ -1144,6 +1145,7 @@ def test_donate_pools_all_call_shapes_no_pool_copy():
     assert not bad_copy
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("T,B", [(1, 2), (2, 4)])
 def test_unstacked_expert_weights_equivalence(T: int, B: int):
     """Verify `stack_e=False` (per-layer tuples, 3D/5D, flat step) is bit-exact."""
@@ -1246,10 +1248,11 @@ def test_unstacked_expert_weights_equivalence(T: int, B: int):
             )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize(
     "T,B",
     # T=2 re-checks the T=1 EPLB path (EPLB is also pinned by the golden harness).
-    [(1, 2), pytest.param(2, 4, marks=pytest.mark.slow)],
+    [(1, 2), pytest.param(2, 4, marks=(pytest.mark.slow, pytest.mark.nightly))],
 )
 def test_eplb_ecopy_stack_e_and_split_hf_weights(T: int, B: int):
     """Verify `split_hf_weights` (R=1 vs R=2), `encode_ecopy`, EPLB, and TP MoE."""
@@ -1660,6 +1663,7 @@ def test_m3_bit_exact_vs_frozen_pool_io_and_eplb(T: int, B: int):
         )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("T,B", [(1, 20), (2, 20)])
 def test_gdn_gch_non_multiple_of_8_tail_and_padded_mr(T: int, B: int):
     """Verify GCH chunked recurrence when `B < MR` and tail chunk `TR % 8 != 0`."""
@@ -1721,8 +1725,8 @@ def test_gdn_gch_non_multiple_of_8_tail_and_padded_mr(T: int, B: int):
     )
 
 
-@pytest.mark.parametrize("natt", [1, 2, 3])
-@pytest.mark.parametrize("T,B", [(1, 3), (2, 4)])
+@pytest.mark.parametrize("natt", ci_cases([1, 2, 3]))
+@pytest.mark.parametrize("T,B", ci_cases([(1, 3), (2, 4)]))
 def test_scatter_pool_states_odd_and_even_natt(natt: int, T: int, B: int):
     """Verify `scatter_pool_states` with odd (`1, 3`) and even (`2`) `NATT`."""
     g = _tiny_geom(L=4 * natt, att_every=4)
@@ -1808,6 +1812,7 @@ def test_scatter_pool_states_odd_and_even_natt(natt: int, T: int, B: int):
     )
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("T,B", [(1, 2), (2, 4)])
 def test_gather_gdn_states_cold_start_negative_read_offsets(T: int, B: int):
     """Verify `read_offsets < 0` produces exact zero GDN states and no stale leak."""
@@ -2146,23 +2151,25 @@ WIDE_FUSED_REC_ULP_BOUND = 24
 
 @pytest.mark.parametrize(
     "T,B,seed",
-    [
-        (1, 2, 0),
-        (2, 4, 0),
-        (4, 8, 0),
-        # Extra seeds: the T > 1 bounds below are empirical.
-        (2, 4, 1),
-        (2, 4, 2),
-        (4, 8, 1),
-        # CPU-interpret artifact (see CPU_FUSED_T_GT_1_HIDDEN_ULP_BOUND; bitwise
-        # on TPU via test_fused_vs_split_t4_tpu_bitwise): seed 2 differs on
-        # hidden rows 2-3 by up to 6 bf16 ULP, seed 4 on rows 3-7 by up to 177
-        # ULP (12 ULP on AMD EPYC 7B12). Reported as bounded XFAIL with per-row
-        # ULP and the per-kind pool diff.
-        (4, 8, 2),
-        (4, 8, 4),
-        pytest.param(1, 56, 0, marks=pytest.mark.slow),
-    ],
+    ci_cases(
+        [
+            (1, 2, 0),
+            (2, 4, 0),
+            (4, 8, 0),
+            # Extra seeds: the T > 1 bounds below are empirical.
+            (2, 4, 1),
+            (2, 4, 2),
+            (4, 8, 1),
+            # CPU-interpret artifact (see CPU_FUSED_T_GT_1_HIDDEN_ULP_BOUND; bitwise
+            # on TPU via test_fused_vs_split_t4_tpu_bitwise): seed 2 differs on
+            # hidden rows 2-3 by up to 6 bf16 ULP, seed 4 on rows 3-7 by up to 177
+            # ULP (12 ULP on AMD EPYC 7B12). Reported as bounded XFAIL with per-row
+            # ULP and the per-kind pool diff.
+            (4, 8, 2),
+            (4, 8, 4),
+            pytest.param(1, 56, 0, marks=(pytest.mark.slow, pytest.mark.nightly)),
+        ]
+    ),
 )
 def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
     """Verify 1-launch `fused_pool_io=True` vs split `PallasWriter` (rec state in ULP)."""
@@ -2380,8 +2387,8 @@ def test_fused_pool_io_bit_exact_and_hlo(T: int, B: int, seed: int):
         # on rows 6-7 by 36 ULP. Any non-zero CPU diff within the bound is
         # reported as XFAIL.
         (8, 1),
-        (8, 0),
-        pytest.param(24, 0, marks=pytest.mark.slow),
+        pytest.param(8, 0, marks=pytest.mark.nightly),
+        pytest.param(24, 0, marks=(pytest.mark.slow, pytest.mark.nightly)),
     ],
 )
 def test_candidate30_fused_profile_vs_split(B: int, seed: int):
@@ -2471,6 +2478,7 @@ def test_candidate30_fused_profile_vs_split(B: int, seed: int):
     assert worst <= T - 1, (worst, T - 1)
 
 
+@pytest.mark.nightly
 def test_pool_gather_verify_wide_cpu_interpret():
     """Verify `pool_gather` (`GPR`), `KVE`, and `GQ` against split 3-stage reference."""
     R, B, T = 2, 24, 4
