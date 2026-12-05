@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
 from vllm.config import VllmConfig
@@ -33,6 +33,16 @@ from vllm_torchtpu.runner.mm_video_chunking import (
 from vllm_torchtpu.utils import align_to, synchronize_tensors
 
 logger = init_logger(__name__)
+
+
+@runtime_checkable
+class SupportsAudioEncoderWarmup(Protocol):
+    """Capability of a model whose audio encoder runs bucketed shapes, which
+    the runner's warmup compiles before serving."""
+
+    def precompile_audio_encoder(self, max_step_tokens: int) -> None:
+        """Run every audio shape reachable within ``max_step_tokens``."""
+        ...
 
 
 def _group_encoder_items(
@@ -603,7 +613,16 @@ def maybe_create_mm_encoder_manager(
         return None
     if not supports_encoder_cudagraph(vllm_model):
         return None
-    if vllm_model.get_encoder_cudagraph_config().capture_axes:
+    config = vllm_model.get_encoder_cudagraph_config()
+    if config.capture_axes:
         logger.info("Using eager encoding for a model with encoder capture axes.")
+        return None
+    # With every replayed modality disabled (--limit-mm-per-prompt 0 or
+    # --language-model-only), the model may not have built that encoder.
+    mm_config = vllm_config.model_config.get_multimodal_config()
+    if all(mm_config.get_limit_per_prompt(m) == 0 for m in config.modalities):
+        logger.info(
+            "No encoder replay: its modalities %s are disabled.", config.modalities
+        )
         return None
     return MMEncoderManager(vllm_config, device, vllm_model)
