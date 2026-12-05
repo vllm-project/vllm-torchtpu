@@ -31,6 +31,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
 from vllm_torchtpu.layers.adapter import moe_tp_decode
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
+from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
 
 
 class _QuantMethod:
@@ -127,7 +128,14 @@ def test_direct_forward_entry():
 
 
 @pytest.mark.parametrize(
-    ("fused_ep_kernel", "armed", "expected"),
+    ("kernel_flag", "op_attr"),
+    [
+        ("USE_MOE_FUSED_EP_KERNEL", FUSED_MOE_EP_OP_ATTR),
+        ("USE_ROUTING_MOE", ROUTING_MOE_OP_ATTR),
+    ],
+)
+@pytest.mark.parametrize(
+    ("flag_on", "armed", "expected"),
     [
         (False, False, False),
         (False, True, False),
@@ -135,7 +143,9 @@ def test_direct_forward_entry():
         (True, True, True),
     ],
 )
-def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, expected):
+def test_fused_output_is_reduced_under_torch_compile(
+    kernel_flag, op_attr, flag_on, armed, expected
+):
     """The MoE forward is traced by dynamo with fullgraph=True, as vLLM
     compiles it. Read through super(), the upstream answer compiles to a
     truthy value and skips the routed output's TP all-reduce; eager tests,
@@ -143,7 +153,7 @@ def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, exp
     """
     quant_method = SimpleNamespace(moe_kernel=None)
     if armed:
-        setattr(quant_method, FUSED_MOE_EP_OP_ATTR, "op")
+        setattr(quant_method, op_attr, "op")
     runner = VllmMoERunner.__new__(VllmMoERunner)
     torch.nn.Module.__init__(runner)
     runner.routed_experts = SimpleNamespace(quant_method=quant_method)
@@ -153,7 +163,7 @@ def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, exp
         return x if runner._fused_output_is_reduced else x * 2
 
     x = torch.ones(2)
-    with patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", fused_ep_kernel):
+    with patch.object(envs, kernel_flag, flag_on):
         torch._dynamo.reset()
         compiled = torch.compile(reduce_unless_reduced, backend="eager", fullgraph=True)
         torch.testing.assert_close(compiled(x), x if expected else x * 2)
@@ -166,6 +176,7 @@ def test_fused_output_is_reduced_under_torch_compile(fused_ep_kernel, armed, exp
         (FUSED_MOE_EP_OP_ATTR, False),
         (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
         (moe_tp_decode._OP_ATTR, False),
+        (ROUTING_MOE_OP_ATTR, False),
     ],
 )
 def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
