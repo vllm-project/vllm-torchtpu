@@ -225,6 +225,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
     VLLM_TPU_NEWREQ_BLKARR: bool = False
     VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
+    VLLM_TPU_LOG_STEP_BUCKETS: int = 0
     VLLM_TPU_PAM_INCR: bool = False
     VLLM_TPU_GC_WORKER: int = 0
     VLLM_TPU_GC_WORKER_LOG: bool = False
@@ -1448,6 +1449,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_NEWREQ_REFRESH_SKIP": env_bool(
         "VLLM_TPU_NEWREQ_REFRESH_SKIP", default=False
     ),
+    # Log each rank's cumulative model-step counts by padded token bucket
+    # every N steps (0 disables; runner/step_buckets.py).
+    "VLLM_TPU_LOG_STEP_BUCKETS": env_nonnegative_int("VLLM_TPU_LOG_STEP_BUCKETS", 0),
     # Row-incremental target-walk block-table packing into two dedicated host
     # buffers.
     "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
