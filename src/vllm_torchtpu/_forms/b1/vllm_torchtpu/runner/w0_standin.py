@@ -49,6 +49,7 @@ import dataclasses
 import functools
 import os
 import time
+import types
 from collections.abc import Sequence
 from typing import Any
 
@@ -332,15 +333,19 @@ def build_op(mesh, axis: str, *, tokens_per_req: int, ratio: int, token_topk: in
 
 def _no_guards() -> dict:
     """torch.compile options dropping every guard: each bucket has its own
-    compiled object, called only at that bucket's shapes."""
+    function (its own code object, so its own dynamo cache), called only at
+    that bucket's shapes."""
     fn = getattr(torch.compiler, "skip_all_guards_unsafe", None)
     return {"guard_filter_fn": fn or (lambda guards: [False for _ in guards])}
 
 
-def make_impl(op):
-    """The torch side of one stand-in step: the op, and the sink's rows
-    written in place. The pool goes to the op as a plain operand; a torch
-    view of it would be re-laid out whole before the op."""
+def make_impl(op, rows: int):
+    """The torch side of one bucket's stand-in step: the op, and the sink's
+    rows written in place. The pool goes to the op as a plain operand; a torch
+    view of it would be re-laid out whole before the op. Each bucket gets its
+    own code object: dynamo caches compiled graphs per code object, and with
+    the guards dropped one shared cache would serve the first bucket's graph
+    at every bucket."""
     from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 
     def impl(pool, positions, nreq, counter, bank_m, bank_s, rel, trips, weight, sink):
@@ -358,7 +363,10 @@ def make_impl(op):
         update_rows_(sink, sel)
         return mixed, streams, counter_out
 
-    return impl
+    code = impl.__code__.replace(co_name=f"w0_standin_{rows}")
+    return types.FunctionType(
+        code, impl.__globals__, code.co_name, impl.__defaults__, impl.__closure__
+    )
 
 
 @dataclasses.dataclass
@@ -487,7 +495,9 @@ class StandIn:
                 f"{self.token_topk // self.ratio} groups"
             )
         self.rel = torch.from_numpy(tmpl).to(device)
-        self.counter = torch.zeros(1, dtype=torch.int32, device=device)
+        # Uploads, not device ops: an eager op here would join a deferred
+        # program of the stock warm-up and change it.
+        self.counter = _upload_i32([0], device)
         buckets = [int(b) for b in runner.num_tokens_paddings]
         self.table = dial_table(self.e_ms, buckets, int(runner.max_num_tokens))
         logger.info(
@@ -513,7 +523,7 @@ class StandIn:
     def _nreq(self, n: int, device) -> torch.Tensor:
         t = self.nreq_t.get(n)
         if t is None:
-            t = torch.tensor([n], dtype=torch.int32, device=device)
+            t = _upload_i32([n], device)
             self.nreq_t[n] = t
         return t
 
@@ -640,9 +650,11 @@ class StandIn:
     def warmup(self, runner: Any) -> None:
         """After the spec-decode warmup: capture the bank from stock forwards
         of real-weight requests with distinct prompts, compile and calibrate
-        every bucket's program, then run warm-up batches with the stand-in on
-        (E at 64 requests, E at 33 requests through the bucket override, Lo at
-        16 requests)."""
+        every bucket's program, then run warm-up batches with the stand-in on:
+        E at every count from 33 to 64 requests (the stock warm-up visits every
+        count at its natural bucket; E steps take the full bucket, so the
+        programs keyed by the live count compile here and not in serving), and
+        Lo at 16 requests."""
         from vllm_torchtpu.runner import tpu_runner as tr
 
         kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
@@ -683,7 +695,7 @@ class StandIn:
             self.calibrate(runner)
             self.mode = "on"
             small = int(runner.num_tokens_paddings[0])
-            for r in (reqs, reqs // 2 + 1, 16):
+            for r in [*range(reqs // 2 + 1, reqs + 1), 16]:
                 runner._warmup_spec_batch(r, small, short=True, **kw)
         logger.info(
             "q38 W0_STANDIN warm-up steps %s",
@@ -695,8 +707,8 @@ class StandIn:
         TP rank's."""
         from vllm_torchtpu.utils import synchronize_tensors
 
-        self.trips_t[rows] = torch.tensor([int(n)], dtype=torch.int32, device=device)
-        pos = torch.zeros(rows, dtype=torch.int32, device=device)
+        self.trips_t[rows] = _upload_i32([n], device)
+        pos = _upload_i32([0] * rows, device)
         nreq = rows // (self.k + 1)
         for _ in range(2):
             out = self.run(rows, pos, nreq, device)
@@ -718,7 +730,7 @@ class StandIn:
         measured time is within CAL_TOL_MS of the dial."""
         device = runner.device
         for rows, target in self.table.items():
-            impl = make_impl(self.op)
+            impl = make_impl(self.op, rows)
             self.programs[rows] = torch.compile(
                 impl, backend="tpu", fullgraph=True, dynamic=False, options=_no_guards()
             )
@@ -734,7 +746,7 @@ class StandIn:
                         f"took {t1:.4f} ms against {t0:.4f} ms at none"
                     )
                 n = max(1, round(target / _NOMINAL_TRIP_MS))
-                self.trips_t[rows] = torch.tensor([n], dtype=torch.int32, device=device)
+                self.trips_t[rows] = _upload_i32([n], device)
                 self.dials[rows] = Dial(target, n, None, "not timed")
                 logger.info(
                     "q38 W0_STANDIN bucket %d: dial %.3f ms, trips %d, NOT TIMED: "
@@ -777,7 +789,7 @@ class StandIn:
                     f"{ENV}: bucket {rows}: measured {measured:.3f} ms at {n} "
                     f"trips, dial {target:.3f} ms; fit {fit}"
                 )
-            self.trips_t[rows] = torch.tensor([n], dtype=torch.int32, device=device)
+            self.trips_t[rows] = _upload_i32([n], device)
             self.dials[rows] = Dial(target, n, measured, fit)
             logger.info(
                 "q38 W0_STANDIN bucket %d: dial %.3f ms, measured %.3f ms at %d "
@@ -819,6 +831,11 @@ class StandIn:
             dict(sorted(kinds["stock"].items())),
             dials,
         )
+
+
+def _upload_i32(values, device) -> torch.Tensor:
+    """An int32 device tensor by upload (no device op)."""
+    return torch.from_numpy(np.asarray(values, dtype=np.int32)).to(device)
 
 
 def _bank(parts) -> torch.Tensor:
