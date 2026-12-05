@@ -105,6 +105,25 @@ The startup profile times decode-shaped verify steps at several request counts, 
 - Not supported with LoRA, pipeline parallelism, prefill context parallelism, or `--enforce-eager`.
 - vLLM's acceptance-rate metric counts unverified drafts as rejected; the mean acceptance length stays comparable.
 
+#### Host KV offload without the drafter's K/V (`skip_draft_kv`)
+
+With the Raiden host KV offload connector (`TPURaidenOffloadingConnector`), `"skip_draft_kv": true` in `kv_connector_extra_config` keeps the drafter's K/V arrays out of the host store. The host pool then holds more blocks for the same `cpu_bytes_to_use`, because each host block no longer carries the drafter's pages.
+
+```bash
+--kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {"cpu_bytes_to_use": 549755813888, "skip_draft_kv": true}
+}'
+```
+
+- The cost is draft acceptance on requests that load a prefix from host. A host load fills the newest blocks of the prefix, so the drafter's sliding window holds stale K/V until it moves past them. The target's output does not change.
+- Only the drafter's sliding-window layers are skipped: the K/V layers whose spec has `is_draft` set (the runner sets it on every drafter layer) and a `sliding_window`.
+- Requires `--speculative-config`, `--disable-hybrid-kv-cache-manager` (one KV cache group), and drafter arrays that share no storage with the target's. Otherwise the server raises at startup.
+- Engines with and without the option use different store namespaces, so they never share host blocks.
+- Off by default.
+
 ---
 
 ## 4. Draft-Model-Free Speculative Decoding (`ngram` & `suffix`)

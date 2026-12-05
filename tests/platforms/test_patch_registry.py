@@ -268,7 +268,9 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_hybrid_kv_load_failure_recovery",
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
+        "patch_block_pool_new_blocks",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_block_pool",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
