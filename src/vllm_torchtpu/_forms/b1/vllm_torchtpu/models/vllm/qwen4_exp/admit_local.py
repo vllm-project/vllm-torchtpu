@@ -167,9 +167,12 @@ def world_size(vllm_config) -> int:
 
 
 def plants() -> dict[str, tuple[int, ...]]:
-    """QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT parsed: name -> integers."""
+    """QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT parsed: name -> integers. Items are
+    separated by "," or "+" (the recipes' EXTRA_SERVER_ENV splits on ",")."""
     out = {}
-    for item in str(envs.QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT).split(","):
+    for item in (
+        str(envs.QWEN4_EXP_PD_LOCAL_ADMISSION_PLANT).replace("+", ",").split(",")
+    ):
         name, _, value = item.partition("=")
         if name.strip():
             out[name.strip()] = tuple(int(v) for v in value.split(":") if v.strip())
