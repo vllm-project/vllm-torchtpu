@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_KIMIK3_ADMISSION: bool = False
     TPU_RAIDEN_GLM_ADMISSION: bool = False
     TPU_RAIDEN_DSV4_ADMISSION: bool = False
+    TPU_RAIDEN_MINIMAX_ADMISSION: bool = False
     TPU_KV_RESHARD_TRANSPORT: str = "zmq"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
     TPU_RAIDEN_JOB_NAME: str = ""
@@ -839,6 +840,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # indexer, HCA, SWA and the compressor states. Every other model here has
     # exactly one.
     "TPU_RAIDEN_DSV4_ADMISSION": env_bool("TPU_RAIDEN_DSV4_ADMISSION"),
+    # MiniMax M3 explicit Stage-3 pool admission (MSA kv/idx/scale + DSpark).
+    "TPU_RAIDEN_MINIMAX_ADMISSION": env_bool("TPU_RAIDEN_MINIMAX_ADMISSION"),
     # Controller-driven PCP->DP pool resharding. The default preserves
     # the existing v1 connector protocol; selecting ``raiden`` enables
     # the fail-closed controller path.
@@ -3151,6 +3154,14 @@ def use_raiden_glm_admission() -> bool:
     """True when Raiden KV-cache manager and GLM Stage-3 admission are both enabled."""
     mod = sys.modules[__name__]
     return bool(mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_GLM_ADMISSION)
+
+
+def use_raiden_minimax_admission() -> bool:
+    """True when Raiden KV-cache manager and MiniMax M3 admission are both enabled."""
+    mod = sys.modules[__name__]
+    return bool(
+        mod.TPU_USE_RAIDEN_KV_CACHE_MANAGER and mod.TPU_RAIDEN_MINIMAX_ADMISSION
+    )
 
 
 def is_indexer_kv_cache_mode_explicit() -> bool:

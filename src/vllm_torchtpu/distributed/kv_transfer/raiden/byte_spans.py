@@ -22,7 +22,7 @@ corresponding head ranges of the full destination state.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from .tags import TAG_GDN_CONV, TAG_GDN_SSM
 
@@ -597,6 +597,91 @@ def lower_glm_dcp_row_spans(
     )
 
 
+def lower_symmetric_identity_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    dcp_size: int,
+    transfer_rank: int,
+    transfer_parallelism: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+) -> PoolSpanRegistration:
+    """Lower one symmetric TP/DCP rank's whole pages to the same consumer rank.
+
+    Producer and destination run the same TP, DCP, interleave, and page size,
+    so rank ``transfer_rank`` holds identical head/token ownership on both
+    sides and each scheduler page ships whole into request-global destination
+    byte space (``dst_space_version=1``), enabling per-tag ``dst_skip_bytes``
+    prefix clipping on the consumer.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    if page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("page_tokens and live_bytes_per_block must be positive")
+    if dcp_size <= 0:
+        raise ValueError(f"dcp_size must be positive, got {dcp_size}")
+    if transfer_parallelism <= 0 or not 0 <= transfer_rank < transfer_parallelism:
+        raise ValueError(
+            f"transfer_rank={transfer_rank} outside parallelism={transfer_parallelism}"
+        )
+    scheduler_block_tokens = page_tokens * dcp_size
+    num_pages = (num_tokens + scheduler_block_tokens - 1) // scheduler_block_tokens
+    if len(block_ids) != num_pages:
+        raise ValueError(
+            "block_ids must cover the complete request scheduler block set: "
+            f"got {len(block_ids)}, expected {num_pages} for {num_tokens} "
+            f"tokens at {page_tokens} per page and DCP {dcp_size}"
+        )
+    dst_unit_ordinal = transfer_rank if transfer_parallelism > 1 else None
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=page,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=page * live_bytes_per_block,
+            size_bytes=live_bytes_per_block,
+            dst_unit_ordinal=dst_unit_ordinal,
+        )
+        for page in range(num_pages)
+    )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=spans,
+        declared_bytes=num_pages * live_bytes_per_block,
+        dst_space_version=1,
+    )
+
+
+def tag_page_skip_bytes(
+    *,
+    tag_geometry: Mapping[str, tuple[int, int]],
+    transfer_tags: Sequence[str],
+    skip_tokens: int,
+    page_tokens: int,
+    dcp_size: int,
+) -> list[int]:
+    """Per-tag ``dst_skip_bytes`` for a decode-local whole-page prefix hit."""
+    if skip_tokens <= 0:
+        return [0] * len(transfer_tags)
+    if page_tokens <= 0 or dcp_size <= 0:
+        raise ValueError(
+            f"page_tokens={page_tokens} and dcp_size={dcp_size} must be positive"
+        )
+    logical_block_tokens = page_tokens * dcp_size
+    if skip_tokens % logical_block_tokens != 0:
+        raise ValueError(
+            "Prefix-aware whole-page load requires skip_tokens aligned to "
+            f"page_tokens * dcp_size ({logical_block_tokens}): got {skip_tokens}"
+        )
+    prefix_pages = skip_tokens // logical_block_tokens
+    return [prefix_pages * tag_geometry[tag][0] for tag in transfer_tags]
+
+
 def lower_glm_dcp_identity_spans(
     *,
     tag: str,
@@ -618,42 +703,20 @@ def lower_glm_dcp_identity_spans(
     is safe because the consumer reads no slot past its local token count and
     decode overwrites those slots as it appends.
     """
-    if not tag:
-        raise ValueError("pool tag must not be empty")
-    if num_tokens <= 0:
-        raise ValueError("num_tokens must be positive")
-    if page_tokens <= 0 or live_bytes_per_block <= 0:
-        raise ValueError("page_tokens and live_bytes_per_block must be positive")
     if dcp_size <= 1 or not 0 <= dcp_rank < dcp_size:
         raise ValueError(
             "dcp_rank must be in [0, dcp_size) with dcp_size > 1, got "
             f"dcp_rank={dcp_rank}, dcp_size={dcp_size}"
         )
-    scheduler_block_tokens = page_tokens * dcp_size
-    num_pages = (num_tokens + scheduler_block_tokens - 1) // scheduler_block_tokens
-    if len(block_ids) != num_pages:
-        raise ValueError(
-            "block_ids must cover the complete request scheduler block set: "
-            f"got {len(block_ids)}, expected {num_pages} for {num_tokens} "
-            f"tokens at {page_tokens} per page and DCP {dcp_size}"
-        )
-    spans = tuple(
-        PoolByteSpan(
-            src_block_ordinal=page,
-            src_offset_bytes=0,
-            dst_block_index=0,
-            dst_offset_bytes=page * live_bytes_per_block,
-            size_bytes=live_bytes_per_block,
-            dst_unit_ordinal=dcp_rank,
-        )
-        for page in range(num_pages)
-    )
-    return PoolSpanRegistration(
+    return lower_symmetric_identity_spans(
         tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=spans,
-        declared_bytes=num_pages * live_bytes_per_block,
-        dst_space_version=1,
+        num_tokens=num_tokens,
+        page_tokens=page_tokens,
+        dcp_size=dcp_size,
+        transfer_rank=dcp_rank,
+        transfer_parallelism=dcp_size,
+        live_bytes_per_block=live_bytes_per_block,
+        block_ids=block_ids,
     )
 
 

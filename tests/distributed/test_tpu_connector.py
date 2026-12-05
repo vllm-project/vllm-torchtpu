@@ -8407,3 +8407,242 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestMiniMaxConnectorIntegration:
+    def test_is_minimax_m3_and_raiden_extra_config_helpers(self, monkeypatch):
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _is_minimax_m3,
+            raiden_connector_extra_config,
+            supports_dspark_pd_producer_without_unified_pool,
+        )
+
+        mm3_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture="MiniMaxM3SparseForConditionalGeneration",
+            ),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="TPURaidenConnector",
+                kv_connector_extra_config={"packed_staging_rows": 512},
+            ),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        )
+        assert _is_minimax_m3(mm3_cfg)  # type: ignore[arg-type]
+        assert raiden_connector_extra_config(mm3_cfg) == {  # type: ignore[arg-type]
+            "packed_staging_rows": 512
+        }
+
+        multi_cfg = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="TPUMultiConnector",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "TPURaidenOffloadingConnector"},
+                        {
+                            "kv_connector": "TPURaidenConnector",
+                            "kv_connector_extra_config": {"packed_staging_rows": 256},
+                        },
+                    ]
+                },
+            )
+        )
+        assert raiden_connector_extra_config(multi_cfg) == {"packed_staging_rows": 256}  # type: ignore[arg-type]
+
+        other_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture="Qwen3ForCausalLM",
+            ),
+            kv_transfer_config=None,
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        )
+        assert not _is_minimax_m3(other_cfg)  # type: ignore[arg-type]
+        assert raiden_connector_extra_config(other_cfg) is None  # type: ignore[arg-type]
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "0")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "0")
+        assert not supports_dspark_pd_producer_without_unified_pool(mm3_cfg)  # type: ignore[arg-type]
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        assert not supports_dspark_pd_producer_without_unified_pool(other_cfg)  # type: ignore[arg-type]
+        assert supports_dspark_pd_producer_without_unified_pool(mm3_cfg)  # type: ignore[arg-type]
+
+    def test_consumer_submit_passes_per_tag_dst_skip_bytes(self, monkeypatch):
+        from tests.distributed.raiden_test_utils import minimax_m3_vllm_config
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            TAG_MM3_DRAFT,
+            TAG_MM3_IDX,
+            TAG_MM3_KV,
+            TAG_MM3_SCALE,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _Stage3LoadMeta,
+            _Stage3PendingSubmit,
+        )
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_world_size", lambda: 8)
+
+        worker = TPURaidenConnectorWorker(minimax_m3_vllm_config(is_producer=False))
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        worker._stage3_row_geometry = {
+            TAG_MM3_KV: (32768, 32768),
+            TAG_MM3_IDX: (8704, 8704),
+            TAG_MM3_SCALE: (4096, 4096),
+            TAG_MM3_DRAFT: (65536, 65536),
+        }
+        worker._stage3_state_group_count = 0
+        fake_facade = MagicMock()
+        fake_facade.start_transfer.return_value = True
+        worker._stage3_source_facades["10.0.0.1:47700"] = fake_facade
+        monkeypatch.setattr(
+            worker, "_stage3_source_work_units", lambda _meta: ["src0"] * 8
+        )
+        monkeypatch.setattr(worker, "_raiden_hbm_memory_type", lambda: "HBM")
+
+        req_meta = _Stage3LoadMeta(
+            uuid=999,
+            source_req_id="src-req-1",
+            local_block_ids=[20, 21],
+            num_tokens=2000,
+            src_controller_address="10.0.0.1:47700",
+            src_job_name="prefill",
+            src_engine_id="prefill-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+            skip_tokens=1024,  # 2 logical blocks at block_size=128 * dcp=4
+        )
+        pending = _Stage3PendingSubmit(
+            destination_req_id="dst-req-1",
+            source_req_id="src-req-1",
+            req_meta=req_meta,
+            uuid=999,
+            num_tokens=2000,
+            local_blocks=[20, 21],
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst0"] * 8,
+            defer_deadline=None,
+            first_attempt_s=0.0,
+        )
+        task = worker._stage_stage3_submit_task(pending, synchronous=True)
+        assert task is not None
+        assert task.call_kwargs["transfer_pool_tags"] == [
+            TAG_MM3_KV,
+            TAG_MM3_IDX,
+            TAG_MM3_SCALE,
+            TAG_MM3_DRAFT,
+        ]
+        assert task.call_kwargs["dst_skip_bytes"] == [
+            2 * 32768,
+            2 * 8704,
+            2 * 4096,
+            2 * 65536,
+        ]
+        assert task.call_kwargs["dst_block_counts"] == [2, 2, 2, 2]
+
+        captured: dict[str, object] = {}
+
+        def _fake_start(_facade, **kwargs):
+            captured.update(kwargs)
+            return True
+
+        monkeypatch.setattr(worker, "_start_stage3_transfer_with_d5_retry", _fake_start)
+        status, _, err, skip_tok, skip_b = worker._submit_stage3_load_as_leader(
+            req_meta=req_meta,
+            source_req_id="src-req-1",
+            destination_req_id="dst-req-1",
+            uuid=999,
+            num_tokens=2000,
+            local_blocks=[20, 21],
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst0"] * 8,
+        )
+        assert status == "accepted", err
+        assert skip_tok == 1024
+        assert skip_b == 2 * (32768 + 8704 + 4096 + 65536)
+        assert captured["dst_skip_bytes"] == [
+            2 * 32768,
+            2 * 8704,
+            2 * 4096,
+            2 * 65536,
+        ]
+
+    def test_scheduler_validates_matching_tp_dcp_interleave(self, monkeypatch):
+        from tests.distributed.raiden_test_utils import minimax_m3_vllm_config
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+
+        sched = TPURaidenConnectorScheduler(minimax_m3_vllm_config(is_producer=False))
+        req = SimpleNamespace(request_id="dst-1", num_prompt_tokens=1024)
+        base_params = {
+            "req_id": "src-1",
+            "uuid": 12345,
+            "num_tokens": 1023,
+            "src_controller_address": "10.0.0.1:47700",
+            "src_job_name": "prefill",
+            "src_engine_id": "prefill-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 8,
+            "dst_dcp_size": 4,
+            "dst_interleave_size": 128,
+        }
+        assert sched._validate_load_params(req, dict(base_params)) is None
+
+        err = sched._validate_load_params(
+            req, dict(base_params, req_id="src-2", dst_dcp_size=2)
+        )
+        assert (
+            err is not None
+            and "TP/DCP/interleave geometry" in err
+            and "dst_dcp_size=2" in err
+        )
+
+        err2 = sched._validate_load_params(
+            req, dict(base_params, req_id="src-3", dst_interleave_size=64)
+        )
+        assert (
+            err2 is not None
+            and "TP/DCP/interleave geometry" in err2
+            and "dst_interleave_size=64" in err2
+        )
+
+    def test_staging_blocks_per_pool_bounds_mm3_and_packed_tags(self, monkeypatch):
+        from tests.distributed.raiden_test_utils import (
+            minimax_m3_named_kv_caches,
+            minimax_m3_vllm_config,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            build_minimax_m3_pool_manifest,
+        )
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_world_size", lambda: 8)
+
+        worker = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(is_producer=True, max_model_len=262144)
+        )
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=64, num_layers=2, num_draft_layers=1
+        )
+        manifest = build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        group = SimpleNamespace(layer_names=list(caches.keys()))
+        # max_model_len=262144 / (block_size=128 * dcp=4) = 512 logical pages.
+        assert worker._raiden_staging_blocks_per_pool(manifest, [group]) == [512] * len(
+            manifest.pools
+        )

@@ -22,6 +22,7 @@ values and silently weaken the dead-storage check).
 """
 
 import types
+from typing import Any
 
 
 class FakeStorage:
@@ -320,3 +321,95 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         _dsv4_group([hca_state], hca_spec),
     ]
     return named, groups
+
+
+def minimax_m3_named_kv_caches(
+    *,
+    num_blocks: int = 8,
+    num_layers: int = 4,
+    num_draft_layers: int = 2,
+    int4: bool = True,
+    shared_scales: int = 2,
+    alias_shared_scales: bool = False,
+    dcp_kv_heads: int = 2,
+) -> dict[str, Any]:
+    """Deviceless MiniMax M3 heterogeneous KV cache map matching live shapes."""
+    import torch
+
+    caches: dict[str, torch.Tensor] = {}
+    scale_owners: dict[int, torch.Tensor] = {}
+    for layer_idx in range(num_layers):
+        prefix = f"model.layers.{layer_idx}.self_attn.attn"
+        if int4:
+            caches[prefix] = torch.zeros(
+                (num_blocks, 16, 4, 256 * dcp_kv_heads), dtype=torch.uint8
+            )
+            caches[f"{prefix}.index_cache"] = torch.zeros(
+                (num_blocks, 17, 4, 128), dtype=torch.uint8
+            )
+            owner = layer_idx - (layer_idx % shared_scales)
+            if owner == layer_idx:
+                scale = torch.zeros((num_blocks, 8, 128), dtype=torch.float32)
+                scale_owners[owner] = scale
+                caches[f"{prefix}.scale_cache"] = scale
+            elif alias_shared_scales:
+                caches[f"{prefix}.scale_cache"] = scale_owners[owner]
+        else:
+            caches[prefix] = torch.zeros(
+                (num_blocks, 32, 4, 256 * dcp_kv_heads), dtype=torch.float8_e4m3fn
+            )
+            caches[f"{prefix}.index_cache"] = torch.zeros(
+                (num_blocks, 32, 4, 128), dtype=torch.float8_e4m3fn
+            )
+    for d in range(num_draft_layers):
+        caches[f"model.layers.{num_layers + d}.self_attn.attn"] = torch.zeros(
+            (num_blocks, 128, 1, 4, 128), dtype=torch.float8_e4m3fn
+        )
+    return caches
+
+
+def minimax_m3_vllm_config(
+    *,
+    is_producer: bool,
+    dcp_size: int = 4,
+    tp_size: int = 8,
+    max_model_len: int = 65536,
+    block_size: int = 128,
+    packed_staging_rows: int = 0,
+):
+    """Minimal MiniMax M3 VllmConfig fixture for Raiden Stage-3 unit tests."""
+    from types import SimpleNamespace
+
+    extra_config: dict[str, Any] = {
+        "destination_decode_context_parallel_size": dcp_size,
+        "destination_cp_kv_cache_interleave_size": block_size,
+    }
+    if packed_staging_rows:
+        extra_config["packed_staging_rows"] = packed_staging_rows
+    return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            is_kv_producer=is_producer,
+            kv_port=14579,
+            kv_connector="TPURaidenConnector",
+            kv_connector_extra_config=extra_config,
+            engine_id="prefill-engine" if is_producer else "decode-engine",
+            kv_load_failure_policy="fail",
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=block_size,
+        ),
+        cache_config=SimpleNamespace(block_size=block_size, enable_prefix_caching=True),
+        model_config=SimpleNamespace(
+            architecture="MiniMaxM3SparseForConditionalGeneration",
+            max_model_len=max_model_len,
+            hf_config=None,
+        ),
+        additional_config=None,
+        speculative_config=None,
+    )

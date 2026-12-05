@@ -62,6 +62,9 @@ from vllm_torchtpu.gdn_pool_layout import (
 )
 
 from .tags import (
+    MM3_TAG_PREFIX as MM3_TAG_PREFIX,
+)
+from .tags import (
     TAG_DSA_IDX,
     TAG_DSV4_CSA_NOPE,
     TAG_DSV4_CSA_ROPE,
@@ -76,6 +79,10 @@ from .tags import (
     TAG_GDN_SSM,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
+    TAG_MM3_DRAFT,
+    TAG_MM3_IDX,
+    TAG_MM3_KV,
+    TAG_MM3_SCALE,
     class_tag,
     dsv4_group_tag,
     layer_tag,
@@ -1748,4 +1755,223 @@ def build_dsv4_pool_manifest(
     if len(block_counts) != 1:
         raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     manifest.geometry_by_tag()  # raises on per-tag geometry divergence
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# MiniMax M3 and generic 1-storage packed staging.
+# ---------------------------------------------------------------------------
+
+_MM3_TAG_ORDER = {
+    TAG_MM3_KV: 0,
+    TAG_MM3_IDX: 1,
+    TAG_MM3_SCALE: 2,
+    TAG_MM3_DRAFT: 3,
+}
+
+
+def _classify_minimax_m3_layer(layer_name: str, tensor: Any) -> str:
+    shape = tuple(int(dim) for dim in tensor.shape)
+    if layer_name.endswith(".index_cache"):
+        return TAG_MM3_IDX
+    if layer_name.endswith(".scale_cache"):
+        return TAG_MM3_SCALE
+    if len(shape) == 5:
+        return TAG_MM3_DRAFT
+    if len(shape) == 4:
+        return TAG_MM3_KV
+    raise ManifestError(
+        f"MiniMax M3 cache {layer_name!r} has unsupported shape {shape}"
+    )
+
+
+def _validate_minimax_m3_cache_shape(
+    tag: str, layer_name: str, shape: tuple[int, ...], itemsize: int
+) -> tuple[int, int]:
+    """Validate logical shape alignment and return ``(num_blocks, expected_stride)``."""
+    if not shape or shape[0] <= 0:
+        raise ManifestError(
+            f"MiniMax M3 cache {layer_name!r} ({tag}) has invalid shape {shape}"
+        )
+    num_blocks = shape[0]
+    if tag in (TAG_MM3_KV, TAG_MM3_IDX):
+        if len(shape) != 4:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} must be rank-4 "
+                f"[blocks, rows, packing, width]; got {shape}"
+            )
+        _, rows, packing, width = shape
+        if packing * itemsize != 4:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} packing {packing} does "
+                f"not fill one 32-bit word at itemsize {itemsize}"
+            )
+        if width % 128 != 0:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} width {width} is not "
+                "128-lane aligned"
+            )
+        stride = rows * packing * width * itemsize
+    elif tag == TAG_MM3_SCALE:
+        if len(shape) != 3 or itemsize != 4:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} must be rank-3 f32 "
+                f"[blocks, rows, width]; got shape={shape}, itemsize={itemsize}"
+            )
+        _, rows, width = shape
+        if width % 128 != 0 or rows <= 0:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} has invalid scale page "
+                f"shape {shape}"
+            )
+        stride = rows * width * itemsize
+    elif tag == TAG_MM3_DRAFT:
+        if len(shape) != 5:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} must be rank-5 "
+                f"[blocks, page_tokens, heads_packed, packing, head_dim]; got {shape}"
+            )
+        _, page_tokens, heads_packed, packing, width = shape
+        if page_tokens <= 0 or heads_packed <= 0:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} has non-positive dims {shape}"
+            )
+        if packing * itemsize != 4:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} packing {packing} does "
+                f"not fill one 32-bit word at itemsize {itemsize}"
+            )
+        if width % 128 != 0:
+            raise ManifestError(
+                f"MiniMax M3 {tag} cache {layer_name!r} head_dim {width} is not "
+                "128-lane aligned"
+            )
+        stride = math.prod(shape[1:]) * itemsize
+    else:
+        raise ManifestError(f"Unknown MiniMax M3 cache tag {tag!r}")
+    return num_blocks, stride
+
+
+def build_minimax_m3_pool_manifest(
+    *,
+    named_kv_caches: Mapping[str, Any],
+    raw_tensors: Sequence[Any],
+    block_size_tokens: int,
+) -> PoolManifest:
+    """Build a Stage-3 ``PoolManifest`` covering every MiniMax M3 KV array.
+
+    Pools are ordered deterministically by ``(tag_order, layer_index, name)``
+    so producer and consumer register identical tag sequences and intra-tag
+    layer ordering. Shared backing storages (such as shared 4-bit scale caches
+    aliased across layers) are deduplicated and registered once.
+    """
+    if block_size_tokens <= 0:
+        raise ManifestError("block_size_tokens must be positive")
+    if not named_kv_caches:
+        raise ManifestError("named_kv_caches is empty")
+
+    classified: list[tuple[int, int, str, str, Any]] = []
+    for layer_name, cache in named_kv_caches.items():
+        if isinstance(cache, (list, tuple)):
+            if len(cache) != 1:
+                raise ManifestError(
+                    f"MiniMax M3 cache {layer_name!r} expected a single tensor; "
+                    f"got a {len(cache)}-sequence"
+                )
+            tensor = cache[0]
+        else:
+            tensor = cache
+        tag = _classify_minimax_m3_layer(layer_name, tensor)
+        layer_idx = layer_index_from_name(layer_name)
+        classified.append(
+            (
+                _MM3_TAG_ORDER[tag],
+                -1 if layer_idx is None else layer_idx,
+                layer_name,
+                tag,
+                tensor,
+            )
+        )
+    classified.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    if not any(tag == TAG_MM3_KV for _, _, _, tag, _ in classified):
+        raise ManifestError("MiniMax M3 admission found no MSA kv_cache tensors")
+    if not any(tag == TAG_MM3_IDX for _, _, _, tag, _ in classified):
+        raise ManifestError("MiniMax M3 admission found no MSA index_cache tensors")
+
+    binding, _ = _binding_for(
+        [(layer_name, tensor) for _, _, layer_name, _, tensor in classified],
+        raw_tensors,
+    )
+    if binding != BINDING_PRIVATE_TYPED:
+        raise ManifestError(
+            "MiniMax M3 admission requires private typed cache tensors; got "
+            f"binding {binding!r}"
+        )
+
+    storages = _StorageTable()
+    pools: list[PoolEntry] = []
+    seen_storage: dict[int, tuple[str, int, str]] = {}
+    for _, _, layer_name, tag, tensor in classified:
+        shape = tuple(int(dim) for dim in tensor.shape)
+        itemsize = _element_size(tensor)
+        nbytes = _nbytes(tensor)
+        dtype_tag = _dtype_tag(tensor)
+        num_blocks, expected_stride = _validate_minimax_m3_cache_shape(
+            tag, layer_name, shape, itemsize
+        )
+        if nbytes % num_blocks != 0:
+            raise ManifestError(
+                f"MiniMax M3 cache {layer_name!r} nbytes {nbytes} is not "
+                f"divisible by num_blocks {num_blocks}"
+            )
+        block_stride = nbytes // num_blocks
+        if block_stride != expected_stride:
+            raise ManifestError(
+                f"MiniMax M3 cache {layer_name!r} block stride {block_stride} "
+                f"differs from shape stride {expected_stride} (shape={shape})"
+            )
+
+        storage_index = storages.index_for(tensor)
+        prior = seen_storage.get(storage_index)
+        if prior is not None:
+            prior_tag, prior_stride, prior_layer = prior
+            if prior_tag != tag or prior_stride != block_stride:
+                raise ManifestError(
+                    f"MiniMax M3 layers {prior_layer!r} ({prior_tag}, "
+                    f"{prior_stride}B) and {layer_name!r} ({tag}, "
+                    f"{block_stride}B) alias the same storage incompatibly"
+                )
+            continue
+        seen_storage[storage_index] = (tag, block_stride, layer_name)
+
+        pools.append(
+            PoolEntry(
+                tag=tag,
+                layer_name=layer_name,
+                storage_index=storage_index,
+                base_offset_bytes=0,
+                block_stride_bytes=block_stride,
+                num_blocks=num_blocks,
+                regions=(
+                    RegionSpec(
+                        name="page",
+                        offset_bytes=0,
+                        stride_bytes=block_stride,
+                        unit_bytes=block_stride,
+                        num_units=1,
+                        units_per_stride=1,
+                    ),
+                ),
+                dtype_tag=dtype_tag,
+            )
+        )
+
+    manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
+    block_counts = {pool.num_blocks for pool in manifest.pools}
+    if len(block_counts) != 1:
+        raise ManifestError(
+            f"MiniMax M3 pools disagree on num_blocks: {sorted(block_counts)}"
+        )
+    manifest.geometry_by_tag()
     return manifest
