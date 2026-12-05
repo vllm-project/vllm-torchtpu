@@ -66,6 +66,7 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off.
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -221,6 +222,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # No row split: these shapes are all in the rotated share.
         _synthetic_rows_split=lambda num_reqs: False,
+        _precompile_synthetic_verify_heads=lambda pairs: None,
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
