@@ -187,6 +187,7 @@ from vllm_torchtpu.runner import (
     routed_experts,
     spec_boundary_state,
     thinking_budget_tracker,
+    token_id_logprobs,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -5900,7 +5901,16 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU runner does not support full logprobs (`logprobs=-1`) "
                 "with the merged vLLM v1 sampler path yet."
             )
-        needs_logprobs = max_num_logprobs is not None
+        logprob_plan = (
+            token_id_logprobs.plan_step(
+                self.input_batch,
+                self.model_config.max_logprobs,
+                _get_padded_token_len,
+            )
+            if token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
+            else token_id_logprobs.StepPlan()
+        )
+        needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)
         # step_eligible keeps grammar and logprobs steps on the full logits.
         assert not state.top_tokens or (
             grammar_output is None
@@ -6039,12 +6049,22 @@ class TPUModelRunner(GPUModelRunner):
                             md.draft_lengths,
                             md.final_logits_indices,
                         )
+                        verify_row_starts = np.concatenate(
+                            ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                        )
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=self.gather_logprobs(logits, row_tokens),
-                                row_starts=np.concatenate(
-                                    ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                                tensors=token_id_logprobs.gather_chunk_logprobs(
+                                    self,
+                                    logits,
+                                    row_tokens,
+                                    cur_start_idx=cur_start_idx,
+                                    num_reqs=num_reqs,
+                                    plan=logprob_plan,
+                                    row_starts=verify_row_starts,
+                                    row_counts=md.draft_lengths_cpu + 1,
                                 ),
+                                row_starts=verify_row_starts,
                             )
                         )
                 else:
@@ -6086,7 +6106,14 @@ class TPUModelRunner(GPUModelRunner):
                     if needs_logprobs:
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=self.gather_logprobs(logprob_logits, selected),
+                                tensors=token_id_logprobs.gather_chunk_logprobs(
+                                    self,
+                                    logprob_logits,
+                                    selected,
+                                    cur_start_idx=cur_start_idx,
+                                    num_reqs=num_reqs,
+                                    plan=logprob_plan,
+                                ),
                                 row_starts=np.arange(num_reqs),
                             )
                         )
@@ -6134,8 +6161,13 @@ class TPUModelRunner(GPUModelRunner):
                 if needs_logprobs:
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=self.gather_logprobs(
-                                logprob_logits, selected_token_ids
+                            tensors=token_id_logprobs.gather_chunk_logprobs(
+                                self,
+                                logprob_logits,
+                                selected_token_ids,
+                                cur_start_idx=cur_start_idx,
+                                num_reqs=num_reqs,
+                                plan=logprob_plan,
                             ),
                             row_starts=np.arange(num_reqs),
                         )
@@ -6180,6 +6212,7 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     logprobs=logprobs_chunks,
+                    logprobs_max_cols=logprob_plan.max_cols,
                 )
         routed_experts_output = None
         if self._routed_experts is not None:
@@ -7798,15 +7831,24 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_gather_logprobs(self) -> None:
+        widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
         with self._precompile_timed("gather_logprobs"):
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "gather_logprobs"
             ):
-                out = self.gather_logprobs(
-                    self._dummy_logits(num_reqs),
-                    torch.zeros((num_reqs, 1), dtype=torch.int64).to(self.device),
+                dummy_logits = self._dummy_logits(num_reqs)
+                dummy_tokens = torch.zeros((num_reqs, 1), dtype=torch.int64).to(
+                    self.device
                 )
+                out = self.gather_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
+                token_id_logprobs.precompile_for_rows(
+                    self,
+                    dummy_logits,
+                    dummy_tokens,
+                    widths,
+                    sync_fn=synchronize_tensors,
+                )
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _stage_seq_lens_positions(
@@ -7978,11 +8020,13 @@ class TPUModelRunner(GPUModelRunner):
 
         A verify step with logprobs runs `spec_logprob_row_tokens` at every
         (padded_logits_length, padded_num_reqs) bucket the rejection sampler
-        sees, then `gather_logprobs` over padded_logits_length rows, which
-        `_precompile_gather_logprobs` (num_reqs buckets) does not cover.
+        sees, then `gather_logprobs` (and the `logprob_token_ids` variants) over
+        padded_logits_length rows, which `_precompile_gather_logprobs`
+        (num_reqs buckets) does not cover.
         """
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
+        widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
         max_logits_len = _get_padded_token_len(
             self.num_tokens_paddings,
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
@@ -8009,8 +8053,16 @@ class TPUModelRunner(GPUModelRunner):
                 if row_tokens is None:
                     continue
                 synchronize_tensors(row_tokens)
-                out = self.gather_logprobs(self._dummy_logits(num_tokens), row_tokens)
+                dummy_logits = self._dummy_logits(num_tokens)
+                out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
+                token_id_logprobs.precompile_for_rows(
+                    self,
+                    dummy_logits,
+                    row_tokens,
+                    widths,
+                    sync_fn=synchronize_tensors,
+                )
 
     def _precompile_substitute_placeholder_token(self) -> None:
         if not self.scheduler_config.async_scheduling:
@@ -10335,33 +10387,48 @@ class TPUModelRunner(GPUModelRunner):
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
         """
-        token_ids = sampled_tokens.to(torch.int64)
-        token_logits = logits.gather(-1, token_ids)
-        token_ranks = (logits >= token_logits).sum(dim=-1, dtype=torch.int32)
-        # Normalize in FP32: a BF16 logsumexp/subtraction can round the selected
-        # token's logprob to 0.0 and make the top-k probabilities sum to > 1.
-        # Only the [N, 1] normalizer is materialized in FP32; the upcast feeds
-        # straight into the reduction and the FP32 subtraction is done on the
-        # gathered [N, k] values rather than on a full-vocab log_softmax.
-        log_normalizers = torch.logsumexp(
-            logits.to(torch.float32), dim=-1, keepdim=True
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            max_logprobs=self.model_config.max_logprobs,
+            include_topk=True,
         )
-        token_logprobs = token_logits.to(torch.float32) - log_normalizers
 
-        max_logprobs = self.model_config.max_logprobs
-        if max_logprobs > 0:
-            topk_logits, topk_indices = torch.topk(logits, max_logprobs, dim=-1)
-            topk_logprobs = topk_logits.to(torch.float32) - log_normalizers
-            logprob_token_ids = torch.cat((token_ids, topk_indices), dim=1)
-            logprobs = torch.cat((token_logprobs, topk_logprobs), dim=1)
-        else:
-            logprob_token_ids = token_ids
-            logprobs = token_logprobs
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def gather_logprobs_for_token_ids(
+        self,
+        logits: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        target_token_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> LogprobsTensors:
+        """Gather `[sampled_token, target_token_ids]` logprobs (width `1 + width`)."""
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            include_topk=False,
+            target_token_ids=target_token_ids,
+            valid_mask=valid_mask,
+        )
 
-        return LogprobsTensors(
-            logprob_token_ids=logprob_token_ids.to(torch.int32),
-            logprobs=logprobs,
-            selected_token_ranks=token_ranks,
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def gather_logprobs_with_token_ids(
+        self,
+        logits: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        target_token_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        use_custom: torch.Tensor,
+    ) -> LogprobsTensors:
+        """Gather mixed top-k and `logprob_token_ids` logprobs (width `1 + width`)."""
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            max_logprobs=self.model_config.max_logprobs,
+            include_topk=True,
+            target_token_ids=target_token_ids,
+            valid_mask=valid_mask,
+            use_custom=use_custom,
         )
 
 
