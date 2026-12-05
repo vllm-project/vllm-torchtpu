@@ -76,8 +76,8 @@ def wholestep_spec(
     else:
         gdn_cls = Qwen38GDN
     gi = g.inner(R, L)  # L = 1: one QSA layer, no GDN
-    hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
-    hcl = dict(hc, fp8_weights=hc_fp8)  # the layers' sublayers (not the tail)
+    hc: dict[str, Any] = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
+    hcl: dict[str, Any] = dict(hc, fp8_weights=hc_fp8)  # layer sublayers (not tail)
     gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
@@ -109,11 +109,14 @@ def wholestep_spec(
         mixer = SwitchSlot(
             "mixer", branches=(gdn, attn), branch_counts=(g.att_every - 1, 1)
         )
+    from ... import hxsmall
+
     moe = make_hc_sublayer(
         Qwen38MoE(geometry=gi, moe_tp=False),
         ar_slot=1,
         emit_residual=True,
         fused_up=bool(hc_moe_fused and hc_fp8),
+        ar0st=hxsmall.on("VLLM_TPU_HXS_AR0ST"),
         **hcl,
     )
     slots: tuple = (mixer, moe)
