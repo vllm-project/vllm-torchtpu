@@ -141,6 +141,8 @@ PATCHES = (
     # off by default).
     Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
+    # L3-b prompt-tail chunk stop (inert unless VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT).
+    Patch("vllm_torchtpu.offload.prompt_tail:patch_prompt_tail_split", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
