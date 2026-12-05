@@ -1411,7 +1411,7 @@ def fused_moe_func(
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             tc_shared=shared is not None and _tc_shared_applies(
                 num_tokens, padded_hidden_size, topk, w1.shape[0],
-                hidden_states.dtype, shared[0].shape[1], use_ep=use_ep,
+                hidden_states.dtype, shared[0].shape[1], shared[1].dtype, use_ep=use_ep,
                 use_sparse_core=use_sparse_core,
                 onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             ),
