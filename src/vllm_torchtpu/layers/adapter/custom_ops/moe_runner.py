@@ -33,7 +33,6 @@ from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
-    RUNNER_STATIC_DISPATCH_ATTR,
     anchor_rank_buffer_for_trace,
     fused_moe_decode_runner_forward,
 )
@@ -60,8 +59,8 @@ _EXPECTED_MOE_RUNNER_FORWARD_PARAMS = (
 
 
 def check_upstream_forward_signature(forward_fn: Callable | None = None) -> None:
-    """Verify upstream MoERunner.forward still matches the signature static
-    dispatch relies on (called when arming static dispatch, not at import)."""
+    """Verify upstream MoERunner.forward still matches the signature armed
+    fused_moe_decode dispatch relies on (called at arm time, not at import)."""
     fn = MoERunner.forward if forward_fn is None else forward_fn
     params = tuple(inspect.signature(fn).parameters)
     if params != _EXPECTED_MOE_RUNNER_FORWARD_PARAMS:
@@ -160,16 +159,6 @@ class VllmMoERunner(MoERunner):
         # Not super()._fused_output_is_reduced: under torch.compile dynamo
         # reads that as truthy, and the routed output then skips its TP
         # all-reduce.
-        # A layer armed by fused_moe_decode reduces shared + routed itself,
-        # unless static bucket dispatch is active (where m <= max_tokens returns
-        # directly from fused_moe_decode_runner_forward and m > max_tokens falls
-        # through to super().forward() unreduced).
-        if (
-            getattr(self, RUNNER_ARMED_ATTR, False)
-            and not getattr(self, RUNNER_STATIC_DISPATCH_ATTR, False)
-            and not getattr(self.moe_config, "skip_final_all_reduce", False)
-        ):
-            return True
         # A layer armed by moe_tp_decode reduces shared + routed in its op.
         if moe_tp_decode_supported(self._quant_method) and not getattr(
             self.moe_config, "skip_final_all_reduce", False
@@ -203,7 +192,7 @@ class VllmMoERunner(MoERunner):
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        if not getattr(self, RUNNER_STATIC_DISPATCH_ATTR, False):
+        if not getattr(self, RUNNER_ARMED_ATTR, False):
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
         router_logits = args[1] if len(args) > 1 else kwargs["router_logits"]

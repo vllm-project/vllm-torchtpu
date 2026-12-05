@@ -22,33 +22,24 @@ layer runs ``fused_moe_decode`` under shard_map over the mesh for up to
 all-reduce in one Pallas call per rank.
 
 Arming happens once after the model is loaded (``arm_fused_moe_decode``), when
-the shared expert's linears have their final FP8 per-channel layout. On
-``VllmMoERunner`` with ``dp_size == 1`` and ``pcp_size == 1``, arming keeps
-``_shared_experts`` and ``routed_scaling_factor`` intact so
-``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
+the shared expert's linears have their final FP8 per-channel layout. Only
+``VllmMoERunner`` layers with ``dp_size == 1`` and ``pcp_size == 1`` are
+admitted. Arming keeps ``_shared_experts`` and ``routed_scaling_factor`` intact
+so ``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
 (``fused_moe_decode_runner_forward``) and ``m > max_tokens`` to unmodified stock
 ``MoERunner`` / ``fused_moe_gmm`` at trace time during backbone warmup,
 anchoring ``_RANK_BUFFER`` into the fallback graph so both traces match under
 ``compilation.shape_variants``. Modules compiled outside warmup (such as the
-MTP drafter) skip the trace-time branch and still run the op's in-op GMM
+MTP drafter) skip the trace-time branch and use the op's in-op ``_gmm_layer``
 fallback above the cap.
-
-On non-static layers (``dp_size > 1``, ``pcp_size > 1``, or plain
-``MoERunner``), arming instead clears ``_shared_experts`` (the op owns it),
-sets ``routed_scaling_factor`` to 1.0 (since the op scales the routed term
-only and the runner would otherwise scale the shared + routed sum), and
-``MoERunner._fused_output_is_reduced`` reports True (see ``VllmMoERunner`` in
-``layers/adapter/custom_ops/moe_runner.py``). Above the token cap the same
-exported program runs the regular GMM MoE (``fused_moe_func``), the shared
-expert and one all-reduce of their sum.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
 ``expert_gate``) or an ungated ``DeepseekV2MLP`` (GLM-5.2). A
 ``runner.routed_scaling_factor`` (GLM-5.2: 2.5) scales the ROUTED output only,
 before the shared output is added (``_maybe_apply_routed_scale_to_output``);
-the op applies it the same way, and on the static-dispatch path stock
-``MoERunner`` keeps and applies the runner's factor directly above the cap.
+the op applies it the same way, while stock ``MoERunner`` keeps and applies the
+runner's factor directly above the cap.
 
 Every rank must arm the same layers: the kernel's collectives start at entry,
 and a rank serving a layer with the GMM path leaves its peers waiting. Arming
@@ -84,21 +75,12 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
-# Distinct attributes by owner object: quant_method vs VllmMoERunner.
+# Retained on quant_method for downstream weight-sync discovery (e.g.
+# verl-hardware-plugin), which checks it to verify shared-expert weights remain
+# live on runner._shared_experts rather than copied buffers.
 _QM_STATIC_DISPATCH_ATTR = "_fused_moe_decode_qm_static_dispatch"
 RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
-RUNNER_STATIC_DISPATCH_ATTR = "_fused_moe_decode_runner_static_dispatch"
 RUNNER_MAX_TOKENS_ATTR = "_fused_moe_decode_runner_max_tokens"
-# The shared expert's tensors become non-persistent buffers of the routed layer,
-# so they stay module state Dynamo traces like any weight (a tensor reached
-# through a plain attribute makes traces of the same graph disagree on inputs).
-_SHARED_BUFFERS = (
-    "_fmd_w1s",
-    "_fmd_s1s",
-    "_fmd_w2s",
-    "_fmd_s2s",
-    "_fmd_wg",
-)
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
@@ -108,14 +90,6 @@ _OPS: dict[tuple, Any] = {}
 _RANK_BUFFER: Any = None
 _RANK_BUFFER_START = 0
 _RANK_BUFFER_INDEX: int | None = None
-
-
-def fused_moe_decode_supported(quant_method: Any) -> bool:
-    """True when the quant method's monolithic forward should call fused_moe_decode
-    (False under static dispatch, where calls reaching it are m > max_tokens)."""
-    return getattr(
-        quant_method, FUSED_MOE_DECODE_OP_ATTR, None
-    ) is not None and not getattr(quant_method, _QM_STATIC_DISPATCH_ATTR, False)
 
 
 def _gmm_layer(
@@ -137,9 +111,12 @@ def _gmm_layer(
     shared_gated,
     routed_scale,
 ):
-    """Above the cap: the layer as the runner computes it with the kernel off,
-    shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
-    rank, inside shard_map."""
+    """In-op fallback above `max_tokens` for modules compiled outside backbone
+    warmup (e.g. MTP drafters, where `shape_variants` does not branch on token
+    count): shared expert + routed GMM MoE (scaled by `routed_scale`),
+    all-reduced per rank inside `shard_map`. Target-model steps above the cap
+    take stock `MoERunner` at trace time instead; any minor numerical drift here
+    only affects speculative acceptance, not target logprobs."""
     routed = fused_moe_func(
         x,
         w1,
@@ -202,10 +179,17 @@ def _layer(
     shared_gated=True,
     routed_scale=1.0,
 ):
-    """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
-    Gated layers pass `shared_gate_weight` (13-operand op); ungated layers
-    (`shared_gated=False`) pass `None` from the 12-operand `_ungated_fn` op."""
+    """Per-rank body of the op: the kernel up to `max_tokens`, and the in-op
+    GMM fallback above `max_tokens` for modules compiled outside backbone
+    warmup (e.g. MTP drafters). Gated layers pass `shared_gate_weight`
+    (13-operand op); ungated layers (`shared_gated=False`) pass `None` from the
+    12-operand `_ungated_fn` op."""
     start = rank[0, 1] if expert_parallel else None
+    # Target-model steps above max_tokens dispatch to stock MoERunner at trace
+    # time (VllmMoERunner.forward). This in-op fallback only serves modules
+    # compiled outside shape_variants.warmup() (such as MTP drafters), where
+    # slight numerical drift affects speculative acceptance, not target
+    # logprobs.
     if x.shape[0] > max_tokens:
         return _gmm_layer(
             x,
@@ -486,21 +470,23 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     layer, else None."""
     from vllm.distributed import get_tensor_model_parallel_world_size
 
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
     from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
     from vllm_torchtpu.layers.adapter.quantization.fp8 import (
         VllmFp8MoEMethodTPU,
         moe_owns_collectives,
     )
 
+    if not isinstance(runner, VllmMoERunner):
+        return None
     cfg = runner.moe_config
     par = cfg.moe_parallel_config
     qm = runner._quant_method
     layer = runner.routed_experts
+    if par.dp_size != 1 or getattr(par, "pcp_size", 1) != 1:
+        return None
     expert_parallel = bool(par.use_ep)
-    if expert_parallel:
-        sharded_ok = par.ep_size == n_ranks and par.dp_size == 1
-    else:
-        sharded_ok = par.tp_size == n_ranks
+    sharded_ok = par.ep_size == n_ranks if expert_parallel else par.tp_size == n_ranks
     # TP attention over the whole mesh: every rank holds every token and one
     # shared-expert slice, and MoERunner runs no DP/PCP collective after the op.
     sharded_ok = sharded_ok and get_tensor_model_parallel_world_size() == n_ranks
@@ -511,18 +497,17 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
         return None
-    # apply_monolithic dispatches to an armed fused EP kernel first, so arming
-    # here would strip the runner's shared expert and routed scale for an op
-    # that never runs (and static dispatch would run decode ahead of fused EP).
+    # Stand down when a fused EP kernel serves this layer so static dispatch
+    # does not run decode ahead of apply_monolithic's fused EP path.
     if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):
         logger.info_once(
             "FUSED_MOE_DECODE_KERNEL: a fused EP MoE kernel serves this layer; "
             "the fused MoE decode kernel stands down on it."
         )
         return None
-    # With vLLM's collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
-    # TPU_MOE_FP8_ALL_GATHER), apply_monolithic returns the pipelined GMM before
-    # the decode branch: the same stand-down as above.
+    # Stand down when the MoE takes vLLM's collectives
+    # (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER), so those
+    # layers keep pipelined_fused_moe_gmm for every token count.
     if moe_owns_collectives():
         logger.info_once(
             "FUSED_MOE_DECODE_KERNEL: the MoE takes vLLM's collectives "
@@ -622,14 +607,6 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
-def _supports_static_dispatch(runner: Any, vllm_runner_cls: type) -> bool:
-    """Whether `runner` qualifies for trace-time static dispatch."""
-    par = runner.moe_config.moe_parallel_config
-    return (
-        isinstance(runner, vllm_runner_cls) and par.dp_size == 1 and par.pcp_size == 1
-    )
-
-
 def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
 
@@ -639,7 +616,6 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
-        VllmMoERunner,
         check_upstream_forward_signature,
     )
 
@@ -673,10 +649,9 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
-    if any(_supports_static_dispatch(r, VllmMoERunner) for r, *_ in plan):
+    if plan:
         check_upstream_forward_signature()
     armed = 0
-    static_armed = 0
     for runner, shared, expert_parallel, routed_scale in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
@@ -711,51 +686,28 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 routed_scale,
             ),
         )
-        can_static_dispatch = _supports_static_dispatch(runner, VllmMoERunner)
-        setattr(qm, _QM_STATIC_DISPATCH_ATTR, can_static_dispatch)
-        if can_static_dispatch:
-            # Keep runner._shared_experts and runner.routed_scaling_factor
-            # intact so VllmMoERunner.forward dispatches m <= max_tokens to the
-            # kernel and m > max_tokens to the unmodified stock MoERunner path.
-            object.__setattr__(runner, RUNNER_STATIC_DISPATCH_ATTR, True)
-            object.__setattr__(runner, RUNNER_MAX_TOKENS_ATTR, max_tokens)
-            static_armed += 1
-        else:
-            for name, tensor in zip(_SHARED_BUFFERS, shared):
-                layer.register_buffer(name, tensor, persistent=False)
-            runner._shared_experts = None
-            # The op scales the routed experts only; the runner would scale the
-            # op's shared + routed sum.
-            runner.routed_scaling_factor = 1.0
-        runner._forward_entry = runner._select_forward()
+        setattr(qm, _QM_STATIC_DISPATCH_ATTR, True)
+        # Keep runner._shared_experts and runner.routed_scaling_factor intact
+        # so VllmMoERunner.forward dispatches m <= max_tokens to the kernel and
+        # m > max_tokens to the unmodified stock MoERunner path.
+        object.__setattr__(runner, RUNNER_MAX_TOKENS_ATTR, max_tokens)
         object.__setattr__(runner, RUNNER_ARMED_ATTR, True)
         armed += 1
-    if static_armed == armed and armed:
-        above_cap = "stock MoERunner above"
-    elif static_armed:
-        above_cap = (
-            f"stock MoERunner above on {static_armed}, "
-            f"in-op GMM above on {armed - static_armed}"
-        )
-    else:
-        above_cap = "in-op GMM MoE above"
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
-        "(static dispatch %d/%d, ep_mesh_index %s, experts_start %s, %d ranks, "
-        "shared gate %s, routed_scale %s, up to %d tokens; %s)",
+        "(ep_mesh_index %s, experts_start %s, %d ranks, "
+        "shared gate %s, routed_scale %s, up to %d tokens; "
+        "stock MoERunner above)",
         armed,
         len(runners),
         what,
-        static_armed,
-        armed,
         _RANK_BUFFER_INDEX if armed else None,
         _RANK_BUFFER_START if armed else None,
         n_ranks,
         sorted({s[2] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
         max_tokens,
-        above_cap,
     )
     return armed
 
@@ -770,33 +722,6 @@ def _invoke_op(
     if shared_gate_weight is not None:
         return op(*base_args, shared_gate_weight, topk_weights, topk_ids, _RANK_BUFFER)
     return op(*base_args, topk_weights, topk_ids, _RANK_BUFFER)
-
-
-def fused_moe_decode(
-    quant_method: Any, layer: Any, x: torch.Tensor, topk_weights, topk_ids
-) -> torch.Tensor:
-    """Forward for an armed layer: the all-reduced (shared + routed) output.
-
-    One torch op for every token count; above the cap the exported program
-    runs the GMM MoE path (with its own all-reduce), so an armed layer always
-    returns the reduced sum.
-    """
-    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
-        getattr(layer, name) for name in _SHARED_BUFFERS
-    )
-    op = getattr(quant_method, FUSED_MOE_DECODE_OP_ATTR)
-    base_args = (
-        x,
-        layer.w13_weight,
-        layer.w2_weight,
-        layer.w13_weight_scale_inv,
-        layer.w2_weight_scale_inv,
-        shared_w1,
-        shared_w1_scale,
-        shared_w2,
-        shared_w2_scale,
-    )
-    return _invoke_op(op, base_args, shared_gate_weight, topk_weights, topk_ids)
 
 
 def _anchor_tensors_for_trace(
