@@ -35,6 +35,7 @@ N_MEMBERS = 8
 
 ENV = "VLLM_TPU_DECODE_TP_AR"
 MAX_ROWS_ENV = "VLLM_TPU_DECODE_TP_AR_MAX_ROWS"
+PAD16_ENV = "VLLM_TPU_DECODE_TP_AR_PAD16"
 MODES = {"h8": "bf16", "h8x": "f32"}  # mode -> H8 wire
 
 
@@ -65,12 +66,39 @@ def max_rows() -> int:
     return value
 
 
+def pad16() -> bool:
+    """True when VLLM_TPU_DECODE_TP_AR_PAD16=1; False when unset or empty."""
+    value = str(envs.VLLM_TPU_DECODE_TP_AR_PAD16).strip()
+    if value not in ("", "1"):
+        raise ValueError(f"{PAD16_ENV}={value!r}: expected '' (off) or '1'")
+    return value == "1"
+
+
+def padded_rows(rows: int, hidden: int, dtype, max_rows_: int, pad16_: bool) -> int:
+    """The row count H8 runs for ``[rows, hidden]``: ``rows`` when supported;
+    with ``pad16_``, the next multiple of 16 when supported; else 0."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
+        tp8_hier_all_reduce as h8,
+    )
+
+    if h8.supports(rows, hidden, dtype, max_rows_):
+        return rows
+    if pad16_ and rows > 0 and rows % 16:
+        up = -(-rows // 16) * 16
+        if h8.supports(up, hidden, dtype, max_rows_):
+            return up
+    return 0
+
+
 def compile_factors() -> dict[str, str]:
     """Compile-key factors for this lever: empty when off."""
     m = mode()
     if not m:
         return {}
-    return {ENV: m, MAX_ROWS_ENV: str(max_rows())}
+    factors = {ENV: m, MAX_ROWS_ENV: str(max_rows())}
+    if pad16():
+        factors[PAD16_ENV] = "1"
+    return factors
 
 
 def local_body(
@@ -81,11 +109,15 @@ def local_body(
     wire: str,
     max_rows_: int,
     interpret=False,
+    pad16_: bool = False,
 ):
     """One member's all-reduce of its [rows, hidden] partial inside shard_map.
 
-    ``interpret`` uses the Pallas TPU interpreter (CPU tests only).
+    ``interpret`` uses the Pallas TPU interpreter (CPU tests only). With
+    ``pad16_``, row counts that are not multiples of 16 are zero-padded to the
+    next multiple of 16 for H8 and sliced back when H8 takes the padded count.
     """
+    import jax.numpy as jnp
     from jax import lax
 
     from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
@@ -93,7 +125,8 @@ def local_body(
     )
 
     rows, hidden = x.shape
-    if h8.supports(rows, hidden, x.dtype, max_rows_):
+    run = padded_rows(rows, hidden, x.dtype, max_rows_, pad16_)
+    if run == rows:
         return h8.tp8_hier_all_reduce_local(
             x,
             axis=axis,
@@ -103,6 +136,18 @@ def local_body(
             interpret=interpret,
             max_rows=max_rows_,
         )
+    if run:
+        xp = jnp.pad(x, ((0, run - rows), (0, 0)))
+        out = h8.tp8_hier_all_reduce_local(
+            xp,
+            axis=axis,
+            pairs=pairs,
+            ag="fwd",
+            wire=wire,
+            interpret=interpret,
+            max_rows=max_rows_,
+        )
+        return out[:rows]
     return lax.psum(x, axis)
 
 
@@ -114,6 +159,7 @@ def global_fn(
     wire: str,
     max_rows_: int,
     interpret=False,
+    pad16_: bool = False,
 ):
     """JAX function for the op: x [N * rows, hidden] sharded on axis 0 over
     ``mesh`` -> same layout with each member's block summed across members."""
@@ -127,6 +173,7 @@ def global_fn(
         wire=wire,
         max_rows_=max_rows_,
         interpret=interpret,
+        pad16_=pad16_,
     )
 
     def fn(x: jax.Array) -> jax.Array:
