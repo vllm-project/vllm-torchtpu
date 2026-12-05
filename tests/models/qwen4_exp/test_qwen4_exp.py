@@ -96,7 +96,13 @@ def _text_config(**overrides: object) -> Qwen4ExpTextConfig:
 # Registration and config checks
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
+    "arch",
+    [
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ],
 )
 def test_qwen4_exp_is_registered(arch: str) -> None:
     previous_model = ModelRegistry.models.get(arch)
