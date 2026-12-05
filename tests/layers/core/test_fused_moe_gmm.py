@@ -1431,3 +1431,48 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+class _FoldPlanReached(Exception):
+    pass
+
+
+def test_fused_moe_onehot_fold_plan_with_shared_expert(monkeypatch):
+    """A one-hot-permute step (T * topk <= threshold) with the shared expert in
+    the combine reaches the stream-fold plan, whose tc_shared gate gets the
+    shared down weight's dtype like the combine's own gate."""
+    seen = {}
+
+    def fake_plan(*args, **kwargs):
+        seen["tc_shared"] = kwargs["tc_shared"]
+        raise _FoldPlanReached
+
+    monkeypatch.setattr(fused_moe_gmm, "_stream_fold_plan", fake_plan)
+    num_tokens, hidden, inter, experts, topk, shared_k = 512, 6144, 3072, 16, 4, 384
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    args = dict(
+        hidden_states=jax.ShapeDtypeStruct((num_tokens, hidden), bf16),
+        w1=jax.ShapeDtypeStruct((experts, hidden, 2 * inter), bf16),
+        w2=jax.ShapeDtypeStruct((experts, inter, hidden), bf16),
+        topk_weights=jax.ShapeDtypeStruct((num_tokens, topk), f32),
+        topk_ids=jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32),
+        experts_start=jax.ShapeDtypeStruct((), jnp.int32),
+        shared_act=jax.ShapeDtypeStruct((num_tokens, shared_k), bf16),
+        shared_w=jax.ShapeDtypeStruct((shared_k, hidden), jnp.float8_e4m3fn),
+        shared_scale=jax.ShapeDtypeStruct((hidden,), f32),
+    )
+
+    def run(**kw):
+        return fused_moe_func(
+            w1_scale=None, w2_scale=None, w1_bias=None, w2_bias=None,
+            topk=topk, activation="swigluoai", use_ep=True, use_sparse_core=True,
+            onehot_moe_permute_threshold=num_tokens * topk, **kw,
+        )
+
+    with pytest.raises(_FoldPlanReached):
+        jax.eval_shape(run, **args)
+    assert seen["tc_shared"] == fused_moe_gmm._tc_shared_applies(
+        num_tokens, hidden, topk, experts, bf16, shared_k, jnp.float8_e4m3fn,
+        use_ep=True, use_sparse_core=True,
+        onehot_moe_permute_threshold=num_tokens * topk,
+    )
