@@ -34,6 +34,7 @@ from vllm_torchtpu.runner import (
     l6_seedspec,
     newreq_refresh,
     pam_incr,
+    step_buckets,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -457,3 +458,24 @@ class TestNewreqRefreshSkip:
         other.refresh_metadata()
         assert other.sampling_metadata is not before
         assert other.sampling_metadata.temperature is not None
+
+
+class TestStepBuckets:
+    def test_logs_cumulative_bucket_counts_every_n_steps(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            step_buckets.logger, "info", lambda fmt, *a: lines.append(fmt % a)
+        )
+        step_buckets._reset_for_tests()
+        monkeypatch.setenv("VLLM_TPU_LOG_STEP_BUCKETS", "3")
+        for n in (256, 16, 256, 32, 256, 256):
+            step_buckets.count(n)
+        assert lines == [
+            "STEPBUCKETS steps=3 16:1 256:2",
+            "STEPBUCKETS steps=6 16:1 32:1 256:4",
+        ]
+        step_buckets._reset_for_tests()
+        monkeypatch.setenv("VLLM_TPU_LOG_STEP_BUCKETS", "0")
+        step_buckets.count(256)
+        assert len(lines) == 2 and step_buckets._State.steps == 0
+        step_buckets._reset_for_tests()
