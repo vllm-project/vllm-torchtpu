@@ -427,6 +427,10 @@ class RaidenOffloadingManager(OffloadingManager):
         # keys that stopped being whole, and every sub-hash dropped.
         self.host_evicted_keys = 0
         self.host_evicted_sub_hashes = 0
+        # Totals of directory lookups (KVCacheStore.lookup calls, and the
+        # sub-hashes they asked about) for the same counters line.
+        self.store_lookups = 0
+        self.store_lookup_keys = 0
         self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
         self._evicted_keys_queue: list[OffloadKey] = []
         # `set_eviction_callback` landed in a recent Raiden wheel; on older
@@ -524,6 +528,8 @@ class RaidenOffloadingManager(OffloadingManager):
         straight back would drop the entry at the Most Recently Used position
         and quietly reorder eviction, which is `touch`'s job to do on purpose.
         """
+        self.store_lookups += 1
+        self.store_lookup_keys += len(sub_hashes)
         return self._store.lookup(
             sub_hashes, enable_global=enable_global, pin_found=False
         )
@@ -811,6 +817,8 @@ class RaidenOffloadingManager(OffloadingManager):
         skip = self._skip_pin_statuses
         for key in reversed(list(keys)):
             sub_hashes = self._sub_hashes(key)
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes)
             held = [
                 sub_hash
                 for sub_hash, block in self._store.lookup(sub_hashes)
@@ -848,6 +856,8 @@ class RaidenOffloadingManager(OffloadingManager):
             if key in self._inflight_store_keys:
                 continue
             sub_hashes = self._sub_hashes(key)
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes)
             matches = self._store.lookup(sub_hashes)
             held = [sub_hash for sub_hash, block in matches if block.status not in skip]
             if held:
@@ -893,6 +903,8 @@ class RaidenOffloadingManager(OffloadingManager):
         local_hashes: list[bytes] = []
         idx = 0
         while idx < len(sub_hashes):
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes) - idx
             matched = self._store.lookup(sub_hashes[idx:])
             local_run = next(
                 (
