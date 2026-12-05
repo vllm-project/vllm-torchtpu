@@ -122,6 +122,11 @@ PATCHES = (
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch(
+        "vllm_torchtpu.runner.pp_last_async_output:maybe_install_worker_output_thread",
+        _ACTIVE,
+        vllm_config=True,
+    ),
+    Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
     ),
