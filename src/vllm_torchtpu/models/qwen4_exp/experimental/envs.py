@@ -482,10 +482,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HC_PREFILL_WIDE_TILE": env_nonnegative_int(
         "VLLM_TPU_HC_PREFILL_WIDE_TILE", 0
     ),
-    "VLLM_TPU_HC_UP_PRETRANSPOSE": lambda: env_bool(
-        "VLLM_TPU_HC_UP_PRETRANSPOSE",
-        default=env_bool("TPU_QWEN4_HC_DECODE_FUSED")(),
-    )(),
+    # hc-one-1204: default off. Pretransposing the up weight to [LR, W] makes the
+    # cmp / wide decode kernels (which take the checkpoint [W, LR]) re-transpose
+    # a [10240, 320] weight per call per step (base c128: 0.81 ms of copies).
+    "VLLM_TPU_HC_UP_PRETRANSPOSE": env_bool("VLLM_TPU_HC_UP_PRETRANSPOSE"),
+    # hc-one-1204: per-bucket HC decode kernel choice (default on): rows where
+    # hc_decode_wide applies (160..511) run the wide mode-1 kernel with INJ-MXU
+    # fold and schedule v2 (the c192 served form, ~15% less per row than cmp,
+    # and ahead of the FP4 cmp form); other rows run the cmp kernel (FP4 cmp
+    # under QWEN4_EXP_FP4_DENSE). TPU_QWEN4_HC_DECODE_COMPARE / _WIDE /
+    # _INJECT_FOLD / _W1_SCHED are then ignored. 0 restores the env choice.
+    "VLLM_TPU_HC_DECODE_AUTO": env_bool("VLLM_TPU_HC_DECODE_AUTO", default=True),
     "VLLM_TPU_HC_XLA_MAX_ROWS": env_str("VLLM_TPU_HC_XLA_MAX_ROWS", ""),
     "VLLM_TPU_HOST_TOKEN_LISTS": env_bool("VLLM_TPU_HOST_TOKEN_LISTS"),
     "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT": env_bool("VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT"),
@@ -534,8 +541,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": env_nonnegative_int(
         "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS", 8
     ),
+    # hc-one-1204: default 25 (was 0): gather only this shard's ids (TP8 owns ~1/8),
+    # masked fallback past 25%; bit-identical. 0 = the masked full gather.
     "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
-        "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT", 25
     ),
     "VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS": env_bool("VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS"),
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND"),
@@ -593,8 +602,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_FAST_FETCH": env_bool(
         "VLLM_TPU_QSA_DECODE_FAST_FETCH", default=False
     ),
-    "VLLM_TPU_QSA_DECODE_FUSED_UNION": env_strict_bool(
-        "VLLM_TPU_QSA_DECODE_FUSED_UNION"
+    # hc-one-1204: default on (bitwise with the union RPA path; -6..-7% step at
+    # c128-c212). 0 = the batched-RPA union calls.
+    "VLLM_TPU_QSA_DECODE_FUSED_UNION": env_bool(
+        "VLLM_TPU_QSA_DECODE_FUSED_UNION", default=True
     ),
     "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE": env_with_choices(
         "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE",
