@@ -66,9 +66,13 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT ("+" / "," separated; empty = off, the
 # default), read when a program is traced:
 #   rows: the page table stays out of SMEM (no scalar prefetch of the whole
-#     table, ~8.5 us a call at 512 KiB); each page group copies its table
-#     rows into an SMEM ring a group ahead (`msa_attention_lse._kernel`'s
-#     `table_rows`, as the streamed unfused calls do).
+#     table, ~8.5 us a call at 512 KiB). With an int32 table whose rows are
+#     a multiple of 128 entries (served) the call copies each tile's table
+#     row into VMEM and looks up its pages once (`_IDS_MAX_PAGES_PER_SEQ`);
+#     otherwise, and for a tile of two requests' rows, each page group
+#     copies its table rows into an SMEM ring a group ahead
+#     (`msa_attention_lse._kernel`'s `table_rows`, as the streamed unfused
+#     calls do).
 #   pair: one-group tiles run two at a time (`msa_attention_lse._pair_loop`,
 #     a ring of 4 group slots); with "rows" its table rows stream too.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
@@ -121,6 +125,10 @@ def fused_opt(spec: str | None = None) -> frozenset:
 # TP all-reduce use 0 too: every use waits for data its partner sends after
 # its own barrier, so the counts cannot run ahead).
 _COLLECTIVE_ID = 0
+_TABLE_ROW = msa_attention_lse._TABLE_ROW
+# The longest table rows the per-call page lookup copies (VMEM: a row per
+# tile; code: a lane gather per 128 entries): 1M tokens at DCP 2.
+_IDS_MAX_PAGES_PER_SEQ = 4096
 _BLOCK_Q = msa_attention.SMALL_BATCH_BLOCK_Q
 # The largest step the fused call takes (VMEM and the unrolled key stores).
 # Steps attend in the unfused program's groups (`msa_dcp._SMALL_BATCH_PAGES_PER_STEP`,
@@ -176,6 +184,24 @@ def _layout(
     return tiles, groups_per_tile, offsets, length
 
 
+def _ids_layout(num_tokens: int, topk: int, pages: int):
+    """Where the page ids of the union slots and their usable flag follow a
+    step's work list (`msa_attention_lse._work_list_kernel`'s `page_ids`),
+    and the length with them."""
+    tiles, groups_per_tile, _, length = _layout(num_tokens, topk, pages)
+    slots = tiles * groups_per_tile * pages
+    ok_at = length + msa_attention_lse._round_up(slots, 128)
+    return length, ok_at, ok_at + 128
+
+
+def _work_length(num_tokens: int, topk: int, opt: frozenset) -> int:
+    """The work list's length: with "rows", room for the page ids."""
+    pages = _groups(opt)[0]
+    if "rows" in opt:
+        return _ids_layout(num_tokens, topk, pages)[2]
+    return _layout(num_tokens, topk, pages)[3]
+
+
 def _remote(src, dst, send_sem, recv_sem, axis, device, interpret):
     return pltpu.make_async_remote_copy(
         src,
@@ -210,10 +236,16 @@ def _kernel(
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
     are the table-row ring (rows, semaphores, windows)."""
     given = selection == "given"
+    if kwargs.get("ids_build"):  # table windows (last scratch), tile keys (prefetch)
+        kwargs["windows_ref"] = refs[-1]
+        refs = refs[:-1]
     if rows:
         kwargs["table_rows"] = refs[-3:]
         refs = refs[:-3]
         rank_ref, head_ref, offset_ref, scale_row_ref = refs[:4]
+        if kwargs.get("ids_build"):
+            kwargs["tile_base_ref"] = refs[4]
+            refs = (*refs[:4], *refs[5:])
         ins = refs[4:]
         at = 5 + given  # after q, the selection (and work list), the token rows
         refs = (
@@ -281,7 +313,7 @@ def _body(
     scale_sem_ref,
     send_sem,  # DMA [4]
     recv_sem,  # DMA [4]
-    local_sem,  # DMA [1]
+    local_sem,  # DMA [2]: the work list to SMEM, the table windows
     *,
     axis: str,
     sm_scale: float,
@@ -292,6 +324,10 @@ def _body(
     work_out_ref=None,  # [1, L] i32 the work list, selection "return"
     work_in_ref=None,  # [1, L] i32 the "return" call's work list, "given"
     table_rows=None,
+    ids_build: bool = False,
+    ids_layout=None,  # (ids_at, ok_at): the work list's page ids (`table_rows`)
+    tile_base_ref=None,  # SMEM [tiles] each tile's first row's key base, -1 none
+    windows_ref=None,  # [tiles_p, pages_per_seq] i32 each tile's table row
     pair: bool = False,
     merge_t: bool = False,
     levers: frozenset = frozenset(),
@@ -347,6 +383,23 @@ def _body(
     q_all[mine_heads] = q_ref[...]
     if not given:
         cand_all[me] = cand_ref[...]
+    if ids_build:
+        # Each tile's row of the page table (its first row's request), for
+        # the page ids of its union (`_work_list_kernel`'s `page_ids`).
+        width = windows_ref.shape[1]
+        for t in range(tiles):
+            start = tile_base_ref[t]
+
+            @pl.when(start >= 0)
+            def _window(t=t, start=start):
+                pltpu.make_async_copy(
+                    # a request's row: a multiple of pages_per_seq (`ids_on`)
+                    page_table_ref.at[
+                        pl.ds(pl.multiple_of(start, _TABLE_ROW), width)
+                    ],
+                    windows_ref.at[t],
+                    local_sem.at[1],
+                ).start()
     if not given:
         _wait(cand_all.at[other], recv_sem.at[1])
 
@@ -374,6 +427,19 @@ def _body(
             rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
                 t : t + 1, :
             ]
+        page_ids = None
+        if ids_build:
+            for t in range(tiles):
+                pl.when(tile_base_ref[t] >= 0)(
+                    functools.partial(_wait, windows_ref.at[t], local_sem.at[1])
+                )
+            tiles_p = windows_ref.shape[0]
+            tile_base = base_ref[pl.ds(0, tiles, stride=_BLOCK_Q), :]
+            if tiles_p > tiles:
+                tile_base = jnp.concatenate(
+                    [tile_base, jnp.full((tiles_p - tiles, 1), -1, jnp.int32)]
+                )
+            page_ids = (windows_ref, tile_base, *ids_layout)
         msa_attention_lse._work_list_kernel(
             rows_ref,
             work_v,
@@ -381,6 +447,7 @@ def _body(
             pages_per_step=pages_per_step,
             tiles_per_step=tiles,
             offsets=offsets,
+            page_ids=page_ids,
         )
     to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
     to_smem.start()
@@ -455,6 +522,11 @@ def _body(
         table_rows=table_rows,
         pair=pair,
         tile_done=None if pair else send_tile,
+        page_ids=(
+            None
+            if ids_layout is None
+            else (work.at[pl.ds(ids_layout[0], union_len)], work[ids_layout[1]] == 1)
+        ),
     )
 
     # 4. The partner's partials of this rank's heads and its LSEs (`pair`:
@@ -584,7 +656,8 @@ def fused_attend_and_merge(
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = fused_opt()
     pages_per_step, step_widths = _groups(opt)
-    tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
+    tiles = num_tokens // _BLOCK_Q
+    length = _work_length(num_tokens, topk, opt)
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     group_heads = 2 * num_heads
@@ -598,6 +671,19 @@ def fused_attend_and_merge(
     stream_rows = "rows" in opt and not (rows_short and page_table_lib.is_packed(table))
     if stream_rows and rows_short:
         table = jnp.pad(table, (0, msa_attention_lse._TABLE_ROW - rows_short))
+    given = selection == "given"
+    # Page ids looked up once per call from each tile's table row (int32
+    # tables: a packed table's rows are split between its halves): the
+    # attention body then reads no table rows. Valid while every tile's
+    # keys are its first row's request's (decode rows of 8 per request).
+    ids_on = (
+        stream_rows
+        and not pair
+        and not page_table_lib.is_packed(table)
+        and pages_per_seq % msa_attention_lse._TABLE_ROW == 0
+        and pages_per_seq <= _IDS_MAX_PAGES_PER_SEQ
+    )
+    ids_build = ids_on and not given
     rows_scratch = (
         [
             pltpu.SMEM(
@@ -620,9 +706,13 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
-    given = selection == "given"
+    windows_scratch = (
+        [pltpu.VMEM((msa_attention_lse._round_up(tiles, 8), pages_per_seq), jnp.int32)]
+        if ids_build
+        else []
+    )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4 if stream_rows else 5,
+        num_scalar_prefetch=(4 if stream_rows else 5) + ids_build,
         grid=(1,),
         in_specs=[vmem] * (5 + given)
         + ([hbm] if stream_rows else [])
@@ -655,8 +745,9 @@ def fused_attend_and_merge(
             *fp4_scratch,
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((4,)),
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((2,)),
             *rows_scratch,
+            *windows_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -681,6 +772,10 @@ def fused_attend_and_merge(
             levers=_body_levers(opt),
             pages_per_step=pages_per_step,
             step_widths=step_widths,
+            ids_build=ids_build,
+            ids_layout=(
+                _ids_layout(num_tokens, topk, pages_per_step)[:2] if ids_on else None
+            ),
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
@@ -701,6 +796,7 @@ def fused_attend_and_merge(
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         jnp.full((1,), scale_row0, jnp.int32),
+        *((base[::_BLOCK_Q],) if ids_build else ()),
         q,
         cand_in,
         *((work,) if given else ()),
@@ -720,4 +816,4 @@ def fused_attend_and_merge(
 def work_list_length(num_tokens: int, topk: int) -> int:
     """The length of the work list a "return" call returns (`fused_opt` as
     a program traced now reads it)."""
-    return _layout(num_tokens, topk, _groups(fused_opt())[0])[3]
+    return _work_length(num_tokens, topk, fused_opt())

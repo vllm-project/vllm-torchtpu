@@ -197,6 +197,23 @@ def test_fused_opt_g32_bitwise_below_24_pages():
     _run("fp4", "5000,3000,4100,900", "0", "0", "shared,maxfree,opt=pair+rows+mt+g32")
 
 
+@pytest.mark.parametrize(
+    "ctx,modes",
+    [
+        ("6000,2600,4100,900", "shared,maxfree,pps128,opt=rows+mt+rls+one"),
+        (_WIDE_UNIONS, "shared,maxfree,pps128,opt=rows+mt+rls+one"),
+        # tiles of two requests: the page ids are not usable, table rows instead
+        ("6000,2600,4100,900", "shared,maxfree,pps128,rows=4/12/8/8,opt=rows+mt"),
+        ("5000,3000,700", "reuse,maxfree,pps128,opt=rows+mt+rls+one"),
+    ],
+)
+def test_fused_page_ids_match_unfused_bitwise(ctx, modes):
+    """With table rows a multiple of 128 entries (served: 4096) the fused
+    call looks up its pages from each tile's table row; still bit for bit
+    the unfused call's, and so is its table-row fallback."""
+    _run("fp4", ctx, "8" if "700" in ctx else "0", "0", modes)
+
+
 def test_fused_opt_rows_mutation_detected():
     """A wrong page through the table-row ring changes the fused output: the
     "rows" call really reads its pages through the ring."""

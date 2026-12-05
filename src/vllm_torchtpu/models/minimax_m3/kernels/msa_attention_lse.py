@@ -710,6 +710,7 @@ def _kernel(
     table_rows=None,
     carry_full_width: bool = False,
     tile_done=None,
+    page_ids=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -739,6 +740,10 @@ def _kernel(
 
     `tile_done(tile)` (not with `pair`) runs after a tile's last group, once
     its output and lse rows are written.
+
+    `page_ids` ``(ids_ref, ok)`` (streamed pages, not with `pair`): when the
+    scalar `ok` holds, a group's pages are ``ids_ref`` at its union slots
+    (`_work_list_kernel`'s `page_ids`) and `table_rows` is not used.
 
     Grid step ``b`` runs the groups ``block_start_ref[b] ..
     block_start_ref[b + 1] - 1`` of its `tiles_per_step` tiles in a loop
@@ -1021,22 +1026,26 @@ def _kernel(
                 stream_cached()
                 return
 
-            def start_group(group, half):
+            def start_group(group, half, ids=False):
+                """Starts `group`'s page copies; `ids`: its pages from the
+                `page_ids` looked up beside the work list."""
                 base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
                 kv_head = group_head(group)
-                if table_rows is not None:
+                if table_rows is not None and not ids:
                     row_slot = group % row_slots
                     fits = table_rows[2][2 * row_slot] != 0
                     row_start = table_rows[2][2 * row_slot + 1]
                     wait_rows(group, row_slot, fits)
 
                 def start(g, queue=0):
-                    key = work_page_ref[base + g]
-                    page = (
-                        page_table_lib.load(page_table_ref, key)
-                        if table_rows is None
-                        else row_page(row_slot, g, key, fits, row_start)
-                    )
+                    if ids:
+                        page = page_ids[0][base + g]
+                    elif table_rows is None:
+                        key = work_page_ref[base + g]
+                        page = page_table_lib.load(page_table_ref, key)
+                    else:
+                        key = work_page_ref[base + g]
+                        page = row_page(row_slot, g, key, fits, row_start)
                     for copy in page_copies(
                         (half, pl.ds(g, 1), 0), (half, 0), page, kv_head
                     ):
@@ -1060,22 +1069,34 @@ def _kernel(
 
                 jax.lax.fori_loop(done, group_count, start1, 0)
 
+            # With `page_ids` usable, no table rows are copied or read.
+            rows_on = True if page_ids is None else jnp.logical_not(page_ids[1])
+
+            def start_any(group, half):
+                if page_ids is None:
+                    start_group(group, half)
+                    return
+                pl.when(page_ids[1])(functools.partial(start_group, group, half, True))
+                pl.when(rows_on)(functools.partial(start_group, group, half))
+
             @pl.when(w == 0)
             def _first():
                 if table_rows is not None:
                     for d in range(row_slots):
-                        pl.when(d < num_groups)(functools.partial(copy_rows, d))
+                        pl.when((d < num_groups) & rows_on)(
+                            functools.partial(copy_rows, d)
+                        )
                 for d in range(ring - 1):
-                    pl.when(d < num_groups)(functools.partial(start_group, d, d))
+                    pl.when(d < num_groups)(functools.partial(start_any, d, d))
 
             @pl.when(w + ring - 1 < num_groups)
             def _next():
-                start_group(w + ring - 1, (w + ring - 1) % ring)
+                start_any(w + ring - 1, (w + ring - 1) % ring)
 
             if table_rows is not None:
                 # Into the slot of group w, whose page copies started at
                 # w + 1 - ring; waited at w + 1 + row_slots - ring.
-                @pl.when(w + row_slots < num_groups)
+                @pl.when((w + row_slots < num_groups) & rows_on)
                 def _rows():
                     copy_rows(w + row_slots)
 
@@ -2610,10 +2631,17 @@ _WORK_KERNEL_DECODE_MAX_TILES = 6
 
 
 def _work_list_kernel(
-    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets
+    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets, page_ids=None
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
+
+    `page_ids` ``(windows_ref, tile_base, ids_at, ok_at)`` also looks up the
+    physical page of every union slot: ``windows_ref [tiles_p, W]`` holds
+    each tile's window of the page table from its key ``tile_base [tiles_p,
+    1]``. The ids go to ``o_ref`` from `ids_at` in the unions' layout, and
+    ``o_ref[ok_at]`` is 1 when every key of a tile falls in its window
+    (else the ids are not usable).
 
     The unions are `msa_attention._sorted_unions` by `_sorted_unions_t`
     over every tile at once: the same ascending distinct pages. The group
@@ -2639,6 +2667,11 @@ def _work_list_kernel(
     for t in range(num_tiles):
         start = offsets[0] + t * union_len
         o_ref[:, start : start + n] = union[t : t + 1, :]
+    if page_ids is not None:
+        windows_ref, tile_base, ids_at, ok_at = page_ids
+        _window_page_ids(
+            windows_ref, union, tile_base, o_ref, ids_at, ok_at, num_tiles, union_len
+        )
 
     tile_sub = jax.lax.broadcasted_iota(i32, (tiles_p, 1), 0)
     real = tile_sub < num_tiles
@@ -2682,11 +2715,40 @@ def _work_list_kernel(
     o_ref[:, offsets[1] : offsets[1] + width] = meta
     o_ref[:, offsets[2] : offsets[2] + width] = count
     # Step b's first group: the groups of the tiles before b * tiles_per_step.
-    steps = o_ref.shape[1] - offsets[3]
+    steps = _round_up(num_tiles // tiles_per_step + 1, 128)  # `_work_offsets`
     bound = jax.lax.broadcasted_iota(i32, (tiles_p, steps), 1) * tiles_per_step
-    o_ref[:, offsets[3] :] = jnp.sum(
+    o_ref[:, offsets[3] : offsets[3] + steps] = jnp.sum(
         jnp.where(tile_sub < bound, groups_col, 0), axis=0, keepdims=True
     )
+
+
+def _window_page_ids(
+    windows_ref, union, tile_base, o_ref, ids_at, ok_at, num_tiles, union_len
+):
+    """`_work_list_kernel`'s page ids: ``union [tiles_p, n]`` keys (-1 none)
+    looked up in each tile's table window, a lane gather per 128-entry chunk
+    of the window (tiles on sublanes, slots on lanes)."""
+    i32 = jnp.int32
+    n = union.shape[1]
+    width = windows_ref.shape[1]
+    at = union - tile_base  # [tiles_p, n]
+    real = union >= 0
+    inside = (at >= 0) & (at < width)
+    ok = jnp.min(jnp.where(real & jnp.logical_not(inside), 0, 1))
+    at = jnp.where(real & inside, at, 0)
+    lane, chunk = at & 127, at >> 7
+    ids = jnp.zeros_like(union)
+    for c in range(width // 128):
+        found = jnp.take_along_axis(
+            windows_ref[:, c * 128 : (c + 1) * 128], lane, axis=1,
+            mode="promise_in_bounds",
+        )
+        ids = jnp.where(chunk == c, found, ids)
+    ids = jnp.where(real, ids, -1)
+    for t in range(num_tiles):
+        start = ids_at + t * union_len
+        o_ref[:, start : start + n] = ids[t : t + 1, :]
+    o_ref[:, ok_at : ok_at + 128] = jnp.full((1, 128), ok, i32)
 
 
 # `_packed_work_kernel` serves calls of at most this many tiles (its union

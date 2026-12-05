@@ -45,19 +45,23 @@ PAGE, D, HL, TOPK, DCP, ROWS = 128, 128, 8, 16, 2, 8
 SCALE = D**-0.5
 
 
-def step(ctx, pad, rng):
-    """``(num_tokens, num_real, (seq_lens, block_tables, cu_q_lens), pages)``."""
+def step(ctx, pad, rng, rows=None, row_align=1):
+    """``(num_tokens, num_real, (seq_lens, block_tables, cu_q_lens), pages)``:
+    `rows[j]` query rows for request j (default `ROWS`), block-table rows
+    padded to a multiple of `row_align` entries."""
     reqs = len(ctx)
     max_seqs = max(reqs, 4)
-    seq = np.add(ctx, ROWS)
+    rows = np.full(reqs, ROWS) if rows is None else np.asarray(rows)
+    seq = np.add(ctx, rows)
     logical = -(-seq // (PAGE * DCP))
     pages = int(logical.sum()) + 2
-    num_real = reqs * ROWS
+    num_real = int(rows.sum())
     sl = np.zeros(max_seqs, np.int32)
     sl[:reqs] = seq
     cu = np.full(max_seqs + 1, num_real, np.int32)
-    cu[: reqs + 1] = np.arange(reqs + 1) * ROWS
-    tables = np.zeros((max_seqs, int(logical.max())), np.int32)
+    cu[: reqs + 1] = np.concatenate([[0], np.cumsum(rows)])
+    width = -(-int(logical.max()) // row_align) * row_align
+    tables = np.zeros((max_seqs, width), np.int32)
     perm = rng.permutation(np.arange(1, pages))
     at = 0
     for j in range(reqs):
@@ -103,7 +107,16 @@ def main():
     ctx = [int(x) for x in sys.argv[2].split(",")]
     pad, control = int(sys.argv[3]), sys.argv[4] == "1"
     rng = np.random.default_rng(len(ctx) * 7 + pad)
-    num_tokens, num_real, meta, pages = step(ctx, pad, rng)
+    # "rows=4/12/8/8": per-request query rows (tiles of two requests);
+    # "pps128": served-like block-table rows (a multiple of 128 entries: the
+    # fused call's page ids from each tile's table row, `msa_dcp_fused`).
+    rows = next(
+        ([int(x) for x in m[5:].split("/")] for m in modes if m.startswith("rows=")),
+        None,
+    )
+    num_tokens, num_real, meta, pages = step(
+        ctx, pad, rng, rows, 128 if "pps128" in modes else 1
+    )
 
     def bf16(*shape):
         return jnp.asarray(rng.standard_normal(shape)).astype(jnp.bfloat16)
@@ -161,6 +174,9 @@ def main():
         return np.asarray(out.astype(jnp.float32))
 
     cand = jnp.concatenate(cands)
+    for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
+        if m.startswith("opt="):
+            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
     if "reuse" in modes:
         # MSA index reuse (TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE): a Full layer
         # returns the merged selection, a Shared layer attends a given one;
@@ -201,9 +217,6 @@ def main():
         print("OK")
         return
     want = run(msa_dcp.attend_and_merge, cand)
-    for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
-        if m.startswith("opt="):
-            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
     mutate = "mutrows" in modes
     if mutate:  # a wrong page from the table-row ring must show
         from vllm_torchtpu.models.minimax_m3.kernels import page_table as pt
