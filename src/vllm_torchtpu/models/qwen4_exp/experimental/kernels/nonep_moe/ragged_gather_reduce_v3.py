@@ -31,12 +31,16 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING, Protocol, cast
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
+
+if TYPE_CHECKING:
+    from jax._src.state.types import AbstractRef
 
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
@@ -158,6 +162,10 @@ def token_block_alignment(
     return partition_counts(hidden_size, tpu_info, packed)[1] * _TOKEN_BLOCK
 
 
+class _BitcastableRef(Protocol):
+    def bitcast(self, dtype: jax.typing.DTypeLike) -> jax.Ref: ...
+
+
 def _main_kernel(
     x_hbm_ref: jax.Ref,
     route_metadata_hbm_ref: jax.Ref,
@@ -195,10 +203,8 @@ def _main_kernel(
     gather_cols = col_size // 2 if x_packed else col_size
     half_hidden = out_hbm_ref.shape[-1] // 2
     metadata_block_size = topk * _TOKEN_BLOCK
-    # pyrefly: ignore[missing-attribute]
-    x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
-    # pyrefly: ignore[missing-attribute]
-    out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
+    x_32b_hbm_ref = cast(_BitcastableRef, x_hbm_ref).bitcast(jnp.int32)
+    out_32b_hbm_ref = cast(_BitcastableRef, out_hbm_ref).bitcast(jnp.uint32)
 
     def metadata_block_index(block_id: jax.Array) -> tuple[jax.Array]:
         return (row_partition_id * blocks_per_row_partition + block_id,)
@@ -309,8 +315,7 @@ def _main_kernel(
                             feature_indices, route_destinations[route_lane]
                         )
                         plsc.addupdate_scatter(
-                            # pyrefly: ignore[bad-argument-type]
-                            accum_vmem_ref,
+                            cast("AbstractRef", accum_vmem_ref),
                             (destination_indices, feature_indices),
                             weighted_values[pair_start]
                             + weighted_values[pair_start + 1],
@@ -341,15 +346,13 @@ def _main_kernel(
                     route_valid = metadata_start + route_lane < valid_route_count
                     scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                     plsc.addupdate_scatter(
-                        # pyrefly: ignore[bad-argument-type]
-                        accum_vmem_ref,
+                        cast("AbstractRef", accum_vmem_ref),
                         (destination_indices, feature_hi),
                         high,
                         mask=scatter_mask,
                     )
                     plsc.addupdate_scatter(
-                        # pyrefly: ignore[bad-argument-type]
-                        accum_vmem_ref,
+                        cast("AbstractRef", accum_vmem_ref),
                         (destination_indices, feature_lo),
                         low,
                         mask=scatter_mask,
@@ -388,8 +391,7 @@ def _main_kernel(
                         route_valid = metadata_start + route_lane < valid_route_count
                         scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                         plsc.addupdate_scatter(
-                            # pyrefly: ignore[bad-argument-type]
-                            accum_vmem_ref,
+                            cast("AbstractRef", accum_vmem_ref),
                             (destination_indices, feature_indices),
                             weighted_values[route_batch_lane],
                             mask=scatter_mask,

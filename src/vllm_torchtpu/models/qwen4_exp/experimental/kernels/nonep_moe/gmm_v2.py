@@ -292,6 +292,10 @@ class FusedWeightsRef(RhsRef):
         return FusedWeightsRef(gate=self.gate.select(i), up=self.up.select(i))
 
 
+class _BitcastableRef(Protocol):
+    def bitcast(self, dtype: jax.typing.DTypeLike) -> jax.Ref: ...
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MetadataRef:
@@ -1439,13 +1443,14 @@ def kernel_main(
     num_n = pl.cdiv(cfgs.out_size_n, cfgs.tiles.tile_n)
 
     if cfgs.rhs_cfgs.should_unpack:
-        # pyrefly: ignore[missing-attribute]
-        rhs_weight = rhs_ref.weight.bitcast(cfgs.rhs_cfgs.quant_dtype)
+        assert cfgs.rhs_cfgs.quant_dtype is not None
+        rhs_weight = cast(_BitcastableRef, rhs_ref.weight).bitcast(
+            cfgs.rhs_cfgs.quant_dtype
+        )
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
     if cfgs.rhs_cfgs.has_compact_scale:
         assert rhs_ref.scale is not None
-        # pyrefly: ignore[missing-attribute]
-        rhs_scale = rhs_ref.scale.bitcast(jnp.float8_e4m3fn)
+        rhs_scale = cast(_BitcastableRef, rhs_ref.scale).bitcast(jnp.float8_e4m3fn)
         rhs_ref = dataclasses.replace(rhs_ref, scale=rhs_scale)
 
     # Fill metadata buffer and return number of group & m interations.
@@ -1799,8 +1804,7 @@ def gmm_mlp_v2(
             num_scalar_prefetch=2,
             in_specs=in_specs,
             out_specs=hbm,
-            # pyrefly: ignore[bad-argument-type]
-            scratch_shapes=scratch_shapes,
+            scratch_shapes=cast(list[pl.MemoryRef | None], scratch_shapes),
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit_bytes, disable_bounds_checks=True
@@ -2535,8 +2539,7 @@ def gmm_v2(
                 ),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-            # pyrefly: ignore[bad-argument-type]
-            scratch_shapes=scratch_shapes,
+            scratch_shapes=cast(list[pl.MemoryRef | None], scratch_shapes),
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit_bytes,
@@ -2544,8 +2547,7 @@ def gmm_v2(
         ),
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
-        # pyrefly: ignore[bad-argument-type]
-        metadata=get_metadata(cfgs),
+        metadata=cast(dict[str, str], get_metadata(cfgs)),
     )(group_sizes, group_offset, lhs, rhs_weights)[
         :size_m, : cfgs.out_size_n // 2 if cfgs.pack_out else cfgs.out_size_n
     ]

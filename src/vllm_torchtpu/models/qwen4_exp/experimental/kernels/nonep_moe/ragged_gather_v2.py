@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import functools
-from typing import Protocol
+from typing import Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -31,6 +31,10 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+
+
+class _BitcastableRef(Protocol):
+    def bitcast(self, dtype: jax.typing.DTypeLike) -> jax.Ref: ...
 
 
 def calculate_col_size(hidden_size: int, packing: int) -> int:
@@ -117,10 +121,8 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    # pyrefly: ignore[missing-attribute]
-    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
-    # pyrefly: ignore[missing-attribute]
-    out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
+    in_hbm_i32 = cast(_BitcastableRef, in_hbm_ref).bitcast(jnp.int32)
+    out_hbm_i32 = cast(_BitcastableRef, out_hbm_ref).bitcast(jnp.int32)
 
     num_phys_cols = col_size
 
@@ -144,10 +146,8 @@ def main_kernel_v2(
     ) -> None:
         col_slice = pl.ds(col_base, unpack_col_chunk)
         if packing == 1:
-            # pyrefly: ignore[missing-attribute]
-            gather_dt = gather_ref.bitcast(dtype)
-            # pyrefly: ignore[missing-attribute]
-            out_dt = out_ref.bitcast(dtype)
+            gather_dt = cast(_BitcastableRef, gather_ref).bitcast(dtype)
+            out_dt = cast(_BitcastableRef, out_ref).bitcast(dtype)
             out_dt[:, col_slice] = gather_dt[:, col_slice]
         else:
             # Manual bitwise extraction and packing for
