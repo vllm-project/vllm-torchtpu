@@ -361,6 +361,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
+    TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2791,6 +2792,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the block. Host-only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE": env_bool(
         "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE", default=False
+    ),
+    # Lazy KV offloading: probe the tier directory only for window blocks it
+    # has not answered for yet. A block the tier held at its last probe is
+    # skipped until the store's eviction callback reports its key lost, and
+    # re-probed in a rolling order so every window block is asked again at
+    # least every R steps (R = a quarter of the window's runway in steps).
+    # Needs a store with the eviction callback; otherwise the full scan runs.
+    # Host-only.
+    "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN": env_bool(
+        "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN", default=False
     ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.

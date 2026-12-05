@@ -156,6 +156,11 @@ _DEFAULT_LAZY_WINDOW_BLOCKS = 64
 # Lazy store jobs belong to no request; this stands in for the owner.
 _LAZY_JOB_OWNER = "raiden-lazy-offload"
 _LAZY_STATS_INTERVAL_S = 30.0
+# TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: smoothing of the blocks allocated per step
+# (exponential, this weight on the newest step), and the largest re-probe
+# period in steps, which binds only while almost nothing is allocated.
+_INCREMENTAL_ALLOC_WEIGHT = 0.1
+_INCREMENTAL_MAX_PERIOD = 64
 
 
 def _as_bool(value: object) -> bool:
@@ -288,6 +293,102 @@ class _LazyOffload:
     # Candidate blocks the scan has seen over all steps; read by the
     # TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S counters.
     scanned: int = 0
+    # TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN state; None runs the full scan.
+    incremental: _IncrementalScan | None = None
+
+
+@dataclass
+class _IncrementalScan:
+    """TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: which window keys the tier held at
+    their last probe, so the lazy scan need not ask again every step.
+
+    The full scan probes every window candidate every step, so a key the tier
+    loses while its block waits in the window is offered again at the next
+    step. This scan skips a key whose last probe found its whole chain in the
+    host pool until the store's eviction callback reports the key lost
+    (`RaidenOffloadingManager.take_lost_keys`) or a rolling re-probe reaches
+    it: each step re-probes the longest-unprobed cached keys, at least
+    ceil(cached / period) of them and every one last probed `period` or more
+    steps ago, so every window key is asked again at least every `period`
+    steps. The period is a quarter of the window's runway, runway =
+    min(window, free blocks) / blocks allocated per step: a key lost without a
+    callback is still offered with about three quarters of its runway left.
+    Every other decision (candidates, admission, refresh) is the full scan's.
+    """
+
+    period: int = 1
+    alloc_per_step: float | None = None
+    window_len: int = 0
+    runway: float = 0.0
+    step: int = 0
+    # Cached key -> step of its last probe, oldest probe first.
+    probed_at: dict[OffloadKey, int] = field(default_factory=dict)
+    # Since the last log line.
+    steps: int = 0
+    probes: int = 0
+    skipped: int = 0
+    reprobes: int = 0
+    reprobe_max: int = 0
+    lost: int = 0
+
+    def note_allocations(self, num_blocks: int) -> None:
+        a = self.alloc_per_step
+        self.alloc_per_step = (
+            float(num_blocks)
+            if a is None
+            else a + _INCREMENTAL_ALLOC_WEIGHT * (num_blocks - a)
+        )
+
+    def set_period(self, window_len: int) -> None:
+        """period = floor(runway / 4), runway = window_len / blocks allocated
+        per step; at least 1, at most _INCREMENTAL_MAX_PERIOD."""
+        a = self.alloc_per_step or 0.0
+        self.window_len = window_len
+        if a <= 0:
+            # Nothing allocated lately: no block is leaving the window.
+            self.runway = float("inf")
+            self.period = _INCREMENTAL_MAX_PERIOD
+            return
+        self.runway = window_len / a
+        self.period = max(1, min(_INCREMENTAL_MAX_PERIOD, int(self.runway // 4)))
+
+    def forget(self, lost: set[OffloadKey]) -> None:
+        cached = self.probed_at
+        for key in lost:
+            if cached.pop(key, None) is not None:
+                self.lost += 1
+
+    def select(self, keys: list[OffloadKey]) -> list[OffloadKey]:
+        """The window keys to probe this step, in window order."""
+        self.step += 1
+        cached = self.probed_at
+        window = set(keys)
+        for key in [k for k in cached if k not in window]:
+            del cached[key]
+        due = self.step - self.period
+        quota = -(-len(cached) // self.period)
+        reprobe: set[OffloadKey] = set()
+        for key, probed in cached.items():
+            if len(reprobe) >= quota and probed > due:
+                break
+            reprobe.add(key)
+        probe = [key for key in keys if key not in cached or key in reprobe]
+        self.steps += 1
+        self.probes += len(probe)
+        self.skipped += len(keys) - len(probe)
+        self.reprobes += len(reprobe)
+        self.reprobe_max = max(self.reprobe_max, len(reprobe))
+        return probe
+
+    def update(self, probed: list[OffloadKey], host_resident: set[OffloadKey]) -> None:
+        """Remember the probed keys the host pool holds whole; forget the
+        rest (offered for a store, in flight, or held only on a peer)."""
+        cached = self.probed_at
+        step = self.step
+        for key in probed:
+            cached.pop(key, None)
+            if key in host_resident:
+                cached[key] = step
 
 
 @dataclass
@@ -638,6 +739,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_partial_blocks()
         if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
             self._enable_refresh_resident()
+        if tpu_envs.TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN:
+            self._enable_incremental_scan()
         self._flush_timing = _FlushTiming.from_env()
         self._tier_counters = _TierCounters.from_env()
 
@@ -663,6 +766,31 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: blocks nearing HBM eviction "
             "that the tier already holds are moved to the tier's Most Recently "
             "Used end."
+        )
+
+    def _enable_incremental_scan(self) -> None:
+        """Probe the tier directory only for window keys it has not answered
+        for (see `_IncrementalScan`). Needs lazy offload, and a store whose
+        eviction callback reports the keys the host pool loses; without one
+        the full scan runs."""
+        if self._lazy is None:
+            logger.warning(
+                "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN has no effect without lazy_offload"
+            )
+            return
+        if not self._raiden_manager.track_lost_keys():
+            logger.warning(
+                "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: the Raiden store has no "
+                "eviction callback, so a lost key would go unseen; the lazy "
+                "scan keeps probing every window block"
+            )
+            return
+        self._lazy.incremental = _IncrementalScan()
+        logger.info(
+            "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: the lazy scan probes only window "
+            "blocks the tier has not answered for; held keys are re-probed at "
+            "least every period = runway / 4 steps (at most %d) and on eviction",
+            _INCREMENTAL_MAX_PERIOD,
         )
 
     def _enable_partial_blocks(self) -> None:
@@ -874,10 +1002,26 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if is_partial:
                 partial_keys.add(key)
         lazy.scanned += len(keys)
+        incremental = lazy.incremental
+        if incremental is not None:
+            incremental.forget(self._raiden_manager.take_lost_keys())
         if not keys:
             lazy.refreshed = {}
+            if incremental is not None:
+                incremental.probed_at.clear()
             return set()
-        store_output = self._raiden_manager.prepare_evicting_store(keys)
+        if incremental is None:
+            store_output = self._raiden_manager.prepare_evicting_store(keys)
+        else:
+            incremental.set_period(
+                min(lazy.window_blocks, pool.free_block_queue.num_free_blocks)
+            )
+            probe_keys = incremental.select(keys)
+            host_resident: set[OffloadKey] = set()
+            store_output = self._raiden_manager.prepare_evicting_store(
+                probe_keys, host_resident
+            )
+            incremental.update(probe_keys, host_resident)
         if lazy.refresh_resident:
             self._refresh_resident_keys(keys, block_ids, store_output)
         if store_output is None or not store_output.keys_to_store:
@@ -968,25 +1112,49 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         lazy = self._lazy
         assert lazy is not None
         now = time.monotonic()
+        incremental = lazy.incremental
+        changed = lazy.stats != lazy.logged_stats
         if (
-            lazy.stats == lazy.logged_stats
+            not (changed or (incremental is not None and incremental.steps))
             or now - lazy.last_log < _LAZY_STATS_INTERVAL_S
         ):
             return
         lazy.last_log = now
-        lazy.logged_stats = Counter(lazy.stats)
-        logger.info(
-            "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
-            "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
-            "refreshed=%d",
-            lazy.stats["stored"],
-            lazy.stats["partial"],
-            lazy.stats["cancelled"],
-            lazy.stats["drained"],
-            lazy.stats["failed"],
-            len(lazy.jobs),
-            lazy.stats["refreshed"],
-        )
+        if changed:
+            lazy.logged_stats = Counter(lazy.stats)
+            logger.info(
+                "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
+                "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
+                "refreshed=%d",
+                lazy.stats["stored"],
+                lazy.stats["partial"],
+                lazy.stats["cancelled"],
+                lazy.stats["drained"],
+                lazy.stats["failed"],
+                len(lazy.jobs),
+                lazy.stats["refreshed"],
+            )
+        if incremental is not None and incremental.steps:
+            logger.info(
+                "TPURaidenOffloadingConnector: lazy incremental scan: period=%d "
+                "steps = floor(runway %.1f / 4), runway = window %d / blocks "
+                "allocated per step %.1f | steps=%d probes=%d skipped=%d "
+                "reprobes=%d (%.1f per step, max %d) lost=%d cached=%d",
+                incremental.period,
+                incremental.runway,
+                incremental.window_len,
+                incremental.alloc_per_step or 0.0,
+                incremental.steps,
+                incremental.probes,
+                incremental.skipped,
+                incremental.reprobes,
+                incremental.reprobes / incremental.steps,
+                incremental.reprobe_max,
+                incremental.lost,
+                len(incremental.probed_at),
+            )
+            incremental.steps = incremental.probes = incremental.skipped = 0
+            incremental.reprobes = incremental.reprobe_max = incremental.lost = 0
 
     def _note_lazy_store_failure(self, finished_job: FinishedJob) -> None:
         """Count a failed lazy store and keep its keys out of the next scans.
@@ -1101,6 +1269,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> KVConnectorMetadata:
         tier = self._tier_counters
         t_call = time.perf_counter() if tier is not None else 0.0
+        if self._lazy is not None and self._lazy.incremental is not None:
+            # vLLM clears this set inside build_connector_meta.
+            self._lazy.incremental.note_allocations(
+                len(self._current_batch_allocated_block_ids)
+            )
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
         base_s = time.perf_counter() - t_call if tier is not None else 0.0

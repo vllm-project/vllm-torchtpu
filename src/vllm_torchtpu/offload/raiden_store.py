@@ -433,6 +433,9 @@ class RaidenOffloadingManager(OffloadingManager):
         self.store_lookup_keys = 0
         self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
         self._evicted_keys_queue: list[OffloadKey] = []
+        # Keys that lost any sub-hash since the last `take_lost_keys`, kept
+        # only once `track_lost_keys` turned it on (the lazy incremental scan).
+        self._lost_keys: set[OffloadKey] | None = None
         # `set_eviction_callback` landed in a recent Raiden wheel; on older
         # wheels the manager still works, it just never reports removals.
         # Say so rather than silently dropping BlockRemoved events.
@@ -970,15 +973,43 @@ class RaidenOffloadingManager(OffloadingManager):
             )
         return self._admit_store_keys(keys)
 
-    def prepare_evicting_store(self, keys) -> PrepareStoreOutput | None:
+    def prepare_evicting_store(
+        self, keys, host_resident: set[OffloadKey] | None = None
+    ) -> PrepareStoreOutput | None:
         """Admit stores for HBM blocks the allocator is about to evict.
 
         The lazy-offload counterpart of `prepare_store`, answered the same
-        way: a key already resident or in flight is skipped.
+        way: a key already resident or in flight is skipped. `host_resident`,
+        when given, receives the skipped keys whose whole chain the probe found
+        in the host pool (not on a peer), the answers the lazy incremental scan
+        may reuse until `take_lost_keys` reports the key.
         """
-        return self._admit_store_keys(keys)
+        return self._admit_store_keys(keys, host_resident)
 
-    def _admit_store_keys(self, keys) -> PrepareStoreOutput | None:
+    def track_lost_keys(self) -> bool:
+        """Start collecting the keys host LRU evictions take from the pool,
+        for `take_lost_keys`. Returns False (and collects nothing) when the
+        store has no eviction callback, so a loss would go unreported."""
+        if not self._supports_eviction_callback:
+            return False
+        with self._eviction_lock:
+            if self._lost_keys is None:
+                self._lost_keys = set()
+        return True
+
+    def take_lost_keys(self) -> set[OffloadKey]:
+        """The keys that lost any sub-hash to a host LRU eviction since the
+        previous call (empty unless `track_lost_keys` is on)."""
+        with self._eviction_lock:
+            lost = self._lost_keys
+            if not lost:
+                return set()
+            self._lost_keys = set()
+        return lost
+
+    def _admit_store_keys(
+        self, keys, host_resident: set[OffloadKey] | None = None
+    ) -> PrepareStoreOutput | None:
         # The Raiden directory is the sole authority on what is stored: probe
         # it per key, so a key whose entries were displaced from the LRU is
         # re-offered here on its next appearance. A key is skipped only when
@@ -1001,6 +1032,10 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
+                if host_resident is not None and all(
+                    block.status in self._whole_host_statuses for _, block in matches
+                ):
+                    host_resident.add(key)
                 continue
             keys_to_store.append(key)
         if len(keys_to_store) > self._capacity_keys:
@@ -1043,6 +1078,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
+                if self._lost_keys is not None:
+                    self._lost_keys.add(key)
                 sub_indices = self._evicted_sub_hashes.setdefault(key, set())
                 if not sub_indices:
                     # Report eviction on the first sub-block loss: the logical
