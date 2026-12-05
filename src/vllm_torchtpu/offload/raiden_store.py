@@ -90,6 +90,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
+from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -146,6 +147,32 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+def _store_server_ip(store_server_ip: str) -> str:
+    """store_server_ip as KVCacheStore needs it.
+
+    The C++ RaidenController binds its gRPC server on
+    `store_server_ip + ":" + port` without bracketing, so a bare IPv6 literal
+    becomes `::1:27800`, which gRPC resolves as a DNS name. The bind fails
+    with only a log line, and construction then times out waiting for
+    workers. Bracketing (`[::1]`) makes it bind `[::1]:27800`. Local-only runs
+    default to 127.0.0.1 to satisfy the C++ non-empty check.
+
+    TODO(DRZDONG): `ComposeControllerAddress` in google/tpu-sync
+    `kv_cache_store.cc` joins `store_server_ip`, ":" and the port with
+    `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
+    the same fix covers the bare host that `ReshardStore`
+    (`distributed/kv_transfer/tpu_connector.py`) passes today.
+    Tracked in https://github.com/google/tpu-sync/issues/1704.
+    """
+    if not store_server_ip:
+        return "127.0.0.1"
+    if is_valid_ipv6_address(store_server_ip):
+        return f"[{store_server_ip}]"
+    return store_server_ip
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -508,8 +535,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 shard_size_bytes=1,
                 raiden_controller_port=raiden_controller_port,
                 global_registry_address=global_registry_address,
-                # Local-only runs default to 127.0.0.1 to satisfy C++ non-empty check.
-                store_server_ip=store_server_ip or "127.0.0.1",
+                store_server_ip=_store_server_ip(store_server_ip),
                 # Pool group this store's KV cache flows within (spec
                 # publication and eviction placement).
                 kv_pool_group=kv_pool_group,
@@ -3034,8 +3060,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             rank = coords.engine_rank
             # Direct workers to dial the controller on store_server_ip when configured
             # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
-            controller_address = (
-                f"{self.store_server_ip or '127.0.0.1'}:{self.raiden_controller_port}"
+            controller_address = join_host_port(
+                self.store_server_ip or "127.0.0.1", self.raiden_controller_port
             )
             backend_configs: list[object] = []
             if self.storage_config is not None:
