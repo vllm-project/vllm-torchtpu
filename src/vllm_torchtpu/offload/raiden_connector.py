@@ -830,25 +830,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
             new_fence_ids.add(job_id)
 
-        # Submit load jobs immediately: destination HBM blocks are freshly
-        # allocated and safe to write into.
-        for job_id, job in meta.load_jobs.items():
-            src_spec, dst_spec = job.src_spec, job.dst_spec
-            assert isinstance(src_spec, RaidenLoadStoreSpec)
-            assert isinstance(dst_spec, GPULoadStoreSpec)
-            device_block_ids = dst_spec.block_ids.tolist()
-            assert len(device_block_ids) == len(src_spec.keys), (
-                len(device_block_ids),
-                len(src_spec.keys),
-            )
-            manager.submit_load_job(
-                job_id,
-                src_spec.keys,
-                device_block_ids,
-                job.req_id,
-                pinned=src_spec.pinned,
-            )
-
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
         # - Synchronously drain launched stores so DMA finishes before blocks
@@ -878,6 +859,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["drained"] += 1
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        # Submit load jobs only after the flush above: a destination block may be
+        # one of the reused source blocks, and its store's device-to-host copy
+        # must finish (or be cancelled) before a load writes into it, or the
+        # store could commit a mix of old and loaded bytes under its key.
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            device_block_ids = dst_spec.block_ids.tolist()
+            assert len(device_block_ids) == len(src_spec.keys), (
+                len(device_block_ids),
+                len(src_spec.keys),
+            )
+            manager.submit_load_job(
+                job_id,
+                src_spec.keys,
+                device_block_ids,
+                job.req_id,
+                pinned=src_spec.pinned,
+            )
+
         finished_jobs = list(drained) + manager.poll_finished_jobs()
 
         if self._scheduler is not None:
