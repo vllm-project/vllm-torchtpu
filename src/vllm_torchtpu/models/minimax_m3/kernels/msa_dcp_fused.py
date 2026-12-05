@@ -378,16 +378,7 @@ def _body(
         pl.semaphore_wait(barrier, 1)
     mine_heads = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     theirs = pl.ds(pl.multiple_of(other * num_heads, num_heads), num_heads)
-    _remote(
-        q_ref,
-        q_all.at[mine_heads],
-        send_sem.at[0],
-        recv_sem.at[0],
-        axis,
-        other,
-        interpret,
-    ).start()
-    if not given:
+    if not given:  # first: the merge waits for them, the attention for the queries
         _remote(
             cand_ref,
             cand_all.at[me],
@@ -397,6 +388,15 @@ def _body(
             other,
             interpret,
         ).start()
+    _remote(
+        q_ref,
+        q_all.at[mine_heads],
+        send_sem.at[0],
+        recv_sem.at[0],
+        axis,
+        other,
+        interpret,
+    ).start()
     q_all[mine_heads] = q_ref[...]
     if not given:
         cand_all[me] = cand_ref[...]
