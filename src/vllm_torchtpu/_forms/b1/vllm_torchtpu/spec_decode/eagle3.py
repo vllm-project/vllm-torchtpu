@@ -3042,7 +3042,9 @@ class Eagle3Proposer:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        if self._dp_lockstep_sharded():
+        # q38 ix M-host (runner/w0_standin.py): an E step's loop runs at the
+        # full request count's bucket, as a step of 57 to 63 requests does.
+        if self._dp_lockstep_sharded() or getattr(runner, "_w0_e_step", False):
             num_reqs = runner.max_num_reqs
         return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
 

@@ -381,6 +381,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # no program compiles differently.
     "VLLM_TPU_GLUE_FOLD",
     "VLLM_TPU_GLUE_FOLD_CHECK",
+    # q38 ix M-host (runner/w0_standin.py): which program serves a uniform
+    # verify step's forward (the stand-in, keyed by its own graph, or the
+    # stock forward) and its trip count, an operand; no program compiles
+    # differently.
+    "VLLM_TPU_W0_STANDIN",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

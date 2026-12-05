@@ -508,6 +508,7 @@ if TYPE_CHECKING:
     VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
     VLLM_TPU_GLUE_FOLD: bool = False
+    VLLM_TPU_W0_STANDIN: float = 0.0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3343,6 +3344,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_TPU_GLUE_FOLD: run the stock ops on copies for the first N
     # folded steps and log the mismatch counts once (must be 0).
     "VLLM_TPU_GLUE_FOLD_CHECK": env_nonnegative_int("VLLM_TPU_GLUE_FOLD_CHECK", 0),
+    # q38 ix M-host (runner/w0_standin.py), a what-if: the target forward of
+    # every uniform verify step is a stand-in program of this many ms (33 to
+    # 64 requests, in the 256-token bucket) or of the stock forward's fitted
+    # time (32 requests or fewer, in their own bucket); its text is garbage.
+    # 0 or unset: off.
+    "VLLM_TPU_W0_STANDIN": env_float("VLLM_TPU_W0_STANDIN", 0.0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).
