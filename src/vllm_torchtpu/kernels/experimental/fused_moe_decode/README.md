@@ -84,7 +84,8 @@ Use it when all of these hold:
   `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
   `routed_scaling_factor` is not 1, and there are no routed input/output
   transforms.
-- `i`, `i_s` and `H / n_ranks` are multiples of 128, and `i_s <= i`.
+- `H` is a multiple of 512, `i`, `i_s` and `H / n_ranks` are multiples of 128,
+  and `i_s <= i`.
 - Experts of any size. Those whose 3 whole-expert slots do not fit VMEM
   (GLM-5.2 EP16) stream in blocks; see Design.
 
@@ -131,6 +132,11 @@ arms only with TP attention (DP 1).
   accumulator. The choice depends on expert size only, so Qwen3.5 and GLM-5.2
   TP keep whole experts and the unchanged program. The kernel name ends in
   `-ib_<ib>`.
+- **Single-rank (`n_ranks=1`) mode.** At `TP=1` (`world_size == 1`), the kernel
+  runs locally without cross-rank collectives: it skips the entry barrier,
+  omits the collective scratch buffers (`acc_bf16`, `recv`, `red`) and DMA
+  semaphores, passes `collective_id=None`, and writes the FP32 accumulator
+  directly to the output.
 - **Numerics.** Hidden states and the activated intermediate are quantized to
   FP8 with one scale per row per 512 columns, the block `gmm_v2` uses with the
   kernel off (in blocked mode the intermediate per row per block). Each block's

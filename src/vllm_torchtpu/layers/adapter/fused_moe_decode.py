@@ -66,13 +66,19 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
-from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
-    fused_moe_decode as _kernel_body,
+from vllm_torchtpu.distributed.ep_mesh import (
+    EP_AXIS_NAME,
+    build_ep_mesh,
+    build_single_rank_mesh,
+    ep_mesh_index,
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    Q_BLOCK,
     plan_weight_ring,
     vmem_bytes,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode as _kernel_body,
 )
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
@@ -576,6 +582,7 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
         or tuple(w1_scale.shape) != (e, 1, 1, two_i)
         or tuple(w2_scale.shape) != (e, 1, 1, h)
         or i % 128
+        or h % Q_BLOCK
         or h % (n_ranks * 128)
         or i_s % 128
         or i_s > i
@@ -648,6 +655,8 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         return 0
     try:
         mesh = build_ep_mesh()
+        if mesh is None:
+            mesh = build_single_rank_mesh()
     except Exception as exc:  # refuse rather than serve a wrong reduction
         logger.warning("Fused MoE decode kernel not armed: no mesh (%s)", exc)
         mesh = None
@@ -683,7 +692,7 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
         start = get_experts_start(layer) or 0
         if _RANK_BUFFER is None:
-            _RANK_BUFFER_INDEX = ep_mesh_index()
+            _RANK_BUFFER_INDEX = 0 if n_ranks == 1 else ep_mesh_index()
             _RANK_BUFFER = torch.tensor(
                 [[_RANK_BUFFER_INDEX, start]],
                 dtype=torch.int32,
