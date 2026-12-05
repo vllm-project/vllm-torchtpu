@@ -417,20 +417,23 @@ def fused_prepare(
     nsched: np.ndarray,
     md: Any,
     ctx: StepCtx,
+    adc: Any = None,
 ) -> torch.Tensor:
     """``_postfwd_fused_prepare`` with the lever on: the carry program on a
     carried chunk, else the three uploads (if they were skipped) and the
     original path; records the state for the next step."""
     st = ctx.carry
     if st is not None:
-        out = _run_carry(runner, pending, start_index, num_reqs, nsched, md, ctx, st)
+        out = _run_carry(
+            runner, pending, start_index, num_reqs, nsched, md, ctx, st, adc=adc
+        )
         if out is not None:
             return out
         _note("uploaded")
         seq_lens = upload(runner, ctx)
     input_ids_in = runner.input_ids
     seq_lens = runner._postfwd_fused_prepare(
-        seq_lens, pending, start_index, num_reqs, nsched, md
+        seq_lens, pending, start_index, num_reqs, nsched, md, adc=adc
     )
     fused = runner.__dict__.get("_postfwd_fused_out")
     if (
@@ -466,7 +469,9 @@ def _recordable(runner: Any, start_index: int, num_reqs: int, md: Any) -> bool:
     return all(r in mapped for r in runner.input_batch.req_ids[:num_reqs])
 
 
-def _run_carry(runner, pending, start_index, num_reqs, nsched, md, ctx, st):
+def _run_carry(
+    runner, pending, start_index, num_reqs, nsched, md, ctx, st, adc: Any = None
+):
     """The carried chunk's fused program; None (nothing changed) to fall back."""
     pre = runner._pre_async_results
     if md is None:
@@ -502,17 +507,23 @@ def _run_carry(runner, pending, start_index, num_reqs, nsched, md, ctx, st):
     if key not in warm and getattr(runner, "warmup_done", False):
         _note("why_cold")  # serving never compiles a new carry shape
         return None
-    out = carry_fused(st.step_delta, *args)
+    out = None
+    if adc is not None:
+        from vllm_torchtpu.runner import adapt_carry
+
+        out = adapt_carry.run_merged(runner, adc, "carry", args, key, st.step_delta)
+    if out is None:
+        out = carry_fused(st.step_delta, *args)
     warm.add(key)
     n = runner.__dict__.get("_l6_carry_n", 0) + 1
     runner._l6_carry_n = n
     every = _check_every()
     if every and n % every == 0:
-        ok, out = _self_check(
+        ok, checked = _self_check(
             runner, out, pending, start_index, num_reqs, nsched, md, ctx, st, subst
         )
         if not ok:
-            return out[0]
+            return checked[0]
     seq_lens, positions, input_ids, drafts = out
     runner.position_ids = positions
     runner.input_ids = st.input_ids
@@ -600,6 +611,9 @@ def _self_check(
     runner.position_ids = positions
     runner._postfwd_fused_out = (start_index, input_ids, drafts)
     ctx.subst_out = (cur_np, pre_np)
+    from vllm_torchtpu.runner import adapt_carry
+
+    adapt_carry.discard(runner)
     clear(runner)
     return False, (seq_lens,)
 

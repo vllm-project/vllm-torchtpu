@@ -67,6 +67,13 @@ def prepare(
     pad_and_stage: Callable[
         [Any, int, np.ndarray, np.ndarray], tuple[torch.Tensor, torch.Tensor]
     ],
+    run_merged: (
+        Callable[
+            [tuple[Any, ...], Any],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        ]
+        | None
+    ) = None,
 ) -> torch.Tensor:
     """Run deferred rejected-draft subtraction, substitution, and draft
     extraction as one compiled program; fall back to separate compiled
@@ -137,10 +144,13 @@ def prepare(
             seq_lens, runner.position_ids, num_rejected, seq_idx, pos_idx
         )
     else:
-        seq_lens, runner.position_ids, input_ids, draft_token_ids = (
-            compiled_subtract_substitute_extract(*args)
-        )
         assert key is not None
+        merged = run_merged(args, key) if run_merged is not None else None
+        seq_lens, runner.position_ids, input_ids, draft_token_ids = (
+            merged
+            if merged is not None
+            else compiled_subtract_substitute_extract(*args)
+        )
         warm.add(key)
         stats[0] += 1
         runner._postfwd_fused_out = (start_index, input_ids, draft_token_ids)
