@@ -94,6 +94,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _adaptive_verification=None,
         _thinking_budget=None,
         _routed_experts=None,
+        _device_decode=None,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(
@@ -252,6 +253,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     num_reqs = len(req_ids)
     attributes = dict(
         _routed_experts=None,
+        _device_decode=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
         _pp_is_first=True,
