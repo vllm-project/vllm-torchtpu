@@ -3533,6 +3533,30 @@ def _chunked_call(
     return _finish(out, num_tokens, block_q, head_major)
 
 
+def k27_skip_reasons(*, cache_size, page_cache_bf16, num_heads, first_head,
+                     scale_rows, prefill_precision, num_tokens) -> list[str]:
+    """Why a prefill call cannot take TPU_MINIMAX_M3_MSA_PREFILL_K27 (static,
+    read at trace time); empty when it can (`msa_attention_k27.supported`
+    aside)."""
+    precision = prefill_precision_levers(prefill_precision)
+    return [
+        name
+        for name, bad in (
+            ("no page cache", not cache_size),
+            ("bf16 page cache", page_cache_bf16),
+            ("several KV heads", num_heads != 1),
+            ("traced head", not isinstance(first_head, int)),
+            ("scale rows", not (isinstance(scale_rows, tuple)
+                                and all(isinstance(r, int) for r in scale_rows))),
+            ("no max-free", "maxfree" not in max_free_levers()),
+            ("no qk8", "qk8" not in precision),
+            ("pv8", "pv8" in precision),
+            ("<= decode tokens", num_tokens <= _DECODE_MAX_TOKENS),
+        )
+        if bad
+    ]
+
+
 def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
                first_head, **kw):
     """TPU_MINIMAX_M3_MSA_PREFILL_K27 (`msa_attention_k27`): the page-major
@@ -3547,23 +3571,15 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
     num_tokens = selected.shape[0]
     if lv is None:
         return None
-    precision = prefill_precision_levers(kw["prefill_precision"])
-    reasons = [
-        name
-        for name, bad in (
-            ("no page cache", not cache_size),
-            ("bf16 page cache", kw["page_cache_bf16"]),
-            ("several KV heads", selected.shape[1] != 1),
-            ("traced head", not isinstance(first_head, int)),
-            ("scale rows", not (isinstance(scale_rows, tuple)
-                                and all(isinstance(r, int) for r in scale_rows))),
-            ("no max-free", "maxfree" not in max_free_levers()),
-            ("no qk8", "qk8" not in precision),
-            ("pv8", "pv8" in precision),
-            ("<= decode tokens", num_tokens <= _DECODE_MAX_TOKENS),
-        )
-        if bad
-    ]
+    reasons = k27_skip_reasons(
+        cache_size=cache_size,
+        page_cache_bf16=kw["page_cache_bf16"],
+        num_heads=selected.shape[1],
+        first_head=first_head,
+        scale_rows=scale_rows,
+        prefill_precision=kw["prefill_precision"],
+        num_tokens=num_tokens,
+    )
     shape = (f"q {tuple(q.shape)} selected {tuple(selected.shape)} kv {tuple(kv_cache.shape)} "
              f"table {tuple(page_table.shape)} slots {cache_size}")
     if reasons:
