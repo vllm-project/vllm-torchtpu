@@ -213,6 +213,8 @@ class Planner:
             0,
         )
         modules = _staging_modules(staging)
+        # QWEN4_EXP_PD_FAST_ADMIT is cached on first use; the child gets the value.
+        staging._fast()
         state, self.left_out = geometry_state(staging, modules)
         env = dict(os.environ)
         env.update(
