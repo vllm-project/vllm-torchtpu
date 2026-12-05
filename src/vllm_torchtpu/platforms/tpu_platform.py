@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
+    from vllm_torchtpu.megakernel.program import Capabilities
+
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
 
@@ -374,6 +376,8 @@ class TpuPlatform(Platform):
     device_control_env_var: str = "TPU_VISIBLE_CHIPS"
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
+    # The megakernel program's capabilities (check_and_update_config), or None.
+    _megakernel_capabilities: "Capabilities | None" = None
 
     supported_quantization: list[str] = [
         "tpu_int8",
@@ -736,6 +740,10 @@ class TpuPlatform(Platform):
 
             patch_executor_for_pp_wave(vllm_config)
             _configure_pipeline_chunks(vllm_config)
+
+        from vllm_torchtpu.megakernel import backend as megakernel
+
+        cls._megakernel_capabilities = megakernel.capabilities(vllm_config)
 
         from vllm.config import CompilationMode
 
@@ -1166,6 +1174,12 @@ class TpuPlatform(Platform):
         from vllm.sampling_params import SamplingParams, SamplingType
 
         del processed_inputs
+        capabilities = cls._megakernel_capabilities
+        if isinstance(params, SamplingParams) and capabilities is not None:
+            # A megakernel program chooses tokens in its ops: only the
+            # sampling parameters it declares.
+            capabilities.check_sampling(params)
+            return
         if isinstance(params, SamplingParams):
             if params.sampling_type == SamplingType.RANDOM_SEED:
                 raise ValueError("JAX does not support per-request seed.")

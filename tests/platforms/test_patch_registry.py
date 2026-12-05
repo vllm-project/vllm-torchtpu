@@ -217,6 +217,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "_patch_vllm_packed_state_group_anchor",
         "_patch_vllm_dsv41_page_order",
+        "patch_vllm_megakernel_prompt_tokens",
         "_patch_vllm_merge_multimodal_embeddings",
         "install_engine_core",
     ]
