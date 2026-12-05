@@ -282,6 +282,13 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
     # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # EngineCore / API-server CPU affinity (inert unless VLLM_TPU_CPU_PIN_ENGINE
+    # is set, which requires VLLM_TPU_CPU_PIN=slice).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_engine_core_cpu_pin",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

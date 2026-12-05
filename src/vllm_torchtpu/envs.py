@@ -356,6 +356,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STAGE_TIMING_OFF: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
+    VLLM_TPU_CPU_PIN_ENGINE: str = "off"
     VLLM_TPU_CPU_PIN_MIGRATE: bool = False
     VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
     VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
@@ -2239,6 +2240,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CPU_PIN": lambda: os.getenv("VLLM_TPU_CPU_PIN", "off").strip().lower()
     or "off",
     "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
+    # Pin EngineCore and API-server processes to the cores worker slices leave
+    # free under VLLM_TPU_CPU_PIN=slice ("off", "reserved", or "reserved:<node>").
+    "VLLM_TPU_CPU_PIN_ENGINE": lambda: os.getenv(
+        "VLLM_TPU_CPU_PIN_ENGINE", "off"
+    ).strip()
+    or "off",
     # Move each pinned worker's private pages to its chip's NUMA node
     # (migrate_pages) and prefer that node for the step thread's new
     # allocations (worker/cpu_pinning.py, default off).
