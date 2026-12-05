@@ -18,8 +18,10 @@ What it covers (logic, on the same quantization):
   - each I-chunk's slab rows equal the shipped kernel's at that TP slice, bit for bit;
   - the chunk sum matches the S-rank TP sum: slab rows within the BF16 rounding bound
     element by element, output rel_l2 <= 5e-3 and cos >= 0.99999; the one-core
-    same-quantization math to rel_l2 <= 2e-3; and against float64 truth the one-core
-    error is at most 1.05x the TP sum's in rel_l2 and 1.5x in max-abs;
+    same-quantization math to rel_l2 <= 2e-3, and in max-abs to one output plus one
+    slab-row rounding flip; the output equals the combine of its own slab rows, bit
+    for bit; and against float64 truth the one-core error is at most 1.05x the TP
+    sum's in rel_l2 and 1.5x in max-abs;
   - padded / zero-weight / NaN-poisoned rows come out exactly 0 and finite;
   - uniform, hot-expert (multi-tile visits re-stream their chunks) and Zipf routings
     at T in {128, 512, 1000, 1024}, 128- and 256-row tiles;
@@ -105,6 +107,12 @@ def _cos_sim(got: Any, want: Any) -> float:
     if denom <= 1e-30:
         return 1.0 if float(np.linalg.norm(g - w)) <= 1e-30 else 0.0
     return float(np.dot(g, w) / denom)
+
+
+def _bf16_ulp(x: float) -> float:
+    """BF16 spacing at |x|: 2^(floor(log2 |x|) - 7); 2^-133 below the normals."""
+    _, e2 = math.frexp(abs(x))
+    return 2.0 ** (e2 - 8) if abs(x) >= 2.0**-126 else 2.0**-133
 
 
 def _quantize_fp4_kmajor(w: np.ndarray, block: int) -> tuple[np.ndarray, np.ndarray]:
@@ -895,7 +903,26 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     core's worst element can sit just above one while B0's sits below it
     (1.39x in A-w4a16-1000-zipf, with a lower rel_l2). 1.5x still catches one
     wrong output element or one token's wrong combine weights in the W4A16
-    cases, which the other bars here miss."""
+    cases, which the other bars here miss.
+
+    In W4A8 the FP8 noise sets that max-abs, so max-abs is also held against (b),
+    where the shared FP8 error cancels: max|got - same| <= S = u + c_max x
+    ulp(R_max), one flip of an output's BF16 rounding (u: the spacing at
+    max|same|) plus one slab-row flip (R_max = max|slab sum|) through the largest
+    combine coefficient. It catches a 2^-6 error in the largest output element
+    and one token's combine weights off by 2^-4, in all eight cases. S sits near
+    2u (1.76-1.89u here), so a 2u fault in one element is seen only while
+    c_max x ulp(R_max) < u, i.e. while R_max sits a binade below max|same|: the
+    bar is blind to it iff c_max x ulp(R_max) >= u, i.e. R_max in max|same|'s
+    binade (with the w2 scales raised 66/64-76/64 to put it there, a 2u fault was
+    missed in all eight cases on CPU). The stats line reports R_max and 2u / S
+    and says when S >= 2u (a report, not an assertion). The flat max-abs <= u
+    form is reported (M / u), not asserted.
+    The output also equals the local combine of its own slab rows (the replay's
+    slab) bit for bit. That covers post-slab faults only (one token's combine
+    weights, a single output element, a double routed scale); slab-side faults
+    are left to the slab bound and rel_same. Known blind spot: a single-element
+    fault of one BF16 spacing passes every form here."""
     name, act_mode, tokens, routing, tile_min, nc = case
     cfg = SHAPE_A if name == "A" else SHAPE_B
     ic, i, h = cfg["ic"], cfg["i"], cfg["h"]
@@ -916,7 +943,8 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
         w2_n_chunk=nc,
     )
     tile = int(replay.calls[-1]["name"].split("-m_")[1].split("-")[0])
-    var_slab = replay.calls[-1]["slab"].reshape(-1, h)[:n_valid].astype(np.float64)
+    own_slab = replay.calls[-1]["slab"].reshape(-1, h)
+    var_slab = own_slab[:n_valid].astype(np.float64)
     assert tile == (256 if tokens >= tile_min else 128)
     assert got.shape == (tokens, h) and np.isfinite(got).all()
 
@@ -948,6 +976,23 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     out_rounded = np.asarray(
         jnp.asarray(truth, F32).astype(BF16).astype(F32), np.float64
     )
+    # Max-abs against (b): one output flip (u) plus one slab-row flip through the
+    # largest combine coefficient. 2u / S <= 1: a 2u fault in one element passes.
+    u = _bf16_ulp(float(np.max(np.abs(same))))
+    r_max = float(np.max(np.abs(slab_sum)))
+    sq_bar = u + float(np.max(tw) * np.float32(ROUTED_SCALE)) * _bf16_ulp(r_max)
+    sq_maxabs = float(np.max(np.abs(got.astype(np.float64) - same)))
+    # The local combine (its XLA gather-sum, as replayed) of the one core's own
+    # slab: expert-major slab rows by a stable sort; invalid routes read the zero
+    # rows at `routes`.
+    routes = tw.size
+    order = np.argsort(np.where(tw != 0, ids, cfg["e"]).reshape(-1), kind="stable")
+    slab_row = np.empty(routes, np.int32)
+    slab_row[order] = np.arange(routes, dtype=np.int32)
+    slab_row = np.where(tw != 0, slab_row.reshape(tw.shape), routes)
+    coeff = jnp.where(jnp.asarray(tw) != 0, jnp.asarray(tw, F32), 0.0) * ROUTED_SCALE
+    own = jnp.asarray(own_slab)[slab_row].astype(F32)
+    own_combine = jnp.sum(own * coeff[..., None], axis=1).astype(BF16).astype(F32)
 
     def worst(y):
         """|truth| and the BF16 half-ulp there, at y's largest error."""
@@ -980,7 +1025,19 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
         gmm_w4a16_maxabs_f64=float(np.max(np.abs(gmm - truth))),
         shipped_tp_prefinal_maxabs_f64=float(np.max(np.abs(tp_f32 - truth))),
         out_rounding_maxabs_f64=float(np.max(np.abs(out_rounded - truth))),
+        # Same-quantization max-abs and its bar (asserted), R_max and the margin
+        # for a 2u fault in one element, the flat max-abs <= u form (M / u, not
+        # asserted), and the output against the combine of its own slab.
+        sq_maxabs=sq_maxabs,
+        sq_bar=sq_bar,
+        sq_maxabs_over_bar=sq_maxabs / sq_bar,
+        r_max=r_max,
+        fault_2u_over_bar=2 * u / sq_bar,
+        sq_maxabs_over_u=sq_maxabs / u,
+        own_combine_maxabs=float(np.max(np.abs(got - np.asarray(own_combine)))),
     )
+    if 2 * u <= sq_bar:
+        stats["sq_note"] = "max-abs bar cannot see a 2 U localized fault in this binade"
     print("ONECORE_NUMERICS " + json.dumps(stats), flush=True)
     assert slab_excess <= 1.0, stats
     assert stats["rel_tp"] <= 5e-3 and stats["cos_tp"] >= 0.99999, stats
@@ -988,6 +1045,9 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     assert stats["rel_f64"] <= 0.08 and stats["cos_f64"] >= 0.998, stats
     assert stats["rel_f64"] <= 1.05 * stats["shipped_tp_rel_f64"], stats
     assert stats["maxabs_f64"] <= 1.5 * stats["shipped_tp_maxabs_f64"], stats
+    assert stats["sq_maxabs"] <= stats["sq_bar"], stats
+    # Same values through the same XLA ops on CPU: exact.
+    assert stats["own_combine_maxabs"] == 0.0, stats
     if act_mode == "w4a16":
         # Same activations as GMM W4A16: only the chunked sum order differs.
         assert stats["rel_vs_gmm"] <= 5e-3 and stats["cos_vs_gmm"] >= 0.9999, stats
