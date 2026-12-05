@@ -210,7 +210,7 @@ pip install \
 | `--extra multimodal` | Installs PyAV, SciPy, SoundFile, soxr, `mistral_common[audio]`, and TorchAudio for audio decoding and resampling. |
 | `--extra benchmarking` | Installs `lm-eval`, `evalscope`, `datasets`, and `runai-model-streamer[gcs]`. |
 
-For `vllm-omni` multimodal and diffusion models on TPU, install [`vllm-omni-torchtpu`](https://github.com/vllm-project/vllm-omni-torchtpu).
+For `vllm-omni` multimodal and diffusion models on TPU, install [`vllm-omni-torchtpu`](https://github.com/vllm-project/vllm-omni-torchtpu) (which targets `vllm-torchtpu==0.33.0` for now).
 
 For audio inputs, add the multimodal extra. It belongs to `vllm-torchtpu-core`, so a PyPI install names that package:
 

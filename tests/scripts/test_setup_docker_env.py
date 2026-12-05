@@ -176,9 +176,9 @@ class TestSetupDockerEnv(unittest.TestCase):
         self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", expected_tag)])
 
     def test_unsupported_target_fails_fast(self) -> None:
-        proc, calls = self._run(target="bogus", meta_leg="", manifest_rc=0)
+        proc, calls = self._run(target="omni", meta_leg="", manifest_rc=0)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("Unsupported target 'bogus'; expected dev.", proc.stderr)
+        self.assertIn("Unsupported target 'omni'; expected dev.", proc.stderr)
         self.assertEqual(_docker_calls(calls, "build"), [])
         self.assertEqual(_meta_sets(calls), [])
 
