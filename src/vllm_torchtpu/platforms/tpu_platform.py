@@ -39,6 +39,7 @@ from vllm_torchtpu import (
     patch_registry,
     rope_in_graph_flag,
 )
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -1119,6 +1120,9 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
+        # A malformed tpu_compile section fails here, where the config is first
+        # known, not in each worker that arms the options.
+        compile_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "

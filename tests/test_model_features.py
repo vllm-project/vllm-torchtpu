@@ -48,7 +48,8 @@ def _config():
         model_config=SimpleNamespace(
             architectures=["UnrelatedForCausalLM"],
             architecture="UnrelatedForCausalLM",
-        )
+        ),
+        additional_config={},
     )
 
 
