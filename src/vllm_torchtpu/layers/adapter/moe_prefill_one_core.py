@@ -90,8 +90,13 @@ def _gmm_statics(*, topk: int, activation: str) -> dict[str, Any]:
 
 
 def _note_trace(tokens: int, gate_edge: int) -> None:
+    """Runs in the op's body, which JAX traces when the op is lowered, outside
+    the model's Dynamo trace. So the stage's admission tally is logged here, at
+    the first trace and again if it changed (a drafter loaded later), and each
+    new token count once."""
     global _trace_count
     _trace_count += 1
+    _log_admission()
     if tokens in _traced_tokens:
         return
     _traced_tokens.add(tokens)
@@ -227,6 +232,12 @@ def arm_moe_prefill_one_core(quant_method: Any, layer: Any, *, activation: str) 
     if reason is not None:
         _admission["refused"][reason] += 1
         setattr(quant_method, _OP_ATTR, None)
+        logger.warning(
+            "one-core MoE prefill: MoE layer refused (%d refused, %d armed so far): %s",
+            sum(_admission["refused"].values()),
+            _admission["armed"],
+            reason,
+        )
         return False
     gate_edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
     statics = _gmm_statics(
@@ -259,10 +270,10 @@ def _log_admission() -> None:
 
 
 def moe_prefill_one_core_supported(quant_method: Any) -> bool:
-    """Whether admission gave this layer's quant method the op. Also logs the
-    stage's admission tally the first time a forward sees it, and again if it
-    changed (a drafter loaded later)."""
-    _log_admission()
+    """Whether admission gave this layer's quant method the op. An attribute
+    read only: it runs inside the model's Dynamo trace, where a logger call is
+    not traceable under ``fullgraph=True``. Refusals are logged at load and the
+    tally from the op's body."""
     return getattr(quant_method, _OP_ATTR, None) is not None
 
 
