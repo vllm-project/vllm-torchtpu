@@ -333,6 +333,9 @@ class Program(Protocol):
     # The stored module's bench layout (mesh index, rank, device id, coords,
     # core; Flash Ruling 144 L687); None when it records none.
     stored_layout: Any
+    # How its meta words show rows dropped at a cap (runner/w0_check.py
+    # ``CapRefusal``; Flash Ruling 147 L702); None until its cut states it.
+    cap_refusal: Any
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -558,6 +561,7 @@ class TestDoubleProgram:
     kv_source = None
     key_source = None
     stored_layout = None
+    cap_refusal = None
     rank_order = None
 
     def __init__(

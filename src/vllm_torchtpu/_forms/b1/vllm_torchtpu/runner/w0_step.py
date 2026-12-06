@@ -1208,6 +1208,7 @@ class W0:
         )
         pspec = program.spec
         check_mesh_order(self.mesh_order, program.rank_order)
+        self.watch.refusal = program.cap_refusal
         if int(tp.rank_in_group) == 0:
             stored = program.stored_layout
             diff = layout_differences(self.layout, stored)
@@ -1836,13 +1837,14 @@ class W0:
     def _drain(self) -> None:
         """Reads the last program steps' words (their programs are enqueued
         before this one, so the reads wait on nothing later), logs what they
-        hold, and disarms the program when any rank read an over-cap flag."""
+        hold, and disarms the program when any rank read rows dropped at a cap."""
         if not self.watch.pending:
             return
         lines = self.watch.drain(lambda t: t.cpu().numpy())
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
         for line in lines:
-            logger.warning("q38 W0 %s (rank %d)", line, rank)
+            log = logger.info if line.startswith("META ") else logger.warning
+            log("q38 W0 %s (rank %d)", line, rank)
         self.watch.disarm(self._any_rank(self.watch.seen is not None))
         if self.watch.disarmed is not None and lines:
             logger.error("q38 W0 disarmed: %s", self.watch.disarmed)
@@ -2244,9 +2246,10 @@ class W0:
         missed = [v for v in self.verdicts if v[1] and v[2]]
         logger.info(
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
-            "(fail %d, plant missed %d); hash %s; over-cap steps %d, rowfinite "
-            "steps %d (%d rows); most expert-list entries %d, sorted rows %d (rank "
-            "0); disarmed %s",
+            "(fail %d, plant missed %d); hash %s; steps dropping rows at a cap %d "
+            "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
+            "refuses nothing); rowfinite steps %d (%d rows, diagnostic); the leg's "
+            "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -2256,6 +2259,9 @@ class W0:
             len(missed),
             self.hash_state,
             self.watch.overcap_steps,
+            self.watch.refusal or "no cap form stated: lanes logged only",
+            self.watch.overflow_steps,
+            self.watch.meta_steps,
             self.watch.rowfinite_steps,
             self.watch.rowfinite_rows,
             self.watch.max_entries,

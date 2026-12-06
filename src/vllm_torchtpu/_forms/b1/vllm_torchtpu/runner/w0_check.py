@@ -368,19 +368,57 @@ def row_norm_errors(
 META_ENTRIES = 0
 META_SORTED = 1
 META_OVERCAP = 2
+# The experts item's caps (Flash Ruling 147 L702): touched-list entries a
+# rank's layer holds (the worst case of 2,560 picks over 64 experts in tiles
+# of 32 rows: (2560 + 64 x 31) / 32) and sorted rows it takes.
+SLOTS_CAP = 142
+SORTED_CAP = 3840
+
+
+@dataclasses.dataclass(frozen=True)
+class CapRefusal:
+    """When a program step dropped rows at a cap (an entry clamped at the slots
+    cap or a row not taken at the sorted cap, in any experts item; Flash
+    Ruling 147 L702), in the form the program's meta words state: lanes 0
+    and 1 as counts before the clamp, over the caps (``dropped_lane``
+    None), or a lane holding the dropped count."""
+
+    slots_cap: int = SLOTS_CAP
+    sorted_cap: int = SORTED_CAP
+    dropped_lane: int | None = None
+
+    def dropped(self, words) -> str | None:
+        """What dropped rows in a step's meta words, or None."""
+        if self.dropped_lane is not None:
+            n = int(words[self.dropped_lane])
+            return f"{n} rows dropped (meta[{self.dropped_lane}])" if n else None
+        entries, rows = int(words[META_ENTRIES]), int(words[META_SORTED])
+        bad = []
+        if entries > self.slots_cap:
+            bad.append(f"entries {entries} > slots cap {self.slots_cap}")
+        if rows > self.sorted_cap:
+            bad.append(f"sorted rows {rows} > sorted cap {self.sorted_cap}")
+        return "; ".join(bad) or None
 
 
 @dataclasses.dataclass
 class StepWatch:
     """The program's per-step words, read on the host one program step late
-    (before the next program step runs): the over-cap flag (``meta`` word
-    ``META_OVERCAP``) must be 0, and a non-zero one is counted, logged with
-    its step and, once the ranks agree that one of them saw it
-    (``disarm``), disarms the program for the rest of the run, since its
-    writes are in place; the live rows rowfinite selected out (``rowfinite``:
-    a count, or a flag per row that names the requests) must be 0 and are
-    logged with their requests."""
+    (before the next program step runs). Each step's meta lanes 0-2 are
+    logged (``META`` lines). Lane ``META_OVERCAP`` is list1's tile overflow
+    OR, the ordinary path on every live step (Flash Ruling 147 L702): it is
+    counted as a share of steps and refuses nothing. Rows dropped at a cap
+    (``refusal``, a ``CapRefusal``; None until the program's cut states its
+    form, the lanes logged only) are counted, logged with the step and, once
+    the ranks agree that one of them saw it (``disarm``), disarm the program
+    for the rest of the run, since its writes are in place. The live rows
+    rowfinite selected out (``rowfinite``: a count, or a flag per row that
+    names the requests) are logged with their requests, a diagnostic until
+    Compare's two-sided control reads (L706)."""
 
+    refusal: CapRefusal | None = None
+    meta_steps: int = 0
+    overflow_steps: int = 0
     overcap_steps: int = 0
     rowfinite_steps: int = 0
     rowfinite_rows: int = 0
@@ -394,7 +432,7 @@ class StepWatch:
     pending: list = dataclasses.field(default_factory=list)
 
     def disarm(self, any_rank: bool) -> None:
-        """Disarms the program when any rank read an over-cap flag."""
+        """Disarms the program when any rank read rows dropped at a cap."""
         if any_rank and self.disarmed is None:
             self.disarmed = self.seen or "an over-cap flag read on another rank"
 
@@ -411,18 +449,27 @@ class StepWatch:
         for step, phase, req_ids, window, meta, rowfinite in self.pending:
             if meta is not None:
                 words = np.asarray(to_host(meta)).reshape(-1)
-                self.max_entries = max(self.max_entries, int(words[META_ENTRIES]))
-                self.max_sorted = max(self.max_sorted, int(words[META_SORTED]))
-                flag = int(words[META_OVERCAP])
-                if flag:
+                entries, rows = int(words[META_ENTRIES]), int(words[META_SORTED])
+                self.max_entries = max(self.max_entries, entries)
+                self.max_sorted = max(self.max_sorted, rows)
+                overflow = int(words[META_OVERCAP])
+                self.meta_steps += 1
+                self.overflow_steps += bool(overflow)
+                lines.append(
+                    f"META {phase} step {step}: lanes 0-2 = {entries}, {rows}, "
+                    f"{overflow} (most entries, most sorted rows, list1 tile overflow "
+                    "OR; lane 2 refuses nothing)"
+                )
+                why = self.refusal.dropped(words) if self.refusal is not None else None
+                if why:
                     self.overcap_steps += 1
                     if self.seen is None:
-                        self.seen = f"over-cap flag {flag} at {phase} step {step}"
+                        self.seen = (
+                            f"rows dropped at a cap at {phase} step {step}: {why}"
+                        )
                     lines.append(
-                        f"OVERCAP {phase} step {step}: meta[{META_OVERCAP}] = {flag} "
-                        f"(entries {int(words[META_ENTRIES])}, sorted rows "
-                        f"{int(words[META_SORTED])}); the program is disarmed for the "
-                        "rest of the run"
+                        f"OVERCAP {phase} step {step}: {why}; the program is disarmed "
+                        "for the rest of the run"
                     )
             if rowfinite is not None:
                 v = np.asarray(to_host(rowfinite))
@@ -444,7 +491,8 @@ class StepWatch:
                     named = f"requests {reqs}" if v.size > 1 else "requests not named"
                     lines.append(
                         f"ROWFINITE {phase} step {step}: {count} live rows selected "
-                        f"out ({named})"
+                        f"out ({named}; diagnostic until Compare's two-sided control, "
+                        "L706)"
                     )
         self.pending.clear()
         return lines

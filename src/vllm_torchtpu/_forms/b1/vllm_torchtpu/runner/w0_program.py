@@ -398,6 +398,7 @@ class StepServeProgram:
                 layers=tuple(int(x) for x in g["layers"]),
             )
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
+        self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
         self.kv_source = kv_source_of(operands, writes, binding)
         self.key_source = key_source_of(operands, writes, binding)
         self.module = None
@@ -900,9 +901,32 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
 
 
 DERIVED_WRITE_SET = "derived_write_set"
+# The sidecar's statement of how ex.meta shows rows dropped at a cap (Flash
+# Ruling 147 L702): {"form": "pre_clamp"} (lanes 0 and 1 are counts before
+# the clamp over every experts item, against "slots_cap" and "sorted_cap"),
+# or {"form": "dropped_lane", "lane": n}.
+META_CAPS_KEY = "meta_caps"
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
 LAYOUT_KEY = "layout"
+
+
+def cap_refusal_of(spec: dict | None):
+    """The engine's cap test from the sidecar's ``META_CAPS_KEY``, None
+    without one (the lanes are then logged only); another form refuses."""
+    from vllm_torchtpu.runner.w0_check import SLOTS_CAP, SORTED_CAP, CapRefusal
+
+    if not spec:
+        return None
+    form = spec.get("form")
+    if form == "pre_clamp":
+        return CapRefusal(
+            int(spec.get("slots_cap", SLOTS_CAP)),
+            int(spec.get("sorted_cap", SORTED_CAP)),
+        )
+    if form == "dropped_lane":
+        return CapRefusal(dropped_lane=int(spec["lane"]))
+    raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
 
 
 def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:

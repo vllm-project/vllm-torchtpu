@@ -327,36 +327,110 @@ def test_mesh_order_must_be_the_programs():
         w0_step.check_mesh_order(tuple(range(8)), tpu7x)
 
 
-def test_step_watch_reads_the_overcap_flag_and_rowfinite_rows():
+def test_step_watch_logs_the_meta_lanes_and_lane_2_refuses_nothing():
+    """cmp-qsainside L695: list1's overflow OR (meta lane 2) is set on every
+    live step by design; it is logged and counted, never disarming."""
     watch = w0_check.StepWatch()
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :3] = [140, 3800, 1]
+    watch.push(7, "serving", ("a",), W, meta, None)
+    (line,) = watch.drain(lambda t: t)
+    assert line.startswith("META serving step 7: lanes 0-2 = 140, 3800, 1")
+    assert watch.overflow_steps == 1 and watch.overcap_steps == 0
+    assert watch.seen is None
+    watch.disarm(False)
+    assert watch.disarmed is None
+    # With no cap form stated, counts past the caps are logged only.
+    meta[0, :2] = [500, 9000]
+    watch.push(8, "serving", ("a",), W, meta, None)
+    assert len(watch.drain(lambda t: t)) == 1 and watch.seen is None
+    assert (watch.meta_steps, watch.overflow_steps) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "refusal, words, fires",
+    [
+        (w0_check.CapRefusal(), [142, 3840, 1], None),
+        (w0_check.CapRefusal(), [143, 100, 0], "entries 143 > slots cap 142"),
+        (w0_check.CapRefusal(), [10, 3841, 1], "sorted rows 3841 > sorted cap 3840"),
+        # The caps lowered (Ruling 147 L702's control): a routing past each.
+        (
+            w0_check.CapRefusal(slots_cap=4, sorted_cap=10),
+            [5, 3, 0],
+            "entries 5 > slots cap 4",
+        ),
+        (
+            w0_check.CapRefusal(slots_cap=4, sorted_cap=10),
+            [2, 11, 0],
+            "sorted rows 11 > sorted cap 10",
+        ),
+        (w0_check.CapRefusal(dropped_lane=3), [999, 9999, 1, 0], None),
+        (w0_check.CapRefusal(dropped_lane=3), [1, 1, 0, 7], "7 rows dropped (meta[3])"),
+    ],
+)
+def test_step_watch_disarms_on_rows_dropped_at_a_cap(refusal, words, fires):
+    """Flash Ruling 147 L702: either form (pre-clamp counts over the caps, or
+    a dropped-count lane) fires the watch; lane 2 never does."""
+    watch = w0_check.StepWatch(refusal=refusal)
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, : len(words)] = words
+    watch.push(5, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    watch.disarm(watch.seen is not None)
+    if fires is None:
+        assert len(lines) == 1 and watch.disarmed is None
+    else:
+        assert lines[1].startswith("OVERCAP serving step 5: " + fires)
+        assert watch.overcap_steps == 1 and fires in watch.disarmed
+
+
+def test_cap_form_from_the_sidecar():
+    assert wp_cap(None) is None
+    assert wp_cap({"form": "pre_clamp"}) == w0_check.CapRefusal(142, 3840)
+    assert wp_cap({"form": "dropped_lane", "lane": 3}).dropped_lane == 3
+    with pytest.raises(RuntimeError, match="not known"):
+        wp_cap({"form": "other"})
+
+
+def wp_cap(spec):
+    from vllm_torchtpu.runner import w0_program
+
+    return w0_program.cap_refusal_of(spec)
+
+
+def test_step_watch_reads_the_refusal_flag_and_rowfinite_rows():
+    watch = w0_check.StepWatch(refusal=w0_check.CapRefusal(dropped_lane=2))
     meta = np.zeros(8, np.int32)
     rf = np.zeros(16, np.int32)
     host = lambda t: t  # noqa: E731
     watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, rf)
-    assert watch.drain(host) == [] and watch.seen is None
+    assert [ln.split(":")[0] for ln in watch.drain(host)] == ["META serving step 1"]
+    assert watch.seen is None
     watch.disarm(False)
     assert watch.disarmed is None
     # A flag per row names the requests (rows 5 and 9 of 4-row windows).
     rf2 = rf.copy()
     rf2[[5, 9]] = 1
     watch.push(2, "serving", ("a", "b", "c", "d"), W, meta, rf2)
-    (line,) = watch.drain(host)
+    (_, line) = watch.drain(host)
     assert "2 live rows" in line and "['b', 'c']" in line
     # A count names none.
     watch.push(3, "serving", ("a",), W, None, np.array([3], np.int32))
     (line,) = watch.drain(host)
     assert "3 live rows" in line and "not named" in line
     assert (watch.rowfinite_steps, watch.rowfinite_rows) == (2, 5)
-    # The over-cap flag: counted, logged with its step, disarming once the
-    # ranks agree.
+    # The refusal flag (here on lane 2): counted, logged with its step,
+    # disarming once the ranks agree.
     over = meta.copy()
     over[w0_check.META_OVERCAP] = 1
     watch.push(4, "serving", ("a",), W, over, None)
-    (line,) = watch.drain(host)
+    (_, line) = watch.drain(host)
     assert line.startswith("OVERCAP serving step 4")
     assert watch.overcap_steps == 1 and watch.disarmed is None
     watch.disarm(True)
-    assert watch.disarmed == "over-cap flag 1 at serving step 4"
+    assert watch.disarmed == (
+        "rows dropped at a cap at serving step 4: 1 rows dropped (meta[2])"
+    )
     # Another rank's flag disarms this one too.
     other = w0_check.StepWatch()
     other.disarm(True)
@@ -366,21 +440,21 @@ def test_step_watch_reads_the_overcap_flag_and_rowfinite_rows():
 def test_step_watch_reads_compares_counter_outputs():
     """Compare's ex.meta [8, 128] (row 0: most entries, most sorted rows,
     over-cap OR) and ex.fin [rows, 128] (lane 0 a flag a row)."""
-    watch = w0_check.StepWatch()
+    watch = w0_check.StepWatch(refusal=w0_check.CapRefusal())
     meta = np.zeros((8, 128), np.int32)
     meta[0, :3] = [120, 3100, 0]
     fin = np.zeros((16, 128), np.int32)
     fin[6, :] = 1
     watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, fin)
-    (line,) = watch.drain(lambda t: t)
+    (_, line) = watch.drain(lambda t: t)
     assert "1 live rows" in line and "['b']" in line
     assert (watch.max_entries, watch.max_sorted) == (120, 3100)
     meta2 = meta.copy()
-    meta2[0, :3] = [142, 3840, 1]
+    meta2[0, :3] = [143, 3840, 1]
     watch.push(2, "serving", ("a",), W, meta2, None)
-    (line,) = watch.drain(lambda t: t)
-    assert "entries 142, sorted rows 3840" in line and watch.seen is not None
-    assert (watch.max_entries, watch.max_sorted) == (142, 3840)
+    (_, line) = watch.drain(lambda t: t)
+    assert "entries 143 > slots cap 142" in line and watch.seen is not None
+    assert (watch.max_entries, watch.max_sorted) == (143, 3840)
 
 
 def test_rowfinite_read_on_rank_0_only():
@@ -397,8 +471,9 @@ def test_rowfinite_read_on_rank_0_only():
     assert [(a[4], a[5]) for a in pushed] == [("META", None), ("META", "FIN")]
 
 
-def test_serve_mode_disarms_after_an_overcap_step(monkeypatch):
+def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.watch.refusal = w0_check.CapRefusal(dropped_lane=w0_check.META_OVERCAP)
     w.sink = "sink"
     w.plant_off = "off"
     w.other_roles = ["meta", "rowfinite"]
