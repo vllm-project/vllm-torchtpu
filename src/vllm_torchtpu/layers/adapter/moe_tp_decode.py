@@ -646,33 +646,53 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str, ep_ar=None):
                 x, scores, bias, is_pad, *weights, statics, axis, *prequant
             ).astype(x.dtype)
         partial = _tp_chain(x, scores, bias, is_pad, *weights, statics, e0.reshape(()))
-        if _ep_ar_takes(ep_ar, n, partial):
+        chunk = _ep_ar_chunk(ep_ar, n, partial)
+        if chunk:
             assert ep_ar is not None
             r = rank.reshape(1)
-            block = rotated_collectives.reduce_scatter(
-                partial, r, jnp.asarray(ep_ar[1]), axis=axis
+            # Chunk c's reduce-scatter leaves this core row block `rank` of
+            # chunk c; gathering each chunk's blocks puts every chunk's rows
+            # back in order, so the result is the psum's layout.
+            block = rotated_collectives.reduce_scatter_chunks(
+                partial, r, jnp.asarray(ep_ar[1]), axis=axis, chunk=chunk
             )
-            return rotated_collectives.all_gather(
-                block, r, jnp.asarray(ep_ar[0]), axis=axis
+            return rotated_collectives.all_gather_chunks(
+                block,
+                r,
+                jnp.asarray(ep_ar[0]),
+                axis=axis,
+                chunk=chunk // rotated_collectives.CORES,
             )
         return lax.psum(partial, axis)
 
     return body
 
 
-def _ep_ar_takes(ep_ar, n: int, partial) -> bool:
-    """TPU_MOE_EP_PREFILL_ROTATED_AR: whether an n-row step's psum runs as the
-    rotated reduce-scatter + all-gather (static: decided per traced shape)."""
+# TPU_MOE_EP_PREFILL_ROTATED_AR: rows per rotated reduce-scatter call. The
+# kernel keeps 45 [rows / 16, hidden / 3] bf16 slots in VMEM (~11.8 MB at 1024
+# rows and hidden 6144), so larger steps run in chunks.
+_EP_AR_CHUNKS = (1024, 512, 256)
+
+
+def _ep_ar_chunk(ep_ar, n: int, partial) -> int:
+    """TPU_MOE_EP_PREFILL_ROTATED_AR: the chunk rows an n-row step's psum runs
+    in as the rotated reduce-scatter + all-gather, or 0 for the psum (static:
+    decided per traced shape)."""
     if ep_ar is None or n < envs.TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS:
-        return False
+        return 0
+    if partial.dtype != jnp.bfloat16:
+        return 0
     hidden = int(partial.shape[1])
-    return (
-        partial.dtype == jnp.bfloat16
-        and rotated_collectives.reduce_scatter_supports(n, hidden)
-        and rotated_collectives.all_gather_supports(
-            n // rotated_collectives.CORES, hidden
-        )
-    )
+    for chunk in _EP_AR_CHUNKS:
+        if (
+            n % chunk == 0
+            and rotated_collectives.reduce_scatter_supports(chunk, hidden)
+            and rotated_collectives.all_gather_supports(
+                chunk // rotated_collectives.CORES, hidden
+            )
+        ):
+            return chunk
+    return 0
 
 
 def _ep_ar_tables(mesh, statics: _OpStatics) -> tuple | None:
