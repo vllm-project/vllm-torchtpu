@@ -94,7 +94,8 @@ def _verdict(stats, used, planted_row=False):
     top_w = top.copy()
     if planted_row:
         top_w[0] += 1
-    sink = np.sort(rng.integers(0, 500, (rows, 6)), axis=1)
+    ctx = [40_000] * 4 + [120_000] * 4 + [100] * 4
+    sink = _sink(ctx, rows, rng)
     return wc.shadow_verdict(
         mixed=(mixed_w, mixed),
         streams=(streams, streams),
@@ -102,8 +103,35 @@ def _verdict(stats, used, planted_row=False):
         sink=(sink, sink),
         written=[("gdn", stats, used, BOUNDS)],
         live_rows=live,
-        ctx=[40_000] * 4 + [120_000] * 4 + [100] * 4,
+        ctx=ctx,
+        sink_lens=ctx,
+        sink_ratio=RATIO,
     )
+
+
+RATIO, TOPK = 4, 2048
+
+
+def _sink_row(n, rng, groups=None):
+    """A selection as qsa_rpa.selected_tokens makes it for a row of ``n``
+    tokens: TOPK // RATIO groups of RATIO tokens (every group when fewer, else
+    ``groups`` or a random choice), the partial group's tokens, -1 pads."""
+    full = n // RATIO
+    if groups is None:
+        k = TOPK // RATIO
+        groups = np.arange(full) if full <= k else rng.choice(full, k, replace=False)
+    ids = (np.asarray(groups)[:, None] * RATIO + np.arange(RATIO)).reshape(-1).tolist()
+    ids += list(range(full * RATIO, n))
+    row = np.full(TOPK + RATIO - 1, -1, np.int32)
+    row[: len(ids)] = ids
+    return row
+
+
+def _sink(ctx, rows, rng):
+    out = np.full((rows, TOPK + RATIO - 1), -1, np.int32)
+    for r, n in enumerate(ctx):
+        out[r] = _sink_row(n, rng)
+    return out
 
 
 def test_shadow_passes_when_program_and_stock_agree():
@@ -140,18 +168,127 @@ def test_shadow_tolerates_rounding_inside_the_bound():
     assert v.metrics["written_gdn"][0]["unequal_words"] > 0
 
 
-def test_row_max_rel_and_sink_overlap():
+def test_row_max_rel():
     a = np.ones((4, 3))
     b = np.ones((4, 3))
     assert wc.row_max_rel(a, b, 4) == 0.0
     a[3, 1] = np.nan
     assert wc.row_max_rel(a, b, 4) == float("inf")
     assert wc.row_max_rel(a, b, 3) == 0.0
-    sa = np.array([[1, 2, 3, -1], [4, 5, 6, 7]])
-    sb = np.array([[3, 2, 1, -1], [4, 5, 6, 8]])
-    o = wc.sink_overlap(sa, sb, 2)
-    assert o["rows_equal"] == 0.5 and o["rows_differ"] == 1
-    assert o["mean_overlap"] == pytest.approx((1 + 0.75) / 2)
+
+
+# The sink (Flash Ruling 148 L709) -------------------------------------------------
+
+# Two requests a context bin, window 4: rows 0-7 short (1,000 tokens, 250
+# groups), 8-15 at 40k, 16-23 at 120k; rows 24-31 the step's pad rows.
+WIN = 4
+SINK_CTX = [1_000] * 8 + [40_000] * 8 + [120_000] * 8
+SINK_LIVE = len(SINK_CTX)
+
+
+def _sinks(seed=3):
+    """Stock's sink with each row as long as its position (row j of a
+    request attends ``ctx - WIN + 1 + j`` tokens), and W0's equal to it."""
+    rng = np.random.default_rng(seed)
+    stock = _sink([_row_len(r) for r in range(SINK_LIVE)], SINK_LIVE, rng)
+    w0 = np.full((SINK_LIVE + 8, stock.shape[1]), -1, np.int32)
+    w0[:SINK_LIVE] = stock
+    return w0, stock
+
+
+def _row_len(r):
+    return SINK_CTX[r] - WIN + 1 + r % WIN
+
+
+def _check(w0, stock):
+    return wc.sink_check(w0, stock, SINK_LIVE, SINK_CTX, RATIO)
+
+
+def _swap_groups(row, r, k, rng):
+    """Row ``r`` of ``row`` with ``k`` of its selected groups replaced by
+    unselected ones."""
+    n = _row_len(r)
+    ids = row[row >= 0]
+    full = n // RATIO
+    groups = sorted(set((ids[ids < full * RATIO] // RATIO).tolist()))
+    free = np.setdiff1d(np.arange(full), groups)
+    keep = groups[k:]
+    return _sink_row(
+        n, rng, groups=np.concatenate([keep, rng.choice(free, k, replace=False)])
+    )
+
+
+def test_sink_check_passes_equal_sinks_and_logs_its_statistic():
+    w0, stock = _sinks()
+    m, fails = _check(w0, stock)
+    assert fails == []
+    assert m["rows_equal"] == 1.0 and (m["exact_rows"], m["overlap_rows"]) == (8, 16)
+    assert m["mean_overlap"] == 1.0 and m["lowest"]["ctx"] in (40_000, 120_000)
+    assert set(m["mean_by_ctx"]) == {"32768-100000", ">100000"}
+
+
+def test_sink_check_takes_a_long_row_within_the_overlap_line():
+    """Part 3: two groups of 512 swapped in one 40k row (2,048 group tokens
+    and its row's 2 partial-group tokens) reads 2,042 / 2,050, inside both
+    lines."""
+    w0, stock = _sinks()
+    rng = np.random.default_rng(5)
+    w0[9] = _swap_groups(stock[9], 9, 2, rng)
+    m, fails = _check(w0, stock)
+    assert fails == [], fails
+    assert m["lowest"] == {
+        "overlap": pytest.approx(2042 / 2050),
+        "row": 9,
+        "ctx": 40_000,
+    }
+    assert m["rows_equal"] == pytest.approx(23 / 24)
+
+
+@pytest.mark.parametrize(
+    "plant, reason",
+    [
+        # The unit controls that must fail (L709): an unwritten sink, zeros
+        # and -1 everywhere, and a valid sink rotated by one request.
+        ("zeros", "live rows with a repeated id"),
+        ("minus_one", "live rows with a count unlike stock's row"),
+        ("rotated", "rows with at most 512 groups unlike stock's set"),
+        ("pad", "pad rows not -1 (first row 24)"),
+        ("outside", "an id outside the request's context (first row 2)"),
+        ("repeat", "a repeated id (first row 1)"),
+        (
+            "short_swap",
+            "1 of 8 rows with at most 512 groups unlike stock's set (first row 4",
+        ),
+        ("long_low", "sink: row 17 overlap"),
+        ("long_mean", "sink: mean overlap"),
+    ],
+)
+def test_sink_check_fails(plant, reason):
+    w0, stock = _sinks()
+    rng = np.random.default_rng(7)
+    if plant == "zeros":
+        w0[:] = 0
+    elif plant == "minus_one":
+        w0[:] = -1
+    elif plant == "rotated":
+        w0[:SINK_LIVE] = np.roll(stock, WIN, axis=0)
+    elif plant == "pad":
+        w0[SINK_LIVE, 0] = 0
+    elif plant == "outside":
+        w0[2, 0] = 1_000 + WIN
+    elif plant == "repeat":
+        w0[1, 1] = w0[1, 0]
+    elif plant == "short_swap":
+        # Row 4 attends 997 tokens: a token past them but inside the request's
+        # context passes part 1 and fails part 2.
+        w0[4, 0] = 998
+    elif plant == "long_low":
+        w0[17] = _swap_groups(stock[17], 17, 64, rng)  # 448 / 512
+    elif plant == "long_mean":
+        for r in range(8, SINK_LIVE):
+            w0[r] = _swap_groups(stock[r], r, 8, rng)  # 504 / 512 each
+    m, fails = _check(w0, stock)
+    assert any(reason in f for f in fails), fails
 
 
 # Read-back -------------------------------------------------------------------

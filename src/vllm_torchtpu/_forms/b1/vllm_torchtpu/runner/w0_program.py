@@ -386,9 +386,10 @@ class StepServeProgram:
             "out.streams": ((b.rows, b.hc * b.hidden), torch.bfloat16),
             "out.mixed": ((b.rows, b.hidden), torch.bfloat16),
             "qsa.sink": ((b.sink_rows, b.sink_width), torch.int32),
-            # ex.fin: row r every lane 1 where the experts' finite select took a
-            # non-finite value out of live row r; ex.meta: row 0 lanes 0-2 the
-            # most entries, the most sorted rows a layer took, the over-cap OR.
+            # ex.fin: row r lane 0 is 1 where the experts' finite select took a
+            # non-finite value out of live row r, and the lane FIN_LIVE_KEY
+            # names carries the live rows; ex.meta: row 0 lanes 0-2 the most
+            # entries, the most sorted rows a layer took, the over-cap OR.
             "ex.fin": ((b.rows, 128), torch.int32),
             "ex.meta": ((8, 128), torch.int32),
         }
@@ -406,6 +407,13 @@ class StepServeProgram:
             )
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
+        self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
+        if self.side is not None and "ex.fin" in want and self.fin_live is None:
+            raise W0ProgramError(
+                f"the stored module returns ex.fin and its sidecar states no "
+                f"{FIN_LIVE_KEY} form: the engine has no value to check its write by "
+                "(Flash Ruling 148 L711)"
+            )
         self.kv_source = kv_source_of(operands, writes, binding)
         self.key_source = key_source_of(operands, writes, binding)
         self.module = None
@@ -914,6 +922,13 @@ DERIVED_WRITE_SET = "derived_write_set"
 # cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
 # before the clamp, against "slots_cap" and "sorted_cap").
 META_CAPS_KEY = "meta_caps"
+# The sidecar's statement of the value ex.fin's write carries that the
+# engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
+# "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
+# lane 1 by default) or {"form": "live_count"[, "lane": n]} (lane n of row 0
+# is the live row count).
+FIN_LIVE_KEY = "fin_live"
+FIN_LIVE_FORMS = ("live_mask", "live_count")
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
 LAYOUT_KEY = "layout"
@@ -940,6 +955,19 @@ def cap_refusal_of(spec: dict | None):
     if form == "dropped_lane":
         return CapRefusal(dropped_lane=int(spec.get("lane", META_DROPPED)))
     raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
+
+
+def fin_live_of(spec: dict | None):
+    """The engine's ex.fin prediction from the sidecar's ``FIN_LIVE_KEY``,
+    None without one; another form refuses."""
+    from vllm_torchtpu.runner.w0_check import FinLive
+
+    if not spec:
+        return None
+    form = spec.get("form")
+    if form not in FIN_LIVE_FORMS:
+        raise W0ProgramError(f"the sidecar's {FIN_LIVE_KEY} form {form!r} is not known")
+    return FinLive(lane=int(spec.get("lane", 1)), form=form)
 
 
 def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:

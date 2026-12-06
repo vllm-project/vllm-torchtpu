@@ -98,7 +98,11 @@ class Fixture:
         self.valid = torch.zeros(T, dtype=torch.bool)
         self.valid[: live * W] = True
         self.sinks_passed = []
-        self.stock_sel = 7
+        # A selection a row: five token ids inside every request's 50-token
+        # context, -1 on the step's pad rows (the sink check, L709).
+        self.sel = torch.full((T, 5), -1, dtype=torch.int32)
+        self.sel[: live * W] = torch.arange(5, dtype=torch.int32)
+        self.stock_sel = self.sel.clone()
         self.md = {
             name: SimpleNamespace(
                 mamba_state_indices=torch.tensor(pages[i], dtype=torch.int32),
@@ -134,7 +138,7 @@ class Fixture:
         tables = w0_tables.plant_tables(self.tables(), plant, W)
         x_in = w0_tables.entry_rows(self.x, tables["live"], W, plant)
         self.run_layers(tables, x_in)
-        sel = torch.full((T, 5), 7, dtype=torch.int32)
+        sel = self.sel.clone()
         sink[:T] = sel
         mixed = x_in.reshape(T, 4, HIDDEN).mean(1)
         return mixed, x_in.clone(), self.x.clone(), sel, torch.ones(1)
@@ -174,6 +178,7 @@ def _w0(f: Fixture, schedule):
     w.keys = None
     w.watch = w0_step.w0_check.StepWatch()
     w.times = w0_step.w0_check.ProgramTimes()
+    w.binding = SimpleNamespace(ratio=4)
 
     def fill_program(indices, read, context_lens, positions, valid):
         t = w0_tables.fill_tables(
@@ -268,15 +273,17 @@ def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, cpu):
     # The program wrote its sink rows into the private buffer only; the
     # engine's sink holds stock's rows and its row past the step is untouched.
     assert f.sinks_passed == [w.shadow_sink]
-    assert (w.shadow_sink[:T] == 7).all()
-    assert (w.sink[:T] == 7).all() and (w.sink[T] == -1).all()
+    assert torch.equal(w.shadow_sink[:T], f.sel)
+    assert torch.equal(w.sink[:T], f.sel) and (w.sink[T] == -1).all()
 
 
 def test_shadow_compares_the_returned_sink_rows(monkeypatch, cpu):
-    """The compare takes the program's returned sink rows against the rows
-    stock wrote into the engine's sink, over the live rows."""
+    """The compare takes the program's returned sink rows (the step's rows,
+    pad rows included) against the rows stock wrote into the engine's sink,
+    over the live rows: another selection of as many ids inside the context
+    fails part 2 on these short contexts."""
     f = Fixture(PAGES_OK)
-    f.stock_sel = 9
+    f.stock_sel = f.sel + 5
     w = _w0(f, Schedule())
     seen = {}
     verdict = w0_step.w0_check.shadow_verdict
@@ -290,9 +297,12 @@ def test_shadow_compares_the_returned_sink_rows(monkeypatch, cpu):
     monkeypatch.setattr(w0_step.w0_check, "shadow_verdict", spy)
     _run(f, w, monkeypatch, cpu)
     program, stock = seen["sink"]
-    assert program.shape == stock.shape == (f.live * W, 5)
-    assert (program == 7).all() and (stock == 9).all()
-    assert seen["metrics"]["sink"]["rows_differ"] == f.live * W
+    assert program.shape == (T, 5) and stock.shape == (f.live * W, 5)
+    assert (program == f.sel.numpy()).all()
+    assert (stock == f.sel.numpy()[: f.live * W] + 5).all()
+    assert seen["sink_lens"] == [50 + W] * (f.live * W) and seen["sink_ratio"] == 4
+    m = seen["metrics"]["sink"]
+    assert m["rows_equal"] == 0.0 and m["exact_unequal"] == f.live * W
     assert torch.equal(f.pool, f.stock_only())
 
 

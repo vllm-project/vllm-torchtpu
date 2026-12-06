@@ -18,10 +18,10 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_torchtpu.runner import w0_check, w0_step, w0_tables
 from vllm_torchtpu.runner import w0_interface as wi
 from vllm_torchtpu.runner import w0_operands as wo
 from vllm_torchtpu.runner import w0_program as wp
-from vllm_torchtpu.runner import w0_step, w0_tables
 
 DATA = "/home/benliangw_google_com/workspace/tmp/v2-compare/cmp-w0serve/data"
 OPS = os.path.join(DATA, "w0-operands.json")
@@ -608,6 +608,26 @@ def test_key_source_where_the_per_owner_key_and_ring_tables_are_laid():
     assert src.capacity({o.name: o.shape for o in p.spec.operands}) > 0
     spec = dataclasses.replace(p.spec, in_place=())
     w0_step.check_spec(spec, _binding(), 384, 16, "shadow", p.kv_source, src)
+
+
+def test_stored_ex_fin_needs_its_liveness_form(tmp_path, monkeypatch):
+    """Flash Ruling 148 L711: a stored module that returns ex.fin states the
+    value its write carries for the engine to check (fin_live); without it
+    the module is refused, and with it the program carries the form."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    assert _program(module=side).fin_live is None
+    with open(side) as fh:
+        d = json.load(fh)
+    d["outputs"] = [*d["outputs"], "ex.fin", "ex.meta"]
+    with open(side, "w") as fh:
+        json.dump(d, fh)
+    with pytest.raises(wp.W0ProgramError, match="states no fin_live form"):
+        _program(module=side)
+    d[wp.FIN_LIVE_KEY] = {"form": "live_mask", "lane": 1}
+    with open(side, "w") as fh:
+        json.dump(d, fh)
+    assert _program(module=side).fin_live == w0_check.FinLive(lane=1, form="live_mask")
 
 
 def test_derived_write_set_from_the_sidecar(tmp_path, monkeypatch):

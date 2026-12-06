@@ -336,6 +336,10 @@ class Program(Protocol):
     # How its meta words show rows dropped at a cap (runner/w0_check.py
     # ``CapRefusal``; Flash Ruling 147 L702); None until its cut states it.
     cap_refusal: Any
+    # The value its ex.fin write carries that the engine predicts each step
+    # (runner/w0_check.py ``FinLive``; Flash Ruling 148 L711); None for a
+    # program that returns no ex.fin.
+    fin_live: Any
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -562,6 +566,7 @@ class TestDoubleProgram:
     key_source = None
     stored_layout = None
     cap_refusal = None
+    fin_live = None
     rank_order = None
 
     def __init__(

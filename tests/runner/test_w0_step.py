@@ -332,25 +332,120 @@ def test_step_watch_logs_the_meta_lanes_and_lane_2_refuses_nothing():
     live step by design; it is logged and counted, never disarming."""
     watch = w0_check.StepWatch()
     meta = np.zeros((8, 128), np.int32)
-    meta[0, :3] = [140, 3800, 1]
+    meta[0, :3] = [140, 3700, 1]
     watch.push(7, "serving", ("a",), W, meta, None)
     (line,) = watch.drain(lambda t: t)
-    assert line.startswith("META serving step 7: lanes 0-2 = 140, 3800, 1")
+    assert line.startswith("META serving step 7: lanes 0-2 = 140, 3700, 1")
     assert watch.overflow_steps == 1 and watch.overcap_steps == 0
     assert watch.seen is None
     watch.disarm(False)
     assert watch.disarmed is None
-    # With no cap form stated, counts past the caps are logged only.
-    meta[0, :2] = [500, 9000]
+    # The experts item's worst case is live.
+    meta[0, :2] = [142, 3760]
     watch.push(8, "serving", ("a",), W, meta, None)
     assert len(watch.drain(lambda t: t)) == 1 and watch.seen is None
     assert (watch.meta_steps, watch.overflow_steps) == (2, 2)
 
 
 @pytest.mark.parametrize(
+    "words, why",
+    [
+        # An unwritten buffer, and d298d153's bit patterns (float words).
+        ([0, 0, 0], "lane 0 = 0 outside 1-142; lane 1 = 0 outside 1-3760"),
+        ([0, 120, 0], "lane 0 = 0 outside 1-142"),
+        ([12, 0, 1], "lane 1 = 0 outside 1-3760"),
+        (
+            [1065353216, 1065353216, 1],
+            "lane 0 = 1065353216 outside 1-142; lane 1 = 1065353216 outside 1-3760",
+        ),
+        ([-1, 50, 0], "lane 0 = -1 outside 1-142"),
+        ([142, 3761, 0], "lane 1 = 3761 outside 1-3760"),
+    ],
+)
+def test_step_watch_disarms_on_meta_not_live(words, why):
+    """Flash Ruling 148 L711: lane 0 in 1-142 and lane 1 in 1-3,760 on every
+    rank and step; outside, "meta not live", counted, and disarmed (with no
+    cap form stated too)."""
+    watch = w0_check.StepWatch()
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, : len(words)] = words
+    watch.push(3, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    assert lines[1] == (
+        f"META NOT LIVE serving step 3: {why}; the program is disarmed for the "
+        "rest of the run"
+    )
+    watch.disarm(watch.seen is not None)
+    assert watch.meta_dead_steps == 1 and watch.disarmed.startswith("meta not live")
+
+
+def _fin(rows, live, lane=1, flags=(), flag=1):
+    fin = np.zeros((rows, 128), np.int32)
+    fin[:live, lane] = 1
+    for r in flags:
+        fin[r, 0] = flag
+    return fin
+
+
+@pytest.mark.parametrize(
+    "fin, fires",
+    [
+        (_fin(16, 8), None),
+        (_fin(16, 8, flags=(5,)), None),  # a flagged live row is still live
+        (np.zeros((16, 128), np.int32), "unlike the live mask of 8 rows on 8 rows"),
+        (
+            np.ones((16, 128), np.int32),
+            "unlike the live mask of 8 rows on 8 rows (first row 8",
+        ),
+        (_fin(16, 4), "on 4 rows (first row 4: 0)"),  # another step's rows
+        (_fin(16, 12), "on 4 rows (first row 8: 1)"),
+        (np.zeros((16, 1), np.int32), "has no lane 1"),
+        # Compare's lane 0 terms: 0 or 1, and 0 on every pad row.
+        (_fin(16, 8, flags=(2,), flag=2), "lane 0 not 0 or 1 on 1 rows (first row 2)"),
+        (_fin(16, 8, flags=(10,)), "lane 0 set on 1 pad rows (first row 10)"),
+    ],
+)
+def test_step_watch_disarms_on_fin_not_live(fin, fires):
+    """Flash Ruling 148 L711, the proposed ex.fin form: lane 1 of row r is 1
+    for each live row, 0 for each pad row; a mismatch disarms."""
+    watch = w0_check.StepWatch(fin_live=w0_check.FinLive())
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :2] = [10, 100]
+    watch.push(4, "serving", ("a", "b"), W, meta, fin)
+    lines = watch.drain(lambda t: t)
+    watch.disarm(watch.seen is not None)
+    assert watch.fin_steps == 1
+    if fires is None:
+        assert not any("NOT LIVE" in ln for ln in lines) and watch.disarmed is None
+    else:
+        (line,) = [ln for ln in lines if ln.startswith("FIN NOT LIVE")]
+        assert fires in line, line
+        assert watch.fin_dead_steps == 1 and watch.disarmed.startswith(
+            "ex.fin not live"
+        )
+
+
+def test_fin_live_count_form_and_the_sidecar():
+    count = w0_check.FinLive(form="live_count")
+    fin = np.zeros((16, 128), np.int32)
+    fin[0, 1] = 8
+    assert count.mismatch(fin, 8) is None
+    assert count.mismatch(fin, 9) == "live count 8, 9 expected"
+    from vllm_torchtpu.runner import w0_program
+
+    assert w0_program.fin_live_of(None) is None
+    assert w0_program.fin_live_of({"form": "live_mask"}) == w0_check.FinLive()
+    assert w0_program.fin_live_of({"form": "live_count", "lane": 2}) == (
+        w0_check.FinLive(lane=2, form="live_count")
+    )
+    with pytest.raises(RuntimeError, match="not known"):
+        w0_program.fin_live_of({"form": "flag"})
+
+
+@pytest.mark.parametrize(
     "refusal, words, fires",
     [
-        (w0_check.CapRefusal(), [142, 3840, 1], None),
+        (w0_check.CapRefusal(), [142, 3760, 1], None),
         (w0_check.CapRefusal(), [143, 100, 0], "entries 143 > slots cap 142"),
         (w0_check.CapRefusal(), [10, 3841, 1], "sorted rows 3841 > sorted cap 3840"),
         # The caps lowered (Ruling 147 L702's control): a routing past each.
@@ -364,7 +459,7 @@ def test_step_watch_logs_the_meta_lanes_and_lane_2_refuses_nothing():
             [2, 11, 0],
             "sorted rows 11 > sorted cap 10",
         ),
-        (w0_check.CapRefusal(dropped_lane=3), [999, 9999, 1, 0], None),
+        (w0_check.CapRefusal(dropped_lane=3), [100, 2000, 1, 0], None),
         (w0_check.CapRefusal(dropped_lane=3), [1, 1, 0, 7], "7 rows dropped (meta[3])"),
     ],
 )
@@ -409,6 +504,7 @@ def wp_cap(spec):
 def test_step_watch_reads_the_refusal_flag_and_rowfinite_rows():
     watch = w0_check.StepWatch(refusal=w0_check.CapRefusal(dropped_lane=2))
     meta = np.zeros(8, np.int32)
+    meta[:2] = [10, 100]
     rf = np.zeros(16, np.int32)
     host = lambda t: t  # noqa: E731
     watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, rf)
@@ -460,8 +556,9 @@ def test_step_watch_reads_compares_counter_outputs():
     meta2 = meta.copy()
     meta2[0, :3] = [143, 3840, 1]
     watch.push(2, "serving", ("a",), W, meta2, None)
-    (_, line) = watch.drain(lambda t: t)
+    (_, line, dead) = watch.drain(lambda t: t)
     assert "entries 143 > slots cap 142" in line and watch.seen is not None
+    assert dead.startswith("META NOT LIVE") and "rows dropped" in watch.seen
     assert (watch.max_entries, watch.max_sorted) == (143, 3840)
 
 
@@ -474,9 +571,16 @@ def test_rowfinite_read_on_rank_0_only():
     outs = ("m", "s", "x", "sel", "FIN", "META")
     w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
     w._watch_push(d, outs)
+    assert w.watch.name_rows is False
     w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
     w._watch_push(d, outs)
+    assert w.watch.name_rows is True
     assert [(a[4], a[5]) for a in pushed] == [("META", None), ("META", "FIN")]
+    # With a liveness form every rank reads ex.fin (Flash Ruling 148 L711).
+    w.watch.fin_live = w0_check.FinLive()
+    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+    w._watch_push(d, outs)
+    assert pushed[-1][5] == "FIN" and w.watch.name_rows is False
 
 
 def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):
@@ -489,6 +593,7 @@ def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):
 
     def step(i, p, kw, plant, sk, host):
         meta = torch.zeros(8, dtype=torch.int32)
+        meta[:2] = torch.tensor([10, 100])
         meta[w0_check.META_OVERCAP] = flags.pop(0)
         return ("m", "s", "x", "sel", meta, torch.zeros(256, dtype=torch.int32))
 
@@ -779,10 +884,12 @@ def test_plane_verdict_bounds_code_steps_and_nan():
         mixed=(np.ones((4, 2)), np.ones((4, 2))),
         streams=(np.ones((4, 2)), np.ones((4, 2))),
         top1=(np.zeros(4), np.zeros(4)),
-        sink=(np.zeros((4, 3)), np.zeros((4, 3))),
+        sink=(np.full((4, 3), -1), np.full((4, 3), -1)),
         written=[],
         live_rows=4,
         ctx=[10] * 4,
+        sink_lens=[10] * 4,
+        sink_ratio=4,
     )
     stats[0, 3] = 3
     planes = [("qsa_kv", stats, 2, names, 256)]

@@ -7,7 +7,8 @@ gates 3 to 5), host side.
   verdict of a shadow step from the program's and the stock program's
   outputs: mixed rows and streams (largest row relative error over the live
   rows), logits top-1 agreement on the live rows (at least 98%), the sink
-  (rows equal, mean overlap), and the written bytes per span class and region
+  (``sink_check``: exact on ids, set-equal on short contexts, overlap on the
+  rest), and the written bytes per span class and region
   (``compare_spans`` stats: largest |W0 - stock| / largest |stock|, unequal
   words). The context lengths of the compared rows are logged, with counts
   above 32k and 100k tokens.
@@ -162,23 +163,111 @@ def top1_agree(ta: np.ndarray, tb: np.ndarray, rows: int) -> float:
     return float(np.mean(np.asarray(ta[:rows]) == np.asarray(tb[:rows])))
 
 
-def sink_overlap(sa: np.ndarray, sb: np.ndarray, rows: int) -> dict[str, float]:
-    """Rows of two sinks as sets of selected token ids (-1 ignored): the
-    share of equal rows and the mean |A & B| / max(|A|, |B|)."""
-    if rows <= 0:
-        return {"rows_equal": 1.0, "mean_overlap": 1.0, "rows_differ": 0}
-    equal, overlap = 0, 0.0
-    for r in range(rows):
-        a = set(int(v) for v in sa[r] if v >= 0)
-        b = set(int(v) for v in sb[r] if v >= 0)
+# The sink on a shadow step (Flash Ruling 148 L709). A row holds the token ids
+# the target's last QSA layer selected for that token row (top groups of
+# ``ratio`` tokens each, then the partial group's tokens, -1 pads), which
+# draft step 0 reads. On live rows:
+# (1) exact on every row: as many ids as stock's row, distinct, each inside
+#     the request's context; the step's pad rows -1 throughout;
+# (2) a row whose request context holds at most SINK_EXACT_GROUPS groups
+#     selects every group, so its set equals stock's; such rows stay out of
+#     the overlap mean;
+# (3) every other row: mean overlap at least SINK_MEAN_MIN and no row under
+#     SINK_ROW_MIN (the lead's line until the first pod table).
+SINK_EXACT_GROUPS = 512
+SINK_MEAN_MIN = 0.99
+SINK_ROW_MIN = 0.9
+
+
+def _ctx_bin(n: int) -> str:
+    lo = 0
+    for mark in CTX_MARKS:
+        if n <= mark:
+            return f"{lo}-{mark}"
+        lo = mark
+    return f">{lo}"
+
+
+def sink_check(
+    w: np.ndarray, s: np.ndarray, live_rows: int, lens: Sequence[int], ratio: int
+) -> tuple[dict[str, Any], list[str]]:
+    """The program's sink rows ``w`` (the step's rows, pad rows included)
+    against stock's ``s`` on the ``live_rows`` live rows, ``lens`` each live
+    row's request context in tokens (its computed tokens plus the step's
+    window): the step's metrics and its failures by the three parts above."""
+    w = np.asarray(w)
+    s = np.asarray(s)
+    count, repeat, outside = [], [], []
+    exact_rows, exact_bad = 0, []
+    equal = 0
+    overlaps: list[tuple[float, int, int]] = []
+    for r in range(live_rows):
+        ids = w[r][w[r] != -1]
+        ref = s[r][s[r] != -1]
+        n = int(lens[r])
+        if ids.size != ref.size:
+            count.append(r)
+        if np.unique(ids).size != ids.size:
+            repeat.append(r)
+        if ids.size and (int(ids.min()) < 0 or int(ids.max()) >= n):
+            outside.append(r)
+        a, b = set(ids.tolist()), set(ref.tolist())
         equal += a == b
-        denom = max(len(a), len(b))
-        overlap += 1.0 if denom == 0 else len(a & b) / denom
-    return {
-        "rows_equal": equal / rows,
-        "mean_overlap": overlap / rows,
-        "rows_differ": rows - equal,
+        if n // ratio <= SINK_EXACT_GROUPS:
+            exact_rows += 1
+            if a != b:
+                exact_bad.append(r)
+        else:
+            denom = max(len(a), len(b))
+            overlaps.append((1.0 if denom == 0 else len(a & b) / denom, r, n))
+    pad = w[live_rows:]
+    pad_bad = [live_rows + int(i) for i in np.nonzero((pad != -1).any(axis=1))[0]]
+    m: dict[str, Any] = {
+        "rows_equal": equal / live_rows if live_rows else 1.0,
+        "exact_rows": exact_rows,
+        "exact_unequal": len(exact_bad),
+        "overlap_rows": len(overlaps),
+        "mean_overlap": float(np.mean([o for o, _, _ in overlaps]))
+        if overlaps
+        else 1.0,
+        "lowest": None,
+        "mean_by_ctx": {},
     }
+    if overlaps:
+        low = min(overlaps)
+        m["lowest"] = {"overlap": low[0], "row": low[1], "ctx": low[2]}
+        bins: dict[str, list[float]] = {}
+        for o, _, n in overlaps:
+            bins.setdefault(_ctx_bin(n), []).append(o)
+        m["mean_by_ctx"] = {k: float(np.mean(v)) for k, v in bins.items()}
+    fails = []
+    for name, rows in (
+        ("a count unlike stock's row", count),
+        ("a repeated id", repeat),
+        ("an id outside the request's context", outside),
+    ):
+        if rows:
+            fails.append(
+                f"sink: {len(rows)} live rows with {name} (first row {rows[0]})"
+            )
+    if pad_bad:
+        fails.append(f"sink: {len(pad_bad)} pad rows not -1 (first row {pad_bad[0]})")
+    if exact_bad:
+        r = exact_bad[0]
+        fails.append(
+            f"sink: {len(exact_bad)} of {exact_rows} rows with at most "
+            f"{SINK_EXACT_GROUPS} groups unlike stock's set (first row {r}, "
+            f"ctx {int(lens[r])})"
+        )
+    if overlaps and not m["mean_overlap"] >= SINK_MEAN_MIN:
+        fails.append(f"sink: mean overlap {m['mean_overlap']:.4f} < {SINK_MEAN_MIN}")
+    if overlaps and not m["lowest"]["overlap"] >= SINK_ROW_MIN:
+        low = m["lowest"]
+        fails.append(
+            f"sink: row {low['row']} overlap {low['overlap']:.4f} < {SINK_ROW_MIN} "
+            f"(ctx {low['ctx']})"
+        )
+    return m, fails
 
 
 def ctx_census(ctx: Sequence[int]) -> dict[str, int]:
@@ -257,8 +346,12 @@ def shadow_verdict(
     ctx: Sequence[int],
     planes: Sequence[tuple[str, np.ndarray, int, Sequence[str], int]] = (),
     row_norms: Sequence[tuple[str, np.ndarray, np.ndarray, int, Sequence[str]]] = (),
+    sink_lens: Sequence[int],
+    sink_ratio: int,
 ) -> ShadowVerdict:
-    """The verdict of one shadow step: (W0, stock) pairs of each output, per
+    """The verdict of one shadow step: (W0, stock) pairs of each output (the
+    sink's W0 side the step's rows, pad rows included, checked by
+    ``sink_check`` with ``sink_lens`` and ``sink_ratio``), per
     row class ``(name, compare stats, used spans, region bounds)``, per
     row-norm class ``(name, compare_rows stats, layer of each span, used
     spans, row kinds)`` (``row_norm_errors``: a bf16 row fails past
@@ -273,10 +366,10 @@ def shadow_verdict(
         "mixed_row_max_rel": row_max_rel(*mixed, live_rows),
         "streams_row_max_rel": row_max_rel(*streams, live_rows),
         "top1_agree": top1_agree(*top1, live_rows),
-        "sink": sink_overlap(*sink, live_rows),
         "ctx": ctx_census(ctx),
         "live_rows": live_rows,
     }
+    m["sink"], sink_fails = sink_check(*sink, live_rows, sink_lens, sink_ratio)
     if not m["mixed_row_max_rel"] <= ROW_MAX_REL:
         reasons.append(
             f"mixed row_max_rel {m['mixed_row_max_rel']:.4g} > {ROW_MAX_REL}"
@@ -287,6 +380,7 @@ def shadow_verdict(
         )
     if not m["top1_agree"] >= TOP1_MIN:
         reasons.append(f"top-1 agreement {m['top1_agree']:.4f} < {TOP1_MIN}")
+    reasons += sink_fails
     for name, stats, used, bounds in written:
         errs = region_errors(stats, used, len(bounds))
         m[f"written_{name}"] = errs
@@ -377,6 +471,72 @@ META_DROPPED = 3
 # of 32 rows: (2560 + 64 x 31) / 32) and sorted rows it takes.
 SLOTS_CAP = 142
 SORTED_CAP = 3840
+# The counters' liveness (Flash Ruling 148 L711): a meta write on a program
+# step holds, on every rank, at least one entry and one sorted row and at
+# most the experts item's worst case, 142 entries and 3,760 rows for 2,560
+# picks a rank (SORTED_CAP keeps 80 rows over it). Zeros, an unwritten buffer
+# and another output's words fall outside.
+META_ENTRIES_LIVE = (1, SLOTS_CAP)
+META_SORTED_LIVE = (1, 3760)
+
+
+def meta_not_live(words) -> str | None:
+    """Why a step's meta words are not a live write, or None."""
+    entries, rows = int(words[META_ENTRIES]), int(words[META_SORTED])
+    bad = []
+    lo, hi = META_ENTRIES_LIVE
+    if not lo <= entries <= hi:
+        bad.append(f"lane 0 = {entries} outside {lo}-{hi}")
+    lo, hi = META_SORTED_LIVE
+    if not lo <= rows <= hi:
+        bad.append(f"lane 1 = {rows} outside {lo}-{hi}")
+    return "; ".join(bad) or None
+
+
+@dataclasses.dataclass(frozen=True)
+class FinLive:
+    """The value ex.fin's write carries that the engine predicts on every
+    program step and rank (Flash Ruling 148 L711), in the form the program's
+    sidecar states: ``live_mask``, lane ``lane`` of row r is 1 for each live
+    row and 0 for each pad row; ``live_count``, lane ``lane`` of row 0 is the
+    live row count. Either way lane 0, the rowfinite flag, is 0 or 1, and 0 on
+    every pad row."""
+
+    lane: int = 1
+    form: str = "live_mask"
+
+    def mismatch(self, v, live: int) -> str | None:
+        """How the step's ex.fin words differ from the prediction for
+        ``live`` live rows, or None."""
+        v = np.asarray(v)
+        if v.ndim != 2 or v.shape[1] <= self.lane:
+            return f"ex.fin {list(v.shape)} has no lane {self.lane}"
+        bad = []
+        col = v[:, self.lane]
+        if self.form == "live_count":
+            if int(col[0]) != live:
+                bad.append(f"live count {int(col[0])}, {live} expected")
+        else:
+            want = (np.arange(col.size) < live).astype(col.dtype)
+            off = np.nonzero(col != want)[0]
+            if off.size:
+                r = int(off[0])
+                bad.append(
+                    f"lane {self.lane} unlike the live mask of {live} rows on "
+                    f"{off.size} rows (first row {r}: {int(col[r])})"
+                )
+        flag = v[:, 0]
+        off = np.nonzero((flag != 0) & (flag != 1))[0]
+        if off.size:
+            bad.append(
+                f"lane 0 not 0 or 1 on {off.size} rows (first row {int(off[0])})"
+            )
+        off = np.nonzero(flag[live:])[0]
+        if off.size:
+            bad.append(
+                f"lane 0 set on {off.size} pad rows (first row {live + int(off[0])})"
+            )
+        return "; ".join(bad) or None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -411,19 +571,29 @@ class StepWatch:
     (before the next program step runs). Each step's meta lanes 0-2 are
     logged (``META`` lines). Lane ``META_OVERCAP`` is list1's tile overflow
     OR, the ordinary path on every live step (Flash Ruling 147 L702): it is
-    counted as a share of steps and refuses nothing. Rows dropped at a cap
-    (``refusal``, a ``CapRefusal``; None until the program's cut states its
-    form, the lanes logged only) are counted, logged with the step and, once
-    the ranks agree that one of them saw it (``disarm``), disarm the program
-    for the rest of the run, since its writes are in place. The live rows
-    rowfinite selected out (``rowfinite``: a count, or a flag per row that
-    names the requests) are logged with their requests, a diagnostic until
-    Compare's two-sided control reads (L706)."""
+    counted as a share of steps and refuses nothing. Three things disarm the
+    program for the rest of the run, since its writes are in place, once the
+    ranks agree that one of them saw one (``disarm``); each is counted and
+    logged with its step: rows dropped at a cap (``refusal``, a
+    ``CapRefusal``; None until the program's cut states its form, the lanes
+    logged only), meta words that are not a live write (``meta_not_live``,
+    on every rank and step), and ex.fin words unlike the engine's prediction
+    (``fin_live``, a ``FinLive``, the form the program's sidecar states).
+    The live rows rowfinite selected out (``rowfinite``: a count, or a flag
+    per row that names the requests) are logged with their requests, a
+    diagnostic until Compare's two-sided control reads (L706)."""
 
     refusal: CapRefusal | None = None
+    fin_live: FinLive | None = None
+    # Whether this rank logs the rowfinite rows (rank 0: the flags are the
+    # same on every rank, which each check ex.fin's liveness).
+    name_rows: bool = True
     meta_steps: int = 0
     overflow_steps: int = 0
     overcap_steps: int = 0
+    meta_dead_steps: int = 0
+    fin_steps: int = 0
+    fin_dead_steps: int = 0
     rowfinite_steps: int = 0
     rowfinite_rows: int = 0
     # The most entries and sorted rows any step's layer took (how near the
@@ -436,9 +606,16 @@ class StepWatch:
     pending: list = dataclasses.field(default_factory=list)
 
     def disarm(self, any_rank: bool) -> None:
-        """Disarms the program when any rank read rows dropped at a cap."""
+        """Disarms the program when any rank read rows dropped at a cap or
+        counters that are not live."""
         if any_rank and self.disarmed is None:
-            self.disarmed = self.seen or "an over-cap flag read on another rank"
+            self.disarmed = (
+                self.seen or "dropped rows or dead counters read on another rank"
+            )
+
+    def _saw(self, why: str) -> None:
+        if self.seen is None:
+            self.seen = why
 
     def push(
         self, step: int, phase: str, req_ids, window: int, meta, rowfinite
@@ -467,22 +644,37 @@ class StepWatch:
                 why = self.refusal.dropped(words) if self.refusal is not None else None
                 if why:
                     self.overcap_steps += 1
-                    if self.seen is None:
-                        self.seen = (
-                            f"rows dropped at a cap at {phase} step {step}: {why}"
-                        )
+                    self._saw(f"rows dropped at a cap at {phase} step {step}: {why}")
                     lines.append(
                         f"OVERCAP {phase} step {step}: {why}; the program is disarmed "
                         "for the rest of the run"
                     )
+                dead = meta_not_live(words)
+                if dead:
+                    self.meta_dead_steps += 1
+                    self._saw(f"meta not live at {phase} step {step}: {dead}")
+                    lines.append(
+                        f"META NOT LIVE {phase} step {step}: {dead}; the program is "
+                        "disarmed for the rest of the run"
+                    )
             if rowfinite is not None:
                 v = np.asarray(to_host(rowfinite))
+                if self.fin_live is not None:
+                    self.fin_steps += 1
+                    off = self.fin_live.mismatch(v, len(req_ids) * window)
+                    if off:
+                        self.fin_dead_steps += 1
+                        self._saw(f"ex.fin not live at {phase} step {step}: {off}")
+                        lines.append(
+                            f"FIN NOT LIVE {phase} step {step}: {off}; the program is "
+                            "disarmed for the rest of the run"
+                        )
                 # A flag a row in lane 0 of [rows, 128] (Compare's ex.fin), or
                 # flat flags, or a count.
                 v = v[:, 0] if v.ndim == 2 else v.reshape(-1)
                 rows = np.nonzero(v)[0] if v.size > 1 else np.zeros(0, np.int64)
                 count = int(rows.size) if v.size > 1 else int(v[0])
-                if count:
+                if count and self.name_rows:
                     self.rowfinite_steps += 1
                     self.rowfinite_rows += count
                     reqs = sorted(

@@ -1263,6 +1263,7 @@ class W0:
         pspec = program.spec
         check_mesh_order(self.mesh_order, program.rank_order)
         self.watch.refusal = program.cap_refusal
+        self.watch.fin_live = program.fin_live
         if int(tp.rank_in_group) == 0:
             stored = program.stored_layout
             diff = layout_differences(self.layout, stored)
@@ -1876,28 +1877,34 @@ class W0:
         """The step's meta words and rowfinite count, kept for ``_drain``."""
         self.program_steps += 1
         got = dict(zip(self.other_roles, outs[4:]))
-        # ex.fin is the same on every rank: rank 0 reads it. The meta words are
-        # each rank's own (its experts' counts), so every rank reads them.
-        first = self.tp is None or int(self.tp.rank_in_group) == 0
+        # Every rank reads its meta words (its experts' counts) and checks
+        # ex.fin's liveness (Flash Ruling 148 L711); the rowfinite flags are
+        # the same on every rank, so rank 0 alone names their rows.
+        self.watch.name_rows = self.tp is None or int(self.tp.rank_in_group) == 0
+        rowfinite = got.get("rowfinite")
+        if self.watch.fin_live is None and not self.watch.name_rows:
+            rowfinite = None
         self.watch.push(
             self.program_steps,
             d.phase,
             d.req_ids,
             self.k + 1,
             got.get("meta"),
-            got.get("rowfinite") if first else None,
+            rowfinite,
         )
 
     def _drain(self) -> None:
         """Reads the last program steps' words (their programs are enqueued
         before this one, so the reads wait on nothing later), logs what they
-        hold, and disarms the program when any rank read rows dropped at a cap."""
+        hold, and disarms the program when any rank read rows dropped at a cap
+        or counters that are not live."""
         if not self.watch.pending:
             return
         lines = self.watch.drain(lambda t: t.cpu().numpy())
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
         for line in lines:
-            log = logger.info if line.startswith("META ") else logger.warning
+            plain = line.startswith("META ") and "NOT LIVE" not in line
+            log = logger.info if plain else logger.warning
             log("q38 W0 %s (rank %d)", line, rank)
         self.watch.disarm(self._any_rank(self.watch.seen is not None))
         if self.watch.disarmed is not None and lines:
@@ -2108,7 +2115,7 @@ class W0:
             mixed=(_host(mixed_w, live_rows), _host(mixed_s, live_rows)),
             streams=(_host(streams_w, live_rows), _host(streams_s, live_rows)),
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
-            sink=(_host(sink_w, live_rows), _host(sink_s, live_rows)),
+            sink=(_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
             written=[
                 (
                     "gdn",
@@ -2121,6 +2128,8 @@ class W0:
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
             planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],
             row_norms=[(n, st.cpu().numpy(), ly, u, k) for n, st, ly, u, k in key_rows],
+            sink_lens=[c + self.k + 1 for c in d.ctx for _ in range(self.k + 1)],
+            sink_ratio=self.binding.ratio,
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
@@ -2218,6 +2227,25 @@ class W0:
             d.num_reqs,
             "; ".join(verdict.reasons) or "all within bounds",
             verdict.metrics,
+        )
+        sk = verdict.metrics["sink"]
+        low = sk["lowest"]
+        logger.info(
+            "q38 W0 SHADOW SINK (%s, shadow %d): rows equal %.4f; %d rows with at "
+            "most %d groups, %d unlike stock's set; %d overlap rows, mean %.4f, "
+            "lowest %s; mean by ctx %s",
+            d.phase,
+            self.shadows,
+            sk["rows_equal"],
+            sk["exact_rows"],
+            w0_check.SINK_EXACT_GROUPS,
+            sk["exact_unequal"],
+            sk["overlap_rows"],
+            sk["mean_overlap"],
+            "-"
+            if low is None
+            else f"{low['overlap']:.4f} (row {low['row']}, ctx {low['ctx']})",
+            sk["mean_by_ctx"],
         )
 
     def _readback_before(self, kw):
@@ -2325,7 +2353,8 @@ class W0:
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
             "(fail %d, plant missed %d); hash %s; steps dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
-            "refuses nothing); rowfinite steps %d (%d rows, diagnostic); the leg's "
+            "refuses nothing); meta not live on %d; ex.fin not live on %d of %d "
+            "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
             when,
             self.mode,
@@ -2339,6 +2368,10 @@ class W0:
             self.watch.refusal or "no cap form stated: lanes logged only",
             self.watch.overflow_steps,
             self.watch.meta_steps,
+            self.watch.meta_dead_steps,
+            self.watch.fin_dead_steps,
+            self.watch.fin_steps,
+            self.watch.fin_live or "no ex.fin",
             self.watch.rowfinite_steps,
             self.watch.rowfinite_rows,
             self.watch.max_entries,
