@@ -12,14 +12,17 @@ compiled once at 256 rows:
 2. the table fill (runner/w0_tables.py);
 3. the program, layers 1-47 and the final mixer: one torch op over the EP
    mesh whose JAX entry is Compare's (runner/w0_interface.py), its operands
-   bound by role (runner/w0_operands.py); the pool, the mixed rows, the
-   streams and layer 47's selection sink are operands it writes through
-   their plain refs, and the call returns only small words that keep it live.
+   bound by role (runner/w0_operands.py). It writes the pool in place
+   through its plain operand ref (the engine's one pool tensor bound to
+   every pool operand), and returns the streams, the mixed rows and layer
+   47's selection sink as its own outputs (Compare's ``owned_rows``);
+4. the sink's first ``rows`` rows copied into the sink buffer passed in by
+   the donating row update stock layer 47 uses (``update_rows_``).
 
-The stock tail (logits, verify, drafts) reads the mixed rows and the streams
-from the buffers the program wrote (two, alternated step by step) and the
-sink draft step 0 reads. Exactly one executable holds the program: shadow
-steps run the same step model.
+The stock tail (logits, verify, drafts) reads the returned mixed rows and
+streams, and draft step 0 reads the engine's sink. Exactly one executable
+holds the program: shadow steps run the same step model with a private sink
+buffer.
 
 Guard (host values): one chunk, no embeds, every request K + 1 = 4 rows with
 K drafts, 33 to 64 requests (more than half the 256-token budget), every
@@ -38,8 +41,8 @@ Modes:
 
 Shadow step (gate 3; the first 64 eligible steps, then every 512th): the
 pool spans the program writes are saved, the step model runs (the stock
-front once, the program, rows and sink into private buffers), the spans are
-swapped (the program's bytes into the buffer, the saved bytes back), a stock
+front once, the program, its sink rows into the private buffer), the spans
+are swapped (the program's bytes into the buffer, the saved bytes back), a stock
 program of layers 1-47 and the final mixer compiled at 256 rows runs on the
 same streams and serves the step, and the two are compared
 (runner/w0_check.py). The compare's bounds are end-state bounds: it detects
@@ -280,6 +283,9 @@ def _ple_held_off(layer):
 def _step_model_cls():
     from vllm.compilation.decorators import support_torch_compile
 
+    # Imported here, before any trace: the op is built at the module's import.
+    from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
+
     @support_torch_compile(
         dynamic_arg_dims={
             "input_ids": 0,
@@ -289,11 +295,11 @@ def _step_model_cls():
         }
     )
     class W0StepModel(nn.Module):
-        """The served step: stock front, table fill, the program. The rows
-        and the sink are written by the program through the buffers passed
-        in (``out_mixed``, ``out_streams``, ``sink``); the step returns
-        them, the program's entry streams (for the shadow steps' stock
-        program) and the call's outputs, which keep the call live."""
+        """The served step: stock front, table fill, the program, the sink's
+        rows into ``sink`` (the engine's on served steps, a private buffer
+        on shadow steps). Returns the program's mixed rows and streams, its
+        entry streams (for the shadow steps' stock program), its sink rows
+        and its other outputs."""
 
         def __init__(self, *, vllm_config, prefix: str = "", backbone, w0) -> None:
             super().__init__()
@@ -319,8 +325,6 @@ def _step_model_cls():
             main_block_table,
             compressed_block_table,
             plant,
-            out_mixed,
-            out_streams,
             sink,
         ):
             w0 = self._w0
@@ -339,30 +343,17 @@ def _step_model_cls():
             tables = w0_tables.plant_tables(
                 w0.fill(positions, context_lens, valid_tokens), plant, w0.k + 1
             )
-            per_step = {
-                "streams": w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
-                "out_mixed": out_mixed,
-                "out_streams": out_streams,
-                "sink": sink,
-            }
-            args = []
-            for o in w0.program.spec.operands:
-                if o.role in per_step:
-                    args.append(per_step[o.role])
-                elif o.role == "pool":
-                    args.append(w0.pool)
-                elif o.role == "table":
-                    args.append(w0_tables.ordered(tables, (o.name,))[0])
-                elif o.role == "weight":
-                    args.append(getattr(self, self.w0_names[o.name]))
-                elif o.role == "expert":
-                    args.append(w0.ops.experts[o.name])
-                elif o.role == "static":
-                    args.append(w0.ops.static[o.name])
-                else:
-                    args.append(w0.ops.scratch[o.name])
-            outs = w0.program_op(args)
-            return (out_mixed, out_streams, x, *outs)
+            args = program_args(
+                w0.program.spec,
+                streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
+                tables=tables,
+                weights={n: getattr(self, a) for n, a in self.w0_names.items()},
+                ops=w0.ops,
+            )
+            got = outputs_by_role(w0.program.spec, w0.program_op(args))
+            rows = got["sink"][: x.shape[0]]
+            update_rows_(sink, rows)
+            return (got["out_mixed"], got["out_streams"], x, rows, *got["word"])
 
     return W0StepModel
 
@@ -421,12 +412,54 @@ def _stock_model_cls():
 # The program op ---------------------------------------------------------------
 
 
+def program_args(spec, *, streams, tables, weights, ops) -> list[torch.Tensor]:
+    """The operand list in the program's call order, each bound by its role:
+    the entry streams, the engine's one pool tensor for every pool operand,
+    the filled tables, the packed weights (the step model's parameters), the
+    experts in place, the packed statics and the scratch."""
+    args = []
+    for o in spec.operands:
+        if o.role == "streams":
+            args.append(streams)
+        elif o.role == "pool":
+            args.append(ops.pools[o.name])
+        elif o.role == "table":
+            args.append(w0_tables.ordered(tables, (o.name,))[0])
+        elif o.role == "weight":
+            args.append(weights[o.name])
+        elif o.role == "expert":
+            args.append(ops.experts[o.name])
+        elif o.role == "static":
+            args.append(ops.static[o.name])
+        else:
+            args.append(ops.scratch[o.name])
+    return args
+
+
+def outputs_by_role(spec, outs) -> dict[str, Any]:
+    """The call's outputs by role (``spec.outputs`` order): one tensor each
+    for the streams, the mixed rows and the sink, and the list of the other
+    outputs under ``word``."""
+    if len(outs) != len(spec.outputs):
+        raise RuntimeError(
+            f"W0 program returned {len(outs)} outputs, declares {len(spec.outputs)}"
+        )
+    got: dict[str, Any] = {"word": []}
+    for o, t in zip(spec.outputs, outs):
+        if o.role == "word":
+            got["word"].append(t)
+        else:
+            got[o.role] = t
+    return got
+
+
 def build_program_op(program, mesh, axis: str):
     """The program as one torch op whose single argument is the operand list
     in the program's call order (torch's custom op takes at most 64
     arguments; the 188 experts alone exceed that), over the EP mesh with
     every operand and output sharded on dim 0. No operand is donated or
-    aliased: the pool, the rows and the sink are written by plain ref."""
+    aliased: the pool is written by plain ref, and the rows and the sink are
+    the call's own outputs."""
     from jax.sharding import PartitionSpec
 
     from vllm_torchtpu.kernels.closure_op_name import closure_op_name
@@ -615,7 +648,6 @@ class W0:
         self.counts: dict[str, dict[str, int]] = {"warmup": {}, "serving": {}}
         self.eligible = {"warmup": 0, "serving": 0}
         self.served = 0
-        self.parity = 0
         self.shadows = 0
         self.verdicts: list[tuple[int, bool, bool]] = []
         self.hash_state = "unchecked"
@@ -640,6 +672,8 @@ class W0:
             ratio=int(sink_owner.compress_ratio),
             token_topk=int(sink_owner.token_topk),
             tp=int(self.tp.world_size),
+            sink_rows=int(self.sink.shape[0]),
+            pool_pages=int(self.pool.shape[0]),
         )
 
     def bind_and_warmup(self, runner: Any) -> None:
@@ -740,7 +774,7 @@ class W0:
             )
         self.program = program
         device = runner.device
-        self.ops = w0_operands.bind(program, runner.model, device)
+        self.ops = w0_operands.bind(program, runner.model, device, self.pool, self.sink)
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
         qsa0 = layers[binding.qsa_layers[0]].self_attn
         self.main_cache_name = qsa0.main_cache_name
@@ -761,26 +795,10 @@ class W0:
         }
         self.plants["stale"] = self.plants[None]
         self.plant_off = self.plants[None]
-        # Rows and sink buffers the program writes by plain ref: two for served
-        # steps, alternated so a step's rows stay intact while the next step
-        # runs, and a private set for shadow steps, whose rows are never served.
-        (om,) = (o for o in pspec.operands if o.role == "out_mixed")
-        (ost,) = (o for o in pspec.operands if o.role == "out_streams")
-        (osk,) = (o for o in pspec.operands if o.role == "sink")
-        if tuple(osk.shape) != tuple(self.sink.shape) or osk.dtype != self.sink.dtype:
-            raise RuntimeError(
-                f"{ENV}: program sink {osk.shape} {osk.dtype} against the "
-                f"engine's {tuple(self.sink.shape)} {self.sink.dtype}"
-            )
-        sets = ("a", "b", "shadow") if self.mode == "serve" else ("shadow",)
-        self.rows_bufs = {
-            k: (
-                torch.empty(om.shape, dtype=om.dtype, device=device),
-                torch.empty(ost.shape, dtype=ost.dtype, device=device),
-            )
-            for k in sets
-        }
-        self.shadow_sink = torch.empty(osk.shape, dtype=osk.dtype, device=device)
+        # The sink buffer of shadow steps: the step model writes the program's
+        # sink rows there, never into the engine's sink, which the stock
+        # program writes on those steps. Allocation only; nothing reads it.
+        self.shadow_sink = torch.empty_like(self.sink)
         gdn_class = pspec.span_classes[0]
         self.gdn_class = gdn_class
         n_spans = len(binding.gdn_layers) * binding.requests
@@ -792,7 +810,8 @@ class W0:
         logger.info(
             "q38 W0 armed: mode %s, schedule %s; program %s (package %s, REV %s, "
             "export key %s, serve_ok %s, write form %s, GDN m %d); op %s over the "
-            "EP mesh %s; operands by role %s; limits %s; HBM %s; save buffer "
+            "EP mesh %s; operands by role %s; pool operands %s bound to the "
+            "engine's pool; outputs %s; limits %s; HBM %s; save buffer "
             "%d spans of %d rows (%.2f GiB); pool %s; sink %s; GDN page rows: "
             "state %d, conv %d",
             self.mode,
@@ -807,6 +826,8 @@ class W0:
             self.op_name,
             tuple(int(d.id) for d in mesh.devices.flat),
             {r: len(pspec.names(r)) for r in w0_interface.ROLES},
+            sorted(self.ops.pools),
+            [(o.name, o.role) for o in pspec.outputs],
             w0_operands.check_limits(self.ops),
             w0_operands.hbm_line(self.ops, runner.model),
             n_spans,
@@ -960,14 +981,6 @@ class W0:
         def checksum_program(pool, pages):
             return checksum(pool, pages, torch.zeros_like(pages))
 
-        def clone_rows_program(mixed, streams, sink):
-            return mixed.clone(), streams.clone(), sink.clone()
-
-        def clone_sink_program(sink):
-            return sink.clone()
-
-        self.clone_rows_program = _compile(clone_rows_program, "q38_w0_clone_rows")
-        self.clone_sink_program = _compile(clone_sink_program, "q38_w0_clone_sink")
         self.save_program = _compile(save_program, "q38_w0_save")
         self.stale_program = _compile(stale_program, "q38_w0_stale")
         self.swap_program = _compile(swap_program, "q38_w0_swap")
@@ -1099,41 +1112,30 @@ class W0:
         before = pages = None
         if readback:
             pages, before = self._readback_before(model_kwargs)
-        out_mixed, out_streams = self.rows_bufs["ab"[self.parity]]
-        self.parity ^= 1
-        self._step(
-            input_ids,
-            positions,
-            model_kwargs,
-            self.plant_off,
-            out_mixed,
-            out_streams,
-            self.sink,
-        )
+        outs = self._step(input_ids, positions, model_kwargs, self.plant_off, self.sink)
         self.served += d.phase == "serving"
         if readback:
             self._readback_after(pages, before, d)
         self._count(d.phase, "served")
-        return True, (out_mixed, out_streams)
+        return True, (outs[0], outs[1])
 
-    def _step(self, input_ids, positions, kw, plant, out_mixed, out_streams, sink):
+    def _step(self, input_ids, positions, kw, plant, sink):
         with self._contexts(self._runner, TAG):
             return self.step_model(
                 input_ids=input_ids,
                 positions=positions,
                 plant=plant,
-                out_mixed=out_mixed,
-                out_streams=out_streams,
                 sink=sink,
                 **kw,
             )
 
     def _shadow_step(self, runner, input_ids, positions, kw, d: Pending):
-        """Save, the step model (rows and sink into the private buffers),
+        """Save, the step model (its sink rows into the private buffer),
         swap, the stock program serving the step, compare. The program's
-        rows are written by plain ref, which neither torch nor PJRT orders a
-        host read after, so the host reads only outputs of programs enqueued
-        after the step model (the device runs programs in order)."""
+        rows and sink are its returned values; its pool writes are by plain
+        ref, which neither torch nor PJRT orders a host read after, so the
+        written spans are read only by the compare program enqueued after
+        the swap (the device runs programs in order)."""
         from vllm.forward_context import get_forward_context
 
         from vllm_torchtpu.utils import synchronize_tensors
@@ -1164,18 +1166,9 @@ class W0:
             return None
         if planted == "stale":
             self.stale_program(self.pool, pages)
-        om, ost = self.rows_bufs["shadow"]
-        outs = self._step(
-            input_ids,
-            positions,
-            kw,
-            self.plants[planted],
-            om,
-            ost,
-            self.shadow_sink,
-        )
-        x = outs[2]
-        mixed_w, streams_w, sink_w = self.clone_rows_program(om, ost, self.shadow_sink)
+        mixed_w, streams_w, x, sink_w = self._step(
+            input_ids, positions, kw, self.plants[planted], self.shadow_sink
+        )[:4]
         self.swap_program(self.pool, self.save_buf, pages)
         with (
             self._contexts(runner, STOCK_TAG),
@@ -1186,7 +1179,7 @@ class W0:
             )
         stats = self.compare_program(self.pool, self.save_buf, pages)
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
-        sink_s = self.clone_sink_program(self.sink)
+        sink_s = self.sink
         synchronize_tensors(
             [mixed_w, streams_w, sink_w, mixed_s, streams_s, stats, t_w, t_s, sink_s]
         )

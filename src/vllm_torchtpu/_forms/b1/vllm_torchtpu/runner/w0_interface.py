@@ -5,41 +5,59 @@ W0 is Compare's whole-step program: layers 1-47 and the final mixer of
 Qwen3.8-Flash in one kernel, entered after the stock front (embedding, layer
 0, layer 1's PLE). Everything the engine side (runner/w0_step.py) needs to
 know about the program comes from the ``Program`` that ``load_program``
-returns (Compare's answer: ~/workspace/tmp/v2-compare/cmp-w0iface/
-brief.result.md, sections 1-7):
+returns (Compare's answers: ~/workspace/tmp/v2-compare/cmp-w0iface/
+brief.result.md, sections 1-7, and cmp-w0serve's serve_config,
+bottomup/compose/step_serve.py):
 
 - ``spec.operands``: the program's operands in call order, each with its
   role, which says what engine tensor binds it (``ROLES``);
-- ``spec.outputs``: what the call returns (under plain-ref writes only small
-  words; the rows, the sink and the pool are written through operand refs);
+- ``spec.outputs``: what the call returns, each with its output role
+  (``OUTPUT_ROLES``): the streams, the mixed rows and layer 47's selection
+  sink are the module's own outputs (Compare's ``owned_rows``), returned as
+  values; the pool is written in place through its operand ref;
 - ``spec.span_classes``: the pool spans it writes, by class, for the shadow
   steps' save and restore;
 - ``pack_weights`` / ``expert_tensors`` / ``static_tables``: the operands
   made at bind: Compare's packer applied to the engine's tensors, the stored
-  routed-expert tensors read in place, the static tables;
+  routed-expert tensors read in place, the static tables packed into one
+  int32 operand (``pack_static``) that the program unpacks inside its entry;
 - ``jax_fn``: its entry, one JAX function over the EP mesh, every operand
   and output the rank's own block (``P(axis)`` on dim 0).
 
-Roles:
+Operand roles:
 
     streams      in.streams: the streams after layer 1's PLE, pad rows zeroed
-    pool         a pool operand: the engine's unified KV pool, plain (never
-                 aliased or donated); several operands may bind it
-    out_mixed    out.mixed, written by plain ref; the tail reads it
-    out_streams  out.streams, written by plain ref; the tail reads it
-    sink         qsa.sink, layer 47's selection, written by plain ref
+    pool         a pool operand: the engine's unified KV pool, f8e4m3fn
+                 [pool_pages, 512, 1, 4, 256], plain (never aliased or
+                 donated); every pool operand binds that one tensor (the GDN
+                 served pool, the QSA paired KV pool, the packed key pool),
+                 any word view made inside the kernel
     scratch      rows the kernel writes before it reads: allocated once
     table        per-step table, filled on the device (runner/w0_tables.py)
-    static       static table, made once at bind
+    static       the static tables packed into one int32 operand, made once
+                 at bind
     weight       packed non-expert weight, made once at bind
     expert       a stored routed-expert tensor, read in place
+
+Output roles:
+
+    out_streams  out.streams [rows, hc * hidden] bf16: the streams of every
+                 row before the last connection's mix; the tail reads it
+    out_mixed    out.mixed [rows, hidden] bf16: the mixed rows the head reads
+    sink         qsa.sink [rows + 1, token_topk + ratio - 1] s32: layer 47's
+                 selection in served's MTP sink format; the row past the
+                 step's is never written, so the engine copies the first
+                 ``rows`` rows into its sink
+    word         any other output (a small word that keeps the call live, a
+                 per-span digest)
 
 Until Compare's Flash wrapper lands (opus-task-cmp-w0serve), ``load_program``
 returns ``TestDoubleProgram``: the same roles and call form, rows computed
 from the streams and one packed norm, a valid sink selection, no pool
 writes, and never allowed to serve. Its operand names follow Compare's laid
-list where the role has one (``in.streams``, ``gdn_pool``, ``gdn_pool_out``,
-``gdn_page``, ``gdn_unf``, ``out.mixed``, ``out.streams``, ``qsa.sink``).
+list where the role has one (``in.streams``, ``gdn_pool``, ``qsa_pool``,
+``qsai_cpool``, ``gdn_page``, ``gdn_unf``; outputs ``out.streams``,
+``out.mixed``, ``qsa.sink`` in ``rows_io.OUTPUTS`` order).
 """
 
 from __future__ import annotations
@@ -59,15 +77,20 @@ WRITE_FORM_PLAIN_REF = "plain_ref"
 ROLES = (
     "streams",
     "pool",
-    "out_mixed",
-    "out_streams",
-    "sink",
     "scratch",
     "table",
     "static",
     "weight",
     "expert",
 )
+OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "word")
+ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
+# The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
+POOL_PAGE = (512, 1, 4, 256)
+POOL_DTYPE = torch.float8_e4m3fn
+# The double's sink row past the step's: Compare's is never written; the
+# double fills it with this value so a test sees the engine never copies it.
+SINK_UNWRITTEN = -2
 # Per-step tables the engine fill makes (runner/w0_tables.py). Compare's
 # fill spec names the rest (gdn_nreq, gdn_req0, gdn_ntiles, the QSA tables).
 FILLED_TABLES = ("live", "ctx", "positions", "gdn_page", "gdn_read", "gdn_unf")
@@ -105,6 +128,13 @@ class Binding:
     token_topk: int
     tp: int
     sink_rows: int
+    # The engine's pool pages a rank: every pool operand is laid at that many
+    # pages (Compare's ``pool_pages``), so the engine binds its one tensor.
+    pool_pages: int
+
+    @property
+    def pool_shape(self) -> tuple[int, ...]:
+        return (self.pool_pages, *POOL_PAGE)
 
     @property
     def program_layers(self) -> tuple[int, ...]:
@@ -131,15 +161,16 @@ class Binding:
 class OperandSlot:
     name: str
     role: str
-    shape: tuple[int, ...]  # per rank; () for the pool (the engine's shape)
-    dtype: Any  # torch dtype; None for the pool
+    shape: tuple[int, ...]  # per rank; () when the engine's tensor decides
+    dtype: Any  # torch dtype; None when the engine's tensor decides
 
 
 @dataclasses.dataclass(frozen=True)
 class OutputSlot:
     name: str
-    shape: tuple[int, ...]
+    shape: tuple[int, ...]  # per rank
     dtype: Any
+    role: str = "word"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -177,11 +208,15 @@ class ProgramSpec:
     def names(self, role: str) -> tuple[str, ...]:
         return tuple(o.name for o in self.operands if o.role == role)
 
+    def output_names(self, role: str) -> tuple[str, ...]:
+        return tuple(o.name for o in self.outputs if o.role == role)
+
 
 class Program(Protocol):
     spec: ProgramSpec
-    # Operands made by upload at bind (design 4.4 allows 4).
-    uploaded_operands: int
+    # Operands the weight packer makes by upload at bind; each static operand
+    # is one more (design 4.4 allows 4 in all).
+    packer_uploads: int
 
     def pack_weights(self, model: Any) -> dict[str, torch.Tensor]: ...
 
@@ -229,6 +264,53 @@ def collect_expert_tensors(model: Any, binding: Binding) -> dict[str, torch.Tens
     }
 
 
+# The static tables, packed ------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class PackedEntry:
+    """One static table inside the packed int32 operand: ``shape`` of
+    ``dtype`` (a 4-byte type) from word ``offset``."""
+
+    name: str
+    offset: int
+    shape: tuple[int, ...]
+    dtype: str
+
+
+def pack_static(
+    tables: dict[str, np.ndarray],
+) -> tuple[np.ndarray, tuple[PackedEntry, ...]]:
+    """The static tables as one int32 array (one upload at bind) and the
+    layout ``unpack_static`` reads it by; tables of int32 or float32, each
+    starting at a multiple of 128 words."""
+    words, layout, offset = [], [], 0
+    for name, t in tables.items():
+        a = np.ascontiguousarray(t)
+        if a.dtype not in (np.int32, np.float32):
+            raise ValueError(f"static table {name}: dtype {a.dtype}, packs int32/f32")
+        flat = a.reshape(-1).view(np.int32)
+        pad = -flat.size % 128
+        layout.append(PackedEntry(name, offset, tuple(a.shape), a.dtype.name))
+        words += [flat, np.zeros(pad, np.int32)]
+        offset += flat.size + pad
+    out = np.concatenate(words) if words else np.zeros(128, np.int32)
+    return out, tuple(layout)
+
+
+def unpack_static(flat, layout: Sequence[PackedEntry]) -> dict[str, Any]:
+    """The tables of ``pack_static`` from the packed operand, inside the
+    program's entry: a slice each, bitcast where the table is float32."""
+    out = {}
+    for e in layout:
+        n = int(np.prod(e.shape, dtype=np.int64))
+        words = lax.slice(flat, (e.offset,), (e.offset + n,)).reshape(e.shape)
+        if e.dtype == "float32":
+            words = lax.bitcast_convert_type(words, jnp.float32)
+        out[e.name] = words
+    return out
+
+
 # The test double ----------------------------------------------------------------
 
 
@@ -245,8 +327,8 @@ def double_rows(
     token_topk: int,
 ):
     """The double's rows: mixed = the mean of the streams times ``norm``,
-    streams through, the sink a valid selection (M-host's); rows past the
-    live count zero (-1 in the sink)."""
+    streams through, the sink a valid selection (M-host's) of ``rows`` rows;
+    rows past the live count zero (-1 in the sink)."""
     from vllm_torchtpu.runner.w0_standin import sink_rows
 
     rows = streams.shape[0]
@@ -268,67 +350,40 @@ def double_rows(
     return mixed, out_streams, sink
 
 
-def _plain_ref_writer(
-    mixed_v, streams_v, sink_v, om_ref, os_ref, sink_ref, done_ref, sem
-):
-    """Writes the rows into the operand refs (plain-ref, as the program does)
-    and one done word."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
-    for src, dst in ((mixed_v, om_ref), (streams_v, os_ref)):
-        cp = pltpu.make_async_copy(src, dst, sem)
-        cp.start()
-        cp.wait()
-    rows = sink_v.shape[0]
-    cp = pltpu.make_async_copy(sink_v, sink_ref.at[pl.ds(0, rows)], sem)
-    cp.start()
-    cp.wait()
-    done_ref[...] = jnp.ones(done_ref.shape, jnp.int32)
-
-
-def write_rows_plain_ref(
-    mixed, streams, sink_rows_v, out_mixed, out_streams, sink, *, interpret=False
-):
-    """``out_mixed``, ``out_streams`` and the sink's first rows written
-    through their refs (none aliased to an output); returns a done word
-    int32 [8, 128] that keeps the call live."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
-    any_ = pl.BlockSpec(memory_space=pl.ANY)
-    return pl.pallas_call(
-        _plain_ref_writer,
-        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
-        in_specs=[any_] * 6,
-        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        scratch_shapes=[pltpu.SemaphoreType.DMA(())],
-        interpret=interpret,
-        name="q38_w0_double_rows",
-    )(mixed, streams, sink_rows_v, out_mixed, out_streams, sink)
+def _pool_probe(pool):
+    """A few words of a pool operand read in place (a slice, no copy)."""
+    words = lax.slice(pool, (0,) * pool.ndim, (1,) * (pool.ndim - 1) + (16,))
+    return jnp.nan_to_num(
+        jnp.sum(words.astype(jnp.float32)), nan=0.0, posinf=0.0, neginf=0.0
+    )
 
 
 def _double_local(
-    *args, names: tuple[str, ...], hc: int, window: int, ratio: int, token_topk: int
+    *args,
+    names: tuple[str, ...],
+    outputs: tuple[str, ...],
+    layout: tuple[PackedEntry, ...],
+    hc: int,
+    window: int,
+    ratio: int,
+    token_topk: int,
 ):
-    """One member's double step over the operands in call order."""
+    """One member's double step over the operands in call order; returns
+    the outputs in ``outputs`` order."""
     a = dict(zip(names, args, strict=True))
-    pool = a["gdn_pool"]
-    words = lax.slice(pool, (0,) * pool.ndim, (1,) * (pool.ndim - 1) + (16,))
-    probe = jnp.nan_to_num(
-        jnp.sum(words.astype(jnp.float32)), nan=0.0, posinf=0.0, neginf=0.0
-    )
+    static = unpack_static(a["statics"], layout)
+    probe = sum(_pool_probe(a[n]) for n in ("gdn_pool", "qsa_pool", "qsai_cpool"))
     probe = probe + jnp.sum(
-        a["gdn_page"][:, :1] + a["gdn_unf"][:1] + a["ctx"][:1]
+        a["gdn_page"][:, :1] + a["gdn_unf"][:1] + a["ctx"][:1] + static["layers"][:1]
     ).astype(jnp.float32)
     for n in names:
         if n.startswith(("w13:", "w2:", "s13:", "s2:")):
             flat = a[n].reshape(-1)[:1].astype(jnp.float32)
             probe = probe + jnp.nan_to_num(flat[0], nan=0.0, posinf=0.0, neginf=0.0)
-    mixed, streams, sink = double_rows(
+    mixed, streams, sel = double_rows(
         a["in.streams"],
         a["norm"],
-        a["rel_table"],
+        static["rel_table"],
         a["positions"],
         a["live"],
         hc=hc,
@@ -337,10 +392,13 @@ def _double_local(
         token_topk=token_topk,
     )
     mixed = (mixed.astype(jnp.float32) + probe * 0.0).astype(mixed.dtype)
-    done = write_rows_plain_ref(
-        mixed, streams, sink, a["out.mixed"], a["out.streams"], a["qsa.sink"]
-    )
-    return (done,)
+    past = jnp.full((1, sel.shape[1]), SINK_UNWRITTEN, jnp.int32)
+    got = {
+        "out.streams": streams,
+        "out.mixed": mixed,
+        "qsa.sink": jnp.concatenate([sel, past], axis=0),
+    }
+    return tuple(got[n] for n in outputs)
 
 
 class TestDoubleProgram:
@@ -348,7 +406,7 @@ class TestDoubleProgram:
     the interface, no pool writes, never allowed to serve."""
 
     __test__ = False  # not a pytest class
-    uploaded_operands = 1  # the selection template
+    packer_uploads = 0  # the norm is computed on the device
 
     def __init__(
         self, binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
@@ -356,20 +414,19 @@ class TestDoubleProgram:
         b = binding
         lg = len(b.gdn_layers)
         bf, i32 = torch.bfloat16, torch.int32
+        self._static, self.layout = pack_static(self._static_tables(b))
         ops = [
             OperandSlot("in.streams", "streams", (b.rows, b.hc * b.hidden), bf),
-            OperandSlot("gdn_pool", "pool", (), None),
-            OperandSlot("gdn_pool_out", "pool", (), None),
-            OperandSlot("out.mixed", "out_mixed", (b.rows, b.hidden), bf),
-            OperandSlot("out.streams", "out_streams", (b.rows, b.hc * b.hidden), bf),
-            OperandSlot("qsa.sink", "sink", (b.sink_rows, b.sink_width), i32),
+            OperandSlot("gdn_pool", "pool", b.pool_shape, POOL_DTYPE),
+            OperandSlot("qsa_pool", "pool", b.pool_shape, POOL_DTYPE),
+            OperandSlot("qsai_cpool", "pool", b.pool_shape, POOL_DTYPE),
             OperandSlot("gdn_page", "table", (lg, b.requests), i32),
             OperandSlot("gdn_unf", "table", (b.requests,), i32),
             OperandSlot("live", "table", (1,), i32),
             OperandSlot("ctx", "table", (b.requests,), i32),
             OperandSlot("positions", "table", (b.rows,), i32),
+            OperandSlot("statics", "static", tuple(self._static.shape), i32),
             OperandSlot("norm", "weight", (b.hidden,), bf),
-            OperandSlot("rel_table", "weight", (), torch.float32),
         ]
         for _, _, name in expert_names(b.program_layers, b.layer_types):
             ops.append(OperandSlot(name, "expert", (), None))
@@ -377,7 +434,11 @@ class TestDoubleProgram:
             binding=b,
             write_form=WRITE_FORM_PLAIN_REF,
             operands=tuple(ops),
-            outputs=(OutputSlot("done", (8, 128), i32),),
+            outputs=(
+                OutputSlot("out.streams", (b.rows, b.hc * b.hidden), bf, "out_streams"),
+                OutputSlot("out.mixed", (b.rows, b.hidden), bf, "out_mixed"),
+                OutputSlot("qsa.sink", (b.rows + 1, b.sink_width), i32, "sink"),
+            ),
             pad_contracts=PAD_CONTRACTS,
             span_classes=(gdn_span_class(page_rows, ssm_rows, conv_rows),),
             gdn_m=1,
@@ -388,35 +449,46 @@ class TestDoubleProgram:
             serve_ok=False,
         )
 
-    def pack_weights(self, model: Any) -> dict[str, torch.Tensor]:
-        """The norm (the final mixer's first parameter's leading values, or
-        ones) as a fresh device result, and the selection template."""
+    @staticmethod
+    def _static_tables(b: Binding) -> dict[str, np.ndarray]:
+        """The selection template M-host's sink reads, and the program's
+        layer ids (a stand-in for Compare's layer table)."""
         from vllm_torchtpu.runner.w0_standin import load_template
 
+        return {
+            "rel_table": load_template(),
+            "layers": np.asarray(b.program_layers, np.int32),
+        }
+
+    def pack_weights(self, model: Any) -> dict[str, torch.Tensor]:
+        """The norm (the final mixer's first parameter's leading values, or
+        ones) as a fresh device result."""
         b = self.spec.binding
         device = next(model.parameters()).device
         norm = torch.ones(b.hidden, dtype=torch.bfloat16, device=device)
         first = next(iter(model.model.hyper_connection_mixer.parameters()), None)
         if first is not None and first.numel() >= b.hidden:
             norm = first.detach().reshape(-1)[: b.hidden].to(torch.bfloat16) * 1
-        tmpl = torch.from_numpy(load_template()).to(device)
-        return {"norm": norm, "rel_table": tmpl}
+        return {"norm": norm}
 
     def expert_tensors(self, model: Any) -> dict[str, torch.Tensor]:
         return collect_expert_tensors(model, self.spec.binding)
 
     def static_tables(self, device: Any) -> dict[str, torch.Tensor]:
-        return {}
+        return {"statics": torch.from_numpy(self._static).to(device)}
 
     def jax_fn(self, mesh: Any, axis: str):
         from jax.sharding import PartitionSpec
 
         b = self.spec.binding
         names = tuple(o.name for o in self.spec.operands)
+        outputs = tuple(o.name for o in self.spec.outputs)
         spec = PartitionSpec(axis)
         body = functools.partial(
             _double_local,
             names=names,
+            outputs=outputs,
+            layout=self.layout,
             hc=b.hc,
             window=b.window,
             ratio=b.ratio,
@@ -428,7 +500,7 @@ class TestDoubleProgram:
                 body,
                 mesh=mesh,
                 in_specs=(spec,) * len(args),
-                out_specs=(spec,) * len(self.spec.outputs),
+                out_specs=(spec,) * len(outputs),
                 check_vma=False,
             )(*args)
 

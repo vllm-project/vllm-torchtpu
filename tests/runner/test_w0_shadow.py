@@ -2,7 +2,9 @@
 """q38 W0: one shadow step end to end on CPU (runner/w0_step.py
 ``_shadow_step`` with the save, swap and stale bodies, the table fill and
 its plants, the pool kernels in interpret mode, and a fake program and stock
-program that read their tables and the pool and write a small int32 pool).
+program that read their tables and the pool and write a small int32 pool;
+the fake program returns its rows and sink as values, as Compare's
+``owned_rows`` build does, and writes the pool in place).
 
 Each planted binding fault of gate 3 (Ruling 125 L578: a wrong operand, a
 wrong table entry, a wrong address, a stale page) must fail the compare, and
@@ -95,6 +97,8 @@ class Fixture:
         )
         self.valid = torch.zeros(T, dtype=torch.bool)
         self.valid[: live * W] = True
+        self.sinks_passed = []
+        self.stock_sel = 7
         self.md = {
             name: SimpleNamespace(
                 mamba_state_indices=torch.tensor(pages[i], dtype=torch.int32),
@@ -121,24 +125,26 @@ class Fixture:
                 r = int(tables["gdn_unf"][s])
                 self.pool[page] = _gdn(self.pool[page].clone(), r, x[s * W])
 
-    def step(self, input_ids, positions, kw, plant, om, ost, sink):
+    def step(self, input_ids, positions, kw, plant, sink):
         """The program as the step model runs it: the fill and its plant,
         the entry rows, then every live (layer, request) page read and
-        written through the tables; rows and sink into the given buffers."""
+        written in place through the tables; the rows and the sink rows
+        returned as values, the sink rows also written into ``sink``."""
+        self.sinks_passed.append(sink)
         tables = w0_tables.plant_tables(self.tables(), plant, W)
         x_in = w0_tables.entry_rows(self.x, tables["live"], W, plant)
         self.run_layers(tables, x_in)
-        om.copy_(x_in.reshape(T, 4, HIDDEN).mean(1))
-        ost.copy_(x_in)
-        sink.fill_(7)
-        return om, ost, self.x.clone(), torch.ones(1)
+        sel = torch.full((T, 5), 7, dtype=torch.int32)
+        sink[:T] = sel
+        mixed = x_in.reshape(T, 4, HIDDEN).mean(1)
+        return mixed, x_in.clone(), self.x.clone(), sel, torch.ones(1)
 
     def stock(self, x, input_ids, positions, **kw):
         x_in = w0_tables.entry_rows(
             x, self.tables()["live"], W, torch.zeros(4, dtype=torch.int32)
         )
         self.run_layers(self.tables(), x_in)
-        self.sink.fill_(7)
+        self.sink[:T] = self.stock_sel
         return x_in.reshape(T, 4, HIDDEN).mean(1), x_in
 
     def stock_only(self):
@@ -162,9 +168,8 @@ def _w0(f: Fixture, schedule):
     w.pool = f.pool
     w.save_buf = torch.zeros((len(LAYERS) * REQS, ROWS, WIDTH), dtype=torch.int32)
     w.gdn_prefixes = list(LAYERS)
-    w.rows_bufs = {"shadow": (torch.zeros(T, HIDDEN), torch.zeros(T, 4 * HIDDEN))}
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
-    w.sink = torch.zeros(T + 1, 5, dtype=torch.int32)
+    w.sink = torch.full((T + 1, 5), -1, dtype=torch.int32)
     f.sink = w.sink
     w.plants = {
         None: torch.tensor([0, 0, 0, 0], dtype=torch.int32),
@@ -188,8 +193,6 @@ def _w0(f: Fixture, schedule):
     w.stale_program = stale
     w.compare_program = fake_compare
     w.top1_program = lambda a, b: (a.argmax(-1), b.argmax(-1))
-    w.clone_rows_program = lambda a, b, c: (a.clone(), b.clone(), c.clone())
-    w.clone_sink_program = lambda s: s.clone()
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
@@ -235,6 +238,35 @@ def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, cpu):
     assert torch.equal(mixed_s, want)
     # Written pages hold stock's bytes, every other page is as it was
     # (the pad requests' pages 30 and 31, page 0).
+    assert torch.equal(f.pool, f.stock_only())
+    # The program wrote its sink rows into the private buffer only; the
+    # engine's sink holds stock's rows and its row past the step is untouched.
+    assert f.sinks_passed == [w.shadow_sink]
+    assert (w.shadow_sink[:T] == 7).all()
+    assert (w.sink[:T] == 7).all() and (w.sink[T] == -1).all()
+
+
+def test_shadow_compares_the_returned_sink_rows(monkeypatch, cpu):
+    """The compare takes the program's returned sink rows against the rows
+    stock wrote into the engine's sink, over the live rows."""
+    f = Fixture(PAGES_OK)
+    f.stock_sel = 9
+    w = _w0(f, Schedule())
+    seen = {}
+    verdict = w0_step.w0_check.shadow_verdict
+
+    def spy(**kw):
+        seen.update(kw)
+        out = verdict(**kw)
+        seen["metrics"] = out.metrics
+        return out
+
+    monkeypatch.setattr(w0_step.w0_check, "shadow_verdict", spy)
+    _run(f, w, monkeypatch, cpu)
+    program, stock = seen["sink"]
+    assert program.shape == stock.shape == (f.live * W, 5)
+    assert (program == 7).all() and (stock == 9).all()
+    assert seen["metrics"]["sink"]["rows_differ"] == f.live * W
     assert torch.equal(f.pool, f.stock_only())
 
 

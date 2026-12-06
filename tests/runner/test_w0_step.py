@@ -10,7 +10,7 @@ import pytest
 import torch
 from vllm_torchtpu.runner.w0_check import Schedule
 
-from vllm_torchtpu.runner import w0_check, w0_step, w0_tables
+from vllm_torchtpu.runner import w0_check, w0_interface, w0_step, w0_tables
 
 K = 3
 W = K + 1
@@ -157,7 +157,6 @@ def _w0(mode="serve", schedule=None):
     w.counts = {"warmup": {}, "serving": {}}
     w.eligible = {"warmup": 0, "serving": 0}
     w.served = 0
-    w.parity = 0
     w.shadows = 0
     w.verdicts = []
     w.hash_state = "one"
@@ -215,19 +214,19 @@ def test_shadow_mode_runs_the_program_only_on_shadow_steps(monkeypatch):
     assert w.counts["serving"]["stock:not_shadow"] == 5
 
 
-def test_serve_mode_alternates_row_buffers_and_reads_back(monkeypatch):
+def test_serve_mode_serves_the_returned_rows_and_reads_back(monkeypatch):
     w = _w0("serve", Schedule(first=1, every=0, readback=2))
-    w.rows_bufs = {"a": ("ma", "sa"), "b": ("mb", "sb")}
     w.sink = "sink"
     w.plant_off = "off"
     seen, rb = [], []
     monkeypatch.setattr(w, "_shadow_step", lambda *a: ("m", "s"), raising=False)
-    monkeypatch.setattr(
-        w,
-        "_step",
-        lambda i, p, kw, plant, om, os_, sk: seen.append((om, os_, sk)),
-        raising=False,
-    )
+
+    def step(i, p, kw, plant, sk):
+        seen.append((plant, sk))
+        n = len(seen)
+        return (f"mixed{n}", f"streams{n}", "x", "sel")
+
+    monkeypatch.setattr(w, "_step", step, raising=False)
     monkeypatch.setattr(
         w, "_readback_before", lambda kw: rb.append("b") or ("p", "c"), raising=False
     )
@@ -236,13 +235,12 @@ def test_serve_mode_alternates_row_buffers_and_reads_back(monkeypatch):
     )
     outs = [_route(w) for _ in range(5)]
     assert outs[0] == (True, ("m", "s"))  # the shadow step
+    # Each served step hands the tail the program's own returned rows.
     assert [o[1] for o in outs[1:]] == [
-        ("ma", "sa"),
-        ("mb", "sb"),
-        ("ma", "sa"),
-        ("mb", "sb"),
+        (f"mixed{n}", f"streams{n}") for n in (1, 2, 3, 4)
     ]
-    assert all(s[2] == "sink" for s in seen)
+    # Served steps write the engine's sink, never with a plant.
+    assert seen == [("off", "sink")] * 4
     # Read-back on served steps 2 and 4.
     assert rb == ["b", "a", "b", "a"] and w.served == 4
 
@@ -262,6 +260,95 @@ def test_stock_steps_are_counted_by_reason():
     w.pending = w0_step.Pending("stock", "low_rows", 20, "serving", [])
     assert w.try_forward(None, None, None, None, None, {}) == (False, None)
     assert w.counts["serving"] == {"stock:low_rows": 1}
+
+
+# Operands and outputs by role ---------------------------------------------------
+
+
+def test_binding_takes_the_engine_sink_rows_and_pool_pages():
+    w = _w0()
+    w.sink_owner = SimpleNamespace(compress_ratio=4, token_topk=2048)
+    w.sink = torch.full((257, 2051), -1, dtype=torch.int32)
+    w.pool = torch.empty((10, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+    w.tp = SimpleNamespace(world_size=8)
+    types = ["linear_attention"] * 3 + ["full_attention"]
+    runner = SimpleNamespace(
+        max_num_tokens=256,
+        max_num_reqs=64,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                hidden_size=2560,
+                hc_count=4,
+                num_hidden_layers=4,
+                layer_types=types + ["mtp"],
+            )
+        ),
+    )
+    b = w._binding(runner)
+    assert (b.rows, b.requests, b.window, b.tp) == (256, 64, W, 8)
+    assert (b.sink_rows, b.sink_width) == (257, 2051)
+    assert b.pool_pages == 10 and b.pool_shape == (10, 512, 1, 4, 256)
+    assert b.layer_types == tuple(types)
+
+
+def test_program_args_bind_each_role_and_the_one_pool():
+    slot = w0_interface.OperandSlot
+    spec = SimpleNamespace(
+        operands=(
+            slot("in.streams", "streams", (), None),
+            slot("gdn_pool", "pool", (), None),
+            slot("qsa_pool", "pool", (), None),
+            slot("qsai_cpool", "pool", (), None),
+            slot("live", "table", (), None),
+            slot("statics", "static", (), None),
+            slot("norm", "weight", (), None),
+            slot("w13:t0#0", "expert", (), None),
+            slot("res.hcA", "scratch", (), None),
+            slot("gdn_page", "table", (), None),
+        )
+    )
+    pool = torch.zeros(2)
+    ops = SimpleNamespace(
+        pools={"gdn_pool": pool, "qsa_pool": pool, "qsai_cpool": pool},
+        static={"statics": "S"},
+        experts={"w13:t0#0": "E"},
+        scratch={"res.hcA": "R"},
+    )
+    args = w0_step.program_args(
+        spec,
+        streams="X",
+        tables={"live": "L", "gdn_page": "P"},
+        weights={"norm": "N"},
+        ops=ops,
+    )
+    assert args[0] == "X" and args[4:] == ["L", "S", "N", "E", "R", "P"]
+    assert all(a is pool for a in args[1:4])
+    with pytest.raises(KeyError, match="not filled"):
+        w0_step.program_args(
+            spec, streams="X", tables={"live": "L"}, weights={"norm": "N"}, ops=ops
+        )
+
+
+def test_outputs_by_role_in_the_declared_order():
+    out = w0_interface.OutputSlot
+    spec = SimpleNamespace(
+        outputs=(
+            out("out.streams", (), None, "out_streams"),
+            out("done", (), None),
+            out("out.mixed", (), None, "out_mixed"),
+            out("qsa.sink", (), None, "sink"),
+            out("digest", (), None),
+        )
+    )
+    got = w0_step.outputs_by_role(spec, ["s", "d", "m", "k", "g"])
+    assert got == {
+        "out_streams": "s",
+        "out_mixed": "m",
+        "sink": "k",
+        "word": ["d", "g"],
+    }
+    with pytest.raises(RuntimeError, match="returned 4 outputs"):
+        w0_step.outputs_by_role(spec, ["s", "d", "m", "k"])
 
 
 # Schedule ---------------------------------------------------------------------------
