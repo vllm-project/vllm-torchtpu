@@ -26,7 +26,11 @@ graph changes, and with the switch unset nothing is created. The plant fires
 once. Every rank decides alike from the same scheduler output, so the ranks'
 collectives stay matched.
 
-Grammar: "step=<n>,req=<i>,form=entry|pool", then for entry
+Several plants, each at its own step, are joined by ";" (for example one
+request at step N and another at N + 1, the stamp's device check); they are
+bound together and count the same steps.
+
+Grammar of one plant: "step=<n>,req=<i>,form=entry|pool", then for entry
 "value=nan|+inf|-inf|big" (default nan) and for pool
 "pools=latent|index|latent+index" (default both), "block=full|<j>" (default
 full: the last block the request's computed tokens fill; <j> indexes the
@@ -154,17 +158,40 @@ def parse(text: str) -> PlantSpec | None:
     return PlantSpec(**out)
 
 
+def parse_all(text: str) -> list[PlantSpec]:
+    """Every plant TPU_MK_PLANT names (";"-joined, each at its own step), by
+    step; empty when unset."""
+    if not text.strip():
+        return []
+    parts = text.split(";")
+    if any(not p.strip() for p in parts):
+        raise ValueError(f"TPU_MK_PLANT {text!r}: an empty plant between ';'")
+    specs = [parse(p) for p in parts]
+    out = [sp for sp in specs if sp is not None]
+    steps = [sp.step for sp in out]
+    if len(set(steps)) != len(steps):
+        raise ValueError(
+            f"TPU_MK_PLANT {text!r}: two plants at one step ({sorted(steps)})"
+        )
+    return sorted(out, key=lambda sp: sp.step)
+
+
 def plant_env_set() -> bool:
     """Whether TPU_MK_PLANT names a plant: a served gate asserts it does not
     on any key of record."""
     return bool(envs.TPU_MK_PLANT.strip())
 
 
-def maybe_create() -> ServedPlant | None:
-    """The plant TPU_MK_PLANT names, or None when it is unset. A value outside
-    the grammar stops the start here, before the warmup."""
-    spec = parse(envs.TPU_MK_PLANT)
-    return None if spec is None else ServedPlant(spec)
+def maybe_create() -> ServedPlant | PlantSet | None:
+    """The plant TPU_MK_PLANT names (a PlantSet for several), or None when it
+    is unset. A value outside the grammar stops the start here, before the
+    warmup."""
+    specs = parse_all(envs.TPU_MK_PLANT)
+    if not specs:
+        return None
+    if len(specs) == 1:
+        return ServedPlant(specs[0])
+    return PlantSet([ServedPlant(sp) for sp in specs])
 
 
 def layer_pools(backbone: torch.nn.Module) -> list:
@@ -416,6 +443,35 @@ class ServedPlant:
     def _log(self, step: int, **rec: Any) -> None:
         self.fired = {"rank": self.rank, "step": step, **rec}
         logger.warning("MK_PLANT %s", json.dumps(self.fired, sort_keys=True))
+
+
+class PlantSet:
+    """Several plants of one start, each at its own step, bound together so
+    they count the same steps; the runner calls it as one plant."""
+
+    def __init__(self, plants: list[ServedPlant]) -> None:
+        self.plants = plants
+
+    @property
+    def fired(self) -> list[dict[str, Any] | None]:
+        return [p.fired for p in self.plants]
+
+    def bind(self, runner: Any) -> None:
+        for p in self.plants:
+            p.bind(runner)
+
+    def begin_step(self, runner: Any, scheduler_output: Any, num_chunks: int) -> None:
+        for p in self.plants:
+            p.begin_step(runner, scheduler_output, num_chunks)
+
+    def entry_due(self) -> bool:
+        return any(p.entry_due() for p in self.plants)
+
+    def entry(
+        self, runner: Any, input_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, Callable[[], None]]:
+        (due,) = [p for p in self.plants if p.entry_due()]
+        return due.entry(runner, input_ids)
 
 
 def _noop() -> None:

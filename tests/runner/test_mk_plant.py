@@ -479,3 +479,87 @@ def test_the_runners_forward_takes_the_plant_only_when_it_is_due(monkeypatch):
             continue
         assert took[8:].tolist() == [VOCAB - 1] * 4
         assert torch.isnan(rows[8:]).all() and not torch.isnan(rows[:8]).any()
+
+
+# ---------------------------------------------------------------- several plants
+
+
+def test_several_plants_join_by_semicolon_each_at_its_own_step():
+    one = MP.parse_all("step=4,req=1,form=pool")
+    assert one == [MP.parse("step=4,req=1,form=pool")]
+    two = MP.parse_all(
+        "step=6,req=2,form=entry,value=big; step=5,req=1,form=pool,block=-1"
+    )
+    assert [(sp.step, sp.req, sp.form) for sp in two] == [
+        (5, 1, "pool"),
+        (6, 2, "entry"),
+    ]
+    assert MP.parse_all("") == [] and MP.parse_all("  ") == []
+    with pytest.raises(ValueError, match="one step"):
+        MP.parse_all("step=5,req=1,form=pool;step=5,req=2,form=pool")
+    with pytest.raises(ValueError, match="empty plant"):
+        MP.parse_all("step=5,req=1,form=pool;")
+    with pytest.raises(ValueError, match="colour"):
+        MP.parse_all("step=5,req=1,form=pool;step=6,req=1,form=pool,colour=red")
+
+
+def test_maybe_create_makes_a_set_for_several(monkeypatch):
+    monkeypatch.setenv("TPU_MK_PLANT", "step=3,req=1,form=pool")
+    assert isinstance(MP.maybe_create(), MP.ServedPlant)
+    monkeypatch.setenv("TPU_MK_PLANT", "step=3,req=1,form=pool;step=4,req=0,form=pool")
+    ps = MP.maybe_create()
+    assert isinstance(ps, MP.PlantSet) and [p.spec.step for p in ps.plants] == [3, 4]
+    assert MP.plant_env_set()
+
+
+def test_two_plants_fire_at_steps_n_and_n_plus_1(monkeypatch):
+    """Request 0's last full block at step 1, request 1's first block at step
+    2; nothing at steps 0 and 3."""
+    bb = Backbone()
+    runner = fake_runner(bb, COMPUTED, BLOCKS, TOKENS)
+    monkeypatch.setattr(mk_capture, "_dcp", lambda: (0, DCP))
+    ps = MP.PlantSet(
+        [MP.ServedPlant(sp) for sp in MP.parse_all(
+            "step=1,req=0,form=pool;step=2,req=1,form=pool,block=0"
+        )]
+    )  # fmt: skip
+    ps.bind(runner)
+    written = {1: 7, 2: 2}
+    for step in range(4):
+        before = pools_now(bb)
+        ps.begin_step(runner, sched(runner), 1)
+        after = pools_now(bb)
+        for b, a in zip(before, after):
+            for name in a:
+                x, y = b[name], a[name]
+                if step in written:
+                    assert (y[written[step]] == 0xFF).all(), (step, name)
+                    x[written[step]] = 0xFF
+                assert np.array_equal(x, y), (step, name)
+        assert not ps.entry_due()
+    assert [f["block_id"] for f in ps.fired] == [7, 2]
+    assert [f["step"] for f in ps.fired] == [1, 2]
+
+
+def test_an_entry_plant_and_a_pool_plant_in_one_set(monkeypatch):
+    bb = Backbone()
+    runner = fake_runner(bb, COMPUTED, BLOCKS, TOKENS)
+    monkeypatch.setattr(mk_capture, "_dcp", lambda: (0, DCP))
+    ps = MP.PlantSet(
+        [MP.ServedPlant(sp) for sp in MP.parse_all(
+            "step=0,req=2,form=entry;step=1,req=0,form=pool"
+        )]
+    )  # fmt: skip
+    ps.bind(runner)
+    table = bb.embed_tokens.weight.clone()
+    ids = torch.arange(12)
+    ps.begin_step(runner, sched(runner), 1)
+    assert ps.entry_due()
+    got, put_back = ps.entry(runner, ids)
+    assert torch.isnan(bb.embed_tokens(got)[8:]).all()
+    put_back()
+    assert torch.equal(bb.embed_tokens.weight, table)
+    before = pools_now(bb)
+    ps.begin_step(runner, sched(runner), 1)
+    assert not ps.entry_due() and not unchanged(before, pools_now(bb))
+    assert ps.fired[0]["form"] == "entry" and ps.fired[1]["block_id"] == 7
