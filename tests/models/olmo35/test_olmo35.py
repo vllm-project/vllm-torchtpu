@@ -342,27 +342,31 @@ def _tpu_config_vllm_config(**overrides):
     return SimpleNamespace(**values)
 
 
-def test_tpu_config_turns_prefix_caching_off(monkeypatch):
-    """vLLM enables prefix caching by default, which would make the platform
-    demand the unified pool; the hook turns it off instead of failing."""
+@pytest.mark.parametrize("unified", [False, True], ids=["compact", "unified_pool"])
+def test_tpu_config_keeps_prefix_caching_only_with_the_unified_pool(
+    monkeypatch, unified
+):
+    """vLLM enables prefix caching by default. The compact layout (the
+    default) cannot cache the KDA state, so the hook turns prefix caching off
+    instead of failing; with the unified pool it stays on."""
     monkeypatch.setattr(
-        gdn_pool_layout, "unified_kv_layout_enabled_for_architecture", lambda a: False
+        gdn_pool_layout,
+        "unified_kv_layout_enabled_for_architecture",
+        lambda a: unified,
     )
     vllm_config = _tpu_config_vllm_config(
         cache_config=SimpleNamespace(enable_prefix_caching=True)
     )
     config_mod.TPUOlmo35Config.verify_and_update_config(vllm_config)
-    assert vllm_config.cache_config.enable_prefix_caching is False
+    assert vllm_config.cache_config.enable_prefix_caching is unified
 
 
 @pytest.mark.parametrize(
-    ("overrides", "unified", "match"),
+    ("overrides", "match"),
     [
-        ({}, True, "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0"),
-        ({"speculative_config": SimpleNamespace()}, False, "--speculative-config"),
+        ({"speculative_config": SimpleNamespace()}, "--speculative-config"),
         (
             {"kv_transfer_config": SimpleNamespace(kv_connector="TpuRaidenConnector")},
-            False,
             "--kv-transfer-config",
         ),
         (
@@ -371,17 +375,14 @@ def test_tpu_config_turns_prefix_caching_off(monkeypatch):
                     prefill_context_parallel_size=1, decode_context_parallel_size=2
                 )
             },
-            False,
             "context parallel",
         ),
     ],
-    ids=["unified_pool", "speculative", "kv_connector", "context_parallel"],
+    ids=["speculative", "kv_connector", "context_parallel"],
 )
-def test_tpu_config_rejects_unsupported_features(
-    monkeypatch, overrides, unified, match
-):
+def test_tpu_config_rejects_unsupported_features(monkeypatch, overrides, match):
     monkeypatch.setattr(
-        gdn_pool_layout, "unified_kv_layout_enabled_for_architecture", lambda a: unified
+        gdn_pool_layout, "unified_kv_layout_enabled_for_architecture", lambda a: False
     )
     with pytest.raises(NotImplementedError, match=match):
         config_mod.TPUOlmo35Config.verify_and_update_config(
