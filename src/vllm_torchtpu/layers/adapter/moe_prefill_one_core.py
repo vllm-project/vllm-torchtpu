@@ -1,0 +1,293 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+"""Torch bridge for the one-core W4A8 build of fused_moe_prefill_nvfp4.
+
+Behind ``FUSED_MOE_PREFILL_NVFP4_ONE_CORE`` (default off). On an admitted MoE
+layer, ``VllmFp8MoEMethodTPU.apply_monolithic`` hands the routed experts to one
+op instead of ``fused_moe_gmm``. The op's body branches on the static token
+count of the bucket being compiled:
+
+  - ``T > envs.bucket_gate_edge(FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)``:
+    ``fused_moe_prefill_nvfp4_one_core`` (whole experts on one core, W4A8:
+    per-row FP8 activations, FP4 weights, a local combine);
+  - otherwise: ``fused_moe_func`` with the statics ``fused_moe_gmm`` uses, so
+    those buckets compute what they compute without the flag.
+
+The op gets what ``fused_moe_gmm`` gets: the routed top-k weights as routing
+returns them and ``routed_scale`` 1.0, so the routed scaling factor stays with
+the runner, which applies it to the output of either branch. The shared expert
+stays on the runner too.
+
+A layer is admitted at load (``arm_moe_prefill_one_core``) when it runs TP1
+with no EP, PCP or SP, its MoE path does not own collectives, it has no routed
+biases, its activation is SiLU, its routed experts are unpacked K-major FP4
+(``float4_e2m1fn_x2``) with 4D float32 block scales, and the kernel's own
+admission accepts its shapes. The admission reads the layer's tensors and
+parallel config, not the requantization record or the requantization flags.
+"""
+
+import collections
+import functools
+from typing import Any
+
+import torch
+from torch_tpu._internal import pallas
+
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    fused_moe_func,
+    resolve_onehot_permute_threshold,
+)
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+_OP_ATTR = "_moe_prefill_one_core_op"
+# The kernel's admission does not depend on the token count beyond T > 0 (its
+# VMEM plan uses the static maximum tile), so one probe size serves all buckets.
+_ADMISSION_PROBE_TOKENS = 4096
+
+_OPS: dict[tuple, Any] = {}
+_op_counter = 0
+
+# Per process (one pipeline stage): admission tallies, and the token counts the
+# op body has been traced at.
+_admission: dict[str, Any] = {
+    "armed": 0,
+    "seen": 0,
+    "refused": collections.Counter(),
+    "logged": None,
+}
+_traced_tokens: set[int] = set()
+_trace_count = 0
+
+
+def _prefill_kernel():
+    from vllm_torchtpu.kernels.experimental import fused_moe_prefill_nvfp4
+
+    return fused_moe_prefill_nvfp4
+
+
+def _sds(t: torch.Tensor):
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import _sds as tensor_sds
+
+    return tensor_sds(t)
+
+
+def _gmm_statics(*, topk: int, activation: str) -> dict[str, Any]:
+    """The statics ``fused_moe_gmm`` builds its op with, for a non-EP layer
+    with unpacked FP4 weights (``rhs_quant_dtype`` None)."""
+    return {
+        "topk": topk,
+        "activation": activation,
+        "use_ep": False,
+        "use_sparse_core": envs.USE_MOE_SPARSE_CORE,
+        "onehot_moe_permute_threshold": resolve_onehot_permute_threshold(),
+        "rhs_quant_dtype": None,
+        "skip_padded_tokens": envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        "onehot_sortfree": envs.TPU_MOE_ONEHOT_SORTFREE,
+    }
+
+
+def _note_trace(tokens: int, gate_edge: int) -> None:
+    global _trace_count
+    _trace_count += 1
+    if tokens in _traced_tokens:
+        return
+    _traced_tokens.add(tokens)
+    logger.info(
+        "one-core MoE prefill: new op shape T=%d (%s); shapes so far %s, traces %d",
+        tokens,
+        "one-core W4A8" if tokens > gate_edge else "GMM",
+        sorted(_traced_tokens),
+        _trace_count,
+    )
+
+
+def _op_body(
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    experts_start,
+    *,
+    gate_edge: int,
+    gmm_statics: dict[str, Any],
+):
+    tokens = x.shape[0]
+    _note_trace(tokens, gate_edge)
+    if tokens > gate_edge:
+        return _prefill_kernel().fused_moe_prefill_nvfp4_one_core(
+            x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
+        )
+    return fused_moe_func(
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        **gmm_statics,
+    )
+
+
+def _get_op(gate_edge: int, gmm_statics: dict[str, Any]):
+    global _op_counter
+    key = (gate_edge, tuple(sorted(gmm_statics.items(), key=lambda kv: kv[0])))
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    op = pallas.jax_op(
+        f"pallas::fused_moe_prefill_one_core_{_op_counter}",
+        functools.partial(_op_body, gate_edge=gate_edge, gmm_statics=gmm_statics),
+    )
+    _op_counter += 1
+
+    # vLLM traces the token dimension as dynamic, so the default fake would
+    # pin it; the output has the shape of the hidden states.
+    def _fake(hidden_states, *args, **kwargs):
+        return torch.empty_like(hidden_states)
+
+    op.register_fake(_fake)
+    _OPS[key] = op
+    return op
+
+
+def admission_refusal(quant_method: Any, layer: Any, *, activation: str) -> str | None:
+    """``None`` if the one-core op can serve ``layer``, else the reason."""
+    from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
+        enable_pipelined_collective_and_compute,
+    )
+
+    if getattr(quant_method, "_use_adaptive_fused_moe", False):
+        return "the adaptive fused MoE serves this layer"
+    pc = layer.moe_config.moe_parallel_config
+    if pc.use_ep or pc.tp_size != 1:
+        return f"needs TP1 with no EP (tp {pc.tp_size}, use_ep {pc.use_ep})"
+    pcp, sp = getattr(pc, "pcp_size", 1), getattr(pc, "sp_size", 1)
+    if pcp != 1 or sp != 1:
+        return f"needs no PCP / SP (pcp {pcp}, sp {sp})"
+    if enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER:
+        return "the MoE path owns its collectives"
+    if activation != "silu":
+        return f"activation {activation!r} (the kernel runs silu)"
+    if (
+        getattr(layer, "w13_bias", None) is not None
+        or getattr(layer, "w2_bias", None) is not None
+    ):
+        return "routed expert biases"
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    fp4_x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    if fp4_x2 is None or w13.dtype != fp4_x2 or w2.dtype != fp4_x2:
+        return (
+            f"routed experts are {w13.dtype} / {w2.dtype}, not unpacked K-major "
+            "FP4 (float4_e2m1fn_x2)"
+        )
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    if s13 is None or s2 is None:
+        return "missing w13_weight_scale_inv / w2_weight_scale_inv"
+    if s13.dtype != torch.float32 or s2.dtype != torch.float32:
+        return f"block scales are {s13.dtype} / {s2.dtype}, not float32"
+    if s13.dim() != 4 or s2.dim() != 4:
+        return f"block scales are {s13.dim()}D / {s2.dim()}D, not 4D"
+
+    import jax
+    import jax.numpy as jnp
+
+    topk = layer.moe_config.experts_per_token
+    hidden = _sds(w13).shape[1]
+    tokens = _ADMISSION_PROBE_TOKENS
+    try:
+        return _prefill_kernel().fused_moe_prefill_nvfp4_one_core_unsupported_reason(
+            jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16),
+            _sds(w13),
+            _sds(w2),
+            _sds(s13),
+            _sds(s2),
+            jax.ShapeDtypeStruct((tokens, topk), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tokens, topk), jnp.int32),
+        )
+    except Exception as exc:  # noqa: BLE001 - a refusal, not a load failure
+        return f"kernel admission raised {type(exc).__name__}: {exc}"
+
+
+def arm_moe_prefill_one_core(quant_method: Any, layer: Any, *, activation: str) -> bool:
+    """Admit ``layer`` and build its op, or record the refusal. Called once per
+    MoE layer at load, outside tracing."""
+    _admission["seen"] += 1
+    reason = admission_refusal(quant_method, layer, activation=activation)
+    if reason is not None:
+        _admission["refused"][reason] += 1
+        setattr(quant_method, _OP_ATTR, None)
+        return False
+    gate_edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
+    statics = _gmm_statics(
+        topk=layer.moe_config.experts_per_token, activation=activation
+    )
+    setattr(quant_method, _OP_ATTR, _get_op(gate_edge, statics))
+    _admission["armed"] += 1
+    return True
+
+
+def _log_admission() -> None:
+    state = (
+        _admission["armed"],
+        _admission["seen"],
+        tuple(sorted(_admission["refused"].items())),
+    )
+    if state == _admission["logged"]:
+        return
+    _admission["logged"] = state
+    armed, seen, _ = state
+    log = logger.info if armed or not seen else logger.warning
+    log(
+        "one-core MoE prefill: armed %d/%d MoE layers (one-core W4A8 at T > %d); "
+        "refused: %s",
+        armed,
+        seen,
+        envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS),
+        dict(_admission["refused"]) or "none",
+    )
+
+
+def moe_prefill_one_core_supported(quant_method: Any) -> bool:
+    """Whether admission gave this layer's quant method the op. Also logs the
+    stage's admission tally the first time a forward sees it, and again if it
+    changed (a drafter loaded later)."""
+    _log_admission()
+    return getattr(quant_method, _OP_ATTR, None) is not None
+
+
+def moe_prefill_one_core(
+    quant_method: Any,
+    layer: Any,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> torch.Tensor:
+    """The routed experts of an armed layer, for the runner to scale and add to
+    the shared expert, as ``fused_moe_gmm``'s output is."""
+    op = getattr(quant_method, _OP_ATTR)
+    experts_start = getattr(layer, "_experts_start", None)
+    if experts_start is None:
+        # The GMM branch runs with use_ep False and never reads it, but the op
+        # needs a tensor to keep a fixed arity, as fused_moe_gmm does.
+        experts_start = torch.zeros((), dtype=torch.int32, device=x.device)
+    return op(
+        x,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+        topk_weights,
+        topk_ids,
+        experts_start,
+    )

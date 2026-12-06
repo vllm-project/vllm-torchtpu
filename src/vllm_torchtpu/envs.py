@@ -154,6 +154,8 @@ if TYPE_CHECKING:
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE: bool = False
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS: int = 2048
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1738,6 +1740,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # activations and FP8 x FP8 MXU dots at >= 512 tokens).
     "FUSED_MOE_PREFILL_NVFP4_ACT_MODE": env_with_choices(
         "FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16", ["w4a16", "w4a8"]
+    ),
+    # Serve prefill / mixed buckets of at least
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS tokens on MoE layers that run
+    # TP1 with no EP (e.g. one chip per pipeline stage) and hold unpacked
+    # K-major FP4 routed experts with the one-core W4A8 build of
+    # fused_moe_prefill_nvfp4 (layers/adapter/moe_prefill_one_core.py) instead
+    # of the GMM W4A16 path; smaller buckets keep the GMM path. Each stage logs
+    # its admission ("one-core MoE prefill: armed A/M ..."). Default off.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE": env_bool("FUSED_MOE_PREFILL_NVFP4_ONE_CORE"),
+    # The smallest bucket FUSED_MOE_PREFILL_NVFP4_ONE_CORE serves with the
+    # one-core kernel, as a bucket_gate_edge lower gate: 2048 runs it at 2048
+    # and 4096 on the 512 / 1024 / 2048 / 4096 ladder. 0 or 1 is every bucket.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS", 2048
     ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and

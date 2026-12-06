@@ -34,6 +34,7 @@ Plus admission / validation, and TPU Mosaic lowering at abstract GLM-5.2 TP1 sha
 from __future__ import annotations
 
 import collections
+import functools
 import json
 import math
 from typing import Any
@@ -525,7 +526,19 @@ def _slice_chunk(w1, w2, s1, s2, c: int, ic: int, zero_others: bool = False):
 
 
 def _run_one_core(
-    x, tw, ids, w1, w2, s1, s2, *, ic, act_mode, tile_min=4096, w2_n_chunk=2048
+    x,
+    tw,
+    ids,
+    w1,
+    w2,
+    s1,
+    s2,
+    *,
+    ic,
+    act_mode,
+    tile_min=4096,
+    w2_n_chunk=2048,
+    routed_scale=ROUTED_SCALE,
 ):
     return np.asarray(
         mod.fused_moe_prefill_nvfp4_one_core(
@@ -538,7 +551,7 @@ def _run_one_core(
             jnp.asarray(ids, jnp.int32),
             i_chunk=ic,
             act_mode=act_mode,
-            routed_scale=ROUTED_SCALE,
+            routed_scale=routed_scale,
             tile_min=tile_min,
             w2_n_chunk=w2_n_chunk,
         ).astype(F32)
@@ -546,7 +559,18 @@ def _run_one_core(
 
 
 def _run_shipped(
-    x, tw, ids, w1, w2, s1, s2, *, act_mode, tile_min=4096, w2_n_chunk=2048
+    x,
+    tw,
+    ids,
+    w1,
+    w2,
+    s1,
+    s2,
+    *,
+    act_mode,
+    tile_min=4096,
+    w2_n_chunk=2048,
+    routed_scale=ROUTED_SCALE,
 ):
     """The shipped build (i_chunk=None) on one TP slice, with an all-zero shared
     expert and the local combine."""
@@ -567,7 +591,7 @@ def _run_shipped(
             jnp.asarray(tw, F32),
             jnp.asarray(ids, jnp.int32),
             axis_name=None,
-            routed_scale=ROUTED_SCALE,
+            routed_scale=routed_scale,
             act_mode=act_mode,
             nb=4,
             tile_min=tile_min,
@@ -583,7 +607,9 @@ def _quantized_lhs_w4a8(x):
     return xq3.reshape(x.shape), xs[:, None]
 
 
-def _ref_same_quant(x, tw, ids, w1, w2, s1, s2, *, ic, act_mode):
+def _ref_same_quant(
+    x, tw, ids, w1, w2, s1, s2, *, ic, act_mode, routed_scale=ROUTED_SCALE
+):
     """One-core math on the kernel's quantization and rounding points: per chunk,
     F32 gate/up with K-block scales, SiLU x up (and the per-row FP8 requant of the
     chunk) via _intermediate_rows, F32 down; chunks summed in F32, BF16 slab rows,
@@ -653,7 +679,7 @@ def _ref_same_quant(x, tw, ids, w1, w2, s1, s2, *, ic, act_mode):
     y = jnp.stack([expert_out(jnp.int32(eid)) for eid in range(e)])  # [E, T, H]
     valid = jnp.asarray(tw) != 0
     picked = y[jnp.where(valid, jnp.asarray(ids), 0), jnp.arange(tokens)[:, None]]
-    coeff = jnp.where(valid, jnp.asarray(tw, F32), 0.0) * ROUTED_SCALE
+    coeff = jnp.where(valid, jnp.asarray(tw, F32), 0.0) * routed_scale
     return np.asarray(
         jnp.sum(picked.astype(F32) * coeff[..., None], axis=1).astype(BF16).astype(F32)
     )
@@ -666,7 +692,7 @@ def _dequant(w4: np.ndarray, s: np.ndarray) -> np.ndarray:
     return (w * s[:, :, 0:1, :].astype(np.float64)).reshape(e, k, n)
 
 
-def _ref_f64(x, tw, ids, w1, w2, s1, s2):
+def _ref_f64(x, tw, ids, w1, w2, s1, s2, *, routed_scale=ROUTED_SCALE):
     """Float64 truth: BF16 inputs, dequantized FP4 weights, exact SiLU, no requant."""
     xb = np.asarray(jnp.asarray(x, BF16).astype(F32), np.float64)
     xb = np.where(np.all(np.isfinite(xb), axis=-1, keepdims=True), xb, 0.0)
@@ -683,14 +709,25 @@ def _ref_f64(x, tw, ids, w1, w2, s1, s2):
         gu = xb[rows] @ w1d[eid]
         g, u = gu[:, :i], gu[:, i:]
         act = g / (1.0 + np.exp(-g)) * u
-        out[rows] += (act @ w2d[eid]) * coeff[rows] * ROUTED_SCALE
+        out[rows] += (act @ w2d[eid]) * coeff[rows] * routed_scale
     return out
 
 
-def _ref_gmm_w4a16(x, tw, ids, w1, w2, s1, s2):
+def _ref_gmm_w4a16(x, tw, ids, w1, w2, s1, s2, *, routed_scale=ROUTED_SCALE):
     """J6's GMM W4A16 math on the routed experts: BF16 activations, FP4 -> BF16,
     F32 block-scale accumulate, BF16 SiLU x up (no requant), BF16 route rows."""
-    return _ref_same_quant(x, tw, ids, w1, w2, s1, s2, ic=w2.shape[1], act_mode="w4a16")
+    return _ref_same_quant(
+        x,
+        tw,
+        ids,
+        w1,
+        w2,
+        s1,
+        s2,
+        ic=w2.shape[1],
+        act_mode="w4a16",
+        routed_scale=routed_scale,
+    )
 
 
 # ==============================================================================
@@ -925,23 +962,72 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     fault of one BF16 spacing passes every form here."""
     name, act_mode, tokens, routing, tile_min, nc = case
     cfg = SHAPE_A if name == "A" else SHAPE_B
-    ic, i, h = cfg["ic"], cfg["i"], cfg["h"]
     w1, w2, s1, s2 = _weights(cfg, seed=7)
     x, tw, ids = _routing(tokens, cfg, routing, seed=tokens)
-    n_valid = int(np.sum(tw != 0))
-    got = _run_one_core(
+
+    def run(x_in):
+        return _run_one_core(
+            x_in,
+            tw,
+            ids,
+            w1,
+            w2,
+            s1,
+            s2,
+            ic=cfg["ic"],
+            act_mode=act_mode,
+            tile_min=tile_min,
+            w2_n_chunk=nc,
+        )
+
+    _check_against_references(
+        replay,
+        "-".join(map(str, case)),
+        cfg,
+        act_mode,
+        (w1, w2, s1, s2),
+        x,
         x,
         tw,
         ids,
-        w1,
-        w2,
-        s1,
-        s2,
-        ic=ic,
-        act_mode=act_mode,
+        run=run,
+        ic=cfg["ic"],
         tile_min=tile_min,
-        w2_n_chunk=nc,
+        nc=nc,
+        routed_scale=ROUTED_SCALE,
+        n_pad=0,
     )
+
+
+def _check_against_references(
+    replay: _Replay,
+    case_id: str,
+    cfg: dict[str, int],
+    act_mode: str,
+    weights,
+    x,
+    x_ref,
+    tw,
+    ids,
+    *,
+    run,
+    ic: int,
+    tile_min: int,
+    nc: int,
+    routed_scale: float,
+    n_pad: int,
+):
+    """The assertions of test_chunk_sum_matches_tp_sum_and_references (see its
+    docstring) for one case. ``run(x)`` gives the one-core output; ``x_ref`` is
+    ``x`` with the last ``n_pad`` (padding) rows' NaN / inf replaced by 0, the
+    input of the references and of the shipped build. Padding rows carry weight
+    0, so every reference gives 0 there; the one core must give exactly 0 and
+    finite values from the poisoned rows."""
+    w1, w2, s1, s2 = weights
+    tokens = x.shape[0]
+    i, h = cfg["i"], cfg["h"]
+    n_valid = int(np.sum(tw != 0))
+    got = run(x)
     tile = int(replay.calls[-1]["name"].split("-m_")[1].split("-")[0])
     own_slab = replay.calls[-1]["slab"].reshape(-1, h)
     var_slab = own_slab[:n_valid].astype(np.float64)
@@ -953,13 +1039,14 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     slab_abs = np.zeros(var_slab.shape, np.float64)
     for c in range(i // ic):
         tp_f32 += _run_shipped(
-            x,
+            x_ref,
             tw,
             ids,
             *_slice_chunk(w1, w2, s1, s2, c, ic),
             act_mode=act_mode,
             tile_min=tile_min,
             w2_n_chunk=nc,
+            routed_scale=routed_scale,
         )
         part = replay.calls[-1]["slab"].reshape(-1, h)[:n_valid].astype(np.float64)
         slab_sum += part
@@ -970,9 +1057,12 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     # rounding the rounded values, plus the F32 chunk sum's own error).
     bound = 2.0**-8 * 1.01 * (np.abs(var_slab) + slab_abs) + 1e-6 * slab_abs + 1e-30
     slab_excess = float(np.max(np.abs(var_slab - slab_sum) / bound)) if n_valid else 0.0
-    same = _ref_same_quant(x, tw, ids, w1, w2, s1, s2, ic=ic, act_mode=act_mode)
-    truth = _ref_f64(x, tw, ids, w1, w2, s1, s2)
-    gmm = _ref_gmm_w4a16(x, tw, ids, w1, w2, s1, s2)
+    rs = dict(routed_scale=routed_scale)
+    same = _ref_same_quant(
+        x_ref, tw, ids, w1, w2, s1, s2, ic=ic, act_mode=act_mode, **rs
+    )
+    truth = _ref_f64(x_ref, tw, ids, w1, w2, s1, s2, **rs)
+    gmm = _ref_gmm_w4a16(x_ref, tw, ids, w1, w2, s1, s2, **rs)
     out_rounded = np.asarray(
         jnp.asarray(truth, F32).astype(BF16).astype(F32), np.float64
     )
@@ -980,7 +1070,7 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     # largest combine coefficient. 2u / S <= 1: a 2u fault in one element passes.
     u = _bf16_ulp(float(np.max(np.abs(same))))
     r_max = float(np.max(np.abs(slab_sum)))
-    sq_bar = u + float(np.max(tw) * np.float32(ROUTED_SCALE)) * _bf16_ulp(r_max)
+    sq_bar = u + float(np.max(tw) * np.float32(routed_scale)) * _bf16_ulp(r_max)
     sq_maxabs = float(np.max(np.abs(got.astype(np.float64) - same)))
     # The local combine (its XLA gather-sum, as replayed) of the one core's own
     # slab: expert-major slab rows by a stable sort; invalid routes read the zero
@@ -990,7 +1080,7 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     slab_row = np.empty(routes, np.int32)
     slab_row[order] = np.arange(routes, dtype=np.int32)
     slab_row = np.where(tw != 0, slab_row.reshape(tw.shape), routes)
-    coeff = jnp.where(jnp.asarray(tw) != 0, jnp.asarray(tw, F32), 0.0) * ROUTED_SCALE
+    coeff = jnp.where(jnp.asarray(tw) != 0, jnp.asarray(tw, F32), 0.0) * routed_scale
     own = jnp.asarray(own_slab)[slab_row].astype(F32)
     own_combine = jnp.sum(own * coeff[..., None], axis=1).astype(BF16).astype(F32)
 
@@ -1001,7 +1091,10 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
         return float(abs(truth[k])), float(2.0 ** (int(e2) - 9))
 
     stats = dict(
-        case="-".join(map(str, case)),
+        case=case_id,
+        routed_scale=routed_scale,
+        c_max=float(np.max(tw) * np.float32(routed_scale)),
+        pad_rows=n_pad,
         tile_rows=tile,
         rel_tp=_rel_l2(got, tp_sum),
         cos_tp=_cos_sim(got, tp_sum),
@@ -1021,6 +1114,11 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
         # final BF16 rounding, and of rounding the float64 truth once to BF16.
         maxabs_f64_at=worst(got),
         shipped_tp_maxabs_f64_at=worst(tp_sum),
+        # Each max-abs in BF16 spacings at its worst element's |truth| (report
+        # only): the spacing doubles at each power of two.
+        maxabs_f64_spacings=float(np.max(np.abs(got - truth))) / (2 * worst(got)[1]),
+        shipped_tp_maxabs_f64_spacings=float(np.max(np.abs(tp_sum - truth)))
+        / (2 * worst(tp_sum)[1]),
         same_quant_maxabs_f64=float(np.max(np.abs(same - truth))),
         gmm_w4a16_maxabs_f64=float(np.max(np.abs(gmm - truth))),
         shipped_tp_prefinal_maxabs_f64=float(np.max(np.abs(tp_f32 - truth))),
@@ -1051,6 +1149,139 @@ def test_chunk_sum_matches_tp_sum_and_references(replay: _Replay, case):
     if act_mode == "w4a16":
         # Same activations as GMM W4A16: only the chunked sum order differs.
         assert stats["rel_vs_gmm"] <= 5e-3 and stats["cos_vs_gmm"] >= 0.9999, stats
+    if n_pad:
+        assert np.all(got[-n_pad:] == 0), stats
+
+
+# The served settings (one-core MoE prefill op, FUSED_MOE_PREFILL_NVFP4_ONE_CORE):
+# top-8, the op's kernel defaults (ONE_CORE_NVFP4: W4A8, i_chunk 512 = shape B's w2
+# block, tile_min 4096, w2_n_chunk 2048) and routed_scale 1.0, with the top-k
+# weights as routing returns them on GLM-5.2: renormalized, unscaled, BF16 (the
+# runner applies the routed scaling factor to the output). The last 338 / 4096
+# rows of every bucket are padding, as the served 4096-bucket occupancy has: weight
+# 0, ids kept, NaN / inf activations.
+SHAPE_B8 = dict(SHAPE_B, topk=8)
+SERVED_PAD_FRACTION = 338 / 4096
+SERVED_GATE_MIN_TOKENS = 2048  # the flag's default; on the ladder, T > 1024
+SERVED_CASES = [
+    # (tokens, routing, top-k weight pre-scale)
+    (512, "uniform", 1.0),
+    (1024, "zipf", 1.0),
+    (2048, "uniform", 1.0),
+    (2048, "zipf", 1.0),
+    (4096, "uniform", 1.0),
+    (4096, "zipf", 1.0),
+    # Stress, not a served setting: weights pre-scaled by 2.5 (c_max up to 2.5).
+    (2048, "uniform", 2.5),
+]
+
+
+def _served_routing(tokens: int, routing: str, prescale: float, seed: int):
+    """x with NaN / inf padding rows, x with those rows zeroed (the references'
+    input), BF16-valued top-k weights, ids, and the padding row count."""
+    x, tw, ids = _routing(tokens, SHAPE_B8, routing, seed=seed)
+    n_pad = round(tokens * SERVED_PAD_FRACTION)
+    tw = np.asarray(jnp.asarray(tw * prescale, BF16).astype(F32))
+    tw[-n_pad:] = 0.0
+    x_ref = x.copy()
+    x_ref[-n_pad:] = 0.0
+    x[-n_pad:, :8] = np.nan
+    x[-n_pad:, 8:16] = np.inf
+    return x, x_ref, tw, ids, n_pad
+
+
+def _served_op_body():
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_prefill_one_core
+
+    edge = envs.bucket_gate_edge(SERVED_GATE_MIN_TOKENS)
+    return edge, functools.partial(
+        moe_prefill_one_core._op_body, gate_edge=edge, gmm_statics={}
+    )
+
+
+@pytest.mark.parametrize(
+    "case", SERVED_CASES, ids=[f"B8-w4a8-{t}-{r}-x{p}" for t, r, p in SERVED_CASES]
+)
+def test_served_bucket_cases(replay: _Replay, case):
+    """Every served bucket (512 / 1024 / 2048 / 4096) at the served settings,
+    against the same references and bars as
+    test_chunk_sum_matches_tp_sum_and_references, plus exact zeros on the poisoned
+    padding rows. Above the gate the output comes from the one-core op's body,
+    as served; at or below it (where the op serves the GMM path) the kernel is
+    called directly with the same arguments."""
+    tokens, routing, prescale = case
+    cfg = SHAPE_B8
+    w1, w2, s1, s2 = _weights(cfg, seed=7)
+    x, x_ref, tw, ids, n_pad = _served_routing(tokens, routing, prescale, seed=tokens)
+    edge, body = _served_op_body()
+
+    def run(x_in):
+        ops = (
+            jnp.asarray(x_in, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, BF16),
+            jnp.asarray(ids, jnp.int32),
+        )
+        if tokens > edge:
+            out = body(*ops, jnp.zeros((), jnp.int32))
+        else:
+            out = mod.fused_moe_prefill_nvfp4_one_core(*ops)
+        return np.asarray(out.astype(F32))
+
+    _check_against_references(
+        replay,
+        f"B8-w4a8-{tokens}-{routing}-x{prescale}",
+        cfg,
+        "w4a8",
+        (w1, w2, s1, s2),
+        x,
+        x_ref,
+        tw,
+        ids,
+        run=run,
+        ic=mod.ONE_CORE_NVFP4["i_chunk"],
+        tile_min=mod.ONE_CORE_NVFP4["tile_min"],
+        nc=mod.ONE_CORE_NVFP4["w2_n_chunk"],
+        routed_scale=1.0,
+        n_pad=n_pad,
+    )
+
+
+def test_served_op_body_equals_the_direct_kernel_call(replay: _Replay):
+    """Above its gate the op's body is the kernel with its one-core defaults and
+    routed_scale 1.0, bit for bit."""
+    cfg = SHAPE_B8
+    w1, w2, s1, s2 = _weights(cfg, seed=3)
+    x, _, tw, ids, _ = _served_routing(256, "zipf", 1.0, seed=5)
+    ops = (
+        jnp.asarray(x, BF16),
+        jnp.asarray(w1, FP4),
+        jnp.asarray(w2, FP4),
+        jnp.asarray(s1, F32),
+        jnp.asarray(s2, F32),
+        jnp.asarray(tw, BF16),
+        jnp.asarray(ids, jnp.int32),
+    )
+    from vllm_torchtpu.layers.adapter import moe_prefill_one_core
+
+    got = moe_prefill_one_core._op_body(
+        *ops, jnp.zeros((), jnp.int32), gate_edge=128, gmm_statics={}
+    )
+    want = mod.fused_moe_prefill_nvfp4_one_core(
+        *ops,
+        act_mode="w4a8",
+        i_chunk=512,
+        nb=4,
+        tile_min=4096,
+        w2_n_chunk=2048,
+        routed_scale=1.0,
+    )
+    np.testing.assert_array_equal(np.asarray(got, F32), np.asarray(want, F32))
+    assert np.isfinite(np.asarray(got, F32)).all()
 
 
 @pytest.mark.parametrize("act_mode", ["w4a8", "w4a16"])

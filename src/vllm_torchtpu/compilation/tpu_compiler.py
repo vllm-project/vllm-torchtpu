@@ -381,6 +381,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
     "vllm_torchtpu/layers/adapter/moe_tp_decode_nvfp4.py",
+    # The one-core MoE prefill op (FUSED_MOE_PREFILL_NVFP4_ONE_CORE), whose
+    # body picks the kernel by token count.
+    "vllm_torchtpu/layers/adapter/moe_prefill_one_core.py",
     # The HBM-streaming LM head op.
     "vllm_torchtpu/layers/adapter/lm_head_hbm.py",
     # The V-space DCP merge operand op (TPU_DCP_MERGE_VSPACE_FUSED).
