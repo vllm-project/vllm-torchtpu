@@ -780,6 +780,31 @@ def test_reorder_with_a_prefill_segment_is_never_cached(lever):
     assert l6_steady.reorder_try(r, so) is None
 
 
+def test_reorder_supports_resumed_from_preemption_without_resumed_req_ids(lever):
+    """vLLM 0.34 CachedRequestData carries resumed_from_preemption (list[bool])
+    instead of resumed_req_ids, and SchedulerOutput may omit preempted_req_ids."""
+    lever("1")
+    r = _ro_runner(["a", "b"])
+    sched = {"a": 3, "b": 1}
+
+    def make_v034_so(resumed_flags):
+        return SimpleNamespace(
+            num_scheduled_tokens=dict(sched),
+            scheduled_spec_decode_tokens={"a": [7, 7]},
+            scheduled_new_reqs=[],
+            finished_req_ids=set(),
+            scheduled_cached_reqs=SimpleNamespace(
+                resumed_from_preemption=resumed_flags
+            ),
+            total_num_scheduled_tokens=4,
+        )
+
+    l6_steady.reorder_and_count(r, make_v034_so([False, False]))
+    l6_ab.begin_step()
+    assert l6_steady.reorder_try(r, make_v034_so([False, False])) is not None
+    assert l6_steady.reorder_try(r, make_v034_so([False, True])) is None
+
+
 def test_reorder_check_mode_compares_and_disables(lever):
     errors = lever("1", check=1)
     r = _ro_runner(["a", "b", "c"])

@@ -485,12 +485,20 @@ def reorder_try(runner: Any, so: Any):
     c = runner.__dict__.get("_l6_steady_ro")
     if c is None:
         return None
-    cached = so.scheduled_cached_reqs
+    cached = getattr(so, "scheduled_cached_reqs", None)
+    resumed = False
+    if cached is not None:
+        if getattr(cached, "resumed_req_ids", None):
+            resumed = True
+        else:
+            rfp = getattr(cached, "resumed_from_preemption", None)
+            if rfp is not None and any(rfp):
+                resumed = True
     if (
         so.scheduled_new_reqs
         or so.finished_req_ids
-        or cached.resumed_req_ids
-        or so.preempted_req_ids
+        or resumed
+        or getattr(so, "preempted_req_ids", None)
         or runner.input_batch is not c.batch
         or runner.input_batch.req_ids != c.req_ids
         or so.num_scheduled_tokens != c.sched
