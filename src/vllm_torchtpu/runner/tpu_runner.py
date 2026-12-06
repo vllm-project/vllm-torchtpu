@@ -216,6 +216,7 @@ from vllm_torchtpu.runner import (
 )
 from vllm_torchtpu.runner import decode_carry as _decode_carry
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -2119,6 +2120,21 @@ class TPUModelRunner(GPUModelRunner):
 
         self.num_xla_graphs += new_compiled_graphs
 
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        """vLLM's batch reorder inside `_update_states`. q38 L6-STEADY: skipped
+        when every request is in its decode region, where it swaps nothing
+        (`_l6_steady.upstream_reorder_noop`); unchanged with the lever off."""
+        if _l6_ab.ACTIVE and _l6_steady.on(self):
+            verdict = _l6_steady.upstream_verdict(self, scheduler_output)
+            if verdict == "skip":
+                return
+            if verdict == "check":
+                before = list(self.input_batch.req_ids)
+                super()._may_reorder_batch(scheduler_output)
+                _l6_steady.upstream_checked(self, before)
+                return
+        super()._may_reorder_batch(scheduler_output)
+
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
     ) -> tuple[int, int]:
@@ -2240,6 +2256,10 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 for layer_name in group.layer_names:
                     per_layer_attn_metadata[layer_name] = built
+        if steady:
+            _l6_steady.am_record(
+                self, ctx, effective_num_reqs_padded, per_layer_attn_metadata, attempt
+            )
         return per_layer_attn_metadata, None
 
     def build_attention_metadata_for_layers(
@@ -4998,6 +5018,8 @@ class TPUModelRunner(GPUModelRunner):
                 else None
             ),
             sequence_layout_descriptor=layout_descriptor,
+            steady_seq_lens_hi=steady_hi,
+            steady_max_rejected=steady_k,
         )
         slot_mappings = self.empty_slot_mappings
         per_layer_attn_metadata, _unused_spec_decode_common_attn_metadata = (
@@ -5449,6 +5471,8 @@ class TPUModelRunner(GPUModelRunner):
             )
         if _l6_ab.ACTIVE:
             self._l6_begin_step(scheduler_output)
+            if not _l6_steady.on(self):
+                _l6_steady.drop(self)
         if hostdiet.any_enabled():
             hostdiet.step()
         _d98_tick = self.__dict__.get("_d98_step_tick")
