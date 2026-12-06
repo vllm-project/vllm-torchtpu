@@ -488,7 +488,11 @@ def _source_hashes() -> dict[str, str]:
     }
     out = {}
     for k, f in objs.items():
-        f = getattr(f, "__wrapped__", f) if getattr(f, "_l6_thin", False) else f
+        while getattr(f, "_l6_thin", False) or getattr(f, "_tpu_direct", False):
+            wrapped = getattr(f, "__wrapped__", None)
+            if wrapped is None:
+                break
+            f = wrapped
         out[k] = hashlib.sha256(inspect.getsource(f).encode()).hexdigest()[:16]
     return out
 
