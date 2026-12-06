@@ -423,6 +423,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Remote-KV admissions run in the engine core's waits (core/admit_off.py).
     "VLLM_TPU_ADMIT_OFF",
     "VLLM_TPU_ADMIT_OFF_AB_MS",
+    "VLLM_TPU_ADMIT_OFF_DEFER",
     # Host timeline and py-spy windows (runner/host_admit_probe.py).
     "VLLM_TPU_HOSTADMIT_PROBE",
     "VLLM_TPU_HOSTADMIT_PYSPY",

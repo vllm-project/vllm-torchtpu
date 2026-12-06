@@ -436,6 +436,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FANIN_LATE_AB_MS: int = 0
     VLLM_TPU_ADMIT_OFF: int = 0
     VLLM_TPU_ADMIT_OFF_AB_MS: int = 0
+    VLLM_TPU_ADMIT_OFF_DEFER: int = 0
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -3058,6 +3059,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Engine core: in-process A/B of VLLM_TPU_ADMIT_OFF in wall-clock windows
     # of this many ms (on in even windows); 0 is off. Host-only.
     "VLLM_TPU_ADMIT_OFF_AB_MS": env_nonnegative_int("VLLM_TPU_ADMIT_OFF_AB_MS", 0),
+    # Engine core, with VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while
+    # a step is in flight and the waiting queue's head is a fresh async
+    # remote-KV load, a schedule pass starts no remote load, so the wait that
+    # follows admits the head; after this many such passes with no in-wait
+    # admission, passes admit as without it (core/admit_off.py); 0 is off.
+    # Host-only.
+    "VLLM_TPU_ADMIT_OFF_DEFER": env_nonnegative_int("VLLM_TPU_ADMIT_OFF_DEFER", 0),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
     "VLLM_TORCHTPU_IPC_KEY": lambda: os.getenv("VLLM_TORCHTPU_IPC_KEY", ""),
