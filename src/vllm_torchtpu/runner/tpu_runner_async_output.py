@@ -12,6 +12,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu.core.row_quarantine import set_quarantined
 from vllm_torchtpu.runner import gc_at_waits
 
 INVALID_TOKEN_ID = -1
@@ -97,6 +98,10 @@ class AsyncTPUCopyState:
     # tokens go into the output: under async scheduling the worker's output
     # thread, not the step thread.
     before_release: list[Callable[[], None]] = field(default_factory=list)
+    # Ids of the requests the step's checks ended under stage 2 of the row
+    # quarantine (mk_engine._flags_check); `get_output` sets them on the
+    # step's ModelRunnerOutput for the scheduler (core/row_quarantine.py).
+    quarantined: list[str] = field(default_factory=list)
 
     @classmethod
     def from_device_chunks(
@@ -222,6 +227,8 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.release()
+        if self.copy_state.quarantined:
+            set_quarantined(self._model_runner_output, self.copy_state.quarantined)
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []
@@ -238,7 +245,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             invalid_id = INVALID_TOKEN_ID
             rows = selected_token_ids.tolist()
             valid_sampled_token_ids = [
-                row if invalid_id not in row else [tok for tok in row if tok != invalid_id]
+                row
+                if invalid_id not in row
+                else [tok for tok in row if tok != invalid_id]
                 for row in rows
             ]
             if self.copy_state.spec_logprobs:

@@ -650,6 +650,23 @@ class TPUWorker(WorkerBase):
     def take_draft_token_ids(self):
         return self.model_runner.take_draft_token_ids()
 
+    def mk_quar_stage2(self, on: bool, why: str | None = None) -> dict:
+        """Stage 2 of the row quarantine on this rank, as the engine core's
+        RPC asks (core/row_quarantine.py); the rank's state."""
+        engine = self.model_runner._mk_engine
+        if engine is None:
+            return {"rank": self.rank, "on": False, "why": "no megakernel adapter"}
+        return engine.set_quar_stage2(on, why)
+
+    def mk_page0_report(self) -> dict:
+        """The backbone pools whose page 0 holds non-zero elements on this
+        rank, with their counts (MkEngine.page0_nonzero): form A's contract
+        is that none does."""
+        engine = self.model_runner._mk_engine
+        if engine is None:
+            return {"rank": self.rank, "page0_nonzero": None}
+        return {"rank": self.rank, "page0_nonzero": engine.page0_nonzero()}
+
     def execute_dummy_batch(self) -> None:
         """Run an idle DP step with the same collective pattern as active DP."""
         runner = self.model_runner

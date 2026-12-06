@@ -78,7 +78,9 @@ import dataclasses
 import hashlib
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 import torch
@@ -447,12 +449,45 @@ def run_step(
 @dataclasses.dataclass
 class StepRead:
     """What a step's flag read keeps of its own step: its live rows, each
-    scheduled request's id by its input batch index, and layer 0's entry mask
-    with its host copy (None where the bucket has no row quarantine)."""
+    scheduled request's id by its input batch index, layer 0's entry mask
+    with its host copy and the call's stamp (None where the bucket has no row
+    quarantine)."""
 
     live_rows: int
     req_ids: dict[int, str]
     entry: tuple[torch.Tensor, torch.Tensor] | None = None
+    stamp: int | None = None
+
+
+def form_a_refusal(op: Any, page: int) -> str | None:
+    """Why the bucket's key does not give form A (spec-rowquar site D:
+    every padding slot of the MLA gather reads page 0, the allocator's null
+    block, which no block table names and no writer takes), None where it
+    does: its builder's gather lacks the zero page (sc_mlagather.ZERO_TOKENS,
+    which must fit in the engine's `page`), its config reads the pools other
+    than gathered (the span and grid reads take page windows past a request,
+    unwritten slots included), or its fill lays no stamp (the step table
+    sum_live)."""
+    import importlib
+
+    cfg = op.cfg or {}
+    if cfg.get("mla_read") != "gathered":
+        return f"the key reads the MLA pools {cfg.get('mla_read')!r}, not 'gathered'"
+    if not (op.spec or {}).get("sum_live"):
+        return "the key's fill lays no stamp (no step table sum_live)"
+    try:
+        mg = importlib.import_module("bottomup.templates.sc_mlagather")
+    except ImportError as e:
+        return f"the key's builder has no MLA gather module ({e})"
+    # (a builder before form A has no zero page)
+    zero = getattr(mg, "ZERO_TOKENS", None)
+    if zero is None:
+        return "the key's MLA gather reads no zero page (no ZERO_TOKENS)"
+    if not 0 < int(zero) <= int(page):
+        return (
+            f"the key's zero page of {zero} tokens is not within one {page}-token page"
+        )
+    return None
 
 
 @dataclasses.dataclass
@@ -509,8 +544,21 @@ class MkEngine:
     quar_buckets: frozenset[int] = frozenset()
     bound_why: str | None = None
     # Calls made of each row quarantine bucket's program, from which each
-    # call's stamp is taken (mk_tables.stamp).
+    # call's stamp is taken (mk_tables.stamp), and the last call's stamp
+    # until its flag take.
     stamp_calls: dict[int, int]
+    _stamp: int | None = None
+    # Stage 2 of the row quarantine (spec-rowquar-adapter r2): on, a
+    # quarantined request is ended alone (the ids go out on the step's
+    # ModelRunnerOutput, core/row_quarantine.py) instead of stopping the
+    # engine; set by the engine core's one RPC (set_quar_stage2), with why it
+    # was refused. Requests ended, each logged once (MK_QUAR_END), under the
+    # lock: the check runs on the worker's output thread.
+    quar_stage2: bool = False
+    quar_stage2_why: str | None = None
+    quar_ended: int = 0
+    _quar_lock = threading.Lock()
+    _quar_logged: OrderedDict | None = None
 
     @classmethod
     def maybe_create(cls, runner: Any) -> MkEngine | None:
@@ -1103,11 +1151,13 @@ class MkEngine:
                 dev = torch.from_numpy(operand).to(input_ids.device)
                 self._operand_memo = (key, dev)
             args.append(dev)
+        self._stamp = None
         if self._quar(bucket):
             # (a fresh operand each call: a call still in flight keeps its own)
             n = self.stamp_calls.get(bucket, 0)
             self.stamp_calls[bucket] = n + 1
-            st = torch.tensor([MT.stamp(n)], dtype=torch.int32)
+            self._stamp = MT.stamp(n)
+            st = torch.tensor([self._stamp], dtype=torch.int32)
             args += [None] * (1 - len(args)) + [st.to(input_ids.device)]
         got = self.steps[bucket](input_ids, positions, self.scratch, *args)
         if isinstance(got, tuple):
@@ -1421,10 +1471,12 @@ class MkEngine:
         g = tensor_model_parallel_all_gather(op.take_flags(), dim=0)
         assert self._flag_reads is not None
         entry, self._entry = self._entry, None
+        stamp, self._stamp = self._stamp, None
         read = StepRead(
             self._pending_reqs * MT.ROWS_PER_REQ,
             self._step_ids,
             None if entry is None else (entry, entry.to("cpu", non_blocking=True)),
+            stamp,
         )
         self._flag_reads.append(
             (bucket, g, g.to("cpu", non_blocking=True), order, read)
@@ -1438,7 +1490,10 @@ class MkEngine:
         sampled tokens' AsyncTPUCopyState): checked after its event, which
         every copy issued before it is behind, where the tokens are released
         (TPU_MK_CUT_FLAGS_AT_RELEASE) or in its first wait. Without one the
-        device is synchronized and they are checked now."""
+        device is synchronized and they are checked now. Under stage 2 the
+        copy state also takes the ids of the requests the check ends
+        (AsyncTPUCopyState.quarantined); a check with no copy state has no
+        output to carry them and raises as stage 1 does."""
         reads = self._flag_reads
         if not reads:
             return
@@ -1454,15 +1509,19 @@ class MkEngine:
             if envs.TPU_MK_CUT_FLAGS_AT_RELEASE
             else copy_state.after_wait
         )
-        hold.append(lambda: self._flags_check(reads))
+        hold.append(lambda: self._flags_check(reads, copy_state))
 
-    def _flags_check(self, reads: list) -> None:
+    def _flags_check(self, reads: list, sink: Any = None) -> None:
         """Raises on a raised flag of any rank (MT.StepFlags.check: a union
         that skipped requests, ruling 120.2, an own-token patch that missed
-        a request's group, design 23.4, a DSA index guard, or an MLA core's
-        overflow flag); logs each bucket's per-minute summary of max live
-        tiles on rank 0. The counters are read first (a count stops
-        nothing)."""
+        a request's group, design 23.4, a DSA index guard, an MLA core's
+        overflow flag, or the row quarantine); logs each bucket's per-minute
+        summary of max live tiles on rank 0. The counters are read first (a
+        count stops nothing). Under stage 2, with the step's copy state as
+        `sink`, a read of a quarantine bucket with its stamp names the
+        quarantined requests instead of raising, and their ids go on
+        `sink.quarantined` (_quar_end)."""
+        stage2 = sink is not None and self.quar_stage2
         for bucket, _dev, host, order, read in reads:
             flags = self.ops[bucket].flags
             if flags.guard is not None:
@@ -1471,6 +1530,11 @@ class MkEngine:
                 self._core_hits(bucket, flags, host.numpy())
             if flags.counters is not None:
                 self._counters_read(bucket, flags, host.numpy())
+            named: list | None = (
+                []
+                if stage2 and flags.quar is not None and read.stamp is not None
+                else None
+            )
             line = flags.check(
                 host.numpy(),
                 f"b{bucket} step",
@@ -1478,11 +1542,133 @@ class MkEngine:
                 live_rows=read.live_rows,
                 req_ids=read.req_ids,
                 entry=None if read.entry is None else read.entry[1].numpy(),
+                stamp=None if named is None else read.stamp,
+                quarantined=named,
             )
+            if named:
+                sink.quarantined.extend(self._quar_end(bucket, named, read.stamp))
             if line is not None and self.rank == 0:
                 logger.info("Decode megakernel adapter b%d: %s", bucket, line)
             if envs.TPU_MK_CUT_FLAGS_LOG and self.rank == 0:
                 self._flags_log(bucket, flags, host.numpy())
+
+    def _quar_end(self, bucket: int, named: list, stamp: int | None) -> list[str]:
+        """The ids of the requests a stage 2 read names (QuarFlags.named's
+        records), each counted and logged once on rank 0 as MK_QUAR_END. A
+        record without an id raises: it cannot be ended alone."""
+        missing = [h for h in named if h["id"] is None]
+        if missing:
+            raise MT.RowQuarantineDefect(
+                f"decode megakernel: the row quarantine named b{bucket} requests "
+                f"with no id under stage 2: "
+                + "; ".join(MT.QuarFlags.lines(missing, True))
+            )
+        ids = []
+        with self._quar_lock:
+            if self._quar_logged is None:
+                self._quar_logged = OrderedDict()
+            for h in named:
+                rid = h["id"]
+                ids.append(rid)
+                if rid in self._quar_logged:
+                    continue
+                self._quar_logged[rid] = None
+                while len(self._quar_logged) > 1024:
+                    self._quar_logged.popitem(last=False)
+                self.quar_ended += 1
+                if self.rank == 0:
+                    first = h["first"]
+                    if first != MT.QUAR_ENTRY:
+                        first = [first[0], MT.quar_point(first[1])]
+                    logger.warning(
+                        "MK_QUAR_END %s",
+                        json.dumps(
+                            {
+                                "bucket": bucket,
+                                "id": rid,
+                                "request": h["request"],
+                                "rows": h["rows"],
+                                "ranks": h["ranks"],
+                                "first": first,
+                                "stamp": stamp,
+                                "ended": self.quar_ended,
+                            }
+                        ),
+                    )
+        return ids
+
+    def _quar_count(self) -> int:
+        with self._quar_lock:
+            return self.quar_ended
+
+    def set_quar_stage2(self, on: bool, why: str | None = None) -> dict:
+        """Turns stage 2 of the row quarantine on or off on this rank, as the
+        engine core's one RPC asks (core/row_quarantine.py: the engine core
+        has checked its own conditions; `why` is its refusal when `on` is
+        False). On holds only where this rank's own conditions hold too
+        (quar_stage2_refusal). Logged once; returns the rank's state."""
+        if on:
+            try:
+                why = self.quar_stage2_refusal()
+            except Exception as e:  # noqa: BLE001
+                # (a condition that cannot be read is not shown: stage 1 holds)
+                why = f"the conditions could not be read: {e!r}"
+        self.quar_stage2 = bool(on) and why is None
+        self.quar_stage2_why = why
+        if self.rank == 0:
+            logger.warning(
+                "Decode megakernel adapter: row quarantine stage %d%s",
+                2 if self.quar_stage2 else 1,
+                " (a quarantined request is ended alone)"
+                if self.quar_stage2
+                else f" (a quarantined row stops the engine): {why}",
+            )
+        return {"rank": self.rank, "on": self.quar_stage2, "why": why}
+
+    def quar_stage2_refusal(self) -> str | None:
+        """Why this rank cannot run stage 2, None where it can: a bucket
+        with the row quarantine bound, the flags checked where the tokens
+        are released, every quarantine bucket's key giving form A
+        (form_a_refusal), and page 0 of every pool all zero (page0_nonzero)."""
+        if self.unbound is not None:
+            return f"the adapter is unbound: {self.unbound}"
+        if not self.quar_buckets:
+            return "no bucket has the row quarantine"
+        if self.bound_why is not None:
+            return self.bound_why
+        if not envs.TPU_MK_CUT_FLAGS_AT_RELEASE:
+            return "TPU_MK_CUT_FLAGS_AT_RELEASE is off"
+        assert self.geometry is not None
+        for r in sorted(self.quar_buckets):
+            why = form_a_refusal(self.ops[r], self.geometry.page)
+            if why is not None:
+                return f"b{r}: {why}"
+        dirty = self.page0_nonzero()
+        if dirty:
+            some = ", ".join(f"{k} {v}" for k, v in list(dirty.items())[:4])
+            return (
+                f"page 0 holds non-zero words in {len(dirty)} pools (form A's "
+                f"zero page): {some}"
+            )
+        return None
+
+    def page0_nonzero(self) -> dict[str, int]:
+        """Page 0 of each backbone layer's pools on this rank (latent, rotary,
+        index): the count of its elements that are not zero, by
+        "<layer>.<pool>", for those with any. Form A's contract (spec-rowquar
+        site D) is that none has any for the pools' life. One device read."""
+        keys, counts = [], []
+        for lp in self.layer_pools:
+            for name, t in sorted(lp.pools.items()):
+                p0 = t[0]
+                if p0.is_floating_point():
+                    p0 = p0.float()
+                keys.append(f"{lp.layer}.{name}")
+                counts.append((p0 != 0).sum().to(torch.int64).reshape(1))
+        if not counts:
+            return {}
+        got = torch.cat(counts).cpu().tolist()
+        return {k: int(n) for k, n in zip(keys, got) if n}
 
     def _guard_hits(self, bucket: int, flags: Any, a: Any, order: Any) -> None:
         """Counts the step's raised guard rows (every rank's, as every rank
@@ -1745,6 +1931,11 @@ class MkEngine:
             "guard_hits": self.guard_hits,
             # raised MLA core flags of served steps, a kind a step
             "core_hits": self.core_hits,
+            # the row quarantine's stage (2: a request ended alone), why stage
+            # 2 was refused, and the requests it ended
+            "quar_stage": 2 if self.quar_stage2 else 1,
+            "quar_stage2_why": self.quar_stage2_why,
+            "quar_ended": self._quar_count(),
             # the per-lane index's second-round rows over every rank and
             # served step (ruling 316 P6), and each bucket's reader
             "round2": self.counter_totals(),
