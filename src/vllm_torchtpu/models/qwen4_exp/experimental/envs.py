@@ -417,7 +417,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_HC_UP_PRETRANSPOSE": lambda: env_bool(
         "VLLM_TPU_HC_UP_PRETRANSPOSE",
-        default=env_bool("TPU_QWEN4_HC_DECODE_FUSED")(),
+        default=(
+            env_bool("TPU_QWEN4_HC_DECODE_FUSED")()
+            and not env_int("TPU_QWEN4_HC_DECODE_WIDE", 0)()
+            and not env_bool("TPU_QWEN4_HC_DECODE_COMPARE")()
+        ),
     )(),
     "VLLM_TPU_HC_XLA_MAX_ROWS": env_str("VLLM_TPU_HC_XLA_MAX_ROWS", ""),
     "VLLM_TPU_HOST_TOKEN_LISTS": env_bool("VLLM_TPU_HOST_TOKEN_LISTS"),
