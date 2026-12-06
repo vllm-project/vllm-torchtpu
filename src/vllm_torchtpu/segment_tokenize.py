@@ -263,6 +263,30 @@ class RecentPrompts:
             self._prompts.popitem(last=False)
 
 
+def _trie_pattern(tokens: list[str]) -> str:
+    """A regex that matches the same leftmost-longest token as the longest-first
+    alternation of ``tokens``, after one character compare per trie level instead
+    of one attempt per token at every position that can start a token."""
+    trie: dict[str, dict] = {}
+    for tok in tokens:
+        node = trie
+        for ch in tok:
+            node = node.setdefault(ch, {})
+        node[""] = {}  # a token ends here
+    return _node_pattern(trie)
+
+
+def _node_pattern(node: dict[str, dict]) -> str:
+    # Children start with distinct characters, so at most one branch matches the
+    # text; the greedy ``?`` tries the longer token first, then the one ending here.
+    branches = [re.escape(ch) + _node_pattern(kid) for ch, kid in node.items() if ch]
+    if not branches:
+        return ""
+    if "" not in node and len(branches) == 1:
+        return branches[0]
+    return "(?:" + "|".join(branches) + ")" + ("?" if "" in node else "")
+
+
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
@@ -275,10 +299,20 @@ class SegmentTokenizer:
         added = self._backend.get_added_tokens_decoder()
         self._added_id = {tok.content: tid for tid, tok in added.items()}
         alts: list[str] = sorted(self._added_id, key=len, reverse=True)
-        # Python's alternation takes the first alternative matching at the
-        # leftmost position; longest-first order makes that leftmost-longest,
-        # the same rule as tokenizers' Aho-Corasick added-token matcher.
-        self._split = re.compile("|".join(re.escape(a) for a in alts))
+        # Leftmost-longest, the rule of tokenizers' Aho-Corasick added-token
+        # matcher, from a prefix tree: nearly all of DeepSeek V4's ~1,300 added
+        # tokens start with "<", and a longest-first alternation tries each of
+        # them at every "<" of the text.
+        try:
+            self._split = re.compile(_trie_pattern(alts))
+        except RecursionError:
+            # Building or compiling the trie recurses once per level: a token of
+            # ~1,000 chars or ~500 nested prefixes passes Python's limit.
+            logger.warning(
+                "VLLM_TPU_SEGMENT_TOKENIZE: added tokens nest too deep for a "
+                "prefix-tree regex; splitting with a longest-first alternation."
+            )
+            self._split = re.compile("|".join(re.escape(a) for a in alts))
         # Cached pieces are lists over one shared table of int objects: 8 B
         # per cached token, and ``list.extend`` copies pointers instead of
         # boxing a fresh int per token.
