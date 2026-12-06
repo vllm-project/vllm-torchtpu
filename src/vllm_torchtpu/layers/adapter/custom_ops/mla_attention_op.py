@@ -2946,9 +2946,13 @@ def rope_half_split_supported(rotary_emb, rope_dim: int) -> bool:
         return False
     if rotary_emb.rotary_dim != rope_dim or rotary_emb.head_size != rope_dim:
         return False
+    # The plugin's out-of-tree `Tpu*` rope classes (layers/adapter/rotary_embedding.py)
+    # keep the upstream cos/sin cache of a GPT-J rope and replay its rotation in
+    # FP32; the half-split helpers read that cache with their own arithmetic.
+    cls = rope_in_graph.unwrap_oot_rope_class(type(rotary_emb))
     return isinstance(rotary_emb, DeepseekScalingRotaryEmbedding) or (
         isinstance(rotary_emb, RotaryEmbedding)
-        and type(rotary_emb).forward_native is RotaryEmbedding.forward_native
+        and cls.forward_native is RotaryEmbedding.forward_native
     )
 
 

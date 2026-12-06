@@ -417,6 +417,41 @@ def test_default_skips_a_neox_rope(monkeypatch):
     assert not getattr(w.mla_attn, "post_load_hooks", [])
 
 
+def _oot_rope(monkeypatch, is_neox_style=False):
+    """`_rope` as an out-of-tree `RotaryEmbedding` registered by name, the way
+    the plugin's `TpuRotaryEmbedding` (layers/adapter/rotary_embedding.py)
+    replaces the class `get_rope` builds: same cache, its own forward."""
+
+    class TpuRope(RotaryEmbedding):
+        def forward_native(self, positions, query, key=None):
+            return RotaryEmbedding.forward_native(self, positions, query, key)
+
+    monkeypatch.setitem(custom_op_mod.op_registry_oot, "RotaryEmbedding", TpuRope)
+    rope = _rope(is_neox_style)
+    assert type(rope) is TpuRope
+    return rope
+
+
+def test_an_out_of_tree_rope_is_permuted(monkeypatch):
+    """With the plugin loaded, MLA's rope is the out-of-tree class, whose
+    `forward_native` is its own; the permute still applies to its cache."""
+    monkeypatch.setenv("TPU_MLA_ROPE_NEOX_PERMUTE", "1")
+    monkeypatch.setattr(envs, "TPU_MLA_ROPE_NEOX_PERMUTE", True)
+    rope = _oot_rope(monkeypatch)
+    assert mla_op.rope_half_split_supported(rope, ROPE)
+    w = _construct(rope)
+    assert w.mla_attn.post_load_hooks == [w.permute_rope_to_half_split]
+
+
+def test_an_out_of_tree_neox_rope_is_refused(monkeypatch):
+    monkeypatch.setenv("TPU_MLA_ROPE_NEOX_PERMUTE", "1")
+    monkeypatch.setattr(envs, "TPU_MLA_ROPE_NEOX_PERMUTE", True)
+    rope = _oot_rope(monkeypatch, is_neox_style=True)
+    assert not mla_op.rope_half_split_supported(rope, ROPE)
+    with pytest.raises(NotImplementedError):
+        _construct(rope)
+
+
 # --------------------------------------------------------------------------
 # Kernel level (TPU): the wrapper's tensors through the real caches + kernels.
 # --------------------------------------------------------------------------
