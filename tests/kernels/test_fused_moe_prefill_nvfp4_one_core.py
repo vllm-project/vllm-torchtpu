@@ -1191,7 +1191,9 @@ def _served_op_body():
 
     edge = envs.bucket_gate_edge(SERVED_GATE_MIN_TOKENS)
     return edge, functools.partial(
-        moe_prefill_one_core._op_body, gate_edge=edge, gmm_statics={}
+        moe_prefill_one_core._op_body,
+        gate_edge=edge,
+        **moe_prefill_one_core._gmm_statics(topk=SHAPE_B8["topk"], activation="silu"),
     )
 
 
@@ -1264,7 +1266,10 @@ def test_served_op_body_equals_the_direct_kernel_call(replay: _Replay):
     from vllm_torchtpu.layers.adapter import moe_prefill_one_core
 
     got = moe_prefill_one_core._op_body(
-        *ops, jnp.zeros((), jnp.int32), gate_edge=128, gmm_statics={}
+        *ops,
+        jnp.zeros((), jnp.int32),
+        gate_edge=128,
+        **moe_prefill_one_core._gmm_statics(topk=SHAPE_B8["topk"], activation="silu"),
     )
     want = mod.fused_moe_prefill_nvfp4_one_core(
         *ops,

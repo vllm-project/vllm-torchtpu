@@ -31,6 +31,7 @@ import functools
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
@@ -121,10 +122,21 @@ def _op_body(
     experts_start: jax.Array,
     *,
     gate_edge: int,
-    gmm_statics: dict[str, Any],
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    onehot_sortfree: bool | None,
 ) -> jax.Array:
     # pallas.jax_op builds a torch custom op from this signature, and refuses
-    # an operand without a type annotation.
+    # an operand without a type annotation. Every keyword is a static of the
+    # op: on the device, torch_tpu's pallas call exports the function with
+    # jax.export, which hashes each static, so each one is a hashable value of
+    # its own, bound as fused_moe.py binds fused_moe_func's (a dict of them is
+    # not hashable).
     tokens = x.shape[0]
     _note_trace(tokens, gate_edge)
     if tokens > gate_edge:
@@ -142,7 +154,14 @@ def _op_body(
         topk_weights,
         topk_ids,
         experts_start,
-        **gmm_statics,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        onehot_sortfree=onehot_sortfree,
     )
 
 
@@ -154,7 +173,7 @@ def _get_op(gate_edge: int, gmm_statics: dict[str, Any]):
         return op
     op = pallas.jax_op(
         f"pallas::fused_moe_prefill_one_core_{_op_counter}",
-        functools.partial(_op_body, gate_edge=gate_edge, gmm_statics=gmm_statics),
+        functools.partial(_op_body, gate_edge=gate_edge, **gmm_statics),
     )
     _op_counter += 1
 
@@ -206,8 +225,6 @@ def admission_refusal(quant_method: Any, layer: Any, *, activation: str) -> str 
         return f"block scales are {s13.dtype} / {s2.dtype}, not float32"
     if s13.dim() != 4 or s2.dim() != 4:
         return f"block scales are {s13.dim()}D / {s2.dim()}D, not 4D"
-
-    import jax.numpy as jnp
 
     topk = layer.moe_config.experts_per_token
     hidden = _sds(w13).shape[1]
