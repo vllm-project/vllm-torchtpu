@@ -326,6 +326,14 @@ if ! timeout 120 bash -c "until curl -sf -o /dev/null http://127.0.0.1:${PROXY_P
     exit 1
 fi
 
+# Only upload to BigQuery when BQ_UPLOAD=1, not on a PR, and either outside
+# Buildkite (BUILDKITE_BRANCH unset) or on main.
+should_upload_bq() {
+    [ "${BQ_UPLOAD:-0}" = "1" ] \
+        && [ "${BUILDKITE_PULL_REQUEST:-false}" = "false" ] \
+        && { [ -z "${BUILDKITE_BRANCH:-}" ] || [ "$BUILDKITE_BRANCH" = "main" ]; }
+}
+
 run_unified_eval_flow() {
     local eval_suites="$FLOW_EVAL_SUITES"
     local perf_suites="${1:-none}"
@@ -341,8 +349,10 @@ run_unified_eval_flow() {
         --base-url "http://127.0.0.1:$PROXY_PORT"
         --eval-suites "${eval_suites:-none}"
         --perf-suites "${perf_suites:-none}"
-        --skip-db-upload
     )
+    if ! should_upload_bq; then
+        flow_args+=(--skip-db-upload)
+    fi
     if [ -n "$perf_suites" ] && [ "$perf_suites" != "none" ]; then
         flow_args+=(--skip-perf-check)
     fi

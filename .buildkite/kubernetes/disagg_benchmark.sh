@@ -196,6 +196,16 @@ model="Qwen/Qwen3.5-397B-A17B-FP8"
 record_base="kube-vllm-torchtpu-run-$(date +%Y%m%d-%H%M%S)"
 publish_failed=0
 
+# Only upload to BigQuery when BQ_UPLOAD=1, not on a PR, and either outside
+# Buildkite (BUILDKITE_BRANCH unset) or on main. Shared by publish_result and
+# the run_eval_flow.sh invocation so speed cells and unified eval rows follow
+# the same gate.
+should_upload_bq() {
+  [ "${BQ_UPLOAD:-0}" = "1" ] \
+    && [ "${BUILDKITE_PULL_REQUEST:-false}" = "false" ] \
+    && { [ -z "${BUILDKITE_BRANCH:-}" ] || [ "$BUILDKITE_BRANCH" = "main" ]; }
+}
+
 publish_result() {
   local path=$1
   [ -f "$path" ] || return 0
@@ -218,7 +228,7 @@ publish_result() {
     exit 1
   fi
 
-  if [ "${BQ_UPLOAD:-0}" != "1" ] || { [ -n "${BUILDKITE_BRANCH:-}" ] && { [ "$BUILDKITE_BRANCH" != "main" ] || [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]; }; }; then
+  if ! should_upload_bq; then
     echo "BigQuery upload is off for this lane; $name is an artifact only."
     return 0
   fi
@@ -315,8 +325,10 @@ if [ "$run_eval_flow" = "1" ]; then
     --baseline-config "$disagg_baseline_config"
     --base-url "http://127.0.0.1:${proxy_port}"
     --perf-suites "${disagg_perf_suites:-none}"
-    --skip-db-upload
   )
+  if ! should_upload_bq; then
+    eval_args+=(--skip-db-upload)
+  fi
   if [ -n "${DISAGG_EVAL_SUITES+set}" ]; then
     eval_args+=(--eval-suites "$DISAGG_EVAL_SUITES")
   fi

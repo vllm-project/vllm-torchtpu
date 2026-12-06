@@ -23,6 +23,7 @@ import threading
 from typing import Any
 
 import pytest
+import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _DISAGG_BENCHMARK = _REPO_ROOT / ".buildkite" / "kubernetes" / "disagg_benchmark.sh"
@@ -684,3 +685,194 @@ def test_disagg_benchmark_uses_config_eval_suites_when_env_unset(
     assert "--eval-suites" not in flow_args
     assert "--config" in flow_args
     assert "custom-1p1d" in flow_args
+
+
+_BQ_UPLOAD_GATE_CASES = [
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_PULL_REQUEST": "false",
+        },
+        True,
+        id="main_non_pr_enabled",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+            "BUILDKITE_BRANCH": "main",
+        },
+        True,
+        id="main_pr_unset_enabled",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_PULL_REQUEST": "42",
+        },
+        False,
+        id="pr_skipped",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+            "BUILDKITE_BRANCH": "feat/experiment",
+            "BUILDKITE_PULL_REQUEST": "false",
+        },
+        False,
+        id="non_main_branch_skipped",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+        },
+        True,
+        id="branch_unset_manual_enabled",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "1",
+            "BUILDKITE_PULL_REQUEST": "42",
+        },
+        False,
+        id="branch_unset_pr_skipped",
+    ),
+    pytest.param(
+        {
+            "BQ_UPLOAD": "0",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_PULL_REQUEST": "false",
+        },
+        False,
+        id="bq_upload_zero_skipped",
+    ),
+    pytest.param(
+        {
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_PULL_REQUEST": "false",
+        },
+        False,
+        id="bq_upload_unset_skipped",
+    ),
+]
+
+
+def _make_stub_repo_with_flow(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Create a stub REPO_DIR whose flow and parser scripts log argv."""
+    repo = tmp_path / "stub_repo"
+    bench_dir = repo / "scripts" / "vllm" / "benchmarking"
+    bench_dir.mkdir(parents=True)
+    (bench_dir / "configs").symlink_to(
+        _REPO_ROOT / "scripts" / "vllm" / "benchmarking" / "configs"
+    )
+    run_flow = bench_dir / "run_eval_flow.sh"
+    run_flow.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$@" > "$STUB_LOG_DIR/run_eval_flow.args"\n'
+    )
+    run_flow.chmod(run_flow.stat().st_mode | stat.S_IXUSR)
+
+    bk_scripts = repo / ".buildkite" / "scripts"
+    bk_scripts.mkdir(parents=True)
+    parser_stub = bk_scripts / "parse_gke_results.py"
+    parser_stub.write_text(
+        "import os, pathlib, sys\n"
+        'log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / "parse_gke_results.args"\n'
+        'with log.open("a") as fh:\n'
+        '    fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
+    )
+    return repo
+
+
+@pytest.mark.parametrize(("gate_env", "expect_upload"), _BQ_UPLOAD_GATE_CASES)
+def test_disagg_benchmark_gates_bq_upload_for_eval_flow_and_cells(
+    tmp_path, make_endpoint, gate_env, expect_upload
+):
+    """disagg_benchmark.sh uploads only for BQ_UPLOAD=1, non-PR, main/unset branch."""
+    endpoint = make_endpoint(model_id="Qwen/Qwen3.5-397B-A17B-FP8")
+    repo = _make_stub_repo_with_flow(tmp_path)
+    env = _qwen_env(
+        tmp_path,
+        endpoint,
+        REPO_DIR=str(repo),
+        **gate_env,
+    )
+
+    proc = _run(_DISAGG_BENCHMARK, env, cwd=tmp_path)
+    assert proc.returncode == 0, _output(proc)
+
+    flow_args = (tmp_path / "run_eval_flow.args").read_text().splitlines()
+    parser_log = tmp_path / "parse_gke_results.args"
+    if expect_upload:
+        assert "--skip-db-upload" not in flow_args
+        assert parser_log.exists()
+        assert len(parser_log.read_text().splitlines()) > 0
+    else:
+        assert "--skip-db-upload" in flow_args
+        assert not parser_log.exists()
+
+
+@pytest.mark.parametrize(("gate_env", "expect_upload"), _BQ_UPLOAD_GATE_CASES)
+def test_k3_agentx_client_pod_gates_bq_upload_for_eval_flow(
+    tmp_path, make_endpoint, gate_env, expect_upload
+):
+    """k3_agentx_client_pod.sh uploads only for BQ_UPLOAD=1, non-PR, main/unset."""
+    endpoint = make_endpoint(model_id="moonshotai/Kimi-K3")
+    repo = _make_stub_repo_with_flow(tmp_path)
+    env = _k3_env(
+        tmp_path,
+        endpoint,
+        REPO_DIR=str(repo),
+        IX_DIR=_make_ix_dir(tmp_path),
+        AGENTX_SKIP_REPLAY="1",
+        **gate_env,
+    )
+
+    proc = _run(_K3_CLIENT_POD, env, cwd=tmp_path)
+    assert proc.returncode == 0, _output(proc)
+
+    flow_args = (tmp_path / "run_eval_flow.args").read_text().splitlines()
+    if expect_upload:
+        assert "--skip-db-upload" not in flow_args
+    else:
+        assert "--skip-db-upload" in flow_args
+
+
+def test_nightly_1p1d_steps_enable_bq_upload_and_manifests_default_off():
+    """Nightly 1P1D steps opt into BQ_UPLOAD=1 while manifests default BQ_UPLOAD=0."""
+    pipeline = yaml.safe_load(
+        (_REPO_ROOT / ".buildkite" / "pipeline_perf.yml").read_text(encoding="utf-8")
+    )
+    steps_by_manifest = {}
+    for group in pipeline["steps"]:
+        for step in group.get("steps", []):
+            for cmd in step.get("commands", []):
+                for manifest in (
+                    "qwen3.5-397b-1p1d.yaml",
+                    "kimi-k3-agentx-1p1d.yaml",
+                ):
+                    if manifest in cmd:
+                        steps_by_manifest[manifest] = step
+
+    assert set(steps_by_manifest) == {
+        "qwen3.5-397b-1p1d.yaml",
+        "kimi-k3-agentx-1p1d.yaml",
+    }
+    for manifest, step in steps_by_manifest.items():
+        assert step.get("env", {}).get("BQ_UPLOAD") == "1", (
+            f"{manifest} nightly step must set BQ_UPLOAD=1"
+        )
+
+    manifest_dir = _REPO_ROOT / ".buildkite" / "kubernetes" / "manifests" / "workloads"
+    for manifest_name, role_name in (
+        ("qwen3.5-397b-1p1d.yaml", "benchmark"),
+        ("kimi-k3-agentx-1p1d.yaml", "client"),
+    ):
+        manifest = yaml.safe_load((manifest_dir / manifest_name).read_text())
+        jobs = {job["name"]: job for job in manifest["spec"]["replicatedJobs"]}
+        container = jobs[role_name]["template"]["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        env_map = {e["name"]: e.get("value") for e in container.get("env", [])}
+        assert env_map.get("BQ_UPLOAD") == "0", manifest_name
+        assert env_map.get("RUN_TYPE") == "KUBE_DISAGG", manifest_name
