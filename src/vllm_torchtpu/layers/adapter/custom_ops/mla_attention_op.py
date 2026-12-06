@@ -676,6 +676,12 @@ STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP = 8
 # 16 pages wins at 16 tokens and short contexts (32 regresses b3 at 9.4k keys).
 STREAMIDX_PACK_BKVP_CAP_TOKENS = 8
 STREAMIDX_PACK_BKVP = (32, 16)  # (T <= cap, T > cap)
+# Under TPU_STREAMIDX_DECODE_RING every small packed bucket takes 32 pages: the
+# ring scores (and copies) only the first half of a request's last block when
+# its keys fit there, and 32 pages then beats 16 on GLM-5.2 DCP8 MTP3 decode at
+# 11-23 requests: the StreamIdx kernel -6 % to -12 % per call at 8k-27k keys
+# per rank, within +-5 % at 1k-3k (standalone, tpu7x).
+STREAMIDX_RING_BKVP = 32
 # KV ring depth of TPU_STREAMIDX_DECODE_RING, the depth of the emit_pipeline
 # ring it replaces.
 STREAMIDX_DECODE_RING_SLOTS = 6
@@ -751,6 +757,7 @@ def _streamidx_block_sizes(
     mixed_bkvp: int | None = None,
     decode_pack: bool = False,
     *,
+    decode_ring: bool = False,
     num_seqs: int = 0,
     pages_per_seq: int = 0,
     page_size: int = 0,
@@ -782,6 +789,8 @@ def _streamidx_block_sizes(
         assert small_bucket_bq is not None
         if small_bucket_bkvp:
             bkvp = small_bucket_bkvp
+        elif decode_pack and decode_ring:
+            bkvp = STREAMIDX_RING_BKVP
         elif decode_pack:
             bkvp = STREAMIDX_PACK_BKVP[num_tokens > STREAMIDX_PACK_BKVP_CAP_TOKENS]
         else:
@@ -846,6 +855,7 @@ def _indexer_block_sizes(
     page_indices: jax.Array,
     chunk_tokens: int | None,
     mixed_bq: int | None = None,
+    decode_ring: bool = False,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     page_size = (
         cache_kv.shape[3]
@@ -857,6 +867,7 @@ def _indexer_block_sizes(
         *small_bucket,
         mixed_bkvp,
         decode_pack,
+        decode_ring=bool(decode_ring),
         num_seqs=seq_lens.shape[0],
         pages_per_seq=page_indices.shape[0] // seq_lens.shape[0],
         page_size=page_size,
@@ -1570,6 +1581,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 page_indices,
                 chunk_tokens,
                 mixed_bq,
+                decode_ring,
             )
             overlap = (
                 dict(overlap_fn=qb_overlap_fn, overlap_args=qb_args) if qb_args else {}
@@ -1832,6 +1844,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 page_indices,
                 chunk_tokens,
                 mixed_bq,
+                decode_ring,
             )
             overlap = {}
             if qb_overlap:
@@ -2302,6 +2315,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 page_indices,
                 chunk_tokens,
                 mixed_bq,
+                decode_ring,
             )
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
             if _indexer_lane_split_takes(
