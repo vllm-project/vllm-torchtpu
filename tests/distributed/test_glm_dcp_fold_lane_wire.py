@@ -1067,3 +1067,86 @@ def test_worker_runs_the_connector_hook_after_capture(lane_env):
     ):
         tpu_worker.TPUWorker.compile_or_warm_up_model(self)
     assert calls == ["capture", "hook"]
+
+
+def _glm_pools(blocks=3):
+    """One layer's latent, rotary and SEQ_ALONG_LANE indexer pools at the
+    served fp8 shapes, and a second layer's pair."""
+    import torch
+
+    def pair():
+        return (
+            torch.zeros((blocks, 256, 128), dtype=torch.int32),
+            torch.zeros((blocks, 32, 128), dtype=torch.int32),
+        )
+
+    return {
+        "model.layers.0.self_attn.attn": pair(),
+        "model.layers.0.self_attn.indexer.k_cache": torch.zeros(
+            (blocks, 33, 4, 256), dtype=torch.uint8
+        ),
+        "model.layers.1.self_attn.attn": pair(),
+    }
+
+
+def test_byte_check_digests_every_pool_and_each_role(lane_env, caplog):
+    import base64
+    import json
+    import logging
+
+    import torch
+
+    worker = _lane_fold_worker()
+    worker.named_kv_caches = _glm_pools()
+    worker._stage3_fold_setup()
+    assert worker._stage3_fold_roles == [
+        "latent",
+        "rotary",
+        "index",
+        "latent",
+        "rotary",
+    ]
+    assert [f.kind for f in worker._stage3_fold_forms] == [
+        gf.TOKEN_MAJOR,
+        gf.TOKEN_MAJOR,
+        gf.TOKEN_MINOR,
+        gf.TOKEN_MAJOR,
+        gf.TOKEN_MAJOR,
+    ]
+    seen = {}
+
+    def digests(pools, forms, geom, block_ids):
+        seen[len(seen)] = [tuple(p.shape) for p in pools]
+        return [torch.full((gf.DIGEST_BLOCKS, 64), len(seen), dtype=torch.int64)]
+
+    geom = gf.FoldGeometry(fold=4, page_tokens=256, interleave=4)
+    with patch.object(gf, "chunk_digests", side_effect=digests):
+        tensors = worker._stage3_fold_chunk_digests(geom, [1, 2])
+    assert list(tensors) == ["all", "latent", "rotary", "index"]
+    assert seen[1] == [(3, 256, 128)] * 2
+    assert seen[2] == [(3, 32, 128)] * 2
+    assert seen[3] == [(3, 33, 4, 256)]
+    with caplog.at_level(logging.INFO):
+        worker._stage3_fold_log_digests("dst", "src-r", [0, 1], tensors, 4096)
+    messages = [r.getMessage() for r in caplog.records]
+    record = json.loads(next(m for m in messages if "glm_dcp_fold_digest" in m))
+    assert record["role_pools"] == {"latent": 2, "rotary": 2, "index": 1}
+    rows = {
+        role: np.frombuffer(base64.b64decode(text), "<u4").reshape(2, 64)
+        for role, text in record["role_digests"].items()
+    }
+    assert {role: int(r[0, 0]) for role, r in rows.items()} == {
+        "latent": 2,
+        "rotary": 3,
+        "index": 4,
+    }
+    assert record["digests"]
+
+
+def test_fold_setup_refuses_a_cache_entry_that_is_not_a_pair(lane_env):
+    import torch
+
+    worker = _lane_fold_worker()
+    worker.named_kv_caches = {"l0": (torch.zeros((2, 256, 128), dtype=torch.int32),)}
+    with pytest.raises(ValueError, match="cache pairs"):
+        worker._stage3_fold_setup()

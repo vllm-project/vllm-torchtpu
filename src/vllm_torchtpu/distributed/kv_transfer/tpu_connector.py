@@ -374,8 +374,9 @@ class _Stage3FoldInflight:
     event: Any
     markers: list[Any]
     req_ids: list[str]
-    # req_id -> (destination ordinals, digest tensors) for checked loads.
-    digests: dict[str, tuple[list[int], list[Any]]]
+    # req_id -> (destination ordinals, digest tensors by pool role) for
+    # checked loads.
+    digests: dict[str, tuple[list[int], dict[str, list[Any]]]]
     dispatched_at: float
     # When the poll saw the event fire (host clock).
     done_at: float = 0.0
@@ -685,6 +686,11 @@ def _raiden_glm_dcp_fold_lane_wire() -> bool:
 # across the ranks like a received id, and the scheduler-side connector strips
 # it in update_connector_output before the scheduler reads the set.
 _GLM_DCP_FOLD_READY_PREFIX = "__glm_dcp_fold_ready__:"
+
+
+# The transfer check's pool roles: a GLM layer's latent and rotary caches,
+# then its indexer K cache.
+_GLM_DCP_FOLD_POOL_ROLES = ("latent", "rotary", "index")
 
 
 def _glm_dcp_fold_ready_key(uuid: int, req_id: str) -> str:
@@ -3252,6 +3258,8 @@ class TPURaidenConnectorWorker:
         self._stage3_fold_pools: list[Any] = []
         self._stage3_fold_forms: list[Any] = []
         self._stage3_fold_ptrs: list[int | None] = []
+        # Each pool's role in the transfer check (_GLM_DCP_FOLD_POOL_ROLES).
+        self._stage3_fold_roles: list[str] = []
         # The fold programs' bucket-only index operands, on the device
         # (glm_dcp_fold.FoldConstants, or glm_dcp_fold_lanes.LaneFoldConstants
         # under the lane wire); set by _stage3_fold_setup on a consumer.
@@ -7869,18 +7877,27 @@ class TPURaidenConnectorWorker:
         sal = _glm_indexer_seq_along_lane(self.vllm_config)
         page_tokens = int(self.vllm_config.cache_config.block_size)
         seen: set[int] = set()
-        pools, forms, ptrs = [], [], []
+        pools, forms, ptrs, roles = [], [], [], []
         named_kv_caches = self.named_kv_caches
         assert named_kv_caches is not None
-        # The tensors build_glm_mla_pool_manifest admits, once per storage.
+        # The tensors build_glm_mla_pool_manifest admits, once per storage: a
+        # layer's (latent, rotary) pair or its indexer K cache.
         for name in sorted(named_kv_caches):
             entry = named_kv_caches[name]
             tensors = (
-                [(t, False) for t in entry]
+                [
+                    (t, False, role)
+                    for t, role in zip(entry, _GLM_DCP_FOLD_POOL_ROLES[:2])
+                ]
                 if isinstance(entry, (list, tuple))
-                else [(entry, sal)]
+                else [(entry, sal, _GLM_DCP_FOLD_POOL_ROLES[2])]
             )
-            for tensor, seq_along_lane in tensors:
+            if isinstance(entry, (list, tuple)) and len(entry) != 2:
+                raise ValueError(
+                    f"GLM DCP fold expects (latent, rotary) cache pairs; {name} "
+                    f"holds {len(entry)} tensors"
+                )
+            for tensor, seq_along_lane, role in tensors:
                 ptr = rpm._storage_ptr(tensor)
                 if ptr is not None and ptr in seen:
                     continue
@@ -7892,8 +7909,10 @@ class TPURaidenConnectorWorker:
                 pools.append(tensor)
                 forms.append(gf.PoolForm.of(tensor, kind))
                 ptrs.append(ptr)
+                roles.append(role)
         self._stage3_fold_pools, self._stage3_fold_forms = pools, forms
         self._stage3_fold_ptrs = ptrs
+        self._stage3_fold_roles = roles
         if self.is_producer:
             return
         if _raiden_glm_dcp_fold_lane_wire():
@@ -8447,7 +8466,7 @@ class TPURaidenConnectorWorker:
             phase["launch"] = sum(launches)
             programs = len(markers)
             mark = clock()
-            digests: dict[str, tuple[list[int], list[Any]]] = {}
+            digests: dict[str, tuple[list[int], dict[str, list[Any]]]] = {}
             dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size)
             check_max = int(fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX)
             lane_wire = _raiden_glm_dcp_fold_lane_wire()
@@ -8468,9 +8487,10 @@ class TPURaidenConnectorWorker:
                         if block != gf.NO_TARGET:
                             ordinals.append(fold * (plan.first_group + index) + h)
                             blocks.append(block)
-                tensors = gf.chunk_digests(pools, forms, geom, blocks)
+                tensors = self._stage3_fold_chunk_digests(geom, blocks)
                 digests[plan.source_req_id] = (ordinals, tensors)
-                markers.extend(tensors)
+                for parts in tensors.values():
+                    markers.extend(parts)
             phase["digest"] = clock() - mark
             mark = clock()
             synchronize_tensors(markers, wait=False)
@@ -8641,35 +8661,54 @@ class TPURaidenConnectorWorker:
             return
         if self._stage3_fold_checks >= int(fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX):
             return
-        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
-
         self._stage3_fold_checks += 1
         self._stage3_fold_source_checked.add(req_id)
         # The geometry's fold only sets the chunk size here.
         geom = _glm_dcp_fold_geometry(self.vllm_config, _raiden_glm_dcp_fold())
         with torch.no_grad():
-            tensors = gf.chunk_digests(
-                self._stage3_fold_pools, self._stage3_fold_forms, geom, block_ids
-            )
+            tensors = self._stage3_fold_chunk_digests(geom, block_ids)
         self._stage3_fold_log_digests(
             "src", req_id, list(range(len(block_ids))), tensors, num_tokens
         )
+
+    def _stage3_fold_chunk_digests(
+        self, geom: Any, block_ids: Sequence[int]
+    ) -> dict[str, list[Any]]:
+        """Enqueues the chunk digests of ``block_ids`` over every pool
+        (``all``) and over the pools of each role, the same on both peers."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
+
+        pools, forms = self._stage3_fold_pools, self._stage3_fold_forms
+        out = {"all": gf.chunk_digests(pools, forms, geom, block_ids)}
+        for role in _GLM_DCP_FOLD_POOL_ROLES:
+            picked = [i for i, r in enumerate(self._stage3_fold_roles) if r == role]
+            if picked:
+                out[role] = gf.chunk_digests(
+                    [pools[i] for i in picked],
+                    [forms[i] for i in picked],
+                    geom,
+                    block_ids,
+                )
+        return out
 
     def _stage3_fold_log_digests(
         self,
         role: str,
         req_id: str,
         ordinals: list[int],
-        tensors: list[Any],
+        tensors: dict[str, list[Any]],
         num_tokens: int | None = None,
     ) -> None:
         import base64
 
         import numpy as np
 
-        rows = np.concatenate([t.cpu().numpy() for t in tensors], axis=0)[
-            : len(ordinals)
-        ].astype("<u4")
+        def encoded(parts: list[Any]) -> str:
+            rows = np.concatenate([t.cpu().numpy() for t in parts], axis=0)[
+                : len(ordinals)
+            ].astype("<u4")
+            return base64.b64encode(rows.tobytes()).decode()
+
         if num_tokens is None:
             num_tokens = next(
                 (
@@ -8693,7 +8732,16 @@ class TPURaidenConnectorWorker:
                     ),
                     "num_tokens": num_tokens,
                     "ordinals": ordinals,
-                    "digests": base64.b64encode(rows.tobytes()).decode(),
+                    "digests": encoded(tensors["all"]),
+                    "role_digests": {
+                        role: encoded(parts)
+                        for role, parts in tensors.items()
+                        if role != "all"
+                    },
+                    "role_pools": {
+                        role: self._stage3_fold_roles.count(role)
+                        for role in _GLM_DCP_FOLD_POOL_ROLES
+                    },
                 },
                 sort_keys=True,
             ),
