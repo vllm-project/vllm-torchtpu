@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Ships a new request's prompt token ids to the workers as an int32 array.
 
 A ``NewRequestData`` carries the whole prompt in the ``SchedulerOutput`` that
@@ -29,6 +41,7 @@ its batch update).
 
 import array
 import functools
+import importlib.util
 from importlib.metadata import entry_points
 
 import numpy as np
@@ -123,6 +136,14 @@ def _custom_logitsprocs(vllm_config) -> bool:
 
 def patch_prompt_token_array() -> None:
     if not envs.VLLM_TPU_PROMPT_TOKEN_ARRAY:
+        return
+    if importlib.util.find_spec("vllm.v1.token_buffer") is not None:
+        # vLLM keeps each Request's prompt as an int32 TokenBuffer and ships it
+        # in NewRequestData as is, which is what this patch adds.
+        logger.info(
+            "VLLM_TPU_PROMPT_TOKEN_ARRAY: vLLM ships prompts as int32 arrays "
+            "itself; nothing to patch"
+        )
         return
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.engine.core import EngineCore
