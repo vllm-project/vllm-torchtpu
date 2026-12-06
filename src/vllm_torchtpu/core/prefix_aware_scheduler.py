@@ -68,10 +68,9 @@ _LOG_EVERY = 1000
 _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
-# Connector probes are cached per request and refreshed every this many
-# ranking passes (`_paw_step`): the host tier changes slowly, and the window is
-# re-scored every pass. A pass is a `schedule()` call with at least two waiting
-# requests, so a step with fewer does not age the cache.
+# Connector probes are cached per request and refreshed after this many
+# scheduler steps (`Scheduler.current_step`): the host tier changes slowly, and
+# the window is re-scored every step.
 _EXTERNAL_PROBE_REFRESH_STEPS = 8
 
 
@@ -83,7 +82,6 @@ class PrefixAwareScheduler(AsyncScheduler):
 
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_probe: ExternalPrefixProbe | None = None
-    _paw_step: int = 0
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
 
     def __init__(self, *args, **kwargs) -> None:
@@ -151,7 +149,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             cached is not None
             and cached[0] == local
             and cached[1] == num_hashes
-            and self._paw_step - cached[3] < _EXTERNAL_PROBE_REFRESH_STEPS
+            and self.current_step - cached[3] < _EXTERNAL_PROBE_REFRESH_STEPS
         ):
             return cached[2]
         try:
@@ -164,7 +162,7 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._paw_probe = None
             return 0
         external = max(0, min(external, request.get_max_cache_hit_length() - local))
-        cache[request.request_id] = (local, num_hashes, external, self._paw_step)
+        cache[request.request_id] = (local, num_hashes, external, self.current_step)
         return external
 
     def _rank_and_warmth(
@@ -197,7 +195,6 @@ class PrefixAwareScheduler(AsyncScheduler):
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
             return
 
-        self._paw_step += 1
         window = list(islice(queue, self.WINDOW))
         head = window[0]
         scored = [(self._rank_and_warmth(r), r) for r in window]
