@@ -432,23 +432,49 @@ def test_flag_on_sends_an_armed_layer_to_the_op(monolithic, monkeypatch):
     assert out == "gmm" and [c[0] for c in calls] == ["gmm"]
 
 
-def test_admission_tally_is_logged_once_per_change(monkeypatch):
+def _fake_logger(monkeypatch):
     lines = []
-    fake_logger = SimpleNamespace(
-        info=lambda *a: lines.append(("info", a)),
-        warning=lambda *a: lines.append(("warning", a)),
+    monkeypatch.setattr(
+        mod,
+        "logger",
+        SimpleNamespace(
+            info=lambda *a: lines.append(("info", a)),
+            warning=lambda *a: lines.append(("warning", a)),
+        ),
     )
-    monkeypatch.setattr(mod, "logger", fake_logger)
-    mod._admission.update(armed=0, seen=10)
-    mod._admission["refused"]["no EP group"] = 10
-    qm = SimpleNamespace()
-    mod.moe_prefill_one_core_supported(qm)
-    mod.moe_prefill_one_core_supported(qm)
-    assert [level for level, _ in lines] == ["warning"]  # flag on, nothing armed
-    mod._admission.update(armed=1, seen=11)
-    mod.moe_prefill_one_core_supported(qm)
-    assert [level for level, _ in lines] == ["warning", "info"]
-    assert lines[-1][1][1:4] == (1, 11, 1024)
+    return lines
+
+
+def test_admission_tally_is_logged_from_the_op_body_once_per_change(monkeypatch):
+    """The tally is logged where the op's body is traced (by JAX, when the op
+    is lowered), not on the forward path that Dynamo traces."""
+    lines = _fake_logger(monkeypatch)
+    mod._admission.update(armed=10, seen=10)
+    assert mod.moe_prefill_one_core_supported(SimpleNamespace()) is False
+    assert lines == []  # the forward-path check logs nothing
+    mod._note_trace(2048, 1024)
+    mod._note_trace(2048, 1024)
+    tally = [a for _, a in lines if "armed" in a[0]]
+    assert [lvl for lvl, a in lines if "armed" in a[0]] == ["info"]
+    assert tally[0][1:4] == (10, 10, 1024) and tally[0][4] == "none"
+    assert sum("new op shape" in a[0] for _, a in lines) == 1
+    mod._admission.update(armed=11, seen=11)  # a drafter loaded later
+    mod._note_trace(2048, 1024)
+    tally = [a for _, a in lines if "armed" in a[0]]
+    assert len(tally) == 2 and tally[-1][1:3] == (11, 11)
+
+
+@needs_fp4
+def test_a_refusal_is_logged_at_load(kernel, monkeypatch):
+    lines = _fake_logger(monkeypatch)
+    assert not mod.arm_moe_prefill_one_core(
+        SimpleNamespace(_use_adaptive_fused_moe=False),
+        _layer(tp_size=2),
+        activation="silu",
+    )
+    ((level, args),) = lines
+    assert level == "warning" and args[1:3] == (1, 0)
+    assert args[3].startswith("needs TP1 with no EP")
 
 
 def test_body_runs_under_jit_with_a_static_branch(kernel, gmm):
@@ -472,18 +498,26 @@ class _GraphCaptured(Exception):
 
 
 @needs_fp4
+@pytest.mark.parametrize("flag", ["1", "0"])
 def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
-    kernel, monkeypatch
+    kernel, monkeypatch, flag
 ):
-    """``apply_monolithic`` with the flag on, compiled as vLLM compiles the
-    model (``fullgraph=True``, token count marked dynamic), on an armed layer
-    whose op is the real ``pallas.jax_op`` with its fake. Dynamo must trace the
-    call site in one graph that calls the one-core op, and nothing in it may
-    pin the token count. The first trace of a stage is the case that matters,
-    so the admission tally starts unlogged. Routing is stubbed with a
-    traceable stand-in; the backend stops before anything runs."""
-    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE", "1")
+    """``apply_monolithic`` compiled as vLLM compiles the model
+    (``fullgraph=True``, token count marked dynamic), with the layer as J6p's
+    load leaves it at TP1 (``_experts_start`` None).
+
+    - Flag on, armed layer, its op the real ``pallas.jax_op`` with its fake:
+      Dynamo must trace the call site in one graph that calls the one-core op,
+      with nothing pinning the token count. The first trace of a stage is the
+      case that matters, so the admission tally starts unlogged.
+    - Flag off, nothing armed (as load leaves it): the same, through the GMM
+      op that load prebuilds.
+
+    Routing is stubbed with a traceable stand-in; the backend stops before
+    anything runs."""
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE", flag)
     monkeypatch.setenv("USE_MOE_TP_DECODE_NVFP4_KERNEL", "1")  # J6p's value
+    monkeypatch.setattr(fused_moe_mod, "_fused_moe_kernel_cache", {})
     monkeypatch.setattr(
         fp8_mod.moe_routing,
         "route",
@@ -493,9 +527,13 @@ def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
         ),
     )
     qm = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
-    layer = _layer(_experts_start=torch.zeros((), dtype=torch.int32))
-    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
-    assert mod._admission["logged"] is None
+    layer = _layer()
+    fused_moe_mod.prebuild_fused_moe_kernel(
+        topk=TOPK, activation="silu", use_ep=False, rhs_quant_dtype=None
+    )
+    if flag == "1":
+        assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+        assert mod._admission["logged"] is None
 
     graphs = []
 
@@ -515,13 +553,17 @@ def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
     with pytest.raises(Exception) as excinfo:
         compiled(x, logits)
     assert len(graphs) == 1, f"not one graph: {excinfo.value!r}"
-    calls = [
-        node
-        for node in graphs[0].graph.nodes
-        if node.op == "call_function"
-        and "fused_moe_prefill_one_core" in str(node.target)
-    ]
-    assert len(calls) == 1
-    out = calls[0].meta["example_value"]
+    targets = {
+        name: [
+            node
+            for node in graphs[0].graph.nodes
+            if node.op == "call_function" and name in str(node.target)
+        ]
+        for name in ("fused_moe_prefill_one_core", "fused_moe_kernel_")
+    }
+    used = "fused_moe_prefill_one_core" if flag == "1" else "fused_moe_kernel_"
+    other = "fused_moe_kernel_" if flag == "1" else "fused_moe_prefill_one_core"
+    assert len(targets[used]) == 1 and not targets[other]
+    out = targets[used][0].meta["example_value"]
     assert isinstance(out.shape[0], torch.SymInt)
     assert tuple(out.shape[1:]) == (H,) and out.dtype == torch.bfloat16
