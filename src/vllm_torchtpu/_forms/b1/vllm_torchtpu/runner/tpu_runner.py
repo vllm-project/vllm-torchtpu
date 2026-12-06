@@ -8296,6 +8296,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_sampling_subgraphs()
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
+            self._precompile_spec_seed_rows()
             precompile_inputs = getattr(
                 self.model_adapter, "precompile_fused_inputs", None
             )
@@ -8725,6 +8726,38 @@ class TPUModelRunner(GPUModelRunner):
                 dst = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
+                n *= 4
+
+    def _precompile_spec_seed_rows(self) -> None:
+        """Warms the speculative seed-row selection at every bucket length.
+
+        The collector (``_spec_seed_copies``, ``inbuild_seed.dispatch``) runs
+        it under execute_model's no_grad at the serving thread count, so it is
+        compiled here in capture_model, under no_grad. A buffer set's rows are
+        at most num_groups * max_num_reqs, the rollback helpers' ladder. Every
+        row is bucket padding, ``[0, 1, 0, 0, 0...]``, which selects (0, 0)
+        null-block pairs; the function writes nothing.
+        """
+        offsets = self.mamba_slot_read_offsets
+        window = self._mamba_ckpt_window
+        if offsets is None or window <= 1:
+            return
+        with self._precompile_timed("mamba speculative seed rows"), torch.no_grad():
+            num_groups = max(
+                1,
+                len(self._mamba_copy_plan),
+                len(self.kv_cache_config.kv_cache_groups)
+                if self.kv_cache_config is not None
+                else 0,
+            )
+            limit = self._bucket_len(num_groups * self.max_num_reqs)
+            n = 8
+            while n <= limit:
+                packed = torch.zeros((n, 4 + window), dtype=torch.long)
+                packed[:, 1] = 1
+                _spec_seed_rows_compiled(
+                    offsets, packed.to(offsets.device), self._pool_block_split
+                )
                 n *= 4
 
     def _warmup_spec_decode(self) -> None:

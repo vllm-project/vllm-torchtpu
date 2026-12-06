@@ -12,9 +12,11 @@ must add 0 cache entries.
 import contextlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.runner import inbuild_seed
 from vllm_torchtpu.runner import tpu_runner as tr
 
 GROUPS = 3
@@ -128,3 +130,19 @@ def test_rollback_scatters_are_warmed_for_serving(compiles):
 
     assert compiles.count("rollback_offsets_seed") >= len(LADDER)
     assert _serve(compiles, call) == []
+
+
+def test_spec_seed_rows_are_warmed_for_serving(compiles):
+    r = _runner()
+    _warm_up(r)
+
+    def call(n):
+        # The collector tail's rows call for one crossing, padded to the bucket.
+        packed = np.zeros((n, 4 + WINDOW), dtype=np.int64)
+        packed[:, 1] = 1
+        packed[0] = [5, 0, 1, 9, 5, 6, 7, 8]
+        inbuild_seed.dispatch(r, [("rows", (packed,), r._mamba_copy_plan[0][1])])
+
+    assert compiles.count("spec_seed_rows") == len(LADDER)
+    assert _serve(compiles, call) == []
+    assert len(r._pending_mamba_state_copies) == len(LADDER)
