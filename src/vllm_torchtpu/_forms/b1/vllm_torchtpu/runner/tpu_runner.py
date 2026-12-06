@@ -6303,6 +6303,7 @@ class TPUModelRunner(GPUModelRunner):
             if kvl_inwait.ACTIVE and kvl_inwait.poll_defer_on():
                 # q38 r3 LANDOFF: a rank whose copy has landed defers its poll.
                 kvl_inwait.poll_point(self._prev_copy_landed())
+                host_phases.mark("kv_poll_point")
             self._early_poll_kv_connector(scheduler_output)
             host_phases.mark("kv_poll_early")
         if self.scheduler_config.async_scheduling and not defer_prev_wait:

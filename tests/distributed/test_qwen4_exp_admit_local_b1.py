@@ -758,6 +758,27 @@ def test_anchor_passes_read_the_map_and_agree(h, monkeypatch):
     assert len(reads) >= TP * 2  # every rank anchored at least twice
 
 
+def test_the_native_poll_return_is_a_host_phase_on_every_rank(h, monkeypatch):
+    from vllm_torchtpu.runner import host_phases
+
+    monkeypatch.setattr(host_phases, "_EVERY", 10**9)
+    monkeypatch.setattr(host_phases, "_last", 0)
+    monkeypatch.setattr(host_phases, "_samples", {})
+    seen = []
+    monkeypatch.setattr(host_phases, "_hook", lambda n, a, b: seen.append(n))
+    h.start("a", uuid=1)
+    for _ in range(3):
+        h.step()
+    assert seen.count("kv_poll_stats") == 3 * TP
+    assert len(host_phases._samples["kv_poll_stats"]) == 3 * TP
+    lines = []
+    monkeypatch.setattr(
+        host_phases.logger, "info", lambda fmt, *args: lines.append(fmt % args)
+    )
+    host_phases._report()
+    assert lines and lines[0].startswith("HOSTPHASES") and " kv_poll_stats=" in lines[0]
+
+
 def test_a_planted_parked_deadline_difference_stops_the_engine(h):
     for i in range(10):
         h.start(f"p{i}", uuid=10 + i, tokens=48, delay={r: 4 for r in range(TP)})

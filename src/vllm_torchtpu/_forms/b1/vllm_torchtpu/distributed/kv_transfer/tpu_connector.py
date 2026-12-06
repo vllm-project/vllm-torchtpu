@@ -98,6 +98,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import host_phases
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -7324,6 +7325,10 @@ class TPURaidenConnectorWorker:
         ):
             self._drain_stage3_submit_outcomes()
         done_sending, done_recving, failed_recving = engine.poll_stats()
+        if not self.is_producer:
+            # The native poll's return inside a consumer's kv_poll_early (the
+            # producer's phases stay as they are).
+            host_phases.mark("kv_poll_stats")
         sender_failures: set[str] = set()
         cancelled_sends: set[str] = set()
         if self.is_producer and not self._raiden_stage3_enabled():

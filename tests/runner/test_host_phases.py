@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import ast
+import importlib.util
+from pathlib import Path
+
 from vllm_torchtpu.runner import host_phases
 
 
@@ -30,3 +34,18 @@ def test_off_by_default_is_a_no_op(monkeypatch):
     host_phases.begin_step()
     host_phases.mark("a")
     assert host_phases._samples == {}
+
+
+def test_the_early_poll_is_marked_right_after_its_poll_point():
+    path = importlib.util.find_spec("vllm_torchtpu.runner.tpu_runner").origin
+    tree = ast.parse(Path(path).read_text())
+    after = []
+    for node in ast.walk(tree):
+        for field in ("body", "orelse"):
+            stmts = getattr(node, field, None)
+            if not isinstance(stmts, list):
+                continue
+            for a, b in zip(stmts, stmts[1:]):
+                if ast.unparse(a).startswith("kvl_inwait.poll_point("):
+                    after.append(ast.unparse(b))
+    assert after == ["host_phases.mark('kv_poll_point')"]
