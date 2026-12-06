@@ -383,6 +383,8 @@ if TYPE_CHECKING:
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
     VLLM_TPU_SAMPLING_COPY_FULL: bool = False
     VLLM_TPU_L6_FENCE_SKIP: str = ""
+    VLLM_TPU_L6_STEADY_STEP: str = ""
+    VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
     VLLM_TPU_L6_DECODE_CARRY: str = ""
     VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
     VLLM_TPU_L6_ADAPT_CARRY: str = ""
@@ -2358,6 +2360,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # upload occurred since the previous fence site (runner/l6_fskip.py).
     # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
     "VLLM_TPU_L6_FENCE_SKIP": env_str("VLLM_TPU_L6_FENCE_SKIP", ""),
+    # Steady-step fast path (runner/l6_steady.py): reuses attention metadata,
+    # reorder/chunk count, upstream reorder no-op, and adapter block tables on
+    # unchanged decode steps. An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_STEADY_STEP": env_str("VLLM_TPU_L6_STEADY_STEP", ""),
+    "VLLM_TPU_L6_STEADY_STEP_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_STEADY_STEP_CHECK", 0
+    ),
     # Steady-state decode carry for async speculative decode (runner/decode_carry.py):
     # skips input_ids/positions/seq_lens uploads and reuses steady index uploads.
     # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
