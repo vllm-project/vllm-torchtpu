@@ -525,6 +525,45 @@ def untouched_sample(
     )
 
 
+def save_body(
+    gather,
+    pool,
+    buf,
+    indices,
+    read_offsets,
+    context_lens,
+    positions,
+    valid_tokens,
+    *,
+    window: int,
+    requests: int,
+):
+    """Shadow step, before the step model: the write set's spans (the GDN
+    pages of live requests, from the same fill the step model runs) copied
+    into ``buf``; returns the span pages (-1 unused)."""
+    t = w0_tables.fill_tables(
+        gdn_state_indices=indices,
+        read_offsets=read_offsets,
+        context_lens=context_lens,
+        positions=positions,
+        valid_tokens=valid_tokens,
+        window=window,
+        requests=requests,
+    )
+    pages = gdn_spans(t["gdn_page"], t["live"])
+    buf.copy_(gather(pool, buf, pages, torch.zeros_like(pages)))
+    return pages
+
+
+def swap_body(swap, pool, buf, pages):
+    """Shadow step, after the step model: the program's bytes into ``buf``,
+    the saved bytes back into the pool."""
+    new_pool, new_buf = swap(pool, buf, pages, torch.zeros_like(pages))
+    pool.copy_(new_pool)
+    buf.copy_(new_buf)
+    return pages[:1]
+
+
 @dataclasses.dataclass
 class Pending:
     kind: str
@@ -782,9 +821,13 @@ class W0:
 
         spec = PartitionSpec(axis)
 
+        from vllm_torchtpu.kernels.closure_op_name import closure_op_name
+
         def op(name, local, n_in, n_out, fake, **static):
             o = jax_op(
-                f"pallas::q38_w0_{name}",
+                closure_op_name(
+                    f"pallas::q38_w0_{name}", (mesh, axis, sorted(static.items()))
+                ),
                 kp.sharded(local, mesh, axis, n_in, n_out, f8_pool=True, **static),
                 mesh=mesh,
                 input_partition_specs=(spec,) * n_in,
@@ -835,38 +878,30 @@ class W0:
             ),
             span_rows=512,
         )
-        requests = self.binding.requests
-        window = self.k + 1
-        entry_tokens = self.entry_tokens
+
+        model = runner.model
+        kw = dict(window=self.k + 1, requests=self.binding.requests)
 
         def save_program(
-            pool, buf, indices, read_offsets, context_lens, positions, valid_tokens
+            pool, buf, indices, read_offsets, context_lens, positions, valid
         ):
-            t = w0_tables.fill_tables(
-                gdn_state_indices=indices,
-                read_offsets=read_offsets,
-                context_lens=context_lens,
-                positions=positions,
-                valid_tokens=valid_tokens,
-                window=window,
-                requests=requests,
+            return save_body(
+                gather,
+                pool,
+                buf,
+                indices,
+                read_offsets,
+                context_lens,
+                positions,
+                valid,
+                **kw,
             )
-            pages = gdn_spans(t["gdn_pages"], t["live"])
-            rows = torch.zeros_like(pages)
-            buf.copy_(gather(pool, buf, pages, rows))
-            return pages
 
         def swap_program(pool, buf, pages):
-            rows = torch.zeros_like(pages)
-            new_pool, new_buf = swap(pool, buf, pages, rows)
-            pool.copy_(new_pool)
-            buf.copy_(new_buf)
-            return pages[:1]
+            return swap_body(swap, pool, buf, pages)
 
         def compare_program(pool, buf, pages):
             return compare(pool, buf, pages, torch.zeros_like(pages))
-
-        model = runner.model
 
         def top1_program(mixed_a, mixed_b):
             return (
@@ -874,13 +909,15 @@ class W0:
                 model.compute_logits(mixed_b).argmax(-1).to(torch.int32),
             )
 
+        entry_tokens = self.entry_tokens
+
         def sample_program(table, context_lens, valid_tokens):
-            live = w0_tables.live_count(valid_tokens, window)
+            live = w0_tables.live_count(valid_tokens, kw["window"])
             return untouched_sample(
                 table,
                 context_lens,
                 live,
-                requests=requests,
+                requests=kw["requests"],
                 entry_tokens=entry_tokens,
                 k=READBACK_SAMPLE,
             )
@@ -916,7 +953,11 @@ class W0:
         stack = contextlib.ExitStack()
         stack.enter_context(set_model_tag(tag))
         stack.enter_context(
-            set_vllm_model_wrapper_context(mesh=runner.mesh, vllm_config=self.cfg)
+            set_vllm_model_wrapper_context(
+                mesh=runner.mesh,
+                vllm_config=self.cfg,
+                kv_cache_bundle=runner._kv_cache_bundle,
+            )
         )
         stack.enter_context(set_current_vllm_config(self.cfg))
         return stack
