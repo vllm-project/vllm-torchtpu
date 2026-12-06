@@ -387,6 +387,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
     VLLM_TPU_L6_DECODE_CARRY: str = ""
     VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
+    VLLM_TPU_L6_CARRY_LEAN: str = ""
+    VLLM_TPU_L6_CARRY_LEAN_CHECK: int = 0
     VLLM_TPU_L6_ADAPT_CARRY: str = ""
     VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
@@ -2373,6 +2375,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_DECODE_CARRY": env_str("VLLM_TPU_L6_DECODE_CARRY", ""),
     "VLLM_TPU_L6_DECODE_CARRY_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_DECODE_CARRY_CHECK", 0
+    ),
+    # Lean decode-carry host check and in-place record using STEADY's reorder
+    # verdict (runner/l6_carry_lean.py). An L6 lever: 0 / 1 / ab:<classes>.
+    "VLLM_TPU_L6_CARRY_LEAN": env_str("VLLM_TPU_L6_CARRY_LEAN", ""),
+    "VLLM_TPU_L6_CARRY_LEAN_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_CARRY_LEAN_CHECK", 0
     ),
     # Merged post-forward/carry + Qwen4 adapter step-inputs program
     # (runner/adapt_carry.py): runs subtract/substitute/extract and
