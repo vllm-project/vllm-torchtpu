@@ -41,4 +41,4 @@ Every 30 seconds the scheduler logs a `KV write-back` line with the steps, the b
 
 - Write-back raises at startup when an offloaded KV cache group is sliding-window or Mamba.
 - A prefix hit on a held block counts as reuse: request granularity finishes the holder without a store, and block granularity stops holding that block, although the block still holds its contents. Telling a prefix hit from a reallocation by the block hash is a follow-up in RFC [#4169](https://github.com/vllm-project/vllm-torchtpu/issues/4169).
-- `late_store` needs the `BlockPool.get_new_blocks` patch in `patch_registry` (engine-core stages), which reports the blocks the pool hands out.
+- `late_store` tells a reallocated held block from a prefix hit by the block's hash, recorded when the request is held: vLLM resets the hash when it hands the block out again and keeps it on a prefix hit. A block held without a hash (a chunk the prefix cache never committed) cannot be a prefix hit, so it counts as reallocated when it leaves the free queue.
