@@ -1265,6 +1265,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        if envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE:
+            from vllm_torchtpu.layers.adapter.moe_prefill_one_core import (
+                arm_moe_prefill_one_core,
+            )
+
+            arm_moe_prefill_one_core(self, layer, activation=activation_str)
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,
@@ -1425,6 +1431,18 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 topk_weights,
                 is_local_tensor=owns_collectives,
             )
+
+        if envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE:
+            from vllm_torchtpu.layers.adapter.moe_prefill_one_core import (
+                moe_prefill_one_core,
+                moe_prefill_one_core_supported,
+            )
+
+            if moe_prefill_one_core_supported(self):
+                # Admitted at load (TP1, no EP, collectives not owned): the
+                # routed experts of every bucket, by token count, as
+                # fused_moe_gmm's output would be.
+                return moe_prefill_one_core(self, layer, x, topk_weights, topk_ids)
 
         # Step 2: EP global->local remap happens inside fused_moe_gmm via an
         # elementwise subtract from `experts_start` (scalar).

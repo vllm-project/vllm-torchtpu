@@ -1,0 +1,461 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for the one-core MoE prefill bridge (FUSED_MOE_PREFILL_NVFP4_ONE_CORE).
+
+The kernel itself is tested in tests/kernels/test_fused_moe_prefill_nvfp4_one_core.py
+(its body is replayed eagerly there; Pallas interpret mode cannot run it, and the
+GMM path's kernels do not run on CPU). Here the two branches of the op's body are
+stubbed, which is enough to pin what the bridge decides:
+
+  - admission: a TP1 layer with unpacked FP4 experts is armed, and each condition
+    alone refuses it, by name;
+  - the body's branch by static token count, at the default and other
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS, and the exact arguments each
+    branch gets (the kernel with its defaults, so ``routed_scale`` 1.0; the GMM
+    path with ``fused_moe_gmm``'s own statics);
+  - the op-shape trace record;
+  - ``apply_monolithic``: the flag off leaves the GMM call as it is; the flag on
+    sends an armed layer to the op.
+"""
+
+import collections
+import functools
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import fused_moe as fused_moe_mod
+from vllm_torchtpu.layers.adapter import moe_prefill_one_core as mod
+from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+FP4_X2 = getattr(torch, "float4_e2m1fn_x2", None)
+needs_fp4 = pytest.mark.skipif(FP4_X2 is None, reason="torch has no float4_e2m1fn_x2")
+
+# GLM-5.2-like routed experts at TP1, small enough to allocate: 4 experts.
+E, H, INTER, TOPK = 4, 6144, 2048, 8
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(monkeypatch):
+    """Each test starts with no ops, no admission tally and no traced shapes."""
+    monkeypatch.setattr(mod, "_OPS", {})
+    monkeypatch.setattr(
+        mod,
+        "_admission",
+        {"armed": 0, "seen": 0, "refused": collections.Counter(), "logged": None},
+    )
+    monkeypatch.setattr(mod, "_traced_tokens", set())
+    monkeypatch.setattr(mod, "_trace_count", 0)
+    for name in (
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE",
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS",
+        "TPU_MOE_COLLECTION_CHUNK_SIZE",
+        "TPU_MOE_FP8_ALL_GATHER",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _layer(**over):
+    """A routed-experts layer as J6p's load leaves it at TP1: unpacked K-major
+    FP4 experts ([E, H, 2I] / [E, I, H] as float4_e2m1fn_x2 pairs) and 4D float32
+    block-512 scales."""
+    pc = SimpleNamespace(use_ep=False, tp_size=1, pcp_size=1, sp_size=1)
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(moe_parallel_config=pc, experts_per_token=TOPK),
+        w13_weight=torch.empty((E, H, INTER), dtype=FP4_X2),
+        w2_weight=torch.empty((E, INTER, H // 2), dtype=FP4_X2),
+        w13_weight_scale_inv=torch.empty(
+            (E, H // 512, 1, 2 * INTER), dtype=torch.float32
+        ),
+        w2_weight_scale_inv=torch.empty((E, INTER // 512, 1, H), dtype=torch.float32),
+        _experts_start=None,
+    )
+    for k, v in over.items():
+        if k in ("use_ep", "tp_size", "pcp_size", "sp_size"):
+            setattr(pc, k, v)
+        else:
+            setattr(layer, k, v)
+    return layer
+
+
+class _KernelStub:
+    """The kernel package as the bridge sees it: records calls, returns tags."""
+
+    def __init__(self, reason=None, raises=None):
+        self.reason, self.raises = reason, raises
+        self.admission_args = None
+        self.calls = []
+
+    def fused_moe_prefill_nvfp4_one_core_unsupported_reason(self, *args, **kwargs):
+        self.admission_args = (args, kwargs)
+        if self.raises is not None:
+            raise self.raises
+        return self.reason
+
+    def fused_moe_prefill_nvfp4_one_core(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return ("one_core", args[0].shape[0])
+
+
+@pytest.fixture
+def kernel(monkeypatch):
+    stub = _KernelStub()
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: stub)
+    return stub
+
+
+@pytest.fixture
+def gmm(monkeypatch):
+    calls = []
+
+    def fake_fused_moe_func(*args, **kwargs):
+        calls.append((args, kwargs))
+        return ("gmm", args[0].shape[0])
+
+    monkeypatch.setattr(mod, "fused_moe_func", fake_fused_moe_func)
+    return calls
+
+
+@pytest.fixture
+def captured_jax_op(monkeypatch):
+    """pallas.jax_op as a recorder, so the op's body can be called on CPU."""
+    built = []
+
+    class _Op:
+        def __init__(self, name, fn):
+            self.name, self.fn, self.fake = name, fn, None
+            built.append(self)
+
+        def register_fake(self, fake):
+            self.fake = fake
+
+        def __call__(self, *args):
+            return self.fn(*args)
+
+    monkeypatch.setattr(mod.pallas, "jax_op", _Op)
+    monkeypatch.setattr(fused_moe_mod.pallas, "jax_op", _Op)
+    return built
+
+
+# ==============================================================================
+# Admission
+# ==============================================================================
+
+
+@needs_fp4
+def test_admits_tp1_unpacked_fp4_layer_and_probes_the_kernel(kernel, captured_jax_op):
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    assert mod.moe_prefill_one_core_supported(qm)
+    assert mod._admission["armed"] == 1 and mod._admission["seen"] == 1
+    args, kwargs = kernel.admission_args
+    assert kwargs == {}
+    shapes = [(tuple(a.shape), a.dtype) for a in args]
+    assert shapes == [
+        ((mod._ADMISSION_PROBE_TOKENS, H), jnp.bfloat16),
+        ((E, H, 2 * INTER), jnp.float4_e2m1fn),
+        ((E, INTER, H), jnp.float4_e2m1fn),
+        ((E, H // 512, 1, 2 * INTER), jnp.float32),
+        ((E, INTER // 512, 1, H), jnp.float32),
+        ((mod._ADMISSION_PROBE_TOKENS, TOPK), jnp.bfloat16),
+        ((mod._ADMISSION_PROBE_TOKENS, TOPK), jnp.int32),
+    ]
+    # One op per distinct statics, shared by the stage's layers.
+    qm2 = SimpleNamespace(_use_adaptive_fused_moe=False)
+    assert mod.arm_moe_prefill_one_core(qm2, _layer(), activation="silu")
+    assert getattr(qm, mod._OP_ATTR) is getattr(qm2, mod._OP_ATTR)
+    assert len(captured_jax_op) == 1
+    assert captured_jax_op[0].name.startswith("pallas::fused_moe_prefill_one_core_")
+    hidden = torch.empty((3, 16), dtype=torch.bfloat16)
+    assert captured_jax_op[0].fake(hidden).shape == hidden.shape
+
+
+def _refusal_cases():
+    fp8 = torch.float8_e4m3fn
+    return [
+        ("adaptive", {}, {"_use_adaptive_fused_moe": True}, "adaptive fused MoE"),
+        ("ep", {"use_ep": True}, {}, "needs TP1 with no EP"),
+        ("tp2", {"tp_size": 2}, {}, "needs TP1 with no EP"),
+        ("pcp", {"pcp_size": 2}, {}, "needs no PCP / SP"),
+        ("sp", {"sp_size": 2}, {}, "needs no PCP / SP"),
+        ("bias", {"w13_bias": torch.zeros(1)}, {}, "routed expert biases"),
+        (
+            "fp8_experts",
+            {"w13_weight": torch.empty((E, H, 2 * INTER), dtype=fp8)},
+            {},
+            "not unpacked K-major FP4",
+        ),
+        (
+            "packed_uint8",
+            {"w2_weight": torch.empty((E, INTER, H // 2), dtype=torch.uint8)},
+            {},
+            "not unpacked K-major FP4",
+        ),
+        ("no_scale", {"w2_weight_scale_inv": None}, {}, "missing w13_weight_scale_inv"),
+        (
+            "bf16_scale",
+            {
+                "w13_weight_scale_inv": torch.empty(
+                    (E, 12, 1, 2 * INTER), dtype=torch.bfloat16
+                )
+            },
+            {},
+            "not float32",
+        ),
+        (
+            "3d_scale",
+            {"w2_weight_scale_inv": torch.empty((E, 4, H), dtype=torch.float32)},
+            {},
+            "not 4D",
+        ),
+    ]
+
+
+@needs_fp4
+@pytest.mark.parametrize("case", _refusal_cases(), ids=lambda c: c[0])
+def test_each_condition_alone_refuses_by_name(kernel, captured_jax_op, case):
+    _, layer_over, qm_over, reason = case
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False, **qm_over)
+    assert not mod.arm_moe_prefill_one_core(qm, _layer(**layer_over), activation="silu")
+    assert not mod.moe_prefill_one_core_supported(qm)
+    (got,) = mod._admission["refused"]
+    assert reason in got
+    assert mod._admission["armed"] == 0 and not captured_jax_op
+
+
+@needs_fp4
+@pytest.mark.parametrize(
+    "env", [{"TPU_MOE_COLLECTION_CHUNK_SIZE": "256"}, {"TPU_MOE_FP8_ALL_GATHER": "1"}]
+)
+def test_refuses_when_the_moe_path_owns_its_collectives(
+    kernel, captured_jax_op, monkeypatch, env
+):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    assert mod.admission_refusal(qm, _layer(), activation="silu") == (
+        "the MoE path owns its collectives"
+    )
+
+
+@needs_fp4
+def test_refuses_other_activations_and_kernel_refusals(kernel):
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    assert "activation 'swigluoai'" in mod.admission_refusal(
+        qm, _layer(), activation="swigluoai"
+    )
+    kernel.reason = "needs a single-core TPU with native FP8 x FP8 matmul (TPU v7x+)"
+    assert mod.admission_refusal(qm, _layer(), activation="silu") == kernel.reason
+    kernel.reason, kernel.raises = None, ValueError("no TPU here")
+    assert mod.admission_refusal(qm, _layer(), activation="silu") == (
+        "kernel admission raised ValueError: no TPU here"
+    )
+
+
+# ==============================================================================
+# The op's body: branch by static token count
+# ==============================================================================
+
+
+def _operands(tokens: int):
+    x = jnp.zeros((tokens, 8), jnp.bfloat16)
+    tw = jnp.zeros((tokens, TOPK), jnp.bfloat16)
+    ids = jnp.zeros((tokens, TOPK), jnp.int32)
+    w1, w2, s1, s2 = (jnp.zeros((1,), jnp.float32) for _ in range(4))
+    es = jnp.zeros((), jnp.int32)
+    return x, w1, w2, s1, s2, tw, ids, es
+
+
+@pytest.mark.parametrize(
+    "min_tokens,one_core_buckets",
+    [
+        (None, {2048, 4096}),  # default 2048: T > 1024
+        ("1024", {1024, 2048, 4096}),
+        ("4096", {4096}),
+        ("0", {512, 1024, 2048, 4096}),
+        ("8192", set()),
+    ],
+)
+def test_body_branches_on_the_bucket(
+    kernel, gmm, monkeypatch, min_tokens, one_core_buckets
+):
+    if min_tokens is not None:
+        monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS", min_tokens)
+    edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    body = functools.partial(mod._op_body, gate_edge=edge, gmm_statics=statics)
+    for tokens in (512, 1024, 2048, 4096):
+        ops = _operands(tokens)
+        out = body(*ops)
+        if tokens in one_core_buckets:
+            assert out == ("one_core", tokens)
+            args, kwargs = kernel.calls[-1]
+            # The kernel's defaults (ONE_CORE_NVFP4, routed_scale 1.0): the
+            # runner applies the routed scaling factor to the output.
+            assert kwargs == {}
+            assert len(args) == 7
+            assert all(a is b for a, b in zip(args, ops[:7]))
+        else:
+            assert out == ("gmm", tokens)
+            args, kwargs = gmm[-1]
+            x, w1, w2, s1, s2, tw, ids, es = ops
+            assert args[5] is None and args[6] is None
+            assert all(a is b for a, b in zip(args, (x, w1, w2, s1, s2)))
+            assert args[7] is tw and args[8] is ids and args[9] is es
+            assert kwargs == statics
+    assert len(kernel.calls) == len(one_core_buckets)
+    assert len(gmm) == 4 - len(one_core_buckets)
+
+
+def test_gmm_branch_uses_fused_moe_gmms_own_statics(captured_jax_op, monkeypatch):
+    """Buckets at or below the gate run what fused_moe_gmm runs: the same
+    function with the same statics, for the settings J6p serves and others."""
+    for skip, sortfree, sparse in ((True, "auto", False), (False, "0", True)):
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1" if skip else "0")
+        monkeypatch.setenv("TPU_MOE_ONEHOT_SORTFREE", sortfree)
+        monkeypatch.setenv("USE_MOE_SPARSE_CORE", "1" if sparse else "0")
+        monkeypatch.setattr(fused_moe_mod, "_fused_moe_kernel_cache", {})
+        fused_moe_mod._get_fused_moe_custom_op(
+            topk=TOPK, activation="silu", use_ep=False, rhs_quant_dtype=None
+        )
+        served = captured_jax_op[-1].fn
+        assert isinstance(served, functools.partial)
+        assert served.func is mod.fused_moe_func
+        assert served.keywords == mod._gmm_statics(topk=TOPK, activation="silu")
+
+
+def test_trace_record_counts_new_op_shapes(kernel, gmm):
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    body = functools.partial(mod._op_body, gate_edge=1024, gmm_statics=statics)
+    for tokens in (512, 1024, 2048, 4096):
+        body(*_operands(tokens))
+    assert mod._traced_tokens == {512, 1024, 2048, 4096}
+    assert mod._trace_count == 4
+    # Same shapes again (new values): no new op shape.
+    for tokens in (512, 1024, 2048, 4096):
+        body(*_operands(tokens))
+    assert mod._traced_tokens == {512, 1024, 2048, 4096}
+    assert mod._trace_count == 8
+
+
+@needs_fp4
+def test_forward_calls_the_op_with_the_gmm_operands(kernel, captured_jax_op):
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    seen = []
+    op = getattr(qm, mod._OP_ATTR)
+    op.fn = lambda *args: seen.append(args) or "out"
+    x = torch.zeros((4, H), dtype=torch.bfloat16)
+    tw = torch.zeros((4, TOPK), dtype=torch.bfloat16)
+    ids = torch.zeros((4, TOPK), dtype=torch.int32)
+    assert mod.moe_prefill_one_core(qm, layer, x, tw, ids) == "out"
+    (args,) = seen
+    assert args[0] is x and args[5] is tw and args[6] is ids
+    assert args[1] is layer.w13_weight and args[2] is layer.w2_weight
+    assert (
+        args[3] is layer.w13_weight_scale_inv and args[4] is layer.w2_weight_scale_inv
+    )
+    assert args[7].dtype == torch.int32 and args[7].dim() == 0
+
+
+# ==============================================================================
+# apply_monolithic
+# ==============================================================================
+
+
+@pytest.fixture
+def monolithic(monkeypatch):
+    """apply_monolithic on a stub method and layer, routing and both exits
+    stubbed: returns (run, calls)."""
+    calls = []
+    tw = torch.full((4, TOPK), 0.125, dtype=torch.bfloat16)
+    ids = torch.zeros((4, TOPK), dtype=torch.int32)
+    monkeypatch.setattr(
+        fp8_mod.moe_routing, "route", lambda layer, x, logits: (tw, ids)
+    )
+    monkeypatch.setattr(
+        fp8_mod, "fused_moe_gmm", lambda **kw: calls.append(("gmm", kw)) or "gmm"
+    )
+    monkeypatch.setattr(
+        mod,
+        "moe_prefill_one_core",
+        lambda qm, layer, x, w, i: calls.append(("one_core", (qm, layer, x, w, i)))
+        or "one_core",
+    )
+
+    def run(armed: bool):
+        qm = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
+        setattr(qm, mod._OP_ATTR, object() if armed else None)
+        layer = SimpleNamespace(
+            w13_weight="w13",
+            w2_weight="w2",
+            w13_weight_scale_inv="s13",
+            w2_weight_scale_inv="s2",
+            _experts_start=None,
+            moe_config=SimpleNamespace(experts_per_token=TOPK),
+        )
+        x = torch.zeros((4, 16), dtype=torch.bfloat16)
+        out = fp8_mod.VllmFp8MoEMethodTPU.apply_monolithic(qm, layer, x, None)
+        return out, qm, layer, x, tw, ids
+
+    return run, calls
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_flag_off_keeps_the_gmm_call(monolithic, armed):
+    run, calls = monolithic
+    out, *_ = run(armed)
+    assert out == "gmm" and [c[0] for c in calls] == ["gmm"]
+    kw = calls[0][1]
+    assert kw["w1"] == "w13" and kw["w1_scale"] == "s13" and kw["topk"] == TOPK
+
+
+def test_flag_on_sends_an_armed_layer_to_the_op(monolithic, monkeypatch):
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE", "1")
+    run, calls = monolithic
+    out, qm, layer, x, tw, ids = run(True)
+    assert out == "one_core" and [c[0] for c in calls] == ["one_core"]
+    got = calls[0][1]
+    assert got[0] is qm and got[1] is layer and got[2] is x
+    assert got[3] is tw and got[4] is ids
+    calls.clear()
+    out, *_ = run(False)
+    assert out == "gmm" and [c[0] for c in calls] == ["gmm"]
+
+
+def test_admission_tally_is_logged_once_per_change(monkeypatch):
+    lines = []
+    fake_logger = SimpleNamespace(
+        info=lambda *a: lines.append(("info", a)),
+        warning=lambda *a: lines.append(("warning", a)),
+    )
+    monkeypatch.setattr(mod, "logger", fake_logger)
+    mod._admission.update(armed=0, seen=10)
+    mod._admission["refused"]["no EP group"] = 10
+    qm = SimpleNamespace()
+    mod.moe_prefill_one_core_supported(qm)
+    mod.moe_prefill_one_core_supported(qm)
+    assert [level for level, _ in lines] == ["warning"]  # flag on, nothing armed
+    mod._admission.update(armed=1, seen=11)
+    mod.moe_prefill_one_core_supported(qm)
+    assert [level for level, _ in lines] == ["warning", "info"]
+    assert lines[-1][1][1:4] == (1, 11, 1024)
+
+
+def test_body_runs_under_jit_with_a_static_branch(kernel, gmm):
+    """The branch is on the static shape, so it holds when the body is traced."""
+    kernel.fused_moe_prefill_nvfp4_one_core = lambda x, *a: x + 1
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    body = functools.partial(mod._op_body, gate_edge=1024, gmm_statics=statics)
+    out = jax.jit(body)(*_operands(2048))
+    assert np.asarray(out, np.float32).min() == 1.0
+    assert 2048 in mod._traced_tokens
