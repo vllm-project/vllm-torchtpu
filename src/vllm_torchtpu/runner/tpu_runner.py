@@ -92,6 +92,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
+from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
@@ -6429,6 +6430,8 @@ class TPUModelRunner(GPUModelRunner):
             self._l6_begin_step(scheduler_output)
             if not _l6_steady.on(self):
                 _l6_steady.drop(self)
+            if _l6_aot._handles:
+                _l6_aot.on_step()
         _vfy = self.__dict__.get("_vfy")
         if _vfy is not None:
             _vfy.begin_step(self)
