@@ -21,27 +21,17 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 
+from vllm_torchtpu.core import packed_prompt
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
-
-# Tokens converted per call when packing a prompt, so the input thread yields
-# the GIL to the engine loop between slices.
-_PACK_SLICE = 16384
 
 # Request id -> its prompt packed by `install_prompt_prepack`. The vLLM Request
 # holds the array, so an entry lives no longer than its request. Written by the
 # engine core's input thread, read by its busy loop. None while prompts are sent
 # as lists.
 _prepacked: "weakref.WeakValueDictionary[str, array] | None" = None
-
-
-def _pack(tokens: list[int]) -> array:
-    packed = array("i")
-    for start in range(0, len(tokens), _PACK_SLICE):
-        packed.fromlist(tokens[start : start + _PACK_SLICE])
-    return packed
 
 
 def install_prompt_prepack() -> None:
@@ -54,7 +44,9 @@ def install_prompt_prepack() -> None:
     `preprocess_add_request` already runs in the input thread, ahead of the
     loop, for this kind of per-request work; it has no extension point, so it
     is wrapped here. Inert unless `TpuMultiprocExecutor` packs prompts. The
-    packed copy (4 bytes per token) stays on the Request until it is freed.
+    packed copy (4 bytes per token) stays on the Request until it is freed;
+    the prefix-cache block hasher may already have packed it
+    (core/packed_prompt.py).
     """
     from vllm.v1.engine.core import EngineCore
 
@@ -72,8 +64,11 @@ def install_prompt_prepack() -> None:
             and not req.resumable
             and isinstance(req.prompt_token_ids, list)
         ):
-            req._tpu_packed_prompt = _pack(req.prompt_token_ids)
-            _prepacked[req.request_id] = req._tpu_packed_prompt
+            packed = getattr(req, packed_prompt.PACKED_PROMPT, None)
+            if packed is None or len(packed) != len(req.prompt_token_ids):
+                packed = packed_prompt.pack(req.prompt_token_ids)
+                setattr(req, packed_prompt.PACKED_PROMPT, packed)
+            _prepacked[req.request_id] = packed
         return req, wave
 
     preprocess_add_request._tpu_prompt_prepack = True  # type: ignore[attr-defined]
@@ -105,7 +100,7 @@ def _pack_new_request_prompts(scheduler_output: SchedulerOutput) -> None:
             # Not packed ahead (a resumable session, the in-process client
             # without engine_core patches) or the prompt changed after it was
             # packed (e.g. a KV connector truncated it): pack what is sent.
-            packed = _pack(prompt)
+            packed = packed_prompt.pack(prompt)
         # Deliberately not the declared list[int]: the same ints, sent as one
         # buffer to consumers `_may_pack_prompts` vetted.
         new_req.prompt_token_ids = cast(list[int], packed)
@@ -137,6 +132,7 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         if self._pack_prompts:
             global _prepacked
             _prepacked = weakref.WeakValueDictionary()
+            packed_prompt.keep()
         logger.info(
             "New requests' prompts go to the workers as %s.",
             "array('i')" if self._pack_prompts else "lists",

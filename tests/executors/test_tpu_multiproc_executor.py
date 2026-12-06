@@ -357,6 +357,44 @@ def test_prepack_packs_in_the_input_thread_preprocess(prepacked):
     assert "r7" not in prepacked
 
 
+def test_prepack_reuses_the_prompt_the_block_hasher_packed(prepacked):
+    """A request whose prompt the prefix-cache block hasher already packed is
+    not packed again; one packed for another prompt length is."""
+    from array import array
+    from types import SimpleNamespace
+
+    from vllm.v1.engine.core import EngineCore
+
+    hashed = array("i", _PROMPT)
+    stale = array("i", _PROMPT[:-1])
+    made = {
+        "hashed": SimpleNamespace(
+            request_id="r1",
+            prompt_token_ids=list(_PROMPT),
+            resumable=False,
+            _tpu_packed_prompt=hashed,
+        ),
+        "stale": SimpleNamespace(
+            request_id="r2",
+            prompt_token_ids=list(_PROMPT),
+            resumable=False,
+            _tpu_packed_prompt=stale,
+        ),
+    }
+
+    def original(self, core_request):
+        return made.pop(core_request), 0
+
+    with patch.object(EngineCore, "preprocess_add_request", original):
+        tpu_multiproc_executor.install_prompt_prepack()
+        first, _ = EngineCore.preprocess_add_request(MagicMock(), "hashed")
+        second, _ = EngineCore.preprocess_add_request(MagicMock(), "stale")
+
+    assert prepacked["r1"] is hashed and first._tpu_packed_prompt is hashed
+    assert prepacked["r2"] is second._tpu_packed_prompt
+    assert list(prepacked["r2"]) == _PROMPT
+
+
 @patch.object(MultiprocExecutor, "execute_model", return_value="out")
 def test_execute_model_sends_the_prepacked_prompt(mock_super, prepacked):
     """A prompt packed in the input thread is sent as is and leaves the
