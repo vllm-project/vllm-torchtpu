@@ -176,6 +176,10 @@
 /src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 /tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 
+# Models: OLMo 3.5
+/src/vllm_torchtpu/models/olmo35/ @sierraisland @wenxindongwork
+/tests/models/olmo35/ @sierraisland @wenxindongwork
+
 # Models: Qwen3.5 MoE
 /src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
 /tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
@@ -249,3 +253,7 @@
 # Serving Roofline Planner
 /src/vllm_torchtpu/roofline/ @brianseung-google @annyan09023 @bigeye @guowei-dev @benliangw
 /tests/roofline/ @brianseung-google @annyan09023 @bigeye @guowei-dev @benliangw
+
+# RL Weight Conversion & Sync
+/src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97
+/tests/weight_sync/ @wenxindongwork @pv97
