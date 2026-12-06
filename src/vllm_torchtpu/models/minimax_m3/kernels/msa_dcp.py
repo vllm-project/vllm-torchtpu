@@ -783,6 +783,299 @@ def decode_candidates_packed(
     )(rank_array(rank), p, scores.reshape(num_rows, num_cols))
 
 
+def _prefill_slot_kernel(
+    rank_ref,
+    groups_ref,
+    scores_ref,
+    pos_ref,
+    score_out_ref,
+    block_out_ref,
+    s_ref,
+    state_ref,
+    pos_state_ref,
+    flag_ref,
+    *,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+    depth,
+    pair,
+    step,
+):
+    """`_slot_candidates_kernel`'s picks over a prefill tile class's
+    transposed scores (``[columns, rows]``, as `msa_indexer` wrote them):
+    the grid step's `pair` blocks of `_SLOT_ROWS` rows (lanes) each scan
+    their first ``groups_ref[i] * _SLOTS`` columns (every block their rows
+    see) once, keeping per row and column slot (column mod `_SLOTS`) the
+    slot's `depth` best scores in pick order; further passes run only for
+    rows whose slot ran out. ``score_out_ref / block_out_ref [topk, rows]``
+    as `_candidates_kernel_t`'s outputs, bit for bit."""
+    rank = rank_ref[0]
+    num_steps = groups_ref[pl.program_id(0)] // step
+    max_passes = -(-topk // depth)
+    neg = jnp.float32(_NEG_INF)
+    iota = jax.lax.broadcasted_iota(jnp.int32, (_SLOTS, _SLOT_ROWS), 0)
+    out_row = jax.lax.broadcasted_iota(jnp.int32, (topk, _SLOT_ROWS), 0)
+
+    def insert(lists, x, xc):
+        vals, cols = lists
+        gt = [x > v for v in vals]
+        new_vals, new_cols = [], []
+        for level in range(depth):
+            v = jnp.where(gt[level], x, vals[level])
+            c = jnp.where(gt[level], xc, cols[level])
+            if level:
+                v = jnp.where(gt[level - 1], vals[level - 1], v)
+                c = jnp.where(gt[level - 1], cols[level - 1], c)
+            new_vals.append(v)
+            new_cols.append(c)
+        return tuple(new_vals), tuple(new_cols)
+
+    empty = (
+        (jnp.full((_SLOTS, _SLOT_ROWS), _NEG_INF, jnp.float32),) * depth,
+        (jnp.full((_SLOTS, _SLOT_ROWS), _NO_COLUMN, jnp.int32),) * depth,
+    )
+
+    def emit(items):
+        def pick(carry):
+            vals, cols, full, pops, out_s, out_b, cnt, active, done, ts, tc = carry
+            m = jnp.max(vals[0], axis=0, keepdims=True)
+            c = jnp.min(
+                jnp.where(vals[0] == m, cols[0], _NO_COLUMN), axis=0, keepdims=True
+            )
+            real = m > _NEG_INF
+            at = active & (out_row == cnt)
+            out_s = jnp.where(at, m, out_s)
+            out_b = jnp.where(at, jnp.where(real, c * dcp + rank, -1), out_b)
+            pop = (cols[0] == c) & (active & real)
+            vals = tuple(
+                jnp.where(pop, vals[i + 1] if i + 1 < depth else neg, vals[i])
+                for i in range(depth)
+            )
+            cols = tuple(
+                jnp.where(pop, cols[i + 1] if i + 1 < depth else _NO_COLUMN, cols[i])
+                for i in range(depth)
+            )
+            pops = pops + pop.astype(jnp.int32)
+            ran_out = jnp.max(
+                jnp.where(pop & full & (pops == depth), 1, 0), axis=0, keepdims=True
+            )
+            ts = jnp.where(active, m, ts)
+            tc = jnp.where(active, c, tc)
+            cnt = cnt + active.astype(jnp.int32)
+            finished = active & ((~real) | (cnt >= topk))
+            done = done | finished
+            active = active & (ran_out == 0) & (~finished)
+            return vals, cols, full, pops, out_s, out_b, cnt, active, done, ts, tc
+
+        carries = []
+        for (vals, cols), b in items:
+            done = pos_state_ref[b, 1, 1:2] > 0
+            carries.append(
+                (
+                    vals,
+                    cols,
+                    vals[depth - 1] > _NEG_INF,
+                    jnp.zeros((_SLOTS, _SLOT_ROWS), jnp.int32),
+                    state_ref[b, 0],
+                    pos_state_ref[b, 0],
+                    pos_state_ref[b, 1, 0:1],
+                    ~done,
+                    done,
+                    state_ref[b, 1, 0:1],
+                    pos_state_ref[b, 1, 2:3],
+                )
+            )
+        for _ in range(topk):
+            carries = [pick(carry) for carry in carries]
+        for carry, (_, b) in zip(carries, items):
+            _, _, _, _, out_s, out_b, cnt, _, done, ts, tc = carry
+            state_ref[b, 0] = out_s
+            pos_state_ref[b, 0] = out_b
+            state_ref[b, 1, 0:1] = ts
+            pos_state_ref[b, 1, 0:1] = cnt
+            pos_state_ref[b, 1, 1:2] = done.astype(jnp.int32)
+            pos_state_ref[b, 1, 2:3] = tc
+            flag_ref[b] = jnp.min(done.astype(jnp.int32))
+
+    def first_pass(b):
+        lanes = pl.ds(b * _SLOT_ROWS, _SLOT_ROWS)
+        nv = pos_ref[:, lanes] // block_size + 1
+
+        def first(j, lists):
+            for h in range(step):
+                base = pl.multiple_of((j * step + h) * _SLOTS, _SLOTS)
+                s = scores_ref[pl.ds(base, _SLOTS), lanes]
+                col = iota + base
+                blocks = col * dcp + rank
+                visible = blocks < nv
+                s = jnp.where(visible, s, _NEG_INF)
+                s = jnp.where(
+                    visible & (blocks >= nv - local_blocks),
+                    msa_select._FORCED_LOCAL_SCORE,
+                    s,
+                )
+                s = jnp.where(
+                    visible & (blocks < init_blocks), msa_select._FORCED_INIT_SCORE, s
+                )
+                s_ref[b, pl.ds(base, _SLOTS), :] = s
+                lists = insert(lists, s, col)
+            return lists
+
+        state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
+        state_ref[b, 1] = jnp.full((topk, _SLOT_ROWS), _NEG_INF, jnp.float32)
+        pos_state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), -1, jnp.int32)
+        pos_state_ref[b, 1] = jnp.zeros((topk, _SLOT_ROWS), jnp.int32)
+        return jax.lax.fori_loop(0, num_steps, first, empty)
+
+    def finish(b):
+        def again(p, carry):
+            @pl.when(flag_ref[b] == 0)
+            def _():
+                ts = state_ref[b, 1, 0:1]
+                tc = pos_state_ref[b, 1, 2:3]
+
+                def rescan(j, lists):
+                    for h in range(step):
+                        base = pl.multiple_of((j * step + h) * _SLOTS, _SLOTS)
+                        s = s_ref[b, pl.ds(base, _SLOTS), :]
+                        col = iota + base
+                        later = (s < ts) | ((s == ts) & (col > tc))
+                        lists = insert(lists, jnp.where(later, s, _NEG_INF), col)
+                    return lists
+
+                emit([(jax.lax.fori_loop(0, num_steps, rescan, empty), b)])
+
+            return carry
+
+        jax.lax.fori_loop(1, max_passes, again, 0)
+        lanes = pl.ds(b * _SLOT_ROWS, _SLOT_ROWS)
+        score_out_ref[:, lanes] = state_ref[b, 0]
+        block_out_ref[:, lanes] = pos_state_ref[b, 0]
+
+    emit([(first_pass(b), b) for b in range(pair)])
+    for b in range(pair):
+        finish(b)
+
+
+def prefill_slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
+    """Transposed class scores `prefill_slot_candidates` takes."""
+    return depth > 0 and num_cols % _SLOTS == 0 and 0 < topk <= _SLOT_ROWS
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "block_size",
+        "topk",
+        "init_blocks",
+        "local_blocks",
+        "dcp",
+        "depth",
+        "pair",
+        "interpret",
+    ),
+)
+def prefill_slot_candidates(
+    scores: jax.Array,
+    pos: jax.Array,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    rank: int | jax.Array,
+    dcp: int,
+    depth: int,
+    pair: int = 2,
+    live_rows: jax.Array | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """`local_candidates` of transposed ``scores [P, T]`` (bit for bit) by
+    `_prefill_slot_kernel` with slot lists `depth` deep
+    (TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS): ``(scores [T, topk],
+    blocks [T, topk])``; with `live_rows`, rows past the live row blocks
+    are unset."""
+    num_cols, num_tokens = scores.shape
+    if not prefill_slot_candidates_supported(num_cols, topk, depth):
+        raise NotImplementedError(
+            f"prefill slot candidates: {num_cols} columns, topk {topk}, depth {depth}"
+        )
+    pair = max(1, min(pair, -(-num_tokens // _SLOT_ROWS)))
+    block_rows = pair * _SLOT_ROWS
+    pad = -num_tokens % block_rows
+    s = scores
+    if pad and (live_rows is None or num_tokens < block_rows):
+        s = jnp.pad(s, ((0, 0), (0, pad)))
+    p = jnp.pad(pos, (0, pad))[None]
+    num_blocks = (num_tokens + pad) // block_rows
+    grid = (
+        num_blocks
+        if live_rows is None
+        else jnp.clip(-(-live_rows // block_rows), 1, num_blocks),
+    )
+    # Scan steps of up to 128 columns (4 slot groups) dividing the width.
+    step = next(g for g in (4, 2, 1) if (num_cols // _SLOTS) % g == 0)
+    chunk = step * _SLOTS
+    last_pos = jnp.max(p.reshape(num_blocks, block_rows), axis=1)
+    needed = -(-(last_pos // block_size + 1) // dcp)
+    groups = jnp.minimum(-(-needed // chunk) * chunk, num_cols) // _SLOTS
+    kernel = functools.partial(
+        _prefill_slot_kernel,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+        depth=depth,
+        pair=pair,
+        step=step,
+    )
+    out_spec = pl.BlockSpec((topk, block_rows), lambda i: (0, i))
+    picked_scores, picked_blocks = tight_vmem.pallas_call(
+        kernel,
+        grid=grid,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec((num_cols, block_rows), lambda i: (0, i)),
+            pl.BlockSpec((1, block_rows), lambda i: (0, i)),
+        ],
+        out_specs=[out_spec, out_spec],
+        out_shape=[
+            jax.ShapeDtypeStruct((topk, num_tokens + pad), jnp.float32),
+            jax.ShapeDtypeStruct((topk, num_tokens + pad), jnp.int32),
+        ],
+        scratch_shapes=[
+            pltpu.VMEM((pair, num_cols, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((pair, 2, topk, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((pair, 2, topk, _SLOT_ROWS), jnp.int32),
+            pltpu.SMEM((pair,), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
+            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_prefill_slot_candidates",
+    )(rank_array(rank), groups.astype(jnp.int32), s, p)
+    return picked_scores.T[:num_tokens], picked_blocks.T[:num_tokens]
+
+
+def _prefill_candidates(scores, pos, *, depth, live_rows=None, **kw):
+    """`local_candidates`, or `prefill_slot_candidates` for transposed
+    class scores it takes."""
+    if scores.ndim == 2 and prefill_slot_candidates_supported(
+        scores.shape[0], kw["topk"], depth
+    ):
+        return prefill_slot_candidates(
+            scores, pos, depth=depth, live_rows=live_rows, **kw
+        )
+    return local_candidates(scores, pos, live_rows=live_rows, **kw)
+
+
 def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
     """``[T, 2 * topk]`` f32: scores, then the block ids as f32 values, so one
     all-gather moves both.
@@ -1289,6 +1582,11 @@ def candidates_dcp(
     if msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs):
         if return_scores:
             raise ValueError("return_scores: decode steps only")
+        prefill_depth = envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS
+        if prefill_depth:
+            candidates = functools.partial(
+                _prefill_candidates, depth=prefill_depth, **candidates.keywords
+            )
         packed = _class_candidates(
             index_q,
             index_cache,
