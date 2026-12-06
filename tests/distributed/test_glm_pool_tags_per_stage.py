@@ -830,6 +830,25 @@ def test_admission_refuses_pools_the_config_does_not_give(leg, message):
             )
 
 
+def test_the_draft_layer_count_reads_the_speculative_config_directly():
+    # The MTP method gives the checkpoint's draft layers; another method or
+    # no speculative config gives none. The typed vLLM fields are read
+    # directly: a config without them fails here instead of counting no
+    # draft layer.
+    worker = _dcp_decode_worker()
+    assert worker._raiden_glm_draft_layers() == 1
+    worker.vllm_config.speculative_config = SimpleNamespace(method="eagle3")
+    assert worker._raiden_glm_draft_layers() == 0
+    worker.vllm_config.speculative_config = None
+    assert worker._raiden_glm_draft_layers() == 0
+    worker.vllm_config.speculative_config = SimpleNamespace()
+    with pytest.raises(AttributeError, match="method"):
+        worker._raiden_glm_draft_layers()
+    del worker.vllm_config.speculative_config
+    with pytest.raises(AttributeError, match="speculative_config"):
+        worker._raiden_glm_draft_layers()
+
+
 def test_stage_tags_refuse_other_admissions():
     worker = _make_raiden_worker(tp_rank=0, tp_size=1)
     with (

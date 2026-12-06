@@ -3301,8 +3301,8 @@ class TPURaidenConnectorWorker:
         config there are none; a draft of another kind is taken to add no GLM
         pools. Admission checks the result against the pools it tagged.
         """
-        spec = getattr(self.vllm_config, "speculative_config", None)
-        if spec is None or "mtp" not in str(getattr(spec, "method", "") or ""):
+        spec = self.vllm_config.speculative_config
+        if spec is None or "mtp" not in str(spec.method or ""):
             return 0
         return self._model_config_int("num_nextn_predict_layers", 0)
 
