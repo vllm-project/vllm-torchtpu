@@ -388,6 +388,7 @@ def _direct_kernel(
 
 
 _DIRECT: dict = {}
+_DIRECT_OPS: dict = {}
 
 
 def direct_program(ctx, forms, geom):
@@ -414,6 +415,9 @@ def direct_program(ctx, forms, geom):
     in_specs = (spec,) * (1 + len(gp.PUSH_OPERANDS))
 
     def make_op(form):
+        # One registered op a form name: programs over other pool lists reuse it.
+        if form in _DIRECT_OPS:
+            return _DIRECT_OPS[form]
         placement = gp.default_placement(form, geom)
 
         def body(pool, num_land, land, iota, num_writes, src, dst, coords):
@@ -469,7 +473,7 @@ def direct_program(ctx, forms, geom):
             return torch.empty_like(pool), torch.empty_like(num_land)
 
         shape = "x".join(map(str, form.page_shape))
-        return sharded_jax_op(
+        _DIRECT_OPS[form] = sharded_jax_op(
             f"pallas::glm_dcp_fold_push_direct_{form.kind}_{shape}_{form.dtype}",
             fn,
             mesh=m,
@@ -478,6 +482,7 @@ def direct_program(ctx, forms, geom):
             donate_argnums=(0,),
             fake=fake,
         )
+        return _DIRECT_OPS[form]
 
     ops = [make_op(form) for form in forms]
     gf._raise_recompile_limit()
