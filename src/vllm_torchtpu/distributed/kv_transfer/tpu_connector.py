@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.distributed.kv_transfer import stage3_async as _s3a
 from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
@@ -5220,6 +5221,8 @@ class TPURaidenConnectorWorker:
                 and (meta.release_only or meta.fail_only)
             ):
                 self._stage3_destination_waits.pop(d, None)
+        marks = _s3a.SUBMARKS
+        t_pass = time.perf_counter_ns() if marks else 0
         # Loads parked for destination room go first, oldest first, then
         # this step's new ones.
         waiting = [(d, meta) for d, (meta, _) in self._stage3_destination_waits.items()]
@@ -5228,7 +5231,10 @@ class TPURaidenConnectorWorker:
             for d, meta in metadata.reqs_to_load.items()
             if d not in self._stage3_destination_waits
         ]
+        t_m = time.perf_counter_ns() if marks else 0
         admission = self._stage3_batched_admission(loads, tp_group)
+        if marks:
+            _s3a.charge("s3_adm", time.perf_counter_ns() - t_m)
         for destination_req_id, req_meta in loads:
             if not isinstance(req_meta, LoadMeta):
                 raise TypeError(
@@ -5318,7 +5324,8 @@ class TPURaidenConnectorWorker:
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             batched = admission is not None and destination_req_id in admission
-            if (
+            t_m = time.perf_counter_ns() if marks else 0
+            reserved = (
                 admission.reserve(
                     destination_req_id,
                     req_meta,
@@ -5329,7 +5336,11 @@ class TPURaidenConnectorWorker:
                 else self._stage3_reserve_destination(
                     destination_req_id, req_meta, tp_group
                 )
-            ):
+            )
+            if marks:
+                _s3a.charge("s3_res", time.perf_counter_ns() - t_m)
+                t_m = time.perf_counter_ns()
+            if reserved:
                 self._stage3_destination_waits.pop(destination_req_id, None)
             elif not (
                 admission.expired(
@@ -5343,6 +5354,8 @@ class TPURaidenConnectorWorker:
                     destination_req_id, req_meta, tp_group
                 )
             ):
+                if marks:
+                    _s3a.charge("s3_exp", time.perf_counter_ns() - t_m)
                 # No model-owned destination room yet: park the load and
                 # re-attempt it on the next submit pass. The metadata and
                 # block list stay, so an abort while parked resolves through
@@ -5353,6 +5366,8 @@ class TPURaidenConnectorWorker:
                 self._stage3_load_deadlines.pop(destination_req_id, None)
                 continue
             else:
+                if marks:
+                    _s3a.charge("s3_exp", time.perf_counter_ns() - t_m)
                 # Still no room after the wait budget: fail the load rather
                 # than waiting indefinitely on destination storage.
                 self._record_stage3_load_failure(destination_req_id, local_blocks)
@@ -5498,14 +5513,22 @@ class TPURaidenConnectorWorker:
                     stage3_admission as adm,
                 )
 
+                t_m = time.perf_counter_ns() if marks else 0
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
-                if not adm.all_staged(
+                if marks:
+                    _s3a.charge("s3_stage", time.perf_counter_ns() - t_m)
+                    t_m = time.perf_counter_ns()
+                all_ready = adm.all_staged(
                     pending.task is not None,
                     tp_group,
                     self._stage3_fast_admit_enabled(),
-                ):
+                )
+                if marks:
+                    _s3a.charge("s3_ag", time.perf_counter_ns() - t_m)
+                if not all_ready:
                     self._record_stage3_load_failure(destination_req_id, local_blocks)
                     continue
+            t_m = time.perf_counter_ns() if marks else 0
             with TraceAnnotation(
                 "KV_Cache_Decode_Submit_Load",
                 uuid=uuid,
@@ -5515,9 +5538,13 @@ class TPURaidenConnectorWorker:
                 num_blocks=len(local_blocks),
             ):
                 self._dispatch_stage3_load_submit(pending, synchronous)
+            if marks:
+                _s3a.charge("s3_disp", time.perf_counter_ns() - t_m)
 
         if tp_group is not None and synchronous:
             self._drain_stage3_submit_outcomes()
+        if marks:
+            _s3a.charge("s3_pass", time.perf_counter_ns() - t_pass)
 
     def _stage3_dst_skip_bytes(
         self, req_meta: Any, skip_tokens: int, num_tags: int, fa_tag_count: int
@@ -6044,7 +6071,12 @@ class TPURaidenConnectorWorker:
                 self._apply_stage3_submit_outcome(outcome)
 
         if self._stage3_tp_submits:
-            self._sync_stage3_tp_submit_states()
+            if _s3a.SUBMARKS:
+                t_m = time.perf_counter_ns()
+                self._sync_stage3_tp_submit_states()
+                _s3a.charge("s3_sync", time.perf_counter_ns() - t_m)
+            else:
+                self._sync_stage3_tp_submit_states()
 
     def _sync_stage3_tp_submit_states(self) -> None:
         """Fan out final submission decisions, never rank-local timestamps."""
