@@ -95,6 +95,7 @@ from vllm_torchtpu.additional_config_flags import (
     stage_timing_mode,
 )
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
+from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
@@ -5165,6 +5166,8 @@ class TPUModelRunner(GPUModelRunner):
             self._l6_begin_step(scheduler_output)
             if not _l6_steady.on(self):
                 _l6_steady.drop(self)
+            if _l6_aot._handles:
+                _l6_aot.on_step()
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
