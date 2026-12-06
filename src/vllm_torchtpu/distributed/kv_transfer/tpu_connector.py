@@ -3264,8 +3264,10 @@ class TPURaidenConnectorWorker:
         # (glm_dcp_fold.FoldConstants, or glm_dcp_fold_lanes.LaneFoldConstants
         # under the lane wire); set by _stage3_fold_setup on a consumer.
         self._stage3_fold_consts: Any = None
-        # The decode's DCP mesh the lane-exchange fold runs on (lane wire).
+        # The decode's DCP mesh the lane-exchange fold runs on, and its
+        # compiled remote-DMA push program bound to this rank (lane wire).
         self._stage3_fold_lane_mesh: Any = None
+        self._stage3_fold_push_program: Any = None
         # The oldest lane dispatch whose event the poll has not seen fire,
         # as (metadata step, request ids, dispatch time), for the watchdog.
         self._stage3_fold_watch: tuple[int, tuple[str, ...], float] | None = None
@@ -7957,6 +7959,9 @@ class TPURaidenConnectorWorker:
         from vllm_torchtpu.distributed.kv_transfer.raiden import (
             glm_dcp_fold_lanes as gl,
         )
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            glm_dcp_fold_push as gp,
+        )
         from vllm_torchtpu.worker import hbm_account
 
         pools, forms = self._stage3_fold_pools, self._stage3_fold_forms
@@ -7969,8 +7974,15 @@ class TPURaidenConnectorWorker:
             before = hbm_account.allocator_stats()
             self._stage3_fold_lane_setup(geom)
             self._stage3_fold_consts = gl.lane_fold_constants(pools[0].device)
-            markers = gl.precompile_lane_folds(
-                pools, forms, geom, self._stage3_fold_lane_mesh
+            self._stage3_fold_push_program = gp.push_fold_step_program(
+                forms,
+                geom,
+                self._stage3_fold_lane_mesh,
+                int(self.tp_rank),
+                pools[0].device,
+            )
+            markers = gp.precompile_push_folds(
+                self._stage3_fold_push_program, pools, geom.fold
             )
             synchronize_tensors(markers)
             synchronize_tensors(pools)
@@ -8426,16 +8438,14 @@ class TPURaidenConnectorWorker:
                     glm_dcp_fold_lanes as gl,
                 )
 
-                if self._stage3_fold_lane_mesh is None:
+                if self._stage3_fold_push_program is None:
                     raise RuntimeError(
                         "GLM DCP fold lane wire: a fold was named before the "
                         "lane programs were compiled (glm_dcp_fold_after_warm_up)"
                     )
                 # Every lane of a shard launches the same batches in the
-                # same order: the programs exchange over the lane axis.
-                program = gl.lane_fold_step_program(
-                    forms, geom, self._stage3_fold_lane_mesh
-                )
+                # same order: the programs push to each other over the lanes.
+                program = self._stage3_fold_push_program
                 batches = gl.build_lane_fold_batches(fold, groups)
                 upload_table = gf.upload_fold_table
             else:

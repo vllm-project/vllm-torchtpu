@@ -33,6 +33,7 @@ import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
 from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold_lanes as gl
+from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold_push as gp
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     lower_glm_dcp_fold_spans,
 )
@@ -693,11 +694,11 @@ def test_lane_wire_worker_launches_the_lane_programs_from_one_table(lane_env):
         return tables[-1]
 
     program = MagicMock(return_value="m")
+    worker._stage3_fold_push_program = program
     fold_program = MagicMock()
     with (
         patch(f"{_MOD}.synchronize_tensors"),
         patch.object(gf, "upload_fold_table", side_effect=upload),
-        patch.object(gl, "lane_fold_step_program", return_value=program) as builder,
         patch.object(gf, "fold_program", return_value=fold_program),
         patch(f"{_MOD}.torch.tpu.Event", side_effect=_Event, create=True),
         patch(f"{_MOD}._dynamo_graph_count", return_value=0),
@@ -709,7 +710,6 @@ def test_lane_wire_worker_launches_the_lane_programs_from_one_table(lane_env):
         worker._stage3_fold_poll(set())
         worker._stage3_fold_take_named(_named("a", "b"))
     fold_program.assert_not_called()
-    assert builder.call_args.args[2] is worker._stage3_fold_lane_mesh
     (table,) = tables
     calls = program.call_args_list
     assert len(calls) == 2
@@ -751,10 +751,10 @@ def test_lane_wire_failed_rank_folds_and_reports_received_after_its_event(lane_e
         return events[-1]
 
     program = MagicMock(return_value="m")
+    worker._stage3_fold_push_program = program
     with (
         patch(f"{_MOD}.synchronize_tensors"),
         patch.object(gf, "upload_fold_table", side_effect=lambda f, b, d: ()),
-        patch.object(gl, "lane_fold_step_program", return_value=program),
         patch(f"{_MOD}.torch.tpu.Event", side_effect=new_event, create=True),
         patch(f"{_MOD}._dynamo_graph_count", return_value=0),
         patch(
@@ -942,12 +942,10 @@ def test_lane_wire_byte_check_runs_on_every_rank_and_skips_a_failed_load(lane_en
         worker._stage3_fold_queue["r"] = dataclasses.replace(plan, check=True)
         if failed:
             worker._failed_recving.add("r")
+        worker._stage3_fold_push_program = MagicMock(return_value="m")
         with (
             patch(f"{_MOD}.synchronize_tensors"),
             patch.object(gf, "upload_fold_table", side_effect=lambda f, b, d: ()),
-            patch.object(
-                gl, "lane_fold_step_program", return_value=MagicMock(return_value="m")
-            ),
             patch.object(gf, "chunk_digests", return_value=["d"]) as digests,
             patch(f"{_MOD}.torch.tpu.Event", side_effect=_Event, create=True),
             patch(f"{_MOD}._dynamo_graph_count", return_value=0),
@@ -1014,7 +1012,8 @@ def test_lane_wire_programs_compile_after_warm_up_without_raising_the_reserve(
             side_effect=lambda: next(stats),
         ),
         patch.object(worker, "_stage3_fold_lane_setup", side_effect=setup),
-        patch.object(gl, "precompile_lane_folds", return_value=["m"] * 3) as compile_,
+        patch.object(gp, "push_fold_step_program", return_value="p") as build,
+        patch.object(gp, "precompile_push_folds", return_value=["m"] * 3) as compile_,
         patch.object(worker, "_stage3_fold_start_watchdog") as watchdog,
         patch(f"{_MOD}._dynamo_graph_count", return_value=12),
         patch(
@@ -1030,7 +1029,10 @@ def test_lane_wire_programs_compile_after_warm_up_without_raising_the_reserve(
             worker.glm_dcp_fold_after_warm_up()
             watchdog.assert_called_once()
     assert sync.call_args_list[0].kwargs == {"wait": True}
-    assert compile_.call_args.args[3] is mesh
+    assert build.call_args.args[2] is mesh
+    assert build.call_args.args[3] == worker.tp_rank
+    assert compile_.call_args.args[0] == "p"
+    assert worker._stage3_fold_push_program == "p"
     assert worker._stage3_fold_stats["graphs_at_setup"] == 12
     assert worker._stage3_fold_consts.iota[4].tolist() == [0, 1, 2, 3]
 
@@ -1046,7 +1048,7 @@ def test_lane_wire_setup_compiles_no_fold_program(lane_env):
 def test_after_warm_up_is_a_no_op_off_the_lane_wire(lane_env):
     lane_env.setenv("TPU_RAIDEN_GLM_DCP_FOLD_WIRE", "")
     worker = _lane_fold_worker()
-    with patch.object(gl, "precompile_lane_folds") as compile_:
+    with patch.object(gp, "precompile_push_folds") as compile_:
         worker.glm_dcp_fold_after_warm_up()
     compile_.assert_not_called()
 

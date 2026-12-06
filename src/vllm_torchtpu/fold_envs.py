@@ -86,8 +86,9 @@ environment_variables: dict[str, Any] = {
     # decode lane of its shard (g copies). "lane": producer rank r ships its
     # page to decode TP rank r alone, which needs the producer's DCP size equal
     # to the decode's TP size, and the fold program exchanges the g lanes'
-    # slots of each group over the lane axis of the decode's DCP mesh
-    # (raiden/glm_dcp_fold_lanes.py). Both peers must set the same value.
+    # slots of each group over the lane axis of the decode's DCP mesh by
+    # remote DMA (raiden/glm_dcp_fold_push.py). Both peers must set the same
+    # value.
     "TPU_RAIDEN_GLM_DCP_FOLD_WIRE": lambda: os.getenv(
         "TPU_RAIDEN_GLM_DCP_FOLD_WIRE", ""
     )

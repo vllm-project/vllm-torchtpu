@@ -40,6 +40,10 @@ from .test_glm_dcp_fold_samestep import (
 )
 from .test_tpu_connector import _MOD
 
+# The lane fixture's program mock, which _lane_make binds on every rank as its
+# push program.
+_PROGRAMS: list = []
+
 
 @pytest.fixture
 def lane_patches(fold_env):  # noqa: F811
@@ -60,13 +64,13 @@ def lane_patches(fold_env):  # noqa: F811
             gf, "upload_fold_table", side_effect=lambda fold, batches, device: ()
         ),
         patch.object(gf, "fold_program", side_effect=AssertionError("4-copy fold")),
-        patch.object(gl, "lane_fold_step_program", return_value=programs),
         patch(f"{_MOD}._dynamo_graph_count", return_value=0),
         patch(
             "vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest._storage_ptr",
             return_value=7,
         ),
     ):
+        _PROGRAMS[:] = [programs]
         yield programs
 
 
@@ -75,6 +79,7 @@ def _lane_make(**kwargs):
     for worker in decode.ranks:
         worker._stage3_fold_consts = gl.lane_fold_constants("cpu")
         worker._stage3_fold_lane_mesh = object()
+        worker._stage3_fold_push_program = _PROGRAMS[0]
     return decode, patcher
 
 

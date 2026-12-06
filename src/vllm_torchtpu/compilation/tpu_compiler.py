@@ -573,13 +573,15 @@ _MK_COMPILE_ENV_FIXED = {
 }
 
 
-# The GLM DCP fold's Pallas gather/scatter and its lane-exchange op (gather,
-# all-gather, scatter), behind custom-op boundaries. Hashed only on a start
-# that sets the fold (fold_envs.armed()); neither file sits under a folder the
-# key always reads, so any other start keeps the key of the tree without them.
+# The GLM DCP fold's Pallas gather/scatter and its lane-exchange ops (the
+# all-gather form and the remote-DMA push), behind custom-op boundaries.
+# Hashed only on a start that sets the fold (fold_envs.armed()); no file here
+# sits under a folder the key always reads, so any other start keeps the key
+# of the tree without them.
 _FOLD_RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/kv_transfer/raiden/glm_dcp_fold.py",
     "vllm_torchtpu/distributed/kv_transfer/raiden/glm_dcp_fold_lanes.py",
+    "vllm_torchtpu/distributed/kv_transfer/raiden/glm_dcp_fold_push.py",
 )
 
 # Fold switches (fold_envs) no compiled graph reads; the key leaves them out
