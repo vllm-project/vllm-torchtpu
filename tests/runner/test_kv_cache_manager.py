@@ -3757,6 +3757,94 @@ def test_get_kv_cache_spec_and_allocation_draft_kv_under_dcp(
     assert cache.nbytes == num_blocks * page_bytes
 
 
+@pytest.mark.parametrize("kv_head_replicas", [1, 4])
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
+    kv_head_replicas, sliding_window
+):
+    """The normalized spec of a DCP-sharded drafter layer, as served (MiniMax
+    M3 DSpark under DCP 2: sliding-window draft layers next to the target's
+    model-owned MLA-spec caches, hybrid manager off), against the exact spec
+    built before normalization ran on it: same page bytes, same vLLM grouping
+    and allocation, same fields the Raiden offload connector reads. The only
+    difference is the packed geometry `customize_spec` publishes for every
+    normalized Pallas layer (`num_head_slots=1`, `state_content_bytes`)."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+
+    runner, layers = _draft_dcp_runner(sharded=True, kv_head_replicas=kv_head_replicas)
+    draft = layers["draft.0"]
+    draft.sliding_window = sliding_window
+    draft.is_draft_layer = True
+    with patch(
+        "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+        return_value=layers,
+    ):
+        new = runner.get_kv_cache_spec()["draft.0"]
+
+    kv_heads = draft.impl.sharded_draft_dcp_kv_heads
+    page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        16, kv_heads, 128, torch.bfloat16
+    )
+    exact = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=kv_heads,
+        head_size=128,
+        dtype=runner.kv_cache_dtype,
+        page_size_padded=page_bytes,
+        sliding_window=sliding_window,
+        is_draft=True,
+    )
+    assert type(new) is FullAttentionSpec
+    assert (
+        dataclasses.replace(new, num_head_slots=None, state_content_bytes=None) == exact
+    )
+    assert (new.num_head_slots, new.state_content_bytes) == (1, page_bytes // 16)
+    assert new.page_size_bytes == new.real_page_size_bytes == exact.page_size_bytes
+
+    # The fields the Raiden offload connector reads (its geometry key, its
+    # draft-KV filter and the page bytes).
+    def offload_fields(spec):
+        return (
+            spec.block_size,
+            spec.num_kv_heads,
+            spec.head_size,
+            spec.dtype,
+            spec.page_size_bytes,
+            spec.is_draft,
+            spec.sliding_window,
+        )
+
+    assert offload_fields(new) == offload_fields(exact)
+
+    # vLLM grouping and allocation: the target's model-owned 4-bit MSA caches
+    # and their f32 scale pages (MLA specs, as `MiniMaxM3Cache` publishes
+    # them) next to two draft layers with the spec under test.
+    target = {
+        "target.0.kv": MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.uint8
+        ),
+        "target.0.scale": MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.float32
+        ),
+    }
+    budget = 4 * (page_bytes * 2 + sum(s.page_size_bytes for s in target.values()))
+
+    def plan(draft_spec):
+        specs = {**target, "draft.0": draft_spec, "draft.1": draft_spec}
+        groups = get_kv_cache_groups(runner.vllm_config, specs)
+        config = get_kv_cache_config_from_groups(runner.vllm_config, groups, budget)
+        return (
+            [(sorted(g.layer_names), type(g.kv_cache_spec).__name__) for g in groups],
+            config.num_blocks,
+            [dataclasses.asdict(t) for t in config.kv_cache_tensors],
+        )
+
+    assert plan(new) == plan(exact)
+
+
 @pytest.mark.parametrize(
     ("sharded", "cause", "match"),
     [

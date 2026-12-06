@@ -537,26 +537,17 @@ class KVCacheManager:
                         )
                         # A drafter's KV sharded over DCP like the target's
                         # (`enable_sharded_draft_dcp`): block_size-token pages
-                        # holding every KV head of the DCP group. Exact spec;
-                        # full attention as vLLM's sliding-window manager
-                        # rejects DCP (the window is applied on read).
-                        kv_heads = impl.sharded_draft_dcp_kv_heads
+                        # holding every KV head of the DCP group, sized by
+                        # `normalize_kv_cache_specs_for_tpu` like any other
+                        # layer. Full attention, as vLLM's sliding-window
+                        # manager rejects DCP (the window is applied on read).
                         kv_cache_spec[layer_name] = FullAttentionSpec(
                             block_size=block_size,
-                            num_kv_heads=kv_heads,
+                            num_kv_heads=impl.sharded_draft_dcp_kv_heads,
                             head_size=attn_module.head_size,
                             dtype=self.runner.kv_cache_dtype,
-                            page_size_padded=cast(
-                                "type[_TpuKVCacheBackend]", backend_cls
-                            ).get_kv_cache_page_size_bytes(
-                                block_size,
-                                kv_heads,
-                                attn_module.head_size,
-                                self.runner.kv_cache_dtype,
-                            ),
                             sliding_window=attn_module.sliding_window,
                         )
-                        dcp_replicated_layers.add(layer_name)
                         continue
                     page_tokens = dcp_replicated_page_tokens(
                         attn_module, block_size, self.runner.vllm_config
