@@ -42,11 +42,13 @@ form, outputs, static layout, fill spec and write set are the sidecar's. At
 load its key must be ``export_key`` of its own inputs, and every input the
 engine can derive must equal the engine's: the REV, the config, the rank at
 each mesh index, the call order and each argument's shape and dtype, the
-operand avals, the tables, the libtpu flags the engine runs under, and the
-jax, jaxlib and libtpu versions (the parts' signatures only where this
-process built the parts). Each rank's static pack is checked against the
-stored layout when it is laid. The call runs the stored module
-(``stored_call``), never a build of this process.
+operand avals, the tables, the libtpu flags the process runs under as it
+reads them at load (logged), the jax, jaxlib and libtpu versions, the fori
+patch and CMP_TARGET_HARDWARE (``process_fields``; a key without them is
+refused), and the parts' signatures only where this process built the parts.
+Each rank's static pack is checked against the stored layout when it is
+laid. The call runs the stored module (``stored_call``), never a build of
+this process.
 """
 
 from __future__ import annotations
@@ -62,7 +64,10 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import w0_interface as wi
+
+logger = init_logger(__name__)
 
 GDN_STEP_TABLES = ("gdn_ntiles", "gdn_req0", "gdn_nreq", "gdn_unf", "gdn_page")
 # Fill rules of Compare's fill spec the engine's device fill implements
@@ -100,8 +105,29 @@ def effective_flags(flags) -> list[str]:
 
 
 def libtpu_flags() -> list[str]:
-    """The libtpu flags this process runs under."""
+    """The libtpu flags this process runs under: LIBTPU_INIT_ARGS as it reads
+    when the module loads, after env_override's import defaults and JAX's
+    launch barrier (Ruling 138 L654: the live process, never a file)."""
     return effective_flags(os.environ.get("LIBTPU_INIT_ARGS", "").split())
+
+
+def fori_patch_applied() -> bool:
+    """Whether this process lowers Pallas with env_override's fori patch
+    (``_patch_jax_pallas_fori_lowering`` sets the sentinel when it applied)."""
+    from jax._src.pallas.mosaic import lowering
+
+    return bool(getattr(lowering, "_torchtpu_fori_patch_applied", False))
+
+
+def process_fields() -> dict[str, Any]:
+    """The process settings the stored module's key records and the load
+    compares beyond the flags and versions (Ruling 137 L648, L651): the fori
+    patch, and the CMP_TARGET_HARDWARE Compare's builder reads in the
+    declared load."""
+    return {
+        "fori_patch": fori_patch_applied(),
+        "cmp_target_hardware": os.environ.get("CMP_TARGET_HARDWARE"),
+    }
 
 
 def _norm(x: Any) -> Any:
@@ -398,6 +424,7 @@ class StepServeProgram:
                 {"arg": o.name, "shape": list(shape), "dtype": dtype}
             )
         mine["static_layout"] = {n: list(v) for n, v in self.layout.items()}
+        mine.update(process_fields())
         fields = [
             "rev",
             "config",
@@ -429,6 +456,26 @@ class StepServeProgram:
         if _norm(form) != _norm(mine["call_form"]):
             bad.append("call_form")
             detail.append(_field_detail("call_form", mine["call_form"], form))
+        for f in process_fields():
+            if f not in stored:
+                bad.append(f)
+                detail.append(
+                    f"{f}: absent from the module's key, the process's {mine[f]!r}"
+                )
+            elif _norm(stored[f]) != _norm(mine[f]):
+                bad.append(f)
+                detail.append(
+                    f"{f}: the process's {mine[f]!r}, the module's {stored[f]!r}"
+                )
+        logger.info(
+            "q38 W0 stored module %s: the process runs libtpu flags %s; fori patch %s; "
+            "CMP_TARGET_HARDWARE %s; %s",
+            key,
+            " ".join(mine["flags"]),
+            mine["fori_patch"],
+            mine["cmp_target_hardware"],
+            f"refused, {bad} differ" if bad else "every key field equal",
+        )
         if bad:
             raise W0ProgramError(
                 f"the stored module {key} ({sidecar}) was not made from this program: "

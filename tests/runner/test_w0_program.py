@@ -533,6 +533,7 @@ def _store(tmp_path, p, *, flags, change=None, key=None):
             }
         )
     inputs["static_layout"] = {n: list(v) for n, v in p.layout.items()}
+    inputs.update(wp.process_fields())
     if change:
         change(inputs)
     key = key or _export_key(inputs)
@@ -599,6 +600,30 @@ def test_flags_compared_as_libtpu_takes_them(tmp_path, monkeypatch):
         match=r"only the engine runs: \['--xla_tpu_b=3'\], only the module's: "
         r"\['--xla_tpu_b=2'\]",
     ):
+        _program(module=side)
+
+
+def test_process_fields_recorded_and_compared(tmp_path, monkeypatch):
+    """The fori patch and CMP_TARGET_HARDWARE (Ruling 137 L648, L651): a key
+    without them is refused, and each must equal the process's."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    monkeypatch.setenv("CMP_TARGET_HARDWARE", "v7x-2x2x1")
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    assert _program(module=side).module
+    fori = wp.fori_patch_applied()
+    for change, match in [
+        (lambda i: i.pop("fori_patch"), "fori_patch: absent"),
+        (lambda i: i.pop("cmp_target_hardware"), "cmp_target_hardware: absent"),
+        (lambda i: i.update(fori_patch=not fori), f"the process's {fori!r}"),
+        (lambda i: i.update(cmp_target_hardware="v6e"), "the module's 'v6e'"),
+    ]:
+        side, _ = _store(tmp_path, _program(), flags=FLAGS, change=change)
+        with pytest.raises(wp.W0ProgramError, match=match):
+            _program(module=side)
+    monkeypatch.setenv("CMP_TARGET_HARDWARE", "v6e")
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    monkeypatch.setenv("CMP_TARGET_HARDWARE", "v7x-2x2x1")
+    with pytest.raises(wp.W0ProgramError, match="cmp_target_hardware"):
         _program(module=side)
 
 
