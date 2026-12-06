@@ -272,6 +272,11 @@ class TPUWorker(WorkerBase):
         # served model directory turns on.
         model_features.configure(vllm_config)
         patch_registry.apply("worker_init")
+        # q38 L6-MK (runner/l6_mk.py): class patches of configured MK levers
+        # (torch_tpu's split executable call); no-op unless set.
+        from vllm_torchtpu.runner import l6_mk as _l6_mk
+
+        _l6_mk.install_worker_patches()
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
