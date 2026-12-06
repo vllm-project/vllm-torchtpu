@@ -410,13 +410,13 @@ class StepServeProgram:
             fields.append("rank_order")
             mine.setdefault("rank_order", list(self.rank_order))
         bad = [f for f in fields if _norm(mine.get(f)) != _norm(stored.get(f))]
+        detail = [_field_detail(f, mine.get(f), stored.get(f)) for f in bad]
         flags = effective_flags(stored.get("flags") or [])
-        detail = ""
         if mine["flags"] != flags:
             bad.append("flags")
             engine, module = set(mine["flags"]), set(flags)
-            detail = (
-                f"; flags only the engine runs: {sorted(engine - module)}, only "
+            detail.append(
+                f"flags only the engine runs: {sorted(engine - module)}, only "
                 f"the module's: {sorted(module - engine)}"
             )
         form = [
@@ -425,10 +425,11 @@ class StepServeProgram:
         ]
         if _norm(form) != _norm(mine["call_form"]):
             bad.append("call_form")
+            detail.append(_field_detail("call_form", mine["call_form"], form))
         if bad:
             raise W0ProgramError(
                 f"the stored module {key} ({sidecar}) was not made from this program: "
-                f"{bad} differ{detail}"
+                f"{bad} differ; " + "; ".join(d for d in detail if d)
             )
         module = os.path.join(os.path.dirname(sidecar), f"{key}.mlirbc")
         if not os.path.exists(module):
@@ -450,7 +451,20 @@ class StepServeProgram:
     # The spec ---------------------------------------------------------------------
 
     def _declared(self, name: str) -> tuple[tuple[int, ...], torch.dtype]:
-        shape, dtype = self.inputs[name]
+        """Operand ``name``'s per-rank shape and engine dtype: the step's
+        input, else (an operand only a SparseCore call reads, which the
+        kernels' inputs do not list) the stored module's call form."""
+        if name in self.inputs:
+            shape, dtype = self.inputs[name]
+        elif self.side is not None:
+            calls = self.side["inputs"]["call_form"]
+            (c,) = (c for c in calls if c["arg"] == name)
+            shape, dtype = tuple(int(d) for d in c["shape"]), str(c["dtype"])
+        else:
+            raise W0ProgramError(
+                f"operand {name!r} is neither an input of the step nor in a stored "
+                "call form"
+            )
         if dtype in BITCAST_AS:
             self.bitcasts[name] = dtype
         return shape, torch_dtype(dtype)
@@ -471,11 +485,18 @@ class StepServeProgram:
         if role == "table" and arg == self.static_pack:
             return wi.OperandSlot(arg, "static", (self._pack_words,), torch.int32)
         if role == "table":
+            # A step table is int32 words, or as the stored call form takes it
+            # (qsa_f32 is float32 there).
+            dtype = torch.int32
+            if self.side is not None:
+                calls = self.side["inputs"]["call_form"]
+                (c,) = (c for c in calls if c["arg"] == arg)
+                dtype = torch_dtype(str(c["dtype"]))
             return wi.OperandSlot(
                 arg,
                 "table",
                 (self.step_table_len(arg),),
-                torch.int32,
+                dtype,
                 self.fill_of(arg),
             )
         if role == "step":
@@ -723,6 +744,27 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
         *dims, elem = t.split("x")
         out.append((tuple(int(d) for d in dims), MLIR_DTYPES.get(elem, elem)))
     return out
+
+
+def _field_detail(field: str, mine: Any, stored: Any) -> str:
+    """What differs in a key field: the names one side alone has, or the
+    first entries that differ, for the list fields; "" for the others."""
+    if not (isinstance(mine, list) and isinstance(stored, list)):
+        return ""
+    if field == "call_form":
+        a = {c["arg"]: (c["shape"], c["dtype"]) for c in _norm(mine)}
+        b = {c["arg"]: (c["shape"], c["dtype"]) for c in _norm(stored)}
+    else:
+        a = {str(x): x for x in _norm(mine)}
+        b = {str(x): x for x in _norm(stored)}
+    only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+    other = [f"{n}: engine {a[n]}, module {b[n]}" for n in a if n in b and a[n] != b[n]]
+    if not (only_a or only_b or other):
+        return f"{field}: the same entries in another order"
+    return (
+        f"{field}: only the engine's {only_a[:8]}, only the module's {only_b[:8]}"
+        + (f", differing {other[:6]}" if other else "")
+    )
 
 
 def main_signature(text: str, n_args: int):

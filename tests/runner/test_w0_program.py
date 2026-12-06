@@ -641,6 +641,39 @@ def test_stored_module_bound_without_a_build(tmp_path, monkeypatch):
         p.static_tables(torch.device("cpu"), 3)
 
 
+def test_stored_call_form_gives_table_dtypes_and_lane_operands(tmp_path, monkeypatch):
+    """A stored step table takes the call form's dtype (qsa_f32 float32), and
+    an operand the step's inputs do not list (a SparseCore lane operand such
+    as qsai_tklen) takes the call form's shape and dtype."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+
+    def change(i):
+        for c in i["call_form"]:
+            if c["arg"] == "qsa_f32":
+                c["dtype"] = "float32"
+
+    side, _ = _store(tmp_path, _program(), flags=FLAGS, change=change)
+    serve = FakeServe()
+    (lane,) = [x for x in serve.inputs if x[0] == "qsa_trq"]
+    serve.inputs.remove(lane)
+    with open(side) as fh:
+        stored = json.load(fh)
+    stored["inputs"]["avals"].pop("qsa_trq")
+    stored["key"] = _export_key(stored["inputs"])
+    side2 = tmp_path / f"{stored['key']}.json"
+    side2.write_text(json.dumps(stored))
+    (tmp_path / f"{stored['key']}.mlirbc").write_bytes(b"module")
+    p = _program(serve, module=str(side2))
+    ops = {o.name: o for o in p.spec.operands}
+    assert ops["qsa_f32"].dtype == torch.float32
+    assert (tuple(ops["qsa_trq"].shape), ops["qsa_trq"].dtype) == (
+        tuple(lane[1]),
+        torch.float32,
+    )
+    with pytest.raises(wp.W0ProgramError, match="neither an input"):
+        _program(serve)
+
+
 def _exported(fn, avals):
     from jax import export
 
