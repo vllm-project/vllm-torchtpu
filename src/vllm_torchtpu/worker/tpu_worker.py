@@ -1134,9 +1134,22 @@ class TPUWorker(WorkerBase):
         ``process_weights_after_loading()`` and materializes TPU buffers via
         ``synchronize_tensors()``.
         """
+        from vllm_torchtpu.weight_sync.manifest_generator import (
+            has_quantized_experts,
+        )
         from vllm_torchtpu.weight_sync.weight_installer import (
             stage_converted_weights,
         )
+
+        if has_quantized_experts(self.get_model()):
+            # TODO: HF -> serving conversion for requantized experts. Their
+            # manifest rules are identities keyed by the vLLM name, which only
+            # Raiden (target keys + sharding) consumes.
+            raise NotImplementedError(
+                "apply_converted_weights does not support routed experts "
+                "requantized on load (MOE_REQUANTIZE_WEIGHT_DTYPE fp4/fp8); "
+                "sync them through Raiden (bind_raiden_sync / raiden_h2d)."
+            )
 
         manifest_str = (
             manifest_json

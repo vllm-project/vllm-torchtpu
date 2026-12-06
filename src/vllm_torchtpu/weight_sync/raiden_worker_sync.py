@@ -34,7 +34,8 @@ from vllm.utils.network_utils import get_ip
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.weight_sync.manifest_generator import (
-    ALLOWED_SYNC_DTYPES,
+    FP4_PACKED_DTYPE,
+    SYNCABLE_DTYPES,
     generate_manifest_dict,
 )
 from vllm_torchtpu.weight_sync.weight_conversion import (
@@ -298,6 +299,47 @@ def collect_variables_from_manifest(
     return out
 
 
+# |e2m1| for each 4-bit code; the sign is bit 3.
+_FP4_ABS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0) * 2
+_fp4_l1_sum_op: Any = None
+
+
+def _fp4_l1_sum(t: torch.Tensor) -> torch.Tensor:
+    """float32 L1 sum of the fp4 values in a `float4_e2m1fn_x2` tensor.
+
+    Sums the logical (unpacked, unscaled) 4-bit values, as tunix's
+    `compute_checksums(packed_4bit=...)` does for the float8 byte view a
+    source publishes, so source and destination totals compare.
+    """
+    if t.device.type != "tpu":
+        codes = t.view(torch.uint8).reshape(-1).to(torch.int64)
+        lut = torch.tensor(_FP4_ABS_VALUES, dtype=torch.float64)
+        total = lut[codes & 0x0F].sum() + lut[codes >> 4].sum()
+        return total.to(torch.float32)
+    global _fp4_l1_sum_op
+    if _fp4_l1_sum_op is None:
+        # Lazy: keeps this module importable without torch_tpu / JAX.
+        import jax.numpy as jnp
+        from torch_tpu._internal import pallas
+
+        def _l1(x):  # x: float4_e2m1fn [..., N] across the bridge
+            return jnp.sum(jnp.abs(x.astype(jnp.float32)), dtype=jnp.float32)
+
+        _fp4_l1_sum_op = pallas.jax_op("pallas::raiden_fp4_l1_sum", _l1)
+    return _fp4_l1_sum_op(t)
+
+
+def _l1_sum(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == FP4_PACKED_DTYPE:
+        return _fp4_l1_sum(t)
+    return t.abs().sum(dtype=torch.float32)
+
+
+def _logical_numel(t: torch.Tensor) -> int:
+    """Element count, with two values per `float4_e2m1fn_x2` element."""
+    return t.numel() * (2 if t.dtype == FP4_PACKED_DTYPE else 1)
+
+
 def _get_ws_lib() -> Any:
     global _ws_lib
     if _ws_lib is None:
@@ -352,7 +394,7 @@ def _check_bindable(var: BoundVariable) -> None:
     t = var.tensor
     if t.device.type != "tpu":
         raise ValueError(f"{var.name}: expected TPU tensor, got device={t.device}")
-    if t.dtype not in ALLOWED_SYNC_DTYPES:
+    if t.dtype not in SYNCABLE_DTYPES:
         raise ValueError(f"{var.name}: unsupported tensor dtype {t.dtype}.")
     if not t.is_contiguous() or t.storage_offset() != 0:
         raise ValueError(
@@ -617,12 +659,7 @@ class RaidenWorkerSync:
                 "__element_count__": 0,
             }
         per_tensor = (
-            torch.stack(
-                [
-                    v.tensor.detach().abs().sum(dtype=torch.float32)
-                    for v in self.variables
-                ]
-            )
+            torch.stack([_l1_sum(v.tensor.detach()) for v in self.variables])
             .cpu()
             .tolist()
         )
@@ -632,7 +669,10 @@ class RaidenWorkerSync:
         }
         out["__grand_total__"] = float(math.fsum(per_tensor))
         out["__tensor_count__"] = len(self.variables)
-        out["__element_count__"] = int(sum(v.tensor.numel() for v in self.variables))
+        # tunix counts a 4-bit byte view as two values per element.
+        out["__element_count__"] = int(
+            sum(_logical_numel(v.tensor) for v in self.variables)
+        )
         return out
 
     def describe(self) -> str:
