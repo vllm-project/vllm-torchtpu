@@ -11,13 +11,15 @@ compiled once at 256 rows:
    the HC decode fold never defers into a PLE layer);
 2. the table fill (runner/w0_tables.py);
 3. the program, layers 1-47 and the final mixer: one torch op over the EP
-   mesh whose JAX entry is Compare's (runner/w0_interface.py); the pool is a
-   plain operand and the program writes it through its plain ref;
-4. layer 47's selection rows written into the sink draft step 0 reads.
+   mesh whose JAX entry is Compare's (runner/w0_interface.py), its operands
+   bound by role (runner/w0_operands.py); the pool, the mixed rows, the
+   streams and layer 47's selection sink are operands it writes through
+   their plain refs, and the call returns only small words that keep it live.
 
-The stock tail (logits, verify, drafts) takes the mixed rows and the streams
-as it takes the stock forward's. Exactly one executable holds the program:
-shadow steps run the same step model.
+The stock tail (logits, verify, drafts) reads the mixed rows and the streams
+from the buffers the program wrote (two, alternated step by step) and the
+sink draft step 0 reads. Exactly one executable holds the program: shadow
+steps run the same step model.
 
 Guard (host values): one chunk, no embeds, every request K + 1 = 4 rows with
 K drafts, 33 to 64 requests (more than half the 256-token budget), every
@@ -30,24 +32,28 @@ rows or fewer keep their own bucket and run stock.
 Modes:
 
 - ``shadow``: the program runs only on shadow steps and serves nothing.
-- ``serve``: the program serves eligible steps; refused at arm while the
-  bound program is not a package allowed to serve (the test double never
-  is).
+- ``serve``: the program serves eligible steps; refused at arm unless the
+  bound program is a package allowed to serve and lowered from the snap
+  Compare's walk passed (the test double never is).
 
 Shadow step (gate 3; the first 64 eligible steps, then every 512th): the
 pool spans the program writes are saved, the step model runs (the stock
-front once, the program), the spans are swapped (the program's bytes into
-the buffer, the saved bytes back), a stock program of layers 1-47 and the
-final mixer compiled at 256 rows runs on the same streams and serves the
-step, and the two are compared (runner/w0_check.py). The planted shadow
-step feeds the program a wrong operand (one live row of its streams
-negated) and must fail.
+front once, the program, rows and sink into private buffers), the spans are
+swapped (the program's bytes into the buffer, the saved bytes back), a stock
+program of layers 1-47 and the final mixer compiled at 256 rows runs on the
+same streams and serves the step, and the two are compared
+(runner/w0_check.py). The compare's bounds are end-state bounds: it detects
+binding faults, and four shadow steps carry one planted fault each (a wrong
+operand, a wrong table entry, a wrong address, a stale page) that must fail
+(Ruling 125 L578). Composition rests on Compare's bit-for-bit walk of the
+snap that serves.
 
 Read-back (gate 4; every 512th served step): page 0 and a sample of pages
 the step does not write are checksummed before and after the step.
 
 Executable hash (gate 5): logged after warm-up from every rank's compiled
-artifacts; ranks that differ decline the program for the process.
+artifacts with the snap the program was lowered from and the snap the walk
+passed; ranks that differ decline the program for the process.
 """
 
 from __future__ import annotations
