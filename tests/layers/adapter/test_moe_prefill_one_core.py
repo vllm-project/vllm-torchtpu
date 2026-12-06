@@ -21,6 +21,7 @@ stubbed, which is enough to pin what the bridge decides:
 import collections
 import functools
 import gc
+import re
 import weakref
 from types import SimpleNamespace
 
@@ -294,7 +295,7 @@ def test_body_branches_on_the_bucket(
         monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS", min_tokens)
     edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
     statics = mod._gmm_statics(topk=TOPK, activation="silu")
-    body = functools.partial(mod._op_body, gate_edge=edge, gmm_statics=statics)
+    body = functools.partial(mod._op_body, gate_edge=edge, **statics)
     for tokens in (512, 1024, 2048, 4096):
         ops = _operands(tokens)
         out = body(*ops)
@@ -337,7 +338,7 @@ def test_gmm_branch_uses_fused_moe_gmms_own_statics(captured_jax_op, monkeypatch
 
 def test_trace_record_counts_new_op_shapes(kernel, gmm):
     statics = mod._gmm_statics(topk=TOPK, activation="silu")
-    body = functools.partial(mod._op_body, gate_edge=1024, gmm_statics=statics)
+    body = functools.partial(mod._op_body, gate_edge=1024, **statics)
     for tokens in (512, 1024, 2048, 4096):
         body(*_operands(tokens))
     assert mod._traced_tokens == {512, 1024, 2048, 4096}
@@ -484,7 +485,7 @@ def test_body_runs_under_jit_with_a_static_branch(kernel, gmm):
     """The branch is on the static shape, so it holds when the body is traced."""
     kernel.fused_moe_prefill_nvfp4_one_core = lambda x, *a: x + 1
     statics = mod._gmm_statics(topk=TOPK, activation="silu")
-    body = functools.partial(mod._op_body, gate_edge=1024, gmm_statics=statics)
+    body = functools.partial(mod._op_body, gate_edge=1024, **statics)
     out = jax.jit(body)(*_operands(2048))
     assert np.asarray(out, np.float32).min() == 1.0
     assert 2048 in mod._traced_tokens
@@ -570,6 +571,88 @@ def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
     out = targets[used][0].meta["example_value"]
     assert isinstance(out.shape[0], torch.SymInt)
     assert tuple(out.shape[1:]) == (H,) and out.dtype == torch.bfloat16
+
+
+# ==============================================================================
+# The armed op's export, the step torch_tpu runs on the device
+# ==============================================================================
+
+
+def _served_meta_operands(tokens: int):
+    """The op's operands at GLM-5.2's TP1 shapes (256 routed experts), as meta
+    tensors: the export reads only shapes and dtypes."""
+    experts = 256
+
+    def meta(shape, dtype):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    return (
+        meta((tokens, H), torch.bfloat16),
+        meta((experts, H, INTER), FP4_X2),
+        meta((experts, INTER, H // 2), FP4_X2),
+        meta((experts, H // 512, 1, 2 * INTER), torch.float32),
+        meta((experts, INTER // 512, 1, H), torch.float32),
+        meta((tokens, TOPK), torch.bfloat16),
+        meta((tokens, TOPK), torch.int32),
+        meta((), torch.int32),
+    )
+
+
+@needs_fp4
+@pytest.mark.parametrize(
+    "tokens,kernels,absent",
+    [
+        (512, ("gmm_v2-",), "fused_moe_prefill_nvfp4-"),
+        (1024, ("gmm_v2-",), "fused_moe_prefill_nvfp4-"),
+        (2048, ("fused_moe_prefill_nvfp4-t_2048-", "moe_v2_combine_"), "gmm_v2-"),
+        (4096, ("fused_moe_prefill_nvfp4-t_4096-", "moe_v2_combine_"), "gmm_v2-"),
+    ],
+)
+def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
+    monkeypatch, tokens, kernels, absent
+):
+    """On a TPU, torch_tpu's pallas call (``JaxCallable.__call__``) takes three
+    steps before it registers the kernel: it normalizes the op's arguments,
+    makes JAX placeholders for them, and calls ``exported``, the jax.export of
+    the bound op body for the "tpu" platform, which hashes each static of the
+    body and traces it. The tests above replace the op's fake, so none of them
+    reaches that step; a flag-on boot failed there (a dict static is not
+    hashable). This takes the same three steps on the op that arming builds,
+    at the served shapes and MoE settings, for each bucket, and checks which
+    kernels each bucket's program calls. There is no TPU: an abstract mesh
+    names the chip, as JAX asks for an export without one."""
+    from torch_tpu._internal.pallas.pallas import JaxCallable
+
+    for name, value in (
+        ("USE_MOE_SPARSE_CORE", "1"),
+        ("TPU_MOE_SKIP_PADDED_TOKENS", "1"),
+        ("TPU_MOE_ONEHOT_SORTFREE", "1"),
+        ("ONEHOT_MOE_PERMUTE_THRESHOLD", "2048"),
+    ):
+        monkeypatch.setenv(name, value)
+    edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
+    op = mod._get_op(edge, mod._gmm_statics(topk=TOPK, activation="silu"))
+    call = op._init_fn  # the JaxCallable torch.library.custom_op wraps
+    assert isinstance(call, JaxCallable)
+    norm_args, norm_kwargs = call._normalize_invocation_args(
+        _served_meta_operands(tokens), {}
+    )
+    jax_args, jax_kwargs = call._get_jax_placeholders(norm_args, norm_kwargs)
+    chip = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=chip)
+    with (
+        jax.sharding.use_abstract_mesh(mesh),
+        jax._src.config.export_ignore_forward_compatibility(True),
+    ):
+        exported = call.exported(*jax_args, **jax_kwargs)
+    assert exported.platforms == ("tpu",)
+    assert [(a.shape, a.dtype) for a in exported.out_avals] == [
+        ((tokens, H), jnp.bfloat16)
+    ]
+    names = re.findall(r'kernel_name = "([^"]+)"', exported.mlir_module())
+    for prefix in kernels:
+        assert any(n.startswith(prefix) for n in names), names
+    assert not any(n.startswith(absent) for n in names), names
 
 
 # ==============================================================================
