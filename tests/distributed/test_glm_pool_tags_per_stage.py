@@ -13,6 +13,7 @@ the fingerprints are literals, so a change on either leg shows up here. No TPU
 runtime or transport is involved.
 """
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -348,22 +349,110 @@ def test_the_glm_pp8_tag_table_is_the_literal_one():
     assert GLM_PP8_TAG_LAYERS["mla.nope.s7"][-1] == 78
 
 
-def test_the_indexer_rule_follows_vllm():
-    # No index_topk: no indexer. index_topk_freq defaults to 1 (every layer).
-    assert rpm.glm_indexer_layers(SimpleNamespace(), num_target_layers=4) == ()
-    plain = SimpleNamespace(index_topk=8)
-    assert rpm.glm_indexer_layers(plain, num_target_layers=4) == (0, 1, 2, 3)
-    # A pattern marks the skipping layers "S"; layers past it build one, and
-    # so does every draft layer.
-    pattern = SimpleNamespace(index_topk=8, index_topk_pattern="FSSF")
-    assert rpm.glm_indexer_layers(pattern, num_target_layers=6, num_draft_layers=2) == (
-        0,
-        3,
-        4,
-        5,
-        6,
-        7,
+def _vllm_indexer_layers(config, num_layers):
+    """The layers vLLM's DeepseekV2MLAAttention builds a DSA indexer for.
+
+    Runs the pinned vLLM's own constructor for each layer on ``config``; only
+    the sublayers it constructs (projections, norms, rope, the indexer and the
+    MLA wrapper) are stubbed, as they need a TP group and a compile context.
+    """
+    from vllm.model_executor.models import deepseek_v2
+
+    stubbed = (
+        "DeepSeekV2FusedQkvAProjLinear",
+        "ReplicatedLinear",
+        "ColumnParallelLinear",
+        "DCPGroupColumnParallelLinear",
+        "RowParallelLinear",
+        "RMSNorm",
+        "get_rope",
+        "Indexer",
+        "MLAModules",
+        "MultiHeadLatentAttentionWrapper",
     )
+    parallel = SimpleNamespace(
+        dcp_q_replicate=False,
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    layers = []
+    with contextlib.ExitStack() as stack:
+        for name in stubbed:
+            stack.enter_context(patch.object(deepseek_v2, name, MagicMock()))
+        stack.enter_context(
+            patch.object(
+                deepseek_v2, "get_tensor_model_parallel_world_size", return_value=1
+            )
+        )
+        for layer in range(num_layers):
+            attn = deepseek_v2.DeepseekV2MLAAttention(
+                vllm_config=SimpleNamespace(parallel_config=parallel),
+                config=config,
+                hidden_size=64,
+                num_heads=1,
+                qk_nope_head_dim=8,
+                qk_rope_head_dim=8,
+                v_head_dim=8,
+                q_lora_rank=16,
+                kv_lora_rank=16,
+                cache_config=SimpleNamespace(),
+                prefix=f"model.layers.{layer}.self_attn",
+            )
+            if attn.indexer is not None:
+                layers.append(layer)
+    return tuple(layers)
+
+
+# (config keys, target layers, MTP draft layers, the indexer layers). The
+# defaults: index_topk_freq 1, no index_topk_pattern, index_skip_topk_offset 2.
+_INDEXER_RULE_CASES = {
+    "no_index_topk": ({}, 4, 1, ()),
+    "default_freq": ({"index_topk": 8}, 4, 0, (0, 1, 2, 3)),
+    # index_topk_freq > 1 with the default offset: max(layer - 1, 0) % freq == 0.
+    "freq4_default_offset": (
+        {"index_topk": 8, "index_topk_freq": 4},
+        12,
+        1,
+        (0, 1, 5, 9, 12),
+    ),
+    "freq3_default_offset": (
+        {"index_topk": 8, "index_topk_freq": 3},
+        12,
+        0,
+        (0, 1, 4, 7, 10),
+    ),
+    # An explicit offset.
+    "freq4_offset0": (
+        {"index_topk": 8, "index_topk_freq": 4, "index_skip_topk_offset": 0},
+        12,
+        1,
+        (3, 7, 11, 12),
+    ),
+    # A pattern marks the skipping layers "S"; the offset does not apply, and
+    # layers past it build one, as does every draft layer.
+    "pattern": (
+        {"index_topk": 8, "index_topk_pattern": "FSSF"},
+        6,
+        2,
+        (0, 3, 4, 5, 6, 7),
+    ),
+    "glm52": (GLM52_CONFIG, 78, 1, GLM52_INDEXER_LAYERS),
+}
+
+
+@pytest.mark.parametrize("case", list(_INDEXER_RULE_CASES))
+def test_the_indexer_rule_follows_vllm(case):
+    keys, num_target, num_draft, expected = _INDEXER_RULE_CASES[case]
+    config = SimpleNamespace(
+        rms_norm_eps=1e-6,
+        rope_parameters={"rope_type": "default"},
+        **{**keys, "num_hidden_layers": num_target},
+    )
+    ours = rpm.glm_indexer_layers(
+        config, num_target_layers=num_target, num_draft_layers=num_draft
+    )
+    assert ours == _vllm_indexer_layers(config, num_target + num_draft)
+    assert ours == expected
 
 
 def test_the_glm_pp8_split_gives_24_stage_tags():
