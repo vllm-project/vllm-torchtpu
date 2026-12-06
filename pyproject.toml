@@ -189,8 +189,13 @@ markers = [
 force-exclude = true
 
 # protoc writes this file; see scripts/update_xplane_proto.sh. Reformatting it
-# would make every regeneration produce a spurious diff.
-exclude = ["src/vllm_torchtpu/tools/xplane_pb2.py"]
+# would make every regeneration produce a spurious diff. share_order.py is the
+# megakernel builder's rule file, kept byte for byte (its sha256 is pinned in
+# tests/runner/test_mk_share_deal.py and checked at bind).
+exclude = [
+    "src/vllm_torchtpu/tools/xplane_pb2.py",
+    "src/vllm_torchtpu/runner/share_order.py",
+]
 
 [tool.ruff.lint]
 # E pycodestyle, F pyflakes, I import sorting, UP outdated syntax, B likely
@@ -267,7 +272,12 @@ project-includes = ["src"]
 # retyping them would rewrite upstream code that moving to Model Runner V2
 # retires. Code that imports them is still checked. pyrefly keeps its default
 # excludes on top of this list.
-project-excludes = ["src/vllm_torchtpu/runner/vllm_v1/**"]
+# runner/share_order.py is the megakernel builder's rule file, kept byte for
+# byte (see [tool.ruff]); its callers are checked.
+project-excludes = [
+    "src/vllm_torchtpu/runner/vllm_v1/**",
+    "src/vllm_torchtpu/runner/share_order.py",
+]
 
 # Errors listed in the baseline file do not fail the check; any error not
 # listed does. To retire an entry, fix the code and delete the entry, or

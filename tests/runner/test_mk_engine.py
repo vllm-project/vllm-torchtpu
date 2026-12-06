@@ -2453,7 +2453,7 @@ def test_the_bind_refuses_a_share_rule_this_wrapper_does_not_lay(
     from vllm_torchtpu.runner import mk_export
     from vllm_torchtpu.runner import mk_program as MP
 
-    assert MP.SHARE_RULES == ("scan_tiles",)
+    assert MP.SHARE_RULES == ("scan_tiles", "group_extent")
     split = {
         "reqs": 16,
         "T": 4,
@@ -2493,7 +2493,7 @@ def test_the_bind_refuses_a_share_rule_this_wrapper_does_not_lay(
             sv.share_rule = lambda: rule
         return op._lowered_step(sv, None, [], [])
 
-    lays = "lays \\['scan_tiles'\\]"
+    lays = "lays \\['scan_tiles', 'group_extent'\\]"
     assert bind({"rule": "scan_tiles", "kg": 2048}) == "the step"
     assert keyed[-1]["share_rule"] == {"rule": "scan_tiles", "kg": 2048}
     assert loads == ["c3"]
@@ -2859,39 +2859,32 @@ def _builder_share_order():
     return mod
 
 
-@pytest.mark.skipif(
-    not SR_ROOT
-    or not os.path.isfile(
-        os.path.join(SR_ROOT, "bottomup", "compose", "share_order.py")
-    ),
-    reason="no serving-roofline tree with share_order (MK_SERVING_ROOFLINE)",
-)
-def test_share_order_equals_the_builders():
-    """The adapter's copy of the rule gives the builder's scan tiles and
-    order on the mix, its partial steps, equal contexts and random steps."""
-    import random
+# sha256 of serving-roofline bottomup/compose/share_order.py at the P1 line
+# (v2-cmp-dcp4share d9c7c1a3e, rowcore line e772f5290), which
+# runner/share_order.py keeps byte for byte.
+SHARE_ORDER_SHA256 = "6607a6efb064ecd144487fbb19b2fc60fa141d2cb50921f5da1b0508ceb6e61c"
 
-    SO = _builder_share_order()
-    cases = [(_tiles([c + 4 for c in MIX[:n]]), 4) for n in range(1, 17)]
-    cases += [(_tiles([83972] * n), 4) for n in (9, 16)]
-    rng = random.Random(3)
-    for _ in range(500):
-        ireq = rng.choice([1, 2, 4, 8])
-        n = rng.randint(0, 4 * ireq)
-        cases.append(([rng.choice([1, 2, 3, 6, 7, 49]) for _ in range(n)], ireq))
-    for tiles, ireq in cases:
-        assert MT.share_order(tiles, ireq) == SO.share_order(tiles, ireq)
-        assert MT.share_caps(len(tiles), ireq) == SO.share_caps(len(tiles), ireq)
-    for s in (0, 1, 4, 5, 16384, 16385, 798717):
-        assert MT.scan_tiles(s, 4096, 4, 4) == SO.scan_tiles(s, 4096, 4, 4)
-    for _ in range(2000):
-        s = rng.randint(0, 1 << 21)
-        geo = rng.choice([(4096, 4, 4), (4096, 2, 4), (1024, 8, 1), (256, 1, 4)])
-        assert MT.scan_tiles(s, *geo) == SO.scan_tiles(s, *geo)
-    # The rule this copy implements is the one the builder records.
+
+def test_share_order_is_the_builders_file_byte_for_byte():
+    """The adapter deals by the builder's own rule file: runner/share_order.py
+    hashes to the builder's file, mk_tables takes its rules from it, and with
+    a serving-roofline tree (MK_SERVING_ROOFLINE) the two files are equal
+    byte for byte. CutOp.bind compares the program root's file again under
+    "group_extent" (MP.check_share_order_file)."""
+    import hashlib
+
     from vllm_torchtpu.runner import mk_program as MP
+    from vllm_torchtpu.runner import share_order as SO
 
-    assert SO.RULE in MP.SHARE_RULES
+    with open(SO.__file__, "rb") as f:
+        mine = f.read()
+    assert hashlib.sha256(mine).hexdigest() == SHARE_ORDER_SHA256
+    assert MT.share_order is SO.share_order and MT.scan_tiles is SO.scan_tiles
+    assert MT.share_caps is SO.share_caps and MP.SHARE_RULES == SO.RULES
+    path = os.path.join(SR_ROOT or "", "bottomup", "compose", "share_order.py")
+    if SR_ROOT and os.path.isfile(path):
+        with open(path, "rb") as f:
+            assert f.read() == mine
 
 
 def _mixed_step(cap, seed=5):
@@ -3383,6 +3376,718 @@ def test_share_scan_from_the_fill_spec():
         MT.share_scan(spec((4, True, True), (4, True, False)))
 
 
+# ------------------------------------------- the group_extent share deal (P1)
+
+# The 8-live capture's cached tokens (d127pd8) and the 16-live capture's
+# (duocap16k/64tok-c0-s0), batch order: cmp-dcp4share data/share-table.md.
+P1_C8 = [763708, 144499, 140633, 138508, 123989, 105107, 89284, 78783]
+P1_C16 = [763708, 364147, 284129, 275734, 257286, 160011, 144499, 140633,
+          138508, 131015, 123989, 105107, 89284, 78783, 74608, 36763]  # fmt: skip
+P1_BOUNDS_8 = [0, 1, 3, 5, 8]
+
+
+def _p1_scan(shares=4):
+    return MT.ShareScan(4, 2048, True, 4, 4, 4, "group_extent", shares)
+
+
+def _p1_spec(rank, rule="group_extent", form="prefix_2"):
+    """The b64 front spec (TP16 DCP4, kinds t0 and t2 split over 4 shares of
+    4 requests) under `rule`: "group_extent" names the rule and lays S1b's
+    run-time shares for kind t0 (its live requests operand's words 8 .. 12)."""
+    spec = _front_spec(rank, form)
+    if rule != "scan_tiles":
+        spec["share_rule"] = rule
+    s1b = {"pt": "mla_t0_s1bpt", "own": "mla_t0_s1bown", "nreq": "mla_t0_s1bnreq",
+           "req_cap": 16, "pt_cap": 64, "T": 4, "own_words": 128,
+           "lim_off": 64}  # fmt: skip
+    if rule != "scan_tiles":
+        s1b.update(shares=4, bound0=8)
+    spec["s1b"] = {"t0": s1b}
+    return spec
+
+
+def _p1_readers(form="prefix_2"):
+    """Every step-table word the deal's bounds reach for kinds t0 and t2
+    (serving-roofline decode_mla.share_readers on the front spec: the a2a
+    form has no merge reader; S1b's bounds on kind t0)."""
+    out = {}
+    for c in FRONT_DSA:
+        rs = [{"table": f"dsai_{c}_scal", "word": 2, "reads": "requests"},
+              {"table": f"dsai_{c}_scal", "word": 6, "reads": "first row"},
+              {"table": f"dsai_{c}_scal", "word": 4, "reads": "rows"},
+              {"table": f"dsar_{c}_scal", "word": 4, "reads": "rows"}]  # fmt: skip
+        if form == "prefix_2":
+            rs.append({"table": f"dsa2_{c}_scal", "word": 4, "reads": "rows"})
+        if c == "t0":
+            rs += [{"table": "mla_t0_s1bnreq", "word": 8 + k, "reads": f"bound {k}"}
+                   for k in range(5)]  # fmt: skip
+        out[c] = rs
+    return out
+
+
+def _share_words_ref(readers, bounds, pos, T):
+    """serving-roofline decode_mla.share_words (d9c7c1a3e), the expected rule
+    of the share words gate."""
+    q0, n = int(bounds[pos]), int(bounds[pos + 1] - bounds[pos])
+    want = {"requests": n, "first row": q0 * T, "rows": n * T, "share": int(pos)}
+    out = {}
+    for r in readers:
+        rd = r["reads"]
+        out[(r["table"], int(r["word"]))] = (
+            int(bounds[int(rd.split()[1])]) if rd.startswith("bound ") else want[rd]
+        )
+    return out
+
+
+def _p1_fill(cap, rank, bounds, live, rule="group_extent"):
+    """The fill of rank `rank` on the captured step's first `live` requests
+    under `rule`, the deal's `bounds` in tables["share_bounds"]."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    spec = _p1_spec(rank, rule)
+    lens = _front_lens("prefix_2")
+    seq, qsl = _partial(cap, live)
+    tb = tables(cap, rank % 4, rows=64, seq=seq[:48], qsl=qsl[:49])
+    if bounds is not None:
+        tb["share_bounds"] = torch.tensor(bounds, dtype=torch.int32)
+    cs = torch.zeros((131072, 64), dtype=torch.bfloat16)
+    rank_op = MP.rank_operand(spec, rank * 4, torch.device("cpu"))
+    return spec, tb, MP.fill(spec, tb, lens, cs, 1, rank_op)
+
+
+def _words(out, readers):
+    return {
+        (r["table"], int(r["word"])): int(out[r["table"]].reshape(-1)[int(r["word"])])
+        for rs in readers.values()
+        for r in rs
+    }
+
+
+@pytest.mark.parametrize("bounds", [P1_BOUNDS_8, [0, 2, 2, 5, 8], [0, 4, 8, 8, 8]])
+def test_group_extent_fill_lays_each_share_from_the_bounds(cap, bounds):
+    """Under "group_extent" each rank's share takes slots bounds[p] ..
+    bounds[p + 1] - 1: its index requests (S_NREQ, the request table's rows
+    from that slot), its first row of the step's rows and its rows in the
+    index's, rows item's and second round's scalars, its trig rows; S1b's
+    live requests operand holds the bounds in words 8 .. 12 after the live
+    count. Every reader's word is what the builder's share_words gives; the
+    rows item's landing segment stays at p x irows."""
+    readers = _p1_readers()
+    for rank in range(16):
+        p = rank // 4
+        spec, tb, out = _p1_fill(cap, rank, bounds, 8)
+        assert _words(out, readers) == {
+            k: v
+            for c in FRONT_DSA
+            for k, v in _share_words_ref(readers[c], bounds, p, 4).items()
+        }
+        q0, nq = bounds[p], bounds[p + 1] - bounds[p]
+        for c in FRONT_DSA:
+            req = out[f"dsai_{c}_req"].reshape(-1)[: 4 * 16].reshape(4, 16)
+            ctx = tb["ctx"]
+            for j in range(4):
+                live = j < nq
+                assert int(req[j, FRONT_SLOTS["R_CTX"]]) == (
+                    int(ctx[q0 + j]) if live else 0
+                )
+                assert int(req[j, FRONT_SLOTS["R_ROW0"]]) == (4 * j if live else 0)
+                assert int(req[j, FRONT_SLOTS["R_CTAB"]]) == (
+                    (q0 + j) * 1024 if live else 0
+                )
+            assert int(out[f"dsar_{c}_scal"][6]) == p * 16
+        nreq = out["mla_t0_s1bnreq"].tolist()
+        assert nreq[0] == 8 and nreq[8:13] == bounds and nreq[13:] == [0] * 3
+
+
+def test_group_extent_fill_refuses_a_step_without_bounds(cap):
+    """A "group_extent" fill takes the step's bounds; S1b's run-time shares
+    take shares + 1 of them."""
+    with pytest.raises(ValueError, match="share bounds"):
+        _p1_fill(cap, 0, None, 8)
+    with pytest.raises(ValueError, match="take the step's 5 bounds"):
+        _p1_fill(cap, 0, [0, 4, 8], 8)
+
+
+def test_a_reader_left_on_p_ireq_differs_on_a_partial_deal(cap):
+    """The words control (Ruling 511.2 (a)): readers left on the live-prefix
+    shares (share p from p x ireq: the scan_tiles fill) read otherwise than
+    the deal's words on the partial deals [1, 2, 2, 3] and [2, 2, 2, 2] at 8
+    live, in non-empty shares' words; they read alike on the full 16-live
+    deal. On the live-prefix deal itself only an empty share's first row
+    differs (p x ireq x T against the live count's row), which no reader of
+    an empty share takes."""
+    readers = _p1_readers()
+    readers = {c: [r for r in rs if not r["reads"].startswith("bound")]
+               for c, rs in readers.items()}  # fmt: skip
+
+    def differ(bounds, live):
+        out = set()
+        for rank in range(0, 16, 4):
+            p = rank // 4
+            _s, _t, base = _p1_fill(cap, rank, None, live, "scan_tiles")
+            got = _words(base, readers)
+            for c in FRONT_DSA:
+                for k, v in _share_words_ref(readers[c], bounds, p, 4).items():
+                    if got[k] != v:
+                        out.add(
+                            (p, bounds[p + 1] > bounds[p], k[0].split("_")[0], k[1])
+                        )
+        return out
+
+    for bounds in (P1_BOUNDS_8, [0, 2, 4, 6, 8]):
+        assert any(nonempty for _p, nonempty, _t, _w in differ(bounds, 8)), bounds
+    assert differ([0, 4, 8, 12, 16], 16) == set()
+    assert differ([0, 4, 8, 8, 8], 8) == {(3, False, "dsai", 6)}
+
+
+def test_scan_tiles_fill_is_unchanged_by_the_rule_switch(cap):
+    """A key without "share_rule" (scan_tiles, and every DCP16 key, whose
+    index splits no requests) fills as before, whether or not the step
+    carries share bounds. A "group_extent" fill given the live-prefix bounds
+    lays every non-empty share's tables as the scan_tiles fill does, S1b's
+    bound words apart; an empty share takes no request and no row either
+    way."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    for rank in (0, 5, 10, 15):
+        _s, _t, base = _p1_fill(cap, rank, None, 11, "scan_tiles")
+        _s, _t, with_b = _p1_fill(cap, rank, [0, 4, 8, 11, 11], 11, "scan_tiles")
+        _s, _t, p1 = _p1_fill(cap, rank, [0, 4, 8, 11, 11], 11)
+        assert sorted(base) == sorted(with_b) == sorted(p1)
+        for k in base:
+            assert torch.equal(base[k], with_b[k]), k
+            if k != "mla_t0_s1bnreq" and rank // 4 < 3:
+                assert torch.equal(base[k], p1[k]), k
+        if rank // 4 == 3:
+            for c in FRONT_DSA:
+                for out in (base, p1):
+                    w = out[f"dsai_{c}_scal"].tolist()
+                    assert w[2] == 0 and w[4] == 0
+    # DCP16: no split, no rule, no bounds read.
+    spec = _front_spec(0, "prefix_2")
+    for d in spec["dsa"].values():
+        d["ireq"], d["share_pos"] = 16, 0
+    assert MT.share_scan(spec) is None and MP.adapter_rule(spec) is None
+
+
+def test_share_scan_reads_the_rule_and_share_ranks():
+    spec = _p1_spec(0)
+    assert MT.share_scan(spec) == _p1_scan()
+    del spec["s1b"]
+    assert MT.share_scan(spec) == _p1_scan()
+    spec["s1b"] = {"a": {"shares": 4}, "b": {"shares": 5}}
+    with pytest.raises(ValueError, match="run-time shares"):
+        MT.share_scan(spec)
+    spec = _p1_spec(0, "scan_tiles")
+    assert MT.share_scan(spec) == MT.ShareScan(4, 2048, True, 4, 4, 4)
+    spec["share_rule"] = "index_pages"
+    with pytest.raises(ValueError, match="one of"):
+        MT.share_scan(spec)
+    spec = _p1_spec(0)
+    for d in spec["dsa"].values():
+        d["ireq"] = 16
+    with pytest.raises(ValueError, match="no index kind splits"):
+        MT.share_scan(spec)
+
+
+def test_order_operand_carries_the_bounds_after_the_maps():
+    sc = _p1_scan()
+    order, bounds = sc.deal([c + 4 for c in P1_C8])
+    assert bounds == P1_BOUNDS_8 and sorted(order) == list(range(8))
+    op = MT.order_operand(order, 16, bounds)
+    assert op.tolist() == MT.order_operand(order, 16).tolist() + bounds
+    assert sc.prefix_bounds(8) == [0, 4, 8, 8, 8]
+    assert sc.prefix_bounds(16) == [0, 4, 8, 12, 16]
+    with pytest.raises(ValueError, match="not the shares"):
+        MT.order_operand(order, 16, [0, 4, 8, 12, 16])
+
+
+def _p1_engine(monkeypatch, seqs, ids=None):
+    """_order_engine's engine under a "group_extent" key, the scheduler's
+    requests `ids` (r0 .. by default) at batch indices 0 .. in that order."""
+    eng, runner, sched, seen = _order_engine(monkeypatch, seqs, own_scan=True)
+    eng.share_scan = {64: _p1_scan()}
+    eng.deal_time = mk_engine.DealTime()
+    _p1_batch(runner, sched, seqs, ids)
+    return eng, runner, sched, seen
+
+
+def _p1_batch(runner, sched, seqs, ids=None):
+    """Lays the input batch and the scheduler's requests: `ids` at batch
+    indices 0 .., sequence lengths `seqs`."""
+    ids = ids or [f"r{i}" for i in range(len(seqs))]
+    runner.input_batch.req_id_to_index = {r: i for i, r in enumerate(ids)}
+    runner.input_batch.num_computed_tokens_cpu = np.asarray(seqs) - 4
+    sched.num_scheduled_tokens = {r: 4 for r in reversed(ids)}
+    sched.scheduled_cached_reqs = types.SimpleNamespace(
+        req_ids=list(ids), num_computed_tokens=[s - 4 for s in seqs]
+    )
+    sched.scheduled_spec_decode_tokens = {r: [-1, -1, -1] for r in ids}
+    sched.total_num_scheduled_tokens = 4 * len(ids)
+
+
+def test_engine_deals_once_per_live_set(monkeypatch):
+    """Under "group_extent" begin_step deals the live requests by the rule
+    (ShareScan.deal over the scheduler's sequences) and keeps the deal while
+    the live requests stay: growing contexts reuse it and its operand, a
+    batch reordering of the same requests maps it to their new indices, a
+    join or a finish deals again. The call takes the order operand with the
+    bounds after the maps; the warm-up's call the live-prefix bounds of its
+    requests. The host time is counted a step."""
+    seqs = [c + 4 for c in P1_C8]
+    eng, runner, sched, seen = _p1_engine(monkeypatch, seqs)
+    eng.begin_step(runner, sched, 1)
+    order, bounds = _p1_scan().deal(seqs)
+    assert (eng._order, eng._bounds) == (order, bounds) and bounds == P1_BOUNDS_8
+    x = torch.zeros(64, dtype=torch.int32)
+    eng.try_forward(runner, x, x, None, None)
+    assert seen[-1].tolist() == MT.order_operand(order, 16, bounds).tolist()
+    assert eng.deal_time.steps == 1 and eng.deal_time.deals == 1
+    # Contexts grow: the same deal, the same operand.
+    _p1_batch(runner, sched, [s + 4 for s in seqs])
+    eng.begin_step(runner, sched, 1)
+    eng.try_forward(runner, x, x, None, None)
+    assert seen[-1] is seen[-2] and eng.deal_time.deals == 1
+    # The same requests at other batch indices: the deal's requests mapped.
+    ids = [f"r{i}" for i in range(8)]
+    perm = ids[::-1]
+    _p1_batch(runner, sched, seqs[::-1], perm)
+    eng.begin_step(runner, sched, 1)
+    assert eng.deal_time.deals == 1 and eng._bounds == bounds
+    assert [perm[i] for i in eng._order] == [ids[i] for i in order]
+    eng.try_forward(runner, x, x, None, None)
+    # A finish deals again; so does a join.
+    _p1_batch(runner, sched, seqs[:7], ids[:7])
+    eng.begin_step(runner, sched, 1)
+    assert (eng._order, eng._bounds) == _p1_scan().deal(seqs[:7])
+    eng.try_forward(runner, x, x, None, None)
+    _p1_batch(runner, sched, seqs[:7] + [900004], ids[:7] + ["r9"])
+    eng.begin_step(runner, sched, 1)
+    assert (eng._order, eng._bounds) == _p1_scan().deal(seqs[:7] + [900004])
+    eng.try_forward(runner, x, x, None, None)
+    assert eng.deal_time.deals == 3 and eng.deal_time.steps == 5
+    rec = eng._deal_status()
+    assert rec["rule"] == {"64": ["group_extent", 4]}
+    assert rec["host"]["steps"] == 5 and rec["host"]["deals"] == 3
+    # The warm-up's forced call: batch order, 16 requests in the live-prefix
+    # shares; not counted.
+    eng._force = 64
+    md = types.SimpleNamespace(
+        query_start_loc=torch.zeros(9), seq_lens=torch.zeros(48),
+        block_tables=torch.zeros(8 * 1024),
+    )  # fmt: skip
+    assert eng._warm_bounds(64, md) == [0, 4, 8, 12, 16]
+    eng._force = None
+    assert eng.deal_time.steps == 5
+    # The scheduled requests not the batch's first ones: batch order in the
+    # live-prefix shares.
+    _p1_batch(runner, sched, seqs[:7], ids[:7])
+    runner.input_batch.req_id_to_index = {r: i + 1 for i, r in enumerate(ids[:7])}
+    runner.input_batch.num_computed_tokens_cpu = np.asarray(seqs) - 4
+    eng.begin_step(runner, sched, 1)
+    assert eng._order == list(range(7)) and eng._bounds == [0, 4, 7, 7, 7]
+    assert eng.order_counts["unordered"] == 1
+
+
+def test_engine_refuses_a_group_extent_key_without_the_order_operand():
+    """The deal's bounds ride the order operand: a "group_extent" call
+    without them is refused."""
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.share_scan = {64: _p1_scan()}
+    eng._operand_memo, eng._force = None, None
+    eng.counted, eng.steps = {}, {64: lambda *a: a}
+    eng._quar = lambda b: False
+    x = torch.zeros(64, dtype=torch.int32)
+    with pytest.raises(ValueError, match="takes the deal's share bounds"):
+        eng._run(64, x, x, list(range(8)), None)
+
+
+def test_deal_host_time_is_printed_in_the_host_phases(monkeypatch):
+    """The share order's host time a step goes into the leg's HOSTPHASES line
+    as the nested phase mk_share_deal, outside the phases' total."""
+    from vllm_torchtpu.runner import host_phases as HP
+
+    lines = []
+    monkeypatch.setattr(HP, "_EVERY", 2)
+    monkeypatch.setattr(HP, "_samples", {})
+    monkeypatch.setattr(HP, "_nested", {})
+    monkeypatch.setattr(HP, "_last", None)
+    monkeypatch.setattr(HP, "_steps", 0)
+    monkeypatch.setattr(
+        HP, "logger", types.SimpleNamespace(info=lambda f, *a: lines.append(f % a))
+    )
+    seqs = [c + 4 for c in P1_C8]
+    eng, runner, sched, seen = _p1_engine(monkeypatch, seqs)
+    x = torch.zeros(64, dtype=torch.int32)
+    for _ in range(2):
+        HP.begin_step()
+        eng.begin_step(runner, sched, 1)
+        HP.mark("reorder_count")
+        eng.try_forward(runner, x, x, None, None)
+        HP.mark("forward_dispatch")
+    HP.begin_step()
+    (line,) = lines
+    assert " within: mk_share_deal=" in line
+    head = line.split(" within: ")[0]
+    assert "mk_share_deal" not in head
+
+
+def _p1_guard(order_words=(1,)):
+    """A guard reader of kind t0 split over 4 shares of 4 requests (rank r in
+    share r // 4) with rank 9's guard row raised at its share's request j."""
+    words = {w: i for i, w in enumerate(MT.GUARD_WORDS)}
+    shares = {"dsai_t0_guard": (4, [r // 4 for r in range(16)])}
+    g = MT.GuardFlags(["dsai_t0_guard"], {"dsai_t0_guard": [3]}, words, 4, 16, shares)
+    rows = np.zeros((16, 8), np.int32)
+    rows[9, :7] = [1, order_words[0], 4 * order_words[0], 0, 900, 512, 899996]
+    return g, rows
+
+
+def test_a_split_guard_names_its_slot_from_the_share_bounds():
+    """A split index's guard records its share's request j: under the deal
+    its slot is bounds[p] + j, under the live-prefix shares p x ireq + j, and
+    the batch request is the order's at that slot. A guard of an unsplit
+    index names the slot it records."""
+    g, rows = _p1_guard()
+    order = _p1_scan().deal([c + 4 for c in P1_C8])[0]
+    (h,) = g.hits(rows, order=order, bounds=P1_BOUNDS_8)
+    assert (h["slot"], h["share"], h["share_req"]) == (4, 2, 1)
+    assert h["request"] == order[4]
+    (h,) = g.hits(rows)
+    assert (h["slot"], h["request"]) == (9, 9)
+    (line,) = g.faults(rows, order=order, bounds=P1_BOUNDS_8)
+    assert f"request {order[4]} (slot 4) (share 2 request 1)" in line
+    plain = MT.GuardFlags(["dsai_t0_guard"], {}, dict(g.words), 4, 16)
+    assert [h["slot"] for h in plain.hits(rows)] == [1]
+
+
+def test_the_quarantine_names_the_batch_request_under_the_deal():
+    """The deal keeps the live prefix: a quarantine bit's step row // 4 is
+    its slot, named by the batch request the deal's order puts there
+    (QuarFlags.named, as under scan_tiles). Rank 4's bit 1 at 64 rows is row
+    17, slot 4."""
+    order = _p1_scan().deal([c + 4 for c in P1_C8])[0]
+    st = MT.StepFlags(None, None, 8, quar=MT.QuarFlags(["row_quar_flag"], 64, 16))
+    g = np.zeros((16, 8), np.int32)
+    g[4, MT.QUAR_MASK], g[4, MT.QUAR_LAYER], g[4, MT.QUAR_POINT] = 0b10, 5, 1
+    ids = {i: f"req-{i}" for i in range(8)}
+    with pytest.raises(MT.RowQuarantined) as e:
+        st.check(g, "b64 step", order=order, live_rows=32, req_ids=ids,
+                 bounds=P1_BOUNDS_8)  # fmt: skip
+    assert f"request {order[4]} (req-{order[4]}), slot 4: rows [17]" in str(e.value)
+
+
+def _p1_bind(tmp_path, monkeypatch, rule, side_rule, spec, root_file=None):
+    """CutOp._lowered_step of a b64 step with the builder's share record
+    `rule`, a stored sidecar recording `side_rule`, and the fill spec `spec`;
+    the program root's share_order.py is `root_file` (this wrapper's where
+    None). Returns the op and its log lines."""
+    from vllm_torchtpu.runner import mk_export
+    from vllm_torchtpu.runner import mk_program as MP
+    from vllm_torchtpu.runner import share_order as SO
+
+    lines = []
+    monkeypatch.setattr(
+        MP, "logger", types.SimpleNamespace(info=lambda f, *a: lines.append(f % a))
+    )
+    monkeypatch.setattr(
+        MP, "builder_share_order_file", lambda: root_file or SO.__file__
+    )
+    monkeypatch.setenv("TPU_MK_CUT_EXPORT", str(tmp_path / "export"))
+    monkeypatch.delenv("TPU_MK_CUT_EXPECT_KEY", raising=False)
+    monkeypatch.setattr(mk_export, "key", lambda inputs: "c3")
+    monkeypatch.setattr(
+        mk_export,
+        "load",
+        lambda f, n: (
+            "the step",
+            {"side_effects": "checked", "inputs": {"share_rule": side_rule}},
+        ),
+    )
+
+    def lower(*a, **k):
+        raise AssertionError("lowered")
+
+    monkeypatch.setattr(mk_export, "export_step", lower)
+    op = MP.CutOp.__new__(MP.CutOp)
+    op.root, op.cfg, op.rows, op.info, op.rank = str(tmp_path), {}, 64, {}, 0
+    op.spec = spec
+    sv = types.SimpleNamespace(
+        db=types.SimpleNamespace(program=types.SimpleNamespace(side_effects=False)),
+        order=[],
+        outs=[],
+        share_rule=lambda: rule,
+    )
+    return op, op._lowered_step(sv, None, [], []), lines
+
+
+P1_RECORD = {"rule": "group_extent", "kg": 2048, "group": 2, "readers": _p1_readers()}
+P0_RECORD = {"rule": "scan_tiles", "kg": 2048}
+
+
+def test_the_p1_bind_takes_a_group_extent_key_and_logs_the_rule(
+    tmp_path, monkeypatch, built_for_xla
+):
+    """A bucket whose fill lays "group_extent" binds a key that records it,
+    builder and sidecar alike, logging SHARE_RULE read / expected and the
+    rule file's SHARE_ORDER sha256 read / expected."""
+    op, got, lines = _p1_bind(tmp_path, monkeypatch, P1_RECORD, P1_RECORD, _p1_spec(0))
+    assert got == "the step"
+    assert any("SHARE_RULE read group_extent expected group_extent" in x for x in lines)
+    assert any(
+        f"SHARE_ORDER sha256 read {SHARE_ORDER_SHA256} expected {SHARE_ORDER_SHA256}"
+        in x
+        for x in lines
+    )
+    assert op.info["share_rule_bind"] == {
+        "read": "group_extent",
+        "expected": "group_extent",
+        "from": "sidecar",
+    }
+
+
+@pytest.mark.parametrize(
+    "rule, side, spec_rule, why",
+    [
+        # The P1 adapter (the bucket's fill lays group_extent) and a scan_tiles
+        # key: refused by the builder's record, or by the sidecar's.
+        (P0_RECORD, P0_RECORD, "group_extent",
+         "records share rule 'scan_tiles', the fill spec lays 'group_extent'"),
+        (P1_RECORD, P0_RECORD, "group_extent",
+         "SHARE_RULE read scan_tiles expected group_extent"),
+        # A scan_tiles fill and a group_extent key, either way.
+        (P1_RECORD, P1_RECORD, "scan_tiles",
+         "records share rule 'group_extent', the fill spec lays 'scan_tiles'"),
+        (P0_RECORD, P1_RECORD, "scan_tiles",
+         "SHARE_RULE read group_extent expected scan_tiles"),
+        # A group_extent record without its work model's group or its readers.
+        ({**P1_RECORD, "group": 3}, P1_RECORD, "group_extent", "pairs 3 requests"),
+        ({k: v for k, v in P1_RECORD.items() if k != "readers"}, P1_RECORD,
+         "group_extent", "records no readers"),
+    ],
+)  # fmt: skip
+def test_the_bind_refuses_a_key_of_another_share_rule(
+    tmp_path, monkeypatch, built_for_xla, rule, side, spec_rule, why
+):
+    """Ruling 506.4, both ways: the bind refuses a key whose deal (the
+    builder's record or the stored sidecar) is not the one the bucket's fill
+    lays, before anything is lowered."""
+    with pytest.raises(ValueError, match=why):
+        _p1_bind(tmp_path, monkeypatch, rule, side, _p1_spec(0, spec_rule))
+
+
+def test_the_old_adapter_refuses_a_group_extent_key(
+    tmp_path, monkeypatch, built_for_xla
+):
+    """The adapter before the P1 fill (SHARE_RULES ("scan_tiles",), as at
+    glm-mk-main e96e1199b3) refuses a group_extent key by name; so does this
+    one given a rule it does not lay."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "SHARE_RULES", ("scan_tiles",))
+    with pytest.raises(
+        ValueError, match=r"by 'group_extent'; this wrapper lays \['scan_tiles'\]"
+    ):
+        _p1_bind(tmp_path, monkeypatch, P1_RECORD, P1_RECORD, _p1_spec(0))
+    monkeypatch.setattr(MP, "SHARE_RULES", ("scan_tiles", "group_extent"))
+    with pytest.raises(ValueError, match="by 'index_pages'"):
+        _p1_bind(
+            tmp_path,
+            monkeypatch,
+            {**P1_RECORD, "rule": "index_pages"},
+            P1_RECORD,
+            _p1_spec(0),
+        )
+
+
+def test_the_bind_refuses_a_root_dealing_by_another_rule_file(
+    tmp_path, monkeypatch, built_for_xla
+):
+    """Under "group_extent" the program root's share_order.py must be this
+    wrapper's byte for byte; a root whose file differs is refused, its sha256
+    read / expected in the message. A scan_tiles key reads no file."""
+    other = tmp_path / "share_order.py"
+    other.write_text("RULE = 'scan_tiles'\n")
+    with pytest.raises(ValueError, match="another share_order.py"):
+        _p1_bind(tmp_path, monkeypatch, P1_RECORD, P1_RECORD, _p1_spec(0), str(other))
+    op, got, lines = _p1_bind(
+        tmp_path, monkeypatch, P0_RECORD, P0_RECORD, _p1_spec(0, "scan_tiles"),
+        str(other),
+    )  # fmt: skip
+    assert got == "the step" and not any("SHARE_ORDER" in x for x in lines)
+    assert any("SHARE_RULE read scan_tiles expected scan_tiles" in x for x in lines)
+
+
+def test_share_positions_are_the_deals_shares():
+    """Each split kind's share on every rank, from the fill specs; under
+    "group_extent" the ranks hold exactly the deal's shares."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r))
+    got = MP.share_positions(sv, _p1_spec(0))
+    assert got == {c: [r // 4 for r in range(16)] for c in FRONT_DSA}
+    sv = types.SimpleNamespace(fill_spec=lambda r: _p1_spec(r % 8))
+    with pytest.raises(ValueError, match="not the deal's 4 shares"):
+        MP.share_positions(sv, _p1_spec(0))
+    spec = _front_spec(0, "prefix_2")
+    for d in spec["dsa"].values():
+        d["ireq"] = 16
+    assert MP.share_positions(sv, spec) == {}
+
+
+def _p1_words_op(rank, pack=True):
+    """A cut op of rank `rank` under the front spec with the share readers
+    placed: the index, rows item and second round scalars in the step pack
+    (or as tables of their own) and S1b's live requests operand."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    op = object.__new__(MP.CutOp)
+    op.spec, op.rank, op.info = _p1_spec(rank), rank, {}
+    op.share_positions = {c: [r // 4 for r in range(16)] for c in FRONT_DSA}
+    lens = _front_lens("prefix_2")
+    scal = [
+        f"{p}_{c}_scal" for c in FRONT_DSA for p in ("dsai", "dsam", "dsar", "dsa2")
+    ]
+    if pack:
+        op.step_pack = {"members": [(n, lens[n]) for n in scal]}
+        names = [MP.STEP_PACK, "mla_t0_s1bnreq"]
+        shapes = [(8 * len(scal),), (16,)]
+    else:
+        op.step_pack = None
+        names = scal + ["mla_t0_s1bnreq"]
+        shapes = [(8,)] * len(scal) + [(16,)]
+    op.roles = [(n, "table", None, shp, torch.int32) for n, shp in zip(names, shapes)]
+    op.args = [None] * len(op.roles)
+    op.table_lens = lens
+    return op, scal
+
+
+def _p1_xs(op, scal, out):
+    """The call's operands from the fill's tables `out`, as the op takes them."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    by = {}
+    if op.step_pack is not None:
+        by[MP.STEP_PACK] = torch.cat([out[n].reshape(-1) for n in scal])
+    else:
+        by.update({n: out[n] for n in scal})
+    by["mla_t0_s1bnreq"] = out["mla_t0_s1bnreq"]
+    return [by[r[0]] for r in op.roles]
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_share_words_gate_reads_the_words_the_op_takes(cap, monkeypatch, pack):
+    """The words gate (Ruling 511.2 (a)): the bind places every reader in
+    the call's operands (the step pack or its own table); the armed call
+    reads each word as the op takes it; the gate prints read / expected
+    against the builder's share_words for the rank's share and passes on the
+    deal's fill. Words of the live-prefix fill on a partial deal (a reader
+    left on p x ireq) differ and refuse it; a call that read nothing is
+    refused; a reader the call does not take refuses the bind."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "builder_share_words", lambda: _share_words_ref)
+    for rank in (0, 6, 15):
+        op, scal = _p1_words_op(rank, pack)
+        op._share_words_bind(P1_RECORD)
+        assert op.info["share_readers"] == {"t0": 10, "t2": 5}
+        _s, _t, out = _p1_fill(cap, rank, P1_BOUNDS_8, 8)
+        op.arm_share_words()
+        op._share_words_read(_p1_xs(op, scal, out))
+        ok, lines = op.share_words_gate(P1_BOUNDS_8)
+        assert ok, lines
+        gate = [x for x in lines if x.startswith("SHARE_WORDS_GATE")]
+        assert len(gate) == 2 and all("PASS readers=" in x for x in gate)
+        assert f"bounds={P1_BOUNDS_8}" in gate[0]
+        p = rank // 4
+        assert (
+            f"SHARE_WORDS t0 rank {rank} share {p} dsai_t0_scal[6] read "
+            f"{4 * P1_BOUNDS_8[p]} expected {4 * P1_BOUNDS_8[p]} ok" in lines
+        )
+    # A reader left on p x ireq: rank 6 (share 1) of the live-prefix fill.
+    op, scal = _p1_words_op(6, pack)
+    op._share_words_bind(P1_RECORD)
+    _s, _t, base = _p1_fill(cap, 6, None, 8, "scan_tiles")
+    base["mla_t0_s1bnreq"] = out["mla_t0_s1bnreq"]
+    op.arm_share_words()
+    op._share_words_read(_p1_xs(op, scal, base))
+    ok, lines = op.share_words_gate(P1_BOUNDS_8)
+    assert not ok and any(x.endswith("DIFFER") for x in lines)
+    assert any("REFUSED" in x for x in lines)
+    # Armed, but the call read nothing.
+    op.arm_share_words()
+    ok, lines = op.share_words_gate(P1_BOUNDS_8)
+    assert not ok and "read no share words" in lines[0]
+    # A reader no operand holds.
+    bad = {**P1_RECORD, "readers": {"t0": [{"table": "dsar_t0_pext", "word": 0,
+                                            "reads": "share"}]}}  # fmt: skip
+    with pytest.raises(ValueError, match=r"share readers \['dsar_t0_pext\[0\]'\]"):
+        op._share_words_bind(bad)
+    # A scan_tiles key places no readers and arms nothing.
+    op._share_words_bind(P0_RECORD)
+    op.arm_share_words()
+    assert op.share_readers is None and op.words_tap is None
+
+
+class _WordsOp:
+    """The engine's view of a cut op's share words: what each armed call's
+    gate returns."""
+
+    def __init__(self, ok=True):
+        self.ok, self.armed, self.gated = ok, 0, []
+
+    def arm_share_words(self):
+        self.armed += 1
+
+    def share_words_gate(self, bounds):
+        self.gated.append(list(bounds))
+        verdict = "PASS" if self.ok else "REFUSED"
+        return self.ok, [
+            f"SHARE_WORDS_GATE t0 rank 0 share 0 {verdict} bounds={list(bounds)}"
+        ]
+
+
+def test_engine_reads_the_share_words_at_its_first_and_first_partial_step(
+    monkeypatch,
+):
+    """The engine arms the words read at a "group_extent" bucket's first
+    admitted step and, where that step's deal is the live prefix's, again at
+    the first step whose deal is not; a gate that refuses on any rank stops
+    the engine on every rank."""
+    seqs16 = [c + 4 for c in P1_C16]
+    eng, runner, sched, seen = _p1_engine(monkeypatch, seqs16)
+    op = _WordsOp()
+    eng.ops = {64: op}
+    eng.words_due = {64: "first"}
+    monkeypatch.setattr(mk_engine, "_all_ranks", lambda ok: ok)
+    import vllm_torchtpu.utils as U
+
+    monkeypatch.setattr(U, "synchronize_tensors", lambda *_: None)
+    x = torch.zeros(64, dtype=torch.int32)
+    eng.begin_step(runner, sched, 1)
+    assert eng._bounds == [0, 4, 8, 12, 16]
+    eng.try_forward(runner, x, x, None, None)
+    assert op.gated == [[0, 4, 8, 12, 16]] and eng.words_due == {64: "partial"}
+    # The same full deal again: not read.
+    eng.begin_step(runner, sched, 1)
+    eng.try_forward(runner, x, x, None, None)
+    assert op.armed == 1
+    # 8 live: a partial deal, read once.
+    _p1_batch(runner, sched, [c + 4 for c in P1_C8], [f"q{i}" for i in range(8)])
+    eng.begin_step(runner, sched, 1)
+    eng.try_forward(runner, x, x, None, None)
+    assert op.gated[-1] == P1_BOUNDS_8 and eng.words_due == {}
+    assert eng.share_words["b64_partial"]["gate"] == "PASS"
+    eng.begin_step(runner, sched, 1)
+    eng.try_forward(runner, x, x, None, None)
+    assert op.armed == 2
+    # A refusing gate stops the engine.
+    eng.words_due, eng.ops = {64: "first"}, {64: _WordsOp(ok=False)}
+    eng.begin_step(runner, sched, 1)
+    with pytest.raises(ValueError, match="share words gate refused the first step"):
+        eng.try_forward(runner, x, x, None, None)
+
+
 def _identity_op(mesh_ids, fps, export_key="64:5e33a3b802be79c378302907"):
     cal = types.SimpleNamespace(
         mesh=types.SimpleNamespace(
@@ -3539,6 +4244,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
         geometry=MT.TableGeometry(5120, 256, 4, 1, 1, 128),
         _ordered=lambda rows: rows == 64,
         _quar=lambda rows: False,
+        share_scan={64: MT.ShareScan(4, 4096, True, 4, 4, 4)},
     )
     eng._front_settings = functools.partial(mk_engine.MkEngine._front_settings, eng)
     runner = types.SimpleNamespace(
