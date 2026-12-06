@@ -711,14 +711,18 @@ def _front_op(spec, lens, names):
     return op
 
 
-def _front_run(cap, rank, form, trace, seqs=None, width=None, **geo):
+def _front_run(
+    cap, rank, form, trace, seqs=None, width=None, order=None, spec_fn=None, **geo
+):
     """The step's front graph (mk_engine.run_step through the cut op's
     operands) on the captured step's first 9 requests: traced (`trace`) to
     its code and constants after dead code goes, as dynamo hands the graph to
     the backend, or run, to the operands by name. `seqs` and `width` lay the
     attention metadata for that many request slots (the engine's
     --max-num-seqs) and block table entries a request instead of the
-    captured step's 48 and 1024; `geo` replaces fields of the table
+    captured step's 48 and 1024; `order` is the step's order operand
+    (mk_tables.order_operand), `spec_fn` the fill spec by rank and form
+    (_front_spec where None); `geo` replaces fields of the table
     geometry."""
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -726,7 +730,7 @@ def _front_run(cap, rank, form, trace, seqs=None, width=None, **geo):
 
     t = torch.from_numpy
     cpu = torch.device("cpu")
-    spec, lens = _front_spec(rank, form), _front_lens(form)
+    spec, lens = (spec_fn or _front_spec)(rank, form), _front_lens(form)
     g = dataclasses.replace(geometry(cap, rank % 4), **geo)
     seq, qsl = _partial(cap, 9)
     bt = cap["block_tables"].reshape(len(seq), -1)
@@ -735,28 +739,34 @@ def _front_run(cap, rank, form, trace, seqs=None, width=None, **geo):
     args = [t(seq), t(qsl), t(bt)]
     cs = torch.randn((131072, 64), generator=torch.Generator().manual_seed(3))
     tb = MT.fill_tables(*args, 64, g)
+    if order is not None and len(order) > 32:
+        tb["share_bounds"] = t(np.asarray(order[32:], np.int32))
     names = sorted(MP.fill(spec, tb, lens, cs))
     op = _front_op(spec, lens, names)
     # (the engine's columns of the rank, which no op reads)
     cols = (rank * FRONT_H // 16, (rank + 1) * FRONT_H // 16)
 
-    def front(seq, qsl, bt, ids, pos, check_acc, member, rank_words, cos_sin):
+    def front(seq, qsl, bt, ids, pos, check_acc, member, rank_words, cos_sin, *od):
         op.rank_words, op.cos_sin = rank_words, cos_sin
         step = types.SimpleNamespace(rows=64, geometry=g, backbone=_FrontBackbone(),
                                      op=op, cols=cols, check_acc=check_acc,
                                      member=member, entry_test=False)  # fmt: skip
         md = types.SimpleNamespace(seq_lens=seq, query_start_loc=qsl, block_tables=bt)
-        out = mk_engine.run_step(step, md, ids, pos, [])
+        out = mk_engine.run_step(step, md, ids, pos, [], *od)
         return [out, check_acc] + op.seen
 
-    ins = args + [
-        torch.arange(64, dtype=torch.int32) * 7 + 3,
-        t(cap["positions"][:64].copy()),
-        torch.zeros(8, dtype=torch.int32),
-        MT.member_operand(g, cpu),
-        MP.rank_operand(spec, rank * 4, cpu),
-        cs,
-    ]
+    ins = (
+        args
+        + [
+            torch.arange(64, dtype=torch.int32) * 7 + 3,
+            t(cap["positions"][:64].copy()),
+            torch.zeros(8, dtype=torch.int32),
+            MT.member_operand(g, cpu),
+            MP.rank_operand(spec, rank * 4, cpu),
+            cs,
+        ]
+        + ([] if order is None else [t(np.asarray(order, np.int32))])
+    )
     if not trace:
         got = front(*ins)
         return dict(zip(["out", "check"] + [r[0] for r in op.roles], got))
@@ -3497,6 +3507,45 @@ def test_group_extent_fill_lays_each_share_from_the_bounds(cap, bounds):
             assert int(out[f"dsar_{c}_scal"][6]) == p * 16
         nreq = out["mla_t0_s1bnreq"].tolist()
         assert nreq[0] == 8 and nreq[8:13] == bounds and nreq[13:] == [0] * 3
+
+
+@pytest.mark.parametrize("form", ["mg", "prefix_2", "k5"])
+def test_group_extent_front_graph_is_one_graph_across_ranks(cap, form, monkeypatch):
+    """Under "group_extent" the step's front graph, with the order operand
+    and its bounds, traces to one graph, constants included, on ranks of
+    every DCP member and share: the bounds reach the fill as an operand and
+    each rank's share is read from its rank operand. Run, each rank's index
+    scalars are its share's under the deal of the captured step's first 9
+    requests."""
+    import vllm.distributed
+
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "check_bases", lambda names, xs: None)
+    monkeypatch.setattr(
+        vllm.distributed,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: torch.cat([x] * 16, dim),
+    )
+    seq, _qsl = _partial(cap, 9)
+    sc = _p1_scan()
+    order, bounds = sc.deal([int(x) for x in seq[:9]])
+    op = MT.order_operand(order, 16, bounds).tolist()
+
+    def spec_fn(rank, form):
+        spec = _p1_spec(rank, form=form)
+        del spec["s1b"]
+        return spec
+
+    ref = _front_run(cap, 0, form, True, order=op, spec_fn=spec_fn)
+    for rank in (5, 10, 15):
+        assert _front_run(cap, rank, form, True, order=op, spec_fn=spec_fn) == ref
+    for rank in (0, 5, 10, 15):
+        got = _front_run(cap, rank, form, False, order=op, spec_fn=spec_fn)
+        p = rank // 4
+        w = got["dsai_t0_scal"].tolist()
+        n = bounds[p + 1] - bounds[p]
+        assert (w[2], w[4], w[6]) == (n, 4 * n, 4 * bounds[p]), (rank, bounds)
 
 
 def test_group_extent_fill_refuses_a_step_without_bounds(cap):
