@@ -1294,6 +1294,20 @@ def _c64_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
     return out
 
 
+def _c32_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
+    """Per-rank arrays of the served c32 staging: K/V pages are half-lane
+    ([16, 4, 256]) and shared scales sit on every fourth layer; 5 layers so
+    that half-lane regions, quarter-lane regions and leftovers of both widths
+    occur."""
+    out = []
+    for layer in range(5):
+        out.append(((NUM_BLOCKS, 16, 4, 256), "uint8"))
+        out.append(((NUM_BLOCKS, 17, 4, 128), "uint8"))
+        if layer % 4 == 0:
+            out.append(((NUM_BLOCKS, 8, 128), "float32"))
+    return out
+
+
 class _DmaStagedPath(_StagedPath):
     """`_StagedPath` through the TPU_RAIDEN_STAGING_DMA kernels (interpret)."""
 
@@ -1337,7 +1351,7 @@ class TestStagingDma(unittest.TestCase):
         cells = set()
         placed = Counter()
         for c in plan:
-            q = 4 if c.width == 512 else 1
+            q = c.width // 128
             for u in range(c.unit, c.unit + c.units):
                 for lane in range(c.lane // 128, c.lane // 128 + q):
                     self.assertNotIn((u, lane), cells)
@@ -1380,3 +1394,46 @@ class TestStagingDma(unittest.TestCase):
         layout = rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True)
         self.assertFalse(layout.dma)
         self.assertEqual(len(layout.staging_shape), 3)
+
+
+class TestStagingDmaHalfLane(unittest.TestCase):
+    """c32 geometry: half-lane K/V pages (two to a region)."""
+
+    def test_plan_fits_served_c32_row(self):
+        geoms = []
+        for layer in range(60):
+            geoms.append(rs.PoolGeometry((31318, 16, 4, 256), "uint8", 1))
+            geoms.append(rs.PoolGeometry((31318, 17, 4, 128), "uint8", 1))
+            if layer % 4 == 0:
+                geoms.append(rs.PoolGeometry((31318, 8, 128), "float32", 4))
+        dma = rs.StagingLayout(num_blocks=31318, rows=128, pools=tuple(geoms), dma=True)
+        xla = rs.StagingLayout(num_blocks=31318, rows=128, pools=tuple(geoms))
+        plan = dma.dma_plan
+        self.assertIsNotNone(plan)
+        self.assertEqual(dma.row_bytes, xla.row_bytes)
+        self.assertEqual(xla.row_bytes, 1568768)  # served c32 log: 128 rows x 1568768 bytes
+        cells = set()
+        placed = Counter()
+        for c in plan:
+            for u in range(c.unit, c.unit + c.units):
+                for lane in range(c.lane // 128, c.lane // 128 + c.width // 128):
+                    self.assertNotIn((u, lane), cells)
+                    cells.add((u, lane))
+            placed[c.pool] += c.units * (c.width // 128) * 512
+        for i, g in enumerate(geoms):
+            self.assertEqual(placed[i], g.page_bytes(31318))
+
+    def test_round_trip_equals_legacy(self):
+        rng = np.random.default_rng(0)
+        pools = [_random_pool(s, d, rng) for s, d in _c32_dma_geometries()]
+        dst = [_random_pool(s, d, rng) for s, d in _c32_dma_geometries()]
+        src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [4, 3, 2, 1, 0])
+        got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
