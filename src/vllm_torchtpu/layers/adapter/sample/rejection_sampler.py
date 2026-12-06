@@ -83,6 +83,11 @@ class RejectionSampler:
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
+        need_top_k: bool = True,
+        need_top_p: bool = True,
+        radix_bits: int = 1,
+        fast_top_p: bool = False,
+        verify_rows: int = 0,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -102,6 +107,11 @@ class RejectionSampler:
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
+            need_top_k=need_top_k,
+            need_top_p=need_top_p,
+            radix_bits=radix_bits,
+            fast_top_p=fast_top_p,
+            verify_rows=verify_rows,
         )
 
     def forward(
@@ -123,6 +133,11 @@ class RejectionSampler:
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
+        need_top_k: bool = True,
+        need_top_p: bool = True,
+        radix_bits: int = 1,
+        fast_top_p: bool = False,
+        verify_rows: int = 0,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
 
@@ -156,6 +171,16 @@ class RejectionSampler:
             from (probabilistic drafting), shaped like target_logits. None
             treats the draft as one-hot (greedy drafting). Used by the
             non-greedy path; the greedy and synthetic decisions ignore it.
+          need_top_k / need_top_p: static promises that some row has
+            top_k > 0 / top_p < 1 (do_sampling only); False skips that mask,
+            which would be the identity on every row.
+          radix_bits: bits per pass of the top-k/top-p threshold bisection.
+          fast_top_p: static; skip the top-p bisection's provably idle steps
+            (same threshold, see top_k_top_p.topp_mask).
+          verify_rows: static (do_sampling only, TPU_SAMPLER_VERIFY_TRIM_ROWS);
+            keep only the first that many draft slots, which hold every real
+            one. target_logits may already have that many rows; the other
+            per-slot inputs are sliced in the graph.
 
         Returns:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
@@ -211,6 +236,11 @@ class RejectionSampler:
                 topk_candidates,
                 apply_topk_topp,
                 draft_probs,
+                need_top_k,
+                need_top_p,
+                radix_bits,
+                fast_top_p,
+                verify_rows,
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -474,8 +504,7 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
-@helper_compile("random_rejection_sample_with_segment")
-def _random_rejection_sample_with_segment(
+def _random_rejection_sample_with_segment_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
     num_draft_tokens: torch.Tensor,
@@ -493,6 +522,11 @@ def _random_rejection_sample_with_segment(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
+    need_top_k: bool = True,
+    need_top_p: bool = True,
+    radix_bits: int = 1,
+    fast_top_p: bool = False,
+    verify_rows: int = 0,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -501,9 +535,23 @@ def _random_rejection_sample_with_segment(
     recover from the residual max(0, p - q). Without it the draft is treated
     as one-hot at x: accept iff u < p(x), recover from p with x removed.
     Both are exact for the target distribution p.
+
+    ``verify_rows`` (static): keep only the first that many draft slots. The
+    caller guarantees every real slot is among them; the rest are padding
+    slots, which reach no output.
     """
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
+    if verify_rows:
+        draft_token_ids = draft_token_ids[:verify_rows]
+        target_logits = target_logits[:verify_rows]
+        segment_ids = segment_ids[:verify_rows]
+        group_indices = group_indices[:verify_rows]
+        temperatures = temperatures[:verify_rows]
+        top_k = top_k[:verify_rows]
+        top_p = top_p[:verify_rows]
+        accept_u = accept_u[:verify_rows]
+        recover_u = recover_u[:verify_rows]
+        if draft_probs is not None:
+            draft_probs = draft_probs[:verify_rows]
     device = draft_token_ids.device
     vocab_size = target_logits.shape[-1]
 
@@ -519,7 +567,16 @@ def _random_rejection_sample_with_segment(
         temperatures.to(torch.float32) + TEMPERATURE_EPS
     )
     if apply_topk_topp:
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+        masked_logits = apply_top_k_top_p(
+            scaled_logits,
+            top_k,
+            top_p,
+            need_top_k,
+            need_top_p,
+            radix_bits,
+            fast_top_p,
+            topk_candidates=topk_candidates,
+        )
     else:
         masked_logits = scaled_logits
     target_probs = torch.softmax(masked_logits, dim=-1)
@@ -541,22 +598,33 @@ def _random_rejection_sample_with_segment(
         random_accept = (draft_token_probs > 0) & (
             accept_u * draft_token_probs < target_token_probs
         )
-    else:
-        random_accept = accept_u < target_token_probs
-    if synthetic_mode:
-        if synthetic_conditional_rates is None:
-            raise ValueError(
-                "synthetic rejection sampling requires synthetic_conditional_rates"
+        if synthetic_mode:
+            if synthetic_conditional_rates is None:
+                raise ValueError(
+                    "synthetic rejection sampling requires synthetic_conditional_rates"
+                )
+            conditional_rates = synthetic_conditional_rates[
+                group_indices.to(torch.int64)
+            ]
+            accepted = accept_u < conditional_rates
+        else:
+            accepted = torch.where(
+                is_greedy,
+                draft_token_ids == target_logits_argmax,
+                random_accept,
             )
-        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
-        accepted = accept_u < conditional_rates
+        accepted = accepted & valid_draft_token_ids
     else:
-        accepted = torch.where(
+        accepted = accepted_drafts(
+            draft_token_ids,
             is_greedy,
-            draft_token_ids == target_logits_argmax,
-            random_accept,
+            target_logits_argmax,
+            target_token_probs,
+            accept_u,
+            group_indices,
+            synthetic_conditional_rates,
+            synthetic_mode,
         )
-    accepted = accepted & valid_draft_token_ids
 
     # On rejection, resample from the residual max(0, p - q). Placeholder
     # drafts have no q mass to subtract, so their recovery distribution
@@ -599,6 +667,69 @@ def _random_rejection_sample_with_segment(
         target_logits_argmax,
         recovered_token_ids,
     )
+    return assemble_rejection_output(
+        draft_token_ids,
+        accepted,
+        recovered_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+
+
+def accepted_drafts(
+    draft_token_ids: torch.Tensor,
+    is_greedy: torch.Tensor,
+    target_logits_argmax: torch.Tensor,
+    target_token_probs: torch.Tensor | None,
+    accept_u: torch.Tensor,
+    group_indices: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+) -> torch.Tensor:
+    """The non-greedy accept decision of each draft slot.
+
+    Synthetic acceptance reads only ``accept_u`` and the slot's conditional
+    rate. Otherwise a greedy row accepts the target's argmax and a random row
+    accepts with probability ``target_token_probs`` (the target probability of
+    the draft, after top-k/top-p). A placeholder draft (id < 0) never accepts.
+    """
+    if synthetic_mode:
+        assert synthetic_conditional_rates is not None
+        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        accepted = accept_u < conditional_rates
+    else:
+        assert target_token_probs is not None
+        accepted = torch.where(
+            is_greedy,
+            draft_token_ids == target_logits_argmax,
+            accept_u < target_token_probs,
+        )
+    return accepted & (draft_token_ids >= 0)
+
+
+def assemble_rejection_output(
+    draft_token_ids: torch.Tensor,
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """The [batch_size, max_draft_tokens + 1] output of a non-greedy verify.
+
+    Each request keeps its drafts before its first rejected slot, then that
+    slot's recovered token; a request with every draft accepted, or with no
+    drafts, gets its bonus token after them. Padded with
+    PLACEHOLDER_TOKEN_ID.
+    """
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
 
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
@@ -694,3 +825,10 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+# Compiled on its own here; the impl is also traced inline by the runner's
+# fused spec-verify chain (TPU_SAMPLER_FUSED_CHAIN).
+_random_rejection_sample_with_segment = helper_compile(
+    "random_rejection_sample_with_segment"
+)(_random_rejection_sample_with_segment_impl)

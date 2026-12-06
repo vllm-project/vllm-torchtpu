@@ -40,7 +40,11 @@ only and the runner would otherwise scale the shared + routed sum), and
 ``MoERunner._fused_output_is_reduced`` reports True (see ``VllmMoERunner`` in
 ``layers/adapter/custom_ops/moe_runner.py``). Above the token cap the same
 exported program runs the regular GMM MoE (``fused_moe_func``), the shared
-expert and one all-reduce of their sum.
+expert and one all-reduce of their sum. With ``FUSED_MOE_PREFILL_KERNEL=1``
+the steps above the cap of a TP-expert layer run ``fused_moe_prefill`` instead
+of the GMM path, in the same program and with the same conventions; such a
+layer keeps the op's own branch rather than static dispatch, and EP layers keep
+the GMM path for now.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
@@ -73,6 +77,13 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     plan_weight_ring,
     vmem_bytes,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+    fused_moe_prefill,
+    plan_blocks,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
+    fused_moe_prefill_stage_a,
 )
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
@@ -180,6 +191,64 @@ def _gmm_layer(
     return jax.lax.psum(shared + routed, EP_AXIS_NAME)
 
 
+def _prefill_layer(
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    tw,
+    ti,
+    start,
+    *,
+    shared_gated,
+    routed_scale,
+):
+    """Above the cap of a layer armed with the prefill kernel (TP experts with
+    FUSED_MOE_PREFILL_KERNEL=1): the fused MoE prefill kernel, all-reduced.
+    Per rank, inside shard_map."""
+    # Trace-time, once per token bucket: the evidence that the prefill kernel
+    # serves this shape, and in which mode (the kernel's name carries it too).
+    blocks = plan_blocks(
+        x.shape[0], x.shape[1], w2.shape[1], shared_w2.shape[0], w1.dtype
+    )
+    # FUSED_MOE_PREFILL_KERNEL_V2: the stage-A build (per-row activation
+    # scales), whole experts only.
+    v2 = envs.FUSED_MOE_PREFILL_KERNEL_V2 and blocks is None
+    logger.info(
+        "Fused MoE prefill kernel%s traced for %d tokens (%s)",
+        " (V2, stage A)" if v2 else "",
+        x.shape[0],
+        "whole experts"
+        if blocks is None
+        else "blocked ib={} ring={} chunk_rows={}".format(*blocks),
+    )
+    return (fused_moe_prefill_stage_a if v2 else fused_moe_prefill)(
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight if shared_gated else None,
+        # Route weights rounded to the activation dtype, as the decode kernel
+        # and the GMM path round them.
+        tw.astype(x.dtype),
+        ti,
+        axis_name=EP_AXIS_NAME,
+        expert_start=start,
+        routed_scale=routed_scale,
+    )
+
+
 def _layer(
     rank,
     x,
@@ -201,13 +270,20 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    prefill_kernel=False,
 ):
-    """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
-    Gated layers pass `shared_gate_weight` (13-operand op); ungated layers
-    (`shared_gated=False`) pass `None` from the 12-operand `_ungated_fn` op."""
+    """Per-rank body of the op: the kernel up to `max_tokens`; above, the
+    prefill kernel when `prefill_kernel`, else GMM MoE. Gated layers pass
+    `shared_gate_weight` (13-operand op); ungated layers (`shared_gated=False`)
+    pass `None` from the 12-operand `_ungated_fn` op."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
-        return _gmm_layer(
+        above = (
+            _prefill_layer
+            if prefill_kernel
+            else functools.partial(_gmm_layer, topk=topk)
+        )
+        return above(
             x,
             w1,
             w2,
@@ -221,7 +297,6 @@ def _layer(
             tw,
             ti,
             start,
-            topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
         )
@@ -270,6 +345,7 @@ def _build_op(
     max_tokens: int,
     shared_gated: bool = True,
     routed_scale: float = 1.0,
+    prefill_kernel: bool = False,
 ):
     key = (
         id(mesh),
@@ -279,6 +355,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        prefill_kernel,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -292,6 +369,7 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        prefill_kernel=prefill_kernel,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a
@@ -630,6 +708,39 @@ def _supports_static_dispatch(runner: Any, vllm_runner_cls: type) -> bool:
     )
 
 
+def _warn_sc_all_reduce_floor(min_tokens: int, hidden: int) -> None:
+    """With the prefill kernel on by default (env_override.py lowers the
+    SparseCore all-reduce floor only when FUSED_MOE_PREFILL_KERNEL is set),
+    warn when the effective floor would keep the kernel's smallest all-reduce
+    (bf16 [min_tokens, hidden]) on the TensorCore, where MTP draft acceptance
+    collapsed with GLM-5.2."""
+    if envs.is_set("FUSED_MOE_PREFILL_KERNEL"):
+        return  # env_override.py lowered the floor or warned at import
+    from vllm_torchtpu.env_override import SC_ALL_REDUCE_FLAG, sc_all_reduce_floor
+
+    smallest = min_tokens * hidden * 2
+    floor = sc_all_reduce_floor()
+    if floor is not None and floor.isdigit() and int(floor) <= smallest:
+        return
+    logger.warning(
+        "Fused MoE prefill kernel armed (on by default) but the SparseCore "
+        "all-reduce offload floor is %s, above its smallest all-reduce (%d "
+        "bytes); with GLM-5.2 + MTP pass %s=2097152 in LIBTPU_INIT_ARGS (the "
+        "AgentX launch does) or set FUSED_MOE_PREFILL_KERNEL=1 explicitly. "
+        "See env_override.py.",
+        floor or "libtpu's default",
+        smallest,
+        SC_ALL_REDUCE_FLAG,
+    )
+
+
+def _serves_prefill_kernel(expert_parallel: bool) -> bool:
+    """FUSED_MOE_PREFILL_KERNEL applies to TP-expert layers only for now: an EP
+    layer keeps the GMM path above the cap, which at GLM-5.2 shapes was faster
+    than the prefill kernel's blocked mode at 4,096 tokens."""
+    return envs.FUSED_MOE_PREFILL_KERNEL and not expert_parallel
+
+
 def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
     """Arm every eligible MoE layer of `model`; returns how many were armed.
 
@@ -709,9 +820,14 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
                 max_tokens,
                 shared_gated,
                 routed_scale,
+                _serves_prefill_kernel(expert_parallel),
             ),
         )
-        can_static_dispatch = _supports_static_dispatch(runner, VllmMoERunner)
+        # A layer that serves the prefill kernel above the cap keeps the op's
+        # own branch: static dispatch would send those steps to stock MoERunner.
+        can_static_dispatch = _supports_static_dispatch(
+            runner, VllmMoERunner
+        ) and not _serves_prefill_kernel(expert_parallel)
         setattr(qm, _QM_STATIC_DISPATCH_ATTR, can_static_dispatch)
         if can_static_dispatch:
             # Keep runner._shared_experts and runner.routed_scaling_factor
@@ -730,15 +846,20 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         runner._forward_entry = runner._select_forward()
         object.__setattr__(runner, RUNNER_ARMED_ATTR, True)
         armed += 1
+    in_op = (
+        "the fused MoE prefill kernel"
+        if any(_serves_prefill_kernel(s[1]) for s in signature[1])
+        else "in-op GMM MoE"
+    )
     if static_armed == armed and armed:
         above_cap = "stock MoERunner above"
     elif static_armed:
         above_cap = (
             f"stock MoERunner above on {static_armed}, "
-            f"in-op GMM above on {armed - static_armed}"
+            f"{in_op} above on {armed - static_armed}"
         )
     else:
-        above_cap = "in-op GMM MoE above"
+        above_cap = f"{in_op} above"
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
@@ -757,6 +878,17 @@ def arm_fused_moe_decode(model: torch.nn.Module, what: str = "model") -> int:
         max_tokens,
         above_cap,
     )
+    if armed and any(_serves_prefill_kernel(s[1]) for s in signature[1]):
+        hidden = getattr(runners[0].moe_config, "hidden_dim", None)
+        if hidden:
+            # The prefill kernel serves the buckets above the cap.
+            _warn_sc_all_reduce_floor(max_tokens + 1, int(hidden))
+    if envs.FUSED_MOE_PREFILL_KERNEL and any(s[1] for s in signature[1]):
+        logger.info(
+            "FUSED_MOE_PREFILL_KERNEL applies to TP-expert layers only: the EP "
+            "layers keep the GMM MoE path above %d tokens",
+            max_tokens,
+        )
     return armed
 
 
@@ -778,8 +910,8 @@ def fused_moe_decode(
     """Forward for an armed layer: the all-reduced (shared + routed) output.
 
     One torch op for every token count; above the cap the exported program
-    runs the GMM MoE path (with its own all-reduce), so an armed layer always
-    returns the reduced sum.
+    runs the prefill kernel or the GMM MoE path (each with its own
+    all-reduce), so an armed layer always returns the reduced sum.
     """
     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
         getattr(layer, name) for name in _SHARED_BUFFERS
@@ -925,8 +1057,10 @@ def arm_runner_models(model_runner: Any) -> int:
     # `drafter` only: the runner's `_async_drafter` is the same object behind an
     # isinstance assert, which raises (not AttributeError, so getattr's default
     # does not catch it) without a DFlash/Eagle3 drafter: no spec decoding, or
-    # n-gram. Every model-backed TPU proposer keeps its module in draft_model.
-    draft = getattr(getattr(model_runner, "drafter", None), "draft_model", None)
+    # n-gram. A model-backed TPU proposer keeps its module in draft_model or
+    # model.
+    drafter = getattr(model_runner, "drafter", None)
+    draft = getattr(drafter, "draft_model", None) or getattr(drafter, "model", None)
     if isinstance(draft, torch.nn.Module) and draft is not model_runner.model:
         armed += arm_fused_moe_decode(draft, "draft model")
     return armed

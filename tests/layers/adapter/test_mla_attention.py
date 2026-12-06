@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -27,9 +28,11 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     PallasMLAttentionBackendImpl,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     VllmMLAAttention,
     VllmMultiHeadLatentAttentionWrapper,
+    VllmTPUSparseAttnIndexer,
     _dcp_indexer_a2a_for_bucket,
 )
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
@@ -405,6 +408,10 @@ def test_pallas_mla_backend_impl():
     assert out.shape == (4, 16 * 128)
 
 
+class _Layer(SimpleNamespace):
+    """A SimpleNamespace that, like a real layer module, takes weak references."""
+
+
 def _make_impl_and_layer(k_scale=2.0, num_tokens=4):
     """Real-tensor layer for exercising the forward body up to the op call.
 
@@ -412,7 +419,6 @@ def _make_impl_and_layer(k_scale=2.0, num_tokens=4):
     `"W_UV_scale"` are genuinely False; the ops are mocks that capture the
     tensors forward hands them.
     """
-    from types import SimpleNamespace
 
     impl = PallasMLAttentionBackendImpl(
         num_heads=16,
@@ -434,7 +440,8 @@ def _make_impl_and_layer(k_scale=2.0, num_tokens=4):
     )
     torch.manual_seed(0)
     op_out = torch.randn(num_tokens, 16, 512)
-    layer = SimpleNamespace(
+    layer = _Layer(
+        use_sparse=True,
         num_heads=16,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
@@ -657,7 +664,7 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
         patch.object(
             attention_adapter,
             "get_vllm_model_wrapper_context",
-            return_value=SimpleNamespace(mesh="mesh", vllm_config=None),
+            return_value=SimpleNamespace(mesh="mesh"),
         ),
         patch(
             "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
@@ -671,47 +678,216 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
     assert core.call_args.kwargs["allow_masked_dense"] is bool(allowed)
 
 
-@pytest.mark.parametrize(
-    "additional_config, expected",
-    [({}, True), ({"tpu_sparse_mla_sc_gather_ring": False}, False)],
-)
-def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expected):
-    """`tpu_sparse_mla_sc_gather_ring` in `--additional-config` reaches the
-    interface as `sparsecore_gather_ring`; unset keeps the ring."""
-    impl, layer, _, _ = _make_impl_and_layer()
-    layer.layer_name = "model.layers.0.self_attn.attn"
+def _sparse_mla_layer(name, **overrides):
+    _, layer, _, _ = _make_impl_and_layer()
+    layer.layer_name = name
     layer.scale = 0.125
-    layer.kv_cache_quantized_dtype = None
-    captured = {}
+    for attr, value in overrides.items():
+        setattr(layer, attr, value)
+    return layer
+
+
+def _build_sparse_mla_ops(impl, layers, meshes=None):
+    """Build each layer's sparse op; returns the jax_op names and kernels."""
+    built = []
 
     def jax_op(name, fn, **kwargs):
-        captured["core"] = fn
+        built.append((name, fn))
         return MagicMock()
 
-    vllm_config = SimpleNamespace(additional_config=additional_config)
-    with (
-        patch.object(attention_adapter.pallas, "jax_op", side_effect=jax_op),
-        patch.object(
-            attention_adapter,
-            "get_vllm_model_wrapper_context",
-            return_value=SimpleNamespace(mesh="mesh", vllm_config=vllm_config),
-        ),
-        patch(
-            "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
-        ) as core,
-    ):
-        impl._build_sparse_mla_op(layer)
-        layer.mla_kv_spec = ("nope_spec", "rope_spec")
-        captured["core"](*range(11))
-    assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
+    meshes = meshes or ["mesh"] * len(layers)
+    with patch.object(attention_adapter.pallas, "jax_op", side_effect=jax_op):
+        for layer, mesh in zip(layers, meshes):
+            with patch.object(
+                attention_adapter,
+                "get_vllm_model_wrapper_context",
+                return_value=SimpleNamespace(mesh=mesh),
+            ):
+                impl._build_sparse_mla_op(layer)
+    return built
 
 
-def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
-    assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
-    with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):
-        attention_adapter.sparse_mla_sc_gather_ring(
-            SimpleNamespace(additional_config={"tpu_sparse_mla_sc_gather_ring": "0"})
+def test_sparse_mla_op_is_shared_by_layers_with_one_kernel_config():
+    """Every op exports its kernel on its own, so layers must share one."""
+    impl, _, _, _ = _make_impl_and_layer()
+    layers = [_sparse_mla_layer(f"model.layers.{i}.self_attn.attn") for i in range(3)]
+
+    built = _build_sparse_mla_ops(impl, layers)
+
+    assert len(built) == 1
+    assert re.fullmatch(r"pallas::sparse_mla_attention_\d+", built[0][0])
+    # Everything the kernel closes over is in the key or checked when traced.
+    # A new captured value has to be added to the key, and here.
+    assert set(built[0][1].__code__.co_freevars) == {
+        "k_scale",
+        "layers",
+        "mesh",
+        "sm_scale",
+        "sparse_mla_attention",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides,mesh",
+    [
+        ({"scale": 0.25}, "mesh"),
+        ({"_k_scale_float": 4.0}, "mesh"),
+        ({"kv_cache_quantized_dtype": None}, "mesh"),
+        ({"num_heads": 8}, "mesh"),
+        ({"kv_lora_rank": 256}, "mesh"),
+        ({}, "other_mesh"),
+    ],
+)
+def test_sparse_mla_op_is_not_shared_across_kernel_configs(overrides, mesh):
+    """A layer whose kernel or fake would capture a different value gets its
+    own op."""
+    impl, _, _, _ = _make_impl_and_layer()
+    layers = [
+        _sparse_mla_layer("model.layers.0.self_attn.attn"),
+        _sparse_mla_layer("model.layers.1.self_attn.attn", **overrides),
+    ]
+
+    built = _build_sparse_mla_ops(impl, layers, meshes=["mesh", mesh])
+
+    assert len(built) == 2
+    assert len({name for name, _ in built}) == 2
+
+
+@pytest.mark.parametrize(
+    "attr,value",
+    [("mla_kv_spec", ("other_nope", "rope_spec")), ("allow_masked_dense", False)],
+)
+def test_shared_sparse_mla_op_rejects_layers_traced_differently(attr, value):
+    """KV cache specs and admission are recorded after the op is built, so
+    the shared kernel checks them when traced instead of keying on them."""
+    impl, _, _, _ = _make_impl_and_layer()
+    layers = [_sparse_mla_layer(f"model.layers.{i}.self_attn.attn") for i in range(2)]
+    with patch(
+        "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
+    ) as kernel:
+        ((_, core),) = _build_sparse_mla_ops(impl, layers)
+        for layer in layers:
+            layer.mla_kv_spec = ("nope_spec", "rope_spec")
+            layer.allow_masked_dense = True
+
+        core(*range(11))
+        assert kernel.call_args.args[12:14] == ("nope_spec", "rope_spec")
+        assert kernel.call_args.kwargs["allow_masked_dense"] is True
+
+        setattr(layers[1], attr, value)
+        with pytest.raises(NotImplementedError, match="model.layers.1.self_attn.attn"):
+            core(*range(11))
+
+
+def test_dense_mla_layer_does_not_join_the_sparse_op_check():
+    """Dense MLA layers build the sparse op too but record no sparse KV cache
+    spec, so the shared kernel must not read one from them."""
+    impl, _, _, _ = _make_impl_and_layer()
+    dense = _sparse_mla_layer("model.layers.0.self_attn.attn", use_sparse=False)
+    sparse = _sparse_mla_layer("model.layers.1.self_attn.attn")
+    with patch(
+        "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
+    ) as kernel:
+        ((_, core),) = _build_sparse_mla_ops(impl, [dense, sparse])
+        sparse.mla_kv_spec = ("nope_spec", "rope_spec")
+        sparse.allow_masked_dense = False
+
+        core(*range(11))
+        assert kernel.call_args.args[12:14] == ("nope_spec", "rope_spec")
+
+
+def _build_streamidx_ops(monkeypatch, configs, kernels=None):
+    """Build the streamidx op for each (layer prefix, topk, chunk_tokens,
+    kv cache mode, small-bucket query block); returns the jax_op names."""
+    names = []
+
+    def jax_op(name, fn, **kwargs):
+        names.append(name)
+        if kernels is not None:
+            kernels.append(fn)
+        return MagicMock()
+
+    monkeypatch.setattr(mla_attention_op.pallas, "jax_op", jax_op)
+    for prefix, topk, chunk_tokens, mode, small_bucket_bq in configs:
+        for var, value in (
+            ("TPU_STREAMIDX_CHUNK_TOKENS", chunk_tokens),
+            ("VLLM_TPU_INDEXER_KV_CACHE_MODE", mode),
+            ("TPU_STREAMIDX_SMALL_BUCKET_BQ", small_bucket_bq),
+        ):
+            if value is None:
+                monkeypatch.delenv(var, raising=False)
+            else:
+                monkeypatch.setenv(var, str(value))
+        # __init__ resolves TPU_STREAMIDX_SHARED_META per layer before the build.
+        indexer = SimpleNamespace(
+            topk_tokens=topk,
+            k_cache=SimpleNamespace(prefix=prefix),
+            _shared_meta=mla_attention_op._streamidx_shared_meta_for(prefix),
         )
+        VllmTPUSparseAttnIndexer._build_streamidx_op(indexer)
+    return names
+
+
+def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
+    """Every op exports its kernel on its own, so indexer layers share one."""
+    kernels = []
+    names = _build_streamidx_ops(
+        monkeypatch,
+        [
+            (f"model.layers.{i}.self_attn.indexer.k_cache", 2048, None, None, None)
+            for i in range(3)
+        ],
+        kernels,
+    )
+
+    assert len(names) == 1
+    assert re.fullmatch(r"pallas::streamidx_topk_\d+", names[0])
+    # Everything the kernel closes over is in the key. A new captured value has
+    # to be added to the key, and here.
+    assert set(kernels[0].__code__.co_freevars) == {
+        "chunk_tokens",
+        "kv_cache_mode",
+        "small_bucket",
+        "skip_empty_decode",
+        "skip_empty_decode_chunked",
+        "mixed_bkvp",
+        "decode_pack",
+        "decode_ring",
+        "shared_meta",
+        "topk",
+        "verify_share_cfg",
+    }
+
+
+@pytest.mark.parametrize(
+    "topk,chunk_tokens,mode,small_bucket_bq",
+    [
+        (1024, None, None, None),
+        (2048, 512, None, None),
+        (2048, None, "xla", None),
+        # 4 is the default (unset), so a different query block keys apart.
+        (2048, None, None, 8),
+    ],
+)
+def test_streamidx_op_is_not_shared_across_kernel_configs(
+    monkeypatch, topk, chunk_tokens, mode, small_bucket_bq
+):
+    names = _build_streamidx_ops(
+        monkeypatch,
+        [
+            ("model.layers.0.self_attn.indexer.k_cache", 2048, None, None, None),
+            (
+                "model.layers.1.self_attn.indexer.k_cache",
+                topk,
+                chunk_tokens,
+                mode,
+                small_bucket_bq,
+            ),
+        ],
+    )
+
+    assert len(names) == 2
+    assert len(set(names)) == 2
 
 
 @pytest.mark.parametrize(
@@ -1134,6 +1310,192 @@ def test_mla_forward_qrep_skips_the_gather_and_absorbs_group_heads(monkeypatch):
     torch.testing.assert_close(q_pe, q_pe_rep)
 
 
+def test_mla_forward_qrep_applies_w_uv_before_the_merge(monkeypatch):
+    """With the group's W_UV built, the merge receives f32 partials already
+    projected to v_head_dim, and the local W_UV is not applied again."""
+    dcp_size, local_heads, num_tokens = 2, 16, 4
+    impl, layer, inputs, _ = _make_impl_and_layer()
+    impl.dcp_size = dcp_size
+    group_heads = local_heads * dcp_size
+
+    torch.manual_seed(2)
+    layer.W_UK_T_dcp_qrep = torch.randn(group_heads, 128, 512) * 0.05
+    layer.W_UK_T_dcp_qrep_scale = None
+    layer.W_UV_dcp_qrep = torch.randn(group_heads, 512, 128) * 0.05
+    layer.W_UV_dcp_qrep_scale = None
+    layer.W_UV = None  # must not be touched
+    partial = torch.randn(num_tokens, group_heads, 512)
+    lse = torch.zeros(num_tokens, group_heads)
+    layer.sparse_mla_dcp_op = MagicMock(return_value=(partial, lse))
+    inputs["kv_cache"] = tuple(
+        torch.zeros(spec.shape, dtype=spec.torch_dtype)
+        for spec in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 8, 576, torch.float8_e4m3fn
+        )
+    )
+    merged_inputs = []
+    merge_kwargs = []
+
+    def _merge(out, _lse, **kw):
+        merged_inputs.append(out)
+        merge_kwargs.append(kw)
+        return out[:, :local_heads, :]
+
+    monkeypatch.setattr(attention_adapter, "merge_lse_partials_scatter_heads", _merge)
+
+    got = impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((num_tokens, 8), dtype=torch.int32),
+        q_dcp_replicated=(
+            torch.randn(num_tokens, group_heads, 128),
+            torch.randn(num_tokens, group_heads, 64),
+        ),
+    )
+
+    (seen,) = merged_inputs
+    assert seen.dtype == torch.float32
+    # The merge is told the attention dtype, so a bf16 wire stays bf16.
+    assert merge_kwargs[0]["wire_dtype"] == partial.dtype
+    projected = torch.bmm(partial.transpose(0, 1), layer.W_UV_dcp_qrep).transpose(0, 1)
+    torch.testing.assert_close(seen, projected)
+    torch.testing.assert_close(
+        got,
+        projected[:, :local_heads].to(got.dtype).reshape(num_tokens, -1),
+    )
+
+
+@pytest.mark.parametrize(
+    "model_tag, rs_bf16, want",
+    [
+        ("backbone", True, torch.bfloat16),
+        ("backbone", False, torch.float32),
+        ("eagle_head", True, torch.float32),
+    ],
+)
+def test_mla_forward_qrep_projects_into_the_wire_dtype(
+    model_tag, rs_bf16, want, monkeypatch
+):
+    """A bf16 partial is projected straight to bf16 when the merge narrows
+    anyway (backbone, TPU_DCP_RS_OUT_PRECISION); otherwise it stays f32."""
+    dcp_size, local_heads, num_tokens = 2, 16, 4
+    impl, layer, inputs, _ = _make_impl_and_layer()
+    impl.dcp_size = dcp_size
+    group_heads = local_heads * dcp_size
+
+    torch.manual_seed(3)
+    layer.W_UK_T_dcp_qrep = torch.randn(group_heads, 128, 512) * 0.05
+    layer.W_UK_T_dcp_qrep_scale = None
+    layer.W_UV_dcp_qrep = (torch.randn(group_heads, 512, 128) * 0.05).to(torch.bfloat16)
+    layer.W_UV_dcp_qrep_scale = None
+    layer.W_UV = None
+    partial = torch.randn(num_tokens, group_heads, 512).to(torch.bfloat16)
+    lse = torch.zeros(num_tokens, group_heads)
+    layer.sparse_mla_dcp_op = MagicMock(return_value=(partial, lse))
+    inputs["kv_cache"] = tuple(
+        torch.zeros(spec.shape, dtype=spec.torch_dtype)
+        for spec in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 8, 576, torch.float8_e4m3fn
+        )
+    )
+    monkeypatch.setattr(attention_adapter.envs, "TPU_DCP_RS_OUT_PRECISION", rs_bf16)
+    monkeypatch.setattr(
+        attention_adapter.vllm_compilation_backends, "model_tag", model_tag
+    )
+    seen = []
+    monkeypatch.setattr(
+        attention_adapter,
+        "merge_lse_partials_scatter_heads",
+        lambda out, _lse, **kw: seen.append((out, kw)) or out[:, :local_heads, :],
+    )
+
+    impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((num_tokens, 8), dtype=torch.int32),
+        q_dcp_replicated=(
+            torch.randn(num_tokens, group_heads, 128),
+            torch.randn(num_tokens, group_heads, 64),
+        ),
+    )
+
+    ((out, kw),) = seen
+    assert out.dtype == want
+    assert kw["is_backbone"] == (model_tag == "backbone")
+    assert kw["wire_dtype"] == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "model_tag, sized, uv_first",
+    [
+        ("eagle_head", True, False),  # the drafter keeps its sized merge
+        ("backbone", True, True),
+        ("eagle_head", False, True),
+    ],
+)
+def test_mla_forward_drafter_skips_w_uv_first_under_the_sized_merge(
+    model_tag, sized, uv_first, monkeypatch
+):
+    """Under TPU_MTP_DCP_MERGE_SIZED the MTP drafter merges the kernel's bf16
+    partial (kv_lora_rank wide), which the sized merge takes, and applies its
+    local W_UV after the merge; the backbone still projects first."""
+    dcp_size, local_heads, num_tokens = 2, 16, 4
+    impl, layer, inputs, _ = _make_impl_and_layer()
+    impl.dcp_size = dcp_size
+    group_heads = local_heads * dcp_size
+
+    torch.manual_seed(4)
+    layer.W_UK_T_dcp_qrep = torch.randn(group_heads, 128, 512) * 0.05
+    layer.W_UK_T_dcp_qrep_scale = None
+    layer.W_UV_dcp_qrep = (torch.randn(group_heads, 512, 128) * 0.05).to(torch.bfloat16)
+    layer.W_UV_dcp_qrep_scale = None
+    layer.W_UV = layer.W_UV_dcp_qrep[:local_heads].clone()
+    partial = torch.randn(num_tokens, group_heads, 512).to(torch.bfloat16)
+    lse = torch.zeros(num_tokens, group_heads)
+    layer.sparse_mla_dcp_op = MagicMock(return_value=(partial, lse))
+    inputs["kv_cache"] = tuple(
+        torch.zeros(spec.shape, dtype=spec.torch_dtype)
+        for spec in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 8, 576, torch.float8_e4m3fn
+        )
+    )
+    monkeypatch.setattr(attention_adapter.envs, "TPU_MTP_DCP_MERGE_SIZED", sized)
+    monkeypatch.setattr(attention_adapter.envs, "TPU_DCP_RS_OUT_PRECISION", True)
+    monkeypatch.setattr(
+        attention_adapter.vllm_compilation_backends, "model_tag", model_tag
+    )
+    seen = []
+    monkeypatch.setattr(
+        attention_adapter,
+        "merge_lse_partials_scatter_heads",
+        lambda out, _lse, **kw: seen.append(out) or out[:, :local_heads, :],
+    )
+
+    got = impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((num_tokens, 8), dtype=torch.int32),
+        q_dcp_replicated=(
+            torch.randn(num_tokens, group_heads, 128),
+            torch.randn(num_tokens, group_heads, 64),
+        ),
+    )
+
+    (out,) = seen
+    if uv_first:
+        assert out.shape[-1] == 128  # projected to v_head_dim before the merge
+    else:
+        # The kernel's bf16 partial, as the sized merge needs it ...
+        assert out.dtype == torch.bfloat16 and out.shape[-1] == 512
+        torch.testing.assert_close(out, partial)
+        # ... and the local W_UV after the merge.
+        want = torch.bmm(partial[:, :local_heads].transpose(0, 1), layer.W_UV)
+        torch.testing.assert_close(
+            got.float(),
+            want.transpose(0, 1).reshape(num_tokens, -1).to(got.dtype).float(),
+        )
+
+
 def test_mla_forward_without_qrep_still_gathers(monkeypatch):
     """The gather is only skipped when a replicated q actually arrives; the
     unreplicated DCP path is untouched."""
@@ -1290,12 +1652,13 @@ def test_dcp_indexer_a2a_is_chosen_per_bucket(
 
 
 def test_dcp_indexer_a2a_env_defaults_and_forwarding(monkeypatch):
-    """Off by default, threshold 64, and both reach the workers on multi-host."""
+    """On by default (the trial-5 E2E served the a2a merge), threshold 64, and
+    both reach the workers on multi-host."""
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     monkeypatch.delenv("TPU_DCP_INDEXER_A2A_MERGE", raising=False)
     monkeypatch.delenv("TPU_DCP_INDEXER_A2A_MIN_TOKENS", raising=False)
-    assert envs.environment_variables["TPU_DCP_INDEXER_A2A_MERGE"]() is False
+    assert envs.environment_variables["TPU_DCP_INDEXER_A2A_MERGE"]() is True
     assert envs.environment_variables["TPU_DCP_INDEXER_A2A_MIN_TOKENS"]() == 64
 
     monkeypatch.setenv("TPU_DCP_INDEXER_A2A_MERGE", "1")
@@ -1517,6 +1880,7 @@ def test_sparse_attn_indexer_streamidx_op_xla_has_sal_equivalence(monkeypatch):
         indexer.topk_tokens = topk
         indexer.k_cache = SimpleNamespace(prefix="model.layers.0.indexer")
         indexer.kv_cache_mode = mode
+        indexer._shared_meta = False
         indexer._build_streamidx_op()
         assert captured["donate_argnums"] == (2,)
         new_cache, topk_out = captured["fn"](
@@ -1794,47 +2158,6 @@ def test_indexer_kv_layout_and_op_resolution_raiden_glm_admission(monkeypatch, c
         mla_attention_op._resolve_indexer_kv_cache_mode(cache_has, k_packed, mode="sal")
 
 
-def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
-    """SparseCore sparse MLA packs the 64B fp8 RoPE cache to 8 tokens/row
-    (576 B/token total) by default; TensorCore keeps the 128B padded RoPE page
-    (640 B/token total), and TPU_SPARSE_MLA_PACKED_ROPE is removed."""
-    assert not hasattr(envs, "TPU_SPARSE_MLA_PACKED_ROPE")
-    block_size, fp8 = 256, torch.float8_e4m3fn
-    padded = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
-        block_size, 1, 576, fp8
-    )
-    assert padded == 640 * block_size
-
-    nope, rope = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
-        3, block_size, 576, fp8
-    )
-    assert nope.shape == (3, block_size, 128)
-    assert rope.shape == (3, block_size // 8, 128)
-    assert rope.token_bytes == 64
-    assert rope.tokens_per_row == 8
-    assert (
-        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
-            block_size, 576, fp8
-        )
-        == 576 * block_size
-        == padded - 64 * block_size
-    )
-
-    monkeypatch.setenv("TPU_SPARSE_MLA_NOPE_LAYOUT", "tensorcore")
-    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", "tensorcore")
-    _, rope_tc = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
-        3, block_size, 576, fp8
-    )
-    assert rope_tc.shape == (3, block_size // 4, 4, 128)
-    assert rope_tc.token_bytes == 128
-    assert (
-        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
-            block_size, 576, fp8
-        )
-        == padded
-    )
-
-
 @pytest.mark.parametrize(
     ("writer", "layout_name", "match"),
     [
@@ -1939,3 +2262,50 @@ def test_indexer_k_append_xla_writes_every_row_in_place():
             k_packed[t]
         )
     np.testing.assert_array_equal(out, expected)
+
+
+def test_sparse_page_size_drops_the_rope_padding_with_packed_rope(monkeypatch):
+    """TPU_SPARSE_MLA_PACKED_ROPE: a sparse layer's page shrinks from 640 to
+    576 B/token; off, it is the padded MLA page exactly as before."""
+    block_size, fp8 = 256, torch.float8_e4m3fn
+    padded = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
+        block_size, 1, 576, fp8
+    )
+    assert padded == 640 * block_size
+
+    monkeypatch.delenv("TPU_SPARSE_MLA_PACKED_ROPE", raising=False)
+    assert not envs.TPU_SPARSE_MLA_PACKED_ROPE
+    assert (
+        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size, 576, fp8
+        )
+        == padded
+    )
+
+    monkeypatch.setenv("TPU_SPARSE_MLA_PACKED_ROPE", "1")
+    nope, rope = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        3, block_size, 576, fp8
+    )
+    assert rope.packed_rope and not nope.packed_rope
+    assert rope.shape == (3, block_size // 8, 128)
+    assert (
+        PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+            block_size, 576, fp8
+        )
+        == 576 * block_size
+        == padded - 64 * block_size
+    )
+
+
+@pytest.mark.parametrize(
+    "layout_env", ["TPU_SPARSE_MLA_NOPE_LAYOUT", "TPU_SPARSE_MLA_ROPE_LAYOUT"]
+)
+def test_packed_rope_refuses_tensorcore_layouts(monkeypatch, layout_env):
+    """Only the native SparseCore gather reads packed rows: a TensorCore cache
+    (dsa_gather, masked-dense) must fail at allocation, not at the first step."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_PACKED_ROPE", "1")
+    monkeypatch.setenv(layout_env, "tensorcore")
+    with pytest.raises(ValueError, match="TPU_SPARSE_MLA_PACKED_ROPE"):
+        PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 256, 576, torch.float8_e4m3fn
+        )

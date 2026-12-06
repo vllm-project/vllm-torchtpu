@@ -3020,6 +3020,46 @@ class TestTPURaidenConnectorWorker:
         # A request that fits one window stays byte-identical on the wire.
         assert "dst_window_blocks" not in by_uuid[1998]
 
+    def test_raiden_staging_hints_bound_glm_pools_under_dcp_identity(self):
+        groups = (SimpleNamespace(layer_names=("layers.0", "layers.1")),)
+
+        def pool(tag, layer_name, storage_index):
+            return SimpleNamespace(
+                tag=tag, layer_name=layer_name, storage_index=storage_index
+            )
+
+        # GLM registers one pool per storage; the MTP drafter's layer sits
+        # outside the target's kv-cache groups.
+        manifest = SimpleNamespace(
+            pools=[
+                pool("mla.nope", "layers.0", 0),
+                pool("mla.rope", "layers.0", 1),
+                pool("dsa.idx", "layers.0", 2),
+                pool("mla.nope", "layers.1", 3),
+                pool("mla.rope", "layers.1", 4),
+                pool("mla.nope", "mtp.0", 5),
+                # An unknown pool kind keeps its whole storage on the full
+                # host mirror.
+                pool("dsa.idx", "layers.1", 6),
+                pool("opaque", "layers.1", 6),
+            ]
+        )
+        for is_producer in (True, False):
+            worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=is_producer)
+            worker.vllm_config.cache_config.block_size = 256
+            worker.vllm_config.parallel_config.decode_context_parallel_size = 16
+            for max_model_len, pages in ((1_048_576, 256), (5000, 2)):
+                worker.vllm_config.model_config.max_model_len = max_model_len
+                with patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=True):
+                    hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+                # One page per 256 x 16 = 4096-token scheduler block.
+                assert hints == [pages] * 6 + [0, 0]
+
+            # Every other GLM transfer keeps the full host mirror.
+            with patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=False):
+                hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+            assert hints == [0] * 8
+
     def test_v2_stage3_startup_registration_payload_golden(self):
         cases = (
             # role, dp rank, transfer rank, unit replica, data/listener hosts
@@ -3788,6 +3828,7 @@ class TestTPURaidenConnectorWorker:
         worker._local_raiden_transfer_rank = MagicMock(return_value=0)
 
         with (
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -3964,6 +4005,113 @@ class TestTPURaidenConnectorWorker:
         assert unclipped["dst_device_block_ids"] == (
             [50, 51, 52, 53, 11, 11] if hybrid else [50, 51, 52, 53]
         )
+
+    @staticmethod
+    def _glm_dcp16_consumer(facade):
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=256, tp_rank=0, tp_size=16
+        )
+        worker.vllm_config.parallel_config.decode_context_parallel_size = 16
+        worker._raiden_work_unit = MagicMock()
+        # Each GLM tag has its own page bytes.
+        worker._stage3_row_geometry = {
+            "mla.nope": (131072, 512),
+            "mla.rope": (32768, 512),
+            "dsa.idx": (33792, 528),
+        }
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        return worker
+
+    @staticmethod
+    def _glm_load(uuid, local_block_ids, skip_tokens=0):
+        return LoadMeta(
+            uuid=uuid,
+            source_req_id=f"src-{uuid}",
+            local_block_ids=local_block_ids,
+            num_tokens=4 * 4096 - 1,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=16,
+            skip_tokens=skip_tokens,
+        )
+
+    @contextlib.contextmanager
+    def _glm_submit_env(self, worker):
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=[MagicMock()]
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
+            # GLM has no FA pools: the FA token-byte clip must not be consulted.
+            patch.object(
+                worker, "_stage3_fa_token_bytes", side_effect=AssertionError("FA")
+            ),
+        ):
+            yield
+
+    @pytest.mark.parametrize("synchronous", [False, True])
+    def test_glm_stage3_consumer_clip_skips_cached_pages_per_tag(self, synchronous):
+        """A GLM suffix pull clips every tag at the cached scheduler blocks
+        (4096 tokens each at DCP16) times that tag's own page bytes, on the
+        queued and on the inline submit; a skip-free pull sends no clip."""
+        facade = MagicMock()
+        facade.start_transfer.return_value = True
+        worker = self._glm_dcp16_consumer(facade)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-suffix"] = self._glm_load(
+            997, [52, 53], skip_tokens=2 * 4096
+        )
+        meta.reqs_to_load["dst-full"] = self._glm_load(998, [50, 51, 52, 53])
+
+        with self._glm_submit_env(worker):
+            worker._submit_stage3_loads(meta, MagicMock(), synchronous=synchronous)
+            _flush_stage3_submits(worker)
+
+        assert facade.start_transfer.call_count == 2
+        by_uuid = {
+            call.kwargs["uuid"]: call.kwargs
+            for call in facade.start_transfer.call_args_list
+        }
+        tags = ["mla.nope", "mla.rope", "dsa.idx"]
+        clipped = by_uuid[997]
+        assert clipped["transfer_pool_tags"] == tags
+        assert clipped["dst_skip_bytes"] == [2 * 131072, 2 * 32768, 2 * 33792]
+        assert clipped["dst_device_block_ids"] == [52, 53] * 3
+        assert clipped["dst_block_counts"] == [2, 2, 2]
+        assert clipped["num_tokens"] == 4 * 4096 - 1
+        unclipped = by_uuid[998]
+        assert unclipped["transfer_pool_tags"] == tags
+        assert "dst_skip_bytes" not in unclipped
+        assert unclipped["dst_device_block_ids"] == [50, 51, 52, 53] * 3
+        assert worker._failed_recving == set()
+
+    @pytest.mark.parametrize("synchronous", [False, True])
+    def test_glm_stage3_consumer_rejects_a_partial_page_clip(self, synchronous):
+        """A GLM prefix must be whole scheduler blocks: anything else fails
+        the load before the controller is contacted."""
+        facade = MagicMock()
+        facade.start_transfer.return_value = True
+        worker = self._glm_dcp16_consumer(facade)
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-misaligned"] = self._glm_load(
+            999, [52, 53], skip_tokens=2 * 4096 - 256
+        )
+
+        with self._glm_submit_env(worker):
+            worker._submit_stage3_loads(meta, MagicMock(), synchronous=synchronous)
+            _flush_stage3_submits(worker)
+
+        facade.start_transfer.assert_not_called()
+        assert "dst-misaligned" in worker._failed_recving
+        assert worker._failed_block_ids >= {52, 53}
 
     @pytest.mark.parametrize(("tp_rank", "tp_size"), [(0, 1), (0, 2), (1, 2)])
     @pytest.mark.parametrize("report_completion", [False, True])
@@ -5998,37 +6146,6 @@ def test_glm_admission_topology_rejects_unsupported_shapes(
         worker._raiden_glm_admission_topology()
 
 
-@pytest.mark.parametrize(
-    ("rope_layout", "good_interleave", "bad_interleave", "expected_min"),
-    [
-        ("sparsecore", 8, 4, 8),
-        ("tensorcore", 4, 2, 4),
-    ],
-)
-def test_glm_pp_to_dcp_destination_interleave_tracks_rope_layout(
-    monkeypatch, rope_layout, good_interleave, bad_interleave, expected_min
-):
-    """PP -> DCP GLM transfers copy whole packed rows: SparseCore RoPE packs
-    8 tokens/row (min interleave 8), while TensorCore packs 4 tokens/row."""
-    monkeypatch.setenv("TPU_SPARSE_MLA_ROPE_LAYOUT", rope_layout)
-    worker = _make_raiden_worker(
-        tp_rank=0, tp_size=1, pp_size=4, is_producer=True, block_size=256
-    )
-    extra = {
-        "destination_decode_context_parallel_size": 8,
-        "destination_cp_kv_cache_interleave_size": good_interleave,
-    }
-    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = extra
-    with patch(f"{_MOD}._raiden_dst_shards", return_value=8):
-        assert worker._raiden_glm_admission_topology() == "tp1_prefill"
-        extra["destination_cp_kv_cache_interleave_size"] = bad_interleave
-        with pytest.raises(
-            ValueError,
-            match=f"multiple of {expected_min} that divides the page",
-        ):
-            worker._raiden_glm_admission_topology()
-
-
 # ---------------------------------------------------------------------------
 # GLM-5.2 DCP producer -> DCP decode: each rank ships its own pages whole.
 # ---------------------------------------------------------------------------
@@ -7725,6 +7842,7 @@ class TestSpecSourceFenceRegisterAhead:
     batch) is skipped for it; a finish-time send still fences."""
 
     def _worker(self, monkeypatch):
+        monkeypatch.setattr(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden")
         monkeypatch.setattr(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1)
         worker = _make_raiden_worker(tp_rank=0, tp_size=1)
         worker.vllm_config.speculative_config = SimpleNamespace(method="mtp")

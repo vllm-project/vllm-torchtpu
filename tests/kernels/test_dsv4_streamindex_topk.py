@@ -312,7 +312,11 @@ def test_streamindex_topk_shape(
         ),
     ],
 )
+# Cases 2 and 6 have q_len-1 rows (the DECODE passes run); the rest have none
+# (they are branched around), so both sides of the skip cond are checked.
+@pytest.mark.parametrize("skip_empty_decode", [False, True])
 def test_streamindex_topk_numerical_correctness(
+    skip_empty_decode,
     B,
     T_list,
     S_list,
@@ -429,6 +433,7 @@ def test_streamindex_topk_numerical_correctness(
         compression_ratio=comp_ratio,
         num_kv_pages_per_block=bkv_p,
         num_queries_per_block=bq_sz,
+        skip_empty_decode=skip_empty_decode,
     )
 
     actual_topk_np = np.array(actual_topk)
@@ -708,6 +713,39 @@ def _ee_assert_full_rows(actual, q_lens, seq_lens, k):
         assert row.max() < limit, (
             f"token {token}: index {row.max()} past seq_len {limit}"
         )
+
+
+def test_streamindex_topk_verify_requests_counted_as_decode():
+    """MTP verify requests counted in distribution[0] select like mixed ones.
+
+    With reorder_batch_threshold > 1 the runner counts (gamma+1)-token verify
+    requests as decode. The decode passes are static_q_len=1, so the kernel
+    must keep those requests out of them; the result has to match the batch
+    declared with only its one-token requests as decode.
+    """
+    q_lens = (1, 1, 1) + (4,) * 9
+    seq_lens = tuple(512 + 384 * i for i in range(len(q_lens)))
+    k = 128
+    inputs = _ee_inputs(q_lens, seq_lens, seed=5)
+    np.testing.assert_array_equal(inputs["distribution"], [3, 3, 12])
+
+    def run(distribution):
+        args = {name: jnp.asarray(value) for name, value in inputs.items()}
+        args["distribution"] = jnp.asarray(distribution, jnp.int32)
+        return np.asarray(
+            streamindex_topk(
+                **args,
+                k=k,
+                compression_ratio=1,
+                num_kv_pages_per_block=_EE_BKV_P,
+                num_queries_per_block=(1, _EE_BQ_SZ, _EE_BQ_SZ),
+            )
+        )
+
+    as_decode = run([12, 12, 12])
+    as_mixed = run([3, 3, 12])
+    _ee_assert_full_rows(as_mixed, q_lens, seq_lens, k)
+    _ee_assert_same_selection(as_decode, as_mixed)
 
 
 def test_streamindex_topk_early_exit_all_short():
@@ -1486,6 +1524,249 @@ class TestChunkedPipelining:
         assert "_scheduling_group_id" not in hlo, (
             "an indivisible chunk_tokens emitted more than one chunk; the"
             " fallback that the cases above rely on has changed")
+
+
+# fmt: off
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "T_list, chunk_tokens, drops_statically",
+    [
+        # Eight decodes then a prefill: chunk 0 keeps its DECODE passes (the
+        # runtime branch is taken), chunks 1-3 start past max_num_seqs=9 and
+        # drop theirs statically.
+        pytest.param((1,) * 8 + (120,), 32, True, id="decodes_in_chunk0"),
+        # Ten decodes: the batched pass covers [0, 8), the ragged remainder
+        # pass [8, 10) -- both live in chunk 0 only.
+        pytest.param((1,) * 10 + (118,), 32, True, id="ragged_remainder"),
+        # Chunks narrower than max_num_seqs: chunk 1 starts at token 4 < 8, so
+        # it must keep its DECODE passes (it holds decode rows 4-7), so the
+        # census must not shrink.
+        pytest.param((1,) * 8, 4, False, id="decode_rows_past_chunk0"),
+        # No q_len-1 sequence (the MTP case): chunk 0 takes the MIXED-only
+        # branch at runtime, the rest drop the passes statically.
+        pytest.param((4,) * 8 + (96,), 32, True, id="no_decode_mtp_like"),
+        pytest.param((40, 88), 32, True, id="prefill_only"),
+    ],
+)
+# fmt: on
+def test_skip_empty_decode_chunked_is_exact(T_list, chunk_tokens, drops_statically):
+    """Dropping DECODE passes from chunks that hold no decode row is exact.
+
+    Bitwise against the same chunked call without the flag (same kernels on
+    the rows that matter, so the same order), and as a set against the
+    unchunked call. The HLO kernel census is the positive control: the flag
+    must actually remove DECODE launches where it should, or the comparison
+    is vacuous -- and must keep them in a chunk that holds decode rows.
+    """
+    B = len(T_list)
+    S_list = (512,) * B
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B), 128, 4, 128)
+    common = (inputs, T_list, S_list, 128, 1, 8, 2, _HAS)
+    base_kwargs = _chunk_call_kwargs(*common, chunk_tokens)
+    skip_kwargs = dict(base_kwargs, skip_empty_decode_chunked=True)
+
+    base_hlo = streamindex_topk.lower(**base_kwargs).as_text()
+    skip_hlo = streamindex_topk.lower(**skip_kwargs).as_text()
+    assert "_scheduling_group_id" in skip_hlo, "did not chunk"
+    n_base = base_hlo.count("StreamIdxTC-d-")
+    n_skip = skip_hlo.count("StreamIdxTC-d-")
+    if drops_statically:
+        assert n_skip < n_base, (
+            f"the flag removed no DECODE launch ({n_skip} vs {n_base})")
+    else:
+        assert n_skip == n_base, (
+            f"the flag dropped DECODE passes from a chunk holding decode rows"
+            f" ({n_skip} vs {n_base})")
+
+    base = np.array(streamindex_topk(**base_kwargs))
+    skip = np.array(streamindex_topk(**skip_kwargs))
+    unchunked = np.array(streamindex_topk(**_chunk_call_kwargs(*common, None)))
+    np.testing.assert_array_equal(
+        skip, base,
+        err_msg="skip_empty_decode_chunked changed the chunked output")
+    np.testing.assert_array_equal(
+        np.sort(skip, axis=-1), np.sort(unchunked, axis=-1),
+        err_msg="skip_empty_decode_chunked disagrees with the unchunked call")
+
+
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,bkv_p",
+    [
+        # MTP decode buckets: every request q_len 4 (the MIXED pass at bq 4).
+        pytest.param((4,), (9001,), 1, 0, 8, id="b1"),
+        pytest.param(
+            (4, 4, 4), (9001, 2052, 260), 1, 0, 8, id="b3_block_and_page_edges"
+        ),
+        pytest.param(
+            (4, 4), (8 * 9000 + 3, 8 * 2047 + 1), 8, 3, 32, id="dcp8_rank3_bkvp32"
+        ),
+        # Prefill-like rows in a small bucket: q_len not a multiple of 4,
+        # causal limits that vary inside a block.
+        pytest.param((4, 21), (5003, 3021), 1, 0, 16, id="partial_q_blocks"),
+        # A rank owning nothing of a short sequence.
+        pytest.param((4, 4), (9, 8 * 4000), 8, 5, 16, id="dcp8_rank5_empty_seq"),
+    ],
+)
+# fmt: on
+def test_decode_pack_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p):
+    """TPU_STREAMIDX_DECODE_PACK (packed body + page-major KV) is exact.
+
+    Indices and scores bitwise against the same call with the flag off. The
+    kernel name in the HLO is the positive control: the packed, page-major
+    kernel must be the one that ran, or the comparison is vacuous.
+    """
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    pages_per_seq = 40
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, 4, bkv_p, _SAL, None, return_scores=True
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array([0, 0, B], jnp.int32)
+    kwargs["skip_empty_decode"] = True
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, decode_pack=True).as_text()
+    assert "-pk-pm" in on_hlo and "-pk-pm" not in off_hlo, "packed kernel not built"
+
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    on_idx, on_scores = streamindex_topk(**kwargs, decode_pack=True)
+    np.testing.assert_array_equal(
+        np.array(on_idx), np.array(off_idx), err_msg="decode_pack changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
+        err_msg="decode_pack changed scores")
+
+
+# fmt: off
+@pytest.mark.parametrize("decode_ring", [2, 6, 8])
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk",
+    [
+        # Every visible key is in the top-k (k = 2048), so every score of the
+        # pass is compared; one-page blocks give more steps than ring slots.
+        pytest.param((4, 4, 4), (2000, 1537, 260), 1, 0, 1, None, id="all_keys_b3"),
+        pytest.param(
+            (4, 4, 4, 4, 4), (8 * 1900 + 3, 8 * 1500 + 1, 8 * 300, 9, 8 * 2047),
+            8, 3, 1, None, id="all_keys_dcp8_rank3",
+        ),
+        # Long contexts at the served block sizes.
+        pytest.param((4, 4, 4), (9001, 2052, 260), 1, 0, 16, None, id="b3_bkvp16"),
+        pytest.param(
+            (4, 4), (8 * 9000 + 3, 8 * 2047 + 1), 8, 3, 32, None, id="dcp8_rank3_bkvp32"
+        ),
+        # q_len not a multiple of 4, and requests cut by chunks.
+        pytest.param((4, 21), (5003, 3021), 1, 0, 16, None, id="partial_q_blocks"),
+        pytest.param(
+            (4, 4, 20, 36), (9001, 2052, 5003, 3021), 1, 0, 8, 16, id="chunked"
+        ),
+    ],
+)
+# fmt: on
+def test_decode_ring_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk,
+                                decode_ring):
+    """TPU_STREAMIDX_DECODE_RING (manual KV ring, resident q and weights) is exact.
+
+    Indices and scores bitwise against the packed page-major emit_pipeline
+    pass on the same inputs. The kernel name in the HLO is the positive
+    control: the ring kernel must be the one that ran, or the comparison is
+    vacuous.
+    """
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    pages_per_seq = 40
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, 4, bkv_p, _SAL, chunk, return_scores=True
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array([0, 0, B], jnp.int32)
+    kwargs.update(skip_empty_decode=True, decode_pack=True)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    tag = f"-pk-pm-rg{decode_ring}"
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, decode_ring=decode_ring).as_text()
+    assert tag in on_hlo and "-rg" not in off_hlo, "ring kernel not built"
+
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    on_idx, on_scores = streamindex_topk(**kwargs, decode_ring=decode_ring)
+    n_tok = sum(T_list)
+    assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        np.array(on_idx), np.array(off_idx), err_msg="decode_ring changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
+        err_msg="decode_ring changed scores")
+
+
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk",
+    [
+        # MTP decode: no q_len-1 row, the skip-empty cond takes the MIXED-only
+        # branch and the lazy DECODE schedules are never built.
+        pytest.param((4,), (9001,), 1, 0, 32, None, id="b1_mtp"),
+        pytest.param((4, 4, 4), (8 * 9000 + 3, 8 * 2047 + 1, 260), 8, 3, 16, None,
+                     id="b3_dcp8_rank3"),
+        # q_len-1 rows: the DECODE passes run, on schedules built in the branch
+        # (batched pass empty at 2 decodes, remainder pass not).
+        pytest.param((1, 1, 4, 4), (5000, 777, 9001, 260), 1, 0, 16, None,
+                     id="decode_rows_lazy"),
+        pytest.param((1, 1, 1, 1, 1, 4, 21), (5000, 777, 3000, 9, 8 * 4000, 9001, 3021),
+                     8, 5, 16, None, id="decode_batched_dcp8_rank5"),
+        # Chunked: the MIXED schedule branchless, DECODE ones eager (unchanged).
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64,
+                     id="chunked"),
+    ],
+)
+# fmt: on
+def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
+    """TPU_STREAMIDX_SHARED_META builds the same kernel operands, so the same result.
+
+    Indices and scores bitwise against the same call with the flag off. The
+    positive control is structural: the flag must remove exactly the MIXED
+    schedule's empty-pass cond from the lowered program, or nothing changed.
+    Whether XLA then keeps one copy per step is a whole-program decision (a
+    two-call toy keeps two; the served 78-layer program keeps one), so it is
+    checked on the served program's profile, not here.
+    """
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    pages_per_seq = 40
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, 4, bkv_p, _SAL, chunk, return_scores=True
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(skip_empty_decode=True, skip_empty_decode_chunked=True,
+                  decode_pack=True)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, shared_meta=True).as_text()
+    n_off, n_on = off_hlo.count("stablehlo.case"), on_hlo.count("stablehlo.case")
+    assert n_on == n_off - 1, f"MIXED cond not dropped ({n_off} -> {n_on})"
+
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    on_idx, on_scores = streamindex_topk(**kwargs, shared_meta=True)
+    n_tok = sum(T_list)
+    assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        np.array(on_idx), np.array(off_idx), err_msg="shared_meta changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
+        err_msg="shared_meta changed scores")
 
 
 def main(argv):

@@ -38,7 +38,13 @@ from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     fused_moe_decode_runner_forward,
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
-from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+from vllm_torchtpu.layers.adapter.moe_tp_decode import (
+    bind_routed_experts_runner,
+    moe_tp_decode_supported,
+)
+from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+    moe_tp_decode_nvfp4_supported,
+)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -84,6 +90,7 @@ class VllmMoERunner(MoERunner):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        bind_routed_experts_runner(self)
         self._take_over_moe_quant_config_init()
         if isinstance(self.router, RoutingSimulatorRouter):
             # With VLLM_MOE_ROUTING_SIMULATION_STRATEGY set, the simulator
@@ -171,9 +178,10 @@ class VllmMoERunner(MoERunner):
         ):
             return True
         # A layer armed by moe_tp_decode reduces shared + routed in its op.
-        if moe_tp_decode_supported(self._quant_method) and not getattr(
-            self.moe_config, "skip_final_all_reduce", False
-        ):
+        if (
+            moe_tp_decode_supported(self._quant_method)
+            or moe_tp_decode_nvfp4_supported(self._quant_method)
+        ) and not getattr(self.moe_config, "skip_final_all_reduce", False):
             return True
         if not envs.USE_MOE_FUSED_EP_KERNEL or getattr(
             self.moe_config, "skip_final_all_reduce", False

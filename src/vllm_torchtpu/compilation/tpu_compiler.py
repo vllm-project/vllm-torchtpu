@@ -48,7 +48,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, mk_envs, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
@@ -56,6 +56,44 @@ from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+_multihost_topology_tag: str = ""
+
+
+def format_multihost_topology_tag(entries: list[Any] | tuple[Any, ...]) -> str:
+    """Format a deterministic short tag for a multi-host rank->device topology.
+
+    Each entry is ``(rank, device_id, coords, core_on_chip)`` (or a prefix).
+    Sorting by ``rank`` makes the tag invariant to gather order and identical
+    across every rank of the pod, while separating ``z=0``-first vs ``z=1``-first
+    multi-host slices whose PjRt ``DeviceAssignment`` differs under identical
+    ``TPU_CHIPS_PER_HOST_BOUNDS``.
+    """
+    if not entries:
+        return ""
+    canonical = []
+    for item in entries:
+        rank = int(item[0])
+        dev_id = int(item[1])
+        coords = [int(c) for c in (item[2] if len(item) > 2 else ())]
+        core = int(item[3]) if len(item) > 3 else 0
+        canonical.append([rank, dev_id, coords, core])
+    canonical.sort(key=lambda x: x[0])
+    digest = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":")).encode()
+    ).hexdigest()[:8]
+    return f"mh_{digest}"
+
+
+def set_multihost_topology_tag(tag: str) -> None:
+    """Record the active pod's multi-host rank->device topology tag (or ``""``)."""
+    global _multihost_topology_tag
+    _multihost_topology_tag = str(tag or "")
+
+
+def get_multihost_topology_tag() -> str:
+    """Return the active pod's multi-host rank->device topology tag (or ``""``)."""
+    return _multihost_topology_tag
 
 
 @dataclasses.dataclass
@@ -85,6 +123,7 @@ class TpuCompilationHandle:
     signature: tuple | None = None
     was_wrapped: bool = False
     fingerprint: str | None = None
+    device_topology: str = ""
 
 
 _tpu_backend = TpuBackend()
@@ -109,6 +148,35 @@ _PROCESS_START = time.time()
 
 _peer_wait = threading.local()
 _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
+
+# Every artifact this process compiled, replayed or loaded, by (cache dir, vLLM
+# key), on a start that arms the decode megakernel or the capture
+# (mk_envs.armed()): how it came (`compiled`, `replayed` from a peer, `loaded`
+# from this rank's own artifact, `recompiled` after a refused load,
+# `handed_over` from another trace's runnable, shape_variants) and the
+# `_graph_fingerprint` of the graph its executable was built from (the saved
+# one for a loaded artifact; None where peer replay is off, which computes
+# none). The megakernel's identity line reads its step's pieces here.
+ARTIFACTS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _note_artifact(
+    cache_dir: str | None,
+    key: str | None,
+    how: str,
+    fingerprint: str | None,
+    graph: fx.GraphModule,
+) -> None:
+    if not mk_envs.armed():
+        return
+    if cache_dir is not None and key is not None:
+        sig = repr(shape_variants.graph_signature(graph)).encode()
+        ARTIFACTS[(cache_dir, key)] = {
+            "how": how,
+            "graph_fp": fingerprint,
+            # (the graph's input shapes and dtypes, which its code may not spell)
+            "signature_fp": hashlib.sha256(sig).hexdigest()[:16],
+        }
 
 
 @contextlib.contextmanager
@@ -208,7 +276,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
+    # Stage-3 load submit after the forward dispatch (same submits).
+    "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
+    # New-request prompt arrays (core/prompt_token_array.py).
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
+    # Garbage collections at waits (runner/gc_at_waits.py).
+    "VLLM_TPU_GC_AT_WAITS",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
     # Run:AI streamer host buffer cap; changes CPU streaming buffers during
@@ -239,10 +313,17 @@ _TPU_COMPILE_ENV_IGNORED = {
     "RAIDEN_STORAGE_TYPE",
     # Compiles the same spec-decode artifacts, just eagerly at startup.
     "SPEC_WARMUP",
+    "TPU_PRECOMPILE_SPEC_MIXED",
     "TORCH_TPU_BASE_PORT",
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
+    # A host memory log line every N seconds from a side thread.
+    "TPU_HOST_MEMORY_LOG_S",
+    # A profiler window over serving steps; the programs are the same.
+    "TPU_AUTO_PROFILE_START_STEP",
+    "TPU_AUTO_PROFILE_NUM_STEPS",
+    "TPU_AUTO_PROFILE_DIR",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
@@ -253,6 +334,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # num_gpu_blocks are the same either way, only the block ids differ.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
+    # Offloading tier entries and hit length only.
+    "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
+    # Offloading tier LRU order only.
+    "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Reloads newly compiled executables from their serialized artifact to drop
     # compile-only host metadata without changing the artifact bytes.
@@ -272,6 +357,20 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-side prompt path only: API-server tokenization and prompt checks,
+    # and the prompt ids and block hashes the engine core receives.
+    "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR",
+    "VLLM_TPU_SEND_NEW_PROMPT_IDS",
+    "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK",
+    # Engine-core step timing and scheduling order only; every step keeps a
+    # compiled step size.
+    "TPU_DEFER_STEP",
+    "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
+    "TPU_PREFIX_AWARE_SHORT_PROMPTS",
+    "VLLM_TPU_FOLLOW_SHARED_PREFIX",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -291,6 +390,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
     "vllm_torchtpu/layers/adapter/pcp_kv_gather.py",
+    "vllm_torchtpu/layers/adapter/cp_mla_attention.py",
+    "vllm_torchtpu/layers/adapter/turboquant_attention.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
@@ -300,6 +401,18 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
+    "vllm_torchtpu/layers/adapter/moe_tp_decode_nvfp4.py",
+    # The HBM-streaming LM head op.
+    "vllm_torchtpu/layers/adapter/lm_head_hbm.py",
+    # The V-space DCP merge operand op (TPU_DCP_MERGE_VSPACE_FUSED).
+    "vllm_torchtpu/layers/adapter/dcp_vspace.py",
+    # The small collectives and the fused o_proj all-reduce ops, and the
+    # prefill token split's rotated collectives and fused projection ops.
+    "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
+    "vllm_torchtpu/layers/adapter/prefill_token_split.py",
+    # Still listed: on this base `pp_shift.py` is a second caller, so the
+    # module stays even though the fused EP op no longer needs it.
+    "vllm_torchtpu/distributed/sharded_jax_op.py",
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
@@ -309,6 +422,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
+    # The DCP merge registers its lse rescale kernel here.
+    "vllm_torchtpu/distributed/dcp_comm.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
@@ -325,6 +440,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/kv_cache_spec_normalizer.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
+    "vllm_torchtpu/layers/adapter/rmsnorm.py",
+    "vllm_torchtpu/kernels/fused_add_rmsnorm.py",
     "vllm_torchtpu/layers/adapter/quantization",
     "vllm_torchtpu/layers/adapter/vision_attention.py",
     "vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
@@ -338,6 +455,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
+    # The MTP KV-only pass registers its cache-write op here.
+    "vllm_torchtpu/spec_decode/mtp_kv_only.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -381,6 +500,74 @@ def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
     ]
 
 
+# The decode megakernel's sources behind custom-op boundaries: the
+# decode-step capture's donating row op (TPU_MK_CAPTURE), and the megakernel
+# program module and the HBM read meter it calls, both Pallas custom ops.
+# Hashed only on a start that arms the megakernel or the capture
+# (mk_envs.armed()). On any other start no compiled graph reaches them, and
+# the meter, which sits under vllm_torchtpu/kernels, leaves that folder's set,
+# so the key is the one of the tree without them.
+_MK_RUNTIME_CACHE_KEY_PATHS = (
+    "vllm_torchtpu/runner/mk_capture.py",
+    "vllm_torchtpu/runner/mk_program.py",
+    "vllm_torchtpu/kernels/experimental/stream_meter.py",
+)
+
+# Megakernel switches (mk_envs) no compiled graph reads; the key leaves them
+# out on an armed start too.
+_MK_COMPILE_ENV_IGNORED = {
+    # Output folders of the job's pod (CDK_OUTPUT_DIR, set per pod by the
+    # job launcher) and the decode-step capture's fallback folder, which
+    # defaults to it: file destinations only.
+    "CDK_OUTPUT_DIR",
+    "TPU_MK_CAPTURE_FALLBACK_DIR",
+    # The cut op's module looped alone after a served call and profiled from
+    # the op's host code: no compiled graph reads them.
+    "TPU_MK_CUT_OPLOOP",
+    "TPU_MK_CUT_OPLOOP_CALLS",
+    "TPU_MK_CUT_OPLOOP_REARM_CALLS",
+    "TPU_MK_CUT_OPLOOP_PROFILE_CALLS",
+    "TPU_MK_CUT_OPLOOP_PROFILE_RANKS",
+    "TPU_MK_CUT_OPLOOP_HOLD",
+    "TPU_MK_CUT_FLAGS_LOG",
+    # The cut op's read-back puts the step's pages back before its stock step
+    # and reads the slots each step changed, from host code.
+    "TPU_MK_READBACK_PLACEMENT",
+    "TPU_MK_READBACK_SENTINEL",
+    # The executable cache evicted once the weights are loaded, from host code.
+    "TPU_EVICT_PROGRAMS_AFTER_LOAD",
+    # The cut op's digests of the operands it only reads, at bind and in the
+    # adapter's status.
+    "TPU_MK_RO_DIGEST",
+    # The cut op's checks of the engine tensors it takes in place, at bind,
+    # after its first call and in the adapter's status.
+    "TPU_MK_ENGINE_CHECK",
+    # The megakernel step program's share order: the program's own graph,
+    # whose compile-cache folder carries it in its name (MkEngine._build).
+    "TPU_MK_CUT_SHARE_ORDER",
+    # Per-step records (runner/step_record.py) and per-step host phase
+    # logging (runner/host_phases.py), from host code.
+    "VLLM_TPU_STEP_RECORD",
+    "VLLM_TPU_HOST_PHASES",
+    # The HBM account's allocator and tensor logs at load, KV allocation and
+    # engine ready (worker/hbm_account.py), from host code.
+    "TPU_HBM_ACCOUNT",
+    "TPU_HBM_ACCOUNT_DETAIL_RANKS",
+}
+
+# Megakernel switches no compiled graph reads that an armed start's key holds
+# at the value given here, whatever the env sets, so turning one moves no key.
+_MK_COMPILE_ENV_FIXED = {
+    # The cut op's bind digests (CutOp._digests): host code at bind.
+    "TPU_MK_CUT_DIGESTS": True,
+    # The cut op's read-back: which admitted steps get one, and which ranks
+    # read the rows (MkEngine._mk_step, CutOp's read-back), from host code.
+    "TPU_MK_CUT_READBACK": 0,
+    "TPU_MK_CUT_READBACK_AT": [],
+    "TPU_MK_READBACK_ROWS_ALL": True,
+}
+
+
 def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
     """Return runtime source files that affect TPU custom-op lowering."""
     files_by_relpath: dict[str, Path] = {}
@@ -407,6 +594,12 @@ def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
         if key in excluded_files or key.startswith(excluded_dirs)
     ]:
         del files_by_relpath[relpath]
+    armed = mk_envs.armed()
+    for rel_path in _MK_RUNTIME_CACHE_KEY_PATHS:
+        if armed:
+            files_by_relpath[rel_path] = repo_root / rel_path
+        else:
+            files_by_relpath.pop(rel_path, None)
 
     if envs.TPU_KERNEL_ITER_MODE:
         for relpath in _reloadable_kernel_relpaths(repo_root):
@@ -457,6 +650,24 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         except Exception as exc:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
+            )
+    return factors
+
+
+def _mk_compile_env_factors() -> dict[str, Any]:
+    """Return the megakernel switches an armed start's compile key takes."""
+    factors = {}
+    for name, getter in mk_envs.environment_variables.items():
+        if name in _MK_COMPILE_ENV_IGNORED:
+            continue
+        if name in _MK_COMPILE_ENV_FIXED:
+            factors[name] = _MK_COMPILE_ENV_FIXED[name]
+            continue
+        try:
+            factors[name] = getter()
+        except Exception as exc:
+            logger.warning(
+                "Skipping megakernel compile environment variable %s: %s", name, exc
             )
     return factors
 
@@ -522,6 +733,10 @@ def compute_tpu_compilation_hash(
             "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         }
+    if topo_tag := get_multihost_topology_tag():
+        factors["multihost_device_topology"] = topo_tag
+    if mk_envs.armed():
+        factors["mk_env"] = _mk_compile_env_factors()
 
     repo_root = Path(__file__).resolve().parents[2]
     hash_obj = hashlib.sha256(
@@ -573,6 +788,31 @@ def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     return graph, True
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """The XLA options of one bucket's program: without shared code functions
+    when the bucket is at most TPU_NO_CODE_FUNCTIONS_MAX_TOKENS tokens."""
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """A context that compiles one bucket's program with its code layout
+    options (code_layout_overrides); an empty context when it has none."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 def _single_size(compile_range: Range) -> int | None:
     """The token bucket a compile range pins, or None for a size range."""
     return compile_range.start if compile_range.is_single_size() else None
@@ -622,6 +862,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         self._config_hash: str | None = None
         # additional_config["tpu_artifact_store"], also read in compile_factors.
         self._store_enabled = False
+        # The saved graph fingerprint of the artifact `_replay` last rebuilt.
+        self.replayed_fingerprint: str | None = None
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
@@ -766,6 +1008,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -805,7 +1048,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        with torch._guards.tracing(tracing_ctx), code_layout_options(size):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -886,6 +1129,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -896,7 +1140,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -977,7 +1221,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs, size)
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1017,6 +1261,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 signature=shape_variants.graph_signature(graph),
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                device_topology=get_multihost_topology_tag(),
             )
             if fingerprint is not None:
                 fp_tmp = f"{path}{_FP_SUFFIX}.{os.getpid()}.tmp"
@@ -1095,6 +1340,12 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
         elif payload.was_wrapped != was_wrapped:
             reason = "output-tuple wrapping differs from the saved graph"
+        elif getattr(payload, "device_topology", "") != get_multihost_topology_tag():
+            reason = (
+                "multi-host device topology differs from the saved graph "
+                f"({getattr(payload, 'device_topology', '')!r} vs "
+                f"{get_multihost_topology_tag()!r})"
+            )
         elif fingerprint is not None and payload.fingerprint != fingerprint:
             reason = (
                 f"built from a different graph ({payload.fingerprint} vs {fingerprint})"
@@ -1106,7 +1357,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             return None
 
         try:
-            return _deserialize_entry(payload.entry)
+            compiled_fn = _deserialize_entry(payload.entry)
+            self.replayed_fingerprint = payload.fingerprint
+            return compiled_fn
         except Exception as e:
             logger.warning(
                 "[TpuCompilerAdaptor] Could not replay artifact %s, recompiling: %s",
@@ -1342,6 +1595,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         if key is not None and size is not None:
             elsewhere = shape_variants.runnable_for(self.cache_dir, key, graph, size)
             if elsewhere is not None:
+                _note_artifact(self.cache_dir, key, "handed_over", None, graph)
                 return elsewhere, None
 
         logger.info(
@@ -1373,6 +1627,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1391,8 +1646,12 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
-        """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
+        """Compile `graph` or replay a local/peer artifact when `save_path` is set.
+
+        `size` is the bucket's token count when it is one size, for its code
+        layout options (`code_layout_options`)."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
         # first because _ensure_tuple_output rewrites the output node in place
         # and vLLM keeps its own reference to `graph`. Only the output node
@@ -1410,6 +1669,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             compiled_fn = self._replay(save_path, graph, was_wrapped)
             if compiled_fn is not None and key is not None:
                 handle = (key, save_path, was_wrapped)
+                _note_artifact(
+                    self.cache_dir, key, "loaded", self.replayed_fingerprint, graph
+                )
 
         # Another rank of this host compiled, or is compiling, this bucket:
         # replay its artifact instead of tracing, lowering and compiling it
@@ -1463,6 +1725,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 if store_path is not None and peer_path != store_path:
                     self._link_artifact(peer_path, store_path)
+                _note_artifact(self.cache_dir, key, "replayed", fingerprint, graph)
 
         if compiled_fn is None:
             # Persist torch's bundled AOTAutograd entry -- the aot_autograd wrapper
@@ -1485,7 +1748,9 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
+            _note_artifact(self.cache_dir, key, "compiled", fingerprint, graph)
             handle = (
                 (key, save_path, was_wrapped)
                 if saved and key is not None and save_path is not None
@@ -1540,6 +1805,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         # another trace compiled (see shape_variants.runnable_for).
         elsewhere = shape_variants.runnable_for(self.cache_dir, key, graph, size)
         if elsewhere is not None:
+            _note_artifact(self.cache_dir, key, "handed_over", None, graph)
             return elsewhere
 
         logger.info("[TpuCompilerAdaptor] Loading compiled artifact from %s", path)
@@ -1551,7 +1817,11 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph, was_wrapped = _ensure_tuple_output(graph)
 
         compiled_fn = self._replay(path, graph, was_wrapped)
-        if compiled_fn is None:
+        if compiled_fn is not None:
+            _note_artifact(
+                self.cache_dir, key, "loaded", self.replayed_fingerprint, graph
+            )
+        else:
             fingerprint = (
                 _graph_fingerprint(graph)
                 if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
@@ -1568,7 +1838,9 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
+            _note_artifact(self.cache_dir, key, "recompiled", fingerprint, graph)
             # The save replaced `path` with a new file, so a store entry that
             # was a link to the stale one would still hand out the stale
             # artifact on the next miss: point it at the new file.

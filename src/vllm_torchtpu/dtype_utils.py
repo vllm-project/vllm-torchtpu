@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm_torchtpu.gdn_pool_layout import TURBOQUANT_KV_CACHE_DTYPES
+
 # TPU supports fp8 as a storage dtype, but it does not support converting from
 # uint8 to fp32 directly. Because of this, TPU uses a different dtype mapping
 # than GPU.
@@ -30,6 +32,7 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
+    **dict.fromkeys(TURBOQUANT_KV_CACHE_DTYPES, torch.uint8),
 }
 
 

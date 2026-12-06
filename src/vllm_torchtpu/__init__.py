@@ -16,6 +16,7 @@
 # other modules are imported.
 import vllm_torchtpu.env_override  # noqa: F401
 from vllm_torchtpu import envs
+from vllm_torchtpu.block_pool_marks import BLOCKS_HASHED_THIS_STEP
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -796,7 +797,7 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
 
 def _patch_vllm_offloading_config_build() -> None:
-    """Adapt vLLM's OffloadingConfig construction to TPU PCP.
+    """Adapt vLLM's OffloadingConfig construction to TPU PCP and DCP.
 
     ``build_offloading_config`` scales each group's ``tokens_per_block`` by
     DCP only (it records ``pcp_size`` in the parallel config but never
@@ -810,22 +811,103 @@ def _patch_vllm_offloading_config_build() -> None:
     returns logical hash sizes while the group sizes stay rank-local).
     Each group's ``sliding_window_size_in_chunks`` is recomputed against the
     logical chunk span for the same reason.
+
+    Under DCP, older vLLM scales a group's ``tokens_per_block`` only when its
+    spec is an ``AttentionSpec``. A model whose layers mix cache shapes in one
+    group (GLM-5.2: MLA latent + sparse indexer K, a
+    ``UniformTypeKVCacheSpecs``) keeps the rank-local block size while
+    ``tokens_per_hash`` is ``block_size * dcp``, so the build asserts at engine
+    init. Every attention leaf is DCP-sharded on TPU, so such groups span
+    ``block_size * dcp`` tokens as well.
     """
+    import math
     import sys
     from dataclasses import replace
 
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         config as offloading_config_module,
     )
-    from vllm.v1.kv_cache_interface import iter_layer_specs
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        UniformTypeKVCacheSpecs,
+        iter_layer_specs,
+    )
 
     if getattr(offloading_config_module, "_tpu_offloading_config_patch", False):
         return
 
     original_build = offloading_config_module.build_offloading_config
 
+    def _dcp_sharded(spec) -> bool:
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            return all(
+                isinstance(leaf, AttentionSpec) for leaf in spec.kv_cache_specs.values()
+            )
+        return isinstance(spec, AttentionSpec)
+
+    def build_offloading_config_dcp(vllm_config, kv_cache_config, dcp):
+        # Let the original build pass its block/hash assert with a hash unit
+        # that divides every rank-local group size, then restate each
+        # DCP-sharded group at its logical span and restore the real
+        # tokens_per_hash.
+        from vllm.v1.core import kv_cache_utils
+
+        _, tokens_per_hash = kv_cache_utils.resolve_kv_cache_block_sizes(
+            kv_cache_config, vllm_config
+        )
+        local_unit = math.gcd(
+            tokens_per_hash,
+            *(g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups),
+        )
+        saved_resolve = offloading_config_module.resolve_kv_cache_block_sizes
+
+        def resolve_local(kv_cache_config, vllm_config):
+            scheduler_block_size, _ = saved_resolve(kv_cache_config, vllm_config)
+            return scheduler_block_size, local_unit
+
+        offloading_config_module.resolve_kv_cache_block_sizes = resolve_local
+        try:
+            config = original_build(vllm_config, kv_cache_config)
+        finally:
+            offloading_config_module.resolve_kv_cache_block_sizes = saved_resolve
+
+        specs_by_layers = {
+            tuple(g.layer_names): g.kv_cache_spec
+            for g in kv_cache_config.kv_cache_groups
+        }
+        groups = []
+        for group in config.groups:
+            spec = specs_by_layers[tuple(group.layer_names)]
+            tokens_per_block = spec.block_size * (dcp if _dcp_sharded(spec) else 1)
+            groups.append(replace(group, tokens_per_block=tokens_per_block))
+        for group in groups:
+            assert group.tokens_per_block % tokens_per_hash == 0, (
+                f"tokens_per_block={group.tokens_per_block} not "
+                f"divisible by tokens_per_hash={tokens_per_hash} after "
+                f"DCP scaling (dcp={dcp})"
+            )
+        blocks_per_chunk = config.cache.blocks_per_chunk
+        tokens_per_chunk = config.extra_config.get("block_size")
+        if tokens_per_chunk is not None:
+            # The original sized chunks against the rank-local block.
+            assert len({g.tokens_per_block for g in groups}) == 1
+            assert int(tokens_per_chunk) % groups[0].tokens_per_block == 0
+            blocks_per_chunk = int(tokens_per_chunk) // groups[0].tokens_per_block
+        return replace(
+            config,
+            groups=tuple(groups),
+            cache=replace(
+                config.cache,
+                tokens_per_hash=tokens_per_hash,
+                blocks_per_chunk=blocks_per_chunk,
+            ),
+        )
+
     def build_offloading_config_tpu(vllm_config, kv_cache_config):
         pcp = vllm_config.parallel_config.prefill_context_parallel_size
+        dcp = vllm_config.parallel_config.decode_context_parallel_size
+        if pcp <= 1 and dcp > 1:
+            return build_offloading_config_dcp(vllm_config, kv_cache_config, dcp)
         if pcp <= 1:
             return original_build(vllm_config, kv_cache_config)
 
@@ -893,7 +975,7 @@ def _patch_vllm_offloading_config_build() -> None:
     if connector_module is not None:
         connector_module.build_offloading_config = build_offloading_config_tpu
 
-    logger.info("Applied TPU patch: PCP-aware OffloadingConfig build.")
+    logger.info("Applied TPU patch: CP-aware OffloadingConfig build.")
 
 
 def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
@@ -1340,19 +1422,139 @@ def _patch_vllm_offload_fine_prefix_alignment() -> None:
     )
 
 
+# Children a TPUMultiConnector may pair with the Raiden P/D connector without
+# changing what the DCP identity patches assume: the Raiden CPU offload tier
+# copies whole rank-local pages (any interleave) and takes its tokens_per_hash
+# from the runtime resolve (_patch_vllm_offloading_config_build).
+_RAIDEN_IDENTITY_COMPANIONS = frozenset({"TPURaidenOffloadingConnector"})
+
+
+def _raiden_children(kv_transfer_config) -> list[dict] | None:
+    """The children of a TPUMultiConnector made of Raiden connectors only.
+
+    Returns [] for a plain TPURaidenConnector config and None for anything
+    else (another connector, or a multi-connector with a foreign child)."""
+    if kv_transfer_config.kv_connector == "TPURaidenConnector":
+        return []
+    if kv_transfer_config.kv_connector != "TPUMultiConnector":
+        return None
+    children = (kv_transfer_config.kv_connector_extra_config or {}).get(
+        "connectors"
+    ) or []
+    raiden = [c for c in children if c.get("kv_connector") == "TPURaidenConnector"]
+    if len(raiden) != 1 or not all(
+        c.get("kv_connector") in _RAIDEN_IDENTITY_COMPANIONS
+        for c in children
+        if c is not raiden[0]
+    ):
+        return None
+    return list(children)
+
+
+def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
+    """A TPURaidenConnector producer under TPU_RAIDEN_GLM_DCP_IDENTITY, alone or
+    as the single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
+    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+        return False
+    children = _raiden_children(kv_transfer_config)
+    if children is None:
+        return False
+    if not children:
+        return bool(
+            kv_transfer_config.is_kv_producer and not kv_transfer_config.is_kv_consumer
+        )
+    (raiden,) = [c for c in children if c.get("kv_connector") == "TPURaidenConnector"]
+    return raiden.get("kv_role") == "kv_producer"
+
+
+def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
+    """Whether this connector config tolerates sub-block (fine) block hashes.
+
+    The Raiden GLM DCP identity producer reads none, and under the identity
+    transfer a Raiden CPU offload tier takes its tokens_per_hash from this same
+    resolve (_patch_vllm_offloading_config_build). A TPUMultiConnector child is
+    resolved against its own config (the child's), so the offload child must
+    reach the same answer as the engine, which sees the parent."""
+    if _is_raiden_glm_dcp_identity_producer(kv_transfer_config):
+        return True
+    return bool(
+        envs.use_raiden_glm_admission()
+        and envs.TPU_RAIDEN_GLM_DCP_IDENTITY
+        and kv_transfer_config.kv_connector in _RAIDEN_IDENTITY_COMPANIONS
+    )
+
+
+def _patch_raiden_identity_keeps_cp_interleave() -> None:
+    """Keep the configured DCP interleave under the GLM DCP identity transfer.
+
+    The pinned vLLM sets cp_kv_cache_interleave_size to the block size for any
+    KV connector (#50611, for NIXL's block-level transfers); upstream later
+    scoped that to NixlConnector and an unset interleave (#54803, #55531). The
+    identity transfer ships whole pages from producer rank k to consumer rank
+    k, so it works at any interleave both legs share, which every load checks.
+    """
+    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+        return
+    from functools import wraps
+
+    from vllm.config import VllmConfig
+
+    if VllmConfig.__dict__.get("_tpu_raiden_keep_interleave_patch", False):
+        return
+    original = VllmConfig.adjust_dcp_kv_cache_interleave_size
+
+    @wraps(original)
+    def adjust_dcp_kv_cache_interleave_size(self, kv_cache_config) -> None:
+        transfer = self.kv_transfer_config
+        # Standalone TPURaidenOffloadingConnector stores rank-local pages under
+        # GLM DCP identity, matching TPUMultiConnector on disaggregated legs.
+        keep_interleave = transfer is not None and (
+            _raiden_children(transfer) is not None
+            or (
+                envs.use_raiden_glm_admission()
+                and envs.TPU_RAIDEN_GLM_DCP_IDENTITY
+                and transfer.kv_connector in _RAIDEN_IDENTITY_COMPANIONS
+            )
+        )
+        if not keep_interleave:
+            return original(self, kv_cache_config)
+        parallel = self.parallel_config
+        if parallel.decode_context_parallel_size <= 1:
+            return
+        # The deprecated dcp_kv_cache_interleave_size still wins, as upstream.
+        if parallel.dcp_kv_cache_interleave_size > 1 and (
+            parallel.cp_kv_cache_interleave_size
+            != parallel.dcp_kv_cache_interleave_size
+        ):
+            parallel.cp_kv_cache_interleave_size = parallel.dcp_kv_cache_interleave_size
+        logger.info(
+            "[guard] Raiden GLM DCP identity kept cp_kv_cache_interleave_size=%d "
+            "(connector=%s)",
+            parallel.cp_kv_cache_interleave_size,
+            transfer.kv_connector,
+        )
+
+    VllmConfig.adjust_dcp_kv_cache_interleave_size = adjust_dcp_kv_cache_interleave_size
+    VllmConfig._tpu_raiden_keep_interleave_patch = True
+    logger.info(
+        "Applied TPU patch: Raiden GLM DCP identity keeps cp_kv_cache_interleave_size."
+    )
+
+
 def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
     """Return the fine prefix-hit unit for a single-group DCP model, or None.
 
     Opt-in: only a single full-attention (incl. MLA) group under DCP with
-    prefix caching, no PCP, no KV connector other than a CPU offloading one,
-    and an explicit ``--prefix-match-unit`` smaller than the logical block
-    (block_size * dcp). Everything else keeps upstream behavior (hash ==
-    scheduler block).
+    prefix caching, no PCP, no KV connector other than a CPU offloading one
+    or a Raiden GLM DCP identity producer, and an explicit
+    ``--prefix-match-unit`` smaller than the logical block (block_size * dcp).
+    Everything else keeps upstream behavior (hash == scheduler block).
 
     Offloading connectors chunk at the logical block and key each chunk by its
     last fine hash, so they work with a finer hash unit; see
     ``_patch_vllm_offload_fine_prefix_alignment`` for the one load case that
-    needs care.
+    needs care. A Raiden GLM DCP identity producer reads no block hashes: it
+    ships whole pages.
     """
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -1368,10 +1570,14 @@ def _dcp_fine_prefix_match_unit(kv_cache_config, vllm_config) -> int | None:
         or not cache_config.enable_prefix_caching
         or dcp <= 1
         or parallel_config.prefill_context_parallel_size != 1
-        # P/D connectors consume block hashes at block granularity.
+        # P/D connectors consume block hashes at block granularity. CPU
+        # offloading connectors do not, nor does a Raiden GLM DCP identity
+        # producer (it ships whole pages) with a Raiden offload tier next to it
+        # (keyed by the runtime hash size).
         or (
             vllm_config.kv_transfer_config is not None
             and not _is_offloading_connector(vllm_config.kv_transfer_config)
+            and not _fine_prefix_hashes_safe(vllm_config.kv_transfer_config)
         )
         or len(groups) != 1
     ):
@@ -1733,21 +1939,33 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     counter = itertools.count()
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
-        if not compile_prefix and not is_encoder:
-            prefix = getattr(self, "prefix", None)
-            if prefix:
-                compile_prefix = prefix
-            else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
-                compile_prefix = f"_tpu_instance_{next(counter)}"
-                logger.warning(
-                    "compile_prefix isolation: %s has no self.prefix; using "
-                    "non-deterministic fallback %s (its on-disk compile "
-                    "cache will not persist across restarts).",
-                    type(self).__name__,
-                    compile_prefix,
-                )
+        if not is_encoder:
+            if not compile_prefix:
+                prefix = getattr(self, "prefix", None)
+                if prefix:
+                    compile_prefix = prefix
+                else:
+                    # No self.prefix: fall back to a counter. Stable within a
+                    # process but not across restarts, so the cache won't persist.
+                    compile_prefix = f"_tpu_instance_{next(counter)}"
+                    logger.warning(
+                        "compile_prefix isolation: %s has no self.prefix; using "
+                        "non-deterministic fallback %s (its on-disk compile "
+                        "cache will not persist across restarts).",
+                        type(self).__name__,
+                        compile_prefix,
+                    )
+            from vllm_torchtpu.compilation.tpu_compiler import (
+                get_multihost_topology_tag,
+            )
+
+            topo_tag = get_multihost_topology_tag()
+            if topo_tag:
+                suffix = f"__{topo_tag}"
+                if not compile_prefix.endswith(suffix):
+                    compile_prefix = (
+                        f"{compile_prefix}{suffix}" if compile_prefix else topo_tag
+                    )
         original_init(self, compile_prefix=compile_prefix, is_encoder=is_encoder)
 
     patched_init._tpu_compile_prefix_isolation_patch = True
@@ -1927,7 +2145,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     original_gpu_cached = AuxOutputSchedulerConnector._gpu_cached
 
     def unwritten_block_ids(pool) -> set[int]:
-        return pool.__dict__.setdefault("_tpu_unwritten_block_ids", set())
+        return pool.__dict__.setdefault(BLOCKS_HASHED_THIS_STEP, set())
 
     # Every path that makes a block hittable (full blocks, partial blocks,
     # re-pointed hashes) goes through here.
@@ -1939,7 +2157,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     @functools.wraps(original_get_cached_block)
     def get_cached_block(self, block_hash, kv_cache_group_ids):
         blocks = original_get_cached_block(self, block_hash, kv_cache_group_ids)
-        unwritten = self.__dict__.get("_tpu_unwritten_block_ids")
+        unwritten = self.__dict__.get(BLOCKS_HASHED_THIS_STEP)
         if (
             blocks
             and unwritten
@@ -2004,6 +2222,12 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
     original_init = vpe.VocabParallelEmbedding.__init__
     init_signature = inspect.signature(original_init)
 
+    from vllm_torchtpu import envs as _envs
+
+    # TPU_VOCAB_EMBED_I32_BOUNDS: int32 bounds (no X64SplitLow per program
+    # input); same values, every bound is < 2**31.
+    bound_dtype = torch.int32 if _envs.TPU_VOCAB_EMBED_I32_BOUNDS else torch.int64
+
     def patched_init(self, *args, **kwargs):
         dp_vocab_group = None
         # Only the stock classes, whose forward and logits path the DP-vocab
@@ -2034,33 +2258,33 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             self.register_buffer(
                 "org_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.org_vocab_start_index, dtype=bound_dtype
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=bound_dtype),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
                 torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
+                    self.shard_indices.num_org_vocab_padding, dtype=bound_dtype
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_start_index, dtype=bound_dtype
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_end_index, dtype=bound_dtype
                 ),
                 persistent=False,
             )

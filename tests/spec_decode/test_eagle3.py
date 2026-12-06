@@ -853,7 +853,11 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
 @pytest.mark.parametrize("num_speculative_tokens", [1, 3, 8])
 @pytest.mark.parametrize("chunk_sizes", [[2], [2, 2], [3, 1]])
 @pytest.mark.parametrize("return_device", [False, True])
-def test_propose(num_speculative_tokens, chunk_sizes, return_device, device):
+def test_propose(
+    num_speculative_tokens, chunk_sizes, return_device, device, monkeypatch
+):
+    # The stub runner has no upload cache (TPU_H2D_REUSE_STEADY, on by default).
+    monkeypatch.setenv("TPU_H2D_REUSE_STEADY", "0")
     # Each variant exercises the @torch.compile draft wrappers at distinct
     # shapes; across the full parametrize sweep they otherwise accumulate past
     # dynamo's recompile_limit (8) in one process (FailOnRecompileLimitHit).
@@ -1120,6 +1124,8 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: True,
+        # TPU_H2D_REUSE_STEADY: the loop-step metadata upload.
+        _upload_unless_unchanged=lambda _key, tensor: tensor,
     )
     proposer.draft_model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=8),
@@ -1249,6 +1255,8 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: True,
+        # TPU_H2D_REUSE_STEADY: the loop-step metadata upload.
+        _upload_unless_unchanged=lambda _key, tensor: tensor,
     )
     proposer.draft_model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=8),
@@ -2072,6 +2080,16 @@ def test_index_sharing_dedupes_aliased_buffers():
     assert len(proposer._mtp_topk_buffers) == 1
 
 
+@pytest.fixture
+def table_copy_index_share(monkeypatch):
+    """The compaction / restore tests below cover IndexShare's table-copy path:
+    TPU_MTP_TOPK_INPLACE (on by default) snapshots by gather instead, and
+    TPU_H2D_REUSE_STEADY needs the real runner's upload cache."""
+    monkeypatch.setenv("TPU_MTP_TOPK_INPLACE", "0")
+    monkeypatch.setenv("TPU_H2D_REUSE_STEADY", "0")
+
+
+@pytest.mark.usefixtures("table_copy_index_share")
 def test_compact_gathers_last_token_rows_to_front():
     buf = torch.arange(6 * 4, dtype=torch.int32).reshape(6, 4)
     proposer = _mtp_proposer_with_buffer(buf.clone())
@@ -2086,6 +2104,7 @@ def test_compact_gathers_last_token_rows_to_front():
     assert torch.equal(saved[0], torch.stack([buf[1], buf[4]]))
 
 
+@pytest.mark.usefixtures("table_copy_index_share")
 def test_second_chunk_step0_clobbers_first_chunk_rows_and_restore_fixes_it():
     """The buffer is one tensor indexed by position-in-the-current-forward, so
     chunk 1's step-0 indexer write lands on chunk 0's compacted rows. The
@@ -2169,6 +2188,7 @@ def test_skip_topk_toggle_applies_with_sharing():
     assert proposer.draft_model.model.skip_topk is True
 
 
+@pytest.mark.usefixtures("table_copy_index_share")
 def test_propose_index_share_order_across_two_chunks():
     """End-to-end ordering: compact+snapshot each chunk right after its step 0,
     and restore each chunk's rows before its own loop-step forward. Which
@@ -2271,6 +2291,8 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
     import vllm_torchtpu.spec_decode.eagle3 as e3
 
     monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+    # The eager restore: the in-place one is a TPU Pallas copy of the same rows.
+    monkeypatch.setenv("TPU_MTP_TOPK_INPLACE", "0")
     device = torch.device("cpu")
     K = 3
     proposer = make_proposer(draft_tp=1, method="mtp")

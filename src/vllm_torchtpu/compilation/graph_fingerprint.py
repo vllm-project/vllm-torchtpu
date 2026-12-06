@@ -13,7 +13,9 @@
 # limitations under the License.
 """FX graph code normalization and fingerprinting for TPU peer-artifact replay."""
 
+import copy
 import hashlib
+import operator
 from typing import Any
 
 import torch
@@ -136,20 +138,63 @@ def _normalized_module_code(
             node.kwargs = orig_kwargs
 
 
+# Nodes the fingerprint may drop when nothing reads them: views and copies
+# with no side effect. Everything else -- custom ops above all, which can write
+# a cache in place without saying so in their schema -- is kept even when dead.
+_DEAD_VIEW_FUNCTIONS = frozenset({operator.getitem})
+_DEAD_VIEW_METHODS = frozenset({"contiguous", "view", "reshape", "float", "to"})
+
+
+def _keep_if_dead(node: fx.Node) -> bool:
+    if node.op == "call_function":
+        return node.target not in _DEAD_VIEW_FUNCTIONS
+    if node.op == "call_method":
+        return node.target not in _DEAD_VIEW_METHODS
+    return node.op != "get_attr"
+
+
+def _without_dead_views(graph: fx.GraphModule) -> fx.GraphModule:
+    """A copy of `graph` without the dead views `_keep_if_dead` allows to go.
+
+    A dead node is not in the program, but it is in the code, and it can carry
+    a rank: with VLLM_DCP_Q_REPLICATE vLLM's column-parallel `_local_view`
+    slices this rank's heads (`out[..., start : start + n, :]`, start from the
+    TP rank) and the MLA path never reads the slice. Left in, it gives every
+    rank its own fingerprint and nothing is ever replayed. Only side-effect-free
+    views are dropped, so a dead op that could still write something keeps its
+    rank in the hash. The graph the backend compiles is not touched.
+    """
+    try:
+        live = copy.deepcopy(graph)
+        for module in live.modules():
+            if isinstance(module, fx.GraphModule):
+                module.graph.eliminate_dead_code(is_impure_node=_keep_if_dead)
+                module.recompile()
+        return live
+    except Exception as e:
+        logger.warning(
+            "[TpuCompilerAdaptor] Fingerprinting the graph with its dead views: %s", e
+        )
+        return graph
+
+
 def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
     """Hash of the code of `graph` and its submodules and of their constants.
 
     Two ranks with the same fingerprint traced the same program, so either can
     replay the other's artifact. A rank-dependent value baked into the graph,
-    e.g. a Python int from `rank_in_group`, changes the code and so the hash.
-    Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
-    are canonicalized via `_normalized_module_code` because TorchTPU lowers
-    symmetric subgroup collectives into global SPMD HLO covering all partitions.
+    e.g. a Python int from `rank_in_group`, changes the code and so the hash,
+    unless it only feeds a dead view (`_without_dead_views`), which is not in
+    the program. Rank-local `c10d` `group_name` identifiers on symmetric
+    subgroup collectives are canonicalized via `_normalized_module_code`
+    because TorchTPU lowers symmetric subgroup collectives into global SPMD
+    HLO covering all partitions.
     None if the graph cannot be hashed (including when a group cannot be
     resolved or a non-symmetric collective is present); its artifact is then
     only replayed by the rank that saved it.
     """
     try:
+        graph = _without_dead_views(graph)
         h = hashlib.sha256()
         canonical_by_raw: dict[str, str] = {}
         for name, module in graph.named_modules():

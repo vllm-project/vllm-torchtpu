@@ -19,10 +19,8 @@ https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/quantization/turbo
 
 * **MSE keys (`4bit_nc`, `k3v4_nc`, `3bit_nc`):** `k / ||k||` is rotated by an
   orthonormal Walsh-Hadamard matrix `H` and quantized to 3- or 4-bit Lloyd-Max
-  centroids (`_nc` presets fold the norm correction in at store time, saving
-  `||k|| * rsqrt(sum(c^2) + 1e-16)` as `bf16` instead of raw `||k||`). Because
-  `q . k == (q H) . (k H)`, queries are pre-rotated once (`q @ H`) instead of
-  inverse-rotating keys.
+  centroids (`||k||` stored as `bf16`). Because `q . k == (q H) . (k H)`,
+  queries are pre-rotated once (`q @ H`) instead of inverse-rotating keys.
 * **FP8 keys (`k8v4`):** Unrotated `float8_e4m3fn` bytes.
 * **Values:** Per-token asymmetric 3- or 4-bit uniform quantization with `bf16`
   `(v_scale, v_zero)` metadata.
@@ -90,18 +88,6 @@ class TQLayout:
     norm_correction: bool  # True for `*_nc` presets; renormalizes centroid vectors.
     slot_size_aligned: int  # Even-aligned bytes per (token, head) slot.
 
-    def __post_init__(self) -> None:
-        if self.head_dim < _WORD_SIZE or self.head_dim % _WORD_SIZE != 0:
-            raise ValueError(
-                f"TurboQuant head_dim must be a positive multiple of {_WORD_SIZE}, "
-                f"got {self.head_dim}"
-            )
-        if not self.is_key_fp8 and (self.head_dim & (self.head_dim - 1)):
-            raise ValueError(
-                "TurboQuant MSE key presets require power-of-two "
-                f"head_dim >= {_WORD_SIZE}, got {self.head_dim}"
-            )
-
     @classmethod
     def from_tq_config(cls, tq_config: Any) -> TQLayout:
         return cls(
@@ -117,18 +103,6 @@ class TQLayout:
         return self.key_bits == 8
 
     @property
-    def supported_page_sizes(self) -> tuple[int, ...]:
-        return (16, 32, 64) if self.is_key_fp8 else (16, 64)
-
-    def validate_page_size(self, page_size: int) -> None:
-        if page_size not in self.supported_page_sizes:
-            raise ValueError(
-                f"Unsupported TurboQuant page_size={page_size} for "
-                f"key_bits={self.key_bits}; supported page sizes are "
-                f"{self.supported_page_sizes}"
-            )
-
-    @property
     def key_mse_bytes(self) -> int:
         return math.ceil(self.head_dim * self.key_bits / 8)
 
@@ -138,19 +112,17 @@ class TQLayout:
 
     def page_words_128(self, page_size: int) -> int:
         """Number of 128-byte words needed to store `page_size` slots per head."""
-        self.validate_page_size(page_size)
         raw_words = math.ceil(page_size * self.slot_size_aligned / _WORD_SIZE)
         return ((raw_words + _SUBLANE_WORDS - 1) // _SUBLANE_WORDS) * _SUBLANE_WORDS
 
     def page_size_from_words_128(self, page_words: int) -> int:
         """Recovers `page_size` (slots per page) from `page_words_128(page_size)`."""
-        for candidate in self.supported_page_sizes:
+        for candidate in (16, 32, 64, 128, 256, 512):
             if self.page_words_128(candidate) == page_words:
                 return candidate
-        raise ValueError(
-            f"Cannot recover supported page_size {self.supported_page_sizes} "
-            f"from page_words={page_words} (slot_size_aligned={self.slot_size_aligned})"
-        )
+        return (
+            (page_words * _WORD_SIZE) // self.slot_size_aligned // _SUBLANE_WORDS
+        ) * _SUBLANE_WORDS
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -208,7 +180,6 @@ def rotate(inputs: jax.Array, hadamard: jax.Array) -> jax.Array:
 
 def _plane_word_counts(page_size: int, layout: TQLayout) -> tuple[int, int, int]:
     """Number of 128-byte words per head for `(k_plane, v_plane, meta_plane)`."""
-    layout.validate_page_size(page_size)
     k_bytes = layout.head_dim if layout.is_key_fp8 else layout.key_mse_bytes
     k_words = (page_size * k_bytes) // _WORD_SIZE
     v_words = (page_size * layout.value_data_bytes) // _WORD_SIZE
@@ -280,9 +251,8 @@ def _unpack_bits_vreg(
     if bits == 4:
         parts = []
         for plane in planes:
-            plane_u32 = plane.astype(jnp.uint32)
-            parts.append((plane_u32 & jnp.uint32(0xF)) if mask_lo else plane_u32)
-            parts.append(plane_u32 >> jnp.uint32(4))
+            parts.append((plane & jnp.uint8(0xF)) if mask_lo else plane)
+            parts.append(plane >> jnp.uint8(4))
         return jnp.concatenate(parts, axis=0).astype(out_dtype)
     assert bits == 3, bits
     unpacked = []
@@ -608,16 +578,12 @@ def _update_tq_page_vreg(
         if bits == 4:
             half = p_sz // 2
             m_lo, m_hi = valid_mask[:half], valid_mask[half:]
-            old_u32 = old_plane.astype(jnp.uint32)
-            new_u32 = new_idx.astype(jnp.uint32)
-            n_lo = (new_u32 if is_single else new_u32[:half]) & jnp.uint32(0xF)
+            n_lo = (new_idx if is_single else new_idx[:half]) & jnp.uint8(0xF)
             n_hi = (
-                (new_u32 if is_single else new_u32[half:]) & jnp.uint32(0xF)
-            ) << jnp.uint32(4)
-            merged = jnp.where(m_lo, (old_u32 & jnp.uint32(0xF0)) | n_lo, old_u32)
-            return jnp.where(m_hi, (merged & jnp.uint32(0x0F)) | n_hi, merged).astype(
-                jnp.uint8
-            )
+                (new_idx if is_single else new_idx[half:]) & jnp.uint8(0xF)
+            ) << jnp.uint8(4)
+            merged = jnp.where(m_lo, (old_plane & jnp.uint8(0xF0)) | n_lo, old_plane)
+            return jnp.where(m_hi, (merged & jnp.uint8(0x0F)) | n_hi, merged)
         assert bits == 3, bits
         grp = p_sz // 8
         old_u32 = old_plane.astype(jnp.uint32)
@@ -654,14 +620,10 @@ def _update_tq_page_vreg(
         old_vp = old_page[k_words + fold_i * v_wpf : k_words + (fold_i + 1) * v_wpf]
         if layout.is_key_fp8:
             new_ku, new_vi = tok_words[fold_i], tok_words[folds + fold_i]
-            k_planes.append(
-                jnp.where(
-                    valid_mask, new_ku.astype(jnp.uint32), old_kp.astype(jnp.uint32)
-                ).astype(jnp.uint8)
-            )
+            k_planes.append(jnp.where(valid_mask, new_ku, old_kp))
         else:
-            kv_nib = tok_words[fold_i].astype(jnp.uint32)
-            new_ku, new_vi = kv_nib, kv_nib >> jnp.uint32(4)
+            kv_nib = tok_words[fold_i]
+            new_ku, new_vi = kv_nib, kv_nib >> jnp.uint8(4)
             k_planes.append(_merge_bits_vreg(old_kp, new_ku, layout.key_bits))
         v_planes.append(_merge_bits_vreg(old_vp, new_vi, layout.value_bits))
 
@@ -678,24 +640,16 @@ def _update_tq_page_vreg(
         assert slot_idx is not None
         col_match = (col_slot == slot_idx) & in_bounds
         meta_planes = [
-            jnp.where(
-                col_match,
-                tok_words[m_off + mw].astype(jnp.uint32),
-                old_meta[mw : mw + 1].astype(jnp.uint32),
-            ).astype(jnp.uint8)
+            jnp.where(col_match, tok_words[m_off + mw], old_meta[mw : mw + 1])
             for mw in range(meta_words)
         ]
     else:
         row_iota = jax.lax.broadcasted_iota(jnp.int32, (p_sz, _WORD_SIZE), 0)
         match = valid_mask & (row_iota == col_slot) & in_bounds
-        msk = _reduce_or_axis0(jnp.where(match, jnp.uint32(0xFF), jnp.uint32(0)))
+        msk = _reduce_or_axis0(jnp.where(match, jnp.uint8(0xFF), jnp.uint8(0)))
         meta_planes = [
-            (
-                (old_meta[mw : mw + 1].astype(jnp.uint32) & ~msk)
-                | _reduce_or_axis0(
-                    jnp.where(match, tok_words[m_off + mw].astype(jnp.uint32), 0)
-                )
-            ).astype(jnp.uint8)
+            (old_meta[mw : mw + 1] & ~msk)
+            | _reduce_or_axis0(jnp.where(match, tok_words[m_off + mw], jnp.uint8(0)))
             for mw in range(meta_words)
         ]
 
@@ -729,13 +683,20 @@ def tq_ragged_paged_attention(
 ) -> tuple[jax.Array, jax.Array]:
     """Ragged paged attention over a compressed TurboQuant `uint8` KV cache.
 
-    Executes `_pack_new_tq_tokens_128`, `_update_tq_page_vreg`, and
-    `_dequant_tq_page_vreg` via `vmap` and delegates attention to `rpa_fn`
-    (e.g. `ref_ragged_paged_attention`).
+    When `rpa_fn` is the Pallas RPA v3 kernel (`ragged_paged_attention`), the
+    kernel fetches compressed `uint8` pages directly into VMEM (`btq_x2_ref`),
+    updates touched pages in VREGs, dequantizes active pages in VREGs on the
+    fly, and DMAs updated pages back to HBM. When `rpa_fn` is a reference
+    callable such as `ref_ragged_paged_attention` (CPU/TPU unit tests), the same
+    `_pack_new_tq_tokens_128`, `_update_tq_page_vreg`, and
+    `_dequant_tq_page_vreg` functions are executed via `vmap`.
 
     Returns `(new_kv_cache, outputs)`.
     """
-    from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
+    from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
+        merge_kv,
+        ragged_paged_attention,
+    )
 
     assert kv_cache.ndim == 4 and kv_cache.shape[3] == _WORD_SIZE, kv_cache.shape
     page_size = layout.page_size_from_words_128(kv_cache.shape[2])
@@ -758,13 +719,39 @@ def tq_ragged_paged_attention(
             k_in = (keys if k_rot is None else k_rot).astype(compute_dtype)
 
     dequant_fn = functools.partial(_dequant_tq_page_vreg, layout=layout, tables=tables)
-    dequant_1 = functools.partial(dequant_fn, kv_dtype=compute_dtype)
-    v_in = values.astype(compute_dtype)
+    tq_new_kv = None
+    update_fn = None
     if not skip_kv_update:
         nk_u, nv_i, n_meta = _quantize_kv_components(
             keys, values, layout, tables, rotated_key=k_rot
         )
         tq_new_kv = _pack_new_tq_tokens_128(nk_u, nv_i, n_meta, page_size, layout)
+        update_fn = functools.partial(_update_tq_page_vreg, layout=layout)
+
+    # Production passes the fused Pallas `ragged_paged_attention` kernel (which
+    # accepts the `tq_*` VMEM hooks); CPU unit tests pass `ref_ragged_paged_attention`.
+    if rpa_fn is ragged_paged_attention:
+        outputs, kv_cache = rpa_fn(
+            q_in,
+            k_in,
+            values.astype(compute_dtype),
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            soft_cap=soft_cap,
+            skip_kv_update=skip_kv_update,
+            tq_page_size=page_size,
+            tq_dequant_page_fn=dequant_fn,
+            tq_new_kv=tq_new_kv,
+            tq_update_page_fn=update_fn,
+        )
+        return kv_cache, outputs
+
+    if not skip_kv_update:
         max_num_seqs = kv_lens.shape[0]
         pages_per_seq = page_indices.shape[0] // max_num_seqs
         num_seqs = distribution[2]
@@ -787,6 +774,7 @@ def tq_ragged_paged_attention(
         slot_iota = jax.lax.broadcasted_iota(jnp.int32, (page_size, 1), 0)
 
         def _apply_tok(tok_i, cache):
+            assert tq_new_kv is not None
             slot_in_p = slot_in_pages[tok_i]
             page_i = page_indices[local_page[tok_i]]
             valid_mask = (slot_in_p >= 0) & (slot_iota == slot_in_p)
@@ -800,14 +788,9 @@ def tq_ragged_paged_attention(
             return cache.at[page_i].set(jnp.where(slot_in_p >= 0, new_p, old_p))
 
         kv_cache = jax.lax.fori_loop(0, num_tokens, _apply_tok, kv_cache)
-        hist_k, hist_v = jax.vmap(jax.vmap(dequant_1))(kv_cache[page_indices])
-        is_decode = (tok_idx < cu_q_lens[distribution[0]])[:, None, None]
-        slot_clamped = jnp.maximum(slot_in_pages, 0)
-        k_in = jnp.where(is_decode, hist_k[local_page, :, slot_clamped, :], k_in)
-        v_in = jnp.where(is_decode, hist_v[local_page, :, slot_clamped, :], v_in)
-    else:
-        hist_k, hist_v = jax.vmap(jax.vmap(dequant_1))(kv_cache[page_indices])
 
+    dequant_1 = functools.partial(dequant_fn, kv_dtype=compute_dtype)
+    hist_k, hist_v = jax.vmap(jax.vmap(dequant_1))(kv_cache[page_indices])
     n_pages, n_heads, _, head_dim = hist_k.shape
     merged = merge_kv(
         hist_k.swapaxes(1, 2).reshape(n_pages * page_size, n_heads, head_dim),
@@ -819,7 +802,7 @@ def tq_ragged_paged_attention(
     outputs, _ = rpa_fn(
         q_in,
         k_in,
-        v_in,
+        values.astype(compute_dtype),
         pool,
         kv_lens,
         pool_page_indices,
@@ -831,3 +814,222 @@ def tq_ragged_paged_attention(
         skip_kv_update=skip_kv_update,
     )
     return kv_cache, outputs
+
+
+# ======================================================================================
+# Sparse (DSA) absorbed-MLA latent cache
+# ======================================================================================
+#
+# In absorbed MLA the 512-dim compressed latent `kv_c_normed` is BOTH the key
+# (`q_nope . c`) and the value (`P @ c`), so a single 4-bit MSE code covers K and
+# V. Rotating the latent by an orthonormal symmetric `H` keeps the scores
+# (`(q H) . (c H) == q . c`) and rotates the value aggregate (`P (c H) ==
+# (P c) H`), so callers pre-rotate `q_nope` and post-rotate the attention output
+# once by `H` (`H^T == H`). One norm-corrected `bf16` L2 norm per token rides in
+# the otherwise zero-padded tail of the RoPE row (`MLA_TQ_NORM_BYTE_OFFSET`).
+
+MLA_TURBOQUANT_PRESETS = ("turboquant_4bit_nc",)
+
+MLA_TQ_LATENT_DIM = 512
+MLA_TQ_BITS = 4
+MLA_TQ_NOPE_BYTES = MLA_TQ_LATENT_DIM * MLA_TQ_BITS // 8  # 256 B/token.
+MLA_TQ_NORM_BYTE_OFFSET = 64  # After the 64 fp8 `k_pe` bytes in the RoPE row.
+
+
+# Default MLA codebook: exact IEEE `float8_e4m3fn` levels for SWAR byte ramp
+# `(sign << 7) | (3 * m + 2)` (`m = 0..7`), i.e. `±[2, 5, 8, 11, 14, 18, 24, 30] / 512`.
+# Unpacks 8 4-bit codes per `uint32` lane in 6 integer ALU ops directly into
+# `float8_e4m3fn` MXU operands, while matching unit-sphere D=512 Lloyd-Max cosine
+# similarity (`0.9950` vs `0.9952`). `MLA_TQ_FP8_SCALE` scales only the quantizer's
+# decision thresholds; dequant and norm correction use the exact unscaled levels.
+_MLA_FP8_POS_LEVELS = np.array(
+    [2, 5, 8, 11, 14, 18, 24, 30], dtype=np.float32
+) / np.float32(512.0)
+MLA_TQ_FP8_SCALE = 2.009064
+
+# Alternate odd-cubic codebook in offset-binary code `n` (`0..15`),
+# `c(n) = t + gamma * t**3` with `t = n - 7.5`.
+MLA_TQ_CUBIC_GAMMA = 0.0086873
+MLA_TQ_CUBIC_SCALE = 0.24130783 / math.sqrt(MLA_TQ_LATENT_DIM)
+
+
+def _mla_fp8_levels() -> np.ndarray:
+    return np.concatenate([-_MLA_FP8_POS_LEVELS[::-1], _MLA_FP8_POS_LEVELS])
+
+
+def is_mla_fp8_codebook(centroids: Any) -> bool:
+    c = np.asarray(centroids, dtype=np.float32)
+    return c.shape == (1 << MLA_TQ_BITS,) and np.allclose(
+        c, _mla_fp8_levels() * np.float32(MLA_TQ_FP8_SCALE)
+    )
+
+
+def _mla_cubic_levels() -> np.ndarray:
+    t = np.arange(1 << MLA_TQ_BITS, dtype=np.float64) - ((1 << MLA_TQ_BITS) - 1) / 2
+    return (t + MLA_TQ_CUBIC_GAMMA * t**3).astype(np.float32)
+
+
+def is_mla_cubic_codebook(centroids: Any) -> bool:
+    c = np.asarray(centroids, dtype=np.float32)
+    return c.shape == (1 << MLA_TQ_BITS,) and np.allclose(
+        c, _mla_cubic_levels() * np.float32(MLA_TQ_CUBIC_SCALE)
+    )
+
+
+def make_mla_latent_tables(centroids: np.ndarray | None = None) -> TQTables:
+    """Tables for the 512-dim MLA latent.
+
+    `centroids=None` selects the SWAR `float8_e4m3fn` codebook (sign-magnitude
+    codes); otherwise `centroids` may be cubic (offset-binary) or D=512
+    Lloyd-Max levels (sign-magnitude).
+    """
+    if centroids is None:
+        centroids = _mla_fp8_levels() * np.float32(MLA_TQ_FP8_SCALE)
+    sorted_c = np.sort(np.asarray(centroids, dtype=np.float32))
+    assert sorted_c.shape == (1 << MLA_TQ_BITS,), sorted_c.shape
+    return TQTables(
+        hadamard=hadamard_matrix(MLA_TQ_LATENT_DIM),
+        centroids=sorted_c,
+        midpoints=((sorted_c[:-1] + sorted_c[1:]) / 2).astype(np.float32),
+    )
+
+
+def quantize_mla_latent(
+    latent: jax.Array,  # [T, 512]
+    tables: TQTables,
+) -> tuple[jax.Array, jax.Array]:
+    """`latent` -> (`u8[T, 256]` packed 4-bit codes, `u8[T, 2]` bf16 norm bytes).
+
+    Byte `i` holds code `i` in its low nibble and code `256 + i` in its high
+    nibble: sign-magnitude (bit 3 sign, bits 0-2 magnitude index) for the
+    default `fp8` and Lloyd-Max codebooks, or offset-binary for cubic.
+    """
+    x = latent.astype(jnp.float32)
+    norm = jnp.sqrt(jnp.sum(x * x, axis=-1, keepdims=True))
+    rot = rotate(x / (norm + _KEY_NORM_EPS), jnp.asarray(tables.hadamard))
+    if is_mla_cubic_codebook(tables.centroids):
+        mids = jnp.asarray(tables.midpoints, dtype=jnp.float32)
+        codes = jnp.sum(rot[..., None] >= mids, axis=-1).astype(jnp.uint8)
+        c = jnp.asarray(_mla_cubic_levels())[codes]
+        c_sq = jnp.sum(c * c, axis=-1, keepdims=True)
+    else:
+        half_levels = 1 << (MLA_TQ_BITS - 1)
+        m0, m1, m2, m3, m4, m5, m6 = (float(m) for m in tables.midpoints[half_levels:])
+        a = jnp.abs(rot)
+        b2 = a >= m3
+        b1 = a >= jnp.where(b2, m5, m1)
+        b0 = a >= jnp.where(
+            b2,
+            jnp.where(b1, m6, m4),
+            jnp.where(b1, m2, m0),
+        )
+        mag_idx = (
+            (b2.astype(jnp.uint8) << jnp.uint8(2))
+            | (b1.astype(jnp.uint8) << jnp.uint8(1))
+            | b0.astype(jnp.uint8)
+        )
+        pos_levels = (
+            _MLA_FP8_POS_LEVELS
+            if is_mla_fp8_codebook(tables.centroids)
+            else tables.centroids[half_levels:]
+        )
+        s0, s1, s2, s3, s4, s5, s6, s7 = (float(v * v) for v in pos_levels)
+        c_sq_elem = jnp.where(
+            b2,
+            jnp.where(b1, jnp.where(b0, s7, s6), jnp.where(b0, s5, s4)),
+            jnp.where(b1, jnp.where(b0, s3, s2), jnp.where(b0, s1, s0)),
+        )
+        c_sq = jnp.sum(c_sq_elem, axis=-1, keepdims=True)
+        codes = mag_idx | jnp.where(rot < 0.0, jnp.uint8(half_levels), jnp.uint8(0))
+    norm = norm * jax.lax.rsqrt(c_sq + _CENTROID_NORM_EPS)
+    half = MLA_TQ_LATENT_DIM // 2
+    packed = codes[:, :half] | (codes[:, half:] << jnp.uint8(4))
+    kn_lo, kn_hi = _f32_to_bf16_bytes(norm)
+    return packed, jnp.concatenate([kn_lo, kn_hi], axis=-1)
+
+
+def unpack_mla_fp8_nibbles_u32(
+    codes_u32: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """SWAR unpacks `uint32` words of 4-bit MLA codes into `(lo, hi)` `fp8` bytes."""
+    sign_lo = (codes_u32 & jnp.uint32(0x08080808)) << jnp.uint32(4)
+    mag_lo = codes_u32 & jnp.uint32(0x07070707)
+    fp8_lo = sign_lo | (mag_lo * jnp.uint32(3) + jnp.uint32(0x02020202))
+    sign_hi = codes_u32 & jnp.uint32(0x80808080)
+    mag_hi = (codes_u32 >> jnp.uint32(4)) & jnp.uint32(0x07070707)
+    fp8_hi = sign_hi | (mag_hi * jnp.uint32(3) + jnp.uint32(0x02020202))
+    return fp8_lo, fp8_hi
+
+
+# Arithmetic dtype of the in-kernel cubic dequant (read at trace time).
+MLA_TQ_DEQUANT_DTYPE = jnp.bfloat16
+
+
+def _fp8_levels_vreg(code: jax.Array, dtype: Any = jnp.float32) -> jax.Array:
+    c = code.astype(jnp.uint32)
+    sign = (c & jnp.uint32(0x8)) << jnp.uint32(4)
+    mag = c & jnp.uint32(0x7)
+    fp8_u8 = (sign | (mag * jnp.uint32(3) + jnp.uint32(2))).astype(jnp.uint8)
+    return jax.lax.bitcast_convert_type(fp8_u8, jnp.float8_e4m3fn).astype(dtype)
+
+
+def _cubic_levels_vreg(code: jax.Array, dtype: Any = jnp.float32) -> jax.Array:
+    t = code.astype(dtype) - jnp.asarray(((1 << MLA_TQ_BITS) - 1) / 2, dtype)
+    gamma = jnp.asarray(MLA_TQ_CUBIC_GAMMA, dtype)
+    return t * (jnp.asarray(1.0, dtype) + gamma * (t * t))
+
+
+def dequant_mla_latent_vreg(
+    packed: jax.Array,  # u8[N, 256]
+    norm_lo: jax.Array,  # u8/int[N, 1]
+    norm_hi: jax.Array,  # u8/int[N, 1]
+    centroids: np.ndarray,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """In-kernel inverse of `quantize_mla_latent`, in the rotated basis: `[N, 512]`."""
+    if is_mla_fp8_codebook(centroids):
+        lo = packed & jnp.uint8(0xF)
+        hi = packed >> jnp.uint8(4)
+        vals = jnp.concatenate(
+            [
+                _fp8_levels_vreg(lo, MLA_TQ_DEQUANT_DTYPE),
+                _fp8_levels_vreg(hi, MLA_TQ_DEQUANT_DTYPE),
+            ],
+            axis=-1,
+        )
+    elif is_mla_cubic_codebook(centroids):
+        lo = packed & jnp.uint8(0xF)
+        hi = packed >> jnp.uint8(4)
+        vals = jnp.concatenate(
+            [
+                _cubic_levels_vreg(lo, MLA_TQ_DEQUANT_DTYPE),
+                _cubic_levels_vreg(hi, MLA_TQ_DEQUANT_DTYPE),
+            ],
+            axis=-1,
+        )
+    else:
+        lo = (packed & jnp.uint8(0xF)).astype(jnp.uint32)
+        hi = (packed >> jnp.uint8(4)).astype(jnp.uint32)
+        vals = jnp.concatenate(
+            [
+                _lookup_centroids_vreg(lo, MLA_TQ_BITS, centroids),
+                _lookup_centroids_vreg(hi, MLA_TQ_BITS, centroids),
+            ],
+            axis=-1,
+        )
+    norm = _bf16_u16_to_f32_vreg(norm_lo.astype(jnp.uint32), norm_hi.astype(jnp.uint32))
+    return (vals * norm.astype(vals.dtype)).astype(out_dtype)
+
+
+def dequant_mla_latent_ref(
+    packed: jax.Array, norm_bytes: jax.Array, tables: TQTables
+) -> jax.Array:
+    """Pure-jnp reference: original-basis `f32[T, 512]` reconstruction."""
+    vals = dequant_mla_latent_vreg(
+        packed,
+        norm_bytes[:, :1],
+        norm_bytes[:, 1:2],
+        tables.centroids,
+        jnp.float32,
+    )
+    return rotate(vals, jnp.asarray(tables.hadamard))

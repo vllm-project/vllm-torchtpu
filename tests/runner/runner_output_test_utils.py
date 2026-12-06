@@ -108,6 +108,14 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
         _stage_timing=MagicMock(),
+        # The fused verify chain, verify-row trimming, the static sampler
+        # kwargs, held stage-3 loads and the decode megakernel are off.
+        _sampler_fused_chain=False,
+        _sampler_verify_trim_rows=(),
+        _sampler_graph_rng=False,
+        _sampler_kwargs=lambda: {},
+        _held_kv_loads=None,
+        _mk_engine=None,
     )
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
@@ -115,6 +123,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         "_sample_plain_chunk",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
+        "_submit_held_kv_loads",
         "_build_kv_connector_output",
         "_update_placeholder",
     ):

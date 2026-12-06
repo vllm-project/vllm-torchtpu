@@ -622,6 +622,25 @@ def _use_raiden_glm_admission() -> bool:
     return tpu_envs.use_raiden_glm_admission()
 
 
+def _raiden_glm_dcp_identity() -> bool:
+    """GLM TP/DCP producer -> TP/DCP decode, each rank shipping its own pages."""
+    return _use_raiden_glm_admission() and bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY)
+
+
+def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
+    """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
+    only the DCP identity transfer admits."""
+    if not _raiden_glm_dcp_identity():
+        return False
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        indexer_kv_layout,
+    )
+
+    block_size = int(vllm_config.cache_config.block_size)
+    return indexer_kv_layout(block_size) == KVLayout.SEQ_ALONG_LANE
+
+
 def _use_raiden_dsv4_admission() -> bool:
     return bool(
         tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER and tpu_envs.TPU_RAIDEN_DSV4_ADMISSION
@@ -668,6 +687,33 @@ def _prefix_aware_load_supported() -> bool:
 def _prefix_aware_load_enabled() -> bool:
     """Whether suffix-only Stage-3 loads are requested and supported."""
     return _prefix_aware_load_requested() and _prefix_aware_load_supported()
+
+
+def _split_held_stage3_loads(
+    metadata: TPUConnectorMetadata,
+) -> tuple[TPUConnectorMetadata, TPUConnectorMetadata | None]:
+    """Splits a consumer's load entries into those handled now and the
+    held ones that start a transfer, each in scheduler order.
+
+    Release-only and fail-only entries start no transfer and join no TP
+    vote; they stay with the entries handled now, as does anything that is
+    not Stage-3 load metadata (_submit_stage3_loads rejects it there).
+    """
+    now: dict[str, Any] = {}
+    held: dict[str, Any] = {}
+    for req_id, req_meta in metadata.reqs_to_load.items():
+        starts_transfer = (
+            isinstance(req_meta, LoadMeta)
+            and not req_meta.release_only
+            and not req_meta.fail_only
+        )
+        (held if starts_transfer else now)[req_id] = req_meta
+    if not held:
+        return metadata, None
+    return (
+        TPUConnectorMetadata(reqs_to_load=now),
+        TPUConnectorMetadata(reqs_to_load=held),
+    )
 
 
 class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
@@ -891,6 +937,29 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             wait_for_completion=wait_for_completion,
             report_completion=report_completion,
         )
+
+    def start_load_kv_holding_loads(self) -> TPUConnectorMetadata | None:
+        """Runs start_load_kv but holds back a Stage-3 consumer's loads.
+
+        Returns the entries that start a transfer, in their scheduler order,
+        for submit_held_loads (TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH), or
+        None when nothing is held: no such entry this step, a producer, or a
+        backend that runs its loads here in full.
+        """
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        if not self.use_raiden:
+            self.start_load_kv(None)
+            return None
+        worker = cast(TPURaidenConnectorWorker, self.connector_worker)
+        return worker.process_send_load(
+            self._connector_metadata, hold_stage3_loads=True
+        )
+
+    def submit_held_loads(self, held: TPUConnectorMetadata) -> None:
+        """Submits the entries start_load_kv_holding_loads returned."""
+        worker = cast(TPURaidenConnectorWorker, self.connector_worker)
+        worker.submit_held_stage3_loads(held)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Layer-wise load is not supported on TPU."""
@@ -1171,6 +1240,25 @@ class TPURaidenConnectorScheduler:
                     f"dst_interleave_size={params.get('dst_interleave_size')!r}; "
                     f"engine tp={tp_size}, dcp={dcp_size}, "
                     f"interleave={interleave_size}"
+                )
+            # A DCP identity producer ships its rank k pages to rank k: both
+            # peers must run that mode over the same token shards.
+            src_dcp_size = _as_int(params.get("src_dcp_size"))
+            if _raiden_glm_dcp_identity() != (src_dcp_size is not None) or (
+                src_dcp_size is not None
+                and (
+                    src_dcp_size != dcp_size
+                    or _as_int(params.get("src_interleave_size")) != interleave_size
+                )
+            ):
+                return (
+                    "Stage-3 GLM DCP identity needs TPU_RAIDEN_GLM_DCP_IDENTITY "
+                    "on both peers and the producer's DCP/interleave to match "
+                    f"this engine: src_dcp_size={params.get('src_dcp_size')!r}, "
+                    "src_interleave_size="
+                    f"{params.get('src_interleave_size')!r}; engine "
+                    f"dcp={dcp_size}, interleave={interleave_size}, "
+                    f"identity={_raiden_glm_dcp_identity()}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
@@ -1954,6 +2042,12 @@ class TPURaidenConnectorScheduler:
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
             )
+        if _raiden_glm_dcp_identity():
+            # The decode checks it holds the same token shards per rank.
+            params["src_dcp_size"] = int(parallel_config.decode_context_parallel_size)
+            params["src_interleave_size"] = int(
+                parallel_config.cp_kv_cache_interleave_size
+            )
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -2039,6 +2133,9 @@ class TPURaidenConnectorWorker:
         self._stage3_fa_window_blocks = 0
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
+        # TPU_RAIDEN_GLM_COPY_CHECK (raiden/glm_copy_check.py), set at GLM
+        # admission.
+        self._glm_copy_check: Any | None = None
         self._raiden_controller_facade: Any | None = None
         self._raiden_controller_address: str | None = None
         # In-engine store hosting: set only on the engine's rank-0 worker.
@@ -2450,11 +2547,22 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        from vllm_torchtpu.gdn_pool_layout import (
+            is_turboquant_kv_cache_dtype,
+        )
+
+        nope_tokens_per_row = (
+            2
+            if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
+            else 1
+        )
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
+            indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            nope_tokens_per_row=nope_tokens_per_row,
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -2483,6 +2591,7 @@ class TPURaidenConnectorWorker:
         # Per-tag (live_bytes_per_block, row_bytes) is fixed by the admitted manifest;
         # cache it here because the producer's span lowering reads it every step.
         self._stage3_row_geometry = self._measure_glm_tag_geometry(manifest)
+        self._glm_copy_check = self._new_glm_copy_check(manifest)
 
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
@@ -2517,6 +2626,57 @@ class TPURaidenConnectorWorker:
                 int(geo["live_bytes_per_block"]),
             )
 
+    def _new_glm_copy_check(self, manifest: Any) -> Any | None:
+        """This rank's side of the GLM copy check (TPU_RAIDEN_GLM_COPY_CHECK),
+        or None when it is off."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_copy_check as gcc
+
+        every = gcc.check_every()
+        if not every:
+            return None
+        if not _raiden_glm_dcp_identity():
+            raise ValueError(
+                "TPU_RAIDEN_GLM_COPY_CHECK compares pages under the identity "
+                "transfer and needs TPU_RAIDEN_GLM_DCP_IDENTITY=1 on both peers"
+            )
+        parallel_config = self.vllm_config.parallel_config
+        check = gcc.CopyCheck(
+            manifest=manifest,
+            page_tokens=int(self.vllm_config.cache_config.block_size),
+            indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            tp_rank=int(self.tp_rank),
+            dcp_size=int(parallel_config.decode_context_parallel_size),
+            interleave=int(parallel_config.cp_kv_cache_interleave_size),
+            every=every,
+            limit=gcc.check_max(),
+            log=lambda line: logger.info("%s", line),
+        )
+        logger.info(
+            "GLM copy check on: one load in %d, at most %d a rank, pools %s",
+            check.every,
+            check.limit,
+            check.pool_counts(),
+        )
+        return check
+
+    def _glm_copy_check_landed(self, req_id: str) -> None:
+        """Digests a checked load's landed pages. A load that skipped a local
+        prefix lands request page skip_tokens // (block_size * DCP) onward."""
+        check = self._glm_copy_check
+        req_meta = self._stage3_submitted_load_metas.get(req_id)
+        blocks = self._load_block_ids.get(req_id)
+        if check is None or req_meta is None or not blocks:
+            return
+        first = int(req_meta.skip_tokens) // (check.page_tokens * check.dcp_size)
+        check.record(
+            "dst",
+            req_meta.source_req_id,
+            int(req_meta.num_tokens),
+            list(range(first, first + len(blocks))),
+            blocks,
+            dst_req_id=req_id,
+        )
+
     def _raiden_glm_admission_topology(self) -> str:
         """Validates the supported topologies. Anything else fails closed here."""
         parallel_config = self.vllm_config.parallel_config
@@ -2539,12 +2699,36 @@ class TPURaidenConnectorWorker:
                     f"tensor_parallel_size={tp_size}, "
                     f"data_parallel_size={dp_size}"
                 )
+            if _raiden_glm_dcp_identity():
+                return self._glm_dcp_identity_producer_topology()
             if int(parallel_config.decode_context_parallel_size) > 1:
                 return self._glm_dcp_producer_topology(supported)
             if _raiden_dst_dcp_size(self.vllm_config) > 1:
                 self._validate_glm_dcp_destination(supported)
             return f"tp{tp_size}_prefill"
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        if _raiden_glm_dcp_identity():
+            # Each DP replica is an identity destination of its own: its TP
+            # workers load the producer ranks with the same index, from its own
+            # Raiden store, as work units told apart by data_replica_idx.
+            dp_ok = dp_size == 1 or bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY_DP)
+            if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_ok):
+                raise ValueError(
+                    "TPU_RAIDEN_GLM_DCP_IDENTITY needs a decode with "
+                    "decode_context_parallel_size > 1 dividing "
+                    "tensor_parallel_size and data_parallel_size == 1 (or "
+                    "TPU_RAIDEN_GLM_DCP_IDENTITY_DP=1 for one identity "
+                    "destination per DP replica), "
+                    f"got tensor_parallel_size={tp_size}, "
+                    f"decode_context_parallel_size={dcp_size}, "
+                    f"data_parallel_size={dp_size}"
+                )
+            # Rank k loads producer rank k's pages, so both legs must place
+            # rank k on the same token shard; _check_identity_dcp_rank pins it.
+            self._check_identity_dcp_rank(dcp_size)
+            if dp_size > 1:
+                return f"dp{dp_size}tp{tp_size}dcp{dcp_size}_decode"
+            return f"tp{tp_size}dcp{dcp_size}_decode"
         if tp_size > 1 and dcp_size == tp_size and dp_size == 1:
             # Every TP worker holds one DCP shard of the token positions, so
             # it must be the DCP rank its producer spans are routed to.
@@ -2603,6 +2787,62 @@ class TPURaidenConnectorWorker:
                 f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}"
             )
         return f"tp{tp_size}dcp{dcp_size}_prefill"
+
+    def _glm_dcp_identity_producer_topology(self) -> str:
+        """Validates a TPU_RAIDEN_GLM_DCP_IDENTITY producer.
+
+        Its TP workers each hold one DCP shard of the token positions (TP / DCP
+        workers per shard), and the destination runs the same TP, DCP and
+        interleave, so producer rank k holds exactly the tokens of destination
+        rank k. Equal page sizes are checked by the layout fingerprint, which
+        carries page_tokens.
+        """
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size)
+        if _engine_is_pipeline(self.vllm_config) or not (
+            dcp_size > 1 and tp_size % dcp_size == 0
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_IDENTITY needs a producer with "
+                "decode_context_parallel_size > 1 dividing tensor_parallel_size "
+                "and no pipeline parallelism, got pipeline_parallel_size="
+                f"{_pipeline_parallel_size(self.vllm_config)}, "
+                f"tensor_parallel_size={tp_size}, "
+                f"decode_context_parallel_size={dcp_size}"
+            )
+        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if (
+            dst_dcp_size != dcp_size
+            or _raiden_dst_shards() != tp_size
+            or dst_interleave != interleave
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_IDENTITY needs the destination's DCP size, "
+                "shard count and interleave to equal the producer's: "
+                f"destination_decode_context_parallel_size={dst_dcp_size}, "
+                f"TPU_RAIDEN_DST_SHARDS={_raiden_dst_shards()}, "
+                f"destination_cp_kv_cache_interleave_size={dst_interleave}; "
+                f"producer tp={tp_size}, dcp={dcp_size}, interleave={interleave}"
+            )
+        self._check_identity_dcp_rank(dcp_size)
+        return f"tp{tp_size}dcp{dcp_size}_prefill"
+
+    def _check_identity_dcp_rank(self, dcp_size: int) -> None:
+        """Rank k ships to (or loads from) the peer's rank k, so rank k must
+        hold the same token shard on both legs. vLLM forms DCP groups from
+        consecutive TP ranks, so tp_rank % dcp_size is the shard; checking it
+        on each leg pins the rank -> shard map both legs share."""
+        from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+        if get_dcp_rank() != self.tp_rank % dcp_size:
+            raise ValueError(
+                "Raiden GLM DCP identity requires dcp_rank == tp_rank % "
+                f"dcp_size: dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}, "
+                f"dcp_size={dcp_size}"
+            )
 
     def _validate_glm_dcp_destination(self, supported: str) -> None:
         dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
@@ -2803,18 +3043,24 @@ class TPURaidenConnectorWorker:
 
     @staticmethod
     def _measure_raiden_glm_layout(
-        manifest: Any, page_tokens: int
+        manifest: Any,
+        page_tokens: int,
+        indexer_seq_along_lane: bool = False,
+        nope_tokens_per_row: int = 1,
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
         )
 
         # Pipeline stage may hold no indexer layer, so the indexer class stays out of
-        # the fingerprint on both sides.
+        # the fingerprint on both sides. A DCP identity peer holds every layer, and
+        # its indexer layout (packed rows or SEQ_ALONG_LANE) must match.
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
-            hash_indexer=not _use_per_layer_pool_tags(),
+            hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
+            indexer_seq_along_lane=indexer_seq_along_lane,
+            nope_tokens_per_row=nope_tokens_per_row,
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -2854,9 +3100,23 @@ class TPURaidenConnectorWorker:
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
+            from vllm_torchtpu.gdn_pool_layout import (
+                is_turboquant_kv_cache_dtype,
+            )
+
             page_tokens = int(self.vllm_config.cache_config.block_size)
+            nope_tokens_per_row = (
+                2
+                if is_turboquant_kv_cache_dtype(
+                    self.vllm_config.cache_config.cache_dtype
+                )
+                else 1
+            )
             fingerprint, payload = self._measure_raiden_glm_layout(
-                manifest, page_tokens
+                manifest,
+                page_tokens,
+                indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+                nope_tokens_per_row=nope_tokens_per_row,
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -3373,7 +3633,14 @@ class TPURaidenConnectorWorker:
         metadata: TPUConnectorMetadata,
         wait_for_completion: bool = False,
         report_completion: bool = True,
-    ) -> None:
+        hold_stage3_loads: bool = False,
+    ) -> TPUConnectorMetadata | None:
+        """Registers a producer's sends or starts a consumer's loads.
+
+        With ``hold_stage3_loads`` a Stage-3 consumer handles its release-only
+        and fail-only entries here and returns the entries that start a
+        transfer, unsubmitted, for submit_held_stage3_loads.
+        """
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
             if self.vllm_config.speculative_config is not None and any(
@@ -3401,6 +3668,11 @@ class TPURaidenConnectorWorker:
                 self._register_stage3_request_blocks(metadata)
             return
 
+        if hold_stage3_loads:
+            assert not wait_for_completion
+            metadata, held = _split_held_stage3_loads(metadata)
+            self._submit_stage3_loads(metadata, engine)
+            return held
         # Inline mode waits for the loads below, so the coordination RPCs
         # must have run before the wait loop starts polling.
         self._submit_stage3_loads(metadata, engine, synchronous=wait_for_completion)
@@ -3775,6 +4047,10 @@ class TPURaidenConnectorWorker:
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
         self._maybe_delay_stage3_registration_for_test(metadata)
+        # A DCP identity producer's transfer rank is its TP rank; it ships its
+        # own pages whole to the destination's same TP rank, whose DCP shard
+        # (tp_rank % dcp, checked at admission on both legs) is its own.
+        dcp_identity = _raiden_glm_dcp_identity()
 
         now = time.time()
         expired_terminal_req_ids = [
@@ -3794,8 +4070,8 @@ class TPURaidenConnectorWorker:
         pipeline = _engine_is_pipeline(self.vllm_config)
         lowering_parallelism = 1 if pipeline else parallelism
         lowering_rank = 0 if pipeline else transfer_rank
-        # A DCP destination (admitted for pipeline and DCP producers) shards
-        # each page's tokens over its ranks.
+        # A DCP destination (admitted for pipeline, DCP and DCP identity
+        # producers) shards each page's tokens over its ranks.
         dst_dcp_size = (
             _raiden_dst_dcp_size(self.vllm_config) if _use_raiden_glm_admission() else 1
         )
@@ -3823,16 +4099,21 @@ class TPURaidenConnectorWorker:
                 int(block_id) for block_id in req_meta.local_block_ids
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dcp_source:
+            if dcp_identity or dcp_source:
+                # The identity producer may run TP > DCP: TP rank k holds DCP
+                # shard k % dcp and ships to destination rank k. A plain DCP
+                # producer runs TP == DCP.
+                id_dcp_size = dst_dcp_size if dcp_identity else src_dcp_size
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
                         tag=tag,
                         num_tokens=num_tokens,
                         page_tokens=page_tokens,
-                        dcp_size=src_dcp_size,
-                        dcp_rank=transfer_rank,
+                        dcp_size=id_dcp_size,
+                        dcp_rank=transfer_rank % id_dcp_size,
+                        dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
@@ -3844,7 +4125,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                         dst_dcp_size=dst_dcp_size,
                         interleave_tokens=dst_interleave_tokens,
                     )
@@ -3860,7 +4141,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
@@ -3910,6 +4191,16 @@ class TPURaidenConnectorWorker:
                         f"for req_id={req_id}"
                     )
                 continue
+            if dcp_identity and has_work and self._glm_copy_check is not None:
+                # A GLM producer registers at the finish (never ahead), so the
+                # request's KV writes are enqueued before these reads.
+                self._glm_copy_check.record(
+                    "src",
+                    req_id,
+                    num_tokens,
+                    list(range(len(scheduler_ids))),
+                    scheduler_ids,
+                )
             try:
                 with TraceAnnotation(
                     "KV_Cache_Prefill_Register_Blocks",
@@ -4736,6 +5027,16 @@ class TPURaidenConnectorWorker:
         self._stage3_submit_queue.put(_release)
         self._ensure_stage3_submit_workers()
 
+    def submit_held_stage3_loads(self, held: TPUConnectorMetadata) -> None:
+        """Submits the load entries process_send_load held back.
+
+        Every TP rank calls it at the same point of the same step with the
+        same entries, before get_finished tests _stage3_tp_submits, so the
+        per-load readiness votes pair up and the set is identical on every
+        rank at that test.
+        """
+        self._submit_stage3_loads(held, self._ensure_raiden_transfer_engine())
+
     def _submit_stage3_loads(
         self,
         metadata: TPUConnectorMetadata,
@@ -4990,6 +5291,38 @@ class TPURaidenConnectorWorker:
             )
             return skip_tokens * token_bytes
 
+    def _stage3_cache_skip_bytes(
+        self, cache_tags: list[str], skip_tokens: int
+    ) -> tuple[list[int], int]:
+        """Per-tag dst_skip_bytes of a prefix-aware suffix pull over the KV
+        cache tags, and the skip to log.
+
+        Every GLM lowering (replicated rows, DCP rows, DCP identity) puts a
+        request's destination page p at p * live_bytes_per_block of its tag's
+        global destination byte space, and one destination page holds one
+        scheduler block (block_size * dcp tokens). A GLM clip is then the
+        cached page count times each tag's own page bytes, which differ per
+        tag; the logged skip is their sum, the bytes each destination rank
+        does not pull. FA tags share one token-byte clip.
+        """
+        if not _use_raiden_glm_admission():
+            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+            return [fa_skip_bytes] * len(cache_tags), fa_skip_bytes
+        dcp_size = max(
+            int(self.vllm_config.parallel_config.decode_context_parallel_size), 1
+        )
+        page_tokens = int(self.vllm_config.cache_config.block_size) * dcp_size
+        if skip_tokens % page_tokens:
+            raise ValueError(
+                "GLM prefix must cover whole scheduler blocks: "
+                f"skip_tokens={skip_tokens}, page_tokens={page_tokens}"
+            )
+        prefix_pages = skip_tokens // page_tokens
+        tag_skips = [
+            prefix_pages * self._stage3_row_geometry[tag][0] for tag in cache_tags
+        ]
+        return tag_skips, sum(tag_skips)
+
     def _stage3_load_wire_args(
         self, req_meta: Any, local_blocks: list, num_tokens: int
     ) -> tuple[list[str], list[int], list[int], dict[str, Any], int, int]:
@@ -5042,17 +5375,19 @@ class TPURaidenConnectorWorker:
                 transfer_tags.append(tag)
                 dst_blocks.append(int(mamba_state_block_ids[ordinal]))
                 dst_counts.append(1)
-        # Prefix-aware suffix pull: clip the FA global destination byte space
-        # at the locally-cached prefix; GDN state classes are not
-        # prefix-decomposable and always transfer whole (skip 0). Omit the
-        # kwarg entirely when there is no clip so skip-free requests stay
-        # byte-identical on the wire.
+        # Prefix-aware suffix pull: clip each KV cache tag's global
+        # destination byte space at the locally-cached prefix; GDN state
+        # classes are not prefix-decomposable and always transfer whole
+        # (skip 0). Omit the kwarg entirely when there is no clip so skip-free
+        # requests stay byte-identical on the wire.
         skip_tokens = int(req_meta.skip_tokens)
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+            tag_skips, fa_skip_bytes = self._stage3_cache_skip_bytes(
+                transfer_tags[:fa_tag_count], skip_tokens
+            )
+            clip_kwargs["dst_skip_bytes"] = tag_skips + [0] * (
                 len(transfer_tags) - fa_tag_count
             )
         # Bounded-staging window: a request with more FA pages than one lease
@@ -5950,6 +6285,11 @@ class TPURaidenConnectorWorker:
         native_terminal_sends = set(done_sending) | sender_failures
         terminal_sends = native_terminal_sends | cancelled_sends
         self._done_sending.update(terminal_sends)
+        if self._glm_copy_check is not None and not self.is_producer:
+            failed_now = set(failed_recving)
+            for req_id in done_recving:
+                if req_id not in failed_now and req_id not in self._failed_recving:
+                    self._glm_copy_check_landed(req_id)
         self._done_recving.update(done_recving)
         newly_failed = set(failed_recving) - self._failed_recving
         self._failed_recving.update(failed_recving)
@@ -6145,6 +6485,14 @@ class TPURaidenConnectorWorker:
         self, kv_caches: list[Any]
     ) -> "KVCacheManager":
         max_blocks = self._max_request_blocks()
+        # Under DCP a rank holds 1/dcp of every request's tokens, so a request
+        # spans at most ceil(max_model_len / (block_size * dcp)) of its blocks.
+        # Sizing for the whole request reserved dcp x the host memory per
+        # storage: at 1M tokens and DCP16 a full-mirror GLM storage covered
+        # 4096 blocks instead of its ~2,100-block pool (~27 GB more per rank).
+        dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
+        if dcp > 1:
+            max_blocks = max(1, -(-max_blocks // dcp))
         endpoint_rank, node_id = self._raiden_endpoint_identity()
         local_control_port = self._rank_control_port(
             self.kv_transfer_port, rank=endpoint_rank
@@ -6257,8 +6605,12 @@ class TPURaidenConnectorWorker:
         disjoint ids. Every pool therefore reports the union for its whole
         storage: pages per max-length request for each full-attention group
         present plus one per GDN group present (a group's conv and ssm pools
-        address the same block). A storage holding a pool of unknown kind
-        reports 0, which keeps it on the full host mirror (see
+        address the same block). Under the GLM DCP identity transfer
+        (lower_glm_dcp_identity_spans) a request ships one page per scheduler
+        block of block_size * dcp tokens from every GLM pool, so those pools
+        report the pages of a max-length request at that block size. A storage
+        holding a pool of unknown kind, or a GLM pool under any other GLM
+        transfer, reports 0, which keeps it on the full host mirror (see
         RESHARD_BOUNDED_STAGING_DESIGN.md).
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -6273,6 +6625,17 @@ class TPURaidenConnectorWorker:
         window = self._raiden_fa_window_blocks(manifest, kv_cache_groups)
         if 0 < window < fa_pages:
             fa_pages = window
+        glm_pages = 0
+        if _raiden_glm_dcp_identity():
+            dcp_size = int(
+                self.vllm_config.parallel_config.decode_context_parallel_size
+            )
+            block_tokens = int(self.vllm_config.cache_config.block_size) * max(
+                dcp_size, 1
+            )
+            max_model_len = int(self.vllm_config.model_config.max_model_len)
+            glm_pages = max(1, (max_model_len + block_tokens - 1) // block_tokens)
+        glm_tags = (rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
@@ -6283,6 +6646,8 @@ class TPURaidenConnectorWorker:
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
+            elif glm_pages and tag.startswith(glm_tags):
+                blocks = glm_pages
             else:
                 full_mirror.add(storage)
                 continue

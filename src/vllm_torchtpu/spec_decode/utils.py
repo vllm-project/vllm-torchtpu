@@ -13,7 +13,7 @@
 # limitations under the License.
 import contextlib
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -28,6 +28,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import PPMissingLayer
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
@@ -475,6 +476,272 @@ def maybe_share_lm_head(
             "vLLM may have renamed it."
         )
         lp._gather_logits = lambda logits: logits
+
+
+@dataclass(frozen=True)
+class VocabParallelArgmax:
+    """This rank's slice of a vocab-parallel lm_head, for an argmax that
+    all-gathers one (max, index) pair per row instead of the full logits."""
+
+    # Global id of local column 0. An int, or (with_device_vocab_start) the
+    # same value as a device int32 scalar.
+    org_vocab_start: int | torch.Tensor
+    num_org_local: int  # local columns that are real (not padding / added)
+    tp_size: int
+    # TPU_MTP_ONEHOT_AR: bool [tp], True at this rank (data, not a constant).
+    slot: torch.Tensor | None = field(default=None, compare=False)
+
+
+def install_vocab_parallel_draft_argmax(
+    draft_model: torch.nn.Module,
+) -> VocabParallelArgmax | None:
+    """Make the draft's compute_logits return this rank's logit shard.
+
+    For a draft whose head is a TP-sharded VocabParallelEmbedding (the target's
+    lm_head, shared), replaces its LogitsProcessor._gather_logits with the
+    identity -- the full-logit all-gather -- so `vocab_parallel_argmax` can
+    reduce per shard. Only a draft whose logits feed nothing but an argmax may
+    take this. Returns None (and changes nothing) when it does not apply.
+    """
+    lp = resolve_draft_logits_processor(draft_model)
+    heads = [sh.head for sh in iter_mtp_shared_heads(draft_model)]
+    if not heads:
+        head = getattr(draft_model, "lm_head", None) or getattr(
+            getattr(draft_model, "model", None), "lm_head", None
+        )
+        heads = [head] if head is not None else []
+    if (
+        lp is None
+        or not hasattr(lp, "_gather_logits")
+        or len({id(h) for h in heads}) != 1
+        or getattr(heads[0], "shard_indices", None) is None
+        or getattr(heads[0], "tp_size", 1) <= 1
+        or getattr(lp, "logits_as_input", False)
+        or not getattr(lp, "scale", 1.0) > 0.0
+    ):
+        return None
+    shard = heads[0].shard_indices
+    lp._gather_logits = lambda logits: logits
+    tp_size = int(heads[0].tp_size)
+    slot = None
+    if envs.TPU_MTP_ONEHOT_AR:
+        slot = rank_slot(int(heads[0].tp_rank), tp_size, heads[0].weight.device)
+    return VocabParallelArgmax(
+        org_vocab_start=int(shard.org_vocab_start_index),
+        num_org_local=int(shard.org_vocab_end_index - shard.org_vocab_start_index),
+        tp_size=tp_size,
+        slot=slot,
+    )
+
+
+def with_device_vocab_start(info: VocabParallelArgmax, device) -> VocabParallelArgmax:
+    """`info` with its shard offset as a device int32 scalar.
+
+    For a program compiled once and shared across ranks (peer replay): an int
+    offset is a constant of the traced graph, different on every rank, so no
+    rank can replay another's artifact; a tensor is an input of it, like
+    `slot`. Same ids either way.
+    """
+    if isinstance(info.org_vocab_start, torch.Tensor):
+        return info
+    start = torch.tensor(int(info.org_vocab_start), dtype=torch.int32).to(device)
+    return replace(info, org_vocab_start=start)
+
+
+def rank_slot(tp_rank: int, tp_size: int, device) -> torch.Tensor:
+    """bool [tp_size], True only at ``tp_rank``: a device tensor, so the
+    program that reads it is the same on every rank."""
+    return (torch.arange(tp_size) == tp_rank).to(device)
+
+
+def onehot_all_gather(local: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
+    """[rows, n] per rank -> [rows, tp * n], rank r's block at columns
+    [r * n, (r + 1) * n): the TP all-gather, done as the TP all-reduce of a
+    zero buffer holding ``local`` in this rank's slot. Each element is one
+    rank's value plus tp - 1 zeros, so the sum is that value exactly (a -0
+    comes back +0). The all-reduce takes the small Pallas kernel where the
+    all-gather would take XLA's collective (TPU_SMALL_ALL_REDUCE_DRAFT, bf16,
+    tp * n a multiple of tp * 128)."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+
+    rows, n = local.shape
+    tp = slot.shape[0]
+    buf = torch.where(
+        slot.view(1, tp, 1), local.unsqueeze(1), torch.zeros_like(local).unsqueeze(1)
+    )
+    return tensor_model_parallel_all_reduce(buf.reshape(rows, tp * n))
+
+
+# Per-rank slot width of the one-hot argmax exchange: (max, id bytes 2/1/0),
+# padded to one lane group so tp * width meets the small all-reduce's width.
+_ONEHOT_ARGMAX_W = 128
+
+
+def vocab_parallel_argmax(
+    local_logits: torch.Tensor, info: VocabParallelArgmax
+) -> torch.Tensor:
+    """argmax over the full vocab from this rank's [rows, V/tp] logit shard.
+
+    Equal to torch.argmax over the all-gathered logits, ties included: the
+    local argmax is the first maximum within the shard, and the cross-rank
+    argmax is the first maximal rank, i.e. the lowest global id.
+    """
+    rows = local_logits.shape[0]
+    local_max, local_idx = _local_max(local_logits, info)
+    if info.slot is not None and local_logits.dtype == torch.bfloat16:
+        # bf16 holds every bf16 logit and every integer up to 256, so the id
+        # rides as three base-256 digits (vocab < 2**24).
+        gid = (local_idx + info.org_vocab_start).to(torch.int32)
+        digits = torch.cat([gid // 65536, (gid // 256) % 256, gid % 256], dim=-1).to(
+            torch.bfloat16
+        )
+        payload = torch.cat(
+            [
+                local_max,
+                digits,
+                local_max.new_zeros((rows, _ONEHOT_ARGMAX_W - 4)),
+            ],
+            dim=-1,
+        )
+        g = onehot_all_gather(payload, info.slot).view(
+            rows, info.tp_size, _ONEHOT_ARGMAX_W
+        )
+        best_rank = torch.argmax(g[..., 0], dim=1, keepdim=True)
+        d = (
+            torch.gather(g[..., 1:4], 1, best_rank.unsqueeze(-1).expand(rows, 1, 3))
+            .view(rows, 3)
+            .to(torch.int32)
+        )
+        return d[:, 0] * 65536 + d[:, 1] * 256 + d[:, 2]
+    return _exchange_max_pairs(local_max, local_idx, info)[1]
+
+
+def vocab_parallel_max_argmax(
+    local_values: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The full-vocab max (f32 [rows]) and its id (int32 [rows]) from this
+    rank's [rows, V/tp] f32 shard, by the f32 pair exchange of
+    `vocab_parallel_argmax`: ties go to the lowest global id."""
+    local_max, local_idx = _local_max(local_values, info)
+    return _exchange_max_pairs(local_max, local_idx, info)
+
+
+def _local_max(
+    local: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The first maximum of each row of a shard and its local index ([rows,
+    1] each); padding columns never win."""
+    width = local.shape[-1]
+    if info.num_org_local < width:
+        pos = torch.arange(width, device=local.device)
+        local = torch.where(
+            pos < info.num_org_local,
+            local,
+            torch.tensor(float("-inf"), dtype=local.dtype, device=local.device),
+        )
+    local_idx = torch.argmax(local, dim=-1, keepdim=True)
+    return torch.gather(local, -1, local_idx), local_idx
+
+
+def _exchange_max_pairs(
+    local_max: torch.Tensor, local_idx: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-gathers each rank's (max, global id) of every row ([rows, 1] each)
+    and keeps the first maximal rank, which owns the lowest ids."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    rows = local_max.shape[0]
+    # f32 holds every vocab id exactly (< 2**24) and every bf16 logit.
+    pair = torch.cat(
+        [local_max.float(), (local_idx + info.org_vocab_start).float()], dim=-1
+    )
+    gathered = tensor_model_parallel_all_gather(pair, dim=0).view(info.tp_size, rows, 2)
+    best_rank = torch.argmax(gathered[..., 0], dim=0, keepdim=True)
+    best = torch.gather(gathered, 0, best_rank.unsqueeze(-1).expand(1, rows, 2))
+    return best[0, :, 0], best[0, :, 1].to(torch.int32)
+
+
+class ColumnParallelEhProj(torch.nn.Module):
+    """A replicated bias-free MTP ``eh_proj`` (2H -> H) split by output column.
+
+    Upstream DeepSeek / GLM MTP builds ``eh_proj`` as a plain ``nn.Linear``,
+    so every TP rank holds and streams the whole [H, 2H] weight once per draft
+    pass (GLM-5.2: 151 MB bf16, ~60 us/pass on tpu7x). This rank keeps rows
+    [r*H/tp, (r+1)*H/tp) of the weight, computes its H/tp output columns, and
+    all-gathers them. Each output element is the same K=2H dot product as the
+    replicated layer; only which rank computes it changes. Requires the input
+    rows to be identical on every TP rank (true for the MTP layer: its inputs
+    are the replicated embedding and target hidden state).
+    """
+
+    def __init__(self, weight: torch.Tensor, tp_rank: int, tp_size: int):
+        super().__init__()
+        out_features, in_features = weight.shape
+        assert out_features % tp_size == 0, (out_features, tp_size)
+        n = out_features // tp_size
+        self.in_features = in_features
+        self.out_features = out_features
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        self.weight = Parameter(
+            weight.detach()[tp_rank * n : (tp_rank + 1) * n].clone(),
+            requires_grad=False,
+        )
+        # TPU_MTP_ONEHOT_AR: gather through a one-hot all-reduce.
+        self.register_buffer(
+            "slot",
+            rank_slot(tp_rank, tp_size, weight.device)
+            if envs.TPU_MTP_ONEHOT_AR
+            else None,
+            persistent=False,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        n = self.out_features // self.tp_size
+        lead = x.shape[:-1]
+        local = torch.nn.functional.linear(x, self.weight).reshape(-1, n)
+        rows = local.shape[0]
+        if self.slot is not None:
+            return onehot_all_gather(local, self.slot).reshape(*lead, self.out_features)
+        gathered = tensor_model_parallel_all_gather(local, dim=0)
+        return (
+            gathered.view(self.tp_size, rows, n)
+            .permute(1, 0, 2)
+            .reshape(*lead, self.out_features)
+        )
+
+
+def shard_draft_eh_proj(
+    draft_model: torch.nn.Module, tp_rank: int, tp_size: int
+) -> int:
+    """Swap each MTP layer's replicated ``eh_proj`` for `ColumnParallelEhProj`.
+
+    Applies only to a bias-free ``nn.Linear`` whose output width divides by
+    ``tp_size`` (> 1). Returns the number of layers changed (0 = untouched).
+    """
+    if tp_size <= 1:
+        return 0
+    inner = getattr(draft_model, "model", None)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return 0
+    items = layers.values() if isinstance(layers, torch.nn.ModuleDict) else layers
+    changed = 0
+    for layer in items:
+        eh = getattr(layer, "eh_proj", None)
+        if (
+            eh is None
+            or type(eh) is not torch.nn.Linear
+            or eh.bias is not None
+            or eh.out_features % tp_size != 0
+        ):
+            continue
+        layer.eh_proj = ColumnParallelEhProj(eh.weight, tp_rank, tp_size)
+        del eh
+        changed += 1
+    return changed
 
 
 # Noise-token id resolution order, mirroring upstream

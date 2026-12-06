@@ -292,7 +292,6 @@ def test_measured_glm_layout_fingerprint_golden():
     assert payload == {
         "schema": "glm-mla-raw-layout-fingerprint-v1",
         "torch_tpu": "torch-tpu-test-version",
-        "libtpu": "libtpu-test-version",
         "page_tokens": 1024,
         "layouts": {
             "mla.nope": {
@@ -319,8 +318,21 @@ def test_measured_glm_layout_fingerprint_golden():
         },
     }
     assert fingerprint == (
-        "bfea2b664510bfb11f87b5092431492fddaf535f0f321f01d59a79e139c3bc2b"
+        "0b3dd8cb58efb796945d2ffe032af46f67e6d4051a9e927fa3beff46115f20bd"
     )
+
+
+def test_glm_fingerprint_pairs_across_libtpu_releases():
+    def fingerprint(torch_tpu, libtpu):
+        return rlf.measured_glm_layout_fingerprint(
+            _glm_manifest(),
+            page_tokens=1024,
+            layout_getter=_glm_layout_getter,
+            package_version={"torch_tpu": torch_tpu, "libtpu": libtpu}.get,
+        )[0]
+
+    assert fingerprint("tt-a", "0.0.47") == fingerprint("tt-a", "0.0.50")
+    assert fingerprint("tt-a", "0.0.47") != fingerprint("tt-b", "0.0.47")
 
 
 def test_glm_fingerprint_rejects_shape_divergence_within_tag():

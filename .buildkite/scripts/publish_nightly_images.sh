@@ -37,7 +37,7 @@ BRANCH="${BUILDKITE_BRANCH:-$(git -C "${REPO_ROOT}" rev-parse --abbrev-ref HEAD)
 DATE="$(date +%Y%m%d)"
 PUBLISH_DOCKERHUB="${PUBLISH_DOCKERHUB:-0}"
 case "${BRANCH}" in
-  main)
+  main | */main)
     DATE_TAG="nightly-${DATE}"
     LATEST_TAG="latest"
     ;;

@@ -266,17 +266,24 @@ def _need_devices(dcp_size):
         pytest.skip(f"needs {dcp_size} devices, have {n}")
 
 
-def _dcp_case(dcp_size, seed, compression_ratio=1, interleave_size=1, seq_len=None):
+def _dcp_case(
+    dcp_size,
+    seed,
+    compression_ratio=1,
+    interleave_size=1,
+    seq_len=None,
+    q_len=Q_LEN,
+):
     """Records plus the positional args and kwargs of one sharded DCP call.
 
     `seq_len` is in uncompressed tokens and defaults to filling the cache.
     """
     rec = _global_records(KV_LEN)
     kq, kw = jax.random.split(jax.random.key(seed))
-    q = (jax.random.normal(kq, (Q_LEN, H_IDX, D_IDX), jnp.float32) * 0.5).astype(
+    q = (jax.random.normal(kq, (q_len, H_IDX, D_IDX), jnp.float32) * 0.5).astype(
         jnp.float8_e4m3fn
     )
-    weights = jax.random.normal(kw, (Q_LEN, H_IDX), jnp.float32).astype(jnp.bfloat16)
+    weights = jax.random.normal(kw, (q_len, H_IDX), jnp.float32).astype(jnp.bfloat16)
     if seq_len is None:
         seq_len = KV_LEN * compression_ratio
 
@@ -302,7 +309,7 @@ def _dcp_case(dcp_size, seed, compression_ratio=1, interleave_size=1, seq_len=No
         shards,
         jnp.array([seq_len], jnp.int32),
         jnp.arange(vpages, dtype=jnp.int32),
-        jnp.array([0, Q_LEN], jnp.int32),
+        jnp.array([0, q_len], jnp.int32),
         jnp.array([0, 0, 1], jnp.int32),
     )
     kwargs = dict(
@@ -319,13 +326,14 @@ def _dcp_case(dcp_size, seed, compression_ratio=1, interleave_size=1, seq_len=No
 
 @pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
-@pytest.mark.parametrize("a2a_merge", [False, True])
-def test_dcp_reassembles_the_unsharded_global_topk(dcp_size, a2a_merge):
+@pytest.mark.parametrize("merge", ["all_gather", "a2a", "hist"])
+def test_dcp_reassembles_the_unsharded_global_topk(dcp_size, merge):
     """Union the per-rank lists back together; it must be the global top-k.
-    Both merge paths; the unsharded reference is all they must agree on."""
+    Every merge path; the unsharded reference is all they must agree on."""
     _need_devices(dcp_size)
     rec, args, kwargs = _dcp_case(dcp_size, 0)
-    kwargs["a2a_merge"] = a2a_merge
+    kwargs["a2a_merge"] = merge == "a2a"
+    kwargs["hist_merge"] = merge == "hist"
     q, weights = args[0], args[1]
 
     pages = KV_LEN // PAGE_SIZE
@@ -467,9 +475,11 @@ def test_all_to_all_round_trip_preserves_token_order(dcp_size):
 @pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
 @pytest.mark.parametrize("chunk_tokens", [32, 64, 128])
-def test_dcp_chunking_does_not_change_the_result(chunk_tokens, dcp_size):
+@pytest.mark.parametrize("hist_merge", [False, True])
+def test_dcp_chunking_does_not_change_the_result(chunk_tokens, dcp_size, hist_merge):
     _need_devices(dcp_size)
     _, args, kwargs = _dcp_case(dcp_size, 11)
+    kwargs["hist_merge"] = hist_merge
 
     hlo = streamindex_topk_dcp.lower(
         *args, **kwargs, chunk_tokens=chunk_tokens
@@ -635,3 +645,367 @@ def test_dcp_append_and_topk_match_across_xla_has_and_sal(dcp_size):
 
     np.testing.assert_array_equal(topk_has, topk_xla)
     np.testing.assert_array_equal(topk_sal, topk_xla)
+
+
+# ===================================================================== #
+# overlap_fn (TPU_INDEXER_QB_OVERLAP): independent TC work pinned under the
+# SparseCore top-k calls, exact.
+# ===================================================================== #
+
+
+def _qb_overlap_operands(seed=3, m=16, k=2048, n=16384):
+    """The MLA q_b projection's operands at GLM-5.2's served shape."""
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+
+    kx, kw, ks = jax.random.split(jax.random.key(seed), 3)
+    x = (jax.random.normal(kx, (m, k), jnp.float32) * 0.5).astype(jnp.bfloat16)
+    w = (jax.random.normal(kw, (k, n), jnp.float32) * 0.05).astype(jnp.float8_e4m3fn)
+    s = jax.random.uniform(ks, (n,), jnp.float32, 0.5, 1.5)
+    # Decode rows take the skinny Pallas kernel, wider ones the XLA matmul.
+    assert fp8_skinny.supports(m, w, s) == (m <= 16)
+    return x, w, s
+
+
+def _entry_order(compiled_text, names):
+    """Positions of the first scheduled instruction whose name starts with
+    each of `names`, in the compiled ENTRY computation."""
+    entry = compiled_text[compiled_text.rfind("ENTRY") :]
+    order = {}
+    for i, line in enumerate(entry.splitlines()):
+        m = re.match(r"\s*(?:ROOT )?%?([\w.-]+) = ", line)
+        if not m:
+            continue
+        for n in names:
+            if n not in order and m.group(1).startswith(n):
+                order[n] = i
+    return order
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 8])
+@pytest.mark.parametrize("q_len", [16, 256], ids=["decode16", "mixed256"])
+@pytest.mark.parametrize("hist_merge", [False, True])
+def test_overlap_fn_is_exact(dcp_size, q_len, hist_merge):
+    """The overlapped q_b and the top-k both match running them apart, byte
+    for byte, and the positive control (one weight byte changed) is caught."""
+    from vllm_torchtpu.layers.adapter.linear_common import _fp8_linear_pallas_jax
+
+    _need_devices(dcp_size)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(dcp_size, 31, q_len=q_len)
+    kwargs["hist_merge"] = hist_merge
+    x, w, s = _qb_overlap_operands(m=q_len)
+
+    want_topk = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    want_q = np.asarray(jax.jit(_fp8_linear_pallas_jax)(x, w, s))
+
+    ov = dict(overlap_fn=_fp8_linear_pallas_jax, overlap_args=(x, w, s))
+    got_topk, got_q = streamindex_topk_dcp(*args, **kwargs, **ov)
+    np.testing.assert_array_equal(np.asarray(got_topk), want_topk)
+    np.testing.assert_array_equal(
+        np.asarray(got_q).view(np.uint16), want_q.view(np.uint16)
+    )
+
+    # The model's setting: pin decode buckets only (mixed256 runs unpinned).
+    got_topk, got_q = streamindex_topk_dcp(
+        *args, **kwargs, **ov, overlap_pin_max_tokens=16
+    )
+    np.testing.assert_array_equal(np.asarray(got_topk), want_topk)
+    np.testing.assert_array_equal(
+        np.asarray(got_q).view(np.uint16), want_q.view(np.uint16)
+    )
+
+    w_bad = w.at[0, 0].set(jnp.float8_e4m3fn(3.0))
+    _, bad_q = streamindex_topk_dcp(
+        *args, **kwargs, **{**ov, "overlap_args": (x, w_bad, s)}
+    )
+    assert (np.asarray(bad_q).view(np.uint16) != want_q.view(np.uint16)).any(), (
+        "a changed q_b weight byte left q bit-identical: the comparison is blind"
+    )
+
+
+@pytest.mark.multichip
+def test_overlap_fn_is_scheduled_under_the_sparsecore_calls():
+    """Decode bucket: q_b lands between the local top-k's call-update and its
+    call-done, and the merge stage's work between the merge's update and done
+    -- the windows the TensorCore otherwise idles in."""
+    from vllm_torchtpu.layers.adapter.linear_common import _fp8_linear_pallas_jax
+
+    _need_devices(2)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(2, 41, q_len=16)
+    x, w, s = _qb_overlap_operands(m=16)
+    w_uk = jax.random.normal(jax.random.key(9), (64, 192, 512), jnp.bfloat16)
+
+    def absorb(q):
+        return jnp.einsum("thd,hdl->thl", q.reshape(16, 64, 256)[..., :192], w_uk)
+
+    text = (
+        streamindex_topk_dcp.lower(
+            *args,
+            **kwargs,
+            overlap_fn=_fp8_linear_pallas_jax,
+            overlap_args=(x, w, s),
+            merge_overlap_fn=absorb,
+        )
+        .compile()
+        .as_text()
+    )
+    local = "sc_topk_direct_b16_n"
+    pos = _entry_order(
+        text,
+        [
+            "fp8_skinny",
+            "all_gather",
+            "all-gather",
+        ],
+    )
+    entry = text[text.rfind("ENTRY") :].splitlines()
+    sc = [
+        (i, ln.split("=")[0].strip().lstrip("%"))
+        for i, ln in enumerate(entry)
+        if local in ln.split("=")[0]
+    ]
+    updates = [i for i, n in sc if "update" in n]
+    dones = [i for i, n in sc if n.endswith("call-done") or ".call-done" in n]
+    assert len(updates) >= 2 and len(dones) >= 2, sc
+    assert updates[0] < pos["fp8_skinny"] < dones[0], (sc, pos)
+    convs = [
+        i
+        for i, ln in enumerate(entry)
+        if re.search(r"= bf16\[(16,64|64,16),512\]", ln) and "fusion" in ln
+    ]
+    assert any(updates[1] < i < dones[1] for i in convs), (sc, convs)
+
+
+@pytest.mark.multichip
+def test_merge_overlap_fn_is_exact():
+    """`merge_overlap_fn` sees `overlap_fn`'s output; both stages exact."""
+    _need_devices(2)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(2, 37, q_len=16)
+    x = jax.random.normal(jax.random.key(5), (16, 512), jnp.float32)
+
+    def first(v):
+        return v * 2.0
+
+    def second(v):
+        return jnp.tanh(v) + 1.0
+
+    want = np.asarray(jax.jit(lambda v: second(first(v)))(x))
+    topk, got = streamindex_topk_dcp(
+        *args, **kwargs, overlap_fn=first, overlap_args=(x,), merge_overlap_fn=second
+    )
+    np.testing.assert_array_equal(np.asarray(got), want)
+    np.testing.assert_array_equal(
+        np.asarray(topk), np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    )
+
+
+# ===================================================================== #
+# TPU_SC_TOPK_DCP_MERGE_FLAT: flat rank-major gather, unpadded merge.
+# ===================================================================== #
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 4, 8])
+@pytest.mark.parametrize("q_len", [4, 16, 32, 64])
+def test_flat_merge_matches_padded(dcp_size, q_len):
+    """Flag on vs off, byte for byte; q_len 64 (> 32) takes the padded path
+    either way."""
+    _need_devices(dcp_size)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(dcp_size, 41, q_len=q_len)
+    want = np.asarray(streamindex_topk_dcp(*args, **kwargs, flat_merge=False))
+    got = np.asarray(streamindex_topk_dcp(*args, **kwargs, flat_merge=True))
+    np.testing.assert_array_equal(got, want)
+    assert (want >= 0).any()
+
+
+@pytest.mark.multichip
+def test_flat_merge_with_merge_overlap_is_exact():
+    """The pinned merge-overlap path slices the flat gather for its barrier."""
+    _need_devices(8)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(8, 37, q_len=4)
+    x = jax.random.normal(jax.random.key(5), (4, 512), jnp.float32)
+    ov = dict(
+        overlap_fn=lambda v: v * 2.0,
+        overlap_args=(x,),
+        merge_overlap_fn=lambda v: jnp.tanh(v) + 1.0,
+    )
+    want_t, want_o = streamindex_topk_dcp(*args, **kwargs, **ov, flat_merge=False)
+    got_t, got_o = streamindex_topk_dcp(*args, **kwargs, **ov, flat_merge=True)
+    np.testing.assert_array_equal(np.asarray(got_t), np.asarray(want_t))
+    np.testing.assert_array_equal(np.asarray(got_o), np.asarray(want_o))
+
+
+# ===================================================================== #
+# TPU_DCP_INDEXER_SMALL_AG: the flat candidate all-gather as a Pallas
+# remote-DMA kernel.
+# ===================================================================== #
+
+
+def _per_device_ids(mesh, values):
+    """An i32 array sharded P(DCP_AXIS_NAME) whose shard on each device is
+    ``values[device position]`` -- different across the lane axis even though
+    the spec says replicated there, the way the torch bridge hands each rank
+    its own tensor."""
+    sharding = jax.sharding.NamedSharding(mesh, P(DCP_AXIS_NAME))
+    flat = mesh.devices.reshape(-1)
+    width = len(values[0])
+    bufs = [
+        jax.device_put(jnp.asarray(values[i], jnp.int32), d) for i, d in enumerate(flat)
+    ]
+    dcp = mesh.shape[DCP_AXIS_NAME]
+    return jax.make_array_from_single_device_arrays((dcp * width,), sharding, bufs)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 4, 8])
+@pytest.mark.parametrize("q_len", [4, 16, 32, 64])
+def test_small_all_gather_matches_xla_all_gather(dcp_size, q_len):
+    """Kernel vs XLA all-gather under the flat merge, byte for byte; q_len 64
+    (> 32) is the padded path, where the flag is a no-op."""
+    _need_devices(dcp_size)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(dcp_size, 43, q_len=q_len)
+    want = np.asarray(
+        streamindex_topk_dcp(*args, **kwargs, flat_merge=True, small_all_gather=False)
+    )
+    got = np.asarray(
+        streamindex_topk_dcp(*args, **kwargs, flat_merge=True, small_all_gather=True)
+    )
+    np.testing.assert_array_equal(got, want)
+    assert (want >= 0).any()
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("q_len", [4, 8, 16])
+def test_small_all_gather_hlo_replaces_the_xla_all_gather(q_len):
+    """At T <= SMALL_AG_MAX_TOKENS the kernel replaces XLA's all-gather; above
+    it (16, the gate's other side) XLA's stays."""
+    # The module's constant (the package re-exports a function of the same
+    # name as the module).
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+        SMALL_AG_MAX_TOKENS,
+    )
+
+    _need_devices(8)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(8, 43, q_len=q_len)
+
+    def text(flag):
+        fn = jax.jit(
+            lambda *a: streamindex_topk_dcp(
+                *a, **kwargs, flat_merge=True, small_all_gather=flag
+            )
+        )
+        return fn.lower(*args).compile().as_text()
+
+    xla_ag = re.compile(r" all-gather(-start)?\(")
+    assert xla_ag.search(text(False))
+    on = text(True)
+    if q_len <= SMALL_AG_MAX_TOKENS:
+        assert f"small_all_gather_n8_l{q_len * 2048}" in on
+        assert not xla_ag.search(on)
+    else:
+        # (The bare name also sits in this test's own HLO metadata.)
+        assert "small_all_gather_n8_l" not in on
+        assert xla_ag.search(on)
+
+
+@pytest.mark.multichip
+def test_small_all_gather_with_rank_and_lane_operands_on_a_lane_mesh():
+    """(2 lanes, DCP4) on 8 devices, rank and lane ids per device as the torch
+    op passes them (`dcp_rank_operand`, `dcp_lane_operand`): each lane
+    gathers its own group and gets the one-axis DCP4 answer."""
+    _need_devices(8)
+    _require_sparsecore()
+    dcp = 4
+    _, args, kwargs = _dcp_case(dcp, 47, q_len=4)
+    want = np.asarray(
+        streamindex_topk_dcp(*args, **kwargs, flat_merge=True, small_all_gather=False)
+    )
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:8]).reshape(2, dcp), ("lane", DCP_AXIS_NAME)
+    )
+    shards = jax.device_put(
+        np.asarray(args[2]), jax.sharding.NamedSharding(mesh, P(DCP_AXIS_NAME))
+    )
+    lane_args = (*args[:2], shards, *args[3:])
+    lane_kwargs = dict(kwargs, mesh=mesh)
+
+    lanes = _per_device_ids(mesh, [[lane] for lane in range(2) for _ in range(dcp)])
+
+    def run(ranks):
+        out = streamindex_topk_dcp(
+            *lane_args,
+            **lane_kwargs,
+            flat_merge=True,
+            small_all_gather=True,
+            dcp_rank_ids=_per_device_ids(mesh, [[r] for _ in range(2) for r in ranks]),
+            dcp_lane_ids=lanes,
+        )
+        return np.asarray(out)
+
+    np.testing.assert_array_equal(run(range(dcp)), want)
+    # Positive control: ranks 0 and 1 swapped write each other's slots (and
+    # resolve each other's owners), so the comparison can fail.
+    assert (run((1, 0, 2, 3)) != want).any()
+
+
+@pytest.mark.multichip
+def test_small_all_gather_with_merge_overlap_is_exact():
+    """The pinned merge-overlap path slices the kernel's output for its barrier."""
+    _need_devices(8)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(8, 37, q_len=4)
+    x = jax.random.normal(jax.random.key(5), (4, 512), jnp.float32)
+    ov = dict(
+        overlap_fn=lambda v: v * 2.0,
+        overlap_args=(x,),
+        merge_overlap_fn=lambda v: jnp.tanh(v) + 1.0,
+    )
+    want_t, want_o = streamindex_topk_dcp(
+        *args, **kwargs, **ov, flat_merge=True, small_all_gather=False
+    )
+    got_t, got_o = streamindex_topk_dcp(
+        *args, **kwargs, **ov, flat_merge=True, small_all_gather=True
+    )
+    np.testing.assert_array_equal(np.asarray(got_t), np.asarray(want_t))
+    np.testing.assert_array_equal(np.asarray(got_o), np.asarray(want_o))
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("q_len", [4, 64])
+def test_lane_operand_is_kept_on_every_bucket(q_len):
+    """The torch op passes the lane operand on every bucket; on one that does
+    not take the small all-gather (q_len 64) JAX would prune it from the
+    exported call, which then takes one operand fewer than the op hands it
+    (`func.call ... expected 12, but got 13` at boot)."""
+    _need_devices(8)
+    _require_sparsecore()
+    _, args, kwargs = _dcp_case(8, 59, q_len=q_len)
+    mesh = kwargs["mesh"]
+    ids = jax.device_put(
+        jnp.arange(8, dtype=jnp.int32),
+        jax.sharding.NamedSharding(mesh, P(DCP_AXIS_NAME)),
+    )
+    lanes = jax.device_put(
+        jnp.zeros(8, jnp.int32), jax.sharding.NamedSharding(mesh, P(DCP_AXIS_NAME))
+    )
+
+    def fn(*a):
+        *rest, rank, lane = a
+        return streamindex_topk_dcp(
+            *rest,
+            **kwargs,
+            flat_merge=True,
+            small_all_gather=True,
+            dcp_rank_ids=rank,
+            dcp_lane_ids=lane,
+        )
+
+    exp = jax.export.export(jax.jit(fn))(*args, ids, lanes)
+    assert len(exp.module_kept_var_idx) == len(args) + 2

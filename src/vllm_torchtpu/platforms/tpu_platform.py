@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    mk_envs,
     patch_registry,
     rope_in_graph_flag,
 )
@@ -98,7 +99,15 @@ else:
     SamplingParams = None
     SamplingType = None
 
+from vllm_torchtpu.gdn_pool_layout import (
+    TURBOQUANT_KV_CACHE_DTYPES as _TURBOQUANT_KV_CACHE_DTYPES,
+)
+from vllm_torchtpu.gdn_pool_layout import (
+    is_turboquant_kv_cache_dtype as _is_turboquant_cache_dtype,
+)
+
 logger = init_logger(__name__)
+
 
 # Every map below is keyed on the number of devices in the slice, which is
 # what world_size counts and what the slice builder sizes its worker address
@@ -739,6 +748,7 @@ class TpuPlatform(Platform):
         "REQUANTIZE_WEIGHT_DTYPE",
         "MOE_REQUANTIZE_BLOCK_SIZE",
         "MOE_REQUANTIZE_WEIGHT_DTYPE",
+        "VLLM_TPU_MOE_EARLY_REQUANT",
         "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
         "TORCHINDUCTOR_AUTOGRAD_CACHE",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
@@ -746,6 +756,7 @@ class TpuPlatform(Platform):
         "TPU_KERNEL_ITER_MODE",
         "TPU_KERNEL_RELOAD_MODULES",
         "TPU_MOE_ROUTER_TOPK",
+        "TPU_MOE_ROUTER_TOPK_BIAS",
         "MOE_FUSED_EP_V2_SHARDED_PLAN",
         "MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS",
         "TPU_DP_VOCAB_PARALLEL",
@@ -758,8 +769,10 @@ class TpuPlatform(Platform):
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+        "TPU_DCP_INDEXER_HIST_MERGE",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
+        "TPU_RAIDEN_GLM_DCP_IDENTITY",
         "TPU_KV_RESHARD_TRANSPORT",
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
@@ -975,11 +988,17 @@ class TpuPlatform(Platform):
                     "support MLA models; leave --attention-backend unset."
                 )
             selected_backend = AttentionBackendEnum.FLASH_ATTN_MLA
+        elif _is_turboquant_cache_dtype(attn_selector_config.kv_cache_dtype):
+            # Registers the TPU class under AttentionBackendEnum.TURBOQUANT.
+            import vllm_torchtpu.layers.adapter.turboquant_attention  # noqa: F401
+
+            selected_backend = AttentionBackendEnum.TURBOQUANT
 
         supported_backends = [
             AttentionBackendEnum.FLASH_ATTN,
             AttentionBackendEnum.CUSTOM,
             AttentionBackendEnum.FLASH_ATTN_MLA,
+            AttentionBackendEnum.TURBOQUANT,
         ]
         if not registered and selected_backend not in supported_backends:
             if selected_backend is not None:
@@ -1151,6 +1170,13 @@ class TpuPlatform(Platform):
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
 
+        if _is_turboquant_cache_dtype(vllm_config.cache_config.cache_dtype):
+            from vllm_torchtpu.layers.adapter.turboquant_attention import (
+                check_turboquant_config,
+            )
+
+            check_turboquant_config(vllm_config)
+
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
             raise NotImplementedError(
                 "Pathways is not supported by vllm-torchtpu. "
@@ -1191,6 +1217,14 @@ class TpuPlatform(Platform):
                 )
         elif selected_backend == AttentionBackendEnum.CUSTOM:
             backend = PallasBatchedRPAAttentionBackend
+        elif _is_turboquant_cache_dtype(vllm_config.cache_config.cache_dtype) and (
+            vllm_config.model_config is None or not vllm_config.model_config.use_mla
+        ):
+            from vllm_torchtpu.layers.adapter.turboquant_attention import (
+                PallasTurboQuantAttentionBackend,
+            )
+
+            backend = PallasTurboQuantAttentionBackend
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
@@ -1329,6 +1363,8 @@ class TpuPlatform(Platform):
                     "List the token sizes to compile instead."
                 )
             compilation_config.compile_sizes = sorted(compilation_config.compile_sizes)
+        if mk_envs.TPU_MK_ENGINE and mk_envs.TPU_MK_ENGINE_BUCKETS:
+            _mk_arm_buckets(vllm_config)
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
@@ -1597,6 +1633,9 @@ class TpuPlatform(Platform):
                     scheduler_config.scheduler_cls,
                 )
 
+        if envs.TPU_SHORT_PREFILL_FIRST_TOKENS > 0:
+            _configure_short_prefill_first(scheduler_config)
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {
@@ -1709,7 +1748,10 @@ class TpuPlatform(Platform):
                 )
             else:
                 is_hybrid = vllm_config.model_config.is_hybrid
-                if not is_hybrid and not cache_config.user_specified_block_size:
+                is_tq = _is_turboquant_cache_dtype(cache_config.cache_dtype)
+                if (
+                    not is_hybrid or is_tq
+                ) and not cache_config.user_specified_block_size:
                     default = backend_cls.get_page_size(vllm_config)
                     cache_config.block_size = (  # type: ignore[assignment]
                         backend_cls.get_preferred_block_size(default)
@@ -1773,7 +1815,9 @@ class TpuPlatform(Platform):
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
-        return kv_cache_dtype in supported
+        return (
+            kv_cache_dtype in supported or kv_cache_dtype in _TURBOQUANT_KV_CACHE_DTYPES
+        )
 
     @classmethod
     def use_sync_weight_loader(cls) -> bool:
@@ -1860,6 +1904,31 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
     return paddings
 
 
+def _configure_short_prefill_first(scheduler_config) -> None:
+    """Install the scheduler that serves short waiting prompts before running
+    prefill chunks. Off when another scheduler is configured, or when async
+    scheduling is: the scheduler is an AsyncScheduler, and its draft-token
+    placeholders assume the async engine step."""
+    from vllm_torchtpu.core.short_prefill_first_scheduler import SCHEDULER_CLS
+
+    if not scheduler_config.async_scheduling:
+        logger.warning(
+            "Short-prompt-first scheduling is off: async scheduling is disabled."
+        )
+        return
+    if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
+        logger.warning(
+            "Short-prompt-first scheduling is off: scheduler %s is configured.",
+            scheduler_config.scheduler_cls,
+        )
+        return
+    scheduler_config.scheduler_cls = SCHEDULER_CLS
+    logger.info(
+        "Enabled ShortPrefillFirstScheduler for prompts of at most %d uncached tokens.",
+        envs.TPU_SHORT_PREFILL_FIRST_TOKENS,
+    )
+
+
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the pipeline chunk scheduler and the engine-core hook that
     collects its chunk limits from the stages. Off when both
@@ -1892,6 +1961,50 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         )
     scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
+
+
+def _mk_arm_buckets(vllm_config: VllmConfig) -> None:
+    """Lays the decode megakernel arm's buckets (TPU_MK_ENGINE_BUCKETS
+    "derived", design 23.5): the token bucket list derived from stock's and
+    the op's step times (mk_tables.derived_buckets), and the decode capped at
+    the requests of the largest megakernel bucket, so that no step exceeds
+    the largest module. Every forward of the engine pads by this list, the
+    drafter's passes included."""
+    from vllm_torchtpu.runner import mk_tables as MT
+    from vllm_torchtpu.runner.mk_engine import parse_rows
+
+    if mk_envs.TPU_MK_ENGINE_BUCKETS != "derived":
+        raise ValueError(
+            f"TPU_MK_ENGINE_BUCKETS={mk_envs.TPU_MK_ENGINE_BUCKETS!r}: "
+            "'derived' or unset"
+        )
+    cc = vllm_config.compilation_config
+    sizes = list(cc.compile_sizes or [])
+    if any(not isinstance(s, int) for s in sizes):
+        raise ValueError(
+            f"TPU_MK_ENGINE_BUCKETS: compile sizes {sizes} are not all ints"
+        )
+    mk = parse_rows(mk_envs.TPU_MK_ENGINE_ROWS)
+    stock_ms = (
+        MT.parse_ms(mk_envs.TPU_MK_ENGINE_STOCK_MS)
+        if mk_envs.TPU_MK_ENGINE_STOCK_MS
+        else dict(MT.STOCK_D127_MS)
+    )
+    op_ms = MT.parse_ms(mk_envs.TPU_MK_ENGINE_OP_MS)
+    kept, why = MT.derived_buckets(sizes, mk, stock_ms, op_ms)
+    cc.compile_sizes = cast(list[int | str], kept)
+    sc = vllm_config.scheduler_config
+    cap = max(mk) // MT.ROWS_PER_REQ
+    seqs = int(sc.max_num_seqs)
+    sc.max_num_seqs = min(seqs, cap)
+    logger.info(
+        "Decode megakernel arm: token buckets %s -> %s (%s); max_num_seqs %d -> %d",
+        sizes,
+        kept,
+        "; ".join(f"{r}: {w}" for r, w in sorted(why.items())),
+        seqs,
+        sc.max_num_seqs,
+    )
 
 
 def _get_token_paddings(

@@ -23,6 +23,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
+from vllm_torchtpu.kernels.megablox import gmm_fused_moe
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
@@ -39,6 +40,27 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v4 import (
+    pick_tile_tokens as ragged_gather_reduce_v4_tile_tokens,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v4 import (
+    ragged_gather_reduce_v4,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v4 import (
+    supported as ragged_gather_reduce_v4_supported,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v5 import (
+    pick_tile_tokens as ragged_gather_reduce_v5_tile_tokens,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v5 import (
+    ragged_gather_reduce_v5,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v5 import (
+    supported as ragged_gather_reduce_v5_supported,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v6 import (
+    ragged_gather_reduce_v6,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
@@ -60,6 +82,46 @@ def _select_ragged_gather_reduce(version: str):
 # RAGGED_GATHER_REDUCE_VERSION=v3 to select the destination-major kernel for EP.
 # The non-EP combine in moe_gmm selects that kernel directly.
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
+# Fixed at import: the EP SparseCore combine uses the destination-tiled bf16
+# kernel (v4) where it applies; otherwise the version selected above.
+_SC_COMBINE_TILED = envs.TPU_MOE_SC_COMBINE_TILED
+# Fixed at import: v5 (route-count grouped) where it applies, ahead of v4.
+_SC_COMBINE_V5 = envs.TPU_MOE_SC_COMBINE_V5
+# Fixed at import: with v5 selected, run it gridless (v6, same bits).
+_SC_COMBINE_V6 = envs.TPU_MOE_SC_COMBINE_V6
+
+
+def _sc_combine_size_ok(x: jax.Array) -> bool:
+    # Mirror v2's own cutoff: below it v2 falls back to an XLA TensorCore
+    # gather-reduce, which beats any SparseCore kernel at that size.
+    vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+    return x.size * x.dtype.itemsize * 2 >= vmem * 0.6
+
+
+def _use_sc_combine_v5(x: jax.Array, indices: jax.Array, topk: int) -> bool:
+    if not _SC_COMBINE_V5:
+        return False
+    tile_tokens = ragged_gather_reduce_v5_tile_tokens(indices.size // topk)
+    # v5 beats v4 only with 64-token tiles on every subcore (>= 2048 tokens);
+    # with fewer tokens its partial groups cost more than v4's row stores.
+    if tile_tokens < 64:
+        return False
+    if not ragged_gather_reduce_v5_supported(x, indices, topk, tile_tokens):
+        return False
+    return _sc_combine_size_ok(x)
+
+
+def _use_sc_combine_tiled(x: jax.Array, indices: jax.Array, topk: int) -> bool:
+    if not _SC_COMBINE_TILED:
+        return False
+    tile_tokens = ragged_gather_reduce_v4_tile_tokens(indices.size // topk)
+    if not ragged_gather_reduce_v4_supported(x, indices, topk, tile_tokens):
+        return False
+    # Mirror v2's own cutoff: below it v2 falls back to an XLA TensorCore
+    # gather-reduce, which beats any SparseCore kernel at that size.
+    vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+    return x.size * x.dtype.itemsize * 2 >= vmem * 0.6
+
 
 _ONEHOT_AUTO_CAP = 512
 # Fixed at import, like the other MoE algorithm selectors.
@@ -70,6 +132,8 @@ _SINGLE_SORT = envs.TPU_MOE_SINGLE_SORT
 # non-ragged paths (EP one-hot permute and non-EP TP). Off, those paths run
 # the packed single sort or the three-sort form; ragged permute is unaffected.
 _COUNTING_SORT = envs.TPU_MOE_COUNTING_SORT
+# Fixed at import: run both routed expert matmuls as one gmm_fused_moe call.
+_ONE_STREAM = envs.TPU_MOE_GMM_ONE_STREAM
 # Routed-row cap for the one-hot EP permute and non-EP paths. Up to here the
 # counting sort (or, where it declines, the packed single sort) replaces the
 # three-sort form; above it the three sorts stay. Past this point the single
@@ -326,6 +390,84 @@ def _single_sort_permutation(
     return sorted_indices, revert, sorted_indices // topk
 
 
+# Largest routed-row count the sort-free one-hot prep handles: it does two M x M
+# int32 compare-and-count passes, so its VPU work grows as M^2 while the sorts it
+# replaces grow as M log M. Above this the comparison sorts are kept.
+_ONEHOT_SORTFREE_MAX_ROWS = 1024
+
+
+def _sortfree_onehot_routing(
+    sort_keys: jax.Array, token_indices_flat: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Stable-sort positions and permuted token ids without a sort.
+
+    Row ``i`` lands at ``pos[i] = #{j : (key_j, j) < (key_i, i)}`` -- exactly
+    ``argsort(argsort(keys))`` for a stable argsort -- and slot ``p`` holds the
+    token of the row with ``pos == p``. ``token_indices_flat`` is nondecreasing
+    in the row index, so ordering a bucket by row orders it by token id, which
+    makes the result identical to the packed (key, token) value sort as well.
+    Everything is int32 compare-and-count on the VPU: no float rank matmul, so
+    there is no rounding or miscompile region for the positions to fall into.
+    """
+    m = sort_keys.shape[0]
+    rows = jnp.arange(m, dtype=jnp.int32)
+    # (key, row) packed into one int32 is unique per row, so "<" on it is the
+    # lexicographic order of a stable sort. The caller bounds m * buckets.
+    composite = sort_keys * m + rows
+    pos = jnp.sum(composite[None, :] < composite[:, None], axis=1, dtype=jnp.int32)
+    token_indices_sorted = jnp.sum(
+        jnp.where(pos[None, :] == rows[:, None], token_indices_flat[None, :], 0),
+        axis=1,
+        dtype=jnp.int32,
+    )
+    return pos, token_indices_sorted
+
+
+def sorted_route_weights(
+    argsort_revert_indices: jax.Array, topk_weights_flat: jax.Array
+) -> jax.Array:
+    """Each route's weight at its sorted slot, `w_sorted[revert[i]] = w[i]`.
+
+    `argsort_revert_indices` is a permutation, so sorting it yields
+    0..n-1 and carries each route's weight to the slot it names. One
+    key-value sort instead of a scatter, which on TPU costs several times as
+    much at decode route counts (3072 routes: ~25 us vs ~5 us).
+    """
+    _, weights = jax.lax.sort(
+        (argsort_revert_indices, topk_weights_flat), num_keys=1, is_stable=False
+    )
+    return weights
+
+
+def onehot_combine_from_sorted(
+    gmm2_res: jax.Array,
+    token_indices_sorted: jax.Array,
+    topk_weights_sorted: jax.Array,
+    valid_count: jax.Array,
+    *,
+    num_tokens: int,
+) -> jax.Array:
+    """`out[t] = sum_p combine[t, p] * gmm2_res[p]` for the one-hot combine.
+
+    Route `p` of the sorted order belongs to token `token_indices_sorted[p]`
+    and carries `topk_weights_sorted[p]`; the rows past `valid_count` are the
+    invalid routes (non-local experts, skipped padded tokens), which the sort
+    puts after every valid one. So `combine[t, p]` is that weight when the
+    token matches and `p < valid_count`, else 0 -- the same entries as the
+    one-hot over `[tokens, topk, routes]` summed over topk, with one entry per
+    route instead of `topk`. The matrix is laid out `[tokens, routes]` by an
+    iota compare, so the matmul contracts its minor axis with no transpose.
+    """
+    routes = jnp.arange(token_indices_sorted.shape[0], dtype=jnp.int32)
+    weights = jnp.where(routes < valid_count.reshape(()), topk_weights_sorted, 0)
+    tokens = jnp.arange(num_tokens, dtype=jnp.int32)
+    dtype = jnp.result_type(gmm2_res.dtype, topk_weights_sorted.dtype)
+    combine = jnp.where(
+        tokens[:, None] == token_indices_sorted[None, :], weights[None, :], 0
+    ).astype(dtype)
+    return combine @ gmm2_res
+
+
 def prepare_routed_gmm_inputs(
     hidden_states_local: jax.Array,
     topk_indices_local: jax.Array,
@@ -338,6 +480,7 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
+    onehot_sortfree: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
 
@@ -355,6 +498,10 @@ def prepare_routed_gmm_inputs(
     remap upstream (inside this JIT) and marks non-local entries with a
     negative id which the mask filters out. Always running the masked branch
     keeps a single code path.
+
+    ``onehot_sortfree`` (None reads ``TPU_MOE_ONEHOT_SORTFREE``) replaces the
+    one-hot permute's comparison sorts with `_sortfree_onehot_routing`; every
+    output is bit-identical to the sorted form.
     """
     num_tokens_local = hidden_states_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
@@ -386,6 +533,40 @@ def prepare_routed_gmm_inputs(
         and use_sparse_core
         and token_indices_flat.shape[0] > onehot_moe_permute_threshold
     )
+    if onehot_sortfree is None:
+        onehot_sortfree = envs.TPU_MOE_ONEHOT_SORTFREE
+    num_rows = token_indices_flat.shape[0]
+    if (
+        onehot_sortfree
+        and use_ep
+        and use_sparse_core
+        and not ragged_permute
+        and num_rows <= _ONEHOT_SORTFREE_MAX_ROWS
+        and (local_num_experts + 1) * num_rows < 2**31
+    ):
+        argsort_revert_indices, token_indices_sorted = _sortfree_onehot_routing(
+            sort_keys, token_indices_flat
+        )
+        # Same histogram as the sorted form below, so group_sizes match exactly.
+        group_sizes_local = (
+            jax.nn.one_hot(
+                jnp.where(valid_mask, topk_indices_flat, 0),
+                local_num_experts,
+                dtype=jnp.int32,
+            )
+            * valid_mask[:, None].astype(jnp.int32)
+        ).sum(axis=0)
+        onehot = jax.nn.one_hot(
+            token_indices_sorted, num_tokens_local, dtype=hidden_states_local.dtype
+        )
+        return (
+            onehot @ hidden_states_local,
+            group_sizes_local,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask,
+            token_indices_sorted,
+        )
     counting_sort = ragged_permute or (
         _COUNTING_SORT and token_indices_flat.shape[0] <= _SINGLE_SORT_MAX_ROWS
     )
@@ -531,34 +712,48 @@ def moe_gmm(
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
-        x,
-        w1,
-        w1_scale,
-        w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
+    if _ONE_STREAM and gmm_fused_moe.supports(
+        w1, w1_scale, w1_bias, w2, w2_scale, w2_bias, activation, rhs_quant_dtype
+    ):
+        gmm2_res = gmm_fused_moe.gmm_fused_moe(
+            x,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            group_sizes,
+            group_offset[0],
+            fuse_act=activation,
+        )
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -610,7 +805,9 @@ def moe_gmm(
             # `argsort_revert_indices` is the inverse of the sort, so scattering
             # through it is the gather by the (unmaterialised) forward one.
             topk_weights_sorted = (
-                jnp.zeros_like(topk_weights_flat)
+                sorted_route_weights(argsort_revert_indices, topk_weights_flat)
+                if envs.TPU_MOE_ONEHOT_COMBINE_SORTED
+                else jnp.zeros_like(topk_weights_flat)
                 .at[argsort_revert_indices]
                 .set(topk_weights_flat)
             )
@@ -646,6 +843,14 @@ def moe_gmm(
                 dtype=jnp.int32
             )
             gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+            if envs.TPU_MOE_ONEHOT_COMBINE_SORTED:
+                return onehot_combine_from_sorted(
+                    gmm2_res,
+                    token_indices_sorted,
+                    topk_weights_sorted,
+                    valid_count,
+                    num_tokens=num_tokens,
+                ).astype(x.dtype)
             revert_indices = argsort_revert_indices.reshape(num_tokens, topk)
             onehot = jax.nn.one_hot(
                 revert_indices, argsort_revert_indices.size, dtype=gmm2_res.dtype
@@ -654,6 +859,25 @@ def moe_gmm(
                 axis=1
             )
             return (combine @ gmm2_res).astype(x.dtype)
+        if _use_sc_combine_v5(gmm2_res, argsort_revert_indices, topk):
+            combine = (
+                ragged_gather_reduce_v6 if _SC_COMBINE_V6 else ragged_gather_reduce_v5
+            )
+            return combine(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+            ).astype(x.dtype)
+        if _use_sc_combine_tiled(gmm2_res, argsort_revert_indices, topk):
+            return ragged_gather_reduce_v4(
+                gmm2_res,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                reduce_group_size=topk,
+            ).astype(x.dtype)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
@@ -738,6 +962,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "onehot_sortfree",
     ),
 )
 def fused_moe_func(
@@ -761,6 +986,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    onehot_sortfree: bool | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -872,6 +1098,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        onehot_sortfree=onehot_sortfree,
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:

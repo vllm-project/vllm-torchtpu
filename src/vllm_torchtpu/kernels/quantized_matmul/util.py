@@ -85,7 +85,7 @@ def xla_prequantized_matmul(
     x_scale: jax.Array,
     w_q: jax.Array,
     w_scale: jax.Array,
-    out_dtype: jax.typing.DTypeLike,
+    out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
 ) -> jax.Array:
     """Contraction half of `xla_quantized_matmul` on pre-quantized `[m, k]` rows."""
     acc_dtype = jnp.int32 if jnp.issubdtype(w_q.dtype, jnp.integer) else jnp.float32

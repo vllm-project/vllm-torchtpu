@@ -29,7 +29,8 @@ to build only the buckets its guards accept, and a bucket it refuses is compiled
 by a later trace and handed back through :class:`BucketExecutables`. The graph
 that stays live therefore ends up with one executable per bucket.
 
-Nothing here runs at serving time: dispatch stays vLLM's own
+Nothing here runs at serving time beyond a positional reorder of a handed-over
+bucket's arguments: dispatch stays vLLM's own
 (``PiecewiseBackend.__call__`` picks ``range_entries[Range(n, n)].runnable``),
 and each bucket is still compiled exactly once, so the number of TPU programs --
 each holding an HBM program region for the life of the process -- is unchanged.
@@ -45,6 +46,8 @@ ShapeEnv, vLLM drops that guard, and nothing here can see it.
 from __future__ import annotations
 
 import contextlib
+import operator
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -70,19 +73,22 @@ class ShapeSpecializationError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
+def _placeholder_nodes(graph: fx.GraphModule) -> list[fx.Node]:
+    nodes = []
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        nodes.append(node)
+    return nodes
+
+
 def _placeholder_value(node: fx.Node) -> Any:
     return node.meta.get("example_value", node.meta.get("val"))
 
 
 def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
-    values = []
-    for node in graph.graph.nodes:
-        if node.op != "placeholder":
-            break
-        value = _placeholder_value(node)
-        if value is not None:
-            values.append(value)
-    return values
+    values = (_placeholder_value(node) for node in _placeholder_nodes(graph))
+    return [value for value in values if value is not None]
 
 
 def trace_shape_env(graph: fx.GraphModule) -> Any | None:
@@ -150,23 +156,195 @@ def unsupported_reason(shape_env: Any, size: int) -> str | None:
     return None
 
 
-def _signature(graph: fx.GraphModule) -> tuple:
-    """The submodule input list a handed-over runnable has to match.
+def _meta_entry(value: Any) -> Any:
+    """A placeholder's dtype and shape, comparable across traces.
 
     Symbolic dims compare as "?", so the token dimension matches across traces
     but a structural difference -- a split graph whose subgraph takes one chunk
     in one variant and two in another -- does not.
     """
+    if value is None:
+        return None
+    if not isinstance(value, torch.Tensor):
+        return type(value).__name__
+    dims = tuple("?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape)
+    return (str(value.dtype), dims)
 
-    def shape(value: Any) -> Any:
-        if not isinstance(value, torch.Tensor):
-            return type(value).__name__
-        dims = tuple(
-            "?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape
-        )
-        return (str(value.dtype), dims)
 
-    return tuple(shape(value) for value in _placeholder_values(graph))
+def _signature(graph: fx.GraphModule) -> tuple:
+    """The submodule input list, by dtype and shape."""
+    return tuple(_meta_entry(value) for value in _placeholder_values(graph))
+
+
+def _handover_inputs(graph: fx.GraphModule) -> tuple[tuple[str, Any], ...]:
+    """The submodule's arguments in call order, by name, dtype and shape.
+
+    A handed-over runnable takes its arguments positionally, and two traces of
+    one model may lift the same buffers in a different order, so inputs with
+    the same names are matched by name rather than position.
+    """
+    return tuple(
+        (node.name, _meta_entry(_placeholder_value(node)))
+        for node in _placeholder_nodes(graph)
+    )
+
+
+def _input_permutation(
+    stored: Sequence[tuple[str, Any]], current: Sequence[tuple[str, Any]]
+) -> list[int] | None:
+    """Where each stored argument sits in ``current``; None unless a reordering."""
+    if len(stored) != len(current):
+        return None
+    position = {entry: i for i, entry in enumerate(current)}
+    perm: list[int] = []
+    for entry in stored:
+        i = position.get(entry)
+        if i is None:
+            return None
+        perm.append(i)
+    return perm
+
+
+def _scalar_values(graph: fx.GraphModule) -> tuple[Any, ...]:
+    """Per placeholder: None for a tensor, else the scalar's value (a SymInt's
+    sympy expression, or a plain int), for :func:`_scalar_adapter`."""
+    out = []
+    for node in _placeholder_nodes(graph):
+        value = _placeholder_value(node)
+        if isinstance(value, torch.SymInt):
+            out.append(value.node.expr)
+        elif isinstance(value, int):
+            out.append(value)
+        else:
+            out.append(None)
+    return tuple(out)
+
+
+def _concretize(expr: Any, size: int) -> int:
+    """vLLM's own substitution for a single-size compile
+    (`piecewise_backend.create_concrete_args`): every symbol takes the bucket
+    size."""
+    if isinstance(expr, int):
+        return expr
+    return int(expr.subs({symbol: size for symbol in expr.free_symbols}))
+
+
+def _scalar_adapter(
+    stored: Sequence[tuple[str, Any]],
+    stored_scalars: Sequence[Any],
+    current: Sequence[tuple[str, Any]],
+    current_scalars: Sequence[Any],
+    size: int | None,
+) -> tuple[Callable[[tuple], tuple], list[str]] | None:
+    """Map this trace's arguments onto a stored executable whose input list
+    differs only in its scalar (SymInt) inputs, or None.
+
+    Two traces of one model can lift a different set of SymInts while lifting
+    the same tensors: a symbol one side of a token-count branch reads and the
+    other never touches (a second dynamic dim, say the positions' length, that
+    one side ties to the token count and the other leaves free) is a graph
+    input on one side only. That is no reason to refuse the hand-over. A
+    bucket's executable is compiled for one size, with every symbol
+    substituted by that size (`create_concrete_args`), so each of its scalar
+    inputs can only ever take the value it was compiled with -- its tensors
+    would not match otherwise. So a scalar only the stored side takes is
+    passed that constant, and one only this side takes is dropped. Tensors
+    still have to match exactly (by name, else by position): a buffer one side
+    lifts and the other does not is still refused.
+    """
+    if size is None:
+        return None
+    stored_t = [i for i, v in enumerate(stored_scalars) if v is None]
+    current_t = [i for i, v in enumerate(current_scalars) if v is None]
+    if len(stored_t) != len(current_t):
+        return None
+    by_name = {current[i]: i for i in current_t}
+    source: list[int] = [by_name.get(stored[i], -1) for i in stored_t]
+    if -1 in source or len(set(source)) != len(source):
+        # Renamed placeholders: match the tensors by position, dtype and shape.
+        if any(stored[i][1] != current[j][1] for i, j in zip(stored_t, current_t)):
+            return None
+        source = list(current_t)
+    plan: list[tuple[bool, Any]] = [(False, None)] * len(stored)
+    for i, j in zip(stored_t, source):
+        plan[i] = (True, j)
+    filled = []
+    for i, value in enumerate(stored_scalars):
+        if value is not None:
+            plan[i] = (False, _concretize(value, size))
+            filled.append(f"{stored[i][0]}={value}->{plan[i][1]}")
+
+    def adapt(args: tuple) -> tuple:
+        return tuple(args[x] if is_arg else x for is_arg, x in plan)
+
+    return adapt, filled
+
+
+def _signature_delta(stored: Sequence[Any], current: Sequence[Any]) -> str:
+    """The inputs only one of two traces takes, most frequent first."""
+
+    def render(counts: Counter) -> str:
+        if not counts:
+            return "nothing"
+        by_count = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        return ", ".join(f"{count}x {item}" for item, count in by_count)
+
+    return (
+        f"{len(stored)} inputs vs {len(current)}. "
+        f"Only in the earlier trace: {render(Counter(stored) - Counter(current))}. "
+        f"Only in this one: {render(Counter(current) - Counter(stored))}"
+    )
+
+
+def _non_tensor_inputs(graph: fx.GraphModule) -> dict[str, str]:
+    """The submodule's non-tensor arguments (SymInts), by name: what they
+    stand for, for the hand-over error."""
+    out = {}
+    for node in _placeholder_nodes(graph):
+        value = _placeholder_value(node)
+        if value is not None and not isinstance(value, torch.Tensor):
+            out[node.name] = str(value)
+    return out
+
+
+def _named_delta(
+    stored: Sequence[tuple[str, Any]],
+    current: Sequence[tuple[str, Any]],
+    stored_scalars: dict[str, str],
+    current_scalars: dict[str, str],
+) -> str:
+    """The inputs, by name, only one of two traces takes (at most 8 each)."""
+
+    def render(entries: list[tuple[str, Any]], scalars: dict[str, str]) -> str:
+        if not entries:
+            return "nothing"
+        shown = [
+            f"{name}={scalars[name]}" if name in scalars else f"{name}:{meta}"
+            for name, meta in entries[:8]
+        ]
+        more = f" (+{len(entries) - 8} more)" if len(entries) > 8 else ""
+        return ", ".join(shown) + more
+
+    only_stored = [e for e in stored if e not in set(current)]
+    only_current = [e for e in current if e not in set(stored)]
+    return (
+        f"by name, only in the earlier trace: {render(only_stored, stored_scalars)}; "
+        f"only in this one: {render(only_current, current_scalars)}"
+    )
+
+
+def _handover_error(key: str, delta: str) -> ShapeSpecializationError:
+    return ShapeSpecializationError(
+        f"{key} was compiled by another trace of this model whose inputs "
+        f"differ beyond a reordering ({delta}). Either the graph is split, so "
+        "its subgraph boundaries move with the specialization, or the two "
+        "sides of a token-count branch lift different buffers; a bucket cannot "
+        "be handed between such traces. Give both sides of the branch the same "
+        "inputs. A split comes from compilation_config.splitting_ops "
+        "(boundaries declared by the model's config hook or the caller, or the "
+        "RPA boundaries TPU_KERNEL_ITER_MODE adds); drop those boundaries to "
+        "serve this model."
+    )
 
 
 def graph_signature(graph: fx.GraphModule) -> tuple:
@@ -196,30 +374,78 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+            tuple[str | None, str],
+            tuple[Callable[..., Any], tuple, tuple, dict[str, str], tuple],
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
 
     def get(
-        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+        self,
+        cache_dir: str | None,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None = None,
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature = found
-        if signature != _signature(graph):
-            raise ShapeSpecializationError(
-                f"{key} was compiled by another trace of this model whose "
-                f"inputs differ ({signature} vs {_signature(graph)}). The "
-                "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces. "
-                "The split comes from compilation_config.splitting_ops "
-                "(boundaries declared by the model's config hook or the "
-                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-                "drop those boundaries to serve this model."
+        runnable, stored, stored_signature, stored_named, stored_scalars = found
+        current = _handover_inputs(graph)
+        if stored == current:
+            return runnable
+        perm = None
+        if sorted(name for name, _ in stored) != sorted(name for name, _ in current):
+            # Renamed placeholders: match by position, dtype and shape.
+            signature = _signature(graph)
+            if signature == stored_signature:
+                return runnable
+            delta = _signature_delta(stored_signature, signature)
+        else:
+            perm = _input_permutation(stored, current)
+            delta = _signature_delta(stored, current)
+        if perm is None:
+            adapter = _scalar_adapter(
+                stored, stored_scalars, current, _scalar_values(graph), size
             )
-        return runnable
+            if adapter is None:
+                raise _handover_error(
+                    key,
+                    delta
+                    + "; "
+                    + _named_delta(
+                        stored, current, stored_named, _non_tensor_inputs(graph)
+                    ),
+                )
+            adapt, filled = adapter
+            logger.info(
+                "[shape-variants] %s handed over across a scalar-input difference "
+                "(%d inputs vs %d; the executable's own scalars as compiled for "
+                "%d tokens: %s)",
+                key,
+                len(stored),
+                len(current),
+                size,
+                ", ".join(filled) or "none",
+            )
+
+            def adapted(*args: Any) -> Any:
+                return runnable(*adapt(args))
+
+            return adapted
+        logger.info(
+            "[shape-variants] %s handed over with %d of %d inputs reordered",
+            key,
+            sum(j != i for j, i in enumerate(perm)),
+            len(perm),
+        )
+        # len(perm) >= 2 here, so itemgetter returns a tuple.
+        to_stored_order = operator.itemgetter(*perm)
+
+        def reordered(*args: Any) -> Any:
+            return runnable(*to_stored_order(args))
+
+        return reordered
 
     def put(
         self,
@@ -228,7 +454,13 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _handover_inputs(graph),
+            _signature(graph),
+            _non_tensor_inputs(graph),
+            _scalar_values(graph),
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -259,7 +491,8 @@ def warmup() -> Iterator[BucketExecutables]:
 
 
 def in_warmup() -> bool:
-    """Whether execution is currently inside a :func:`warmup` scope."""
+    """Whether a trace now runs inside :func:`warmup`, where a token-count
+    branch gets one trace per side and buckets are handed between them."""
     return _session is not None
 
 
@@ -275,7 +508,7 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
-    ready = _session.get(cache_dir, key, graph) if _session else None
+    ready = _session.get(cache_dir, key, graph, size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
         return ready

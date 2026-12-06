@@ -18,6 +18,26 @@ from __future__ import annotations
 from typing import Any, Literal, overload
 
 import torch
+from torch_tpu._internal import pallas
+
+from vllm_torchtpu.kernels.lse_rescale import lse_rescale_head_major
+
+
+def _fake_lse_rescale_head_major(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    merged_lse: torch.Tensor,
+    out_dtype: str,
+) -> torch.Tensor:
+    tokens, heads, dim = output.shape
+    return output.new_empty((heads, tokens, dim), dtype=getattr(torch, out_dtype))
+
+
+# Registered at import: Dynamo cannot trace a lock-guarded registration.
+_lse_rescale_head_major = pallas.jax_op(
+    "pallas::lse_rescale_head_major", lse_rescale_head_major
+)
+_lse_rescale_head_major.register_fake(_fake_lse_rescale_head_major)
 
 
 def weight_by_lse(
@@ -92,10 +112,22 @@ def cp_lse_ag_out_rs(
     if group is None or int(group.world_size) == 1:
         return (output, lse) if return_lse else output
 
-    weighted, merged_lse = weight_by_lse(output, lse, group)
-    if rs_dtype is not None:
-        weighted = weighted.to(rs_dtype)
-    merged = group.reduce_scatter(weighted.contiguous(), dim=1).to(output.dtype)
+    if output.device.type == "tpu":
+        # TODO(weiyulin): Evaluate if we need LSE and reduce to be fp32.
+        lse = lse.to(torch.float32)
+        lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+        merged_lse = torch.logsumexp(lses, dim=0)
+        # Head-major, so the reduce-scatter's leading axis is the heads and
+        # it reads the weighted partial without a transposing copy.
+        wire_dtype = str(rs_dtype or torch.float32).removeprefix("torch.")
+        weighted = _lse_rescale_head_major(output, lse, merged_lse, wire_dtype)
+        merged = group.reduce_scatter(weighted, dim=0).transpose(0, 1).contiguous()
+    else:
+        weighted, merged_lse = weight_by_lse(output, lse, group)
+        if rs_dtype is not None:
+            weighted = weighted.to(rs_dtype)
+        merged = group.reduce_scatter(weighted.contiguous(), dim=1)
+    merged = merged.to(output.dtype)
     if not return_lse:
         return merged
 

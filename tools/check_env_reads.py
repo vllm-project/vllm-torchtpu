@@ -43,12 +43,15 @@ PACKAGE = REPO_ROOT / "src" / "vllm_torchtpu"
 BASELINE_PATH = REPO_ROOT / "tools" / "env_reads_baseline.txt"
 
 # `envs.py` is the registry itself; `env_override.py` layers derived defaults
-# on top of it before anything reads them. Both must touch os.environ.
+# on top of it before anything reads them; `mk_envs.py` is the decode
+# megakernel's registry, kept out of envs.py so that its lines stay out of the
+# compile key of every traced program. All must touch os.environ.
 # Matched by full path, not basename, so a future `foo/envs.py` elsewhere in
 # the package does not silently inherit the exemption.
 EXEMPT_PATHS = {
     PACKAGE / "envs.py",
     PACKAGE / "env_override.py",
+    PACKAGE / "mk_envs.py",
 }
 
 # Process bootstrap, not user configuration. A name belongs here when this
@@ -77,12 +80,17 @@ EXEMPT_PATHS = {
 # os.environ, and read back by the workers. An operator may pre-seed some of
 # them (GKE sets TORCH_TPU_TOPOLOGY); the package still owns the value.
 #
+# LIBTPU_INIT_ARGS and TPU_LOG_DIR are libtpu's, read when it loads; the
+# package reads them back (MK_IDENTITY). An envs.py entry would hash
+# LIBTPU_INIT_ARGS into the compile key a second time.
+#
 # Only names actually read in this package are listed. Adding a new bootstrap
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
 #   slicebuilder_hosts.py   reads LWS_WORKER_INDEX inside a stdlib-only Ray
 #                           probe closure that must not import vllm_torchtpu.
 BOOTSTRAP_VARS = {
+    "LIBTPU_INIT_ARGS",
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
     "LWS_WORKER_INDEX",
@@ -96,9 +104,11 @@ BOOTSTRAP_VARS = {
     "TORCH_TPU_SLICEBUILDER_ADDRESSES",
     "TORCH_TPU_TOPOLOGY",
     "TORCH_TPU_XPROF_SESSION_ID",
+    "TPU_LOG_DIR",
     "TPU_NUM_HOSTS",
     "TPU_VISIBLE_CHIPS",
     "WORLD_SIZE",
+    "XLA_FLAGS",
 }
 
 

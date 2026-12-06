@@ -26,6 +26,7 @@ in warmup time or served throughput.
 """
 
 import functools
+from typing import Any
 
 from vllm_torchtpu.logger import init_logger
 
@@ -51,3 +52,52 @@ def patch_aot_guard_skip() -> None:
     aot_compile.__dict__["_tpu_guard_skip"] = True
     TorchCompileWithNoGuardsWrapper.aot_compile = aot_compile
     logger.info("AOT-compiled models skip the per-call guard check")
+
+
+# TPU_AOT_SKIP_GUARD_CHECK: the runner's own switch. It also switches off the
+# functions compiled before install() and records them in FNS.
+
+FNS: list[Any] = []
+_installed = False
+
+
+def guards_dropped(compilation_config: Any) -> bool:
+    """Whether vLLM compiled with every guard filtered out."""
+    from vllm.config import CompilationMode
+
+    return not compilation_config.dynamic_shapes_config.evaluate_guards and (
+        compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE
+    )
+
+
+def disable(fn: Any) -> bool:
+    if fn is None or not hasattr(fn, "disable_guard_check"):
+        return False
+    fn.disable_guard_check()
+    if all(f is not fn for f in FNS):
+        FNS.append(fn)
+    return True
+
+
+def install() -> bool:
+    """Idempotent. True if the wrapper is patched."""
+    global _installed
+    if _installed:
+        return True
+    from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper as W
+
+    original = W.aot_compile
+
+    def aot_compile(self, *args: Any, **kwargs: Any) -> Any:
+        fn = original(self, *args, **kwargs)
+        if guards_dropped(self.vllm_config.compilation_config) and disable(fn):
+            logger.info(
+                "TPU_AOT_SKIP_GUARD_CHECK: guard check off for %s",
+                type(self).__name__,
+            )
+        return fn
+
+    aot_compile._h5b_original = original  # type: ignore[attr-defined]
+    W.aot_compile = aot_compile
+    _installed = True
+    return True

@@ -239,6 +239,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        onehot_sortfree=envs.TPU_MOE_ONEHOT_SORTFREE,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)

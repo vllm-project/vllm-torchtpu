@@ -51,13 +51,14 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, mk_envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.worker import auto_profile, hbm_account, host_memory
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -84,6 +85,17 @@ def _configure_tpu_process_env(
         os.environ["WORLD_SIZE"] = str(world_size)
     else:
         os.environ.pop("WORLD_SIZE", None)
+    if rank == 0 and mk_envs.TPU_MK_CUT_XLA_DUMP:
+        # The decode megakernel's compiled program as XLA lays it, on one
+        # rank: the flags go in before the device's first compile reads them.
+        flags = [
+            os.environ.get("XLA_FLAGS", ""),
+            f"--xla_dump_to={mk_envs.TPU_MK_CUT_XLA_DUMP}",
+            "--xla_dump_hlo_as_text",
+            f"--xla_dump_hlo_module_re={mk_envs.TPU_MK_CUT_XLA_DUMP_RE}",
+        ]
+        os.environ["XLA_FLAGS"] = " ".join(f for f in flags if f)
+        logger.info("Decode megakernel XLA dump on rank 0: %s", os.environ["XLA_FLAGS"])
 
 
 def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
@@ -183,6 +195,9 @@ class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
     model_runner_cls: type[TPUModelRunner] = TPUModelRunner
+    # Set in __init__ when TPU_AUTO_PROFILE_START_STEP is on; the class default
+    # keeps execute_model working on workers built without __init__.
+    _auto_profile: auto_profile.AutoProfileWindow | None = None
 
     def __init__(
         self,
@@ -213,6 +228,10 @@ class TPUWorker(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
+        # One worker per host logs the container's memory every
+        # TPU_HOST_MEMORY_LOG_S seconds (off by default): a host OOM during
+        # compile otherwise kills a worker without an error line.
+        host_memory.maybe_start(envs.TPU_HOST_MEMORY_LOG_S)
 
         # Multi-host object-storage serve: ranks on hosts other than the API
         # server's receive a model_config.model rewritten to a local aux-file
@@ -269,6 +288,27 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        # TPU_AUTO_PROFILE_START_STEP: trace a window of steps without a
+        # /start_profile call (worker/auto_profile.py).
+        if envs.TPU_AUTO_PROFILE_START_STEP > 0:
+            auto_dir = os.path.expandvars(envs.TPU_AUTO_PROFILE_DIR)
+            if self.profile_dir is None and auto_dir:
+                self.profile_dir = auto_dir
+            if self.profile_dir is None or envs.USE_PHASED_PROFILER:
+                logger.warning(
+                    "TPU_AUTO_PROFILE_START_STEP is set but %s; no auto profile.",
+                    "there is no trace directory (TPU_AUTO_PROFILE_DIR or "
+                    "--profiler-config.torch_profiler_dir)"
+                    if self.profile_dir is None
+                    else "USE_PHASED_PROFILER drives the profiler",
+                )
+            else:
+                self._auto_profile = auto_profile.AutoProfileWindow(
+                    envs.TPU_AUTO_PROFILE_START_STEP,
+                    envs.TPU_AUTO_PROFILE_NUM_STEPS,
+                    start=lambda: self.profile(is_start=True),
+                    stop=lambda: self.profile(is_start=False),
+                )
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -786,6 +826,8 @@ class TPUWorker(WorkerBase):
         )
 
     def execute_model(self, scheduler_output):
+        if self._auto_profile is not None:
+            self._auto_profile.before_step(scheduler_output.total_num_scheduled_tokens)
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):
@@ -949,6 +991,8 @@ class TPUWorker(WorkerBase):
             model_config=self.model_config,
             vllm_config=self.vllm_config,
         )
+        if hbm_account.enabled():
+            hbm_account.snapshot(self, "load_pre", reset_peak=True)
         self.model_runner.load_model()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
@@ -958,11 +1002,26 @@ class TPUWorker(WorkerBase):
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
         set_torch_threads_for_runtime()
+        if hbm_account.enabled():
+            hbm_account.snapshot(
+                self, "load_post", tensors=True, programs=True, reset_peak=True
+            )
+        if mk_envs.TPU_EVICT_PROGRAMS_AFTER_LOAD:
+            hbm_account.clear_program_cache()
+            if hbm_account.enabled():
+                hbm_account.snapshot(
+                    self, "load_evicted", programs=True, reset_peak=True
+                )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
         compilation_time = time.perf_counter() - start
+        if hbm_account.enabled():
+            # Before freeze_gc_heap, which hides objects from gc.get_objects.
+            hbm_account.snapshot(
+                self, "ready", tensors=True, scan=True, programs=True, reset_peak=True
+            )
         self.compilation_config.compilation_time = compilation_time
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
@@ -1041,7 +1100,13 @@ class TPUWorker(WorkerBase):
         helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        if hbm_account.enabled():
+            hbm_account.snapshot(self, "kv_pre", reset_peak=True)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        if hbm_account.enabled():
+            hbm_account.snapshot(
+                self, "kv_post", tensors=True, programs=True, reset_peak=True
+            )
 
     def sync_weights(
         self,

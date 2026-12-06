@@ -25,13 +25,13 @@ import jax.numpy as jnp
 import torch
 from torch_tpu._internal.pallas import pallas
 
+from vllm_torchtpu import envs
+
 # Both layouts store a token as 32-bit words: the native SparseCore cache holds
 # them as uint32, the TensorCore-tiled cache as WORD_BYTES uint8 rows that
 # `ref.bitcast(jnp.int32)` folds into one word row inside the kernel.
 WORD_BYTES = 4
 TILE_LANE_BYTES = 128  # lane width of a TensorCore tile, in bytes
-# Minimum SparseCore indirect-gather width: 16 vector lanes of uint32 words.
-SC_ROPE_ALIGN_BYTES = 16 * WORD_BYTES
 
 # Sentinels for tokens that must not be written. JAX drops out-of-bounds
 # scatters; the Pallas writers predicate on the sign instead.
@@ -67,11 +67,6 @@ _LAYOUT_DTYPES = {
 
 def align_to(x: int, a: int) -> int:
     return (x + a - 1) // a * a
-
-
-def _xla_unpadded_word_rows(rows: int) -> bool:
-    """Whether `rows` 128-word rows per page avoid XLA `(8, 128)` tile padding."""
-    return rows > 0 and (rows % 8 == 0 or (rows < 8 and (rows & (rows - 1)) == 0))
 
 
 def get_dtype_bitwidth(dtype: jnp.dtype) -> int:
@@ -111,6 +106,9 @@ class SparseMLAKVCacheSpec:
     page_size: int
     head_dim: int
     kv_packing: int
+    # ROPE/SPARSECORE only: a token takes `head_dim` bytes rather than a
+    # padded `TILE_LANE_BYTES` row, so several tokens share each lane row.
+    packed_rope: bool = False
 
     @classmethod
     def create(
@@ -121,6 +119,7 @@ class SparseMLAKVCacheSpec:
         page_size: int,
         head_dim: int,
         kv_packing: int = 4,
+        packed_rope: bool = False,
     ) -> "SparseMLAKVCacheSpec":
         """Builds a spec with the kernel's page/head-dim padding applied."""
         unpadded_head_dim = head_dim
@@ -129,37 +128,41 @@ class SparseMLAKVCacheSpec:
         )
         page_size = packed_page_size * kv_packing
 
-        if cache_type is KVCacheType.ROPE and layout is KVCacheLayout.SPARSECORE:
-            # Native SparseCore ROPE packs whole tokens into 128-word (512B)
-            # rows at the 16-lane vector granularity (64B) rather than padding
-            # each token to a 128B TensorCore lane row, whenever the resulting
-            # per-page row count stays unpadded under XLA's (8, 128) HBM tile.
-            row_bytes = WORD_BYTES * TILE_LANE_BYTES
-            sc_head_dim = align_to(unpadded_head_dim, SC_ROPE_ALIGN_BYTES)
+        if packed_rope:
             if (
-                0 < sc_head_dim <= TILE_LANE_BYTES
-                and row_bytes % sc_head_dim == 0
-                and page_size % (row_bytes // sc_head_dim) == 0
-                and _xla_unpadded_word_rows(page_size // (row_bytes // sc_head_dim))
+                cache_type is not KVCacheType.ROPE
+                or layout is not KVCacheLayout.SPARSECORE
             ):
-                head_dim = sc_head_dim
+                raise ValueError(
+                    "packed rope needs a ROPE cache in the SparseCore layout, got "
+                    f"{cache_type.value}/{layout.value}"
+                )
+            # Word-aligned only: the token is not padded to a lane row.
+            head_dim = align_to(unpadded_head_dim, WORD_BYTES)
+            row_bytes = WORD_BYTES * TILE_LANE_BYTES
+            if row_bytes % head_dim or page_size % (row_bytes // head_dim):
+                raise ValueError(
+                    f"packed rope head_dim {head_dim} must divide {row_bytes} "
+                    f"and page_size {page_size} must hold whole "
+                    f"{row_bytes}-byte rows"
+                )
 
         if layout is KVCacheLayout.SPARSECORE:
             assert head_dim % WORD_BYTES == 0, (
                 f"head_dim {head_dim} must be a multiple of {WORD_BYTES}"
             )
-            if cache_type is KVCacheType.ROPE:
-                row_bytes = WORD_BYTES * TILE_LANE_BYTES
-                if (
-                    head_dim > TILE_LANE_BYTES
-                    or row_bytes % head_dim
-                    or page_size % (row_bytes // head_dim)
-                ):
-                    raise ValueError(
-                        f"SparseCore ROPE head_dim {head_dim} must not exceed "
-                        f"{TILE_LANE_BYTES} or fail to divide {row_bytes}, and "
-                        f"page_size {page_size} must hold whole {row_bytes}-byte rows"
-                    )
+            row_bytes = WORD_BYTES * TILE_LANE_BYTES
+            max_dim = row_bytes if cache_type is KVCacheType.NOPE else TILE_LANE_BYTES
+            if (
+                head_dim > max_dim
+                or row_bytes % head_dim
+                or page_size % (row_bytes // head_dim)
+            ):
+                raise ValueError(
+                    f"SparseCore {cache_type.name} head_dim {head_dim} must not "
+                    f"exceed {max_dim}, must divide {row_bytes}, and page_size "
+                    f"{page_size} must hold whole {row_bytes}-byte rows"
+                )
         elif layout is KVCacheLayout.TENSORCORE:
             if cache_type is KVCacheType.NOPE:
                 assert head_dim == WORD_BYTES * TILE_LANE_BYTES, (
@@ -175,6 +178,7 @@ class SparseMLAKVCacheSpec:
             page_size=page_size,
             head_dim=head_dim,
             kv_packing=kv_packing,
+            packed_rope=packed_rope,
         )
 
     @property
@@ -192,7 +196,7 @@ class SparseMLAKVCacheSpec:
 
     @property
     def tokens_per_row(self) -> int:
-        """Tokens sharing one `TILE_LANE_BYTES`-word row of a ROPE/SC cache."""
+        """Tokens sharing one `TILE_LANE_BYTES`-word row of a SparseCore cache."""
         return WORD_BYTES * TILE_LANE_BYTES // self.token_bytes
 
     @property
@@ -205,8 +209,24 @@ class SparseMLAKVCacheSpec:
                     self.head_dim // TILE_LANE_BYTES,
                     TILE_LANE_BYTES,
                 )
-            return (self.num_pages, self.page_size, self.head_dim // WORD_BYTES)
+            # Narrow tokens (e.g. TurboQuant's 256 B NoPE codes) share a
+            # 128-word row so HBM is not lane-padded; readers view it as
+            # `(-1, head_dim // WORD_BYTES)`.
+            return (
+                self.num_pages,
+                self.page_size // self.tokens_per_row,
+                TILE_LANE_BYTES,
+            )
         if self.cache_type is KVCacheType.ROPE:
+            if self.packed_rope:
+                # `tokens_per_row` tokens of `head_dim // WORD_BYTES` words
+                # each fill one lane row, so the minor dim stays a full 128
+                # lanes and the tiled HBM allocation carries no padding.
+                return (
+                    self.num_pages,
+                    self.page_size // self.tokens_per_row,
+                    TILE_LANE_BYTES,
+                )
             if self.layout is KVCacheLayout.TENSORCORE:
                 return (
                     self.num_pages,
@@ -214,14 +234,7 @@ class SparseMLAKVCacheSpec:
                     self.kv_packing,
                     self.head_dim,
                 )
-            # `tokens_per_row` tokens of `head_dim // WORD_BYTES` words each
-            # fill one 128-lane row, so the tiled HBM allocation carries no
-            # per-token padding.
-            return (
-                self.num_pages,
-                self.page_size // self.tokens_per_row,
-                TILE_LANE_BYTES,
-            )
+            return (self.num_pages, self.page_size // WORD_BYTES, self.head_dim)
         raise ValueError(f"unsupported cache type {self.cache_type}")
 
 
@@ -269,7 +282,13 @@ def _row_positions(
     """
     num_seqs = seq_lens.shape[0]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = jnp.searchsorted(query_start_loc[1:], tok, side="right").astype(jnp.int32)
+    # `compare_all` is a [num_tokens, num_seqs] compare-and-sum, a few vector
+    # ops. The default `scan` method lowers to a while loop of small gathers;
+    # on a GLM-5.2 DCP16 prefill profile that loop was ~1.8K fusions and
+    # ~6.8 ms per 4096-token step across the backbone. Same result either way.
+    seq_id = jnp.searchsorted(
+        query_start_loc[1:], tok, side="right", method="compare_all"
+    ).astype(jnp.int32)
     valid = tok < query_start_loc[-1]
 
     seq_id = jnp.minimum(seq_id, num_seqs - 1)
@@ -351,8 +370,15 @@ def _check_inputs(
     rope_spec: SparseMLAKVCacheSpec,
 ) -> None:
     """Assert the caches were allocated from the specs they are written with."""
-    assert kv_c_normed.dtype == jnp.float8_e4m3fn, (
-        f"sparse MLA kernel requires --kv-cache-dtype fp8 (got {kv_c_normed.dtype})"
+    # fp8 latents, or TurboQuant's pre-packed uint8 codes (narrow NoPE token).
+    assert kv_c_normed.dtype == jnp.float8_e4m3fn or (
+        kv_c_normed.dtype == jnp.uint8
+        and kv_c_normed.shape[-1]
+        == nope_spec.token_bytes
+        < WORD_BYTES * TILE_LANE_BYTES
+    ), (
+        "sparse MLA kernel requires --kv-cache-dtype fp8 or turboquant "
+        f"(got {kv_c_normed.dtype}{list(kv_c_normed.shape)})"
     )
     assert kv_cache_nope.dtype == nope_spec.jax_dtype, (
         f"nope cache {kv_cache_nope.dtype} does not match its spec "
@@ -443,11 +469,27 @@ def _scatter_caches(
     writer; rope/TENSORCORE falls back to the XLA scatter. Shared by the
     unsharded and DCP writers, which differ only in how they derive
     (`page`, `slot`).
+
+    With `TPU_MLA_TC_KV_WRITER`, a decode-sized step into two SPARSECORE
+    caches is written by one TensorCore kernel instead (`tc_scatter`): same
+    bytes, no SparseCore offload.
     """
-    # Imported here, not at module scope: `scatter` imports this module back.
-    from vllm_torchtpu.kernels.mla import scatter
+    # Imported here, not at module scope: both import this module back.
+    from vllm_torchtpu.kernels.mla import scatter, tc_scatter
 
     dst_rows = _dst_rows(page, slot, nope_spec.page_size)
+    if envs.TPU_MLA_TC_KV_WRITER and tc_scatter.supports(
+        nope_spec, rope_spec, kv_c_normed.shape[0]
+    ):
+        return tc_scatter.scatter_caches(
+            kv_cache_nope,
+            kv_cache_rope,
+            kv_c_normed,
+            k_pe,
+            dst_rows,
+            nope_spec,
+            rope_spec,
+        )
     kv_cache_nope = scatter.scatter(
         kv_cache_nope, kv_c_normed, nope_spec, dst_rows=dst_rows
     )

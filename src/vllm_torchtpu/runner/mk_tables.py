@@ -1,0 +1,1710 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Step admission, runtime tables, share order and union flags of the decode
+megakernel adapter.
+
+Four pieces of `mk_engine` that need neither vLLM nor a TPU:
+
+`classify_step` decides, from what every rank's host knows identically (the
+scheduler output, the request bookkeeping, the runner's token bucket), whether
+a step runs the megakernel and at which row bucket, or names the reason it is
+declined.
+
+`fill_tables` builds the program's runtime array operands from the engine's
+own attention metadata, as torch ops, so they are part of the step program and
+read the device copies of the metadata. Under async scheduling the host copies
+of `seq_lens` and positions are optimistic (every draft of the previous step
+assumed accepted) and the runner corrects them on the device, so only the
+device copies hold a request's real length. The engine's conventions:
+
+- `block_tables` holds virtual page ordinals; a rank's physical page is the
+  ordinal mod its pool's pages, the resolution every DCP reader and writer of
+  the engine uses (kernels/mla/kv_cache_utils.py `_get_dcp_page_and_slot`);
+- `seq_lens` includes the step's rows, so a request's cached length is its
+  sequence length less its rows this step;
+- a virtual page spans `page * dcp` positions, and DCP member m owns the
+  `il` positions at offset `m * il` of every `dcp * il` cycle.
+
+The tables take the forms the composed decode program reads (serving-roofline
+bottomup/compose/decode_mla.py: `page_table`, `row_positions`, `pw_tables`;
+bottomup/templates/qsa_newkv.py: `newlatent_tables`), for one DCP member.
+Every shape is fixed by the bucket and the width cap, and rows past the live
+ones are padding: position 0, request -1, no page write.
+
+`share_order` (TPU_MK_CUT_SHARE_ORDER) is the order in which the cut step's
+index shares take a step's requests, balanced by index scan tiles; `permute_step`
+lays the step's tokens, positions and metadata in that order before
+`fill_tables`, and `restore_rows` puts the op's output rows back in batch
+order.
+
+`StepFlags` reads the cut step's flag rows of every rank after a step: the
+union's counts rows (`UnionFlags`, ruling 120.2: a member whose selection
+passed the gathered read's tile cap skipped requests), the own-token
+patch's flags (`OwnFlags`, design 23.4), the DSA index guards
+(`GuardFlags`, ruling 279) and the MLA cores' overflow flags (`CoreFlags`);
+the engine stops on a raised one.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import threading
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import numpy as np
+import torch
+
+# Rows a verify request carries: its last accepted token plus K = 3 drafts.
+ROWS_PER_REQ = 4
+
+DECLINE_REASONS = (
+    "off",
+    "unbound",
+    "multi_chunk",
+    "encoder",
+    "empty",
+    "prefill",
+    "mixed",
+    "no_draft",
+    "rows",
+    "over_bucket",
+    "runner_bucket",
+    "ctx_cap",
+    "embeds",
+    "shape",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ReqView:
+    """One scheduled request as the classifier sees it.
+
+    `ctx_upper` is the scheduler's count of computed tokens plus the step's
+    scheduled ones: at or above the request's real sequence length, since the
+    scheduler counts every draft of the previous step as accepted.
+    """
+
+    tokens: int
+    drafts: int
+    in_prompt: bool
+    ctx_upper: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Decision:
+    bucket: int | None
+    reason: str
+    detail: str
+
+
+def classify_step(
+    reqs: Sequence[ReqView],
+    *,
+    num_chunks: int,
+    has_encoder: bool,
+    buckets: Sequence[int],
+    runner_rows: int,
+    ctx_cap: int,
+    pads_rows: bool,
+    rows_per_req: int = ROWS_PER_REQ,
+) -> Decision:
+    """The bucket a step runs the megakernel at, or why it runs stock.
+
+    A step is admitted only if it is one chunk with no encoder input, every
+    request is a verify request (past its prompt, 1 + its drafts scheduled)
+    with exactly `rows_per_req` rows, its live rows fit a bucket, the runner
+    padded it to that bucket (or the op pads rows itself), and no request's
+    sequence exceeds `ctx_cap`. The checks run in that order and the first
+    that fails names the reason.
+    """
+    if num_chunks != 1:
+        return Decision(None, "multi_chunk", f"{num_chunks} chunks")
+    if has_encoder:
+        return Decision(None, "encoder", "")
+    if not reqs:
+        return Decision(None, "empty", "no scheduled request")
+    n_ver = n_pref = n_nodraft = 0
+    odd_rows = 0
+    for r in reqs:
+        if r.in_prompt or r.tokens != 1 + r.drafts:
+            n_pref += 1
+        elif r.drafts == 0:
+            n_nodraft += 1
+        else:
+            n_ver += 1
+            if r.tokens != rows_per_req:
+                odd_rows += 1
+    rows = sum(r.tokens for r in reqs)
+    detail = (
+        f"{len(reqs)} reqs, {rows} rows: {n_ver} verify, {n_pref} prefill, "
+        f"{n_nodraft} decode without drafts"
+    )
+    if n_ver and (n_pref or n_nodraft):
+        return Decision(None, "mixed", detail)
+    if n_pref:
+        return Decision(None, "prefill", detail)
+    if n_nodraft:
+        return Decision(None, "no_draft", detail)
+    if odd_rows:
+        return Decision(
+            None, "rows", f"{detail}; {odd_rows} not at {rows_per_req} rows"
+        )
+    fit = [b for b in sorted(buckets) if rows <= b]
+    if not fit:
+        return Decision(None, "over_bucket", f"{detail}; buckets {sorted(buckets)}")
+    bucket = fit[0]
+    if not pads_rows and runner_rows != bucket:
+        return Decision(
+            None,
+            "runner_bucket",
+            f"{detail}; runner pads to {runner_rows}, bucket {bucket}",
+        )
+    longest = max(r.ctx_upper for r in reqs)
+    if longest > ctx_cap:
+        return Decision(None, "ctx_cap", f"{detail}; longest {longest} > {ctx_cap}")
+    return Decision(bucket, "mk", f"b{bucket}")
+
+
+# Stock d127 decode step time by row bucket at the canonical case (context
+# 83,968, ms, mean of the two windows' medians; glm52 lt050/data/table-d127.md,
+# arm f1b-d127-gke).
+STOCK_D127_MS = {16: 13.13, 32: 18.49, 64: 23.77, 96: 30.55, 128: 38.99, 160: 44.33}
+
+
+def step_ms_at(times: dict[int, float], rows: int) -> float | None:
+    """The step time at `rows`: the measured one, else the straight line
+    between the nearest measured row counts below and above, else None."""
+    if rows in times:
+        return float(times[rows])
+    lo = [r for r in times if r < rows]
+    hi = [r for r in times if r > rows]
+    if not lo or not hi:
+        return None
+    a, b = max(lo), min(hi)
+    return float(times[a]) + (float(times[b]) - float(times[a])) * (rows - a) / (b - a)
+
+
+def derived_buckets(
+    stock: Sequence[int],
+    mk: Sequence[int],
+    stock_ms: dict[int, float],
+    op_ms: dict[int, float],
+) -> tuple[list[int], dict[int, str]]:
+    """The megakernel arm's decode bucket list (design 23.5) and why each
+    entry at or below the largest megakernel bucket stays or goes.
+
+    Every megakernel bucket is in the list. An entry of stock's list below
+    the largest megakernel bucket stays only if stock at that entry is faster
+    than the op at the next megakernel bucket above it; a dropped entry's
+    steps are padded by the runner to that bucket. An entry whose stock time
+    or op time is not known stays. Entries above the largest megakernel
+    bucket are left as stock has them.
+    """
+    mk = sorted({int(r) for r in mk})
+    top = mk[-1]
+    keep: set[int] = set(mk)
+    why: dict[int, str] = {r: "megakernel bucket" for r in mk}
+    for e in sorted({int(r) for r in stock}):
+        if e in keep:
+            continue
+        if e > top:
+            keep.add(e)
+            continue
+        m = min(r for r in mk if r > e)
+        s, o = step_ms_at(stock_ms, e), op_ms.get(m)
+        if s is None or o is None:
+            keep.add(e)
+            why[e] = f"kept: stock {s} ms, op at b{m} {o} ms (not both known)"
+        elif s < o:
+            keep.add(e)
+            why[e] = f"kept: stock {s:.2f} ms < op at b{m} {o:.2f} ms"
+        else:
+            why[e] = f"dropped: stock {s:.2f} ms >= op at b{m} {o:.2f} ms"
+    return sorted(keep), why
+
+
+def parse_ms(value: str) -> dict[int, float]:
+    """`rows:ms` pairs, comma-separated ("128:28.8,96:22.1")."""
+    out: dict[int, float] = {}
+    for part in value.split(","):
+        if part.strip():
+            r, ms = part.split(":")
+            out[int(r)] = float(ms)
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class TableGeometry:
+    """What the tables of one rank are laid for."""
+
+    num_pages: int  # the rank's pool pages
+    page: int  # tokens a physical page holds (256)
+    dcp: int  # DCP group size
+    interleave: int  # positions a DCP member owns a turn
+    member: int  # this rank's place in its DCP group
+    width: int  # virtual pages a request's page table holds
+    rows_per_req: int = ROWS_PER_REQ
+
+    @classmethod
+    def for_cap(
+        cls,
+        *,
+        ctx_cap: int,
+        num_pages: int,
+        page: int,
+        dcp: int,
+        interleave: int,
+        member: int,
+        rows_per_req: int = ROWS_PER_REQ,
+    ) -> TableGeometry:
+        """The geometry whose page tables hold a sequence of `ctx_cap` tokens."""
+        width = -(-int(ctx_cap) // (page * dcp))
+        return cls(num_pages, page, dcp, interleave, member, width, rows_per_req)
+
+
+def member_operand(g: TableGeometry, device: torch.device) -> torch.Tensor:
+    """The rank's DCP member as an int32 [1] device operand of the step graph.
+
+    A member written into the graph as a constant lets the compiler simplify
+    the graph differently on different ranks, and the ranks' programs, which
+    meet in the embedding's all-reduce, then differ.
+    """
+    return torch.tensor([g.member], dtype=torch.int32).to(device)
+
+
+def owned_count(
+    n: torch.Tensor, member: int | torch.Tensor, dcp: int, il: int
+) -> torch.Tensor:
+    """Positions among [0, n) DCP member `member` owns (its share of a
+    sequence of n), the engine's chunk interleave."""
+    cyc = dcp * il
+    return (n // cyc) * il + torch.clamp(n % cyc - member * il, 0, il)
+
+
+def _first_seen(keys: torch.Tensor, valid: torch.Tensor):
+    """Unit index of each valid key in first-seen order, the units' keys and
+    their count: `units.index(k)` and `units` of a list built by appending each
+    key not seen yet. Invalid entries get unit 0 and add no unit; `units` is 0
+    past the count. Every result is int32."""
+    i32 = torch.int32
+    n = keys.shape[0]
+    idx = torch.arange(n, device=keys.device, dtype=i32)
+    same = (keys[:, None] == keys[None, :]) & valid[:, None] & valid[None, :]
+    earlier = idx[None, :] < idx[:, None]
+    first = valid & ~(same & earlier).any(dim=1)
+    order = torch.cumsum(first.to(i32), 0, dtype=i32) - 1
+    # The first occurrence of each valid key: the lowest index holding it.
+    first_at = torch.where(
+        same, idx[None, :].expand(n, n), torch.full_like(same, n, dtype=i32)
+    )
+    first_at = torch.clamp(first_at.amin(dim=1), max=n - 1)
+    unit = torch.where(valid, order[first_at], torch.zeros_like(order))
+    dst = torch.where(first, order, torch.full_like(order, n))
+    units = torch.zeros(n + 1, dtype=i32, device=keys.device)
+    units = units.scatter(
+        0, dst.long(), torch.where(first, keys, torch.zeros_like(keys)).to(i32)
+    )
+    return unit, units[:n], first.to(i32).sum(dtype=i32)
+
+
+def _compact(values: torch.Tensor, keep: torch.Tensor, fill: int) -> torch.Tensor:
+    """The kept entries of `values` moved to the front in order, `fill` after."""
+    n = values.shape[0]
+    order = torch.cumsum(keep.to(torch.int32), 0, dtype=torch.int32) - 1
+    dst = torch.where(keep, order, torch.full_like(order, n))
+    out = torch.full((n + 1,), fill, dtype=values.dtype, device=values.device)
+    kept = torch.where(keep, values, torch.full_like(values, fill))
+    return out.scatter(0, dst.long(), kept)[:n]
+
+
+TABLE_NAMES = (
+    "ptab",
+    "ctx",
+    "row_pos",
+    "row_req",
+    "live",
+    "nln",
+    "nltok",
+    "nlrow",
+    "nlru",
+    "nlrl",
+    "nliu",
+    "nlil",
+    "nlrr",
+    "nlir",
+    "nlgn",
+    "nlgj",
+    "nlgr",
+    "nlgq",
+    "nlgqs",
+    "nlgs",
+)
+
+
+def fill_tables(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    rows: int,
+    g: TableGeometry,
+    member: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """One rank's runtime tables for a step of `rows` rows (the bucket).
+
+    Inputs are the engine's attention metadata: `seq_lens` [S] (with the step's
+    rows), `query_start_loc` [S + 1], `block_tables` [S * W_engine] of virtual
+    page ordinals. The live requests are the leading ones with rows this step;
+    a step the adapter admits has `rows_per_req` rows each. `member` is
+    `g.member` as an int32 [1] device operand (`member_operand`), which keeps
+    the step's graph the same on every rank; without it the member is a
+    constant of the graph.
+
+    Returns int32 tensors:
+      ptab [R, width]   physical pages of each request on this member, 0 past
+                        the virtual pages it owns tokens of (R = rows / 4)
+      ctx [R]           cached length (sequence length less its rows), 0 dead
+      row_pos [rows]    each row's position (cached length + row in request)
+      row_req [rows]    each row's request, -1 past the live rows
+      live [8]          [live rows, live requests, member, dcp, 0...]
+      nln, nltok, nlrow, nlru, nlrl, nliu, nlil, nlrr, nlir
+                        the page write of this member's new tokens, as
+                        `qsa_newkv.newlatent_tables` lays it with cap = units
+                        = rows (nlrow -1 past the owned tokens)
+      nlgn [3], nlgj, nlgr, nlgq, nlgqs, nlgs
+                        the page write's own-token patch under the own
+                        group, as `qsa_newkv.patch_own_layout` lays it: the
+                        counts (groups, tokens, other groups) for `nln`
+                        words 3-5; each owned token's staged row and its
+                        request << 2 | its place among the request's own
+                        positions on this member; each group's request, the
+                        groups being the live requests with an owned token;
+                        the rotary source rows and the other groups' slots.
+                        The rows in the gathered buffer are the device's
+                        (the item reads each request's first tile from the
+                        core's records)
+    """
+    dev = seq_lens.device
+    i32 = torch.int32
+    T = rows
+    R = rows // g.rows_per_req
+    S = seq_lens.shape[0]
+    seq = seq_lens[:R].to(i32)
+    qsl = query_start_loc.to(i32)
+    qlen = qsl[1 : R + 1] - qsl[:R]
+    live_req = qlen > 0
+    ctx = torch.where(live_req, seq - qlen, torch.zeros_like(seq))
+    total = qsl[S]
+
+    t = torch.arange(T, device=dev, dtype=i32)
+    q = t // g.rows_per_req
+    j = t % g.rows_per_req
+    live_row = (t < total) & live_req[q] & (j < qlen[q])
+    row_pos = torch.where(live_row, ctx[q] + j, torch.zeros_like(t))
+    row_req = torch.where(live_row, q, torch.full_like(t, -1))
+
+    bt = block_tables.to(i32).reshape(S, -1)
+    width_engine = bt.shape[1]
+    w = min(g.width, width_engine)
+    phys = torch.remainder(bt[:R, :w], g.num_pages)
+    if w < g.width:
+        phys = torch.cat(
+            [phys, torch.zeros((R, g.width - w), dtype=i32, device=dev)], dim=1
+        )
+    mem = g.member if member is None else member
+    owned_pages = -(-owned_count(seq, mem, g.dcp, g.interleave) // g.page)
+    vp = torch.arange(g.width, device=dev, dtype=i32)
+    ptab = torch.where(
+        (vp[None, :] < owned_pages[:, None]) & live_req[:, None],
+        phys,
+        torch.zeros_like(phys),
+    )
+
+    cyc = g.dcp * g.interleave
+    owner = (row_pos % cyc) // g.interleave
+    mine = live_row & (owner == mem)
+    own_idx = (row_pos // cyc) * g.interleave + row_pos % g.interleave
+    vpage = torch.clamp(own_idx // g.page, 0, g.width - 1)
+    # One flat index: gathers here take a single int32 index tensor.
+    page = ptab.reshape(-1)[torch.clamp(q, 0, R - 1) * g.width + vpage]
+    slot = own_idx % g.page
+    row = page * g.page + slot
+    rope_row = page * (g.page // 8) + slot // 8
+    idx_tile = page * 2 + slot // 128
+    ru, rr, n_rr = _first_seen(rope_row, mine)
+    iu, ir, n_ir = _first_seen(idx_tile, mine)
+    n = mine.to(i32).sum(dtype=i32)
+
+    def packed(v: torch.Tensor, fill: int = 0) -> torch.Tensor:
+        return _compact(v.to(i32), mine, fill)
+
+    # The own-token patch. A request's owned rows are consecutive in the
+    # staged order, so its first one sits at the count of the requests'
+    # before it, and a token's place in the group is the count of its
+    # request's owned rows before it.
+    rpr = g.rows_per_req
+    m4 = mine.to(i32).reshape(R, rpr)
+    place = (torch.cumsum(m4, 1, dtype=i32) - m4).reshape(-1)
+    cnt = m4.sum(1, dtype=i32)
+    k0 = torch.cumsum(cnt, 0, dtype=i32) - cnt
+    has = cnt > 0
+    whole = (cnt == 4) & (k0 % 4 == 0)
+    other = has & ~whole
+    orank = torch.cumsum(other.to(i32), 0, dtype=i32) - 1
+    reqs = torch.arange(R, device=dev, dtype=i32)
+    k = torch.arange(T, device=dev, dtype=i32)
+
+    def per_group(v: torch.Tensor) -> torch.Tensor:
+        out = _compact(v.to(i32), has, 0)
+        return torch.cat([out, torch.zeros(T - R, dtype=i32, device=dev)])
+
+    b4 = torch.arange(4, device=dev, dtype=i32)
+    gs_val = torch.where(
+        b4[None, :] < cnt[:, None], k0[:, None] + b4[None, :], torch.full_like(m4, -1)
+    )
+    gs_dst = torch.where(
+        other[:, None], orank[:, None] * 4 + b4[None, :], torch.full_like(m4, 4 * T)
+    )
+    nlgs = torch.full((4 * T + 1,), -1, dtype=i32, device=dev)
+    nlgs = nlgs.scatter(0, gs_dst.reshape(-1).long(), gs_val.reshape(-1))[: 4 * T]
+    nlgn = torch.stack(
+        [has.to(i32).sum(dtype=i32), n, other.to(i32).sum(dtype=i32)]
+    ).to(i32)
+
+    zeros8 = torch.zeros(8, dtype=i32, device=dev)
+    nln = torch.stack([n, n_rr, n_ir]).to(i32)
+    nln = torch.cat([nln, zeros8[:5]])
+    live = torch.stack(
+        [
+            live_row.to(i32).sum(dtype=i32),
+            live_req.to(i32).sum(dtype=i32),
+            # (factory ops: torch_tpu's graph lowering takes a constant lifted
+            # into the graph as int64 whatever its dtype)
+            torch.full((), g.member, dtype=i32, device=dev)
+            if member is None
+            else member.reshape(()).to(i32),
+            torch.full((), g.dcp, dtype=i32, device=dev),
+        ]
+    )
+    live = torch.cat([live, zeros8[:4]])
+    return {
+        "ptab": ptab,
+        "ctx": ctx,
+        "row_pos": row_pos,
+        "row_req": row_req,
+        "live": live,
+        "nln": nln,
+        "nltok": packed(t),
+        "nlrow": packed(row, -1),
+        "nlru": packed(ru),
+        "nlrl": packed(slot % 8),
+        "nliu": packed(iu),
+        "nlil": packed(slot % 128),
+        "nlrr": rr,
+        "nlir": ir,
+        "nlgn": nlgn,
+        "nlgj": torch.where(k < n, k, torch.zeros_like(k)),
+        "nlgr": packed(q * 4 + place),
+        "nlgq": per_group(reqs),
+        "nlgqs": per_group(torch.where(whole, k0, T + orank)),
+        "nlgs": nlgs,
+    }
+
+
+def engine_write_rows(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    rows: int,
+    g: TableGeometry,
+    member: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The flat pool row (page * page_size + slot) the engine's DCP writer
+    aims each step row at on this member, -1 where it writes nothing.
+
+    A torch transcription of `_row_positions` and `_get_dcp_page_and_slot`
+    (kernels/mla/kv_cache_utils.py), kept apart from `fill_tables` so the step
+    can count where the two disagree. `member` as in `fill_tables`.
+    """
+    i32 = torch.int32
+    S = seq_lens.shape[0]
+    qsl = query_start_loc.to(i32)
+    tok = torch.arange(rows, device=seq_lens.device, dtype=i32)
+    # searchsorted(qsl[1:], tok, side="right") as a count: qsl is sorted.
+    seq_id = (qsl[None, 1:] <= tok[:, None]).to(i32).sum(dim=1, dtype=i32)
+    valid = tok < qsl[-1]
+    seq_id = torch.clamp(seq_id, max=S - 1)
+    q_len = qsl[seq_id + 1] - qsl[seq_id]
+    pos = seq_lens.to(i32)[seq_id] - q_len + (tok - qsl[seq_id])
+    vsize = g.page * g.dcp
+    cycle = g.dcp * g.interleave
+    offset = pos % vsize
+    owner = (offset % cycle) // g.interleave
+    slot = (offset // cycle) * g.interleave + offset % g.interleave
+    local = torch.remainder(block_tables.to(i32), g.num_pages).reshape(S, -1)
+    vpage = torch.clamp(pos // vsize, 0, local.shape[1] - 1)
+    ok = valid & (owner == (g.member if member is None else member))
+    page = local.reshape(-1)[seq_id * local.shape[1] + vpage]
+    return torch.where(ok, page * g.page + slot, torch.full_like(page, -1))
+
+
+def dummy_write_pages(
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    rows: int,
+    g: TableGeometry,
+) -> list[int]:
+    """Pages of this member a step must leave alone outside its own rows:
+    page 0 (the dummy run's page) and, for every request slot of the bucket
+    with no rows this step, the pages its block table row names for the
+    positions around its stale sequence length that this member owns (where
+    a write that took the slot for a live request would land). Host values:
+    the read-back reads them before and after the step."""
+    R = rows // g.rows_per_req
+    seq = seq_lens.cpu().to(torch.int64).tolist()
+    qsl = query_start_loc.cpu().to(torch.int64).tolist()
+    S = len(seq)
+    bt = block_tables.cpu().to(torch.int64).reshape(S, -1)
+    cyc = g.dcp * g.interleave
+    pages = {0}
+    for q in range(min(R, S)):
+        if qsl[q + 1] - qsl[q] > 0:
+            continue
+        n = int(seq[q])
+        for p in range(max(0, n - g.rows_per_req), n + g.rows_per_req):
+            if (p % cyc) // g.interleave != g.member:
+                continue
+            vp = ((p // cyc) * g.interleave + p % g.interleave) // g.page
+            if vp < bt.shape[1]:
+                pages.add(int(bt[q, vp]) % g.num_pages)
+    return sorted(pages)
+
+
+def check_counts(
+    tables: dict[str, torch.Tensor],
+    positions: torch.Tensor,
+    engine_rows: torch.Tensor,
+) -> torch.Tensor:
+    """int32 [8] counts of one step's table check against the engine:
+    [1 step, live rows, rows whose row_pos differs from the runner's
+    positions, rows whose page write differs from the engine writer's,
+    1 if any differs, 0, 0, 0]."""
+    i32 = torch.int32
+    T = tables["row_pos"].shape[0]
+    live = tables["row_req"] >= 0
+    pos_bad = (
+        (live & (tables["row_pos"] != positions[:T].to(i32))).to(i32).sum(dtype=i32)
+    )
+    mine_rows = torch.full((T + 1,), -1, dtype=i32, device=positions.device)
+    tok = tables["nltok"]
+    n = tables["nln"][0]
+    k = torch.arange(T, device=positions.device, dtype=i32)
+    dst = torch.where(k < n, tok, torch.full_like(tok, T))
+    mine_rows = mine_rows.scatter(0, dst.long(), tables["nlrow"])[:T]
+    row_bad = (mine_rows != engine_rows[:T]).to(i32).sum(dtype=i32)
+    any_bad = ((pos_bad + row_bad) > 0).to(i32)
+    one = torch.ones((), dtype=i32, device=positions.device)
+    zero = torch.zeros((), dtype=i32, device=positions.device)
+    return torch.stack(
+        [one, live.to(i32).sum(dtype=i32), pos_bad, row_bad, any_bad, zero, zero, zero]
+    )
+
+
+# ---------------------------------------------------------------- share order
+
+# The cut step splits its index's requests over the ranks that hold the same
+# keys: share p takes the live requests p x ireq onward, ireq at most
+# (mk_program.fill). `scan_tiles`, `share_caps` and `share_order` are a copy
+# of serving-roofline bottomup/compose/share_order.py, where the rule is
+# defined; tests/runner/test_mk_engine.py compares the two.
+
+
+def scan_tiles(keys: int, kg: int, world: int, il: int) -> int:
+    """A request's index scan tiles, the indexer's table rule (ceil(owned /
+    kg) a request, mk_program.fill's R_NITILES): of the `keys` positions its
+    scan streams, the most any member of a DCP group of `world` owns at `il`
+    positions a turn (member 0's), in tiles of `kg`. `keys` is the request's
+    cached length where the index is written at the cuts (the kind's
+    `own_scan`), else its sequence with the step's rows. A share's sum is the
+    tiles its busiest member scans, and every rank of the group gives the
+    same count."""
+    keys, il = int(keys), int(il)
+    cyc = max(1, int(world)) * il
+    owned = keys // cyc * il + min(keys % cyc, il)
+    return -(-owned // int(kg))
+
+
+def share_caps(live: int, ireq: int) -> list[int]:
+    """Each share's slots in the live prefix: share p holds live requests
+    p x ireq onward, at most ireq of them."""
+    if ireq <= 0:
+        raise ValueError(f"ireq {ireq}: a share takes at least one request")
+    return [
+        min(int(ireq), int(live) - p * int(ireq))
+        for p in range(-(-int(live) // int(ireq)))
+    ]
+
+
+def share_order(tiles: Sequence[int], ireq: int) -> list[int]:
+    """The live requests in the order the shares take them: `order[k]` is the
+    batch index of the request at slot k. `tiles`: each live request's index
+    scan tiles (`scan_tiles`), in batch order; `ireq`: the requests a share
+    takes.
+
+    The requests are taken by tiles, most first and stable, each into the
+    share with the fewest tiles so far that still has a slot in the live
+    prefix (the lowest such share on a tie). Requests of equal tiles then
+    take the slots given to their tile count in batch order, so a step whose
+    requests all scan equal tiles keeps its batch order."""
+    n, ireq = len(tiles), int(ireq)
+    tl = [int(x) for x in tiles]
+    caps = share_caps(n, ireq)
+    shares = range(len(caps))
+    work, used = [0] * len(caps), [0] * len(caps)
+    slot_tiles = [0] * n
+    for i in sorted(range(n), key=lambda i: (-tl[i], i)):
+        best = -1
+        for p in shares:
+            if used[p] < caps[p] and (best < 0 or work[p] < work[best]):
+                best = p
+        slot_tiles[best * ireq + used[best]] = tl[i]
+        used[best] += 1
+        work[best] += tl[i]
+    by_tiles: dict[int, list[int]] = {}
+    for i in range(n):
+        by_tiles.setdefault(tl[i], []).append(i)
+    taken = dict.fromkeys(by_tiles, 0)
+    order = []
+    for v in slot_tiles:
+        order.append(by_tiles[v][taken[v]])
+        taken[v] += 1
+    return order
+
+
+@dataclasses.dataclass(frozen=True)
+class ShareScan:
+    """How a bucket's step program splits its index's requests over the
+    share ranks, and what each request's index scan streams."""
+
+    ireq: int  # requests a share takes
+    kg: int  # owned keys a scan tile
+    own_scan: bool  # the scan streams cached positions (index written at the cuts)
+    T: int  # rows a request
+    world: int  # DCP group size
+    il: int  # positions a DCP member owns a turn
+
+    def tiles(self, seqs: Sequence[int]) -> tuple[int, ...]:
+        """Each request's scan tiles from its sequence length (the step's
+        rows included), as mk_program.fill lists them on DCP member 0."""
+        off = self.T if self.own_scan else 0
+        return tuple(
+            scan_tiles(int(s) - off, self.kg, self.world, self.il) for s in seqs
+        )
+
+
+def share_scan(spec: dict) -> ShareScan | None:
+    """The index split of a step program (`spec`: mk_serve's fill_spec) where
+    it splits a step's requests over the ranks holding the same keys (a DSA
+    kind with its picks gather and fewer requests a share than the step's),
+    else None. One order serves every such kind, so they take the same
+    requests a share and count their tiles alike."""
+    got = {
+        (int(d["ireq"]), int(d["kg"]), bool(d.get("own_scan")))
+        for d in (spec.get("dsa") or {}).values()
+        if d.get("picks") and int(d["ireq"]) < int(spec["reqs"])
+    }
+    if len(got) > 1:
+        raise ValueError(
+            f"index kinds split requests as (ireq, kg, own_scan) {sorted(got)}"
+        )
+    if not got:
+        return None
+    ireq, kg, own_scan = got.pop()
+    return ShareScan(
+        ireq, kg, own_scan, int(spec["T"]), int(spec["world"]), int(spec["il"])
+    )
+
+
+def order_operand(order: Sequence[int], reqs: int) -> np.ndarray:
+    """The step's order operand, int32 [2 x reqs]: the batch request at each
+    slot (`order` for the live ones, the rest in place), then each batch
+    request's slot."""
+    src = [int(q) for q in order] + list(range(len(order), int(reqs)))
+    if sorted(src) != list(range(int(reqs))):
+        raise ValueError(f"order {list(order)}: not a permutation of the live requests")
+    back = [0] * len(src)
+    for k, q in enumerate(src):
+        back[q] = k
+    return np.asarray(src + back, np.int32)
+
+
+def order_rows(
+    order: Sequence[int], rows: int, rows_per_req: int = ROWS_PER_REQ
+) -> tuple[np.ndarray, np.ndarray]:
+    """Host maps of a step's rows under its share order: the batch row each
+    slot row takes, and the slot row of each batch row (int64 [rows] each)."""
+    op = order_operand(order, rows // rows_per_req).astype(np.int64)
+    R = rows // rows_per_req
+    t = np.arange(rows)
+    j = t % rows_per_req
+    return op[:R][t // rows_per_req] * rows_per_req + j, op[R:][
+        t // rows_per_req
+    ] * rows_per_req + j
+
+
+def slot_rows(slots: torch.Tensor, rows: int, rows_per_req: int = ROWS_PER_REQ):
+    """Each row's counterpart under a request map: row q x rows_per_req + j to
+    row slots[q] x rows_per_req + j."""
+    t = torch.arange(rows, device=slots.device, dtype=torch.int32)
+    return slots.to(torch.int32)[t // rows_per_req] * rows_per_req + t % rows_per_req
+
+
+def permute_step(
+    order: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    rows: int,
+    rows_per_req: int = ROWS_PER_REQ,
+) -> tuple[torch.Tensor, ...]:
+    """The step's tokens, positions and attention metadata with the batch
+    request `order[k]` at slot k (`order`: the order operand on the device,
+    `order_operand`), as torch ops: what `fill_tables` and the op read, laid
+    for the share order. Requests past the bucket keep their place. Returns
+    (input_ids, positions, seq_lens, query_start_loc, block_tables), each in
+    the shape it came in."""
+    i32 = torch.int32
+    dev = seq_lens.device
+    R = rows // rows_per_req
+    S = seq_lens.shape[0]
+    src = order[:R].to(i32)
+    row_src = slot_rows(src, rows, rows_per_req)
+    if S > R:
+        req = torch.cat([src, torch.arange(R, S, device=dev, dtype=i32)])
+    else:
+        req = src[:S]
+    qsl = query_start_loc
+    qlen = qsl[1 : S + 1] - qsl[:S]
+    parts = [qsl[:1], qsl[:1] + torch.cumsum(qlen[req], 0, dtype=qsl.dtype)]
+    if qsl.shape[0] > S + 1:
+        parts.append(qsl[S + 1 :])
+    qsl_p = torch.cat(parts)
+    # One flat index: gathers here take a single int32 index tensor.
+    W = block_tables.numel() // S
+    cols = torch.arange(W, device=dev, dtype=i32)
+    flat = (req[:, None] * W + cols[None, :]).reshape(-1)
+    bt = block_tables.reshape(-1)[flat].reshape(block_tables.shape)
+    return input_ids[row_src], positions[row_src], seq_lens[req], qsl_p, bt
+
+
+def restore_rows(
+    out: torch.Tensor, order: torch.Tensor, rows: int, rows_per_req: int = ROWS_PER_REQ
+) -> torch.Tensor:
+    """The op's output rows (slot order) back in batch order."""
+    R = rows // rows_per_req
+    return out[slot_rows(order[R : 2 * R], rows, rows_per_req)]
+
+
+# ---------------------------------------------------------------- union flags
+
+# The cut step's output of the union's counts rows (serving-roofline
+# bottomup/compose/sampler.py UNION_FLAGS): int32 [rows, 8] a rank, a row each
+# MLA lane call's S1b records block of a kind, in call order, its words
+# mla_core.S_NREQ, S_NTILES and S_FLAG.
+UNION_FLAGS = "mla_union_flags"
+FLAG_NREQ, FLAG_TILES, FLAG_RAISED = 0, 1, 2
+FLAG_WORDS = 8
+# Rows of the gathered read's tile (mla_core MLACfg.tile).
+UNION_TILE = 256
+# Raised rows a stop message names; the rest are counted.
+UNION_NAMED = 8
+
+
+def export_fit_refusal(
+    *,
+    export_cap: int,
+    export_pages: int | None,
+    max_model_len: int,
+    engine_pages: int,
+    adapter_cap: int,
+) -> str | None:
+    """Why a cut step's export does not fit the engine that binds it, or None
+    (ruling 124.3). The export's context cap is at least the engine's
+    max_model_len, so no sequence the engine holds is past what its tables
+    lay; its pool page count is the engine's; and the adapter admits by the
+    export's cap (TPU_MK_ENGINE_CTX_CAP), which sizes the page tables it
+    fills."""
+    why = []
+    if export_cap < max_model_len:
+        why.append(
+            f"the export's context cap {export_cap} is under the engine's "
+            f"max_model_len {max_model_len}"
+        )
+    if export_pages is None:
+        why.append("the export lays no fixed pool page count (mla_pool_pages)")
+    elif export_pages != engine_pages:
+        why.append(
+            f"the export lays {export_pages} pool pages a rank, the engine has "
+            f"{engine_pages}"
+        )
+    if adapter_cap != export_cap:
+        why.append(
+            f"TPU_MK_ENGINE_CTX_CAP {adapter_cap} is not the export's context "
+            f"cap {export_cap}"
+        )
+    return "; ".join(why) or None
+
+
+def union_tiles_bound(
+    req_cap: int, T: int, topk: int, context: int, members: int, tile: int = UNION_TILE
+) -> int:
+    """The gathered read's tile cap a member at the bound (ruling 120.1): every
+    one of the bucket's `req_cap` requests at its rows' picks (T x topk, at most
+    `context` positions) split evenly over the DCP members, in tiles, and one
+    tile more. 32 x 9 = 288 at 128 rows, 16 x 9 = 144 at 64 (T 4, top-k 2048,
+    4 members)."""
+    return int(req_cap) * (
+        -(-min(int(T) * int(topk), int(context)) // (int(members) * tile)) + 1
+    )
+
+
+def union_kind(records: str) -> str:
+    """The MLA kind of a records block's write name ("mla_<kind>_rec",
+    serving-roofline decode_mla.names)."""
+    if not (records.startswith("mla_") and records.endswith("_rec")):
+        raise ValueError(f"union flags row {records!r}: not an MLA records block")
+    return records[len("mla_") : -len("_rec")]
+
+
+class StepFlagRaised(RuntimeError):
+    """A flag the cut step raised: its output is not the model's for some
+    requests."""
+
+
+class UnionOverflow(StepFlagRaised):
+    """A union skipped requests on a step."""
+
+
+class OwnFlagRaised(StepFlagRaised):
+    """The own-token patch wrote none of some request's own group."""
+
+
+class IndexGuardRaised(StepFlagRaised):
+    """A DSA index found a request whose visible extent is past its tiles'
+    bound: the step's tables are short for it."""
+
+
+class CoreFlagRaised(StepFlagRaised):
+    """An MLA core's overflow flag: its records counted more live tiles than
+    the core's cap (or carried the union's flag), so the core read none past
+    the cap."""
+
+
+def _union_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: the gathered read's union skipped requests on a "
+        f"{where}, {len(bad)} rows raised (ruling 120.2): "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+def _guard_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: the DSA index guard found requests past their "
+        f"tiles' bound (the step's tables are short for them) on a {where}, "
+        f"{len(bad)} rows raised (ruling 279): "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+def _core_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: an MLA core's overflow flag was raised (its "
+        f"records' live tiles past the core's cap) on a {where}, {len(bad)} "
+        f"kinds raised: "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+def _own_message(bad: list[str], where: str) -> str:
+    more = len(bad) - UNION_NAMED
+    return (
+        f"decode megakernel: the own-token patch found requests with no first "
+        f"tile in the step's records and wrote none of their own groups on a "
+        f"{where}, {len(bad)} flags raised (design 23.4): "
+        + "; ".join(bad[:UNION_NAMED])
+        + (f"; {more} more" if more > 0 else "")
+    )
+
+
+class UnionFlags:
+    """The union's counts rows of every rank after a step (ruling 120.2).
+
+    `labels` names each of a rank's rows (call, records block), `caps` the
+    gathered read's tile cap of each MLA kind, `members` the DCP group's size
+    (rank p is member p % members). A row is raised where its flag word is set
+    or its live tiles pass the kind's cap (the core's own overflow test,
+    mla_core `over`); `check` stops on any raised row. Each check folds the
+    step's live tiles into the max by kind and member, kept for the engine's
+    life and for a window, from the first check after the last summary,
+    that `check` closes once `window_s` has passed, returning its one-line
+    summary.
+    """
+
+    def __init__(
+        self,
+        labels: Sequence[tuple[int, str]],
+        caps: dict[str, int],
+        members: int,
+        ranks: int,
+        window_s: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.labels = [(int(c), str(w)) for c, w in labels]
+        self.row_kinds = [union_kind(w) for _c, w in self.labels]
+        missing = sorted({k for k in self.row_kinds if k not in caps})
+        if missing:
+            raise ValueError(f"union flags rows of kinds with no tile cap: {missing}")
+        self.kinds = list(dict.fromkeys(self.row_kinds))
+        self.caps = {k: int(caps[k]) for k in self.kinds}
+        self.members, self.ranks = int(members), int(ranks)
+        self.window_s, self.clock = float(window_s), clock
+        self._cap_row = np.array([self.caps[k] for k in self.row_kinds], np.int64)
+        self._kind_ix = np.array(
+            [self.kinds.index(k) for k in self.row_kinds], np.int64
+        )
+        self._member = np.arange(self.ranks) % self.members
+        # Each kind's rows, for the fold's max by kind (ranks run over the
+        # members in order, so a [groups, members] reshape gives the member).
+        self._kind_rows = [
+            np.nonzero(self._kind_ix == k)[0] for k in range(len(self.kinds))
+        ]
+        self.steps = 0
+        self.max_tiles = np.zeros((len(self.kinds), self.members), np.int64)
+        self._win = np.zeros_like(self.max_tiles)
+        self._win_steps = 0
+        self._win_t0: float | None = None
+        # (a step's check runs where its host read lands: the worker's output
+        # thread or the next step's own wait)
+        self._lock = threading.Lock()
+
+    def _rows(self, flags, ranks: int) -> np.ndarray:
+        a = np.asarray(flags)
+        n = len(self.labels)
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] <= FLAG_RAISED:
+            raise ValueError(
+                f"union flags {list(a.shape)}: not "
+                f"[{ranks} x {n}, >= {FLAG_RAISED + 1}]"
+            )
+        return a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+
+    def faults(self, flags, rank: int | None = None) -> list[str]:
+        """Each raised row: its kind, call and records block, rank and member,
+        requests, live tiles, the cap and the flag word. `flags` holds every
+        rank's rows in rank order, or with `rank` that rank's alone."""
+        a = self._rows(flags, self.ranks if rank is None else 1)
+        first = 0 if rank is None else int(rank)
+        raised = (a[:, :, FLAG_RAISED] != 0) | (
+            a[:, :, FLAG_TILES] > self._cap_row[None, :]
+        )
+        out = []
+        for i, j in zip(*np.nonzero(raised)):
+            call, rec = self.labels[j]
+            p = first + int(i)
+            out.append(
+                f"kind {self.row_kinds[j]} call {call} ({rec}), rank {p} member "
+                f"{p % self.members}: {a[i, j, FLAG_NREQ]} requests, "
+                f"{a[i, j, FLAG_TILES]} live tiles, cap {self._cap_row[j]}, "
+                f"flag {a[i, j, FLAG_RAISED]}"
+            )
+        return out
+
+    def raised(self, rows: np.ndarray) -> bool:
+        """Whether any of `rows` (every rank's, [ranks, rows, words]) is
+        raised, as `faults` has it."""
+        return bool(
+            (rows[:, :, FLAG_RAISED] != 0).any()
+            or (rows[:, :, FLAG_TILES] > self._cap_row[None, :]).any()
+        )
+
+    def check(self, flags, where: str = "step") -> str | None:
+        """Raises UnionOverflow on any raised row; otherwise folds the step's
+        live tiles in and returns the window's summary when it closes."""
+        a = self._rows(flags, self.ranks)
+        if self.raised(a):
+            raise UnionOverflow(_union_message(self.faults(flags), where))
+        return self.fold(a[:, :, FLAG_TILES])
+
+    def fold(self, tiles: np.ndarray) -> str | None:
+        """Folds a step's live tiles (every rank's, [ranks, rows]) into the
+        max by kind and member; returns the window's summary when it
+        closes."""
+        if self.ranks % self.members == 0:
+            m = tiles.reshape(-1, self.members, tiles.shape[1]).max(axis=0)
+            got = np.zeros_like(self.max_tiles)
+            for k, ix in enumerate(self._kind_rows):
+                if ix.size:
+                    got[k] = m[:, ix].max(axis=1)
+        else:
+            got = np.zeros_like(self.max_tiles)
+            np.maximum.at(
+                got,
+                (self._kind_ix[None, :], self._member[:, None]),
+                tiles,
+            )
+        with self._lock:
+            self.steps += 1
+            np.maximum(self.max_tiles, got, out=self.max_tiles)
+            np.maximum(self._win, got, out=self._win)
+            self._win_steps += 1
+            now = self.clock()
+            if self._win_t0 is None:
+                self._win_t0 = now
+            if now - self._win_t0 < self.window_s:
+                return None
+            line = self._summary(self._win, self._win_steps, now - self._win_t0)
+            self._win[:] = 0
+            self._win_steps, self._win_t0 = 0, None
+        return line
+
+    def _summary(self, m: np.ndarray, steps: int, seconds: float) -> str:
+        margin = np.array([self.caps[k] for k in self.kinds])[:, None] - m
+        ki, mi = np.unravel_index(int(np.argmin(margin)), margin.shape)
+        by_kind = "; ".join(
+            f"{k} {','.join(str(int(x)) for x in m[i])} of {self.caps[k]}"
+            for i, k in enumerate(self.kinds)
+        )
+        return (
+            f"union live tiles over {seconds:.0f} s, {steps} steps, max by kind "
+            f"and member 0-{self.members - 1}: {by_kind}; least margin "
+            f"{int(margin[ki, mi])} ({self.kinds[ki]}, member {mi})"
+        )
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "steps": self.steps,
+                "caps": dict(self.caps),
+                "max_tiles": {
+                    k: [int(x) for x in self.max_tiles[i]]
+                    for i, k in enumerate(self.kinds)
+                },
+                "rows": len(self.labels),
+            }
+
+
+# The own-token patch's flag item, the first words of its operand's first row
+# (serving-roofline qsa_newkv NewLatent patch_own): raised, the groups missed,
+# the first such request, the layer's ordinal in its kind.
+OWN_RAISED, OWN_MISSED, OWN_REQ, OWN_ORDINAL = 0, 1, 2, 3
+OWN_WORDS = 4
+
+
+def own_kind(name: str) -> str:
+    """The MLA kind of an own-token flag operand ("nl_<kind>_nlgflag")."""
+    if name.startswith("nl_") and name.endswith("_nlgflag"):
+        return name[len("nl_") : -len("_nlgflag")]
+    return name
+
+
+class OwnFlags:
+    """The own-token patch's flags of every rank after a step (design 23.4):
+    one row a patching kind's flag operand (`names`), its words OWN_*;
+    `layers` the model layer of each of a flag's ordinals
+    (CutServe.own_readback "flag_layers"). A row whose raised or missed word
+    is set is raised: a layer's page write found a request the host listed
+    with no first tile in the step's records and wrote none of its own
+    group."""
+
+    def __init__(
+        self,
+        names: Sequence[str],
+        layers: dict[str, list[int]],
+        members: int,
+        ranks: int,
+    ) -> None:
+        self.names = [str(n) for n in names]
+        self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
+        self.members, self.ranks = int(members), int(ranks)
+
+    def raised(self, rows: np.ndarray) -> bool:
+        """Whether any of `rows` (every rank's, [ranks, flags, words]) is
+        raised, as `faults` has it."""
+        return bool(
+            (rows[:, :, OWN_RAISED] != 0).any() or (rows[:, :, OWN_MISSED] != 0).any()
+        )
+
+    def faults(
+        self, rows, rank: int | None = None, order: Sequence[int] | None = None
+    ) -> list[str]:
+        """Each raised flag: its kind, layer and ordinal, rank and member, the
+        first request and the groups missed. `rows` holds every rank's rows in
+        rank order, or with `rank` that rank's alone. The flag names the
+        request by its slot in the step's tables; with the step's share order
+        (`share_order`: the batch request at each slot) it is named by its
+        batch index, its slot beside it."""
+        a = np.asarray(rows)
+        n, ranks = len(self.names), self.ranks if rank is None else 1
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < OWN_WORDS:
+            raise ValueError(
+                f"own-token flags {list(a.shape)}: not [{ranks} x {n}, >= {OWN_WORDS}]"
+            )
+        a = a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+        first = 0 if rank is None else int(rank)
+        raised = (a[:, :, OWN_RAISED] != 0) | (a[:, :, OWN_MISSED] != 0)
+        out = []
+        for i, j in zip(*np.nonzero(raised)):
+            name, p = self.names[j], first + int(i)
+            o = int(a[i, j, OWN_ORDINAL])
+            ls = self.layers[name]
+            li = ls[o] if 0 <= o < len(ls) else None
+            k = int(a[i, j, OWN_REQ])
+            req = f"request {k}"
+            if order is not None and 0 <= k < len(order):
+                req = f"request {int(order[k])} (slot {k})"
+            out.append(
+                f"kind {own_kind(name)} layer {li} (ordinal {o}, {name}), rank {p} "
+                f"member {p % self.members}: {req}, "
+                f"{a[i, j, OWN_MISSED]} groups missed"
+            )
+        return out
+
+
+# The DSA index guard's row (serving-roofline qsa_index GUARD_*, the step's
+# "dsai_<kind>_guard" operand, its first row, written by a layer whose share
+# held a request past its tiles): the requests past them, the first one's slot
+# in the step's tables, its first index row, the layer's ordinal, its visible
+# extent and its tiles' bound (owned places on the rank), its context length.
+GUARD_WORDS = ("raised", "req", "row", "ordinal", "extent", "bound", "ctx")
+
+
+def guard_kind(name: str) -> str:
+    """The MLA kind of a guard operand ("dsai_<kind>_guard")."""
+    if name.startswith("dsai_") and name.endswith("_guard"):
+        return name[len("dsai_") : -len("_guard")]
+    return name
+
+
+class GuardFlags:
+    """The DSA index guards of every rank after a step (ruling 279): one row
+    an indexer kind's guard operand (`names`), its words at `words`
+    (CutServe.guard_readback "words", each of GUARD_WORDS); `layers` the
+    model layer of each of a guard's ordinals. A row whose raised word is set
+    is raised: a layer's share held that many requests whose visible extent
+    is past their tiles' bound."""
+
+    def __init__(
+        self,
+        names: Sequence[str],
+        layers: dict[str, list[int]],
+        words: dict[str, int],
+        members: int,
+        ranks: int,
+    ) -> None:
+        missing = [w for w in GUARD_WORDS if w not in words]
+        if missing:
+            raise ValueError(f"guard rows name no place for words {missing}")
+        self.names = [str(n) for n in names]
+        self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
+        self.words = {w: int(words[w]) for w in GUARD_WORDS}
+        # Words the build names beyond GUARD_WORDS are the checks a key adds
+        # (the units table, the no-key mark); each is a flag word, so a row
+        # with any of them set counts as raised and the hit names it.
+        self.checks = {str(w): int(i) for w, i in words.items() if w not in GUARD_WORDS}
+        self.n_words = max([*self.words.values(), *self.checks.values()]) + 1
+        self.members, self.ranks = int(members), int(ranks)
+
+    def raised(self, rows: np.ndarray) -> bool:
+        """Whether any of `rows` (every rank's, [ranks, guards, words]) is
+        raised."""
+        return bool(self._raised(np.asarray(rows)).any())
+
+    def _raised(self, a: np.ndarray) -> np.ndarray:
+        """[ranks, guards] of rows whose raised word or any check word is set."""
+        hit = a[:, :, self.words["raised"]] != 0
+        for i in self.checks.values():
+            hit = hit | (a[:, :, i] != 0)
+        return hit
+
+    def hits(
+        self, rows, rank: int | None = None, order: Sequence[int] | None = None
+    ) -> list[dict[str, Any]]:
+        """Each raised guard row as a record: its kind, guard, layer and
+        ordinal, rank and member, the requests past their tiles, the first
+        one's slot (its batch index under the step's share order `order`),
+        index row, visible extent, bound and context length. `rows` holds
+        every rank's rows in rank order, or with `rank` that rank's alone."""
+        a = np.asarray(rows)
+        n, ranks = len(self.names), self.ranks if rank is None else 1
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < self.n_words:
+            raise ValueError(
+                f"guard flags {list(a.shape)}: not [{ranks} x {n}, >= {self.n_words}]"
+            )
+        a = a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+        first = 0 if rank is None else int(rank)
+        w = self.words
+        out = []
+        for i, j in zip(*np.nonzero(self._raised(a))):
+            name, p = self.names[j], first + int(i)
+            o = int(a[i, j, w["ordinal"]])
+            ls = self.layers[name]
+            slot = int(a[i, j, w["req"]])
+            req = slot
+            if order is not None and 0 <= slot < len(order):
+                req = int(order[slot])
+            out.append(
+                {
+                    "kind": guard_kind(name),
+                    "guard": name,
+                    "layer": ls[o] if 0 <= o < len(ls) else None,
+                    "ordinal": o,
+                    "rank": p,
+                    "member": p % self.members,
+                    "count": int(a[i, j, w["raised"]]),
+                    "request": req,
+                    "slot": slot,
+                    "row": int(a[i, j, w["row"]]),
+                    "extent": int(a[i, j, w["extent"]]),
+                    "bound": int(a[i, j, w["bound"]]),
+                    "ctx": int(a[i, j, w["ctx"]]),
+                    "checks": [c for c, k in self.checks.items() if a[i, j, k] != 0],
+                }
+            )
+        return out
+
+    def faults(
+        self, rows, rank: int | None = None, order: Sequence[int] | None = None
+    ) -> list[str]:
+        """Each raised guard row as a line (`hits`)."""
+        out = []
+        for h in self.hits(rows, rank, order):
+            req = f"request {h['request']}"
+            if order is not None:
+                req += f" (slot {h['slot']})"
+            out.append(
+                f"kind {h['kind']} layer {h['layer']} (ordinal {h['ordinal']}, "
+                f"{h['guard']}), rank {h['rank']} member {h['member']}: {req}, "
+                f"row {h['row']}, extent {h['extent']} past bound {h['bound']} "
+                f"(context {h['ctx']}), {h['count']} requests past their tiles"
+                + (f"; checks raised: {', '.join(h['checks'])}" if h["checks"] else "")
+            )
+        return out
+
+
+# The MLA core's overflow flag (serving-roofline mla_core, the step's
+# "mla_<kind>_flag" operand, 8 x 128 int32 a rank): its test is the records'
+# live tiles past the cap, or the records' flag set, a bit, not a count. A
+# gathered read writes the test into every word at every layer, so after a
+# step the flag holds the kind's last layer's test; the union's rows carry
+# the same test for every lane call, so no layer goes unread. A span or grid
+# read (mla_core.flag_or) writes its row only at a layer whose test is raised,
+# word mla_core.FLAG_ORDINAL the layer's ordinal, so the flag holds the OR of
+# the kind's layers and names the last raising one.
+CORE_RAISED = 0
+
+
+def core_kind(name: str) -> str:
+    """The MLA kind of a core flag operand ("mla_<kind>_flag")."""
+    if name.startswith("mla_") and name.endswith("_flag"):
+        return name[len("mla_") : -len("_flag")]
+    return name
+
+
+class CoreFlags:
+    """The MLA cores' overflow flags of every rank after a step: one row an
+    MLA kind's flag operand (`names`, its first row as the operand holds it
+    after the call), word CORE_RAISED its bit; `layers` the model layers of
+    each kind; `ordinals` the word that holds the raising layer's ordinal for
+    each flag whose kind ORs its layers (a span or grid read), none for the
+    others. A row whose word CORE_RAISED is set is raised: the kind's core on
+    that rank counted more live tiles than its cap and read none past it."""
+
+    def __init__(
+        self,
+        names: Sequence[str],
+        layers: dict[str, list[int]],
+        members: int,
+        ranks: int,
+        ordinals: dict[str, int] | None = None,
+    ) -> None:
+        self.names = [str(n) for n in names]
+        self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
+        self.members, self.ranks = int(members), int(ranks)
+        self.ordinals = {
+            str(n): int(w) for n, w in (ordinals or {}).items() if n in self.layers
+        }
+
+    def raised(self, rows: np.ndarray) -> bool:
+        """Whether any of `rows` (every rank's, [ranks, flags, words]) is
+        raised."""
+        return bool((np.asarray(rows)[:, :, CORE_RAISED] != 0).any())
+
+    def hits(self, rows, rank: int | None = None) -> list[dict[str, Any]]:
+        """Each raised kind as a record: its kind, flag operand and layers,
+        the ranks that raised it (with their members) and their count, the
+        word summed over the ranks. `rows` holds every rank's rows in rank
+        order, or with `rank` that rank's alone."""
+        a = np.asarray(rows)
+        n, ranks = len(self.names), self.ranks if rank is None else 1
+        width = max([CORE_RAISED, *self.ordinals.values()]) + 1
+        if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < width:
+            raise ValueError(
+                f"core flags {list(a.shape)}: not [{ranks} x {n}, >= {width}]"
+            )
+        a = a.reshape(ranks, n, a.shape[1]).astype(np.int64)
+        w = a[:, :, CORE_RAISED]
+        first = 0 if rank is None else int(rank)
+        out = []
+        for j, name in enumerate(self.names):
+            hit = np.nonzero(w[:, j] != 0)[0]
+            if not hit.size:
+                continue
+            on = [first + int(i) for i in hit]
+            h = {
+                "kind": core_kind(name),
+                "flag": name,
+                "layers": list(self.layers[name]),
+                "ranks": on,
+                "members": [p % self.members for p in on],
+                "count": len(on),
+                "of": ranks,
+                "sum": int(w[:, j].sum()),
+            }
+            if name in self.ordinals:
+                # (the last raising layer of the kind on each raising rank)
+                ls = self.layers[name]
+                ords = [int(a[i, j, self.ordinals[name]]) for i in hit]
+                h["ordinals"] = ords
+                h["raised_layers"] = sorted(
+                    {ls[o] if 0 <= o < len(ls) else None for o in ords},
+                    key=lambda x: -1 if x is None else x,
+                )
+            out.append(h)
+        return out
+
+    def faults(self, rows, rank: int | None = None) -> list[str]:
+        """Each raised kind as a line (`hits`)."""
+        out = []
+        for h in self.hits(rows, rank):
+            ranks = ", ".join(
+                f"rank {p} member {m}" for p, m in zip(h["ranks"], h["members"])
+            )
+            where = (
+                f"layers {h['raised_layers']} raised (ordinals {h['ordinals']}) "
+                f"of layers {h['layers']} ({h['flag']}, its layers' OR)"
+                if "ordinals" in h
+                else f"layers {h['layers']} ({h['flag']}, the kind's last layer's test)"
+            )
+            out.append(
+                f"kind {h['kind']} {where}, raised on {h['count']} of {h['of']} "
+                f"ranks: {ranks}"
+            )
+        return out
+
+
+# The per-lane DSA form's counters (serving-roofline qsa_index COUNT_*, the
+# step's "<dsam>_lcnt" operand, its first row): "round2", the rows the owners'
+# round 1 merges marked over the step's layers, which took the second round
+# (design 23.37 P6).
+COUNTER_WORDS = ("round2",)
+
+
+class CounterRows:
+    """The per-lane DSA form's counters of every rank after each step (ruling
+    316 P6): one row a per-lane kind's counters operand (`names`), its words at
+    `words` (CutServe.counter_readback "words", each of COUNTER_WORDS). A count
+    raises nothing. Each owner adds its marked rows to the operand layer after
+    layer, and nothing on the device clears it, so a read holds every count
+    since the last clear: a step's count is its read less the read before it,
+    or the whole read where a clear landed between the two.
+
+    The engine calls `clear_due` before each call of the op and zeroes the
+    operands when it returns True, `taken` at each step's flag take, both on
+    the thread that runs the steps, and `read` at each step's check, on any
+    thread, in take order. Totals over the process's steps are kept for the
+    hour's record (`status`)."""
+
+    def __init__(self, names: Sequence[str], words: dict[str, int], ranks: int) -> None:
+        missing = [w for w in COUNTER_WORDS if w not in words]
+        if missing:
+            raise ValueError(f"counter rows name no place for words {missing}")
+        self.names = [str(n) for n in names]
+        self.words = {str(w): int(i) for w, i in words.items()}
+        self.n_words = max(self.words.values()) + 1
+        self.ranks = int(ranks)
+        self._ix = list(self.words.values())
+        # Steps taken and read; the takes after which a clear was issued (it
+        # lands after that step and before the next); whether the last read
+        # asks for one.
+        self.takes = 0
+        self.reads = 0
+        self._cleared: set[int] = set()
+        self._want = False
+        self.clears = 0
+        # The last read's sums over the ranks, [counters, words]; the totals of
+        # the steps' counts and the steps with a count.
+        self._last = np.zeros((len(self.names), len(self._ix)), np.int64)
+        self.total = np.zeros_like(self._last)
+        self.steps = 0
+        self._lock = threading.Lock()
+
+    def clear_due(self) -> bool:
+        """Whether the operands are to be zeroed before the op's next call: a
+        read found a count that no clear issued since covers."""
+        with self._lock:
+            if not self._want:
+                return False
+            self._want = False
+            self._cleared.add(self.takes)
+            self.clears += 1
+            return True
+
+    def taken(self) -> None:
+        """A step's flags taken: the step the next `read` reads."""
+        with self._lock:
+            self.takes += 1
+
+    def cleared(self) -> None:
+        """The operands zeroed outside `clear_due` (the warm-up's clear): the
+        next step read starts from nought."""
+        with self._lock:
+            self._cleared.add(self.takes)
+            self._want = False
+
+    def read(
+        self, rows, raised: Callable[[], bool]
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]], int]:
+        """The step's counts from every rank's counters rows (`rows`, [ranks,
+        counters, >= n_words]): by word summed over the ranks and counters, by
+        counter, and the read's own sum (what the operands hold). Adds them to
+        the totals and, where the read is not nought and the step raised
+        nothing (`raised`, asked only then), asks for a clear."""
+        a = np.asarray(rows)
+        if (
+            a.ndim != 3
+            or a.shape[0] != self.ranks
+            or a.shape[1] != len(self.names)
+            or a.shape[2] < self.n_words
+        ):
+            raise ValueError(
+                f"counter rows {list(a.shape)}: not [{self.ranks}, "
+                f"{len(self.names)}, >= {self.n_words}]"
+            )
+        now = a[:, :, self._ix].astype(np.int64).sum(axis=0)
+        with self._lock:
+            self.reads += 1
+            s = self.reads
+            got = now if (s - 1) in self._cleared else now - self._last
+            self._cleared = {t for t in self._cleared if t >= s}
+            self._last = now
+            self.total += got
+            if got.any():
+                self.steps += 1
+            covered = self._want or any(t >= s for t in self._cleared)
+        if now.any() and not covered and not raised():
+            with self._lock:
+                self._want = True
+        sums = {w: int(got[:, k].sum()) for k, w in enumerate(self.words)}
+        by = {
+            n: {w: int(got[j, k]) for k, w in enumerate(self.words)}
+            for j, n in enumerate(self.names)
+        }
+        return sums, by, int(now.sum())
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "steps_read": self.reads,
+                "steps_counted": self.steps,
+                "clears": self.clears,
+                "totals": {
+                    w: int(self.total[:, k].sum()) for k, w in enumerate(self.words)
+                },
+                "rows": {
+                    n: {w: int(self.total[j, k]) for k, w in enumerate(self.words)}
+                    for j, n in enumerate(self.names)
+                },
+            }
+
+
+class StepFlags:
+    """A step's flag rows of one rank as the engine gathers them, `width`
+    words a row: the union's counts rows (`union`), then one row a patching
+    kind's own-token flag (`own`), then one row an indexer kind's DSA index
+    guard (`guard`), then one row a per-lane kind's counters (`counters`),
+    then `digests` rows of the selection digests, then one row an MLA kind's
+    core overflow flag (`core`); any may be None or nought. `check` takes
+    every rank's rows in rank order and stops on a raised one of the union's,
+    own-token, guard or core rows; the counters and digests rows raise
+    nothing."""
+
+    def __init__(
+        self,
+        union: UnionFlags | None,
+        own: OwnFlags | None,
+        width: int = 8,
+        guard: GuardFlags | None = None,
+        counters: CounterRows | None = None,
+        digests: int = 0,
+        core: CoreFlags | None = None,
+    ) -> None:
+        self.union, self.own, self.guard = union, own, guard
+        self.counters, self.core = counters, core
+        self.width = int(width)
+        self.n_union = len(union.labels) if union is not None else 0
+        self.n_own = len(own.names) if own is not None else 0
+        self.n_guard = len(guard.names) if guard is not None else 0
+        self.n_counter = len(counters.names) if counters is not None else 0
+        self.n_digest = int(digests)
+        self.n_core = len(core.names) if core is not None else 0
+        # (the core rows' first row: after the digests)
+        self.core_at = (
+            self.n_union + self.n_own + self.n_guard + self.n_counter + self.n_digest
+        )
+        self.rows = self.core_at + self.n_core
+        for reader in (union, own, guard, core):
+            if reader is not None:
+                self.ranks = reader.ranks
+                break
+        else:
+            raise ValueError(
+                "step flags with neither union, own-token, guard nor core flags"
+            )
+
+    def _split(
+        self, flags, ranks: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        a = np.asarray(flags)
+        if a.ndim != 2 or a.shape[0] != ranks * self.rows:
+            raise ValueError(
+                f"step flags {list(a.shape)}: not [{ranks} x {self.rows}, {self.width}]"
+            )
+        a = a.reshape(ranks, self.rows, a.shape[1])
+        w, g = a.shape[2], self.n_union + self.n_own
+        return (
+            a[:, : self.n_union].reshape(-1, w),
+            a[:, self.n_union : g].reshape(-1, w),
+            a[:, g : g + self.n_guard].reshape(-1, w),
+            a[:, self.core_at :].reshape(-1, w),
+        )
+
+    def counter_rows(self, flags, ranks: int | None = None) -> np.ndarray:
+        """The counters rows, [ranks, counters, words]: every rank's, or with
+        `ranks` 1 one rank's alone."""
+        r = self.ranks if ranks is None else int(ranks)
+        a = np.asarray(flags)
+        if a.ndim != 2 or a.shape[0] != r * self.rows:
+            raise ValueError(
+                f"step flags {list(a.shape)}: not [{r} x {self.rows}, {self.width}]"
+            )
+        g = self.n_union + self.n_own + self.n_guard
+        return a.reshape(r, self.rows, a.shape[1])[:, g : g + self.n_counter]
+
+    def _raised(self, a: np.ndarray) -> bool:
+        """Whether any of the union's, own-token, guard or core rows of `a`
+        (every rank's, [ranks, rows, words]) is raised."""
+        n = self.n_union + self.n_own
+        u, o = a[:, : self.n_union], a[:, self.n_union : n]
+        g = a[:, n : n + self.n_guard]
+        return bool(
+            (self.union is not None and self.union.raised(u))
+            or (self.own is not None and self.own.raised(o))
+            or (self.guard is not None and self.guard.raised(g))
+            or (self.core is not None and self.core.raised(a[:, self.core_at :]))
+        )
+
+    def raised(self, flags) -> bool:
+        """Whether `check` stops on the step's rows (every rank's): a union,
+        own-token, guard or core row raised."""
+        a = np.asarray(flags)
+        return self._raised(a.reshape(self.ranks, self.rows, a.shape[-1]))
+
+    def _faults(
+        self, flags, rank: int | None, order: Sequence[int] | None = None
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        u, o, g, c = self._split(flags, self.ranks if rank is None else 1)
+        bad_u = self.union.faults(u, rank) if self.union is not None else []
+        bad_o = self.own.faults(o, rank, order) if self.own is not None else []
+        bad_g = self.guard.faults(g, rank, order) if self.guard is not None else []
+        bad_c = self.core.faults(c, rank) if self.core is not None else []
+        return bad_u, bad_o, bad_g, bad_c
+
+    def faults(
+        self, flags, rank: int | None = None, order: Sequence[int] | None = None
+    ) -> list[str]:
+        """Every raised row of any reader (`UnionFlags.faults`,
+        `OwnFlags.faults`, `GuardFlags.faults`, `CoreFlags.faults`)."""
+        bad_u, bad_o, bad_g, bad_c = self._faults(flags, rank, order)
+        return bad_g + bad_u + bad_c + bad_o
+
+    def guard_hits(
+        self, flags, rank: int | None = None, order: Sequence[int] | None = None
+    ) -> list[dict[str, Any]]:
+        """The raised guard rows as records (`GuardFlags.hits`): every rank's,
+        or with `rank` that rank's alone."""
+        if self.guard is None:
+            return []
+        g = self._split(flags, self.ranks if rank is None else 1)[2]
+        return self.guard.hits(g, rank, order)
+
+    def core_hits(self, flags, rank: int | None = None) -> list[dict[str, Any]]:
+        """The raised core flags as records (`CoreFlags.hits`): every rank's,
+        or with `rank` that rank's alone."""
+        if self.core is None:
+            return []
+        c = self._split(flags, self.ranks if rank is None else 1)[3]
+        return self.core.hits(c, rank)
+
+    def check(
+        self, flags, where: str = "step", order: Sequence[int] | None = None
+    ) -> str | None:
+        """Raises IndexGuardRaised (a guard row raised: the step's tables are
+        short for a request), else UnionOverflow (the union's rows raised),
+        else CoreFlagRaised (an MLA core's overflow flag raised), else
+        OwnFlagRaised (only own-token flags raised), the message naming every
+        raised row of all four (requests by batch index under the step's
+        share order `order`); otherwise the union's window summary when it
+        closes (UnionFlags.check)."""
+        a = np.asarray(flags)
+        if a.ndim != 2 or a.shape[0] != self.ranks * self.rows:
+            raise ValueError(
+                f"step flags {list(a.shape)}: not [{self.ranks} x {self.rows}, "
+                f"{self.width}]"
+            )
+        a = a.reshape(self.ranks, self.rows, a.shape[1])
+        u = a[:, : self.n_union]
+        if self._raised(a):
+            bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order)
+            parts = (
+                ([_guard_message(bad_g, where)] if bad_g else [])
+                + ([_union_message(bad_u, where)] if bad_u else [])
+                + ([_core_message(bad_c, where)] if bad_c else [])
+                + ([_own_message(bad_o, where)] if bad_o else [])
+            )
+            kind = (
+                IndexGuardRaised
+                if bad_g
+                else UnionOverflow
+                if bad_u
+                else CoreFlagRaised
+                if bad_c
+                else OwnFlagRaised
+            )
+            raise kind(" | ".join(parts))
+        if self.union is None:
+            return None
+        if u.shape[2] <= FLAG_RAISED:
+            raise ValueError(
+                f"union flags {list(u.shape)}: not [{self.ranks} x "
+                f"{self.n_union}, >= {FLAG_RAISED + 1}]"
+            )
+        return self.union.fold(u[:, :, FLAG_TILES].astype(np.int64))

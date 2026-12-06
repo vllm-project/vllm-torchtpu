@@ -179,6 +179,23 @@ def ep_device_placement_key() -> tuple[tuple[tuple[int, ...], tuple[int, ...]], 
     return tuple(sorted(_GATHERED_DEVICE_IDS.items()))
 
 
+def _keep_rank_order_for_dp_tp(ep_world: int) -> bool:
+    """Whether a DP x TP kernel needs the EP mesh kept in ``(dp, tp)`` rank order."""
+    from vllm_torchtpu import envs
+
+    if not (
+        envs.TPU_SMALL_ALL_REDUCE_DP_TP
+        or (envs.USE_MOE_TP_DECODE_NVFP4_KERNEL and envs.TPU_MOE_TP_DECODE_NVFP4_DP)
+    ):
+        return False
+    try:
+        dp = int(parallel_state.get_dp_group().world_size)
+        tp = int(parallel_state.get_tp_group().world_size)
+    except (AssertionError, AttributeError, RuntimeError):
+        return False
+    return dp > 1 and tp > 1 and ep_world == dp * tp
+
+
 def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
     """EP rank at each index of the mesh `build_ep_mesh` builds.
 
@@ -217,6 +234,7 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
         get_pcp_world_size() > 1
         or get_dcp_world_size() > 1
         or envs.MOE_FUSED_EP_SORTED_GATHER
+        or _keep_rank_order_for_dp_tp(len(device_ids))
     ):
         return tuple(ep_ranks)
     return tuple(sorted(ep_ranks, key=device_ids.__getitem__))

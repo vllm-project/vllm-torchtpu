@@ -75,6 +75,11 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off.
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        # This tree's static-kwarg sampler variants and fused verify chain
+        # (TPU_SAMPLER_VOCAB_PARALLEL / TPU_SAMPLER_FUSED_CHAIN) are off.
+        _sampler_light_variants=lambda: [],
+        _sampler_fused_chain=False,
+        _sampler_verify_trim_rows=(),
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -215,6 +220,29 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
+        # This tree's served sampler config (TPU_SAMPLER_VOCAB_PARALLEL,
+        # TPU_SAMPLER_FAST_TOP_P, TPU_SAMPLER_FUSED_CHAIN,
+        # TPU_SAMPLER_VERIFY_TRIM) when optional_paths.
+        _sampler_light=optional_paths,
+        _sampler_fast_top_p=optional_paths,
+        _sampler_radix_bits=tpu_runner._SAMPLER_LIGHT_DEFAULT_RADIX_BITS,
+        _sampler_fused_chain=optional_paths,
+        _sampler_verify_trim=optional_paths,
+        _sampler_verify_trim_rows=(),
+        _sampler_graph_rng=False,  # TPU_SAMPLER_GRAPH_RNG off: host-drawn uniforms
+    )
+    runner._sampler_light_variants = functools.partial(
+        TPUModelRunner._sampler_light_variants, runner
+    )
+    runner._verify_trim_buckets = functools.partial(
+        TPUModelRunner._verify_trim_buckets, runner
+    )
+    fused_graphs: list[torch.fx.GraphModule] = []
+    runner.spec_sample_verify_fused = functools.partial(
+        _recording(TPUModelRunner.spec_sample_verify_fused, fused_graphs), runner
+    )
+    runner._precompile_spec_sample_verify_fused = functools.partial(
+        TPUModelRunner._precompile_spec_sample_verify_fused, runner
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
@@ -258,13 +286,21 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     # the top-k candidate variant when that path is on.
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
-    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * (
-        3 if optional_paths else 2
-    )
+    random_graphs = len(sampler_graphs["_random_rejection_sample_with_segment"])
+    if optional_paths:
+        # Plus the static-kwarg sampler variants (TPU_SAMPLER_VOCAB_PARALLEL).
+        assert random_graphs >= shapes * 3
+    else:
+        assert random_graphs == shapes * 2
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths
+    assert bool(fused_graphs) == optional_paths
     assert candidate_calls
-    assert [op for gm in graphs + token_graphs for op in _ops_outside_aten(gm)] == []
+    assert [
+        op
+        for gm in graphs + token_graphs + fused_graphs
+        for op in _ops_outside_aten(gm)
+    ] == []
 
 
 @torch.library.custom_op("rotation_sweep_test::exchange", mutates_args=())

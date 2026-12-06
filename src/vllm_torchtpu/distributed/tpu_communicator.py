@@ -35,6 +35,7 @@ from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
 )
+from vllm_torchtpu.layers.adapter import small_all_reduce_op
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -154,7 +155,11 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
-        return super().all_reduce(input_) if out is None else out
+        if out is not None:
+            return out
+        # Every TP all-reduce (row-parallel output projections, GDN out-proj,
+        # vocab embedding, MoE reduce_results) comes through here.
+        return small_all_reduce_op.all_reduce_or(input_, self.ranks, super().all_reduce)
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
@@ -206,4 +211,9 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states
-        return moe_combine_reduce_scatter(group, hidden_states)
+        if is_sequence_parallel:
+            return moe_combine_reduce_scatter(group, hidden_states)
+        # The small-block kernel only covers the DP combine.
+        return small_all_reduce_op.dp_combine_or(
+            hidden_states, lambda x: moe_combine_reduce_scatter(group, x)
+        )

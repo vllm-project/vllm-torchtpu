@@ -62,7 +62,9 @@ MTP drafter) do not branch on the token count, so drafter steps above the cap
 still run the in-op GMM fallback. On non-static layers (`dp_size > 1`,
 `pcp_size > 1`, or plain `MoERunner`), steps above the cap run the regular GMM
 MoE, the shared expert and one all-reduce inside the same exported program, and
-arming clears `_shared_experts` and sets `routed_scaling_factor` to 1.0.
+arming clears `_shared_experts` and sets `routed_scaling_factor` to 1.0. For
+TP-expert layers with `FUSED_MOE_PREFILL_KERNEL=1`, steps above the cap run the
+fused MoE prefill kernel (`../fused_moe_prefill`).
 
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
 GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. Every EP

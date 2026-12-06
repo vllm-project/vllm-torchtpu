@@ -37,23 +37,54 @@ class RunnerStageTiming:
 
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 
-    def __init__(self, rank: int):
+    def __init__(self, rank: int, enabled: bool = True, sample_interval: int = 1):
         self._rank = str(rank)
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
+        self._sample_interval = max(1, int(sample_interval))
+        self._stage_calls: dict[str, int] = {}
+        # Disabled: every stage is a no-op (no TpuEvent records) and
+        # take_samples() stays empty. Used when nothing consumes the samples, so
+        # serving pays no per-step event records.
+        self._enabled = enabled
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def _skips(self, stage: str) -> bool:
+        """Whether this call of `stage` goes unrecorded (disabled, or not the
+        first of its `sample_interval` calls)."""
+        if not self._enabled:
+            return True
+        if self._sample_interval > 1:
+            call_idx = self._stage_calls.get(stage, 0) + 1
+            self._stage_calls[stage] = call_idx
+            if (call_idx - 1) % self._sample_interval != 0:
+                return True
+        return False
 
     @contextlib.contextmanager
     def host_stage(self, stage: str) -> Iterator[None]:
+        if self._skips(stage):
+            yield
+            return
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
+        if self._skips(stage):
+            yield
+            return
         if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
-            with self.host_stage(stage):
-                yield
+            cpu_start = time.perf_counter()
+            yield
+            self._cpu_samples.append(
+                (self._rank, stage, time.perf_counter() - cpu_start)
+            )
             return
 
         start = TpuEvent(enable_timing=True)

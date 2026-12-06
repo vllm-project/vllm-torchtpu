@@ -55,6 +55,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    get_kv_quant_mode,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
@@ -93,6 +94,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     VllmTPUDeepseekV32IndexerBackend,
 )
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
+from vllm_torchtpu.layers.core import turboquant
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -167,15 +169,17 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
     )
 
 
-def sparse_mla_page_size_bytes(
+def packed_rope_page_size_bytes(
     attn_module: MLAAttention, block_size: int, kv_cache_dtype: torch.dtype
 ) -> int | None:
-    """A sparse MLA layer's page bytes from its (nope, rope) layout specs.
+    """A sparse MLA layer's page bytes under `TPU_SPARSE_MLA_PACKED_ROPE`.
 
-    None when the layer is not sparse, so dense MLA keeps the padded
-    `PallasMLAttentionBackend.get_kv_cache_page_size_bytes`.
+    None when the flag is off or the layer is not sparse, so the caller keeps
+    the padded `PallasMLAttentionBackend.get_kv_cache_page_size_bytes`.
     """
-    if getattr(attn_module, "use_sparse", False) is not True:
+    if not envs.TPU_SPARSE_MLA_PACKED_ROPE or not getattr(
+        attn_module, "use_sparse", False
+    ):
         return None
     return PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
         block_size, attn_module.head_size, kv_cache_dtype
@@ -232,7 +236,7 @@ def _warn_if_kv_cache_is_padded(
     )
     actual = math.prod(page_shape) * dtype.itemsize
     unpadded = block_size * 2 * num_kv_heads * head_size * dtype.itemsize
-    if actual == unpadded:
+    if actual <= unpadded:
         return
     logger.warning_once(
         "KV cache pages are %.2fx larger than num_kv_heads=%d at "
@@ -309,6 +313,7 @@ class KVCacheManager:
         )
         backend_cls = TpuPlatform._find_dense_attention_backend(self.runner.vllm_config)
         block_size = self.runner.vllm_config.cache_config.block_size
+        self.runner.block_size = block_size
         cache_dtype_str = self.runner.vllm_config.cache_config.cache_dtype
 
         # Model-owned caches are attention pages too: an owned-only model with
@@ -377,9 +382,9 @@ class KVCacheManager:
         # DSv4 layers whose specs must reach vLLM verbatim; see
         # `is_cache_for_ds_v4`.
         ds_v4_layers: set[str] = set()
-        # Sparse MLA layers sized from their allocated (nope, rope) specs,
-        # which the normalizer's dense MLA page formula does not model.
-        sparse_mla_layers: set[str] = set()
+        # Sparse MLA layers sized for packed rope, which the normalizer's
+        # padded MLA page formula does not model.
+        packed_rope_layers: set[str] = set()
         # Per-block shapes of model-owned caches that allocate their own exact
         # shape (`TpuOwnedKVCache.kv_cache_shape`); their specs are exact as
         # given and are budgeted from these shapes.
@@ -483,6 +488,17 @@ class KVCacheManager:
                             attn_module.head_size,
                             self.runner.kv_cache_dtype,
                         )
+                    is_tq = getattr(backend_cls, "is_turboquant", False)
+                    assert not is_tq or page_size_padded is not None
+                    spec_kwargs = (
+                        dict(
+                            kv_quant_mode=get_kv_quant_mode(cache_dtype_str),
+                            state_content_bytes=page_size_padded
+                            // (attn_block_size * attn_module.num_kv_heads),
+                        )
+                        if is_tq and page_size_padded is not None
+                        else {}
+                    )
                     if attn_module.sliding_window is not None:
                         kv_cache_spec[layer_name] = SlidingWindowSpec(
                             block_size=attn_block_size,
@@ -491,6 +507,7 @@ class KVCacheManager:
                             dtype=self.runner.kv_cache_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
+                            **spec_kwargs,
                         )
                     else:
                         kv_cache_spec[layer_name] = FullAttentionSpec(
@@ -499,6 +516,7 @@ class KVCacheManager:
                             head_size=attn_module.head_size,
                             dtype=self.runner.kv_cache_dtype,
                             page_size_padded=page_size_padded,
+                            **spec_kwargs,
                         )
                 elif attn_module.attn_type in (
                     AttentionType.ENCODER,
@@ -514,14 +532,16 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
-                sparse_page_size = (
+                is_tq_mla = turboquant.is_turboquant_kv_cache_dtype(cache_dtype_str)
+                packed_page_size = (
                     None
-                    if self.runner._hybrid_uniform_page_size_bytes is not None
-                    else sparse_mla_page_size_bytes(
+                    if is_tq_mla
+                    or self.runner._hybrid_uniform_page_size_bytes is not None
+                    else packed_rope_page_size_bytes(
                         attn_module, block_size, self.runner.kv_cache_dtype
                     )
                 )
-                if sparse_page_size is not None:
+                if packed_page_size is not None:
                     # Published as `customize_spec` would, but from the
                     # (nope, rope) arrays actually allocated.
                     kv_cache_spec[layer_name] = MLAAttentionSpec(
@@ -530,11 +550,11 @@ class KVCacheManager:
                         head_size=attn_module.head_size,
                         dtype=self.runner.kv_cache_dtype,
                         cache_dtype_str=cache_dtype_str,
-                        page_size_padded=sparse_page_size,
+                        page_size_padded=packed_page_size,
                         num_head_slots=1,
-                        state_content_bytes=sparse_page_size // block_size,
+                        state_content_bytes=packed_page_size // block_size,
                     )
-                    sparse_mla_layers.add(layer_name)
+                    packed_rope_layers.add(layer_name)
                     continue
                 page_size_padded = (
                     self.runner._hybrid_uniform_page_size_bytes
@@ -543,8 +563,16 @@ class KVCacheManager:
                         block_size,
                         1,
                         attn_module.head_size,
-                        self.runner.kv_cache_dtype,
+                        cache_dtype_str if is_tq_mla else self.runner.kv_cache_dtype,
                     )
+                )
+                mla_spec_kwargs = (
+                    dict(
+                        num_head_slots=1,
+                        state_content_bytes=page_size_padded // block_size,
+                    )
+                    if is_tq_mla
+                    else {}
                 )
                 kv_cache_spec[layer_name] = MLAAttentionSpec(
                     block_size=block_size,
@@ -553,6 +581,7 @@ class KVCacheManager:
                     dtype=self.runner.kv_cache_dtype,
                     cache_dtype_str=cache_dtype_str,
                     page_size_padded=page_size_padded,
+                    **mla_spec_kwargs,
                 )
             elif isinstance(attn_module, DeepseekV32IndexerCache):
                 # DSA indexer K cache: the module declares its own uint8 spec
@@ -641,7 +670,7 @@ class KVCacheManager:
             kv_cache_spec,
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
-            exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
+            exempt_layers=ds_v4_layers | packed_rope_layers | set(owned_block_shapes),
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
@@ -923,7 +952,8 @@ class KVCacheManager:
 
         A plain `Attention` page takes the dense backend
         (`TpuPlatform._find_dense_attention_backend`); an MLA page takes
-        `PallasMLAttentionBackend`, or the sparse MLA arrays it allocates.
+        `PallasMLAttentionBackend`, or the sparse MLA arrays it allocates
+        under `TPU_SPARSE_MLA_PACKED_ROPE`.
         """
         pages: list[int] = []
         backend_cls = cast(
@@ -942,15 +972,26 @@ class KVCacheManager:
                     )
                 )
             elif isinstance(m, MLAAttention):
+                is_tq_mla = turboquant.is_turboquant_kv_cache_dtype(
+                    self.runner.vllm_config.cache_config.cache_dtype
+                )
                 pages.append(
-                    sparse_mla_page_size_bytes(
-                        m, block_size, self.runner.kv_cache_dtype
+                    (
+                        None
+                        if is_tq_mla
+                        else packed_rope_page_size_bytes(
+                            m, block_size, self.runner.kv_cache_dtype
+                        )
                     )
                     or PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
                         block_size,
                         1,
                         m.head_size,
-                        self.runner.kv_cache_dtype,
+                        (
+                            self.runner.vllm_config.cache_config.cache_dtype
+                            if is_tq_mla
+                            else self.runner.kv_cache_dtype
+                        ),
                     )
                 )
         return pages

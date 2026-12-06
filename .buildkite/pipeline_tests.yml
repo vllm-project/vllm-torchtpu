@@ -88,7 +88,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "${UNIT_TEST_EXCLUDE_TPU:-tests/entrypoints/llm/test_speculative_decoding.py}"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (PR)"
@@ -101,7 +101,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "${UNIT_TEST_EXCLUDE_TPU:-tests/entrypoints/llm/test_speculative_decoding.py}"
               test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       # Representative correctness cases run on PRs; the full parameter matrix
@@ -219,7 +219,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "${UNIT_TEST_EXCLUDE_TPU:-tests/entrypoints/llm/test_speculative_decoding.py}"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (Nightly)"
@@ -232,7 +232,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "${UNIT_TEST_EXCLUDE_TPU:-tests/entrypoints/llm/test_speculative_decoding.py}"
               test-cmd: "pytest -sv --timeout=600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Omni (Nightly)"

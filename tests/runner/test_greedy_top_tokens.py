@@ -440,6 +440,11 @@ def _runner(weight, speculative_config=None):
     runner.speculative_config = speculative_config
     runner._min_tokens = min_tokens.MinTokensTracker()
     runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
+    # Set in __init__ from TPU_SAMPLER_FUSED_CHAIN and
+    # TPU_SAMPLER_VERIFY_TRIM_ROWS; these batches are greedy, so the fused
+    # verify program never runs and no verify rows are trimmed.
+    runner._sampler_fused_chain = False
+    runner._sampler_verify_trim_rows = ()
     return runner
 
 

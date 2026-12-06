@@ -269,7 +269,12 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_engine_core_deferred_step",
+        "patch_prompt_token_array",
+        "patch_gc_at_waits",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_block_hash_reuse",
+        "patch_send_new_prompt_ids",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -281,6 +286,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_deepseek_v2",
     ]
     gemma4_patch_entry = next(
         p

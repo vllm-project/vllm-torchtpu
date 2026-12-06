@@ -196,7 +196,9 @@ def _donated_write(fwd, table, first, second):
 @pytest.mark.parametrize("clobber", ["next_chunk", "dp_padding_chunk"])
 @pytest.mark.parametrize("num_rows", [_ROWS, 2], ids=["full_table", "sub_slice"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_mtp_restore_after_donated_write(eager_mode, compiled, num_rows, clobber):
+def test_mtp_restore_after_donated_write(
+    eager_mode, monkeypatch, compiled, num_rows, clobber
+):
     """`Eagle3Proposer` holds the table and writes it outside the donated op.
     IndexShare compacts and snapshots step 0's rows; another step-0 forward --
     the next chunk's, or an EP-DP padding chunk's under DP lockstep -- donates
@@ -205,6 +207,9 @@ def test_mtp_restore_after_donated_write(eager_mode, compiled, num_rows, clobber
     table's buffer, so a full-table snapshot must be a buffer of its own or
     the restore reads a donated buffer. The table must stay a valid, writable
     tensor across all of it, in both eager modes."""
+    # The table-copy restore this covers; TPU_MTP_TOPK_INPLACE (on by default)
+    # restores through the proposer's row ids, which the stub does not carry.
+    monkeypatch.setenv("TPU_MTP_TOPK_INPLACE", "0")
     buf, fwd, proposer, table, topk_a, topk_b = _mtp_table(compiled)
     g = torch.Generator().manual_seed(num_rows)
 

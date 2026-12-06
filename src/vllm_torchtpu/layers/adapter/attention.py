@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import inspect
 import math
+import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar, cast
 
@@ -52,8 +53,12 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.distributed.dcp import (
+    dcp_lane_operand,
+    dcp_rank_operand,
+    get_or_create_dcp_mesh,
+)
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
-from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -76,6 +81,13 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.mla.absorb_q import (
+    HEAD_TAIL_LANES,
+    absorb_q,
+    absorb_q_full,
+    absorb_q_head,
+)
+from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheLayout,
     KVCacheType,
@@ -93,8 +105,11 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_heads,
     all_gather_q_nope_pe_heads,
     merge_lse_partials_scatter_heads,
+    project_uv_heads,
+    weight_lse_partials,
 )
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
+from vllm_torchtpu.layers.core import turboquant
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
     attention_bundled,
@@ -115,9 +130,166 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.tpu_info import get_chip_version
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import get_shared_jax_op, synchronize_tensors
 
 logger = init_logger(__name__)
+
+
+def _fake_absorb_q(q_nope: torch.Tensor, w_uk_t: torch.Tensor) -> torch.Tensor:
+    return q_nope.new_empty((q_nope.shape[0], w_uk_t.shape[0], w_uk_t.shape[2]))
+
+
+# Registered at import: Dynamo cannot trace a lock-guarded registration.
+_absorb_q = pallas.jax_op("pallas::mla_absorb_q", absorb_q)
+_absorb_q.register_fake(_fake_absorb_q)
+
+
+def _fake_absorb_q_head(
+    q2d: torch.Tensor, w_uk_t: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, _, rank = w_uk_t.shape
+    tokens = q2d.shape[0]
+    return q2d.new_empty((tokens, heads, rank)), q2d.new_empty(
+        (tokens, heads, HEAD_TAIL_LANES)
+    )
+
+
+_absorb_q_head = pallas.jax_op("pallas::mla_absorb_q_head", absorb_q_head)
+_absorb_q_head.register_fake(_fake_absorb_q_head)
+
+
+def _fake_absorb_q_full(
+    q: torch.Tensor, w_uk_t: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, heads = q.shape[0], w_uk_t.shape[0]
+    return (
+        q.new_empty((tokens, heads, w_uk_t.shape[2])),
+        q.new_empty((tokens, heads, HEAD_TAIL_LANES)),
+    )
+
+
+# TPU_MLA_ABSORB_FULL_Q: absorb_q on the q_b output [T, H * qk_head_dim], plus
+# each head's last 128 lanes for the prologue kernel (absorb_q_head's kernel).
+_absorb_q_full = pallas.jax_op("pallas::mla_absorb_q_full", absorb_q_full)
+_absorb_q_full.register_fake(_fake_absorb_q_full)
+
+
+def _uv_before_merge_applies(num_tokens: int, is_backbone: bool) -> bool:
+    """Whether a W_UV-before-merge layer (TPU_DCP_MLA_UV_BEFORE_MERGE) applies
+    W_UV ahead of the DCP merge for this bucket (fixed at trace time).
+
+    TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS=m > 0: only the backbone's buckets
+    `T > bucket_gate_edge(m)`; the backbone is traced once per bucket, so the
+    comparison is static. The MTP drafter has one graph for every bucket, so it
+    never compares and keeps the latent merge. m = 0: every bucket."""
+    min_tokens = envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS
+    if min_tokens <= 0:
+        return True
+    return is_backbone and num_tokens > envs.bucket_gate_edge(min_tokens)
+
+
+def uses_query_replication(impl, q_dcp_replicated, topk_indices) -> bool:
+    """Whether the backend ``impl`` attends the whole DCP group's heads that
+    query replication hands it, so the sparse DCP path skips its per-step q
+    all-gather. That path is the only consumer, hence the `topk_indices`
+    term. ``impl.dcp_size`` is read only when a replicated query is given."""
+    return (
+        q_dcp_replicated is not None and topk_indices is not None and impl.dcp_size > 1
+    )
+
+
+def uv_before_merge_runs(layer, num_tokens: int, use_qrep: bool) -> bool:
+    """Whether the backend applies W_UV ahead of the DCP merge on this bucket
+    (TPU_DCP_MLA_UV_BEFORE_MERGE under query replication), and so returns the
+    projected [T, heads * v_head_dim] instead of the latent. A caller that
+    asks for the latent (TPU_FUSED_UV_OPROJ's skip_uv) must not ask for it
+    on such a bucket."""
+    is_backbone = vllm_compilation_backends.model_tag == "backbone"
+    return (
+        use_qrep
+        and getattr(layer, "W_UV_dcp_qrep", None) is not None
+        and (not envs.TPU_MTP_DCP_MERGE_SIZED or is_backbone)
+        and _uv_before_merge_applies(num_tokens, is_backbone)
+    )
+
+
+def sparse_flat_q_enabled(layer: Any) -> bool:
+    """Whether TPU_MLA_SPARSE_FLAT_Q applies to the sparse MLA of ``layer``.
+
+    The flag hands the sparse kernel the 2-D q `[T, H * 256]` as the q
+    projection wrote it. The TurboQuant kernel loads q per head (`[H, 512]`
+    and `[H, 128]` blocks of the 3-D view), so on a TurboQuant KV cache layer
+    the flag is a no-op, warned once, and q keeps its per-head view, as with
+    the flag off. Every other cache keeps the flag as set.
+    """
+    if not envs.TPU_MLA_SPARSE_FLAT_Q:
+        return False
+    cache_dtype = getattr(layer, "kv_cache_dtype", None)
+    if turboquant.is_turboquant_kv_cache_dtype(cache_dtype):
+        logger.warning_once(
+            "TPU_MLA_SPARSE_FLAT_Q is ignored on the TurboQuant KV cache "
+            "(kv_cache_dtype=%s): its sparse MLA kernel takes the per-head "
+            "3-D q.",
+            cache_dtype,
+        )
+        return False
+    return True
+
+
+def _keep_input_fn(a: jax.Array, b: jax.Array) -> jax.Array:
+    del b
+    return a
+
+
+def _keep_input_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(a)
+
+
+# Registered at import: Dynamo cannot trace a lock-guarded registration.
+_keep_input = pallas.jax_op("pallas::keep_input", _keep_input_fn)
+_keep_input.register_fake(_keep_input_fake)
+
+
+def _retain_buffers(out: torch.Tensor, *buffers: torch.Tensor | None) -> torch.Tensor:
+    """`out` unchanged, with each buffer lifted into the trace, on the
+    token-count branch that does not use them: the backbone warmup hands a
+    bucket over only between traces that lift the same buffers (as
+    `cp_mla_attention._retain_rank`). On TPU the buffer goes through an op
+    that ignores it (`_keep_input`, as #1935 trial 6's VSPACE did): no data is
+    read, so XLA drops the use. Any read of the buffer costs every serving
+    step, because the warmup-compiled graph is the one that serves: a
+    `reshape(-1)[0]` relayouted the whole 8 MiB W_UV_dcp_qrep (~0.93 ms per
+    decode step) and even a one-element index read left ~0.3 ms per decode
+    step (c4 TPOT p50 3.42 vs 3.11 ms)."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    if not shape_variants.in_warmup():
+        return out
+    for buf in buffers:
+        if buf is None:
+            continue
+        if out.device.type == "tpu":
+            out = _keep_input(out.contiguous(), buf)
+        else:
+            value = buf[(0,) * buf.dim()].to(out.dtype)
+            out = out + (value - value)
+    return out
+
+
+def _sparse_mla_trace_config(layer: Any) -> tuple[Any, Any, bool, bool]:
+    """What the sparse MLA kernel reads from its layer when it is traced.
+
+    The (nope, rope) KV cache specs, masked-dense admission, and TurboQuant
+    weight-rotation flag, all recorded before tracing.
+    """
+    nope_spec, rope_spec = layer.mla_kv_spec
+    return (
+        nope_spec,
+        rope_spec,
+        getattr(layer, "allow_masked_dense", False) is True,
+        getattr(layer, "_tq_weights_rotated", False) is True,
+    )
+
 
 # TPU requires the head size to be a multiple of 128.
 TPU_HEAD_SIZE_ALIGNMENT = 128
@@ -144,34 +316,6 @@ _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS = (
     # Matching log-sum-exps, `-inf` where this rank owns nothing.
     P(DCP_AXIS_NAME),  # partial lse
 )
-
-
-# `--additional-config` key (bool, default true): serve the sparse MLA
-# SparseCore KV gather with the DMA ring. False stands it down to the nested
-# emit_pipeline gather; outputs are bit-identical either way. A debug escape
-# hatch for the ring kernel: delete once the ring has shipped a release
-# without needing it.
-SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
-
-
-def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
-    """Returns the `tpu_sparse_mla_sc_gather_ring` setting; a non-bool raises."""
-    if vllm_config is None:
-        return True
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
-    value = additional_config.get(SPARSE_MLA_SC_GATHER_RING_KEY, True)
-    if not isinstance(value, bool):
-        raise ValueError(
-            f"additional_config[{SPARSE_MLA_SC_GATHER_RING_KEY!r}] must be a bool, "
-            f"got {value!r}"
-        )
-    if not value:
-        logger.info_once(
-            "additional_config[%r]=false: sparse MLA SparseCore KV gather uses "
-            "emit_pipeline instead of the DMA ring.",
-            SPARSE_MLA_SC_GATHER_RING_KEY,
-        )
-    return value
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
@@ -1845,6 +1989,7 @@ class PallasMLAttentionBackend(AttentionBackend):
         "fp8_e4m3",
         "fp8_e5m2",
         "fp8_ds_mla",
+        *turboquant.MLA_TURBOQUANT_PRESETS,
     ]
 
     # DeepSeek-V4 MLA packed-cache constants (64-dim RoPE tail, 64-wide UE8M0 blocks).
@@ -1934,6 +2079,22 @@ class PallasMLAttentionBackend(AttentionBackend):
         )
 
     @staticmethod
+    def _sparse_mla_turboquant_preset(
+        cache_dtype_str: str | torch.dtype,
+        head_size: int | None = None,
+    ) -> str | None:
+        if head_size is not None and head_size != (
+            turboquant.MLA_TQ_LATENT_DIM
+            + PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
+        ):
+            return None
+        from vllm_torchtpu.layers.adapter.turboquant_attention import (
+            active_mla_turboquant_preset,
+        )
+
+        return active_mla_turboquant_preset(cache_dtype_str)
+
+    @staticmethod
     def get_sparse_kv_cache_specs(
         num_blocks: int,
         block_size: int,
@@ -1943,22 +2104,54 @@ class PallasMLAttentionBackend(AttentionBackend):
         """The (nope, rope) specs for one sparse-MLA layer."""
         rope_dim = PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
         kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
+        nope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT)
+        rope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
+        is_tq = PallasMLAttentionBackend._sparse_mla_turboquant_preset(
+            cache_dtype_str, head_size
+        )
+        packed_rope = envs.TPU_SPARSE_MLA_PACKED_ROPE and not is_tq
+        if is_tq and (
+            nope_layout is not KVCacheLayout.SPARSECORE
+            or rope_layout is not KVCacheLayout.SPARSECORE
+        ):
+            raise NotImplementedError(
+                "TurboQuant sparse MLA requires TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore "
+                "and TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
+                f"{nope_layout.value} and {rope_layout.value}."
+            )
+        if packed_rope and (
+            nope_layout is not KVCacheLayout.SPARSECORE
+            or rope_layout is not KVCacheLayout.SPARSECORE
+        ):
+            # Only the native SparseCore gather reads packed rope rows; the
+            # TensorCore dsa_gather and masked-dense paths assume one padded
+            # 128-byte row per token.
+            raise ValueError(
+                "TPU_SPARSE_MLA_PACKED_ROPE=1 requires "
+                "TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore and "
+                "TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
+                f"{nope_layout.value} and {rope_layout.value}"
+            )
+        # 4-bit codes: 256 B NoPE + 2 B bf16 norm in the 128 B-aligned RoPE row.
+        nope_bytes = turboquant.MLA_TQ_NOPE_BYTES if is_tq else head_size - rope_dim
+        rope_bytes = rope_dim + 2 if is_tq else rope_dim
         return (
             SparseMLAKVCacheSpec.create(
                 KVCacheType.NOPE,
-                KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT),
+                nope_layout,
                 num_blocks,
                 block_size,
-                head_size - rope_dim,
+                nope_bytes,
                 kv_packing,
             ),
             SparseMLAKVCacheSpec.create(
                 KVCacheType.ROPE,
-                KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT),
+                rope_layout,
                 num_blocks,
                 block_size,
-                rope_dim,
+                rope_bytes,
                 kv_packing,
+                packed_rope=packed_rope,
             ),
         )
 
@@ -1968,7 +2161,12 @@ class PallasMLAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> int:
-        """Bytes per block of one sparse-MLA layer's (nope, rope) caches."""
+        """Bytes per block of one sparse-MLA layer's (nope, rope) caches.
+
+        Equal to `get_kv_cache_page_size_bytes` (one 128-lane-padded latent
+        row per token) unless `TPU_SPARSE_MLA_PACKED_ROPE` drops the rope
+        padding.
+        """
         specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
             1, block_size, head_size, cache_dtype_str
         )
@@ -1981,6 +2179,12 @@ class PallasMLAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> int:
+        if PallasMLAttentionBackend._sparse_mla_turboquant_preset(
+            cache_dtype_str, head_size
+        ):
+            return PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+                block_size, head_size, cache_dtype_str
+            )
         dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         shape = PallasMLAttentionBackend.get_kv_cache_shape(
             1,
@@ -2156,6 +2360,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         self.non_causal_multi_token_decode = bool(
             kwargs.get("non_causal_multi_token_decode", False)
         )
+        if turboquant.is_turboquant_kv_cache_dtype(kv_cache_dtype):
+            from vllm_torchtpu.layers.adapter.turboquant_attention import (
+                set_active_turboquant_preset,
+            )
+
+            set_active_turboquant_preset(kv_cache_dtype)
 
         parallel_config = getattr(
             get_current_vllm_config_or_none(), "parallel_config", None
@@ -2188,6 +2398,37 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     "let a contiguous run of winners land on fewer ranks."
                 )
             self._dcp_mesh = get_or_create_dcp_mesh()
+            if envs.TPU_DCP_MERGE_LSE_RS and envs.TPU_DCP_MERGE_VSPACE_FUSED:
+                _cp_mla_attention.prebuild_lse_reduce_scatter(self.dcp_size)
+            if envs.TPU_DCP_LSE_MERGE_A2A_REAL_ROWS:
+                # Register the merge's ragged exchange op before any trace.
+                _cp_mla_attention.prebuild_ragged_all_to_all(self.dcp_size)
+                if envs.TPU_DCP_MLA_SEND_LAYOUT:
+                    from vllm_torchtpu.kernels.mla.sparse.kernel import (
+                        SEND_PAD_ROWS,
+                    )
+
+                    _cp_mla_attention.prebuild_ragged_all_to_all(
+                        self.dcp_size, SEND_PAD_ROWS - 1
+                    )
+                    if envs.TPU_DCP_MLA_SEND_LAYOUT_UNPACK:
+                        _cp_mla_attention.prebuild_send_unpack(self.dcp_size)
+                    if envs.TPU_DCP_MLA_SEND_GROUP_ROWS > 0:
+                        _cp_mla_attention.prebuild_send_group(
+                            self.dcp_size, envs.TPU_DCP_MLA_SEND_GROUP_ROWS
+                        )
+                    if envs.TPU_DCP_MLA_SEND_SMALL_A2A:
+                        _cp_mla_attention.prebuild_send_small(self.dcp_size)
+                        if envs.TPU_DCP_MLA_SEND_SMALL_A2A_MERGE:
+                            _cp_mla_attention.prebuild_send_small_merge(self.dcp_size)
+            if _cp_mla_attention.online_lse_combine_mode_requested():
+                _cp_mla_attention.prebuild_online_lse_combine(self.dcp_size)
+
+    @staticmethod
+    def _is_turboquant(layer: Any) -> bool:
+        return turboquant.is_turboquant_kv_cache_dtype(
+            getattr(layer, "kv_cache_dtype", None)
+        )
 
     def _get_kv_scales(
         self, layer: Any
@@ -2315,16 +2556,29 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
     def _build_sparse_mla_op(self, layer: Any):
         from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
 
-        vllm_context = get_vllm_model_wrapper_context()
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", vllm_context.vllm_config)
+        mesh = get_vllm_model_wrapper_context().mesh
+        sm_scale = layer.scale
+        num_heads = layer.num_heads
+        kv_lora_rank = layer.kv_lora_rank
+
+        # Per-tensor fp8 dequant scale for the packed nope/rope cache -- the
+        # same checkpoint k_scale the dense path uses. The kernel only reads
+        # float(k_scale), so it is converted here to key the shared op.
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
+            _, k_scale, _ = self._get_kv_scales(layer)
+            if k_scale is not None:
+                k_scale = float(k_scale)
+        tq_tables = (
+            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
         )
 
-        # Per-tensor fp8 dequant scale for the packed nope cache -- the
-        # same checkpoint k_scale the dense path uses.
-        k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
-            _, k_scale, _ = self._get_kv_scales(layer)
+        # The sparse layers that use the op. Their KV cache specs and
+        # masked-dense admission are recorded after the op is built, so they
+        # cannot key it: the kernel reads them from the first and checks that
+        # the others recorded the same. Weak references, so the shared op does
+        # not keep a discarded model's layers alive.
+        layers: list[weakref.ref] = []
 
         def sparse_mla_attention_core_tpu(
             kv_cache_nope: jax.Array,
@@ -2339,9 +2593,23 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             query_start_loc: jax.Array,
             request_distribution: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            nope_spec, rope_spec = layer.mla_kv_spec
-            # Recorded when the KV cache is allocated, which precedes tracing.
-            allow_masked_dense = getattr(layer, "allow_masked_dense", False) is True
+            live = [ref() for ref in layers]
+            live = [sharer for sharer in live if sharer is not None]
+            traced = _sparse_mla_trace_config(live[0])
+            for other in live[1:]:
+                if _sparse_mla_trace_config(other) != traced:
+                    # TODO: key the op on these once they are known before it
+                    # is built, so layers that differ get separate ops.
+                    raise NotImplementedError(
+                        f"{other.layer_name} shares a sparse MLA op with "
+                        f"{live[0].layer_name} but recorded different KV cache "
+                        "specs or masked-dense admission "
+                        f"({_sparse_mla_trace_config(other)} != {traced}); layers "
+                        "with the same kernel config must record the same. If "
+                        "masked-dense admission differs, set "
+                        "TPU_MLA_MASKED_DENSE_ENABLED=0."
+                    )
+            nope_spec, rope_spec, allow_masked_dense, tq_prerotated = traced
             return sparse_mla_attention(
                 ql_nope,
                 q_pe,
@@ -2354,19 +2622,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 block_tables,
                 query_start_loc,
                 request_distribution,
-                vllm_context.mesh,
+                mesh,
                 nope_spec,
                 rope_spec,
-                sm_scale=layer.scale,
+                sm_scale=sm_scale,
                 k_scale=k_scale,
                 allow_masked_dense=allow_masked_dense,
-                sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
-
-        op_name = f"pallas::sparse_mla_attention_{layer.layer_name.replace('.', '_')}"
-        sparse_mla_jax_op = pallas.jax_op(
-            op_name, sparse_mla_attention_core_tpu, donate_argnums=(0, 1)
-        )
 
         def _fake_sparse_mla(
             kv_cache_nope,
@@ -2380,14 +2644,36 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             **kwargs,
         ):
             num_tokens = ql_nope.size(0)
-            out_shape = (num_tokens, layer.num_heads, layer.kv_lora_rank)
+            out_shape = (num_tokens, num_heads, kv_lora_rank)
             return (
                 torch.empty_like(kv_cache_nope),
                 torch.empty_like(kv_cache_rope),
                 torch.empty(out_shape, dtype=ql_nope.dtype, device=ql_nope.device),
             )
 
-        sparse_mla_jax_op.register_fake(_fake_sparse_mla)
+        def build_op(op_name: str):
+            op = pallas.jax_op(
+                op_name, sparse_mla_attention_core_tpu, donate_argnums=(0, 1)
+            )
+            op.register_fake(_fake_sparse_mla)
+            return op, layers
+
+        sparse_mla_jax_op, sharers = get_shared_jax_op(
+            "sparse_mla_attention",
+            (
+                id(mesh),
+                sm_scale,
+                k_scale,
+                num_heads,
+                kv_lora_rank,
+                tq_tables is not None,
+            ),
+            build_op,
+        )
+        # Dense MLA layers build this op too but never trace it, and record no
+        # sparse KV cache spec to check.
+        if layer.use_sparse and not any(ref() is layer for ref in sharers):
+            sharers.append(weakref.ref(layer))
 
         def sparse_mla_impl(
             kv_cache: tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor],
@@ -2421,7 +2707,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return sparse_mla_impl
 
-    def _build_sparse_mla_dcp_op(self, layer: Any, dcp_size: int, interleave_size: int):
+    def _build_sparse_mla_dcp_op(
+        self,
+        layer: Any,
+        dcp_size: int,
+        interleave_size: int,
+        q_rope: bool = False,
+        send_layout: bool = False,
+        fused_exchange: bool = False,
+    ):
         """DCP variant of `_build_sparse_mla_op`: shard the KV cache only.
 
         In DCP the queries are replicated. `kv_c_normed`/`k_pe` in particular
@@ -2433,23 +2727,54 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         reduction over the DCP group, is done by the torch
         caller (`cp_mla_attention.merge_lse_partials_scatter_heads`), which
         also narrows the head axis back down.
+
+        `send_layout` (TPU_DCP_MLA_SEND_LAYOUT; needs `q_rope`): the op
+        returns `(nope, rope, send)`, the kernel-written int16 send buffer of
+        the packed real-rows merge (`cp_mla_attention.merge_send_layout`),
+        instead of the partial and its lse. Decode buckets only.
+
+        `fused_exchange` (TPU_MLA_FUSED_SMALL_A2A; needs `send_layout` and
+        TPU_DCP_RANK_OPERAND): the kernel also runs the small all-to-all, and
+        the op takes this rank's lane operand and returns `(o_recv, l_recv)`,
+        the received partials and lse (`cp_mla_attention.merge_fused_recv`).
+        Buckets `cp_mla_attention.fused_small_a2a_applies` takes only.
         """
+        from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
         from vllm_torchtpu.layers.core.attention_interface import (
             sparse_mla_attention_dcp,
         )
 
+        assert q_rope or not send_layout, "send_layout rides the prologue op"
+        assert send_layout or not fused_exchange, "fused_exchange rides send_layout"
+
         mesh = self._dcp_mesh
         # Set in __init__ when dcp_size > 1, the only case that builds this op.
         assert mesh is not None
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
-        )
 
         k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
+        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
             _, k_scale, _ = self._get_kv_scales(layer)
+            if k_scale is not None:
+                k_scale = float(k_scale)
+        tq_tables = (
+            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
+        )
+        # TPU_DCP_RANK_OPERAND: this rank's DCP index as a sharded i32 operand
+        # (built here, outside Dynamo) instead of the iota all_to_all.
+        rank_tensor = dcp_rank_operand() if envs.TPU_DCP_RANK_OPERAND else None
+        # TPU_MLA_FUSED_SMALL_A2A: peers are (my lane, j), both as data.
+        lane_tensor = dcp_lane_operand() if fused_exchange else None
+        # TPU_MLA_FUSED_SMALL_A2A_MERGE: the kernel also merges; the op returns
+        # the merged [T, L, V] bf16 instead of the unpacked partials + lse.
+        fused_merge = bool(fused_exchange and envs.TPU_MLA_FUSED_SMALL_A2A_MERGE)
+        assert lane_tensor is None or rank_tensor is not None, (
+            "fused_exchange needs TPU_DCP_RANK_OPERAND"
+        )
+        # TPU_MTP_DCP_MERGE_SIZED: the drafter's merge op, registered here
+        # (model build, outside any trace).
+        _cp_mla_attention.prebuild_sized_merge(dcp_size)
 
-        def sparse_mla_attention_core_tpu_dcp(
+        def _sparse_mla_attention_dcp_run(
             kv_cache_nope: jax.Array,
             kv_cache_rope: jax.Array,
             ql_nope: jax.Array,
@@ -2461,8 +2786,13 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             block_tables: jax.Array,
             query_start_loc: jax.Array,
             request_distribution: jax.Array,
+            rope_table: jax.Array | None,
+            rank_ids: jax.Array | None,
+            lane_ids: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
+            # pyrefly: ignore[bad-return]
             return sparse_mla_attention_dcp(
                 ql_nope,
                 q_pe,
@@ -2482,19 +2812,240 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
-                sparsecore_gather_ring=gather_ring,
+                q_rope_table=rope_table,
+                dcp_rank_ids=rank_ids,
+                send_layout=send_layout,
+                fused_exchange=fused_exchange,
+                fused_merge=fused_merge,
+                dcp_lane_ids=lane_ids,
+                # TPU_DCP_MLA_OPROJ_ALL_REDUCE reads the partial whole on every
+                # bucket the pieces would serve (and the drafter never chunks).
+                merge_pieces=getattr(layer, "W_O_dcp_qrep", None) is None,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
+
+        # The torch op schema is inferred from the signature: no varargs or
+        # defaults, so each (q_rope, rank operand) variant states its extra
+        # inputs explicitly. Trailing operand order: rope table, then rank ids.
+        # Flags off = exactly the original operands.
+        def sparse_mla_attention_core_tpu_dcp(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _sparse_mla_attention_dcp_run(
+                kv_cache_nope,
+                kv_cache_rope,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                local_topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                None,
+                None,
+            )
+
+        def sparse_mla_attention_core_tpu_dcp_qrope(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            rope_table: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _sparse_mla_attention_dcp_run(
+                kv_cache_nope,
+                kv_cache_rope,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                local_topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                rope_table,
+                None,
+            )
+
+        def sparse_mla_attention_core_tpu_dcp_rank(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _sparse_mla_attention_dcp_run(
+                kv_cache_nope,
+                kv_cache_rope,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                local_topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                None,
+                rank_ids,
+            )
+
+        def sparse_mla_attention_core_tpu_dcp_qrope_rank(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            rope_table: jax.Array,
+            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _sparse_mla_attention_dcp_run(
+                kv_cache_nope,
+                kv_cache_rope,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                local_topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                rope_table,
+                rank_ids,
+            )
+
+        def sparse_mla_attention_core_tpu_dcp_qrope_rank_lane(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            rope_table: jax.Array,
+            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
+            lane_ids: jax.Array,  # i32[dcp], sharded: each shard its lane
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _sparse_mla_attention_dcp_run(
+                kv_cache_nope,
+                kv_cache_rope,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                local_topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                rope_table,
+                rank_ids,
+                lane_ids,
+            )
+
+        core_fn = {
+            (False, False): sparse_mla_attention_core_tpu_dcp,
+            (True, False): sparse_mla_attention_core_tpu_dcp_qrope,
+            (False, True): sparse_mla_attention_core_tpu_dcp_rank,
+            (True, True): sparse_mla_attention_core_tpu_dcp_qrope_rank,
+        }[(bool(q_rope), rank_tensor is not None)]
+        if fused_exchange:
+            core_fn = sparse_mla_attention_core_tpu_dcp_qrope_rank_lane
 
         op_name = (
             f"pallas::sparse_mla_attention_dcp_{layer.layer_name.replace('.', '_')}"
         )
+        if tq_tables is not None:
+            op_name += "_tq"
+        if q_rope:
+            op_name += "_qrope"
+        if rank_tensor is not None:
+            op_name += "_rank"
+        if send_layout:
+            op_name += "_send"
+        if fused_exchange:
+            op_name += "_xa2a"
+        if fused_merge:
+            op_name += "m"
+        input_specs = _SPARSE_MLA_DCP_INPUT_PARTITION_SPECS
+        if q_rope:
+            input_specs = input_specs + (P(),)  # rope table, replicated
+        if rank_tensor is not None:
+            input_specs = input_specs + (P(DCP_AXIS_NAME),)  # rank ids, sharded
+        if lane_tensor is not None:
+            input_specs = input_specs + (P(DCP_AXIS_NAME),)  # lane ids, sharded
+        output_specs = _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS
+        if fused_merge:
+            # Caches, then this rank's merged [T, L, V]: three outputs. The op's
+            # schema is inferred from the return annotation, so it must say
+            # three as well (the lane variant's says four).
+            output_specs = output_specs[:2] + (P(DCP_AXIS_NAME, None, None),)
+            core_fn.__annotations__ = {
+                **core_fn.__annotations__,
+                "return": tuple[jax.Array, jax.Array, jax.Array],
+            }
+        elif fused_exchange:
+            # Caches, then this rank's received [dcp, rows] partials and
+            # [dcp, rows] lse: four outputs, as the partial + lse op's.
+            output_specs = output_specs[:2] + (
+                P(DCP_AXIS_NAME, None, None),
+                P(DCP_AXIS_NAME, None),
+            )
+        elif send_layout:
+            # Caches, then this rank's [dcp, rows, V] send blocks. The torch
+            # op's schema is inferred from the return annotation too: three
+            # outputs, not the partial + lse pair's four.
+            output_specs = output_specs[:2] + (P(DCP_AXIS_NAME),)
+            core_fn.__annotations__ = {
+                **core_fn.__annotations__,
+                "return": tuple[jax.Array, jax.Array, jax.Array],
+            }
         sparse_mla_jax_op = pcp_streaming_jax_op(
             op_name,
-            sparse_mla_attention_core_tpu_dcp,
+            core_fn,
             donate_argnums=(0, 1),
             mesh=mesh,
-            input_partition_specs=_SPARSE_MLA_DCP_INPUT_PARTITION_SPECS,
-            output_partition_specs=_SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS,
+            input_partition_specs=input_specs,
+            output_partition_specs=output_specs,
         )
 
         # We must overwrite the default fake implementation as vLLM uses
@@ -2503,6 +3054,39 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs
         ):
             del rest, kwargs
+            if fused_merge:
+                tokens, heads, vdim = ql_nope.shape
+                return (
+                    torch.empty_like(kv_cache_nope),
+                    torch.empty_like(kv_cache_rope),
+                    ql_nope.new_empty(
+                        (tokens, heads // dcp_size, vdim), dtype=torch.bfloat16
+                    ),
+                )
+            if fused_exchange:
+                tokens, heads, vdim = ql_nope.shape
+                rows = tokens * (heads // dcp_size)
+                return (
+                    torch.empty_like(kv_cache_nope),
+                    torch.empty_like(kv_cache_rope),
+                    ql_nope.new_empty((dcp_size, rows, vdim), dtype=torch.bfloat16),
+                    ql_nope.new_empty((dcp_size, rows), dtype=torch.float32),
+                )
+            if send_layout:
+                tokens, heads, vdim = ql_nope.shape
+                return (
+                    torch.empty_like(kv_cache_nope),
+                    torch.empty_like(kv_cache_rope),
+                    ql_nope.new_empty(
+                        (
+                            dcp_size,
+                            sparse_mla_kernel.SEND_PAD_ROWS
+                            + tokens * (heads // dcp_size),
+                            vdim,
+                        ),
+                        dtype=torch.int16,
+                    ),
+                )
             return (
                 torch.empty_like(kv_cache_nope),
                 torch.empty_like(kv_cache_rope),
@@ -2524,9 +3108,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             block_tables: torch.Tensor,
             query_start_loc: torch.Tensor,
             request_distribution: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+            *rope_table: torch.Tensor,
+        ) -> Any:
+            assert len(rope_table) == int(q_rope), "rope table iff q_rope"
             nope_cache, rope_cache = kv_cache
-            new_nope, new_rope, outputs, lse = sparse_mla_jax_op(
+            results = sparse_mla_jax_op(
                 nope_cache,
                 rope_cache,
                 ql_nope,
@@ -2538,9 +3124,20 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 block_tables,
                 query_start_loc,
                 request_distribution,
+                *rope_table,
+                *(() if rank_tensor is None else (rank_tensor,)),
+                *(() if lane_tensor is None else (lane_tensor,)),
             )
+            new_nope, new_rope = results[:2]
             nope_cache.copy_(new_nope)
             rope_cache.copy_(new_rope)
+            if fused_merge:
+                return results[2]  # merged [T, L, V]
+            if fused_exchange:
+                return results[2], results[3]  # received partials, lse
+            if send_layout:
+                return results[2]  # the send buffer
+            outputs, lse = results[2:]
             return outputs, lse
 
         return sparse_mla_dcp_impl
@@ -2633,9 +3230,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         dcp_size = self.dcp_size
         interleave_size = self.dcp_interleave_size
         chunk_tokens = envs.TPU_PCP_KV_CHUNK_TOKENS
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
-        )
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
@@ -2680,7 +3274,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 chunk_pages=pcp_chunk_pages(
                     chunk_tokens, nope_spec.page_size, dcp_size
                 ),
-                sparsecore_gather_ring=gather_ring,
             )
 
         sharded = P(DCP_AXIS_NAME)
@@ -2798,7 +3391,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         A writer that must store the same bytes as `forward` should call this too.
         """
-        if layer.kv_cache_quantized_dtype is not None:
+        if self._is_turboquant(layer):
+            # The latent is quantized to 4-bit codes inside the sparse op;
+            # only the RoPE key keeps the fp8 cache format.
+            _, k_scale, _ = self._get_kv_scales(layer)
+            assert k_scale is not None
+            k_pe, _ = quantize_kv(
+                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
+            )
+        elif layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
             assert k_scale is not None
             kv_c_normed, _ = quantize_kv(
@@ -2824,8 +3425,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> torch.Tensor:
-        """Executes complete TPU multi-head latent attention evaluation."""
+    ) -> torch.Tensor | list[tuple[torch.Tensor, torch.Tensor]]:
+        """Executes complete TPU multi-head latent attention evaluation.
+
+        A large qrep step under TPU_DCP_MLA_OPROJ_ALL_REDUCE returns the
+        unmerged, quantized `weight_lse_partials` instead of the output."""
         assert isinstance(q, tuple) and len(q) == 2, (
             "q must be a tuple of (q_nope, q_pe)"
         )
@@ -2838,52 +3442,107 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             if output is None:
                 # Preserve symbolic token dimensions during the memory probe.
-                template = q_nope.flatten(1)[:, :1].expand(
-                    -1, layer.num_heads * layer.v_head_dim
+                width = (
+                    layer.kv_lora_rank if kwargs.get("skip_uv") else layer.v_head_dim
                 )
+                template = q_nope.flatten(1)[:, :1].expand(-1, layer.num_heads * width)
                 return torch.ones_like(template)
             output.fill_(1)
             return output
 
         topk_indices = kwargs.get("topk_indices")
         q_dcp_replicated = kwargs.get("q_dcp_replicated")
-        # Query replication hands us the whole DCP group's heads already, so
-        # the sparse DCP path below can skip its per-step q all-gather. It is
-        # the only consumer, hence the `topk_indices` term.
-        use_qrep = (
-            q_dcp_replicated is not None
-            and self.dcp_size > 1
-            and topk_indices is not None
-        )
+        ql_nope_absorbed = kwargs.get("ql_nope_absorbed")
+        use_qrep = uses_query_replication(self, q_dcp_replicated, topk_indices)
+        q_rope_table: list[torch.Tensor] = []
         if use_qrep:
+            assert q_dcp_replicated is not None
             assert layer.W_UK_T_dcp_qrep is not None, (
                 "q_dcp_replicated was passed but W_UK_T_dcp_qrep was never "
                 "built; `process_weights_after_loading` must run first."
             )
-            q_nope, q_pe = q_dcp_replicated
+            # TPU_MLA_DECODE_PROLOGUE hands a third element: the per-token
+            # rope table, with q_pe then the raw (un-roped) q head view.
+            q_nope, q_pe, *q_rope_table = q_dcp_replicated
             w_uk_t_src = layer.W_UK_T_dcp_qrep
             w_uk_t_scale = layer.W_UK_T_dcp_qrep_scale
         else:
             w_uk_t_src = layer.W_UK_T
             w_uk_t_scale = getattr(layer, "W_UK_T_scale", None)
         attn_heads = layer.num_heads * (self.dcp_size if use_qrep else 1)
+        # W_UV runs before the DCP merge, so the merge carries v_head_dim.
+        # Not in the MTP drafter under TPU_MTP_DCP_MERGE_SIZED: the drafter's
+        # projected partial stays f32, and the sized merge only takes a 2-byte
+        # partial, so it would silently fall back to the f32 reduce-scatter.
+        uv_first = uv_before_merge_runs(layer, q_nope.shape[0], use_qrep)
 
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
         # right before `torch.bmm`.
-        q_nope_t = q_nope.transpose(0, 1)
-        w_uk_t = (
-            w_uk_t_src.to(q_nope_t.dtype)
-            if w_uk_t_src.dtype != q_nope_t.dtype
-            else w_uk_t_src
+        # TPU_MLA_ABSORB_FULL_Q hands the whole q, [T, H * head_dim], as both
+        # q_nope and q_pe (prologue on; a 2-D q_nope marks it). On the kernel,
+        # absorb_q_full -- absorb_q_head's kernel and VMEM-sized token block,
+        # as under TPU_MLA_ABSORB_Q_FROM_HEAD -- returns the absorbed q and
+        # each head's last 128 lanes, the raw head lanes the prologue ropes.
+        # Off the kernel, view q per head (the raw q head view, as before).
+        full_q = (
+            envs.TPU_MLA_ABSORB_FULL_Q
+            and not sparse_flat_q_enabled(layer)
+            and q_nope.dim() == 2
         )
-        ql_nope = torch.bmm(q_nope_t, w_uk_t)
-        if w_uk_t_scale is not None:
-            ql_nope = ql_nope * w_uk_t_scale
-        ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
+        if full_q and not (q_nope.device.type == "tpu" and w_uk_t_scale is None):
+            q_pe = q_nope.view(q_nope.shape[0], attn_heads, -1)
+            q_nope = q_pe[..., : w_uk_t_src.shape[1]]
+            full_q = False
+        if full_q:
+            ql_nope, q_pe = _absorb_q_full(q_nope, w_uk_t_src.to(q_nope.dtype))
+            ql_nope = ql_nope.to(input_dtype)
+        elif ql_nope_absorbed is not None:
+            ql_nope = ql_nope_absorbed.to(input_dtype)
+        elif (
+            envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            and q_rope_table
+            and q_pe.device.type == "tpu"
+            and w_uk_t_scale is None
+            and vllm_compilation_backends.model_tag == "backbone"
+            and q_pe.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+        ):
+            # q_pe is the raw q head here. The kernel reads it as the q
+            # projection wrote it and hands attention only the 128 lanes per
+            # head it reads, so XLA never relays out the whole q head.
+            ql_nope, q_pe = _absorb_q_head(q_pe.flatten(1), w_uk_t_src.to(q_pe.dtype))
+            ql_nope = ql_nope.to(input_dtype)
+        elif q_nope.device.type == "tpu" and w_uk_t_scale is None:
+            ql_nope = _absorb_q(q_nope, w_uk_t_src.to(q_nope.dtype)).to(input_dtype)
+        else:
+            q_nope_3d = (
+                q_nope.view(-1, attn_heads, q_nope.shape[1] // attn_heads)[
+                    ..., : w_uk_t_src.shape[1]
+                ]
+                if q_nope.ndim == 2
+                else q_nope
+            )
+            q_nope_t = q_nope_3d.transpose(0, 1)
+            ql_nope = torch.bmm(q_nope_t, w_uk_t_src.to(q_nope_t.dtype))
+            if w_uk_t_scale is not None:
+                ql_nope = ql_nope * w_uk_t_scale
+            ql_nope = ql_nope.transpose(0, 1).to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
-        q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
+        if (
+            q_pe.ndim == 2
+            and use_qrep
+            and bool(q_rope_table)
+            and envs.TPU_MLA_SPARSE_SPLIT_Q
+        ):
+            q_pe_flat = q_pe
+        else:
+            pe_dim = (
+                q_pe.shape[-1] // attn_heads
+                if q_pe.ndim == 2
+                else (q_pe.shape[-1] if q_rope_table else layer.qk_rope_head_dim)
+            )
+            q_pe_flat = q_pe.reshape(-1, attn_heads, pe_dim)
         kv_c_normed_flat, k_pe_flat = self._quantized_kv_latents(
             layer, kv_c_normed, k_pe
         )
@@ -2937,35 +3596,199 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # `topk_indices` here is not global positions: the DCP indexer
                 # already resolved each token's global top-k into this rank's
                 # own local cache indices, `-1` where it owns nothing.
-                partial, lse = layer.sparse_mla_dcp_op(
-                    kv_cache,
-                    ql_nope_dcp,
-                    q_pe_dcp,
-                    kv_c_normed_flat,
-                    k_pe_flat,
-                    topk_indices,
-                    attn_metadata.seq_lens,
-                    attn_metadata.block_tables,
-                    attn_metadata.query_start_loc,
-                    attn_metadata.request_distribution,
-                )
-                # The scatter undoes the head all-gather above.
-                #
-                # Only the backbone may use the all-to-all merge. The merge
-                # picks it by comparing the token count to
-                # TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS at trace time, and only
-                # the backbone is traced multiple times, once per bucket
-                # group (`_precompile_backbone`). The MTP drafter (model_tag
-                # "eagle_head") is traced once for every bucket: the
-                # comparison would pin its graph to the first size, and the
-                # large buckets fail with ShapeSpecializationError. So the
-                # drafter keeps the reduce-scatter, as with the flag off.
-                outputs = merge_lse_partials_scatter_heads(
-                    partial,
-                    lse,
-                    is_backbone=vllm_compilation_backends.model_tag == "backbone",
-                    spans_pcp=self.pcp_kv_gather,
-                )
+                is_backbone = vllm_compilation_backends.model_tag == "backbone"
+                send_op = getattr(layer, "sparse_mla_dcp_send_op", None)
+                if (
+                    q_rope_table
+                    and send_op is not None
+                    # The send layout merges over DCP alone, not the PCP
+                    # manager's TP x PCP (`merge_lse_partials_scatter_heads`).
+                    and not self.pcp_kv_gather
+                    # The send buffer is the latent partial; W_UV-before-merge
+                    # (upstream #1931) needs it projected first.
+                    and not uv_first
+                    and _cp_mla_attention.send_layout_applies(
+                        ql_nope_dcp.shape[0],
+                        ql_nope_dcp.shape[1],
+                        ql_nope_dcp.shape[2],
+                        ql_nope_dcp.dtype,
+                        is_backbone,
+                    )
+                ):
+                    fused_op = getattr(layer, "sparse_mla_dcp_fused_op", None)
+                    if (
+                        fused_op is not None
+                        and _cp_mla_attention.fused_small_a2a_applies(
+                            ql_nope_dcp.shape[0]
+                        )
+                    ):
+                        # TPU_MLA_FUSED_SMALL_A2A: the kernel also runs the
+                        # small all-to-all and the op unpacks; only the merge.
+                        fused_out = fused_op(
+                            kv_cache,
+                            ql_nope_dcp,
+                            q_pe_dcp,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            topk_indices,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                            *q_rope_table,
+                        )
+                        if envs.TPU_MLA_FUSED_SMALL_A2A_MERGE:
+                            outputs = fused_out  # merged in the kernel
+                        else:
+                            o_recv, l_recv = fused_out
+                            outputs = _cp_mla_attention.merge_fused_recv(
+                                o_recv, l_recv, ql_nope_dcp.shape[0]
+                            )
+                    else:
+                        # TPU_DCP_MLA_SEND_LAYOUT: the kernel writes the packed
+                        # real-rows exchange's send buffer; one a2a + merge.
+                        send = send_op(
+                            kv_cache,
+                            ql_nope_dcp,
+                            q_pe_dcp,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            topk_indices,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                            *q_rope_table,
+                        )
+                        outputs = _cp_mla_attention.merge_send_layout(
+                            send, attn_metadata.query_start_loc, ql_nope_dcp.shape[0]
+                        )
+                else:
+                    dcp_op = layer.sparse_mla_dcp_op
+                    if q_rope_table:
+                        # TPU_MLA_DECODE_PROLOGUE: raw q head + rope table.
+                        dcp_op = layer.sparse_mla_dcp_rope_op
+                        assert dcp_op is not None, (
+                            "TPU_MLA_DECODE_PROLOGUE rope op was never built"
+                        )
+                    partial, lse = dcp_op(
+                        kv_cache,
+                        ql_nope_dcp,
+                        q_pe_dcp,
+                        kv_c_normed_flat,
+                        k_pe_flat,
+                        topk_indices,
+                        attn_metadata.seq_lens,
+                        attn_metadata.block_tables,
+                        attn_metadata.query_start_loc,
+                        attn_metadata.request_distribution,
+                        *q_rope_table,
+                    )
+                    # The scatter undoes the head all-gather above.
+                    #
+                    # Only the backbone may use the all-to-all merge. The merge
+                    # picks it by comparing the token count to
+                    # TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS at trace time, and only
+                    # the backbone is traced multiple times, once per bucket
+                    # group (`_precompile_backbone`). The MTP drafter (model_tag
+                    # "eagle_head") is traced once for every bucket: the
+                    # comparison would pin its graph to the first size, and the
+                    # large buckets fail with ShapeSpecializationError. So the
+                    # drafter keeps the reduce-scatter, as with the flag off.
+                    is_backbone = vllm_compilation_backends.model_tag == "backbone"
+                    wire_dtype = partial.dtype
+                    narrow_uv = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
+                    uv_vdim = (
+                        layer.W_UV_dcp_qrep.shape[-1]
+                        if uv_first
+                        and getattr(layer, "W_UV_dcp_qrep", None) is not None
+                        else partial.shape[2]
+                    )
+                    uv_combine_dtype = wire_dtype if narrow_uv else torch.float32
+                    # TPU_DCP_MLA_OPROJ_ALL_REDUCE: on the buckets the merge
+                    # would reduce-scatter (not its all-to-all ones).
+                    oproj_all_reduce = (
+                        uv_first
+                        and is_backbone
+                        and getattr(layer, "W_O_dcp_qrep", None) is not None
+                        and not _cp_mla_attention.online_lse_combine_applies(
+                            partial.shape[0],
+                            is_backbone,
+                            num_heads=partial.shape[1],
+                            vdim=uv_vdim,
+                            combine_dtype=uv_combine_dtype,
+                        )
+                        and not (
+                            envs.TPU_DCP_LSE_MERGE_A2A
+                            and partial.shape[0]
+                            <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
+                        )
+                    )
+                    if (
+                        uv_first
+                        and not oproj_all_reduce
+                        and _cp_mla_attention.vspace_fused_applies(
+                            partial.shape[0],
+                            is_backbone,
+                            num_heads=partial.shape[1],
+                            vdim=uv_vdim,
+                            combine_dtype=uv_combine_dtype,
+                        )
+                    ):
+                        # Experimental TPU_DCP_MERGE_VSPACE_FUSED: the chunked
+                        # merge builds its operand in V space (no pre-merge
+                        # projection); same W_UV buffers as uv_first.
+                        outputs = (
+                            _cp_mla_attention.merge_lse_partials_scatter_heads_vspace(
+                                partial,
+                                lse,
+                                layer.W_UV_dcp_qrep,
+                                layer.W_UV_dcp_qrep_scale,
+                                wire_dtype=wire_dtype,
+                            )
+                        )
+                    else:
+                        if uv_first:
+                            # A narrowed merge rounds to the wire dtype anyway.
+                            narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
+                            partial = project_uv_heads(
+                                partial,
+                                layer.W_UV_dcp_qrep,
+                                layer.W_UV_dcp_qrep_scale,
+                                out_dtype=wire_dtype if narrow else torch.float32,
+                            )
+                        if oproj_all_reduce:
+                            # Every group head, unsummed and quantized by token
+                            # chunk: the wrapper's o_proj all-reduce sums the
+                            # ranks (TPU_DCP_MLA_OPROJ_ALL_REDUCE).
+                            chunks = weight_lse_partials(
+                                partial,
+                                lse,
+                                layer.W_O_dcp_qrep.dtype,
+                                envs.TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS
+                                or partial.shape[0],
+                            )
+                            if envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS > 0:
+                                # The latent-merge buckets' W_UV, as at the end.
+                                q, s = chunks[0]
+                                chunks[0] = (
+                                    q,
+                                    _retain_buffers(
+                                        s,
+                                        layer.W_UV,
+                                        getattr(layer, "W_UV_scale", None),
+                                    ),
+                                )
+                            return chunks
+                        else:
+                            outputs = merge_lse_partials_scatter_heads(
+                                partial,
+                                lse,
+                                is_backbone=is_backbone,
+                                spans_pcp=self.pcp_kv_gather,
+                                wire_dtype=wire_dtype,
+                                query_start_loc=attn_metadata.query_start_loc,
+                            )
             else:
                 if not hasattr(layer, "sparse_mla_op") or layer.sparse_mla_op is None:
                     layer.sparse_mla_op = self._build_sparse_mla_op(layer)
@@ -3003,22 +3826,48 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 attn_metadata.request_distribution,
             )
 
-        outputs_t = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank).transpose(
-            0, 1
+        assert not (uv_first and kwargs.get("skip_uv")), (
+            "skip_uv asks for the merged latent on a bucket that applies W_UV "
+            "before the merge (TPU_FUSED_UV_OPROJ with TPU_DCP_MLA_UV_BEFORE_MERGE)"
         )
-        w_uv = (
-            layer.W_UV.to(outputs_t.dtype)
-            if layer.W_UV.dtype != outputs_t.dtype
-            else layer.W_UV
-        )
-        out_proj = torch.bmm(outputs_t, w_uv)
-        if hasattr(layer, "W_UV_scale"):
-            out_proj = out_proj * layer.W_UV_scale
-        outputs = (
-            out_proj.transpose(0, 1)
-            .to(input_dtype)
-            .reshape(-1, layer.num_heads * layer.v_head_dim)
-        )
+        if uv_first:
+            outputs = outputs.to(input_dtype).reshape(
+                -1, layer.num_heads * layer.v_head_dim
+            )
+        elif kwargs.get("skip_uv"):
+            # TPU_FUSED_UV_OPROJ: the caller's output projection kernel runs
+            # W_UV on the merged latent itself.
+            outputs = outputs.reshape(-1, layer.num_heads * layer.kv_lora_rank)
+        else:
+            outputs_t = outputs.reshape(
+                -1, layer.num_heads, layer.kv_lora_rank
+            ).transpose(0, 1)
+            w_uv = (
+                layer.W_UV.to(outputs_t.dtype)
+                if layer.W_UV.dtype != outputs_t.dtype
+                else layer.W_UV
+            )
+            out_proj = torch.bmm(outputs_t, w_uv)
+            if hasattr(layer, "W_UV_scale"):
+                out_proj = out_proj * layer.W_UV_scale
+            outputs = (
+                out_proj.transpose(0, 1)
+                .to(input_dtype)
+                .reshape(-1, layer.num_heads * layer.v_head_dim)
+            )
+        if envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS > 0 and (
+            getattr(layer, "W_UV_dcp_qrep", None) is not None
+        ):
+            # Gated by token count, the two branches project with different
+            # W_UV buffers; each reads the other's too (see _retain_buffers).
+            outputs = _retain_buffers(
+                outputs,
+                *(
+                    (layer.W_UV, getattr(layer, "W_UV_scale", None))
+                    if uv_first
+                    else (layer.W_UV_dcp_qrep, layer.W_UV_dcp_qrep_scale)
+                ),
+            )
 
         if output is not None and outputs is not output:
             output.copy_(outputs)

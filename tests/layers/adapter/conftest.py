@@ -29,6 +29,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.model_loader import weight_utils
 from vllm.platforms import current_platform
 
+from vllm_torchtpu import utils as vllm_torchtpu_utils
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     VllmGatedDeltaNetAttention,
@@ -37,6 +38,12 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+
+
+@pytest.fixture(autouse=True)
+def _empty_shared_jax_ops(monkeypatch):
+    """Keep an op built from one test's mocks out of every other test."""
+    monkeypatch.setattr(vllm_torchtpu_utils, "_shared_jax_ops", {})
 
 
 @pytest.fixture

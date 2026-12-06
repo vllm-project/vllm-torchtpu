@@ -1197,7 +1197,8 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock())
+    runner = SimpleNamespace(_stage_timing=MagicMock(), _held_kv_loads=None)
+    runner._submit_held_kv_loads = TPUModelRunner._submit_held_kv_loads.__get__(runner)
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -1637,11 +1638,16 @@ class TestTPURunner:
     def teardown_method(self):
         self._find_non_ssm_backend_patcher.stop()
 
-    def test_maybe_setup_kv_connector_fences_preemptions_before_bind(self):
+    @pytest.mark.parametrize("submit_after_dispatch", [False, True])
+    def test_maybe_setup_kv_connector_fences_preemptions_before_bind(
+        self, submit_after_dispatch
+    ):
         """Upstream parity: handle_preemptions must run before
         bind_connector_metadata / start_load_kv so connectors with async
         saves (OffloadingConnector jobs_to_flush) can fence in-flight
-        stores before the forward overwrites their source blocks."""
+        stores before the forward overwrites their source blocks. With
+        TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH the load call is the
+        holding form."""
         self.runner.maybe_setup_kv_connector = (
             TPUModelRunner.maybe_setup_kv_connector.__get__(self.runner)
         )
@@ -1658,17 +1664,28 @@ class TestTPURunner:
                 "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
                 return_value=connector,
             ),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner.dist_utils."
+                "get_stage3_submit_after_dispatch",
+                return_value=submit_after_dispatch,
+            ),
         ):
             self.runner.maybe_setup_kv_connector(scheduler_output)
 
         connector.handle_preemptions.assert_called_once_with(meta)
         connector.bind_connector_metadata.assert_called_once_with(meta)
-        connector.start_load_kv.assert_called_once_with(None)
+        if submit_after_dispatch:
+            load = "start_load_kv_holding_loads"
+            connector.start_load_kv_holding_loads.assert_called_once_with()
+            connector.start_load_kv.assert_not_called()
+        else:
+            load = "start_load_kv"
+            connector.start_load_kv.assert_called_once_with(None)
         names = [c[0] for c in connector.mock_calls]
         assert (
             names.index("handle_preemptions")
             < names.index("bind_connector_metadata")
-            < names.index("start_load_kv")
+            < names.index(load)
         )
 
     def test_mrope_positions_buffer_is_int32(self):
@@ -3748,6 +3765,8 @@ def test_relayout_tables_reaches_the_draft_model(monkeypatch):
     from vllm_torchtpu import envs
 
     monkeypatch.setattr(envs, "TPU_ROPE_CACHE_TRUNCATE", True)
+    # Explicit, so it applies whatever the model (see the test below).
+    monkeypatch.setenv("TPU_ROPE_CACHE_ROW_MAJOR", "1")
     monkeypatch.setattr(envs, "TPU_ROPE_CACHE_ROW_MAJOR", True)
     monkeypatch.setattr(envs, "TPU_MOE_HASH_TABLE_ROW_MAJOR", True)
     seen = []
@@ -3815,6 +3834,34 @@ def test_patch_rope_in_graph_skips_none_and_counts_shared_tier1_once(
     seen.clear()
     TPUModelRunner._patch_rope_in_graph(runner, None)
     assert seen == []
+
+
+def test_rope_cache_row_major_default_steps_aside_for_multimodal(monkeypatch):
+    """The default relayout skips a multimodal model (its vision graphs can
+    take an activation shaped like the rope cache, which the shape-keyed entry
+    pin would then mismatch); an explicit setting still applies."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.runner.tpu_runner import _rope_cache_row_major
+
+    def config(multimodal, language_model_only=False):
+        mm = SimpleNamespace(language_model_only=language_model_only)
+        model_config = SimpleNamespace(
+            is_multimodal_model=multimodal,
+            multimodal_config=mm if multimodal else None,
+        )
+        return SimpleNamespace(model_config=model_config)
+
+    monkeypatch.delenv("TPU_ROPE_CACHE_ROW_MAJOR", raising=False)
+    monkeypatch.setattr(envs, "TPU_ROPE_CACHE_ROW_MAJOR", True)
+    assert _rope_cache_row_major(config(multimodal=False))
+    assert not _rope_cache_row_major(config(multimodal=True))
+    assert _rope_cache_row_major(config(multimodal=True, language_model_only=True))
+
+    monkeypatch.setenv("TPU_ROPE_CACHE_ROW_MAJOR", "1")
+    assert _rope_cache_row_major(config(multimodal=True))
+
+    monkeypatch.setattr(envs, "TPU_ROPE_CACHE_ROW_MAJOR", False)
+    assert not _rope_cache_row_major(config(multimodal=False))
 
 
 def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
@@ -4362,6 +4409,12 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
+        _sampler_fused_chain=False,
+        # Eager draws (this test checks their dtype), not TPU_SAMPLER_GRAPH_RNG.
+        _sampler_graph_rng=False,
+        _sampler_kwargs=lambda: {},
+        _verify_trim_rows=lambda padded_len, draft_lengths: 0,
+        _sampler_verify_trim_rows=(),
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
     )
@@ -4375,6 +4428,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
         draft_token_ids=torch.zeros((2,), dtype=torch.int32),
         draft_lengths=torch.ones((2,), dtype=torch.int32),
+        draft_lengths_cpu=np.ones((2,), dtype=np.int32),
         segment_ids=torch.tensor([0, 1], dtype=torch.int32),
         group_indices=torch.tensor([[0], [1]], dtype=torch.int32),
     )
@@ -4392,6 +4446,33 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_u_dtypes == [torch.float32]
     assert seen_recover_dtypes == [torch.float32]
     seen_u_dtypes.clear()
+
+    # 2b. _sample_spec_verify_chunk under TPU_SAMPLER_FUSED_CHAIN
+    seen_fused_dtypes: list[tuple[torch.dtype, ...]] = []
+
+    def fake_spec_sample_verify_fused(*args, **kwargs):
+        bonus_u, accept_u, recover_u = args[10:13]
+        seen_fused_dtypes.append((bonus_u.dtype, accept_u.dtype, recover_u.dtype))
+        return torch.zeros((2, 2), dtype=torch.int32)
+
+    spec_runner._sampler_fused_chain = True
+    spec_runner._build_padded_sampling_params = (
+        lambda start, end, logits, **kw: sampling_params
+    )
+    spec_runner.spec_sample_verify_fused = fake_spec_sample_verify_fused
+    TPUModelRunner._sample_spec_verify_chunk(
+        spec_runner,
+        bf16_logits,
+        md,
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(),
+        sampling_generator=None,
+    )
+    assert seen_fused_dtypes == [(torch.float32,) * 3]
+    assert seen_u_dtypes == []
 
     # 3 & 4. sample_tokens (both non-speculative and speculative non-verify chunk)
     for spec_method in (None, "ngram"):

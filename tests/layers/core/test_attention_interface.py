@@ -32,6 +32,7 @@ TPU generation and on CPU.
 """
 
 import contextlib
+import os
 from unittest import mock
 
 import jax
@@ -40,6 +41,7 @@ import numpy as np
 import pytest
 from absl.testing import parameterized
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     KVCacheLayout,
     KVCacheType,
@@ -402,7 +404,7 @@ class SparseMlaSupportsSplitQTest(parameterized.TestCase):
         )
 
 
-def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
+def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
     """Runs the non-DCP or DCP entry point on minimal inputs; returns (out, lse)."""
     tokens = ql_nope.shape[0]
     common = (
@@ -428,7 +430,6 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
             mesh,
             NOPE_SPEC,
             ROPE_SPEC,
-            **kwargs,
         )
         return out, None
     dcp_size = 2
@@ -454,7 +455,6 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
         dcp_axis_name="dcp",
         dcp_size=dcp_size,
         interleave_size=1,
-        **kwargs,
     )
     return out, lse
 
@@ -534,92 +534,107 @@ def test_split_q_plumbing(dcp: bool, split_q: bool, num_heads: int, expect_split
         mock_warn.assert_not_called()
 
 
-def _call_sparse_mla_pcp_prefill(sparsecore_gather_ring: bool):
-    """Runs the split-prefill entry point on minimal inputs (2 DCP ranks)."""
-    dcp_size, tokens, heads = 2, 4, 2
-    devices = jax.local_devices()
-    if len(devices) < dcp_size:
-        pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
-    mesh = jax.sharding.Mesh(np.array(devices[:dcp_size]), ("dcp",))
-    ws_pages = 2
+class MergePiecesMinTokensTest(parameterized.TestCase):
+    """The V-space merge's chunks in the 1024-token bucket come from their own
+    kernel buffers: a chunk sliced out of one buffer is a T(16,128) copy its
+    matmul reads ~2x slower (48 us copy + 2x47 us per layer vs 2x25)."""
 
-    def per_rank(shape, dtype=jnp.int32):
-        return jnp.zeros((dcp_size * shape[0], *shape[1:]), dtype)
+    def _env(self, **values):
+        env = {k: v for k, v in os.environ.items() if k not in values}
+        env.update({k: v for k, v in values.items() if v is not None})
+        return mock.patch.dict(os.environ, env, clear=True)
 
-    return attention_interface.sparse_mla_attention_pcp_prefill(
-        per_rank(NOPE_SPEC.shape, NOPE_SPEC.jax_dtype),
-        per_rank(ROPE_SPEC.shape, ROPE_SPEC.jax_dtype),
-        per_rank((tokens, heads, LKV_DIM), jnp.bfloat16),
-        per_rank((tokens, heads, ROPE_DIM), jnp.bfloat16),
-        per_rank((tokens, 1)),
-        jnp.zeros((1, NOPE_SPEC.num_pages), jnp.int32),
-        jnp.zeros((ws_pages,), jnp.int32),
-        jnp.zeros((ws_pages,), jnp.int32),
-        per_rank((2,)),
-        per_rank((2,)),
-        per_rank((3,)),
-        jnp.ones((1,), jnp.int32),
-        jnp.ones((1,), jnp.int32),
-        mesh,
-        NOPE_SPEC,
-        ROPE_SPEC,
-        dcp_axis_name="dcp",
-        dcp_size=dcp_size,
-        interleave_size=1,
-        chunk_pages=1,
-        sparsecore_gather_ring=sparsecore_gather_ring,
+    SERVED = dict(
+        TPU_DCP_MLA_MERGE_PIECES_VSPACE="1",
+        TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS="2048",
+        TPU_DCP_MLA_UV_BEFORE_MERGE="1",
+        TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS="1024",
+        TPU_DCP_MERGE_RS_BF16="0",
+        TPU_DCP_LSE_MERGE_A2A="1",
+        TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS="32",
     )
 
-
-@pytest.mark.parametrize(
-    "entry_point",
-    [
-        pytest.param("non_dcp", id="non_dcp"),
-        pytest.param("dcp", marks=pytest.mark.tpu_test, id="dcp"),
-        pytest.param("pcp_prefill", marks=pytest.mark.tpu_test, id="pcp_prefill"),
-    ],
-)
-@pytest.mark.parametrize("ring", [True, False])
-def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
-    """Every sparse MLA entry point hands the kernel the DMA-ring depth: the
-    kernel default when `sparsecore_gather_ring` is on, and 0 when it is off."""
-    tokens, heads = 4, 2
-    ql_nope = jnp.ones((tokens, heads, LKV_DIM), jnp.bfloat16)
-    q_pe = jnp.ones((tokens, heads, ROPE_DIM), jnp.bfloat16)
-    ring_slots: list[int] = []
-
-    def fake_kernel(q, kv_nope, kv_rope, *args, **kwargs):
-        del kv_nope, kv_rope, args
-        ring_slots.append(kwargs["sparsecore_gather_ring_slots"])
-        if entry_point == "dcp":
-            return q, jnp.zeros((q.shape[0], heads), jnp.float32)
-        return q
-
-    kernel_target = (
-        (attention_interface, "sparse_mla_ragged_paged_attention")
-        if entry_point == "non_dcp"
-        else (attention_interface.sparse_mla_kernel, "sparse_ragged_paged_attention")
-    )
-    with (
-        mock.patch.object(*kernel_target, side_effect=fake_kernel),
-        mock.patch.object(
-            attention_interface,
-            "update_sparse_mla_kv_cache",
-            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
-        ),
-        mock.patch.object(
-            attention_interface,
-            "update_sparse_mla_kv_cache_dcp",
-            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
-        ),
-    ):
-        if entry_point == "pcp_prefill":
-            _call_sparse_mla_pcp_prefill(ring)
-        else:
-            _call_sparse_mla(
-                entry_point == "dcp", ql_nope, q_pe, sparsecore_gather_ring=ring
+    def _edge(self, num_tokens=1024, **values):
+        with self._env(**{**self.SERVED, **values}):
+            return envs.bucket_gate_edge(
+                attention_interface.merge_pieces_min_tokens(num_tokens)
             )
 
-    expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
-    assert ring_slots
-    assert set(ring_slots) == {expected}
+    def test_vspace_lowers_to_the_uv_gate(self):
+        edge = self._edge(TPU_DCP_MERGE_VSPACE_FUSED="1")
+        self.assertGreater(1024, edge)  # the 1024-token bucket now takes pieces
+        self.assertLessEqual(512, edge)  # the 512-token bucket (unchunked) does not
+
+    @parameterized.parameters(
+        dict(TPU_DCP_MERGE_VSPACE_FUSED="0"),
+        dict(TPU_DCP_MERGE_VSPACE_FUSED="1", TPU_DCP_MLA_UV_BEFORE_MERGE="0"),
+        # Buckets `vspace_fused_applies` rejects keep the latent merge's gate.
+        dict(TPU_DCP_MERGE_VSPACE_FUSED="1", TPU_DCP_MERGE_RS_BF16="2"),
+        dict(TPU_DCP_MERGE_VSPACE_FUSED="1", TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS="1024"),
+    )
+    def test_latent_merge_keeps_its_gate(self, **values):
+        edge = self._edge(**values)
+        self.assertLessEqual(1024, edge)
+        self.assertGreater(2048, edge)
+
+    def test_a2a_gate_is_per_bucket(self):
+        edge = self._edge(
+            num_tokens=2048,
+            TPU_DCP_MERGE_VSPACE_FUSED="1",
+            TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS="1024",
+        )
+        self.assertGreater(1024, edge)
+
+    def test_never_raises_the_pieces_gate(self):
+        edge = self._edge(
+            TPU_DCP_MERGE_VSPACE_FUSED="1",
+            TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS="512",
+            TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS="2048",
+        )
+        self.assertEqual(edge, envs.bucket_gate_edge(512))
+
+    def test_uv_gate_zero_is_every_bucket(self):
+        edge = self._edge(
+            TPU_DCP_MERGE_VSPACE_FUSED="1", TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS="0"
+        )
+        self.assertEqual(edge, 0)
+
+    @parameterized.parameters("0", None)
+    def test_gate_off_keeps_the_latent_gate(self, gate):
+        """TPU_DCP_MLA_MERGE_PIECES_VSPACE off (or unset, the default): the
+        V-space merge's buckets keep TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS."""
+        edge = self._edge(
+            TPU_DCP_MLA_MERGE_PIECES_VSPACE=gate, TPU_DCP_MERGE_VSPACE_FUSED="1"
+        )
+        self.assertEqual(edge, envs.bucket_gate_edge(2048))
+
+
+class DcpMlaTopkCapTest(parameterized.TestCase):
+    """The capped sparse-MLA defaults #1510 shipped for GLM-5.2 AgentX: a
+    512 cap (from DCP16 there; from DCP8 since the trial-4 E2E served DCP8
+    with it) and a 256-token gather chunk (512 since trial 6). The port first
+    kept main's 0 (off), which left the DCP16 path slower than #1510."""
+
+    def _env(self, **values):
+        """Patch the real environment: `envs` reads it lazily, so setting the
+        module attribute would outlive the test."""
+        env = {k: v for k, v in os.environ.items() if k not in values}
+        env.update({k: v for k, v in values.items() if v is not None})
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    @parameterized.parameters((1, 0), (2, 0), (4, 0), (8, 512), (16, 512), (32, 512))
+    def test_default_is_512_from_dcp8(self, dcp_size, cap):
+        with self._env(TPU_DCP_MLA_TOPK_CAP=None):
+            self.assertEqual(attention_interface.dcp_mla_topk_cap(dcp_size), cap)
+
+    @parameterized.parameters(2, 16)
+    def test_explicit_value_applies_at_any_dcp_size(self, dcp_size):
+        with self._env(TPU_DCP_MLA_TOPK_CAP="512"):
+            self.assertEqual(attention_interface.dcp_mla_topk_cap(dcp_size), 512)
+        with self._env(TPU_DCP_MLA_TOPK_CAP="0"):
+            self.assertEqual(attention_interface.dcp_mla_topk_cap(dcp_size), 0)
+
+    def test_default_chunk_is_512(self):
+        # 256 under #1510; 512 since the trial-6 E2E (bit-identical outputs).
+        with self._env(TPU_DCP_MLA_TOPK_CAP_CHUNK=None):
+            self.assertEqual(envs.TPU_DCP_MLA_TOPK_CAP_CHUNK, 512)

@@ -66,7 +66,9 @@ def sample_from_logits(
     is_greedy = temperatures <= SAMPLING_EPS
     scaled_logits = apply_temperature(logits, temperatures)
     if apply_topk_topp:
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+        masked_logits = apply_top_k_top_p(
+            scaled_logits, top_k, top_p, topk_candidates=topk_candidates
+        )
     else:
         masked_logits = scaled_logits
     u_clamped = torch.clamp(

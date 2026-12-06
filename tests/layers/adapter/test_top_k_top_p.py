@@ -187,3 +187,147 @@ def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     g = sampling.gumbel_noise_from_uniform(u)
     assert torch.isfinite(g).all()
     assert float(g[0]) < float(g[1]) < float(g[2])
+
+
+# --- TPU_SAMPLER_VOCAB_PARALLEL: radix bisection + static mask skips ---
+
+
+@pytest.mark.parametrize("radix_bits", [2, 3, 4, 8])
+def test_int32_search_radix_matches_bitwise(radix_bits):
+    thresholds = torch.tensor(
+        [[-2147483648, -37, -1, 5], [0, 128, 2147483647, -(1 << 30)]],
+        dtype=torch.int32,
+    )
+    result = sampling._int32_bsearch(
+        thresholds.shape, lambda x: x > thresholds, thresholds.device, radix_bits
+    )
+    torch.testing.assert_close(result, thresholds)
+
+
+@pytest.mark.parametrize("radix_bits", [2, 4])
+def test_float32_search_radix_boundaries(radix_bits):
+    maximum = torch.finfo(torch.float32).max
+    thresholds = torch.tensor([-maximum, -10.5, -1.0, 0.0, 3.25, maximum])
+    result = sampling._float32_bsearch(
+        thresholds.shape, lambda x: x > thresholds, thresholds.device, radix_bits
+    )
+    torch.testing.assert_close(
+        result, thresholds, rtol=0, atol=torch.finfo(torch.float32).tiny
+    )
+
+
+def _random_rows(rows=6, vocab=4099, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    logits = torch.randn(rows, vocab, generator=g) * 3.0
+    logits[1, :50] = logits[1, 50]  # ties across the cutoff
+    top_k = torch.tensor([[0], [7], [-1], [100], [1], [vocab - 1]])[:rows]
+    top_p = torch.tensor([[1.0], [0.95], [0.5], [0.9], [1.0], [0.3]])[:rows]
+    return logits, top_k, top_p
+
+
+@pytest.mark.parametrize("radix_bits", [2, 3, 4])
+def test_apply_top_k_top_p_radix_is_bit_identical(radix_bits):
+    logits, top_k, top_p = _random_rows()
+    expected = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    result = sampling.apply_top_k_top_p(logits, top_k, top_p, radix_bits=radix_bits)
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("radix_bits", [1, 2])
+def test_apply_top_k_top_p_skips_are_identity(radix_bits):
+    logits, _, _ = _random_rows()
+    rows = logits.shape[0]
+    no_k = torch.zeros((rows, 1), dtype=torch.int64)
+    no_p = torch.ones((rows, 1))
+    some_k = torch.tensor([[0], [7], [0], [100], [1], [0]])
+    some_p = torch.tensor([[1.0], [0.95], [1.0], [0.9], [1.0], [0.3]])
+    for k, p, need_k, need_p in [
+        (no_k, some_p, False, True),
+        (some_k, no_p, True, False),
+        (no_k, no_p, False, False),
+    ]:
+        expected = sampling.apply_top_k_top_p(logits, k, p)
+        result = sampling.apply_top_k_top_p(logits, k, p, need_k, need_p, radix_bits)
+        assert torch.equal(result, expected)
+
+
+def _fast_top_p_cases(rows, vocab, seed):
+    """Random and adversarial [rows, vocab] logits for the fast top-p gate."""
+    g = torch.Generator().manual_seed(seed)
+    yield "randn2", torch.randn(rows, vocab, generator=g) * 2.0
+    yield "randn6", torch.randn(rows, vocab, generator=g) * 6.0
+    hot = torch.randn(rows, vocab, generator=g) * 2.0
+    idx = torch.randint(0, vocab, (rows, 8), generator=g)
+    yield "spiky", hot.scatter_add(1, idx, torch.rand(rows, 8, generator=g) * 12.0)
+    x = torch.full((rows, vocab), -5.0)
+    x[:, :10] = 5.0
+    yield "ties10", x
+    x = torch.full((rows, vocab), -5.0)
+    x[:, :2000] = 3.0
+    yield "wide_ties", x
+    yield "flat", torch.zeros(rows, vocab)
+    yield "rounded", torch.round(torch.randn(rows, vocab, generator=g) * 4.0)
+    # Top-n mass landing on p: n leaders at logit a over a flat tail.
+    n = torch.arange(1, rows + 1).view(-1, 1)
+    a = torch.log(0.95 / 0.05 * (vocab - n) / n)
+    x = torch.zeros(rows, vocab)
+    x[:, : rows + 1] = torch.where(torch.arange(rows + 1) < n, a, 0.0)
+    yield "mass_on_p", x
+
+
+_FAST_P = [0.95, 0.9, 0.5, 0.99, 0.1, 1.0, 0.95, 0.7, 1e-6, 0.999999] * 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_fast_top_p_is_bit_identical(dtype):
+    """fast_top_p skips only bisection steps proven idle: same masked logits."""
+    rows, vocab = 20, 4096
+    top_p = torch.tensor(_FAST_P).view(-1, 1)
+    for name, x in _fast_top_p_cases(rows, vocab, seed=5):
+        logits = x.to(dtype)
+        want = sampling.topp_mask(logits, top_p)
+        got = sampling.topp_mask(logits, top_p, fast_top_p=True)
+        assert torch.equal(got, want), (str(dtype), name)
+        k = torch.zeros((rows, 1), dtype=torch.int32)
+        want = sampling.apply_top_k_top_p(logits, k, top_p, False, True)
+        got = sampling.apply_top_k_top_p(logits, k, top_p, False, True, 1, True)
+        assert torch.equal(got, want), (str(dtype), name)
+
+
+def test_skip_bits_matches_full_search_when_idle():
+    # A threshold whose skipped bits are zero is found in fewer rounds.
+    thresholds = torch.tensor([0, 1 << 16, 7 << 20, (1 << 30) - (1 << 16)])
+    full = sampling._int32_bsearch(
+        thresholds.shape, lambda x: x > thresholds, thresholds.device
+    )
+    fast = sampling._int32_bsearch(
+        thresholds.shape,
+        lambda x: x > thresholds,
+        thresholds.device,
+        skip_bits=(1 << 30) | 0xFFFF,
+    )
+    torch.testing.assert_close(fast, full)
+
+
+@pytest.mark.tpu_test
+def test_fast_top_p_matches_bisection(device, monkeypatch):
+    """On TPU, compiled like the sampler graphs: f32 rows like the verify
+    program and bf16 rows like the bonus program."""
+    if device.type != "tpu":
+        pytest.skip("compiled TPU check")
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 64)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def mask(logits, top_k, top_p, fast):
+        return sampling.apply_top_k_top_p(logits, top_k, top_p, False, True, 1, fast)
+
+    rows, vocab = 20, 154880
+    top_k = torch.zeros((rows, 1), dtype=torch.int32, device=device)
+    top_p = torch.tensor(_FAST_P, device=device).view(-1, 1)
+    for dtype in (torch.float32, torch.bfloat16):
+        for name, x in _fast_top_p_cases(rows, vocab, seed=3):
+            logits = x.to(dtype).to(device)
+            want = mask(logits, top_k, top_p, False).cpu()
+            got = mask(logits, top_k, top_p, True).cpu()
+            assert torch.equal(got, want), (str(dtype), name)
