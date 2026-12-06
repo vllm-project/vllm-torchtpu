@@ -396,7 +396,7 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
 
         max_gen_len = selected_token_ids.shape[-1]
         gen_lens: list[int] | None = None
-        if self.copy_state.l6_lists:
+        if getattr(self.copy_state, "l6_lists", False):
             # q38 L6-H2 TOKEN-LISTS-ONCE: filter the shared Python rows, no
             # tensor masks.
             valid_sampled_token_ids = l6_valid_rows(
