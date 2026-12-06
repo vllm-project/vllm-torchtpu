@@ -535,8 +535,12 @@ def test_rank_order_from_the_stored_module_and_checked(tmp_path, monkeypatch):
     assert _program().rank_order == tuple(range(8))
     tpu7x = [0, 1, 6, 7, 2, 3, 4, 5]
     serve = FakeServe()
-    serve.cfg = dict(serve.cfg, rank_order=tpu7x)
+    serve.cfg = dict(serve.cfg, mesh_order=tpu7x)
     assert _program(serve).rank_order == tuple(tpu7x)
+    # StepServe.rank_order() (8b33b0570) where the build has it.
+    other = FakeServe()
+    other.rank_order = lambda: [1, 0, 2, 3, 4, 5, 6, 7]
+    assert _program(other).rank_order == (1, 0, 2, 3, 4, 5, 6, 7)
 
     def order(i):
         i["rank_order"] = tpu7x
@@ -591,3 +595,95 @@ def test_check_win_reads_each_layers_packed_columns(monkeypatch):
     attn = {3: None, 7: None}
     assert p.check_win(got, attn, tensors, {"t3": 4}) == 2
     assert calls == [((3, 2560, 16), 3, 2560, 3), ((3, 2560, 16), 3, 2560, 7)]
+
+
+def test_fills_follow_the_fill_spec_and_a_new_lane_operand_is_host_filled():
+    """Compare's fill spec names each per-step operand's rule: gdn_fill is
+    the engine's device fill; the QSA host builder's tables and a SparseCore
+    lane operand with a rule of its own (qsai_tklen) are host-filled, their
+    rules kept; the bind refuses them until a host builder exists."""
+    serve = FakeServe()
+    serve.inputs.append(("qsai_tklen", [256], "int32"))
+    serve.shapes["qsai_tklen"] = ([256], "int32")
+    serve.form.insert(3, ("qsai_tklen", "step", ["qsai_tklen"]))
+    base = serve.fill_spec(0)
+    base["tables"] = {
+        "gdn_page": {"rule": "gdn_fill"},
+        "qsa_req": {"rule": "qsa host builder"},
+    }
+    base["operands"] = {"qsai_tklen": {"rule": "index lengths from ctx"}}
+    serve.fill_spec = lambda rank: base
+    p = _program(serve)
+    fills = {o.name: o.fill for o in p.spec.operands if o.role in ("table", "step")}
+    assert fills["gdn_page"] == wi.FILL_DEVICE and fills["gdn_nreq"] == wi.FILL_DEVICE
+    assert fills["qsa_req"] == wi.FILL_HOST and fills["qsai_tklen"] == wi.FILL_HOST
+    assert p.fill_rules["qsai_tklen"] == "index lengths from ctx"
+    assert p.fill_rules["gdn_nreq"] is None
+    with pytest.raises(wo.W0BindError, match="host-filled"):
+        wo.check_fills(p)
+
+
+def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch):
+    """A laid snapshot whose serve_config takes mesh_order gets the engine's
+    order; one before the rank-order rule is refused for a non-identity
+    engine order. (A stand-in bottomup package, not Compare's.)"""
+    import sys
+
+    def lay(root, takes_order):
+        pkg = root / "bottomup"
+        (pkg / "compose").mkdir(parents=True)
+        (pkg / "core").mkdir()
+        for d in (pkg, pkg / "compose", pkg / "core"):
+            (d / "__init__.py").write_text("")
+        (pkg / "core" / "emit.py").write_text(
+            "def table_len(n):\n    return max(int(n), 2)\n"
+        )
+        arg = ", mesh_order=None" if takes_order else ""
+        set_ = "    c['mesh_order'] = mesh_order\n" if takes_order else ""
+        (pkg / "compose" / "step_serve.py").write_text(
+            "STATIC_PACK = 'serve:static'\n"
+            "SEEN = {}\n"
+            "def serve_config(base, *, requests, start_layer=1,\n"
+            f"                 pool_pages=None{arg}):\n"
+            "    c = dict(base)\n"
+            f"{set_}"
+            "    return c\n"
+            "def export_key(i):\n    return 'k'\n"
+            "class StepServe:\n"
+            "    def __init__(self, cfg, ranks=8):\n"
+            "        SEEN['cfg'] = cfg\n"
+            "        raise RuntimeError('stand-in stops here')\n"
+        )
+        plan = root / "plan.json"
+        plan.write_text(json.dumps({"steps": [{"name": "s", "config": {"rows": 256}}]}))
+        f = root / "w0.json"
+        f.write_text(
+            json.dumps({"root": str(root), "rev": "x", "plan": str(plan), "step": "s"})
+        )
+        return str(f)
+
+    order = (0, 1, 6, 7, 2, 3, 4, 5)
+    for takes in (True, False):
+        root = tmp_path / ("new" if takes else "old")
+        f = lay(root, takes)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        for name in [
+            m for m in sys.modules if m == "bottomup" or m.startswith("bottomup.")
+        ]:
+            monkeypatch.delitem(sys.modules, name)
+        if takes:
+            with pytest.raises(RuntimeError, match="stand-in stops here"):
+                wp.StepServeProgram.load(
+                    f, _binding(), mesh=None, axis="ep", mesh_order=order
+                )
+            seen = sys.modules["bottomup.compose.step_serve"].SEEN["cfg"]
+            assert seen["mesh_order"] == list(order)
+        else:
+            with pytest.raises(wp.W0ProgramError, match="no mesh_order"):
+                wp.StepServeProgram.load(
+                    f, _binding(), mesh=None, axis="ep", mesh_order=order
+                )
+        for name in [
+            m for m in sys.modules if m == "bottomup" or m.startswith("bottomup.")
+        ]:
+            monkeypatch.delitem(sys.modules, name)

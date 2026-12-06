@@ -192,6 +192,17 @@ def check_mesh_order(engine_order, program_order) -> None:
         )
 
 
+def check_placement(order, rank: int, mesh_index) -> None:
+    """This TP rank's tensors (its experts, pages, packed weights and static
+    tables, all made for rank ``rank``) land at its own EP mesh index, which
+    the program reads as rank ``order[mesh_index]``; the two must agree."""
+    if mesh_index is None or tuple(order)[int(mesh_index)] != rank:
+        raise RuntimeError(
+            f"{ENV}: TP rank {rank} sits at EP mesh index {mesh_index}, which the "
+            f"mesh order {tuple(order)} gives to another rank"
+        )
+
+
 def mode_and_schedule() -> tuple[str, Schedule]:
     return w0_check.parse_options(envs.VLLM_TPU_W0)
 
@@ -857,9 +868,10 @@ class W0:
             raise RuntimeError(
                 f"{ENV}: EP mesh {None if mesh is None else dict(mesh.shape)}"
             )
-        from vllm_torchtpu.distributed.ep_mesh import ep_rank_order
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index, ep_rank_order
 
         self.mesh_order = tuple(int(r) for r in ep_rank_order())
+        check_placement(self.mesh_order, int(tp.rank_in_group), ep_mesh_index())
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
         backbone = runner.model.model
@@ -915,6 +927,7 @@ class W0:
             mesh=mesh,
             axis=self.axis,
             program_file=envs.VLLM_TPU_W0_PROGRAM,
+            mesh_order=self.mesh_order,
         )
         pspec = program.spec
         check_mesh_order(self.mesh_order, program.rank_order)

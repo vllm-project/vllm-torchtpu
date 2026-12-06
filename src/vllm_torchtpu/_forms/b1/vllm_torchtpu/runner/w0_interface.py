@@ -655,6 +655,7 @@ def load_program(
     mesh: Any = None,
     axis: str = "",
     program_file: str = "",
+    mesh_order: tuple[int, ...] | None = None,
 ) -> Program:
     """The program to bind: Compare's serving build (``StepServe``) from the
     laid snapshot that ``program_file`` names (runner/w0_program.py; its
@@ -663,7 +664,9 @@ def load_program(
     if program_file:
         from vllm_torchtpu.runner.w0_program import StepServeProgram
 
-        return StepServeProgram.load(program_file, binding, mesh=mesh, axis=axis)
+        return StepServeProgram.load(
+            program_file, binding, mesh=mesh, axis=axis, mesh_order=mesh_order
+        )
     return TestDoubleProgram(
         binding, page_rows=page_rows, ssm_rows=ssm_rows, conv_rows=conv_rows
     )

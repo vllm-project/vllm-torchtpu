@@ -323,6 +323,16 @@ def test_mesh_order_must_be_the_programs():
         w0_step.check_mesh_order(tuple(range(8)), tpu7x)
 
 
+def test_placement_rank_at_its_mesh_index():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)
+    w0_step.check_placement(tpu7x, 2, 4)
+    w0_step.check_placement(tpu7x, 6, 2)
+    with pytest.raises(RuntimeError, match="mesh index 2"):
+        w0_step.check_placement(tpu7x, 2, 2)
+    with pytest.raises(RuntimeError, match="mesh index None"):
+        w0_step.check_placement(tpu7x, 2, None)
+
+
 def test_region_bounds_by_name():
     regions = (("state", 0, 384), ("conv", 384, 400), ("log", 400, 414))
     assert w0_check.region_bounds(regions) == (

@@ -57,6 +57,9 @@ import torch
 from vllm_torchtpu.runner import w0_interface as wi
 
 GDN_STEP_TABLES = ("gdn_ntiles", "gdn_req0", "gdn_nreq", "gdn_unf", "gdn_page")
+# Fill rules of Compare's fill spec the engine's device fill implements
+# (runner/w0_tables.py); every other per-step operand is host-filled.
+DEVICE_RULES = ("gdn_fill",)
 ROW_OUTPUTS = {
     "out.streams": "out_streams",
     "out.mixed": "out_mixed",
@@ -181,15 +184,38 @@ class StepServeProgram:
     rank_order: tuple[int, ...] | None = None
 
     @classmethod
-    def load(cls, path: str, binding: wi.Binding, *, mesh: Any, axis: str):
+    def load(
+        cls,
+        path: str,
+        binding: wi.Binding,
+        *,
+        mesh: Any,
+        axis: str,
+        mesh_order: tuple[int, ...] | None = None,
+    ):
+        """The program file's plan step built as ``serve_config`` lays it at the
+        engine's request slots, pool pages and EP mesh order (the rank at each
+        mesh index, an input of the build from v2-cmp-w0serve 8b33b0570)."""
         conf = ProgramFile.read(path)
         ss = import_snapshot(conf.root, conf.rev)
         emit = importlib.import_module("bottomup.core.emit")
+        words = {}
+        if mesh_order is not None:
+            import inspect
+
+            if "mesh_order" not in inspect.signature(ss.serve_config).parameters:
+                raise W0ProgramError(
+                    f"{conf.root}: serve_config takes no mesh_order (a build before "
+                    "Ruling 130's rank order), the engine's mesh is "
+                    f"{tuple(mesh_order)}"
+                )
+            words["mesh_order"] = list(mesh_order)
         cfg = ss.serve_config(
             plan_config(conf.plan, conf.step),
             requests=binding.requests,
             start_layer=1,
             pool_pages=binding.pool_pages,
+            **words,
         )
         serve = ss.StepServe(cfg, ranks=binding.tp)
         return cls(
@@ -231,7 +257,8 @@ class StepServeProgram:
         self._call, form, want = serve.jax_fn(mesh, axis)
         self.form = [(arg, role, list(names)) for arg, role, names in form]
         self._pack0, self.layout = serve.pack_static(self.ranks[0])
-        fill = serve.fill_spec(self.ranks[0])
+        fill = self.fill = serve.fill_spec(self.ranks[0])
+        self.fill_rules: dict[str, Any] = {}
         self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
         self.bitcasts: dict[str, str] = {}
         self.reshapes: dict[str, tuple[int, ...]] = {}
@@ -263,9 +290,11 @@ class StepServeProgram:
         # The rank at each mesh index the build laid its rank statics for
         # (Ruling 130 L608): the stored module's, else the config's, else the
         # identity a build before that rule assumes.
-        self.rank_order = tuple(
-            int(r) for r in (serve.cfg.get("rank_order") or range(len(self.ranks)))
-        )
+        if hasattr(serve, "rank_order"):
+            order = serve.rank_order()
+        else:
+            order = serve.cfg.get("mesh_order") or range(len(self.ranks))
+        self.rank_order = tuple(int(r) for r in order)
         if conf.module:
             key = self.check_export(conf.module, export_key, operands)
         self.spec = wi.ProgramSpec(
@@ -377,12 +406,15 @@ class StepServeProgram:
         if role == "table" and arg == self.static_pack:
             return wi.OperandSlot(arg, "static", (int(self._pack0.size),), torch.int32)
         if role == "table":
-            fill = wi.FILL_DEVICE if arg in GDN_STEP_TABLES else wi.FILL_HOST
             return wi.OperandSlot(
-                arg, "table", (self.step_table_len(arg),), torch.int32, fill
+                arg,
+                "table",
+                (self.step_table_len(arg),),
+                torch.int32,
+                self.fill_of(arg),
             )
         if role == "step":
-            return wi.OperandSlot(arg, "step", *self._declared(arg), wi.FILL_HOST)
+            return wi.OperandSlot(arg, "step", *self._declared(arg), self.fill_of(arg))
         if role in ("weight", "scratch", "plant", "zero"):
             return wi.OperandSlot(arg, role, *self._declared(arg))
         if role == "expert":
@@ -397,6 +429,20 @@ class StepServeProgram:
             f"call argument {arg!r} of role {role!r} has no engine binding"
             + (" (a build without owned_rows)" if role == "out" else "")
         )
+
+    def fill_of(self, name: str) -> str:
+        """Who fills per-step operand ``name``: the engine's device fill where
+        Compare's fill spec names a rule it implements (``DEVICE_RULES``; the
+        GDN tables where a spec names none), else the program's host builder.
+        Every rule is kept in ``fill_rules``."""
+        entry = (self.fill.get("tables") or {}).get(name) or (
+            self.fill.get("operands") or {}
+        ).get(name)
+        rule = entry.get("rule") if entry else None
+        self.fill_rules[name] = rule
+        if rule in DEVICE_RULES or (rule is None and name in GDN_STEP_TABLES):
+            return wi.FILL_DEVICE
+        return wi.FILL_HOST
 
     def step_table_len(self, name: str) -> int:
         """A step table's operand length, as Compare lays its tables: the
