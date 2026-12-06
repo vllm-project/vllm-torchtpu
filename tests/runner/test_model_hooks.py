@@ -272,10 +272,13 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
     at = calls.index(("precompile", False))
     if async_drafter:
         assert calls.index("_precompile_spec_logprobs") < at
+        # The async-spec glue is warmed before the model's precompile hook.
+        assert calls.index("_precompile_async_spec_glue") < at
         assert calls[at + 1] == "warmup_spec_decode"
     else:
         assert calls.index("_precompile_spec_boundary_copies") < at
         assert "drafter" not in calls
+        assert "_precompile_async_spec_glue" not in calls
 
 
 class _AcceptingAdapter:
