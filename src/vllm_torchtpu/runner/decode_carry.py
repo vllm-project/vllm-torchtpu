@@ -244,8 +244,11 @@ class StepCtx:
         "qsl_dev",
         "subst_out",
         "recorded",
-        # The carry program's shape key when a caller proved it equal to the
-        # previous carried call's (else _run_carry builds it).
+        # q38 L6 lever pshort (runner/l6_prep_short.py): writes the host input
+        # ids the short path skipped, before any upload reads them; the carry
+        # program's shape key when a caller proved it equal to the previous
+        # carried call's (else _run_carry builds it).
+        "materialize",
         "carry_key",
     )
 
@@ -257,6 +260,7 @@ class StepCtx:
         self.qsl_dev = None
         self.subst_out = None
         self.recorded = False
+        self.materialize = None
         self.carry_key = None
 
 
@@ -385,6 +389,8 @@ def subst_indices(
 def upload(runner: Any, ctx: StepCtx) -> torch.Tensor:
     """The three uploads ``_prepare_inputs`` skipped (non-M-RoPE form); sets
     ``input_ids`` / ``position_ids`` and returns ``seq_lens``."""
+    if ctx.materialize is not None:
+        ctx.materialize()  # q38 L6 lever pshort: the host input ids it skipped
     _l6_fskip.S.n += 1
     runner.input_ids = runner.input_ids_cpu[ctx.token_slice].to(
         runner.device, non_blocking=True
@@ -416,6 +422,16 @@ def rejected_indices(
             pos_idx_np[acc : acc + n] = pos
         acc += n
     return seq_idx_np, pos_idx_np
+
+
+def reuse_upload(
+    runner: Any, slot: str, host: torch.Tensor, what: str
+) -> torch.Tensor:
+    """``_upload_unless_unchanged`` with an engagement count."""
+    prev = runner._h2d_reuse.get(slot)
+    dev = runner._upload_unless_unchanged(slot, host)
+    _note(what + ("_reused" if prev is not None and dev is prev[1] else "_uploaded"))
+    return dev
 
 
 def fused_prepare(
