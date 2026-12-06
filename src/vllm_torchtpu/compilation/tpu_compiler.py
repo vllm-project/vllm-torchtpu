@@ -245,6 +245,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     "VLLM_TPU_L6_FENCE_SKIP",
+    "VLLM_TPU_L6_STEADY_STEP",
+    "VLLM_TPU_L6_STEADY_STEP_CHECK",
     "VLLM_TPU_L6_DECODE_CARRY",
     "VLLM_TPU_L6_DECODE_CARRY_CHECK",
     "VLLM_TPU_L6_ADAPT_CARRY",
