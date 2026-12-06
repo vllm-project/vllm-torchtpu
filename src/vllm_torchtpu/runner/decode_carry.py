@@ -196,6 +196,9 @@ class CarryState:
     qsl_dev: torch.Tensor | None
     subst: tuple[Any, ...]
     map_same: bool
+    ro: Any
+    map_d: Any
+    lean_step: int
 
     __slots__ = (
         "step",
@@ -221,6 +224,12 @@ class CarryState:
         "subst",
         # Set by the check for the consuming step:
         "map_same",
+        # q38 L6 levers clean / pshort (runner/l6_carry_lean.py): the STEADY
+        # reorder cache in effect at record time (the epoch), the previous
+        # results' position map, and the step a lean check accepted this state.
+        "ro",
+        "map_d",
+        "lean_step",
     )
 
 
@@ -285,7 +294,8 @@ def begin(
     layout_plan: Any,
 ) -> StepCtx:
     """Decide whether this chunk may skip the uploads; counts the decision."""
-    st, why = _check(
+    # q38 L6 lever clean (runner/l6_carry_lean.py): the lean check, else this one.
+    st, why = (_clean.check if _clean.on(runner) else _check)(
         runner, start_index, num_reqs, nsched, total, padded_total, target, layout_plan
     )
     if st is None:
@@ -624,6 +634,10 @@ def _record(
 ):  # fmt: skip
     """Keep this chunk's corrected device tensors and the host arrays they
     came from for the next step."""
+    if _clean.on(runner) and _clean.record(
+        runner, ctx, num_reqs, nsched, seq_lens, positions, input_ids, pending, subst
+    ):
+        return  # q38 L6 lever clean: same batch, updated in place
     pre = runner._pre_async_results
     total = int(nsched.sum())
     padded_total = int(input_ids.shape[0])
@@ -651,6 +665,8 @@ def _record(
     st.qsl_dev = ctx.qsl_dev
     st.subst = subst
     st.map_same = False
+    if _clean.stamping():
+        _clean.stamp(runner, st)  # q38 L6 levers clean / pshort: the lean fields
     runner.__dict__["_l6_carry_state"] = st
     ctx.recorded = True
 
@@ -701,3 +717,7 @@ def precompile(runner: Any) -> int:
         len(keys),
     )
     return n
+
+
+# q38 L6 lever clean (CARRY-LEAN): imported last, it imports this module.
+from vllm_torchtpu.runner import l6_carry_lean as _clean  # noqa: E402

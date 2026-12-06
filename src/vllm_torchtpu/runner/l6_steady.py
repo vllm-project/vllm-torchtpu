@@ -468,7 +468,18 @@ def am_record(
 
 
 class _RoCache:
-    __slots__ = ("batch", "req_ids", "sched", "spec", "cfg", "result", "since_check")
+    # fast_seq: the l6_ab step whose reorder_try returned this cache's result
+    # (its same-step ro_fast verdict, read by levers clean / pshort).
+    __slots__ = (
+        "batch",
+        "req_ids",
+        "sched",
+        "spec",
+        "cfg",
+        "result",
+        "since_check",
+        "fast_seq",
+    )
 
 
 def _ro_cfg(runner: Any) -> tuple:
@@ -509,6 +520,7 @@ def reorder_try(runner: Any, so: Any):
     if _check_due(c):
         return ("check", c.result)
     _l6_ab.note(LEVER, "ro_fast")
+    c.fast_seq = _l6_ab.step_seq()
     return c.result
 
 
@@ -549,6 +561,7 @@ def reorder_record(runner: Any, so: Any, result: tuple, attempt: Any = None) -> 
     c.cfg = _ro_cfg(runner)
     c.result = tuple(result)
     c.since_check = prev.since_check if prev is not None else 0
+    c.fast_seq = -1
     runner._l6_steady_ro = c
 
 
