@@ -247,13 +247,14 @@ def test_resolve_head_owner_refuses_other_logits_processor_wrappers():
         greedy_top_tokens.resolve_head_owner(owner, dp_lockstep=False)
 
 
-def _batch(*params, max_num_logprobs=None):
+def _batch(*params, max_num_logprobs=None, logprob_token_ids=None):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
     input_batch = SimpleNamespace(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
     )
@@ -267,6 +268,12 @@ def test_step_eligible_for_greedy_batches_only():
         *_batch(greedy, SamplingParams(temperature=0.6))
     )
     assert not greedy_top_tokens.step_eligible(*_batch(greedy, max_num_logprobs=2))
+    assert not greedy_top_tokens.step_eligible(
+        *_batch(greedy, logprob_token_ids={"r0": [1, 2]})
+    )
+    assert greedy_top_tokens.step_eligible(
+        *_batch(greedy, logprob_token_ids={"r0": []})
+    )
 
 
 def test_structured_output_falls_back_to_full_logits():

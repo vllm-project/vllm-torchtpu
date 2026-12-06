@@ -89,6 +89,7 @@ from vllm.v1.outputs import (
 from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -187,6 +188,7 @@ from vllm_torchtpu.runner import (
     routed_experts,
     spec_boundary_state,
     thinking_budget_tracker,
+    token_id_logprobs,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -340,10 +342,9 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
-_rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
-_rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
+_reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
+_rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
+_rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
 
 
 def _reset_read_offsets(
@@ -511,6 +512,22 @@ def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[in
     scheduling drops the optimistic placeholders the next rollback expects.
     """
     return [len(requests[req_id].output_token_ids) for req_id in req_ids]
+
+
+def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int], ...]:
+    """Disjoint block ids for one synthetic warmup request, one range per
+    kv-cache group, laid out back to back from ``first``.
+
+    Ids must not repeat across groups, as serving's block pool never repeats
+    them: in a unified pool (one memory pool behind every group) a block id is
+    one pool page for every group, so a shared id makes the warmup request's
+    groups (e.g. attention KV and GDN state) overwrite each other's pages.
+    """
+    ids, lo = [], first
+    for g_nblk in group_nblks:
+        ids.append(list(range(lo, lo + g_nblk)))
+        lo += g_nblk
+    return tuple(ids)
 
 
 @contextmanager
@@ -712,9 +729,10 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
-#   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
-#      (backbone, compute_selected_logits, sample_from_logits/structured_decode,
-#      gather_logprobs) so _dummy_run and execute_model trace identically.
+#   2. Forward is split into 4 compiled subgraphs (the backbone, then the
+#      `tpu_compile` functions compute_selected_logits,
+#      sample_from_logits/structured_decode and gather_logprobs) so _dummy_run
+#      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
 class TPUModelRunner(GPUModelRunner):
@@ -3246,7 +3264,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -5884,7 +5902,16 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU runner does not support full logprobs (`logprobs=-1`) "
                 "with the merged vLLM v1 sampler path yet."
             )
-        needs_logprobs = max_num_logprobs is not None
+        logprob_plan = (
+            token_id_logprobs.plan_step(
+                self.input_batch,
+                self.model_config.max_logprobs,
+                _get_padded_token_len,
+            )
+            if token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
+            else token_id_logprobs.StepPlan()
+        )
+        needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)
         # step_eligible keeps grammar and logprobs steps on the full logits.
         assert not state.top_tokens or (
             grammar_output is None
@@ -6023,12 +6050,22 @@ class TPUModelRunner(GPUModelRunner):
                             md.draft_lengths,
                             md.final_logits_indices,
                         )
+                        verify_row_starts = np.concatenate(
+                            ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                        )
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=self.gather_logprobs(logits, row_tokens),
-                                row_starts=np.concatenate(
-                                    ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                                tensors=token_id_logprobs.gather_chunk_logprobs(
+                                    self,
+                                    logits,
+                                    row_tokens,
+                                    cur_start_idx=cur_start_idx,
+                                    num_reqs=num_reqs,
+                                    plan=logprob_plan,
+                                    row_starts=verify_row_starts,
+                                    row_counts=md.draft_lengths_cpu + 1,
                                 ),
+                                row_starts=verify_row_starts,
                             )
                         )
                 else:
@@ -6070,7 +6107,14 @@ class TPUModelRunner(GPUModelRunner):
                     if needs_logprobs:
                         logprobs_chunks.append(
                             LogprobsChunk(
-                                tensors=self.gather_logprobs(logprob_logits, selected),
+                                tensors=token_id_logprobs.gather_chunk_logprobs(
+                                    self,
+                                    logprob_logits,
+                                    selected,
+                                    cur_start_idx=cur_start_idx,
+                                    num_reqs=num_reqs,
+                                    plan=logprob_plan,
+                                ),
                                 row_starts=np.arange(num_reqs),
                             )
                         )
@@ -6118,8 +6162,13 @@ class TPUModelRunner(GPUModelRunner):
                 if needs_logprobs:
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=self.gather_logprobs(
-                                logprob_logits, selected_token_ids
+                            tensors=token_id_logprobs.gather_chunk_logprobs(
+                                self,
+                                logprob_logits,
+                                selected_token_ids,
+                                cur_start_idx=cur_start_idx,
+                                num_reqs=num_reqs,
+                                plan=logprob_plan,
                             ),
                             row_starts=np.arange(num_reqs),
                         )
@@ -6164,6 +6213,7 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     logprobs=logprobs_chunks,
+                    logprobs_max_cols=logprob_plan.max_cols,
                 )
         routed_experts_output = None
         if self._routed_experts is not None:
@@ -7782,15 +7832,24 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_gather_logprobs(self) -> None:
+        widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
         with self._precompile_timed("gather_logprobs"):
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "gather_logprobs"
             ):
-                out = self.gather_logprobs(
-                    self._dummy_logits(num_reqs),
-                    torch.zeros((num_reqs, 1), dtype=torch.int64).to(self.device),
+                dummy_logits = self._dummy_logits(num_reqs)
+                dummy_tokens = torch.zeros((num_reqs, 1), dtype=torch.int64).to(
+                    self.device
                 )
+                out = self.gather_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
+                token_id_logprobs.precompile_for_rows(
+                    self,
+                    dummy_logits,
+                    dummy_tokens,
+                    widths,
+                    sync_fn=synchronize_tensors,
+                )
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _stage_seq_lens_positions(
@@ -7962,11 +8021,13 @@ class TPUModelRunner(GPUModelRunner):
 
         A verify step with logprobs runs `spec_logprob_row_tokens` at every
         (padded_logits_length, padded_num_reqs) bucket the rejection sampler
-        sees, then `gather_logprobs` over padded_logits_length rows, which
-        `_precompile_gather_logprobs` (num_reqs buckets) does not cover.
+        sees, then `gather_logprobs` (and the `logprob_token_ids` variants) over
+        padded_logits_length rows, which `_precompile_gather_logprobs`
+        (num_reqs buckets) does not cover.
         """
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
+        widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
         max_logits_len = _get_padded_token_len(
             self.num_tokens_paddings,
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
@@ -7993,8 +8054,16 @@ class TPUModelRunner(GPUModelRunner):
                 if row_tokens is None:
                     continue
                 synchronize_tensors(row_tokens)
-                out = self.gather_logprobs(self._dummy_logits(num_tokens), row_tokens)
+                dummy_logits = self._dummy_logits(num_tokens)
+                out = self.gather_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
+                token_id_logprobs.precompile_for_rows(
+                    self,
+                    dummy_logits,
+                    row_tokens,
+                    widths,
+                    sync_fn=synchronize_tensors,
+                )
 
     def _precompile_substitute_placeholder_token(self) -> None:
         if not self.scheduler_config.async_scheduling:
@@ -8042,8 +8111,8 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.
 
-        The rejection sampler is ``@torch.compile(backend="tpu",
-        dynamic=False)`` -> a fresh graph per input shape, and the
+        The rejection sampler is compiled with ``tpu_compile``
+        (``dynamic=False``) -> a fresh graph per input shape, and the
         ``logits[...]`` gathers around it are eager. None are covered by
         ``_precompile_sampling_subgraphs`` (non-spec sampling only) or
         ``drafter.precompile()`` (draft forward only), so they recompile every
@@ -8523,21 +8592,20 @@ class TPUModelRunner(GPUModelRunner):
         max_pos = min(self.max_model_len, P + 1)
         assert self.kv_cache_config is not None
         top = int(self.kv_cache_config.num_blocks)
-        block_ids_per_group = []
-        max_nblk = 0
-        for group in self.kv_cache_config.kv_cache_groups:
-            group_block_size = int(group.kv_cache_spec.block_size)
-            group_num_blocks = min(
-                cdiv(max_pos, group_block_size),
-                cdiv(self.max_model_len, group_block_size),
-            )
-            block_ids_per_group.append(list(range(top - group_num_blocks, top)))
-            max_nblk = max(max_nblk, group_num_blocks)
+        # Each group's block-table row length for max_pos, as vLLM sizes it
+        # (DCP sharding, Mamba blocks); see _warmup_one_spec_request.
+        group_nblks = [
+            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        max_nblk = sum(group_nblks)
         if top <= max_nblk + 1:
             raise RuntimeError(
                 "MTP prefill warmup has not enough KV blocks for its "
                 f"synthetic request: num_blocks={top}, required>{max_nblk + 1}"
             )
+        # The top of the pool, one disjoint range per group.
+        block_ids_per_group = _spec_warmup_block_ids(group_nblks, top - max_nblk)
 
         attempt_succeeded = True
         try:
@@ -9257,13 +9325,14 @@ class TPUModelRunner(GPUModelRunner):
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
         max_pos = min(self.max_model_len, P + n_decode * (1 + K))
         # Per-group block counts in the group's own block-table units (see
-        # _warmup_one_spec_request); the per-request stride uses the widest
-        # group so every group's ranges stay disjoint across requests.
+        # _warmup_one_spec_request); a request's groups take back-to-back
+        # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
+        # and requests.
         group_nblks = [
             group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
-        nblk = max(group_nblks)
+        nblk = sum(group_nblks)
         top = int(self.kv_cache_config.num_blocks)
         if top <= R * nblk + 1:
             logger.warning("skip spec-decode warmup R=%d: not enough kv blocks", R)
@@ -9289,9 +9358,7 @@ class TPUModelRunner(GPUModelRunner):
                         mm_features=[],
                         sampling_params=sp,
                         pooling_params=None,
-                        block_ids=tuple(
-                            list(range(lo, lo + g_nblk)) for g_nblk in group_nblks
-                        ),
+                        block_ids=_spec_warmup_block_ids(group_nblks, lo),
                         num_computed_tokens=0,
                         lora_request=None,
                         prefill_token_ids=[0] * P,
@@ -9344,14 +9411,12 @@ class TPUModelRunner(GPUModelRunner):
                 # above never compile them.
                 P_mix = int(self.max_num_tokens) - R * (1 + K)
                 P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+                mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
-                    min(
-                        cdiv(P_mix + 1 + K, int(g.kv_cache_spec.block_size)),
-                        cdiv(self.max_model_len, int(g.kv_cache_spec.block_size)),
-                    )
+                    g.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
-                mix_nblk = max(mix_nblks)
+                mix_nblk = sum(mix_nblks)
                 variants = [[P_mix]]
                 if max_seqs >= R + 2 and P_mix >= 2 * P:
                     variants.append([P_mix // 2, P_mix - P_mix // 2])
@@ -9370,9 +9435,7 @@ class TPUModelRunner(GPUModelRunner):
                                 mm_features=[],
                                 sampling_params=sp,
                                 pooling_params=None,
-                                block_ids=tuple(
-                                    list(range(lo, lo + g_nblk)) for g_nblk in mix_nblks
-                                ),
+                                block_ids=_spec_warmup_block_ids(mix_nblks, lo),
                                 num_computed_tokens=0,
                                 lora_request=None,
                                 prefill_token_ids=[0] * Pk,
@@ -9446,20 +9509,17 @@ class TPUModelRunner(GPUModelRunner):
         # attention), an attention block spans block_size x DCP tokens of
         # context, and the runner-level self.block_size predates the
         # executor's post-load block-size finalization.
+        # Groups get disjoint ranges (_spec_warmup_block_ids).
         max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
         top = int(self.kv_cache_config.num_blocks)
-        block_ids_per_group = []
-        max_nblk = 0
-        for group in self.kv_cache_config.kv_cache_groups:
-            g_nblk = group.kv_cache_spec.max_num_blocks_per_req(
-                self.vllm_config, max_pos
-            )
-            block_ids_per_group.append(list(range(1, 1 + g_nblk)))
-            max_nblk = max(max_nblk, g_nblk)
-        if top <= max_nblk + 1:
+        group_nblks = [
+            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        if top <= sum(group_nblks) + 1:
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
-        block_ids = tuple(block_ids_per_group)
+        block_ids = _spec_warmup_block_ids(group_nblks, 1)
         sp = SamplingParams(temperature=0.0 if greedy else 1.0)
         try:
             # ---- prefill ----
@@ -10077,13 +10137,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -10105,7 +10165,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -10120,7 +10180,7 @@ class TPUModelRunner(GPUModelRunner):
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
@@ -10273,8 +10333,6 @@ class TPUModelRunner(GPUModelRunner):
         safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
         return logits / safe_temperatures
 
-    # TODO: Under SPMD mode, sample_from_logits has correctness issue.
-    #       Re-enable the torch.compile once the issue is fixed in torchxla.
     @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
@@ -10328,33 +10386,48 @@ class TPUModelRunner(GPUModelRunner):
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
         """
-        token_ids = sampled_tokens.to(torch.int64)
-        token_logits = logits.gather(-1, token_ids)
-        token_ranks = (logits >= token_logits).sum(dim=-1, dtype=torch.int32)
-        # Normalize in FP32: a BF16 logsumexp/subtraction can round the selected
-        # token's logprob to 0.0 and make the top-k probabilities sum to > 1.
-        # Only the [N, 1] normalizer is materialized in FP32; the upcast feeds
-        # straight into the reduction and the FP32 subtraction is done on the
-        # gathered [N, k] values rather than on a full-vocab log_softmax.
-        log_normalizers = torch.logsumexp(
-            logits.to(torch.float32), dim=-1, keepdim=True
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            max_logprobs=self.model_config.max_logprobs,
+            include_topk=True,
         )
-        token_logprobs = token_logits.to(torch.float32) - log_normalizers
 
-        max_logprobs = self.model_config.max_logprobs
-        if max_logprobs > 0:
-            topk_logits, topk_indices = torch.topk(logits, max_logprobs, dim=-1)
-            topk_logprobs = topk_logits.to(torch.float32) - log_normalizers
-            logprob_token_ids = torch.cat((token_ids, topk_indices), dim=1)
-            logprobs = torch.cat((token_logprobs, topk_logprobs), dim=1)
-        else:
-            logprob_token_ids = token_ids
-            logprobs = token_logprobs
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def gather_logprobs_for_token_ids(
+        self,
+        logits: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        target_token_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> LogprobsTensors:
+        """Gather `[sampled_token, target_token_ids]` logprobs (width `1 + width`)."""
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            include_topk=False,
+            target_token_ids=target_token_ids,
+            valid_mask=valid_mask,
+        )
 
-        return LogprobsTensors(
-            logprob_token_ids=logprob_token_ids.to(torch.int32),
-            logprobs=logprobs,
-            selected_token_ranks=token_ranks,
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def gather_logprobs_with_token_ids(
+        self,
+        logits: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        target_token_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        use_custom: torch.Tensor,
+    ) -> LogprobsTensors:
+        """Gather mixed top-k and `logprob_token_ids` logprobs (width `1 + width`)."""
+        return token_id_logprobs.gather_logprobs(
+            logits,
+            sampled_tokens,
+            max_logprobs=self.model_config.max_logprobs,
+            include_topk=True,
+            target_token_ids=target_token_ids,
+            valid_mask=valid_mask,
+            use_custom=use_custom,
         )
 
 

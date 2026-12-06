@@ -24,6 +24,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
@@ -50,7 +52,9 @@ class LogprobsChunk:
 
 
 def logprobs_lists(
-    chunks: list[LogprobsChunk], gen_lens: list[int] | None
+    chunks: list[LogprobsChunk],
+    gen_lens: list[int] | None,
+    max_num_cols: int | None = None,
 ) -> LogprobsLists:
     """Keep each request's generated rows, in request order.
 
@@ -59,7 +63,9 @@ def logprobs_lists(
     sampler does. `gen_lens=None` means each request generated one token:
     request `i` keeps row `row_starts[i]`, so a chunk without drafts keeps
     the first `n` of its bucketed rows (`n` = its number of requests), in
-    chunk order, and `cu_num_generated_tokens` stays None.
+    chunk order, and `cu_num_generated_tokens` stays None. When `max_num_cols`
+    is set, slice each host row to `[:max_num_cols]` so padded `logprob_token_ids`
+    columns are dropped before vLLM's output processor decodes them.
     """
     parts = []
     offset = 0
@@ -74,10 +80,15 @@ def logprobs_lists(
             ]
             rows = np.concatenate(take) if take else np.zeros(0, dtype=np.int64)
         index = torch.as_tensor(rows, dtype=torch.int64)
+        token_ids = chunk.tensors.logprob_token_ids[index]
+        lps = chunk.tensors.logprobs[index]
+        if max_num_cols is not None:
+            token_ids = token_ids[:, :max_num_cols]
+            lps = lps[:, :max_num_cols]
         parts.append(
             LogprobsTensors(
-                logprob_token_ids=chunk.tensors.logprob_token_ids[index],
-                logprobs=chunk.tensors.logprobs[index],
+                logprob_token_ids=token_ids,
+                logprobs=lps,
                 selected_token_ranks=chunk.tensors.selected_token_ranks[index],
             )
         )
@@ -109,6 +120,10 @@ class AsyncTPUCopyState:
     # tokens and cut to each request's rows in `get_output` (the accepted
     # rows in a spec-decode step).
     logprobs: list[LogprobsChunk] | None = None
+    # Optional host-side column cap (`1 + max(max_requested_ids, max_topk_cols)`)
+    # for padded `logprob_token_ids` steps; captured at sample time before async
+    # batch mutation.
+    logprobs_max_cols: int | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
 
@@ -118,6 +133,7 @@ class AsyncTPUCopyState:
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
+        logprobs_max_cols: int | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
         chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
@@ -141,6 +157,7 @@ class AsyncTPUCopyState:
             copy_ready_event=copy_ready_event,
             chunks_tpu=chunks_tpu,
             logprobs=logprobs or None,
+            logprobs_max_cols=logprobs_max_cols if logprobs else None,
             _logprobs_tpu=logprobs_tpu,
         )
 
@@ -250,7 +267,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             ]
         if self.copy_state.logprobs:
             self._model_runner_output.logprobs = logprobs_lists(
-                self.copy_state.logprobs, gen_lens
+                self.copy_state.logprobs,
+                gen_lens,
+                max_num_cols=self.copy_state.logprobs_max_cols,
             )
         for i in self.discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
@@ -355,9 +374,8 @@ def extract_draft_token_ids(
 # against every request-side shape they can see: the real spec-decode warmup
 # pairs large token buckets with only one request count, and a mid-serving
 # compile allocates HBM scratch. Other devices run the eager functions.
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_subtract_num_rejected_tokens_tpu = _tpu_compile(subtract_num_rejected_tokens)
-_extract_draft_token_ids_tpu = _tpu_compile(extract_draft_token_ids)
+_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
+_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
 
 
 def compiled_subtract_num_rejected_tokens(
@@ -400,7 +418,7 @@ def _subtract_rejected_packed(
     )
 
 
-_subtract_rejected_packed_tpu = _tpu_compile(_subtract_rejected_packed)
+_subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
 
 
 def compiled_subtract_rejected_packed(
