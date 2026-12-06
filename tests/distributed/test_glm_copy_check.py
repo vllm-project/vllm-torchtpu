@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The GLM copy check (raiden/glm_copy_check.py) and its offline checker
 (scripts/glm_copy_check_digests.py) on GLM-5.2's DCP16 pool formats."""
 
@@ -346,23 +358,99 @@ def _vllm_config():
     )
 
 
+def _runner(layer_names, draft_layer_names=None):
+    """A runner stand-in: its cache config's layers and, when given, an
+    MTP drafter's attention layers."""
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+    drafter = None
+    if draft_layer_names is not None:
+        drafter = object.__new__(Eagle3Proposer)
+        drafter._draft_attn_layer_names = set(draft_layer_names)
+    return SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=list(layer_names))]
+        ),
+        drafter=drafter,
+    )
+
+
+_LAYERS = (
+    "model.layers.0.self_attn.mla_attn",
+    "model.layers.1.self_attn.mla_attn",
+    "model.layers.0.self_attn.indexer",
+)
+
+
 def test_connector_builds_the_check_only_when_on_and_under_identity(monkeypatch):
     manifest = _manifest(np.random.default_rng(5), blocks=4)
     stub = _worker_stub(vllm_config=_vllm_config(), tp_rank=7)
+    runner = _runner(_LAYERS)
     _glm_env(monkeypatch, identity=True)
     monkeypatch.delenv("TPU_RAIDEN_GLM_COPY_CHECK", raising=False)
-    assert stub._new_glm_copy_check(manifest) is None
+    assert stub._new_glm_copy_check(manifest, runner) is None
     monkeypatch.setenv("TPU_RAIDEN_GLM_COPY_CHECK", "1")
-    check = stub._new_glm_copy_check(manifest)
+    check = stub._new_glm_copy_check(manifest, runner)
     assert (check.tp_rank, check.dcp_size, check.interleave, check.every) == (
         7,
         DCP,
         IL,
         1,
     )
+    assert check.coverage == {
+        "read": 3,
+        "expected": 3,
+        "draft_read": 0,
+        "draft_expected": 0,
+    }
     _glm_env(monkeypatch, identity=False)
     with pytest.raises(ValueError, match="TPU_RAIDEN_GLM_DCP_IDENTITY"):
-        stub._new_glm_copy_check(manifest)
+        stub._new_glm_copy_check(manifest, runner)
+
+
+def test_connector_check_covers_the_draft_layer_pool(monkeypatch):
+    # The MTP draft layer (model.layers.1 here) is the drafter's: a record
+    # reads its pool, and a manifest without it reads short.
+    manifest = _manifest(np.random.default_rng(7), blocks=4)
+    stub = _worker_stub(vllm_config=_vllm_config(), tp_rank=0)
+    _glm_env(monkeypatch, identity=True)
+    monkeypatch.setenv("TPU_RAIDEN_GLM_COPY_CHECK", "1")
+    draft = ["model.layers.1.self_attn.mla_attn"]
+    check = stub._new_glm_copy_check(manifest, _runner(_LAYERS, draft))
+    assert check.coverage == {
+        "read": 3,
+        "expected": 3,
+        "draft_read": 1,
+        "draft_expected": 1,
+    }
+    missing = ["mtp.layers.0.self_attn.mla_attn"]
+    short = stub._new_glm_copy_check(
+        manifest, _runner(_LAYERS + tuple(missing), missing)
+    )
+    assert short.coverage == {
+        "read": 3,
+        "expected": 4,
+        "draft_read": 0,
+        "draft_expected": 1,
+    }
+
+
+def test_records_carry_coverage_and_the_checker_fails_short_ones(checker, tmp_path):
+    prefill, decode = _identity_run(ranks=(0,))
+    rec = json.loads(decode[0])
+    assert rec["coverage"] == {
+        "read": 3,
+        "expected": 3,
+        "draft_read": 0,
+        "draft_expected": 0,
+    }
+    summary = _summary(checker, tmp_path, prefill, decode)
+    assert checker.passed(summary), summary
+    assert summary["coverage"] == {"dst": ["3/3 draft 0/0"], "src": ["3/3 draft 0/0"]}
+    rec["coverage"].update(draft_read=0, draft_expected=1)
+    summary = _summary(checker, tmp_path, prefill, [json.dumps(rec)])
+    assert not checker.passed(summary)
+    assert summary["totals"]["coverage_short"] == 1
 
 
 def test_connector_landed_pages_start_after_the_skipped_prefix():

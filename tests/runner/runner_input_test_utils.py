@@ -472,6 +472,7 @@ def _make_sample_runner(
         TPUModelRunner.maybe_wait_for_kv_save,
         TPUModelRunner.get_finished_kv_transfers,
         TPUModelRunner._build_kv_connector_output,
+        TPUModelRunner._fence_spec_kv_writes,
     ):
         setattr(runner, fn.__name__, fn.__get__(runner))
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
