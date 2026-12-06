@@ -160,3 +160,52 @@ def test_seed_copies_are_warmed_for_serving(compiles):
         r._flush_mamba_state_seed_copies()
 
     assert _serve(compiles, call) == []
+
+
+def test_prefill_draft_seed_is_warmed_for_every_request_count(monkeypatch):
+    import inspect
+
+    from vllm_torchtpu.spec_decode import eagle3
+
+    torch._dynamo.reset()
+    # The runner's limits (TPUModelRunner.__init__).
+    monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 1024)
+    monkeypatch.setattr(torch._dynamo.config, "accumulated_recompile_limit", 1024)
+    seen = []
+
+    def backend(gm, example_inputs):
+        seen.append(1)
+        return gm.forward
+
+    impl = inspect.unwrap(eagle3.Eagle3Proposer._draft_seed_input_ids)
+    monkeypatch.setattr(
+        eagle3.Eagle3Proposer,
+        "_draft_seed_input_ids",
+        eagle3._static_shape_args(
+            torch.compile(impl, backend=backend, fullgraph=True, dynamic=False)
+        ),
+    )
+    monkeypatch.setattr(eagle3, "synchronize_tensors", lambda *a, **k: None)
+    runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32, 64],
+        num_reqs_paddings=[8, 14],
+        max_num_reqs=14,
+        _mtp_prefill_only=True,
+        device=torch.device("cpu"),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+    )
+    p = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
+    p.runner = runner
+    # capture_model and sample_tokens (propose) both run with grad on.
+    with torch.enable_grad():
+        p._precompile_draft_seed()
+        warmed = len(seen)
+        for T in runner.num_tokens_paddings:
+            for n in range(1, runner.max_num_reqs + 1):
+                p._draft_seed_input_ids(
+                    torch.zeros(T, dtype=torch.int32),
+                    torch.zeros(n, dtype=torch.int64),
+                    torch.zeros(n, dtype=torch.int32),
+                )
+    torch._dynamo.reset()
+    assert warmed > 0 and len(seen) == warmed

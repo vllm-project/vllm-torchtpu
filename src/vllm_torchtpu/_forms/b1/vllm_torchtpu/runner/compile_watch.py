@@ -25,6 +25,20 @@ logger = init_logger(__name__)
 _installed = False
 
 
+def _shapes(name: str, value) -> list[str]:
+    """The shapes of a tensor local, or of the tensors in a tuple or list local
+    (a wrapper's ``args``) by index."""
+    if isinstance(value, torch.Tensor):
+        return [f"{name}={tuple(value.shape)}"]
+    if isinstance(value, (tuple, list)):
+        return [
+            f"{name}[{i}]={tuple(item.shape)}"
+            for i, item in enumerate(value)
+            if isinstance(item, torch.Tensor)
+        ]
+    return []
+
+
 def _trigger_frame() -> str:
     """The innermost vllm_torchtpu frame, with the shapes of its tensor locals
     (which name the bucket that was not warmed)."""
@@ -33,9 +47,9 @@ def _trigger_frame() -> str:
         path = frame.f_code.co_filename
         if "/vllm_torchtpu/" in path and not path.endswith("compile_watch.py"):
             shapes = [
-                f"{name}={tuple(value.shape)}"
+                shape
                 for name, value in frame.f_locals.items()
-                if isinstance(value, torch.Tensor)
+                for shape in _shapes(name, value)
             ][:8]
             return (
                 f"{path.rsplit('/', 1)[-1]}:{frame.f_lineno} {frame.f_code.co_name}"

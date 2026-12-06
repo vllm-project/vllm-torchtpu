@@ -3085,10 +3085,15 @@ class Eagle3Proposer:
         max_loop_bucket = _get_padded_token_len(
             runner.num_tokens_paddings, runner.max_num_reqs
         )
-        idx_sizes = sorted(
-            set(runner.num_reqs_paddings)
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
-        )
+        idx_sizes = set(runner.num_reqs_paddings) | {
+            t for t in runner.num_tokens_paddings if t <= max_loop_bucket
+        }
+        if runner._mtp_prefill_only:
+            # A prefill-only drafter seeds from device_seed on every step, with
+            # the real request count as the index length (_prepare_draft_inputs'
+            # bootstrap branch): every count up to max_num_reqs is a key.
+            idx_sizes |= set(range(1, runner.max_num_reqs + 1))
+        idx_sizes = sorted(idx_sizes)
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in runner.num_tokens_paddings:
                 for p in idx_sizes:
