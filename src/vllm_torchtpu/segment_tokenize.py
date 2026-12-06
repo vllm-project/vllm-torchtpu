@@ -42,6 +42,15 @@ also encoded across cores. Tokenizers that do not satisfy the conditions
 above, or requests that need offsets, special-token insertion or tokenizer
 truncation, take vLLM's original path unchanged.
 
+A new piece longer than ``2 * _CUT_CHARS`` is cut, after a newline that a
+non-whitespace character follows, into parts of about ``_CUT_CHARS``, and the
+parts are encoded in the same ``encode_batch`` call, so one long message (a
+new conversation, a large tool result) is encoded across cores too. That is
+exact when no pre-token can span such a newline: the normalizer keeps the
+text and every pre-tokenizer step is a ``ByteLevel`` step without its own
+regex or an isolating ``Split`` by a pattern in ``_NEWLINE_BOUNDARY_SPLITS``
+(DeepSeek V3/V4's); other tokenizers encode each piece whole.
+
 Prefix reuse (``VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS=N``): the split, the
 piece slicing, hashing and lookup and the id copy above still run over the
 whole prompt in Python, ~0.05 ms per 1,000 tokens the previous turn already
@@ -74,6 +83,31 @@ logger = init_logger(__name__)
 # Pieces shorter than this are re-encoded every time (cheap) rather than
 # cached, so the cache holds message bodies, not template glue.
 _MIN_CACHED_CHARS = 64
+
+# A new piece longer than twice this is cut into parts of about this many
+# characters, encoded across cores in one encode_batch call.
+_CUT_CHARS = 1024
+
+# Isolating pre-tokenizer Split patterns none of whose matches spans a newline
+# that a non-whitespace character follows (DeepSeek V3/V4's). The last one
+# also ends every pre-token at such a newline: the newline ends any letter,
+# punctuation or whitespace match, and no alternative starts with a newline
+# and goes on to a non-whitespace character.
+_NEWLINE_SPLIT = (
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+"
+    "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+    "| ?[\\p{P}\\p{S}]+[\r\n]*"
+    "|\\s*[\r\n]+"
+    "|\\s+(?!\\S)"
+    "|\\s+"
+)
+_NEWLINE_BOUNDARY_SPLITS = frozenset(
+    {
+        "\\p{N}{1,3}",
+        "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+        _NEWLINE_SPLIT,
+    }
+)
 
 _FIRST_COMPARED_CHARS = 4096
 # Texts that differ in the last chars before a position cannot share a prefix
@@ -140,6 +174,58 @@ def _normalizer_keeps_text(backend: Any) -> bool:
         return all(keeps(n) for n in normalizer.get("normalizers", []))
 
     return keeps(json.loads(backend.to_str()).get("normalizer"))
+
+
+def _newline_cuts_are_exact(backend: Any) -> bool:
+    """Whether the ids of a text are those of its parts cut after a newline that
+    a non-whitespace character follows: the normalizer keeps the text, the
+    model is BPE (one pre-token at a time), and the pre-tokenizer is isolating
+    Splits by ``_NEWLINE_BOUNDARY_SPLITS``, ``_NEWLINE_SPLIT`` among them, then
+    only ``ByteLevel`` steps without their own regex. After a ByteLevel step a
+    newline is a letter ('Ċ'), so no Split may follow one."""
+    config = json.loads(backend.to_str())
+    if (config.get("model") or {}).get("type") != "BPE":
+        return False
+    pre = config.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers", []) if pre.get("type") == "Sequence" else [pre]
+    splits = 0
+    while splits < len(steps) and steps[splits].get("type") == "Split":
+        splits += 1
+    patterns = []
+    for step in steps[:splits]:
+        if step.get("behavior") != "Isolated" or step.get("invert", False):
+            return False
+        patterns.append((step.get("pattern") or {}).get("Regex"))
+    byte_level = all(
+        step.get("type") == "ByteLevel" and not step.get("use_regex", True)
+        for step in steps[splits:]
+    )
+    return (
+        _NEWLINE_SPLIT in patterns
+        and all(p in _NEWLINE_BOUNDARY_SPLITS for p in patterns)
+        and byte_level
+        and _normalizer_keeps_text(backend)
+    )
+
+
+def _cut(piece: str) -> list[str]:
+    """``piece`` in parts of at least ``_CUT_CHARS`` characters, each but the
+    last ending with a newline that a non-whitespace character follows."""
+    n = len(piece)
+    if n <= 2 * _CUT_CHARS:
+        return [piece]
+    parts = []
+    start = 0
+    while n - start > 2 * _CUT_CHARS:
+        nl = piece.find("\n", start + _CUT_CHARS, n - _CUT_CHARS)
+        while nl != -1 and piece[nl + 1].isspace():
+            nl = piece.find("\n", nl + 1, n - _CUT_CHARS)
+        if nl == -1:
+            break
+        parts.append(piece[start : nl + 1])
+        start = nl + 1
+    parts.append(piece[start:])
+    return parts
 
 
 def _overlapping_pair(first: list[str], second: list[str]) -> tuple[str, str] | None:
@@ -326,6 +412,7 @@ class SegmentTokenizer:
         self._max_cached_tokens = max_cached_tokens
         self._lock = threading.Lock()
         self._recent = RecentPrompts(alts, max_prompts) if max_prompts > 0 else None
+        self._cut = _cut if _newline_cuts_are_exact(self._backend) else None
         self.hits = 0
         self.misses = 0
 
@@ -402,9 +489,17 @@ class SegmentTokenizer:
                     todo.append(piece)
             self.misses += len(todo)
         if todo:
-            encs = self._backend.encode_batch(todo, add_special_tokens=False)
-            for piece, enc in zip(todo, encs):
-                found[piece] = list(map(self._ints.__getitem__, enc.ids))
+            parts = [self._cut(piece) if self._cut else [piece] for piece in todo]
+            encs = iter(
+                self._backend.encode_batch(
+                    [part for cut in parts for part in cut], add_special_tokens=False
+                )
+            )
+            for piece, cut in zip(todo, parts):
+                ids: list[int] = []
+                for _ in cut:
+                    ids.extend(map(self._ints.__getitem__, next(encs).ids))
+                found[piece] = ids
             with self._lock:
                 for piece in todo:
                     if len(piece) >= _MIN_CACHED_CHARS:
