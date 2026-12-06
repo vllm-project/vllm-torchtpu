@@ -184,6 +184,8 @@ def _build_op(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     agq_min_local_tokens=1024,
+    route_kernel=False,
+    route_gathers_rows=False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -209,6 +211,8 @@ def _build_op(
         w1_scales_expert_second_minor,
         w2_scales_expert_second_minor,
         agq_min_local_tokens,
+        route_kernel,
+        route_gathers_rows,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -250,6 +254,8 @@ def _build_op(
             mesh_ep_ranks=mesh_expert_order,
             sharded_plan=sharded_plan,
             agq_min_local_tokens=agq_min_local_tokens,
+            use_route_kernel=route_kernel,
+            route_kernel_gathers_rows=route_gathers_rows,
             token_replica_groups=token_replica_groups,
             w1_scales_expert_second_minor=w1_scales_expert_second_minor,
             w2_scales_expert_second_minor=w2_scales_expert_second_minor,
@@ -865,6 +871,14 @@ def prebuild_fused_moe_ep(
     """
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return None
+    if (
+        envs.MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS
+        and not envs.MOE_FUSED_EP_V2_ROUTE_KERNEL
+    ):
+        raise ValueError(
+            "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS=1 has the route-plan kernel gather "
+            "the token rows, so it needs MOE_FUSED_EP_V2_ROUTE_KERNEL=1 as well"
+        )
     if weight_format == "fp4" and not envs.MOE_FUSED_EP_ENABLE_W4A8:
         return None
 
@@ -1024,12 +1038,14 @@ def prebuild_fused_moe_ep(
         w2_scales_expert_second_minor=weight_format == "fp4"
         and _scales_expert_second_minor(w2_scale),
         agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
+        route_kernel=envs.MOE_FUSED_EP_V2_ROUTE_KERNEL,
+        route_gathers_rows=envs.MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "
         "act=%s scoring=%s score_bias=%s hash_routing=%s routed_scale=%s "
-        "token_replica_groups=%s",
+        "token_replica_groups=%s route_kernel=%s route_gathers_rows=%s",
         hidden,
         inter,
         local_experts,
@@ -1046,6 +1062,8 @@ def prebuild_fused_moe_ep(
         has_hash_ids,
         routed_scale,
         token_replica_groups,
+        envs.MOE_FUSED_EP_V2_ROUTE_KERNEL,
+        envs.MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS,
     )
     # Chunked collection stops applying the moment this arms: the fused call
     # returns before `apply_monolithic` reaches the chunked path, and the
