@@ -404,7 +404,7 @@ def test_build_single_rank_mesh_aligns_device_id(monkeypatch, global_dev_id):
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    monkeypatch.setattr(ep, "_get_tpu_global_device_id", lambda: global_dev_id)
+    monkeypatch.setattr(ep, "_get_single_rank_device_id", lambda: global_dev_id)
 
     mesh = ep.build_single_rank_mesh()
     assert mesh is not None
@@ -454,11 +454,39 @@ def test_build_single_rank_mesh_after_placement_key_raises(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    monkeypatch.setattr(ep, "_get_tpu_global_device_id", lambda: 1)
+    monkeypatch.setattr(ep, "_get_single_rank_device_id", lambda: 1)
 
     assert ep.ep_device_placement_key() == ()
     with pytest.raises(RuntimeError, match="after the compile cache key"):
         ep.build_single_rank_mesh()
+
+
+def test_build_single_rank_mesh_warns_and_skips_when_device_id_unavailable(
+    monkeypatch, caplog
+):
+    """If TorchTPU's global_device_id() fails, build_single_rank_mesh() warns
+    and returns None instead of silently falling back to device id 0."""
+    import logging
+
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_id",
+        Mock(side_effect=RuntimeError("PJRT not initialized")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=ep.logger.name):
+        assert ep.build_single_rank_mesh() is None
+    assert "skipping single-rank Pallas mesh" in caplog.text
+    assert ep.ep_device_placement_key() == ()
+    assert ep._SINGLE_RANK_MESH_CACHE == {}
 
 
 @pytest.mark.parametrize(

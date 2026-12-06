@@ -38,7 +38,6 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.dcp import get_dcp_world_size
 from vllm_torchtpu.distributed.mesh_utils import (
     _get_current_global_rank,
-    _get_tpu_global_device_id,
     get_cp_group_layout,
     get_pipeline_stage,
     get_stage_mesh,
@@ -370,19 +369,45 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     return mesh
 
 
+def _get_single_rank_device_id() -> int | None:
+    """Query TorchTPU's local global device id, or warn and return None.
+
+    Unlike `mesh_utils._get_tpu_global_device_id()`, this does not silently
+    fall back to 0: on an odd TPU v7x core, assuming device id 0 skips the
+    odd-core re-wrap and collides with even-core compile cache entries.
+    """
+    try:
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        return int(tpu_distributed.global_device_id())
+    except Exception as exc:
+        logger.warning(
+            "build_single_rank_mesh: could not read "
+            "tpu_distributed.global_device_id() (%s); skipping single-rank "
+            "Pallas mesh to avoid odd-core device-id mismatch and cache "
+            "collisions",
+            exc,
+        )
+        return None
+
+
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     """A cached 1-device mesh over the local TPU at world_size 1, or None.
 
     `build_ep_mesh()` returns None when `world_size <= 1`. For single-rank TP=1
     kernels that run without cross-rank collectives, this builds a 1-device
-    Pallas mesh over `axis_name`.
+    Pallas mesh over `axis_name`. Future single-rank (`TP=1`) Pallas kernels
+    should build their 1-device mesh through this helper so odd-core TPU v7x
+    device-id alignment and compile-cache placement keying stay consistent.
 
     `torch.tpu.pallas.get_pallas_mesh()` currently assigns device id 0 when
     `world_size == 1`, which mismatches odd TPU v7x TensorCores (visible chips
     1, 3, 5, 7) whose PJRT device id is 1. When they differ, re-wrap the single
-    device with `_get_tpu_global_device_id()` so multiple independent TP=1
-    engines can share a multi-core TPU v7x host, and cache the resulting mesh
-    so callers (such as target and draft models) share op entries.
+    device with `tpu_distributed.global_device_id()` so multiple independent
+    TP=1 engines can share a multi-core TPU v7x host, and cache the resulting
+    mesh so callers (such as target and draft models) share op entries. If
+    TorchTPU's device id cannot be queried, log a warning and return None
+    instead of falling back to 0.
     """
     if (
         not torch.distributed.is_available()
@@ -397,6 +422,10 @@ def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     if tp_size != 1:
         return None
 
+    dev_id = _get_single_rank_device_id()
+    if dev_id is None:
+        return None
+
     import numpy as np
     from jax.sharding import Mesh
     from torch.tpu.pallas import get_pallas_mesh
@@ -404,7 +433,6 @@ def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     ranked = get_pallas_mesh(axis_names=(axis_name,))
     dev0 = ranked.devices.flat[0]
     dev0_id = int(dev0.id)
-    dev_id = int(_get_tpu_global_device_id())
     # Record the local PJRT device id for `ep_device_placement_key` so even
     # (id 0) and odd (id 1) TPU v7x cores sharing `VLLM_CACHE_ROOT` do not
     # collide on an executable whose DeviceAssignment embeds the other core.
