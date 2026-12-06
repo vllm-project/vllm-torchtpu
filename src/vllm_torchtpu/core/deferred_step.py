@@ -26,7 +26,9 @@ quantile is low and the margin covers the time to send a step.
 
 import dataclasses
 import time
+import weakref
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from vllm_torchtpu import envs
@@ -52,6 +54,33 @@ _QUANTILE = 0.1
 # values 0 of 11,401 deferred steps on that server were chosen after the step
 # in flight ended; the choice came 27 ms (p10) and 45 ms (p50) before its end.
 _MARGIN_S = 0.030
+
+
+# Work for the engine thread while it waits for the step in flight: each hook
+# takes the step's deadline (a time.monotonic() value) and returns when it wants
+# to run again, or None. Held weakly so a hook never keeps its owner alive.
+_wait_hooks: list[weakref.WeakMethod] = []
+
+
+def add_wait_hook(hook: Callable[[float], float | None]) -> None:
+    """Runs `hook(deadline)` while a deferred step waits. `hook` must be a
+    bound method: it is held through weakref.WeakMethod."""
+    _wait_hooks.append(weakref.WeakMethod(hook))
+
+
+def _run_wait_hooks(deadline: float) -> float:
+    """Runs the live hooks; returns the earliest time one wants to run again,
+    at most `deadline`."""
+    wake = deadline
+    for ref in list(_wait_hooks):
+        hook = ref()
+        if hook is None:
+            _wait_hooks.remove(ref)
+            continue
+        again = hook(deadline)
+        if again is not None:
+            wake = min(wake, again)
+    return wake
 
 
 def prefill_tokens(scheduler: Any, scheduler_output: Any) -> int:
@@ -198,12 +227,15 @@ class DeferredStepper:
 
     def _request_queued_before(self, deadline: float) -> bool:
         input_queue = self.core.input_queue
-        with input_queue.not_empty:
-            return bool(
-                input_queue.not_empty.wait_for(
-                    lambda: input_queue.queue, timeout=deadline - time.monotonic()
-                )
-            )
+        while True:
+            wake = _run_wait_hooks(deadline)
+            with input_queue.not_empty:
+                if input_queue.not_empty.wait_for(
+                    lambda: input_queue.queue, timeout=wake - time.monotonic()
+                ):
+                    return True
+            if time.monotonic() >= deadline:
+                return False
 
     def step(self):
         deadline = self._deadline()

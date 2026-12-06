@@ -53,6 +53,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 import types
 import unittest
 from dataclasses import dataclass
@@ -1070,6 +1071,77 @@ class TestPacedLoads(unittest.TestCase):
         self.assertTrue(finished[3].success)
         self.assertFalse(finished[4].success)
         self.assertEqual(self.store.pinned_hashes(), {})
+
+
+@patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+class TestStreamedLoads(unittest.TestCase):
+    """With an in-flight limit, the engine's wait for the step in flight
+    (stream_loads) launches the next piece as soon as the last one lands, unless
+    it could not land before the step's deadline."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+        for n in range(3):
+            seed_host_entries(self.store, _key(n))
+        self.manager.on_step_started()
+
+    def _loads(self):
+        return [call.args for call in self.store.calls_named("load")]
+
+    def test_nothing_queued_or_in_flight_asks_for_no_polls(self):
+        self.assertIsNone(self.manager.stream_loads(time.monotonic() + 1.0))
+
+    def test_next_piece_launches_once_the_last_has_landed(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.on_step_started()
+        first, second = sub_hashes(_key(0)), sub_hashes(_key(1))
+        deadline = time.monotonic() + 1.0
+        self.assertIsNotNone(self.manager.stream_loads(deadline))
+        self.assertEqual(self._loads(), [(first, [40, 41, 42, 43])])
+        self.store.complete_load(first)
+        self.assertIsNotNone(self.manager.stream_loads(deadline))
+        self.assertEqual(self._loads()[1], (second, [44, 45, 46, 47]))
+        self.store.complete_load(second)
+        self.manager.stream_loads(deadline)
+        self.assertIsNone(self.manager.stream_loads(deadline))
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(finished_job.success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_piece_that_cannot_land_before_the_deadline_waits(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.on_step_started()
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.manager._poll_once()
+        self.manager._piece_s_per_block = 1.0
+        self.manager.stream_loads(time.monotonic() + 2.0)
+        self.assertEqual(len(self._loads()), 1)
+        # The next step start launches it.
+        self.manager.on_step_started()
+        self.assertEqual(len(self._loads()), 2)
+
+    def test_only_a_landing_seen_by_the_wait_sets_the_estimate(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.prepare_load([_key(1)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.on_step_started()
+        self.manager._piece_launch = (time.monotonic() - 4.0, 4)
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.manager.stream_loads(time.monotonic() + 1.0)
+        self.assertGreater(self.manager._piece_s_per_block, 0.9)
+        self.assertIsNone(self.manager._piece_launch)
+        # A landing first seen by the scheduling poll leaves it alone.
+        self.manager.submit_load_job(4, [_key(1)], [11], "r2")
+        self.manager.on_step_started()
+        self.manager._piece_s_per_block = 0.5
+        self.store.complete_load(sub_hashes(_key(1)))
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self.manager._piece_s_per_block, 0.5)
+        self.assertIsNone(self.manager._piece_launch)
 
 
 class TestTouchAndMisc(unittest.TestCase):

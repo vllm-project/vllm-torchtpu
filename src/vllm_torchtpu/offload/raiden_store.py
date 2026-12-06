@@ -135,12 +135,22 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # At most this many local host-tier load sub-blocks are in flight (0: no
 # limit). The rest of a load job waits here and launches as earlier sub-blocks
 # land, so a long tier hit does not queue every later host<->device copy (the
-# step's sampled tokens, input and drafter uploads) behind gigabytes of KV.
-# Pieces launch when a step starts (on_step_started), so each lands under that
-# step's forward rather than beside its sampled-token copy back; a job of B
-# sub-blocks lands in at least ceil(B / N) steps and keeps its host entries
-# pinned that long: N trades tier-hit latency against step stalls.
+# step's sampled tokens, input and drafter uploads) behind gigabytes of KV; N
+# bounds how long such a copy waits behind a piece. Pieces launch from the
+# engine's wait (stream_loads, below) as the last ones land, and otherwise when
+# a step starts (on_step_started) or from a scheduling poll that saw no step
+# start since the previous one, not from a poll that follows a step start.
 _LOAD_INFLIGHT_BLOCKS = envs.TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS
+
+# The engine also launches the next piece as soon as the last one lands,
+# polling every _STREAM_TICK_S while it waits for the step in flight
+# (TPU_DEFER_STEP's wait), so pieces stream back to back under the forward
+# instead of one per step. A piece is not launched when its expected time (the
+# last piece's, scaled to its size) would carry it past the step's deadline,
+# so it does not cross the step boundary. The wait runs on the engine core's
+# thread, like scheduling, so its polls (which also finalize and retry store
+# jobs) never race schedule() or drain_jobs().
+_STREAM_TICK_S = 0.002
 
 _DEFAULT_CONTROLLER_PORT = 51515
 
@@ -437,6 +447,14 @@ class RaidenOffloadingManager(OffloadingManager):
         self._queued_loads: deque[_QueuedLoad] = deque()
         self._local_loads_in_flight = 0
         self._step_started_since_poll = False
+        # The pieces in flight (first launch time, sub-blocks) and the last
+        # landed pieces' seconds per sub-block, as the polls saw them.
+        self._piece_launch: tuple[float, int] | None = None
+        self._piece_s_per_block = 0.0
+        if _LOAD_INFLIGHT_BLOCKS > 0:
+            from vllm_torchtpu.core import deferred_step
+
+            deferred_step.add_wait_hook(self.stream_loads)
 
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
@@ -1305,6 +1323,32 @@ class RaidenOffloadingManager(OffloadingManager):
         self._step_started_since_poll = True
         self._launch_queued_loads()
 
+    def stream_loads(self, deadline: float) -> float | None:
+        """Engine-wait hook: polls the load pieces in flight and launches the
+        next one when they have landed and it can land before `deadline` (a
+        time.monotonic() value). Returns when to poll again, or None when no
+        load is queued or in flight. Its polls also finalize and retry store
+        jobs, which is safe on the engine thread (see _STREAM_TICK_S)."""
+        if not self._admissions:
+            # Nothing can be in flight without an admission to poll.
+            self._local_loads_in_flight = 0
+        if not self._queued_loads and not self._local_loads_in_flight:
+            return None
+        if self._local_loads_in_flight:
+            launch = self._piece_launch
+            self._poll_once()
+            if not self._local_loads_in_flight and launch is not None:
+                # Only a landing a wait poll saw times a piece: a scheduling
+                # poll sees it up to a step late.
+                launched, blocks = launch
+                self._piece_s_per_block = (time.monotonic() - launched) / blocks
+        now = time.monotonic()
+        if not self._local_loads_in_flight and self._queued_loads:
+            n = min(_LOAD_INFLIGHT_BLOCKS, len(self._queued_loads[0].sub_hashes))
+            if now + n * self._piece_s_per_block < deadline:
+                self._launch_queued_loads()
+        return now + _STREAM_TICK_S
+
     def _launch_queued_loads(self) -> None:
         """Launches queued local load sub-blocks, oldest job first, while
         fewer than _LOAD_INFLIGHT_BLOCKS are in flight."""
@@ -1324,6 +1368,8 @@ class RaidenOffloadingManager(OffloadingManager):
             if not queued.sub_hashes:
                 self._queued_loads.popleft()
             if self._store.load(sub_hashes, device_ids):
+                launched, blocks = self._piece_launch or (time.monotonic(), 0)
+                self._piece_launch = (launched, blocks + len(sub_hashes))
                 self._local_loads_in_flight += len(sub_hashes)
                 continue
             # Fail the launch and the rest of the job's local part; its
@@ -1449,6 +1495,12 @@ class RaidenOffloadingManager(OffloadingManager):
                 )
             if self._local_loads_in_flight < 0:
                 self._local_loads_in_flight = 0
+            if not self._local_loads_in_flight:
+                self._piece_launch = None
+        elif self._local_loads_in_flight:
+            # No local load is pending, so none is in flight either.
+            self._local_loads_in_flight = 0
+            self._piece_launch = None
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
             results.append((done, failed))

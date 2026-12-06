@@ -258,6 +258,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TPU_MOE_TP_DECODE_NVFP4_DP", False),
         ("TPU_PREFIX_AWARE_SHORT_TOKENS", 0),
         ("TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE", False),
+        ("TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS", 0),
     ],
 )
 def test_migrated_knob_defaults(monkeypatch, name, expected):
