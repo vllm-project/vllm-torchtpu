@@ -2125,12 +2125,13 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        scores=None,
     ):
-        """Scores for one window of the flat token axis, in a private buffer."""
+        """Scores for one window of the flat token axis, in a private buffer
+        (or into `scores`, which the passes then donate onward)."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
         # XLA would common the identical per-chunk fills into one buffer then clone
         # it back out (~370us on 1GB of scores). `row_lengths` bounds the reads.
-        scores = None
         for spec, pass_meta, start_end in passes:
             if callable(pass_meta):
                 # TPU_STREAMIDX_SHARED_META: a DECODE schedule built here, in
@@ -2284,13 +2285,20 @@ def streamindex_topk(
             elif (skip_empty_decode and num_chunks == 1) or (
                 skip_empty_decode_chunked and num_chunks > 1 and m == 0
             ):
-                # The DECODE passes cover [0, distribution[1]); with it empty,
-                # the MIXED pass alone allocates the buffer and writes every row
-                # it would have written behind them.
+                # The DECODE passes cover [0, distribution[1]) and the MIXED
+                # pass the rows after it, so their order does not matter: the
+                # MIXED pass runs first and allocates the buffer, and only the
+                # DECODE passes sit behind the cond (an empty range skips them).
+                # Keeping the large MIXED kernel out of the cond's branches
+                # keeps the branch return cheap.
+                decode_only = tuple(
+                    p for p in chunk_passes if p[0]["case"] != MlaCase.MIXED
+                )
                 scores = jax.lax.cond(
                     distribution[1] > 0,
-                    lambda f=scores_for, p=chunk_passes: f(p),
-                    lambda f=scores_for, p=mixed_only: f(p),
+                    lambda s, f=scores_for, p=decode_only: f(p, scores=s),
+                    lambda s: s,
+                    scores_for(mixed_only),
                 )
             else:
                 scores = scores_for(chunk_passes)
