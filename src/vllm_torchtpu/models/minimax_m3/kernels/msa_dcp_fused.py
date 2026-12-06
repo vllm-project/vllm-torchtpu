@@ -34,7 +34,10 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
    and the decode work list (`msa_attention_lse._work_list_kernel`) in VMEM,
    copied to SMEM;
 3. the sparse attention as `msa_attention_lse._kernel` itself (the served
-   kernel's body, called over every tile of the step at once);
+   kernel's body, called over every tile of the step at once), its first
+   groups' page copies started as soon as the work list is in SMEM, ahead
+   of the wait for the partner's query heads (a Shared layer's work list
+   comes from HBM: its copy runs under the barrier);
 4. remote DMAs of the partner's heads' partial and LSE into its VMEM, one
    per tile as soon as the tile is done (under the later tiles' attention),
    and the LSE merge (plus, 4-bit, the inverse rotation) of this rank's heads
@@ -365,6 +368,97 @@ def _body(
         to_bases = pltpu.make_async_copy(bases_v, bases_s, local_sem.at[1])
         to_bases.start()
 
+    # The served attention body over all the step's tiles in one grid step
+    # (3. below; its first page copies start earlier, in 1. or 2.). Each
+    # tile's partial of the partner's heads, and its lse row, go to the
+    # partner as soon as the tile is done, under the later tiles' attention.
+    def send_tile(tile):
+        rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
+        _remote(
+            part_o.at[theirs, rows],
+            recv_o.at[:, rows],
+            send_sem.at[2],
+            recv_sem.at[2],
+            axis,
+            other,
+            interpret,
+        ).start()
+        _remote(
+            part_lse.at[:, pl.ds(tile, 1)],
+            recv_lse.at[:, pl.ds(tile, 1)],
+            send_sem.at[3],
+            recv_sem.at[3],
+            axis,
+            other,
+            interpret,
+        ).start()
+
+    work = work_s.at[0]
+    fp4 = scale_hbm_ref is not None
+    fp4_in = (scale_hbm_ref,) if fp4 else ()
+    fp4_scratch = (scale_buf_ref, scale_sem_ref) if fp4 else ()
+    fp4_rows = {}
+    if fp4:  # a run-time row: the layers sharing a scale page run one kernel
+        scale_row = scale_row_ref[0]
+        fp4_rows = {"fp4_rows": (scale_row, scale_row + 1)}
+
+    def attend(first_copies=""):
+        """The attention body; `first_copies` "start" only starts the
+        first groups' page copies (`msa_attention_lse._kernel`)."""
+        if pair and first_copies == "start":  # `_pair_loop` starts its own
+            return
+        msa_attention_lse._kernel(
+            work.at[pl.ds(offsets[0], union_len)],
+            work.at[pl.ds(offsets[1], max_groups)],
+            work.at[pl.ds(offsets[2], max_groups)],
+            page_table_ref,
+            head_ref,
+            tile_offset_ref,
+            q_all,
+            keys_ref,
+            local_page_ref,
+            local_limit_ref,
+            kv_hbm_ref,
+            *fp4_in,
+            part_o,
+            part_lse,
+            m_ref,
+            l_ref,
+            acc_ref,
+            buf_ref,
+            sem_ref,
+            *fp4_scratch,
+            sm_scale=sm_scale,
+            **fp4_rows,
+            block_start_ref=work.at[pl.ds(offsets[3], 2)],
+            tiles_per_step=tiles,
+            groups_per_tile=groups_per_tile,
+            transposed=False,
+            step_widths=step_widths,
+            carry_full_width=True,
+            pages_per_step=pages_per_step,
+            precision=msa_attention_lse.max_free_levers() | levers,
+            table_rows=table_rows,
+            pair=pair,
+            tile_done=None if pair else send_tile,
+            page_ids=(
+                None
+                if ids_layout is None
+                else (
+                    work.at[pl.ds(ids_layout[0], union_len)],
+                    work[ids_layout[1]] == 1,
+                )
+            ),
+            first_copies="" if pair else first_copies,
+        )
+
+    # Given: the "return" call's work list (HBM) to SMEM, under the barrier.
+    to_smem = pltpu.make_async_copy(
+        work_in_ref if given else work_v, work_s, local_sem.at[0]
+    )
+    if given:
+        to_smem.start()
+
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
     if not interpret:  # the CPU interpreter runs the ranks in lockstep
@@ -398,6 +492,9 @@ def _body(
         interpret,
     ).start()
     q_all[mine_heads] = q_ref[...]
+    if given:  # the first groups' pages copy under the query exchange
+        to_smem.wait()
+        attend("start")
     if not given:
         cand_all[me] = cand_ref[...]
     if ids_build:
@@ -461,91 +558,20 @@ def _body(
             offsets=offsets,
             page_ids=page_ids,
         )
-    # Given: the same keys as the "return" call's, so its work list (HBM).
-    to_smem = pltpu.make_async_copy(
-        work_in_ref if given else work_v, work_s, local_sem.at[0]
-    )
-    to_smem.start()
+    if not given:
+        to_smem.start()
     if work_out_ref is not None:  # for the Shared layer's call (HBM)
         work_out = pltpu.make_async_copy(work_v, work_out_ref, local_sem.at[2])
         work_out.start()
-    to_smem.wait()
+    if not given:
+        to_smem.wait()
+        attend("start")
     # The partner's query heads are first read here: their copy overlaps
-    # the merge and the work list.
+    # the merge and the work list (given: the keys), and the first pages'.
     _wait(q_all.at[theirs], recv_sem.at[0])
 
-    # 3. The served attention body over all the step's tiles in one grid step.
-    # Each tile's partial of the partner's heads, and its lse row, go to the
-    # partner as soon as the tile is done, under the later tiles' attention.
-    def send_tile(tile):
-        rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
-        _remote(
-            part_o.at[theirs, rows],
-            recv_o.at[:, rows],
-            send_sem.at[2],
-            recv_sem.at[2],
-            axis,
-            other,
-            interpret,
-        ).start()
-        _remote(
-            part_lse.at[:, pl.ds(tile, 1)],
-            recv_lse.at[:, pl.ds(tile, 1)],
-            send_sem.at[3],
-            recv_sem.at[3],
-            axis,
-            other,
-            interpret,
-        ).start()
-
-    work = work_s.at[0]
-    fp4 = scale_hbm_ref is not None
-    fp4_in = (scale_hbm_ref,) if fp4 else ()
-    fp4_scratch = (scale_buf_ref, scale_sem_ref) if fp4 else ()
-    fp4_rows = {}
-    if fp4:  # a run-time row: the layers sharing a scale page run one kernel
-        scale_row = scale_row_ref[0]
-        fp4_rows = {"fp4_rows": (scale_row, scale_row + 1)}
-    msa_attention_lse._kernel(
-        work.at[pl.ds(offsets[0], union_len)],
-        work.at[pl.ds(offsets[1], max_groups)],
-        work.at[pl.ds(offsets[2], max_groups)],
-        page_table_ref,
-        head_ref,
-        tile_offset_ref,
-        q_all,
-        keys_ref,
-        local_page_ref,
-        local_limit_ref,
-        kv_hbm_ref,
-        *fp4_in,
-        part_o,
-        part_lse,
-        m_ref,
-        l_ref,
-        acc_ref,
-        buf_ref,
-        sem_ref,
-        *fp4_scratch,
-        sm_scale=sm_scale,
-        **fp4_rows,
-        block_start_ref=work.at[pl.ds(offsets[3], 2)],
-        tiles_per_step=tiles,
-        groups_per_tile=groups_per_tile,
-        transposed=False,
-        step_widths=step_widths,
-        carry_full_width=True,
-        pages_per_step=pages_per_step,
-        precision=msa_attention_lse.max_free_levers() | levers,
-        table_rows=table_rows,
-        pair=pair,
-        tile_done=None if pair else send_tile,
-        page_ids=(
-            None
-            if ids_layout is None
-            else (work.at[pl.ds(ids_layout[0], union_len)], work[ids_layout[1]] == 1)
-        ),
-    )
+    # 3. The attention body.
+    attend("started")
 
     # 4. The partner's partials of this rank's heads and its LSEs (`pair`:
     # all sent here).
