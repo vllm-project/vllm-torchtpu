@@ -344,6 +344,7 @@ class StepServeProgram:
                 layers=tuple(int(x) for x in g["layers"]),
             )
         self.kv_source = kv_source_of(operands, writes, binding)
+        self.key_source = key_source_of(operands, writes, binding)
         self.module = None
         key = None
         # The rank at each mesh index the build laid its rank statics for
@@ -765,6 +766,40 @@ def kv_source_of(operands, writes, binding: wi.Binding):
     if words % pairs or words // pairs < binding.rows:
         return None
     return KvSource("qsa_kvrow", "qsa_kvn", pairs, wi.POOL_PAGE[0])
+
+
+def key_source_of(operands, writes, binding: wi.Binding):
+    """The compressed-key class's write set source where the program lays
+    Compare's per-owner key and ring tables for both its table sets (the
+    index item's own requests and the other row shards'): a qsa_keys class,
+    each set's scal, req, ctab (a block an owner group) and rtab (a block a
+    QSA layer), and the DCP world of the paired KV class; None otherwise."""
+    from vllm_torchtpu.runner import w0_tables as wt
+
+    ops = {o.name: o for o in operands}
+    layers = len(binding.qsa_layers)
+    groups = -(-layers // wt.CK_SLOTS)
+    if not any(w["class"] == "qsa_keys" for w in writes):
+        return None
+    worlds = [int(w["dcp_world"]) for w in writes if w.get("dcp_world")]
+    sets = tuple(
+        wt.KeyTables(f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab")
+        for p in ("", "w")
+    )
+
+    def words(name):
+        return int(np.prod(ops[name].shape)) if name in ops else 0
+
+    for t in sets:
+        if not (words(t.scal) and words(t.req)):
+            return None
+        if not words(t.ctab) or words(t.ctab) % groups:
+            return None
+        if not words(t.rtab) or words(t.rtab) % layers:
+            return None
+    if len(set(worlds)) != 1:
+        return None
+    return wt.KeySource(sets, layers, worlds[0])
 
 
 def _field_detail(field: str, mine: Any, stored: Any) -> str:

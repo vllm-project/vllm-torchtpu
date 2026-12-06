@@ -314,8 +314,11 @@ class Program(Protocol):
     # Whether ``host_step`` can fill the program's host-filled operands.
     host_ready: bool
     # Where the paired KV class's rows per layer pair come from
-    # (runner/w0_step.py ``KvSource``); None while there is no such source.
+    # (runner/w0_tables.py ``KvSource``); None while there is no such source.
     kv_source: Any
+    # Where the compressed-key class's key blocks and rings come from
+    # (runner/w0_tables.py ``KeySource``); None while there is no such source.
+    key_source: Any
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -539,6 +542,7 @@ class TestDoubleProgram:
     packer_uploads = 0  # the norm is computed on the device
     host_ready = True
     kv_source = None
+    key_source = None
     rank_order = None
 
     def __init__(

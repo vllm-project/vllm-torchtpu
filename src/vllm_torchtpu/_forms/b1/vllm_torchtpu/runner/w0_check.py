@@ -127,6 +127,13 @@ def parse_options(raw: str) -> tuple[str, Schedule]:
 # Gate 3 -------------------------------------------------------------------------------
 
 
+# Bounds of the compressed-key class's regions (runner/w0_step.py
+# ``KEY_REGIONS``): the ring tags exact; the keys and raw ring keys (bf16)
+# with no bound of their own yet, reported, and failing only on a NaN or inf.
+EXACT = "exact"
+KEY_BOUNDS = {"keys": None, "ring": None, "tags": EXACT}
+
+
 def region_bounds(regions: Sequence[tuple[str, int, int]]) -> tuple[float, ...]:
     """Each named region's bound: the state region gate 1's state bound,
     every other region (conv window, log, log conv inputs) its rows bound."""
@@ -245,13 +252,15 @@ def shadow_verdict(
     streams: tuple[np.ndarray, np.ndarray],
     top1: tuple[np.ndarray, np.ndarray],
     sink: tuple[np.ndarray, np.ndarray],
-    written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
+    written: Sequence[tuple[str, np.ndarray, int, Sequence[Any]]],
     live_rows: int,
     ctx: Sequence[int],
     planes: Sequence[tuple[str, np.ndarray, int, Sequence[str], int]] = (),
 ) -> ShadowVerdict:
     """The verdict of one shadow step: (W0, stock) pairs of each output, per
-    row class ``(name, compare stats, used spans, region bounds)`` and per
+    row class ``(name, compare stats, used spans, region bounds)`` (a bound a
+    largest max-diff / max-ref ratio; ``EXACT`` no unequal word; None only
+    finite) and per
     byte-plane class ``(name, compare_planes stats, used spans, plane
     names, bytes a span)``: a plane fails past ``KV_CODE_STEPS``, with a NaN
     byte, or with more than ``KV_ONE_STEP_SHARE_MAX`` of its bytes one code
@@ -279,7 +288,16 @@ def shadow_verdict(
         errs = region_errors(stats, used, len(bounds))
         m[f"written_{name}"] = errs
         for r, (e, bound) in enumerate(zip(errs, bounds)):
-            if not e["max_rel"] <= bound:
+            if bound == EXACT:
+                if e["unequal_words"]:
+                    reasons.append(
+                        f"written {name} region {r}: {e['unequal_words']} unequal "
+                        "words, exact"
+                    )
+            elif bound is None:
+                if not np.isfinite(e["max_rel"]):
+                    reasons.append(f"written {name} region {r}: NaN or inf")
+            elif not e["max_rel"] <= bound:
                 reasons.append(
                     f"written {name} region {r} max_rel {e['max_rel']:.4g} > {bound}"
                 )

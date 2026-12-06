@@ -301,6 +301,97 @@ class KvSource:
         return kv_spans(rows, np.full(self.pairs, n), self.page_rows)
 
 
+# Compare's QSA request tables (templates/qsa_cfg.py): REQ words a request,
+# its context, new rows and first compressed-table word; the scal words'
+# member and request count.
+REQ_WORDS = 16
+R_CTX, R_NEW, R_CTAB = 1, 2, 10
+S_RANK, S_NREQ = 0, 2
+# The packed compressed-key page (templates/qsa_math.py): groups of a 512-token
+# unit (a page entry's owned groups), pair rows of a layer's slot, the block
+# of 8 pair rows (16 keys) a completed key is merged into, and the rows of a
+# raw ring page the ring and its tags take.
+CK_UNIT = 128
+CK_SLOT_ROWS = 64
+KEY_BLOCK_ROWS = 8
+RING_ROWS = 3
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyTables:
+    """One set of a step's compressed-key and ring write tables: the index
+    item's own requests (qsai_scal, qsai_req, qsai_ctab, qsai_rtab) or the
+    other row shards' (qsai_wscal, qsai_wreq, qsai_wctab, qsai_wrtab)."""
+
+    scal: str
+    req: str
+    ctab: str
+    rtab: str
+
+
+@dataclasses.dataclass(frozen=True)
+class KeySource:
+    """Where a step's compressed-key and ring write set comes from (Compare's
+    qsa_index and qsa_dcpwrites over its per-owner tables): for each table
+    set and each of its first ``scal[S_NREQ]`` requests q, every QSA layer's
+    ring, rows [0, ``RING_ROWS``) of page ``rtab`` block o [q]; and where the
+    step completes a group g (its first position = 3 mod 4 at or after the
+    context, inside the step) whose unit the rank's member owns
+    (``(g // CK_UNIT) % world == scal[S_RANK]``), each layer's block of
+    ``KEY_BLOCK_ROWS`` pair rows holding it: page ``ctab`` block grp
+    [req[R_CTAB] + go // CK_UNIT], row ``CK_SLOT_ROWS`` s + (go % CK_UNIT) //
+    16 * 8, with go the group's owned index and (grp, s) the layer's owner
+    group and slot (``CK_SLOTS`` slots a group, in model order)."""
+
+    sets: tuple[KeyTables, ...]
+    layers: int
+    world: int
+    ratio: int = 4
+
+    def capacity(self, shapes: dict) -> int:
+        """Spans of each kind (keys, rings) a step can hold: every request
+        slot of every set, every layer."""
+        reqs = sum(int(np.prod(shapes[t.req])) // REQ_WORDS for t in self.sets)
+        return reqs * self.layers
+
+    def spans(self, host: dict[str, np.ndarray]):
+        """((key pages, key first rows), (ring pages, ring first rows)) of
+        the step, each padded with page -1 to ``capacity``."""
+        groups = -(-self.layers // CK_SLOTS)
+        kp, kr, rp = [], [], []
+        cap = 0
+        for t in self.sets:
+            scal = np.asarray(host[t.scal]).reshape(-1)
+            req = np.asarray(host[t.req]).reshape(-1)
+            ctab = np.asarray(host[t.ctab]).reshape(groups, -1)
+            rtab = np.asarray(host[t.rtab]).reshape(self.layers, -1)
+            cap += (req.size // REQ_WORDS) * self.layers
+            member = int(scal[S_RANK])
+            for q in range(int(scal[S_NREQ])):
+                ctx, new, base = (
+                    int(req[REQ_WORDS * q + f]) for f in (R_CTX, R_NEW, R_CTAB)
+                )
+                rp.extend(int(rtab[o, q]) for o in range(self.layers))
+                e0 = ctx + (3 - ctx % 4)
+                g = e0 // self.ratio
+                if not (e0 < ctx + new and (g // CK_UNIT) % self.world == member):
+                    continue
+                go = (g // (CK_UNIT * self.world)) * CK_UNIT + g % CK_UNIT
+                row = (go % CK_UNIT) // 16 * 8
+                for o in range(self.layers):
+                    grp, slot = divmod(o, CK_SLOTS)
+                    kp.append(int(ctab[grp, base + go // CK_UNIT]))
+                    kr.append(CK_SLOT_ROWS * slot + row)
+
+        def pad(pages, rows):
+            p = np.full(cap, -1, np.int32)
+            r = np.zeros(cap, np.int32)
+            p[: len(pages)], r[: len(rows)] = pages, rows
+            return p, r
+
+        return pad(kp, kr), pad(rp, [0] * len(rp))
+
+
 def kv_spans(
     kvrow: np.ndarray, kvn: np.ndarray, page_rows: int
 ) -> tuple[np.ndarray, np.ndarray]:
