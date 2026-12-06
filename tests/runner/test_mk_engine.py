@@ -2408,6 +2408,38 @@ def test_export_key_does_not_read_the_share_order(tmp_path, monkeypatch, built_f
     assert len(seen) == 2 and seen[0] == seen[1]
 
 
+def test_the_bind_records_whether_the_export_key_signs_its_parts(
+    tmp_path, monkeypatch, built_for_xla
+):
+    """Every bind's record carries parts_signed: false on this wrapper, whose
+    export key holds no part signatures (its inputs have no "parts"), and the
+    field leaves the key's inputs as they were."""
+    from vllm_torchtpu.runner import mk_export
+    from vllm_torchtpu.runner import mk_program as MP
+
+    op = MP.CutOp.__new__(MP.CutOp)
+    op.root, op.cfg, op.rows, op.info, op.rank = str(tmp_path), {"a": 1}, 64, {}, 0
+    sv = types.SimpleNamespace(
+        db=types.SimpleNamespace(program=types.SimpleNamespace(side_effects=False)),
+        order=["x", "y"],
+        outs=["z"],
+        share_rule=lambda: None,
+    )
+    op.spec = None
+    seen = []
+    monkeypatch.setenv("TPU_MK_CUT_EXPORT", str(tmp_path / "export"))
+    monkeypatch.delenv("TPU_MK_CUT_EXPECT_KEY", raising=False)
+    monkeypatch.setattr(
+        mk_export, "key", lambda inputs: seen.append(dict(inputs)) or "k"
+    )
+    monkeypatch.setattr(
+        mk_export, "load", lambda f, n: ("the step", {"side_effects": "checked"})
+    )
+    assert op._lowered_step(sv, None, [], []) == "the step"
+    assert op.info["parts_signed"] is False
+    assert len(seen) == 1 and "parts" not in seen[0] and "parts_signed" not in seen[0]
+
+
 def test_the_bind_refuses_a_share_rule_this_wrapper_does_not_lay(
     tmp_path, monkeypatch, built_for_xla
 ):

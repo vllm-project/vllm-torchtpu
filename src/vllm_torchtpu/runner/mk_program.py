@@ -3290,6 +3290,10 @@ class CutOp(ProgramOp):
                 inputs["writer_sha256"] = hashlib.sha256(f.read()).hexdigest()
         name = mk_export.key(inputs)
         self.info["export_key"] = name
+        # Whether the export key holds each part's signature ("parts" in its
+        # inputs), written in every bind's record: true where the builder
+        # signs its parts into the key, false here, where it does not.
+        self.info["parts_signed"] = "parts" in inputs
         check_share_rule(rule, self.spec, rows)
         self.info["share_rule"] = rule
         self.info["arith_form"] = check_form(form, name, rows)
