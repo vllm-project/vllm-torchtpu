@@ -924,6 +924,54 @@ class TestTPURaidenConnectorScheduler:
 
         assert req.kv_transfer_params is None
 
+    @pytest.mark.parametrize("inline", [False, True])
+    def test_may_load_async_is_true_when_the_first_lookup_loads_async(self, inline):
+        """vLLM's --max-num-inflight-kv-loads queues a request by
+        may_load_async: true exactly when the first lookup starts an async
+        pull, and false once the pull is consumed or the params are rejected."""
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.request import Request
+
+        def request(request_id: str, **overrides: Any) -> Request:
+            req = Request(request_id, [1] * 33, SamplingParams(max_tokens=8), None)
+            req.kv_transfer_params = {
+                "req_id": f"prefill-{request_id}",
+                "uuid": 42,
+                "num_tokens": 32,
+                "src_controller_address": "source.test:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "prefill-engine",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 4,
+                "dst_tp_size": 1,
+                "dst_dcp_size": 1,
+                **overrides,
+            }
+            return req
+
+        connector = TPURaidenConnector.__new__(TPURaidenConnector)
+        connector.connector_scheduler = self.consumer
+        with patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=inline):
+            req = request("decode")
+            self.consumer.on_new_request(req)
+            asks = connector.may_load_async(req)
+            assert asks is (not inline)
+            assert self.consumer.get_num_new_matched_tokens(req, 0) == (32, asks)
+            req.kv_transfer_params["_remote_kv_processed"] = True
+            assert not connector.may_load_async(req)
+
+            rejected = request("rejected", uuid=0)
+            self.consumer.on_new_request(rejected)
+            assert not connector.may_load_async(rejected)
+
+            produced = request("produced")
+            self.producer.on_new_request(produced)
+            assert not self.producer.may_load_async(produced)
+
+            no_params = request("local")
+            no_params.kv_transfer_params = None
+            assert not connector.may_load_async(no_params)
+
     def test_build_meta_drains_reqs_to_send_and_load(self):
         self.producer.reqs_to_send = {"r1": "m1"}  # type: ignore[dict-item]
         send_meta = self.producer.build_connector_meta()

@@ -536,7 +536,6 @@ class TestTpuCompilerCache:
             "TPU_AUTO_PROFILE_START_STEP",
             "TPU_AUTO_PROFILE_NUM_STEPS",
             "TPU_AUTO_PROFILE_DIR",
-            "VLLM_TORCHTPU_IPC_KEY",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
@@ -555,9 +554,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
             "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
             "TPU_DEFER_STEP",
-            "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
             "TPU_PREFIX_AWARE_SHORT_PROMPTS",
-            "VLLM_TPU_FOLLOW_SHARED_PREFIX",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

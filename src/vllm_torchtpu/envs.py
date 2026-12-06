@@ -193,10 +193,8 @@ if TYPE_CHECKING:
     DP_SCHED_ENABLED: bool = False
     TPU_SHORT_PREFILL_FIRST_TOKENS: int = 0
     TPU_DEFER_STEP: bool = False
-    VLLM_TPU_FOLLOW_SHARED_PREFIX: bool = False
     TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
     TPU_PREFIX_AWARE_SHORT_TOKENS: int = 0
-    TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -332,14 +330,6 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_POOL_STAGING_BUDGET_MB: int = 0
     TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS: int = 0
-    TPU_SCHED_KV_PREFETCH_WAITING: int = 0
-    TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
-    TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
-    TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
-    TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
-    TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
-    TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
-    TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
@@ -1946,10 +1936,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before that step is expected to end instead of at its start
     # (core/deferred_step.py).
     "TPU_DEFER_STEP": env_bool("TPU_DEFER_STEP"),
-    # PrefixAwareScheduler: a running prefill whose next chunk another request
-    # has already cached waits instead of computing it, then takes the cached
-    # tokens (core/prefix_aware_scheduler.py). Exact; off computes every chunk.
-    "VLLM_TPU_FOLLOW_SHARED_PREFIX": env_bool("VLLM_TPU_FOLLOW_SHARED_PREFIX"),
     # PrefixAwareScheduler serves short prompts beside running longer
     # prefills (core/prefix_aware_scheduler.py, _short_prompt_limit says
     # which prompts are short).
@@ -1966,14 +1952,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step // chunk * step limit (core/prefix_aware_scheduler.py).
     "TPU_PREFIX_AWARE_SHORT_TOKENS": lambda: int(
         os.getenv("TPU_PREFIX_AWARE_SHORT_TOKENS", "0")
-    ),
-    # PrefixAwareScheduler: a waiting prompt whose first uncached block a
-    # running prefill is still computing waits until that block is cached
-    # (core/prefix_aware_scheduler.py). A tradeoff: the held prompt is
-    # admitted later and computes no prefix its sibling computes. Exact; off
-    # admits it at once.
-    "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": env_bool(
-        "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX"
     ),
     # PrefixAwareScheduler with short prompts first: while a short prompt
     # waits or is in prefill, the oldest running long prefill gets only the
@@ -2633,51 +2611,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS", 0
     ),
-    # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
-    # up to this many waiting requests start their remote KV pull while every
-    # slot is taken, so a freed slot is refilled on the next step. 0 = off.
-    "TPU_SCHED_KV_PREFETCH_WAITING": env_nonnegative_int(
-        "TPU_SCHED_KV_PREFETCH_WAITING", 0
-    ),
-    # Free scheduler blocks a prefetched pull must leave for the running set
-    # beyond the in-flight loads' reservation.
-    "TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS": env_nonnegative_int(
-        "TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS", 64
-    ),
-    # PrefixAwareScheduler: also count the whole chunks the offload tier holds
-    # right past a request's HBM hit as warm (core/prefix_aware_scheduler.py),
-    # so a session HBM evicted but the tier kept is not ranked fully cold.
-    "TPU_PREFIX_AWARE_TIER_WARMTH": env_bool(
-        "TPU_PREFIX_AWARE_TIER_WARMTH", default=False
-    ),
-    # PrefixAwareScheduler: most offload-tier chunks probed per request for tier
-    # warmth (64 chunks x 4096 tokens = 256K). Past the cap, the rest of a long
-    # prompt the tier holds still ranks as cold.
-    "TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS": env_nonnegative_int(
-        "TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", 64
-    ),
-    # PrefixAwareScheduler: a request that has waited longer than this many
-    # seconds is admitted ahead of warmer requests, oldest first, so a saturated
-    # prefill does not starve long cold prompts. 0 turns aging off.
-    "TPU_PREFIX_AWARE_MAX_WAIT_S": env_float("TPU_PREFIX_AWARE_MAX_WAIT_S", 0.0),
-    # PrefixAwareScheduler: maximum number of long prefills (those admitting
-    # strictly more than TPU_PREFIX_AWARE_LONG_TOKENS HBM-uncached prompt
-    # tokens) that may run concurrently in prefill. 0 keeps admission
-    # unlimited; >= 1 serializes or bounds concurrent long prefills while
-    # letting warm/short turns bypass queued long prefills.
-    "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
-        "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
-    ),
-    # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
-    # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
-    "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
-        "TPU_PREFIX_AWARE_LONG_TOKENS", 8192
-    ),
-    # PrefixAwareScheduler: when True alongside TPU_PREFIX_AWARE_MAX_LONG_RUNNING
-    # > 0, allow admitting the next waiting long prefill in the same step when
-    # a running long prefill finishes its final chunk mid-step and short
-    # waiting prompts do not fill the remaining step token budget.
-    "TPU_PREFIX_AWARE_STEP_FILL": env_bool("TPU_PREFIX_AWARE_STEP_FILL", default=False),
     # Offload tier: serve the whole tier hit when no KV cache group is
     # annotated as an MTP/EAGLE drafter group. The pinned vLLM then flags every
     # group as a drafter group and pops the last chunk of every tier hit (vLLM

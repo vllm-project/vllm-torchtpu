@@ -807,6 +807,10 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def may_load_async(self, request: "Request") -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.may_load_async(request)
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
@@ -1297,6 +1301,27 @@ class TPURaidenConnectorScheduler:
         )
         params[_KV_PARAMS_REJECTED] = reason
         params["_remote_kv_processed"] = True
+
+    def may_load_async(self, request: "Request") -> bool:
+        """Whether ``get_num_new_matched_tokens`` may start an async load for
+        ``request``, so that vLLM's --max-num-inflight-kv-loads can start its
+        pull while the running set is full.
+
+        vLLM asks when the request enters a waiting queue, after
+        ``on_new_request`` has admitted or rejected its remote-KV params. The
+        Stage-3 params carry no ``do_remote_prefill``, which the base class
+        reads. A local prefix hit that covers the whole transfer makes this a
+        false positive, which only holds other async loads back until a
+        running slot frees.
+        """
+        if self.is_producer or dist_utils.get_raiden_inline_load():
+            return False
+        params = request.kv_transfer_params
+        return (
+            isinstance(params, dict)
+            and bool(params.get(_KV_PARAMS_ADMITTED))
+            and not params.get("_remote_kv_processed")
+        )
 
     def get_num_new_matched_tokens(
         self,

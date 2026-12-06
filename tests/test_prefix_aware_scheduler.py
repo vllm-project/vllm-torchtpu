@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+import inspect
 import random
 import time
 from collections import Counter, deque
@@ -42,15 +42,11 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_torchtpu.core import prefix_aware_scheduler
-from vllm_torchtpu.core.prefix_aware_scheduler import (
-    PrefixAwareScheduler,
-    _Follower,
-    _Rejoin,
-)
+from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
+from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
 
 def _make_request(
@@ -89,9 +85,6 @@ def _make_scheduler(
     window: int = 64,
     enable_caching: bool = True,
     raise_on_lookup: bool = False,
-    tier_warmth: bool = False,
-    connector: object | None = None,
-    max_wait_s: float = 0.0,
 ) -> PrefixAwareScheduler:
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     q = FCFSRequestQueue()
@@ -100,14 +93,12 @@ def _make_scheduler(
     s.waiting = q
     s.kv_holding_waiting = FCFSRequestQueue()
     s.policy = SchedulingPolicy.FCFS
+    s.short_prompt_tokens = None
     s.WINDOW = window
     s._paw_n = 0
     s._paw_cold_tokens = 0
     s._paw_prompt_tokens = 0
     s._paw_scoring_broken = False
-    s._init_tier_warmth(tier_warmth)
-    s._init_aging(max_wait_s)
-    s.connector = connector
 
     coordinator = MagicMock()
 
@@ -124,152 +115,13 @@ def _make_scheduler(
 
     kvm = MagicMock()
     kvm.enable_caching = enable_caching
-    kvm.prefix_cache_lookup_enabled.side_effect = lambda request: (
-        enable_caching and not request.skip_reading_prefix_cache
-    )
     kvm.coordinator = coordinator
     s.kv_cache_manager = kvm
     return s
 
 
-# --- Offload-tier warmth (TPU_PREFIX_AWARE_TIER_WARMTH) ---------------------
-
-_CHUNK_TOKENS = 4096
-_HASHES_PER_CHUNK = 16
-_HASH_TOKENS = _CHUNK_TOKENS // _HASHES_PER_CHUNK
-
-
-def _hashed_request(request_id: str, num_tokens: int, arrival_time: float):
-    r = _make_request(request_id, num_tokens=num_tokens, arrival_time=arrival_time)
-    r.block_hashes = [
-        f"{request_id}:{i}".encode() for i in range(num_tokens // _HASH_TOKENS)
-    ]
-    return r
-
-
-def _chunk_key(request: SimpleNamespace, chunk: int) -> bytes:
-    from vllm.v1.kv_offload.base import make_offload_key
-
-    return make_offload_key(
-        request.block_hashes[(chunk + 1) * _HASHES_PER_CHUNK - 1], 0
-    )
-
-
-class _FakeTierManager:
-    """Answers tier probes from a key set; records each probe's keys.
-
-    Mirrors RaidenOffloadingManager.probe_warm_chunks: the number of leading
-    keys that are held (`keys`) or still being stored (`pending`).
-    """
-
-    def __init__(self, keys=(), pending=(), fail=False):
-        self.keys = set(keys)
-        self.pending = set(pending)
-        self.fail = fail
-        self.calls = 0
-        self.probed: list[list[bytes]] = []
-
-    def probe_warm_chunks(self, keys):
-        self.calls += 1
-        keys = list(keys)
-        self.probed.append(keys)
-        if self.fail:
-            raise RuntimeError("simulated store failure")
-        warm = 0
-        for key in keys:
-            if key not in self.keys and key not in self.pending:
-                break
-            warm += 1
-        return warm
-
-
-def _offload_connector(
-    manager,
-    num_groups: int = 1,
-    multi: bool = True,
-    is_eagle_group: bool = False,
-):
-    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
-
-    group = SimpleNamespace(
-        group_idx=0,
-        tokens_per_chunk=_CHUNK_TOKENS,
-        hashes_per_chunk=_HASHES_PER_CHUNK,
-        is_eagle_group=is_eagle_group,
-    )
-    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
-    sched._raiden_manager = manager
-    sched.config = SimpleNamespace(kv_group_configs=[group] * num_groups)
-    offload = SimpleNamespace(connector_scheduler=sched)
-    if not multi:
-        return offload
-    # A P/D producer child first, as in TPUMultiConnector configs.
-    return SimpleNamespace(_connectors=[SimpleNamespace(), offload])
-
-
 def test_default_knobs():
     assert PrefixAwareScheduler.WINDOW == 64
-    assert PrefixAwareScheduler.TIER_PROBE_MAX_CHUNKS == 64
-    assert PrefixAwareScheduler.MAX_WAIT_S == 0.0
-
-
-def test_env_knobs(monkeypatch):
-    from vllm_torchtpu import envs
-
-    monkeypatch.delenv("TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", raising=False)
-    monkeypatch.delenv("TPU_PREFIX_AWARE_MAX_WAIT_S", raising=False)
-    assert envs.TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS == 64
-    assert envs.TPU_PREFIX_AWARE_MAX_WAIT_S == 0.0
-    monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", "256")
-    monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_WAIT_S", "60")
-    assert envs.TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS == 256
-    assert envs.TPU_PREFIX_AWARE_MAX_WAIT_S == 60.0
-
-
-def test_aging_admits_a_long_waiting_cold_request_first():
-    now = time.time()
-    r_old = _make_request("old", num_tokens=600_000, arrival_time=now - 120)
-    r_new = _make_request("new", num_tokens=1000, arrival_time=now - 1)
-    warmth = {"old": 0, "new": 900}
-
-    s = _make_scheduler([r_old, r_new], warmth)
-    assert [r.request_id for r in s._select_waiting_queue_for_scheduling()] == [
-        "new",
-        "old",
-    ]
-    assert s._paw_aged == 0
-
-    s = _make_scheduler([r_old, r_new], warmth, max_wait_s=60.0)
-    assert [r.request_id for r in s._select_waiting_queue_for_scheduling()] == [
-        "old",
-        "new",
-    ]
-    assert s._paw_aged == 1
-
-
-def test_aged_requests_admit_oldest_first():
-    now = time.time()
-    r_warm = _make_request("warm_aged", num_tokens=5000, arrival_time=now - 90)
-    r_cold = _make_request("cold_older", num_tokens=5000, arrival_time=now - 200)
-    r_fresh = _make_request("fresh_warm", num_tokens=5000, arrival_time=now - 1)
-    s = _make_scheduler(
-        [r_warm, r_cold, r_fresh],
-        {"warm_aged": 4000, "cold_older": 0, "fresh_warm": 4999},
-        max_wait_s=60.0,
-    )
-    order = [r.request_id for r in s._select_waiting_queue_for_scheduling()]
-    assert order[0] == "cold_older"
-
-
-def test_preempted_still_outranks_aged():
-    now = time.time()
-    r_aged = _make_request("aged", num_tokens=5000, arrival_time=now - 300)
-    r_pre = _make_request(
-        "preempted", num_tokens=5000, arrival_time=now - 1, num_preemptions=1
-    )
-    s = _make_scheduler([r_aged, r_pre], {"aged": 0, "preempted": 0}, max_wait_s=60.0)
-    order = [r.request_id for r in s._select_waiting_queue_for_scheduling()]
-    assert order == ["preempted", "aged"]
 
 
 def test_promotes_warmest_within_window():
@@ -416,244 +268,20 @@ def test_coordinator_failure_falls_back_to_fcfs():
     assert s._paw_scoring_broken is True
 
 
-def _tier_resident_and_warm():
-    now = time.time()
-    # HBM evicted this 25-chunk session; the tier holds its first 24 chunks,
-    # so it needs ~4k tokens of compute.
-    resident = _hashed_request("resident", num_tokens=25 * 4096, arrival_time=now - 10)
-    # 20k tokens, 16k of them in HBM: 4k uncached, a bit more than `resident`
-    # once the tier counts.
-    warm = _hashed_request("warm", num_tokens=20_480 + 512, arrival_time=now - 5)
-    manager = _FakeTierManager(keys=[_chunk_key(resident, c) for c in range(24)])
-    return resident, warm, manager, {"resident": 0, "warm": 16_384}
-
-
-def test_tier_warmth_off_ranks_on_hbm_only():
-    resident, warm, manager, hbm = _tier_resident_and_warm()
-    s = _make_scheduler([resident, warm], hbm, connector=_offload_connector(manager))
-
-    q = s._select_waiting_queue_for_scheduling()
-    assert [r.request_id for r in q] == ["warm", "resident"]
-    assert manager.calls == 0
-
-
-def test_tier_warmth_promotes_tier_resident_request():
-    resident, warm, manager, hbm = _tier_resident_and_warm()
-    s = _make_scheduler(
-        [warm, resident], hbm, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    q = s._select_waiting_queue_for_scheduling()
-    assert [r.request_id for r in q] == ["resident", "warm"]
-    assert s._prefix_warmth(resident) == 24 * 4096
-
-
-def test_tier_probe_stops_at_first_miss_and_counts_pending_stores():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(
-        keys=[_chunk_key(r, 0), _chunk_key(r, 1), _chunk_key(r, 4)],
-        pending=[_chunk_key(r, 2)],
-    )
-    s = _make_scheduler(
-        [r], {"r": 0}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    # Chunks 0-2 (one still being stored), then chunk 3 misses.
-    assert s._prefix_warmth(r) == 3 * 4096
-
-
-def test_tier_probe_starts_at_the_hbm_hit():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in (2, 3, 4)])
-    s = _make_scheduler(
-        [r], {"r": 2 * 4096}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    assert s._prefix_warmth(r) == 5 * 4096
-
-
-def test_tier_probe_needs_a_chunk_aligned_hbm_hit():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(10)])
-    s = _make_scheduler(
-        [r], {"r": 4096 + 256}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    assert s._prefix_warmth(r) == 4096 + 256
-    assert manager.calls == 0
-
-
-def test_tier_probe_skips_nearly_warm_requests():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(10)])
-    s = _make_scheduler(
-        [r], {"r": 8 * 4096}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    # One whole chunk left past the hit: below TIER_PROBE_MIN_CHUNKS.
-    assert s._prefix_warmth(r) == 8 * 4096
-    assert manager.calls == 0
-
-
-def test_tier_probe_is_cached_until_the_hbm_hit_changes():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(4)])
-    hbm = {"r": 0}
-    s = _make_scheduler(
-        [r], hbm, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    assert s._prefix_warmth(r) == 4 * 4096
-    calls = manager.calls
-    assert s._prefix_warmth(r) == 4 * 4096
-    assert manager.calls == calls
-    hbm["r"] = 4096
-    assert s._prefix_warmth(r) == 4 * 4096
-    assert manager.calls > calls
-
-
-def test_tier_probe_failure_falls_back_to_hbm_only():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(fail=True)
-    s = _make_scheduler(
-        [r], {"r": 4096}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-
-    assert s._prefix_warmth(r) == 4096
-    assert s._tier_probe_broken is True
-    assert s._prefix_warmth(r) == 4096
-    assert manager.calls == 1
-
-
-def test_tier_warmth_needs_a_single_group_offloading_connector():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    keys = [_chunk_key(r, c) for c in range(10)]
-
-    no_connector = _make_scheduler([r], {"r": 0}, tier_warmth=True)
-    assert no_connector._prefix_warmth(r) == 0
-
-    plain = _make_scheduler(
-        [r], {"r": 0}, tier_warmth=True, connector=SimpleNamespace()
-    )
-    assert plain._prefix_warmth(r) == 0
-
-    two_groups = _make_scheduler(
-        [r],
-        {"r": 0},
-        tier_warmth=True,
-        connector=_offload_connector(_FakeTierManager(keys=keys), num_groups=2),
-    )
-    assert two_groups._prefix_warmth(r) == 0
-
-    single = _make_scheduler(
-        [r],
-        {"r": 0},
-        tier_warmth=True,
-        connector=_offload_connector(_FakeTierManager(keys=keys), multi=False),
-    )
-    # A hit covers at most num_tokens - 1 tokens: 9 whole chunks.
-    assert single._prefix_warmth(r) == 9 * 4096
-
-
-def test_tier_probe_accounts_for_flagged_eagle_group_tail_pop():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    # 3 chunks in tier -> 2 chunks usable when is_eagle_group=True.
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(3)])
-    s = _make_scheduler(
-        [r],
-        {"r": 0},
-        tier_warmth=True,
-        connector=_offload_connector(manager, is_eagle_group=True),
-    )
-    assert s._prefix_warmth(r) == 2 * 4096
-
-    # 1 chunk in tier -> dropped to 0 when is_eagle_group=True.
-    one_chunk = _FakeTierManager(keys=[_chunk_key(r, 0)])
-    s_one = _make_scheduler(
-        [r],
-        {"r": 0},
-        tier_warmth=True,
-        connector=_offload_connector(one_chunk, is_eagle_group=True),
-    )
-    assert s_one._prefix_warmth(r) == 0
-
-
-def test_tier_probe_caps_chunks_in_one_store_probe():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=100 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(100)])
-    s = _make_scheduler(
-        [r], {"r": 0}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-    assert s._prefix_warmth(r) == s.TIER_PROBE_MAX_CHUNKS * 4096
-    # One probe per request covers the whole capped run, not one per chunk.
-    assert manager.calls == 1
-    assert manager.probed == [
-        [_chunk_key(r, c) for c in range(s.TIER_PROBE_MAX_CHUNKS)]
-    ]
-
-
-def test_tier_probe_cap_follows_the_instance_setting():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=200 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(200)])
-    s = _make_scheduler(
-        [r], {"r": 0}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-    s.TIER_PROBE_MAX_CHUNKS = 160
-    assert s._prefix_warmth(r) == 160 * 4096
-    assert manager.calls == 1
-    assert len(manager.probed[0]) == 160
-
-
-def test_tier_probe_asks_for_the_chunks_past_the_hbm_hit():
-    now = time.time()
-    r = _hashed_request("r", num_tokens=10 * 4096, arrival_time=now)
-    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(10)])
-    s = _make_scheduler(
-        [r], {"r": 3 * 4096}, tier_warmth=True, connector=_offload_connector(manager)
-    )
-    # A hit covers at most num_tokens - 1 tokens: chunks 3-8 are probed.
-    assert s._prefix_warmth(r) == 9 * 4096
-    assert manager.probed == [[_chunk_key(r, c) for c in range(3, 9)]]
-
-
-def test_paw_tier_tokens_excludes_already_computed_requests():
-    now = time.time()
-    r1 = _hashed_request("r1", num_tokens=10 * 4096, arrival_time=now - 10)
-    r2 = _hashed_request("r2", num_tokens=10 * 4096, arrival_time=now - 5)
-    manager = _FakeTierManager(keys=[_chunk_key(r1, c) for c in range(4)])
-    s = _make_scheduler(
-        [r1, r2],
-        {"r1": 0, "r2": 0},
-        tier_warmth=True,
-        connector=_offload_connector(manager),
-    )
-    # First step probes r1 (4 chunks = 16384 tier tokens).
-    s._select_waiting_queue_for_scheduling()
-    assert s._paw_tier_tokens == 4 * 4096
-
-    # Once r1 has num_computed_tokens > 0, it does not re-credit cached tier tokens.
-    r1.num_computed_tokens = 9 * 4096
-    s._select_waiting_queue_for_scheduling()
-    assert s._paw_tier_tokens == 4 * 4096
-
-
-# PrefixAwareScheduler with VLLM_TPU_FOLLOW_SHARED_PREFIX on a real vLLM
-# scheduler and KV cache manager, driven step by step with a pipelined (async)
-# engine loop and a fake model runner.
+# ----------------------------------------------------------------------------
+# PrefixAwareScheduler on a real vLLM scheduler and KV cache manager, driven
+# step by step with a pipelined (async) engine loop and a fake model runner.
 #
 # Every scheduled chunk is checked against what the worker would hold: each
 # block a request reads before its chunk must hold KV of the same prompt prefix
 # (same block hash), written by a step that ran before this one.
+
+
+@pytest.fixture(autouse=True)
+def _same_step_prefix_hits(monkeypatch):
+    """The engine runs with the same-step prefix-hit patch; so do these tests."""
+    apply_patch(monkeypatch)
+
 
 BLOCK = 16
 CHUNK = 64
@@ -661,7 +289,6 @@ BUDGET = 192
 
 
 def make_scheduler(
-    follow: bool,
     num_blocks: int = 4000,
     max_model_len: int = 2048,
     budget: int = BUDGET,
@@ -714,16 +341,13 @@ def make_scheduler(
             )
         ],
     )
-    with patch.dict(os.environ, {"VLLM_TPU_FOLLOW_SHARED_PREFIX": str(int(follow))}):
-        scheduler = PrefixAwareScheduler(
-            vllm_config=vllm_config,
-            kv_cache_config=kv_cache_config,
-            structured_output_manager=StructuredOutputManager(vllm_config),
-            block_size=BLOCK,
-            log_stats=True,
-        )
-    assert scheduler.follow_shared_prefix is follow
-    return scheduler
+    return PrefixAwareScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=BLOCK,
+        log_stats=True,
+    )
 
 
 def make_request(request_id: str, prompt: list[int], max_tokens: int = 1) -> Request:
@@ -764,9 +388,7 @@ class Worker:
         cached = out.scheduled_cached_reqs
         for i, request_id in enumerate(cached.req_ids):
             block_ids = cached.new_block_ids[i]
-            if request_id in cached.resumed_req_ids:
-                self.tables[request_id] = list(block_ids[0])
-            elif block_ids is not None:
+            if block_ids is not None:
                 self.tables[request_id].extend(block_ids[0])
             starts[request_id] = cached.num_computed_tokens[i]
         for request_id, num_tokens in out.num_scheduled_tokens.items():
@@ -798,7 +420,6 @@ def model_output(out, requests: dict[str, Request], starts: dict) -> ModelRunner
         sampled.append([7] if end >= requests[request_id].num_prompt_tokens else [])
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={r: i for i, r in enumerate(req_ids)},
         sampled_token_ids=sampled,
         logprobs=None,
         prompt_logprobs_dict={},
@@ -807,12 +428,11 @@ def model_output(out, requests: dict[str, Request], starts: dict) -> ModelRunner
 
 
 def run_engine(
-    follow: bool,
     arrivals: dict[int, list[tuple[str, list[int]]]],
     max_steps: int = 2000,
     scheduler=None,
 ) -> Run:
-    scheduler = scheduler or make_scheduler(follow)
+    scheduler = scheduler or make_scheduler()
     worker = Worker()
     requests: dict[str, Request] = {}
     run = Run()
@@ -864,23 +484,6 @@ def sibling_arrivals():
     }
 
 
-def test_follower_skips_the_chunks_its_sibling_computes():
-    off = run_engine(False, sibling_arrivals())
-    on = run_engine(True, sibling_arrivals())
-    assert off.computed["follower"] >= 30 * BLOCK
-    assert on.computed["follower"] <= 6 * BLOCK + CHUNK
-    assert on.computed["leader"] == off.computed["leader"]
-    assert on.first_token_step["follower"] <= off.first_token_step["follower"] + 2
-    assert on.first_token_step["other"] <= off.first_token_step["other"]
-    assert on.reads_checked > 0
-
-
-def test_off_changes_nothing():
-    a = run_engine(False, sibling_arrivals())
-    b = run_engine(False, sibling_arrivals())
-    assert a.computed == b.computed and a.first_token_step == b.first_token_step
-
-
 def tree_arrivals(seed: int):
     rng = random.Random(seed)
     arrivals: dict[int, list] = {}
@@ -897,141 +500,17 @@ def tree_arrivals(seed: int):
     return arrivals
 
 
-@pytest.mark.parametrize("seed", range(12))
-def test_shared_trees_keep_every_read_correct(seed):
-    off = run_engine(False, tree_arrivals(seed))
-    on = run_engine(True, tree_arrivals(seed))
-    assert sum(on.computed.values()) <= sum(off.computed.values())
-    assert on.reads_checked > 0
-
-
 def test_read_check_fails_without_the_same_step_patch(monkeypatch):
     """The read check catches a request that reads a block its sibling writes
-    in the same step, which the same-step prefix-hit patch prevents."""
+    in the same step, which the same-step prefix-hit patch prevents. The
+    plugin applies the patch when the engine starts, so the lookup is
+    unpatched after the scheduler is built."""
+    scheduler = make_scheduler()
     monkeypatch.setattr(
-        BlockPool, "get_cached_block", BlockPool.get_cached_block.__wrapped__
+        BlockPool, "get_cached_block", inspect.unwrap(BlockPool.get_cached_block)
     )
     with pytest.raises(AssertionError, match="that step"):
-        run_engine(False, sibling_arrivals())
-
-
-def test_follower_needs_to_see_blocks_hashed_this_step(monkeypatch):
-    """Counting only blocks written before this step, the follower never sees
-    its chunk cached and computes it beside its sibling, as with follow off."""
-    off = run_engine(False, sibling_arrivals())
-    monkeypatch.setattr(prefix_aware_scheduler, "BLOCKS_HASHED_THIS_STEP", "x")
-    on = run_engine(True, sibling_arrivals())
-    assert on.computed["follower"] == off.computed["follower"]
-
-
-def test_rejoined_follower_keeps_its_running_place():
-    scheduler = make_scheduler(True)
-    restore = scheduler._restore_rejoined_places
-    checked = []
-
-    def checked_restore():
-        restore()
-        for request_id, rejoin in scheduler._rejoins.items():
-            request = scheduler.requests.get(request_id)
-            if request is None or request not in scheduler.running:
-                continue
-            place = scheduler.running.index(request)
-            before = [r.request_id for r in scheduler.running[:place]]
-            behind = {r.request_id for r in scheduler.running[place + 1 :]}
-            assert not behind & rejoin.ahead
-            assert not before or before[-1] in rejoin.ahead
-            checked.append(request_id)
-
-    scheduler._restore_rejoined_places = checked_restore
-    arrivals = sibling_arrivals()
-    arrivals[3] = [("late", prompt(5, 30 * BLOCK))]
-    run_engine(True, arrivals, scheduler=scheduler)
-    assert set(checked) == {"follower"}
-
-
-def test_follower_rejoins_under_a_connector_that_needs_kv_delivery():
-    """With a KV connector that hands off KV, a rejoin preempts the follower
-    dropping its in-flight output, as vLLM's own preemptions then do, and the
-    follower still takes its sibling's chunks and reads only written KV."""
-    scheduler = make_scheduler(True)
-    scheduler.requires_kv_delivery = True
-    preempt = scheduler._preempt_request
-    drops = {}
-
-    def recorded_preempt(request, timestamp, drop_stale_output=False):
-        drops[request.request_id] = drop_stale_output
-        preempt(request, timestamp, drop_stale_output=drop_stale_output)
-
-    scheduler._preempt_request = recorded_preempt
-    off = run_engine(False, sibling_arrivals())
-    on = run_engine(True, sibling_arrivals(), scheduler=scheduler)
-    assert drops == {"follower": True}
-    assert on.computed["follower"] <= 6 * BLOCK + CHUNK
-    assert on.computed["leader"] == off.computed["leader"]
-    assert on.reads_checked > 0
-
-
-def test_paused_scheduler_preempts_no_follower():
-    for state, kept in ((PauseState.PAUSED_NEW, True), (PauseState.UNPAUSED, False)):
-        scheduler = make_scheduler(True)
-        request = make_request("r", prompt(6, 8 * BLOCK))
-        scheduler.add_request(request)
-        request.status = RequestStatus.RUNNING
-        scheduler._followers["r"] = _Follower(cached_at_step_start=0)
-        scheduler._pause_state = state
-        scheduler._update_followers()
-        assert ("r" in scheduler._followers) is kept
-        assert request.status == RequestStatus.RUNNING
-        assert not scheduler._rejoins
-
-
-def test_follower_the_last_step_did_not_reach_waits_while_its_prefix_grows():
-    """A follower that the last step did not reach, for example because the
-    requests ahead of it used the token budget, is kept while its cached
-    prefix grows between step starts, and preempted once it stops."""
-    scheduler = make_scheduler(True)
-    request = make_request("r", prompt(9, 8 * BLOCK))
-    scheduler.requests["r"] = request
-    scheduler.running.append(request)
-    request.status = RequestStatus.RUNNING
-    request.num_computed_tokens = 2 * BLOCK
-    cached = iter([3 * BLOCK, 4 * BLOCK, 5 * BLOCK, 5 * BLOCK])
-    scheduler._cached_prompt_tokens = lambda r: next(cached)
-    scheduler._followers["r"] = _Follower()
-
-    for expected in (3 * BLOCK, 4 * BLOCK, 5 * BLOCK):
-        scheduler._update_followers()
-        assert scheduler._followers["r"].cached_at_step_start == expected
-        assert request.status == RequestStatus.RUNNING
-        assert not scheduler._rejoins
-
-    scheduler._update_followers()
-    assert request.status == RequestStatus.PREEMPTED
-    assert "r" in scheduler.reset_preempted_req_ids
-    assert "r" not in scheduler._followers
-    assert scheduler._rejoins["r"].computed_tokens == 2 * BLOCK
-    assert request not in scheduler.running
-
-
-def test_finished_and_waiting_requests_leave_or_keep_their_entries():
-    scheduler = make_scheduler(True)
-    waiting = make_request("waiting", prompt(7, 8 * BLOCK))
-    rejoined = make_request("rejoined", prompt(8, 8 * BLOCK))
-    for request in (waiting, rejoined):
-        scheduler.add_request(request)
-    waiting.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-    rejoined.status = RequestStatus.RUNNING
-    for request_id in ("aborted", "waiting", "rejoined"):
-        scheduler._rejoins[request_id] = _Rejoin(computed_tokens=0, ahead=frozenset())
-    scheduler._rejoins["rejoined"].hit_tokens = 4 * BLOCK
-    scheduler._followers["aborted"] = _Follower()
-
-    scheduler._update_followers()
-
-    assert set(scheduler._rejoins) == {"waiting"}
-    assert not scheduler._followers
-    assert scheduler._num_rejoins == 1
-    assert scheduler._num_followed_tokens == 4 * BLOCK
+        run_engine(sibling_arrivals(), scheduler=scheduler)
 
 
 # PrefixAwareScheduler with TPU_PREFIX_AWARE_SHORT_PROMPTS, driven one
@@ -1045,10 +524,8 @@ SHORT = CHUNKS_PER_STEP * CHUNKS_PER_STEP * CHUNK
 def short_first_scheduler(
     monkeypatch,
     on: bool = True,
-    follow: bool = False,
     budget: int = CHUNKS_PER_STEP * CHUNK,
     max_num_seqs: int = 8,
-    hold: bool = False,
     short_step: bool = False,
     compile_sizes: tuple[int, ...] = (16, CHUNK, 2 * CHUNK, BUDGET),
     num_blocks: int = 4000,
@@ -1058,12 +535,10 @@ def short_first_scheduler(
         "TPU_PREFIX_AWARE_SHORT_PROMPTS",
         ("first-short-step" if short_step else "first") if on else "off",
     )
-    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1" if hold else "0")
     monkeypatch.setenv(
         "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1" if take_oldest else "0"
     )
     return make_scheduler(
-        follow,
         budget=budget,
         max_num_seqs=max_num_seqs,
         compile_sizes=list(compile_sizes),
@@ -1085,7 +560,6 @@ def step(scheduler) -> dict[str, int]:
         out,
         ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=sampled,
         ),
     )
@@ -1125,29 +599,16 @@ def test_short_prompts_first_needs_a_step_of_two_chunks(monkeypatch, budget):
         short_first_scheduler(monkeypatch, budget=budget)
 
 
-@pytest.mark.parametrize(
-    "env, value",
-    [
-        ("TPU_PREFIX_AWARE_SHORT_PROMPTS", "first"),
-        ("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1"),
-    ],
-)
-def test_short_prompts_first_and_the_hold_need_the_fcfs_policy(monkeypatch, env, value):
-    monkeypatch.setenv(env, value)
+def test_short_prompts_first_needs_the_fcfs_policy(monkeypatch):
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_PROMPTS", "first")
     with pytest.raises(NotImplementedError, match="FCFS"):
-        make_scheduler(False, policy="priority")
-
-
-def test_the_hold_needs_prefix_caching(monkeypatch):
-    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1")
-    with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
-        make_scheduler(False, prefix_caching=False)
+        make_scheduler(policy="priority")
 
 
 def test_an_unknown_short_prompts_mode_is_refused(monkeypatch):
     monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_PROMPTS", "sometimes")
     with pytest.raises(ValueError, match="sometimes"):
-        make_scheduler(False)
+        make_scheduler()
 
 
 @pytest.mark.parametrize("take_oldest", [False, True])
@@ -1244,16 +705,6 @@ def test_short_prompts_take_the_oldest_long_chunk_only_with_short_prompts_first(
         short_first_scheduler(monkeypatch, on=False, take_oldest=True)
 
 
-def test_a_long_prefill_a_prompt_waits_for_keeps_its_chunk_from_short_prompts(
-    monkeypatch,
-):
-    scheduler = short_first_scheduler(monkeypatch, hold=True, take_oldest=True)
-    two_long_prefills(scheduler)
-    add(scheduler, "child", 2000 + 16, first_token=30_000)
-    add(scheduler, "short", 31, first_token=50_000)
-    assert step(scheduler) == {"long1": CHUNK - 31, "long2": CHUNK, "short": 31}
-
-
 def test_fewest_uncached_tokens_go_first(monkeypatch):
     scheduler = short_first_scheduler(monkeypatch)
     two_long_prefills(scheduler)
@@ -1329,16 +780,12 @@ def test_no_free_sequence_slot_means_no_reservation(monkeypatch):
 
 @pytest.mark.parametrize("take_oldest", [False, True])
 @pytest.mark.parametrize("short_step", [False, True])
-@pytest.mark.parametrize("follow", [False, True])
-def test_every_prompt_token_is_computed_once(
-    monkeypatch, follow, short_step, take_oldest
-):
+def test_every_prompt_token_is_computed_once(monkeypatch, short_step, take_oldest):
     rng = random.Random(0)
     sizes = [2, 22, 59, CHUNK + 1, 156, SHORT, SHORT + 1, 937]
     prompts = {f"r{i}": rng.choice(sizes) for i in range(24)}
     scheduler = short_first_scheduler(
         monkeypatch,
-        follow=follow,
         max_num_seqs=6,
         short_step=short_step,
         take_oldest=take_oldest,
@@ -1354,9 +801,11 @@ def test_every_prompt_token_is_computed_once(
                 num_tokens,
                 first_token=10_000 * int(request_id[1:]),
             )
+        # vLLM applies the chunk cap only beside another request.
+        alone = sum(scheduler.get_request_counts()) == 1
         scheduled = step(scheduler)
         assert sum(scheduled.values()) <= 2 * CHUNK
-        assert all(tokens <= CHUNK for tokens in scheduled.values())
+        assert alone or all(tokens <= CHUNK for tokens in scheduled.values())
         for request_id, tokens in scheduled.items():
             computed[request_id] += tokens
         if not pending and not scheduler.requests:
@@ -1367,32 +816,14 @@ def test_every_prompt_token_is_computed_once(
     assert not scheduler._uncached_by_request
 
 
-def run_with_short_prompts_first(
-    monkeypatch, follow: bool, arrivals, short_step: bool = False
-) -> tuple[Run, int]:
-    scheduler = short_first_scheduler(
-        monkeypatch, follow=follow, budget=BUDGET, short_step=short_step
-    )
-    return run_engine(follow, arrivals, scheduler=scheduler), scheduler._num_rejoins
-
-
 @pytest.mark.parametrize("short_step", [False, True])
 @pytest.mark.parametrize("seed", range(12))
-def test_short_prompts_first_keeps_followers_and_every_read_correct(
-    monkeypatch, seed, short_step
-):
-    """Short prompts first caps a long prefill's chunk before the follower
-    check, so a capped prefill whose capped chunk is cached still follows."""
-    off, _ = run_with_short_prompts_first(
-        monkeypatch, False, tree_arrivals(seed), short_step
-    )
-    on, rejoins = run_with_short_prompts_first(
-        monkeypatch, True, tree_arrivals(seed), short_step
-    )
-    assert sum(on.computed.values()) <= sum(off.computed.values())
-    assert on.reads_checked > 0
-    if seed == 0:
-        assert rejoins > 0
+def test_short_prompts_first_keeps_every_read_correct(monkeypatch, seed, short_step):
+    """Every chunk short prompts first schedules reads blocks of its own
+    prefix written by an earlier step, and every request finishes."""
+    scheduler = short_first_scheduler(monkeypatch, budget=BUDGET, short_step=short_step)
+    run = run_engine(tree_arrivals(seed), scheduler=scheduler)
+    assert run.reads_checked > 0
 
 
 def prefilled(scheduler, request_id: str) -> int:
@@ -1403,159 +834,6 @@ def prefilled(scheduler, request_id: str) -> int:
         if request_id not in scheduler.requests:
             return tokens
     raise AssertionError(f"{request_id} did not finish")
-
-
-def parent_and_child(scheduler):
-    add(scheduler, "parent", 40 * BLOCK)
-    assert step(scheduler) == {"parent": CHUNK}
-    add(scheduler, "child", 41 * BLOCK)
-
-
-@pytest.mark.parametrize("short_first", [False, True])
-def test_a_prompt_sharing_a_running_prefix_waits_for_it(monkeypatch, short_first):
-    off = short_first_scheduler(monkeypatch, on=short_first, hold=False)
-    on = short_first_scheduler(monkeypatch, on=short_first, hold=True)
-    for scheduler in (off, on):
-        parent_and_child(scheduler)
-    assert step(off) == {"parent": CHUNK, "child": CHUNK}
-    assert step(on) == {"parent": CHUNK}
-    assert prefilled(on, "child") == BLOCK
-
-
-def test_hold_off_holds_no_prompt(monkeypatch):
-    scheduler = short_first_scheduler(
-        monkeypatch, follow=True, hold=False, budget=BUDGET
-    )
-
-    def hold():
-        raise AssertionError("a prompt was held")
-
-    scheduler._hold_prompts_behind_running_prefixes = hold
-    run = run_engine(True, tree_arrivals(0), scheduler=scheduler)
-    assert run.reads_checked > 0
-
-
-def test_a_waiting_prompt_skips_the_chunk_a_follower_computes(monkeypatch):
-    """Following the shared prefix alone, the prompt computes one chunk beside
-    the running prefill before it follows; waiting in the queue, it computes
-    only its own tokens."""
-    follow = short_first_scheduler(monkeypatch, on=False, follow=True, hold=False)
-    both = short_first_scheduler(monkeypatch, follow=True, hold=True)
-    for scheduler in (follow, both):
-        parent_and_child(scheduler)
-    assert prefilled(follow, "child") == CHUNK + BLOCK
-    assert prefilled(both, "child") == BLOCK
-
-
-@pytest.mark.parametrize("short_first", [False, True])
-def test_a_held_prompt_is_looked_up_once(monkeypatch, short_first):
-    scheduler = short_first_scheduler(monkeypatch, on=short_first, hold=True)
-    parent_and_child(scheduler)
-    lookups = []
-    look_up = scheduler._look_up_uncached
-    scheduler._look_up_uncached = lambda request: lookups.append(
-        request.request_id
-    ) or look_up(request)
-    for _ in range(3):
-        assert "child" not in step(scheduler)
-    assert lookups == ["child"]
-    prefilled(scheduler, "child")
-    assert scheduler._uncached_by_request == {}
-
-
-def test_a_released_prompt_counts_the_blocks_cached_while_it_was_held(monkeypatch):
-    """The child is first looked up while the parent has computed 4 of the 40
-    blocks they share, too many uncached tokens for a short prompt. Once the
-    parent has computed them, the child has one block left and starts as a
-    short prompt beside the two long prefills, before the parent ends."""
-    scheduler = short_first_scheduler(monkeypatch, hold=True)
-    parent_tokens = list(range(60 * BLOCK))
-    scheduler.add_request(make_request("parent", parent_tokens))
-    assert step(scheduler) == {"parent": CHUNK}
-    add(scheduler, "long", 2000, first_token=30_000)
-    child_tokens = parent_tokens[: 40 * BLOCK] + list(range(90_000, 90_000 + BLOCK))
-    scheduler.add_request(make_request("child", child_tokens))
-    assert step(scheduler) == {"parent": CHUNK, "long": CHUNK}
-    assert scheduler._uncached_by_request["child"] > SHORT
-    parent = scheduler.requests["parent"]
-    while "child" not in (scheduled := step(scheduler)):
-        assert parent.num_computed_tokens <= 40 * BLOCK, "the child missed its step"
-    assert scheduled["child"] == BLOCK
-    assert parent.num_computed_tokens == 40 * BLOCK + CHUNK
-
-
-def test_a_long_prefill_a_prompt_waits_for_keeps_its_full_chunk(monkeypatch):
-    scheduler = short_first_scheduler(monkeypatch, hold=True)
-    two_long_prefills(scheduler)
-    add(scheduler, "child", 2000 + 16, first_token=30_000)
-    add(scheduler, "short", 31, first_token=50_000)
-    assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK}
-
-
-@pytest.mark.parametrize(
-    "child_tokens, eagle, computed",
-    [
-        # Shares 10 blocks, and the EAGLE/MTP drop leaves its hit a block
-        # short of them, so the block before its own is computed again.
-        (list(range(10 * BLOCK)) + list(range(90_000, 90_000 + 20 * BLOCK)), True, 21),
-        # Is the first 10 blocks: a hit covers at most 9 of them.
-        (list(range(10 * BLOCK)), False, 1),
-    ],
-)
-def test_a_prompt_waits_only_for_the_shared_blocks_it_can_read(
-    monkeypatch, child_tokens, eagle, computed
-):
-    """The prompt waits while the parent computes the blocks it shares and
-    can read, and starts in the step after the parent has computed them,
-    long before the parent ends."""
-    scheduler = short_first_scheduler(monkeypatch, on=False, hold=True)
-    if eagle:
-        scheduler.kv_cache_manager.coordinator.eagle_group_ids = {0}
-    add(scheduler, "parent", 40 * BLOCK)
-    assert step(scheduler) == {"parent": CHUNK}
-    scheduler.add_request(make_request("child", child_tokens))
-    parent = scheduler.requests["parent"]
-    while "child" not in (scheduled := step(scheduler)):
-        assert "parent" in scheduler.requests, "the child waited for the whole parent"
-    assert parent.num_computed_tokens - CHUNK == 12 * BLOCK
-    first = scheduled["child"]
-    assert first + prefilled(scheduler, "child") == computed * BLOCK
-
-
-@pytest.mark.parametrize(
-    "status, skips_cache, held",
-    [
-        (RequestStatus.WAITING, False, True),
-        (RequestStatus.PREEMPTED, False, False),
-        (RequestStatus.WAITING, True, False),
-    ],
-)
-def test_only_a_new_prompt_that_reads_the_cache_waits(
-    monkeypatch, status, skips_cache, held
-):
-    scheduler = short_first_scheduler(monkeypatch, hold=True)
-    parent_and_child(scheduler)
-    child = scheduler.requests["child"]
-    child.status = status
-    child.skip_reading_prefix_cache = skips_cache
-    carrier = scheduler._carrier_of(child, list(scheduler.running))
-    assert carrier == ("parent" if held else None)
-
-
-def test_a_sibling_held_in_the_queue_never_follows(monkeypatch):
-    """The hold keeps the sibling waiting until the leader has cached the
-    shared prefix, so it computes only its own blocks and never runs as a
-    follower."""
-    follow_alone = make_scheduler(True)
-    alone = run_engine(True, sibling_arrivals(), scheduler=follow_alone)
-    held = short_first_scheduler(monkeypatch, follow=True, hold=True, budget=BUDGET)
-    both = run_engine(True, sibling_arrivals(), scheduler=held)
-    assert follow_alone._num_followed_steps > 0
-    assert held._num_followed_steps == 0
-    assert alone.computed["follower"] > 5 * BLOCK
-    assert both.computed["follower"] == 5 * BLOCK
-    assert both.computed["leader"] == alone.computed["leader"]
-    assert both.reads_checked > 0
 
 
 def test_a_short_step_starts_a_short_prompt_in_one_chunk_of_tokens(monkeypatch):
@@ -1583,14 +861,15 @@ def test_a_short_step_needs_room_for_a_waiting_short_prompt(monkeypatch):
 def test_a_short_prompt_the_kv_cache_cannot_hold_does_not_stall_the_prefill(
     monkeypatch, short_step
 ):
-    """31 blocks hold the long prompt's 30 and leave 3 once it has computed 28.
+    """35 blocks hold the long prompt's 34 and leave 3 once it has computed 32
+    (alone, it takes the whole step: vLLM caps no lone prefill).
     The short prompt then needs 4, so it cannot start. A short step capping
     the long prefill at 0 for it would schedule nothing on every step: the
     prefill never reaches allocate_slots and frees no block."""
-    scheduler = short_first_scheduler(monkeypatch, short_step=short_step, num_blocks=32)
-    add(scheduler, "long", 30 * BLOCK, first_token=20_000)
-    while scheduler.requests["long"].num_computed_tokens < 28 * BLOCK:
-        assert step(scheduler) == {"long": CHUNK}
+    scheduler = short_first_scheduler(monkeypatch, short_step=short_step, num_blocks=36)
+    add(scheduler, "long", 34 * BLOCK, first_token=20_000)
+    while scheduler.requests["long"].num_computed_tokens < 32 * BLOCK:
+        assert step(scheduler) == {"long": 2 * CHUNK}
     add(scheduler, "short", CHUNK, first_token=50_000)
     assert prefilled(scheduler, "short") == CHUNK
     assert "long" not in scheduler.requests

@@ -64,6 +64,7 @@ from tests.runner.test_mk_quarantine import (
     union_rows,
 )
 from vllm_torchtpu.core import row_quarantine as RQ
+from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 from vllm_torchtpu.runner import mk_engine
 from vllm_torchtpu.runner import mk_tables as MT
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
@@ -74,11 +75,14 @@ TOK = 11
 # ---------------------------------------------------------------- the scheduler
 
 
-def _scheduler(num_blocks=200, max_seqs=8, defer=False):
+def _scheduler(num_blocks=200, max_seqs=8, defer=False, kind="stock"):
     """vLLM's AsyncScheduler as tests/v1/core builds it, prefix caching on.
     `defer`: blocks of a finished request that a step in flight scheduled go
     back to the pool once that step's result is applied, as on the decode
-    (a consumer KV connector with two steps in flight)."""
+    (a consumer KV connector with two steps in flight). `kind` picks the
+    served class (see the `kind` fixture): "stock", "decode" (the stock class
+    with --max-num-active-seqs and --max-num-inflight-kv-loads 2) or
+    "prefill" (PrefixAwareScheduler with short prompts first)."""
     cache_config = CacheConfig(
         block_size=BLOCK, gpu_memory_utilization=0.9, enable_prefix_caching=True
     )
@@ -91,6 +95,13 @@ def _scheduler(num_blocks=200, max_seqs=8, defer=False):
             enable_chunked_prefill=True,
             is_encoder_decoder=False,
             async_scheduling=True,
+            **(
+                {"max_num_active_seqs": max_seqs, "max_num_inflight_kv_loads": 2}
+                if kind == "decode"
+                else {"long_prefill_token_threshold": 512}
+                if kind == "prefill"
+                else {}
+            ),
         ),
         model_config=ModelConfig(
             model="facebook/opt-125m", trust_remote_code=True, dtype="float16", seed=42
@@ -112,7 +123,10 @@ def _scheduler(num_blocks=200, max_seqs=8, defer=False):
             )
         ],
     )
-    sched = AsyncScheduler(
+    if kind == "prefill":
+        vllm_config.compilation_config.compile_sizes = [512, 1024]
+    cls = PrefixAwareScheduler if kind == "prefill" else AsyncScheduler
+    sched = cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         log_stats=False,
@@ -120,6 +134,7 @@ def _scheduler(num_blocks=200, max_seqs=8, defer=False):
         block_size=BLOCK,
     )
     sched.defer_block_free = defer
+    assert type(sched) is cls
     return sched
 
 
@@ -242,12 +257,24 @@ def defer(request):
     return request.param
 
 
-def test_one_bit_ends_that_request_and_the_others_tokens_are_appended(defer):
+@pytest.fixture(params=["stock", "decode", "prefill"])
+def kind(request, monkeypatch):
+    """The served scheduler classes the wraps compose with: the stock class,
+    the decode's (the stock class with vLLM 0.34's in-flight KV load cap) and
+    the prefill's (PrefixAwareScheduler, short prompts first in a short step,
+    taking the oldest long chunk)."""
+    if request.param == "prefill":
+        monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_PROMPTS", "first-short-step")
+        monkeypatch.setenv("TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1")
+    return request.param
+
+
+def test_one_bit_ends_that_request_and_the_others_tokens_are_appended(defer, kind):
     """r1 named in step N's output: it ends with ERROR and no token of step N,
     r0 and r2 get theirs; its blocks leave the prefix-cache table and go back
     to the free queue (with deferred frees, once step N + 1's result is in);
     its repeat in step N + 1's output is skipped."""
-    sched = _scheduler(defer=defer)
+    sched = _scheduler(defer=defer, kind=kind)
     core = running(Core(sched), ["r0", "r1", "r2"])
     mine = blocks_of(sched, "r1")
     assert len(mine) == 3 and any(b.block_hash is not None for b in mine)
@@ -272,8 +299,8 @@ def test_one_bit_ends_that_request_and_the_others_tokens_are_appended(defer):
     assert all(b.ref_cnt == 0 for b in mine)
 
 
-def test_two_requests_in_one_step(defer):
-    sched = _scheduler(defer=defer)
+def test_two_requests_in_one_step(defer, kind):
+    sched = _scheduler(defer=defer, kind=kind)
     core = running(Core(sched), ["r0", "r1", "r2", "r3"])
     mine = blocks_of(sched, "r1") + blocks_of(sched, "r3")
     _, outs = core.update(quar=["r3", "r1", "r3"])
@@ -283,12 +310,12 @@ def test_two_requests_in_one_step(defer):
     assert not {b.block_id for b in mine} & table_ids(sched)
 
 
-def test_a_request_sharing_prefix_blocks_with_a_healthy_one(defer):
+def test_a_request_sharing_prefix_blocks_with_a_healthy_one(defer, kind):
     """r1 shares r0's two full prompt blocks through the prefix cache. Ending
     r1 drops the shared blocks from the table; r0 keeps running on them and
     every block it holds keeps r0's one reference (with deferred frees, r1's
     reference goes once the step in flight that scheduled r1 is applied)."""
-    sched = _scheduler(defer=defer)
+    sched = _scheduler(defer=defer, kind=kind)
     shared = [7000 + i for i in range(32)]
     core = Core(sched)
     sched.add_request(_request("r0", shared + [1, 2, 3, 4, 5, 6, 7, 8]))
@@ -315,12 +342,12 @@ def test_a_request_sharing_prefix_blocks_with_a_healthy_one(defer):
     assert all(b.ref_cnt == 1 for b in blocks_of(sched, "r0"))
 
 
-def test_an_abort_in_flight_gets_the_eviction_and_no_output(defer):
+def test_an_abort_in_flight_gets_the_eviction_and_no_output(defer, kind):
     """The client aborts r1 while step N runs: the engine core applies the
     abort before step N's result, which frees r1's blocks with their hashes
     in the table. The wrap evicts the step's record of them and adds no
     output for r1."""
-    sched = _scheduler(defer=defer)
+    sched = _scheduler(defer=defer, kind=kind)
     core = running(Core(sched), ["r0", "r1", "r2"])
     mine = blocks_of(sched, "r1")
     hashed = {b.block_id for b in mine if b.block_hash is not None}
@@ -337,13 +364,32 @@ def test_an_abort_in_flight_gets_the_eviction_and_no_output(defer):
     assert core.wraps.ended == 0
 
 
-def test_a_preemption_in_flight_ends_the_request_and_drops_its_token(defer):
+def test_a_preemption_in_flight_ends_the_request_and_drops_its_token(defer, kind):
     """Step N + 1's schedule preempts a request of step N under block
     pressure, freeing its blocks with their hashes in the table and keeping
     it PREEMPTED. Step N's output names it: it is finished with ERROR, its
     step N token is not appended, and the step's record of its blocks is
-    evicted."""
-    sched = _scheduler(num_blocks=12, max_seqs=4, defer=defer)
+    evicted.
+
+    Under deferred frees (the decode), vLLM 0.34 preempts no request whose
+    blocks a step in flight holds (Scheduler.schedule's
+    _request_blocks_can_be_freed check before it picks a victim): the case
+    asserts that the check refuses such a victim under block pressure and no
+    request in flight is preempted. A vLLM that preempts it again fails here,
+    where the handling above then has to be checked on the decode."""
+    sched = _scheduler(num_blocks=12, max_seqs=4, defer=defer, kind=kind)
+    refused: list[str] = []
+    can_be_freed = sched._request_blocks_can_be_freed
+
+    def counted(request):
+        # No request finishes within these steps (max_tokens=400), so every
+        # refusal is the preemption check's.
+        ok = can_be_freed(request)
+        if not ok:
+            refused.append(request.request_id)
+        return ok
+
+    sched._request_blocks_can_be_freed = counted
     core = Core(sched)
     for r in ("r0", "r1", "r2"):
         sched.add_request(_request(r, n=47, max_tokens=400))
@@ -359,10 +405,10 @@ def test_a_preemption_in_flight_ends_the_request_and_drops_its_token(defer):
             break
         core.update()
     if defer:
-        # vLLM 0.34 preempts no request whose blocks a step in flight holds
-        # under deferred frees (_request_blocks_can_be_freed): no such case.
-        assert victim is None
+        assert victim is None, f"{victim} preempted while a step in flight holds it"
+        assert refused, "no block pressure reached the preemption check"
         return
+    assert not refused
     assert victim is not None, "no preemption of a request in flight"
     req = sched.requests[victim]
     assert req.status == RequestStatus.PREEMPTED and blocks_of(sched, victim) == []

@@ -348,3 +348,131 @@ def test_cancelled_load_failure_releases_buffers_without_duplicate_error(
     assert outputs == {}
     assert "bad" not in scheduler.requests
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_inflight_kv_loads_start_raiden_pulls_past_a_full_running_set(
+    shared_model_config, override
+):
+    """With --max-num-active-seqs 1 and --max-num-inflight-kv-loads 2 on the
+    stock scheduler, the real Raiden connector's may_load_async lets two pulls
+    start while the running set is full; the third waits. Without it (the base
+    class reads do_remote_prefill), no pull starts until a slot frees."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPURaidenConnector,
+    )
+
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_active_seqs=1,
+            max_num_inflight_kv_loads=2,
+            max_num_batched_tokens=256,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            watermark=0.0,
+            async_scheduling=True,
+        ),
+        model_config=shared_model_config,
+        cache_config=CacheConfig(
+            block_size=BLOCK_SIZE,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=True,
+        ),
+        parallel_config=ParallelConfig(),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="TPURaidenConnector",
+            kv_role="kv_consumer",
+            kv_load_failure_policy="fail",
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                FullAttentionSpec(
+                    block_size=BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=32,
+                    dtype=torch.float16,
+                ),
+            )
+        ],
+    )
+    vllm_config.cache_config.num_gpu_blocks = 64
+    register_all_kvcache_specs(vllm_config)
+    monkey_init = getattr(Scheduler.__init__, "__wrapped__", Scheduler.__init__)
+    with mock.patch.object(Scheduler, "__init__", monkey_init):
+        scheduler = AsyncScheduler(
+            vllm_config=vllm_config,
+            kv_cache_config=kv_cache_config,
+            structured_output_manager=StructuredOutputManager(vllm_config),
+            block_size=BLOCK_SIZE,
+            log_stats=True,
+        )
+    assert isinstance(scheduler.connector, TPURaidenConnector)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+
+    def request(req_id: str, first_token: int, remote: bool) -> Request:
+        req = Request(
+            req_id,
+            list(range(first_token, first_token + 40)),
+            SamplingParams(max_tokens=8, detokenize=False),
+            None,
+            block_hasher=hasher,
+        )
+        if remote:
+            req.kv_transfer_params = {
+                "req_id": f"prefill-{req_id}",
+                "uuid": first_token,
+                "num_tokens": 32,
+                "src_controller_address": "source.test:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "prefill-engine",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 4,
+                "dst_tp_size": 1,
+                "dst_dcp_size": 1,
+            }
+        return req
+
+    with mock.patch.object(
+        TPURaidenConnector,
+        "may_load_async",
+        TPURaidenConnector.may_load_async
+        if override
+        else KVConnectorBase_V1.may_load_async,
+    ):
+        scheduler.add_request(request("local", 1, remote=False))
+        assert scheduler.schedule().num_scheduled_tokens == {"local": 40}
+        remote_ids = ("a", "b", "c")
+        for i, req_id in enumerate(remote_ids):
+            scheduler.add_request(request(req_id, 100 * (i + 1), remote=True))
+        assert len(scheduler.async_kv_waiting) == (3 if override else 0)
+        assert scheduler.schedule().num_scheduled_tokens == {"local": 1}
+    statuses = [scheduler.requests[r].status for r in remote_ids]
+    stages = scheduler.make_stats().num_kv_fetch_reqs_by_stage
+    if override:
+        assert statuses == [
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            RequestStatus.WAITING,
+        ]
+        assert stages == {
+            "waiting_to_start": 1,
+            "in_progress": 2,
+            "completed_waiting": 0,
+        }
+    else:
+        assert statuses == [RequestStatus.WAITING] * 3
+        assert stages["in_progress"] == 0
