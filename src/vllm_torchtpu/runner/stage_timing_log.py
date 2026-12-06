@@ -19,6 +19,11 @@ without one (for example a prefill-only server with only the offloading
 connector) drops them. With TPU_STAGE_TIMING_LOG_INTERVAL > 0, this logger sums
 them per stage over a window and emits one line per window, so per-stage busy
 time can be read from the server log.
+
+A stage with a device timing also has a host (CPU) time: the host time spent
+inside its timed block. That goes into separate `cpu.<stage>` fields at the end
+of the line, after every `dev.` and `host.` field, so the fields before them
+read as they did without it.
 """
 
 from __future__ import annotations
@@ -40,6 +45,9 @@ class StageTimingLogger:
         # stage -> [count, seconds]
         self._device: dict[str, list[float]] = {}
         self._host: dict[str, list[float]] = {}
+        # CPU samples of stages that already had a device timing when the
+        # samples were added (the host sums leave them out).
+        self._cpu_of_device: dict[str, list[float]] = {}
         # Steps and tokens the scheduler handed this rank in the window.
         self._steps = 0
         self._tokens = 0
@@ -69,7 +77,9 @@ class StageTimingLogger:
 
         Device samples are summed per stage. Host samples count only stages
         that have never had a device timing (host-only stages such as output
-        assembly), so a stage is never counted twice. scheduled_tokens is the
+        assembly), so a stage is never counted twice. The CPU samples of
+        device-timed stages are kept apart for the `cpu.` fields.
+        scheduled_tokens is the
         step's scheduled token count; device samples complete a step or two
         later, so steps / tokens and the stage sums line up over a window, not
         per step.
@@ -80,9 +90,14 @@ class StageTimingLogger:
         device_samples = list(device_samples)
         self._device_stage_names.update(stage for _, stage, _ in device_samples)
         rank = self._add(self._device, device_samples)
+        cpu_samples = list(cpu_samples)
         rank_host = self._add(
             self._host,
             (s for s in cpu_samples if s[1] not in self._device_stage_names),
+        )
+        self._add(
+            self._cpu_of_device,
+            (s for s in cpu_samples if s[1] in self._device_stage_names),
         )
         self._rank = rank or rank_host or self._rank
         window = now - self._window_start
@@ -92,6 +107,7 @@ class StageTimingLogger:
         self._window_start = now
         self._device = {}
         self._host = {}
+        self._cpu_of_device = {}
         self._steps = 0
         self._tokens = 0
         return line
@@ -113,4 +129,20 @@ class StageTimingLogger:
                 continue
             count, seconds = self._host[stage]
             parts.append(f"host.{stage}={int(count)}:{seconds:.6f}")
+        # cpu.<stage>: the host time of each device-timed stage, from its CPU
+        # samples in this window, including those added before the stage's
+        # first device timing (which the host fields skip). The count can exceed
+        # the dev. count: a step whose device timing could not be queued keeps
+        # only its CPU sample. Appended last, and its prefix contains neither
+        # 'dev.' nor 'host.', so readers of those fields see the same text.
+        cpu: dict[str, list[float]] = {}
+        for acc in (self._host, self._cpu_of_device):
+            for stage, (count, seconds) in acc.items():
+                if stage in self._device_stage_names:
+                    entry = cpu.setdefault(stage, [0, 0.0])
+                    entry[0] += count
+                    entry[1] += seconds
+        for stage in sorted(cpu):
+            count, seconds = cpu[stage]
+            parts.append(f"cpu.{stage}={int(count)}:{seconds:.6f}")
         return " | ".join(parts)
