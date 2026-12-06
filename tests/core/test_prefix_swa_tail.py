@@ -384,11 +384,12 @@ def test_install_follows_the_switch(switch, monkeypatch):
         KVCacheManager, "_tpu_prefix_swa_tail_patch", False, raising=False
     )
     upstream = KVCacheManager.get_computed_blocks
-    monkeypatch.delenv("VLLM_TPU_PREFIX_KEEP_SWA_TAIL", raising=False)
+    monkeypatch.setenv("VLLM_TPU_PREFIX_KEEP_SWA_TAIL", "0")
     tail.install()
     assert KVCacheManager.get_computed_blocks is upstream
     assert tail._state(make_manager()) is None
-    monkeypatch.setenv("VLLM_TPU_PREFIX_KEEP_SWA_TAIL", "1")
+    # On by default.
+    monkeypatch.delenv("VLLM_TPU_PREFIX_KEEP_SWA_TAIL", raising=False)
     tail.install()
     patched = KVCacheManager.get_computed_blocks
     assert patched is not upstream
