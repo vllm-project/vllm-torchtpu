@@ -909,19 +909,70 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @property
+    def _stage3_registers_ahead(self) -> bool:
+        """The connector's decision that this producer registers Stage-3
+        sends ahead of the finish (stage3_register_ahead_enabled)."""
+        # The connector module imports this one.
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            stage3_register_ahead_enabled,
+        )
+
+        return stage3_register_ahead_enabled(self.vllm_config)
+
+    @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
         """A KV producer whose Stage-3 registration is published ahead of
         the finish must have every KV write of a step, the drafter's
         included, executed before that step's sampled tokens reach the
-        host (the consumer pulls as soon as the first token is out)."""
+        host (the consumer pulls as soon as the first token is out).
+
+        On wherever the connector registers ahead (a pipeline producer
+        whatever TPU_RAIDEN_STAGE3_REGISTER_AHEAD says), and for any
+        producer with that flag set, including those that register at the
+        finish (DSv4, Kimi-K3, a GLM pipeline producer)."""
         if not self._is_async_drafter:
             return False
+        if self._stage3_registers_ahead:
+            return True
         transfer_config = self.vllm_config.kv_transfer_config
         return (
             transfer_config is not None
             and bool(transfer_config.is_kv_producer)
             and dist_utils.get_stage3_register_ahead_enabled()
         )
+
+    def _fence_spec_kv_writes(
+        self, copy_state: AsyncTPUCopyState | None, drafts: Any
+    ) -> None:
+        """Moves the sampled-token copy's ready event behind every KV write
+        of the step while the fence is armed (_fence_spec_kv_under_token_copy).
+
+        A Raiden producer registers a request's KV blocks ahead of its
+        finish, so a consumer may pull as soon as the first token is out,
+        while the drafter's KV writes are still deferred. The drafter's
+        graph is enqueued now through its own output (the draft tokens
+        depend on the draft-layer attention that performs those writes) and
+        the copy's ready event is re-armed behind it, so the host sees this
+        step's tokens only once every KV write of the step has executed.
+        Rooting the enqueue on the draft tokens keeps the graph to the
+        drafter itself; rooting it on the KV cache tensors was measured to
+        enqueue work the size of the whole forward again. No drafts (sync
+        scheduling, whose drafts were read to the host, or no drafting this
+        step) leave nothing deferred to enqueue."""
+        if copy_state is None or not self._fence_spec_kv_under_token_copy:
+            return
+        if isinstance(drafts, torch.Tensor):
+            synchronize_tensors([drafts], wait=False)
+        elif drafts is not None and self._stage3_registers_ahead:
+            # The connector's bind refuses register-ahead under a drafter
+            # whose drafts are not one tensor (_drafter_writes_fenced). A
+            # producer that registers at the finish orders such writes with
+            # the finish-time sync instead.
+            raise RuntimeError(
+                "Stage-3 register-ahead fence cannot enqueue the drafter's KV "
+                f"writes through drafts of type {type(drafts).__name__}"
+            )
+        copy_state.fence_pending_device_work()
 
     def __init__(
         self,
@@ -7059,21 +7110,7 @@ class TPUModelRunner(GPUModelRunner):
             synchronize_tensors()
 
         host_phases.mark("draft_propose")
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
-            # A Raiden producer registers a request's KV blocks ahead of its
-            # finish, so a consumer may pull as soon as the first token is
-            # out, while the drafter's KV writes above are still deferred.
-            # Enqueue the drafter's graph now through its own output (the
-            # draft tokens depend on the draft-layer attention that performs
-            # those writes) and move the sampled-token copy's ready event
-            # behind it, so the host sees this step's tokens only once every
-            # KV write of the step has executed. Rooting the enqueue on the
-            # draft tokens keeps the graph to the drafter itself; rooting it
-            # on the KV cache tensors was measured to enqueue work the size
-            # of the whole forward again.
-            if isinstance(eagle3_drafts, torch.Tensor):
-                synchronize_tensors([eagle3_drafts], wait=False)
-            copy_state.fence_pending_device_work()
+        self._fence_spec_kv_writes(copy_state, eagle3_drafts)
         host_phases.mark("draft_fence")
 
         # Save, poll and clear the KV connector only after the drafter. Its

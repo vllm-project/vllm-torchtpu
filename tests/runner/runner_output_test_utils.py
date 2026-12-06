@@ -126,6 +126,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         "_submit_held_kv_loads",
         "_build_kv_connector_output",
         "_update_placeholder",
+        "_fence_spec_kv_writes",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     for name, value in overrides.items():
@@ -355,6 +356,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "sample_tokens",
         "execute_model",
         "_maybe_select_logits_hidden_states",
+        "_fence_spec_kv_writes",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner

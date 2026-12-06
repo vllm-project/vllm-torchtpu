@@ -1078,6 +1078,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
+        "_fence_spec_kv_writes",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 

@@ -21,6 +21,7 @@ TPU.
 """
 
 import contextlib
+import json
 import sys
 import threading
 import time
@@ -7767,13 +7768,32 @@ class TestContextParallelRegisterAhead:
                 return_value=False,
             ):
                 assert not producer._stage3_register_ahead_enabled()
-            for gate in (
-                "_use_raiden_glm_admission",
-                "_use_raiden_dsv4_admission",
-                "_uses_tp_stage3_source",
-            ):
+            # DSv4, and a TP-source producer that is not GLM (Kimi-K3), keep
+            # finish-time registration.
+            for gate in ("_use_raiden_dsv4_admission", "_uses_tp_stage3_source"):
                 with patch(f"{_MOD}.{gate}", return_value=True):
                     assert not producer._stage3_register_ahead_enabled()
+
+    @pytest.mark.parametrize("pp_size", (1, 4))
+    def test_stage3_glm_register_ahead_gate(self, pp_size):
+        # A GLM admission producer on TP or DCP registers ahead by the
+        # flag; a GLM pipeline producer and DSv4 keep finish-time
+        # registration whatever the flag says.
+        producer = _make_raiden_scheduler(is_producer=True, tp_size=16, pp_size=pp_size)
+        consumer = _make_raiden_scheduler(is_producer=False, tp_size=16)
+        with (
+            _stage3_producer_env(),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        ):
+            assert producer._stage3_register_ahead_enabled() is (pp_size == 1)
+            assert not consumer._stage3_register_ahead_enabled()
+            with patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=False,
+            ):
+                assert not producer._stage3_register_ahead_enabled()
+            with patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True):
+                assert not producer._stage3_register_ahead_enabled()
 
     def test_stage3_pipeline_register_ahead_ignores_the_flag(self):
         producer = _make_raiden_scheduler(is_producer=True, pp_size=8)
@@ -7950,6 +7970,579 @@ class TestSpecSourceFenceRegisterAhead:
         assert fences == [(2, True)]
         worker.process_send_load(self._meta(c=False))
         assert fences == [(2, True), (2, True)]
+
+
+@contextlib.contextmanager
+def _glm_producer_env(*uuids: int, register_ahead: bool = True):
+    """A GLM DCP16 producer's Stage-3 environment, minting the given uuids
+    in order."""
+    with (
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+            _STAGE3_CONTROLLER,
+            create=True,
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16, create=True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_MAX_TRANSFER_TOKENS", None),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=16),
+        patch(f"{_MOD}.get_uuid", side_effect=list(uuids)),
+        patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        patch(
+            f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+            return_value=register_ahead,
+        ),
+    ):
+        yield
+
+
+class TestGlmRegisterAhead:
+    """A GLM DCP16 producer (TP16, 256-token pages, so 4096-token scheduler
+    blocks) publishes a request's Stage-3 send in the step whose chunk
+    completes the prompt; the finish adopts the uuid, or releases it on a
+    preemption, an abort or a shorter finish."""
+
+    PROMPT = 10_000
+    # 9,999 transfer tokens over 4096-token scheduler blocks.
+    BLOCKS = (40, 7, 19)
+
+    @staticmethod
+    def _producer(pp_size: int = 1):
+        producer = _make_raiden_scheduler(
+            is_producer=True, block_size=256, tp_size=16, pp_size=pp_size
+        )
+        _glm_dcp_config(producer.vllm_config)
+        return producer
+
+    def _complete_prompt(self, producer, req, *, block_ids=BLOCKS, computed=0):
+        """Schedules the rest of the prompt in one step; returns its meta."""
+        producer.update_state_after_alloc(req, MagicMock(), 0)
+        return producer.build_connector_meta(
+            _scheduler_output(
+                new_reqs=[(req.request_id, (list(block_ids),), computed)],
+                num_scheduled_tokens={req.request_id: self.PROMPT - computed},
+            )
+        )
+
+    @staticmethod
+    def _counts(producer, **nonzero):
+        expected = dict.fromkeys(producer._stage3_ahead_counts, 0)
+        expected.update(nonzero)
+        return expected
+
+    def test_glm_register_ahead_publishes_in_prompt_completing_step(self):
+        producer = self._producer()
+        req = _stage3_request("glm", self.PROMPT)
+        with _glm_producer_env(777):
+            meta = self._complete_prompt(producer, req)
+            delay, params = producer.request_finished(req, list(self.BLOCKS))
+            after_finish = producer.build_connector_meta(_scheduler_output())
+
+        send = meta.reqs_to_send["glm"]
+        assert send.uuid == 777
+        assert send.registered_ahead is True
+        assert send.num_tokens == self.PROMPT - 1
+        assert send.local_block_ids == list(self.BLOCKS)
+        assert meta.reqs_to_release == {}
+        assert delay
+        assert params["uuid"] == 777
+        assert params["num_tokens"] == self.PROMPT - 1
+        assert params["dst_interleave_size"] == 4
+        # The finish adopted the published uuid: no second SendMeta.
+        assert after_finish.reqs_to_send == {}
+        assert after_finish.reqs_to_release == {}
+        assert producer._stage3_ahead_counts == self._counts(
+            producer, published=1, adopted=1
+        )
+
+    def test_glm_register_ahead_multi_step_prompt_publishes_only_when_complete(
+        self,
+    ):
+        producer = self._producer()
+        req = _stage3_request("chunked", self.PROMPT)
+        with _glm_producer_env(777):
+            producer.update_state_after_alloc(req, MagicMock(), 0)
+            first = producer.build_connector_meta(
+                _scheduler_output(
+                    new_reqs=[("chunked", ([40],), 0)],
+                    num_scheduled_tokens={"chunked": 4096},
+                )
+            )
+            second = producer.build_connector_meta(
+                _scheduler_output(
+                    cached_reqs=[("chunked", ([7],), 4096)],
+                    num_scheduled_tokens={"chunked": 4096},
+                )
+            )
+            third = producer.build_connector_meta(
+                _scheduler_output(
+                    cached_reqs=[("chunked", ([19],), 8192)],
+                    num_scheduled_tokens={"chunked": self.PROMPT - 8192},
+                )
+            )
+            delay, params = producer.request_finished(req, list(self.BLOCKS))
+
+        assert first.reqs_to_send == {}
+        assert second.reqs_to_send == {}
+        send = third.reqs_to_send["chunked"]
+        assert (send.uuid, send.registered_ahead) == (777, True)
+        assert send.local_block_ids == list(self.BLOCKS)
+        assert send.num_tokens == self.PROMPT - 1
+        assert delay and params["uuid"] == 777
+
+    def test_glm_register_ahead_full_prefix_hit(self):
+        # The prefix cache holds all but the last prompt token (vLLM caps a
+        # hit at prompt - 1): the one-token step completes the prompt and
+        # publishes the whole table, cached blocks included.
+        producer = self._producer()
+        req = _stage3_request("hit", self.PROMPT)
+        with _glm_producer_env(777):
+            meta = self._complete_prompt(producer, req, computed=self.PROMPT - 1)
+            delay, params = producer.request_finished(req, list(self.BLOCKS))
+            after_finish = producer.build_connector_meta(_scheduler_output())
+
+        send = meta.reqs_to_send["hit"]
+        assert (send.uuid, send.registered_ahead) == (777, True)
+        assert send.local_block_ids == list(self.BLOCKS)
+        assert send.num_tokens == self.PROMPT - 1
+        assert delay and params["uuid"] == 777
+        assert after_finish.reqs_to_send == {}
+
+    def test_glm_register_ahead_abort_before_finish_releases(self):
+        producer = self._producer()
+        req = _stage3_request("aborted", self.PROMPT)
+        with _glm_producer_env(777):
+            self._complete_prompt(producer, req)
+            req.status = RequestStatus.FINISHED_ABORTED
+            delay, params = producer.request_finished(req, list(self.BLOCKS))
+            meta = producer.build_connector_meta(_scheduler_output())
+
+        assert (delay, params) == (False, None)
+        assert meta.reqs_to_release == {"aborted": 777}
+        assert meta.reqs_to_send == {}
+        assert producer._stage3_finished_sends == {}
+        assert producer._stage3_early_sends == {}
+        assert producer._stage3_ahead_counts == self._counts(
+            producer, published=1, released_abort=1, aborted_seen=1
+        )
+
+    def test_glm_register_ahead_abort_mid_prompt_releases_nothing(self):
+        producer = self._producer()
+        req = _stage3_request("early-abort", self.PROMPT)
+        with _glm_producer_env():
+            producer.update_state_after_alloc(req, MagicMock(), 0)
+            first = producer.build_connector_meta(
+                _scheduler_output(
+                    new_reqs=[("early-abort", ([40],), 0)],
+                    num_scheduled_tokens={"early-abort": 4096},
+                )
+            )
+            req.status = RequestStatus.FINISHED_ABORTED
+            req.num_computed_tokens = 4096
+            assert producer.request_finished(req, [40]) == (False, None)
+            meta = producer.build_connector_meta(_scheduler_output())
+
+        assert first.reqs_to_send == {}
+        assert meta.reqs_to_release == {}
+        assert producer._stage3_ahead_counts == self._counts(producer, aborted_seen=1)
+
+    def test_glm_register_ahead_preemption_republishes_fresh_uuid(self):
+        producer = self._producer()
+        req = _stage3_request("preempted", self.PROMPT)
+        with _glm_producer_env(777, 778):
+            self._complete_prompt(producer, req)
+            preempted = producer.build_connector_meta(
+                _scheduler_output(preempted_req_ids={"preempted"})
+            )
+            assert producer._stage3_finished_sends == {}
+            # vLLM >= 0.34 re-sends a resumed request as a new one.
+            resumed = self._complete_prompt(producer, req, block_ids=(50, 51, 52))
+            delay, params = producer.request_finished(req, [50, 51, 52])
+            after_finish = producer.build_connector_meta(_scheduler_output())
+
+        assert preempted.reqs_to_release == {"preempted": 777}
+        assert preempted.reqs_to_send == {}
+        send = resumed.reqs_to_send["preempted"]
+        assert (send.uuid, send.registered_ahead) == (778, True)
+        assert send.local_block_ids == [50, 51, 52]
+        assert resumed.reqs_to_release == {}
+        assert delay and params["uuid"] == 778
+        assert after_finish.reqs_to_send == {}
+        assert after_finish.reqs_to_release == {}
+        assert producer._stage3_ahead_counts == self._counts(
+            producer,
+            published=2,
+            adopted=1,
+            released_preemption=1,
+            preempted_seen=1,
+        )
+
+    def test_glm_register_ahead_shorter_finish_mints_finish_time_send(self):
+        producer = self._producer()
+        req = _stage3_request("shorter", self.PROMPT)
+        with _glm_producer_env(777, 778):
+            self._complete_prompt(producer, req)
+            # Two scheduler blocks' worth of tokens: one block fewer.
+            req.num_computed_tokens = 8192
+            delay, params = producer.request_finished(req, list(self.BLOCKS))
+            meta = producer.build_connector_meta(_scheduler_output())
+
+        assert delay
+        assert params["uuid"] == 778
+        assert params["num_tokens"] == 8192
+        assert meta.reqs_to_release == {"shorter": 777}
+        send = meta.reqs_to_send["shorter"]
+        assert (send.uuid, send.registered_ahead) == (778, False)
+        assert send.local_block_ids == [40, 7]
+        assert producer._stage3_ahead_counts == self._counts(
+            producer, published=1, released_shorter_finish=1
+        )
+
+    @pytest.mark.parametrize(("pp_size", "flag"), ((4, True), (1, False)))
+    def test_glm_finish_time_producers_publish_nothing_ahead(self, pp_size, flag):
+        # A GLM pipeline producer, or any GLM producer with the flag off,
+        # registers at the finish.
+        producer = self._producer(pp_size=pp_size)
+        req = _stage3_request("late", self.PROMPT)
+        with _glm_producer_env(register_ahead=flag):
+            meta = self._complete_prompt(producer, req)
+
+        assert meta.reqs_to_send == {}
+        assert producer._stage3_early_requests == {}
+        assert producer._stage3_ahead_counts == self._counts(producer)
+
+
+class TestGlmRegisterAheadWorker:
+    """A GLM row-path rank registers a send published ahead of the finish
+    with no TTL until the finish, retires released uuids before the step's
+    registrations, and holds the registration (hence vLLM's delayed block
+    free) until the native send completes."""
+
+    SEND_TOKENS = 9_999
+    BLOCKS = (40, 7, 19)
+
+    @staticmethod
+    def _worker():
+        worker = _glm_dcp_worker()
+        worker._stage3_row_geometry = {
+            "mla.nope": (256 * 512, 512),
+            "mla.rope": (64 * 512, 512),
+            "dsa.idx": (64 * 1024, 1024),
+        }
+        engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = _STAGE3_CONTROLLER
+        worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=3)
+        return worker, engine, facade
+
+    @classmethod
+    def _send(cls, uuid, *, ahead=True, block_ids=BLOCKS, num_tokens=SEND_TOKENS):
+        return SendMeta(
+            uuid=uuid,
+            local_block_ids=list(block_ids),
+            num_tokens=num_tokens,
+            expiration_time=time.time() + 30.0,
+            registered_ahead=ahead,
+        )
+
+    @staticmethod
+    def _meta(release=None, **sends):
+        meta = TPUConnectorMetadata(reqs_to_release=dict(release or {}))
+        meta.reqs_to_send.update(sends)
+        return meta
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _env(*, register_ahead=True, probe_s=1e-9, timeout_s=30.0, identity=False):
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=identity),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
+            patch(f"{_MOD}._raiden_dst_shards", return_value=16),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=register_ahead,
+            ),
+            patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=probe_s),
+            patch(
+                f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=timeout_s
+            ),
+        ):
+            yield
+
+    def test_glm_ahead_registration_waits_for_the_finish(self):
+        worker, _, facade = self._worker()
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            pending = worker._stage3_registered_sends["req"]
+            assert pending.finish_pending
+            assert pending.registered_ahead
+            assert pending.expiration_time == float("inf")
+            # Before the finish: no status probe, no TTL cancel, no report.
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_finished() == (set(), set())
+            assert facade.get_request_block_status_calls == []
+            assert facade.cancel_request_blocks_calls == []
+            assert worker.get_finished({"req"}) == (set(), set())
+
+        armed = worker._stage3_registered_sends["req"]
+        assert not armed.finish_pending
+        assert time.time() < armed.expiration_time < float("inf")
+        assert armed.finished_at > 0
+        (call,) = facade.register_request_blocks_calls
+        assert call["uuid"] == 1234
+        assert call["block_ids"] == list(self.BLOCKS)
+
+    @pytest.mark.parametrize("same_step", (False, True))
+    def test_glm_ahead_preemption_republish_has_no_conflicting_duplicate(
+        self, same_step
+    ):
+        worker, _, facade = self._worker()
+        republish = self._send(1235, block_ids=(50, 51, 52))
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            if same_step:
+                worker.process_send_load(self._meta({"req": 1234}, req=republish))
+            else:
+                worker.process_send_load(self._meta({"req": 1234}))
+                assert worker._stage3_registered_sends == {}
+                worker.process_send_load(self._meta(req=republish))
+            assert worker.get_finished() == (set(), set())
+
+        assert facade.release_request_blocks_calls == [{"req_id": "req", "uuid": 1234}]
+        assert [c["uuid"] for c in facade.register_request_blocks_calls] == [1234, 1235]
+        registration = worker._stage3_registered_sends["req"]
+        assert (registration.uuid, registration.local_block_ids) == (1235, (50, 51, 52))
+        assert registration.finish_pending
+        assert worker._stage3_ahead_released == 1
+        assert worker._stage3_terminal_sends == {}
+
+    def test_glm_republish_without_its_release_is_a_conflicting_duplicate(self):
+        # What the release loop prevents: a second uuid for a live
+        # registration of the same request.
+        worker, _, _ = self._worker()
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            with pytest.raises(ValueError, match="Conflicting duplicate"):
+                worker.process_send_load(self._meta(req=self._send(1235)))
+
+    def test_glm_ahead_abort_releases_and_reports_nothing(self):
+        worker, _, facade = self._worker()
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            # The scheduler's abort: the release and finished_req_ids ride
+            # the same step.
+            worker.process_send_load(self._meta({"req": 1234}))
+            assert worker.get_finished({"req"}) == (set(), set())
+            assert worker.get_finished() == (set(), set())
+
+        assert facade.release_request_blocks_calls == [{"req_id": "req", "uuid": 1234}]
+        assert worker._stage3_registered_sends == {}
+        assert worker._stage3_terminal_sends == {}
+        assert facade.complete_request_blocks_calls == []
+        assert facade.cancel_request_blocks_calls == []
+
+    def test_glm_ahead_shorter_finish_registers_a_finish_time_send(self):
+        worker, _, facade = self._worker()
+        shorter = self._send(1235, ahead=False, block_ids=(40, 7), num_tokens=8192)
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            worker.process_send_load(self._meta({"req": 1234}, req=shorter))
+            assert worker.get_finished({"req"}) == (set(), set())
+
+        assert facade.release_request_blocks_calls == [{"req_id": "req", "uuid": 1234}]
+        registration = worker._stage3_registered_sends["req"]
+        assert (registration.uuid, registration.local_block_ids) == (1235, (40, 7))
+        assert not registration.finish_pending
+        assert not registration.registered_ahead
+        assert registration.expiration_time < float("inf")
+
+    def test_glm_ahead_registration_holds_until_the_native_send_completes(self):
+        # From the finish to the end of the consumer's read the rank keeps
+        # its registration and reports no finished_sending; vLLM frees the
+        # request's blocks only once every rank has reported one.
+        worker, engine, facade = self._worker()
+        with self._env():
+            worker.process_send_load(self._meta(req=self._send(1234)))
+            assert worker.get_finished({"req"}) == (set(), set())
+            # Claimed and in flight: the registry reads registered (2).
+            for _ in range(3):
+                assert worker.get_finished() == (set(), set())
+            assert "req" in worker._stage3_registered_sends
+            assert facade.complete_request_blocks_calls == []
+            engine.poll_results = [(["req"], [], [])]
+            assert worker.get_finished() == ({"req"}, set())
+
+        assert facade.cancel_request_blocks_calls == []
+        assert [c["uuid"] for c in facade.complete_request_blocks_calls] == [1234]
+        assert worker._stage3_registered_sends == {}
+        assert worker._stage3_terminal_sends["req"].uuid == 1234
+
+    def test_glm_ahead_no_page_rank_completes_at_the_finish(self):
+        # TP4 without DCP stripes pages round robin; a one-page request
+        # leaves rank 3 nothing to send.
+        worker = _make_raiden_worker(tp_rank=3, tp_size=4, block_size=256)
+        worker._stage3_row_geometry = {"mla.nope": (256 * 512, 512)}
+        engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = _STAGE3_CONTROLLER
+        worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=3)
+        one_page = partial(self._send, block_ids=(40,), num_tokens=255)
+        with (
+            self._env(),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 4),
+            patch(f"{_MOD}._raiden_dst_shards", return_value=1),
+        ):
+            worker.process_send_load(self._meta(req=one_page(1234)))
+            assert worker._stage3_registered_sends["req"].local_block_ids == ()
+            # Not terminal before the finish, so a preemption's release and
+            # republish meet no tombstone and the scheduler gets no early
+            # finished_sending from this rank.
+            assert worker.get_finished() == (set(), set())
+            worker.process_send_load(self._meta({"req": 1234}, req=one_page(1235)))
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_finished({"req"}) == ({"req"}, set())
+            assert worker.get_finished() == (set(), set())
+
+        assert facade.release_request_blocks_calls == [{"req_id": "req", "uuid": 1234}]
+        assert [c["uuid"] for c in facade.complete_request_blocks_calls] == [1235]
+        assert [c["block_ids"] for c in facade.register_request_blocks_calls] == [
+            [],
+            [],
+        ]
+
+    def test_glm_copy_check_digests_an_ahead_send_at_its_finish(self):
+        worker, _, _ = self._worker()
+        check = MagicMock()
+        worker._glm_copy_check = check
+        with self._env(identity=True):
+            worker.process_send_load(self._meta(early=self._send(1234)))
+            # Registered before its own forward: nothing digested yet.
+            check.record.assert_not_called()
+            worker.get_finished()
+            check.record.assert_not_called()
+            worker.get_finished({"early"})
+            check.record.assert_called_once_with(
+                "src", "early", self.SEND_TOKENS, [0, 1, 2], self.BLOCKS
+            )
+            check.record.reset_mock()
+            # A finish-time send is digested at its registration.
+            worker.process_send_load(self._meta(late=self._send(1235, ahead=False)))
+            check.record.assert_called_once_with(
+                "src", "late", self.SEND_TOKENS, [0, 1, 2], self.BLOCKS
+            )
+            worker.get_finished({"late"})
+            check.record.assert_called_once()
+
+    def test_glm_ahead_send_needs_the_register_ahead_decision(self):
+        worker, _, facade = self._worker()
+        with (
+            self._env(register_ahead=False),
+            pytest.raises(RuntimeError, match="register-ahead decision is off"),
+        ):
+            worker.process_send_load(self._meta(req=self._send(1234)))
+        assert facade.register_request_blocks_calls == []
+
+
+class TestRegisterAheadDrafterBind:
+    """A send is registered ahead only under a drafter whose KV writes the
+    runner's fence orders."""
+
+    @staticmethod
+    def _runner(*, async_drafter=True, bucketed=False, dspark=False):
+        return SimpleNamespace(
+            _is_async_drafter=async_drafter,
+            drafter=SimpleNamespace(bucketed_drafts=bucketed),
+            _is_dspark_pd_producer=dspark,
+        )
+
+    def test_drafter_writes_fenced_by_drafter_kind(self):
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _drafter_writes_fenced,
+        )
+
+        assert _drafter_writes_fenced(self._runner())
+        assert _drafter_writes_fenced(self._runner(async_drafter=False, bucketed=True))
+        assert not _drafter_writes_fenced(self._runner(bucketed=True))
+        # The DSpark P/D producer synchronizes every deferred tensor itself.
+        assert _drafter_writes_fenced(self._runner(bucketed=True, dspark=True))
+        assert _drafter_writes_fenced(SimpleNamespace())
+
+    @pytest.mark.parametrize(
+        ("glm", "pp_size", "flag", "family", "register_ahead"),
+        (
+            (True, 1, True, "glm_tp_dcp", True),
+            (True, 1, False, "glm_tp_dcp", False),
+            (True, 4, True, "glm_pp", False),
+            (False, 4, False, "pp", True),
+        ),
+    )
+    def test_register_runner_logs_family_decision_and_fence(
+        self, glm, pp_size, flag, family, register_ahead
+    ):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=pp_size)
+        runner = SimpleNamespace(
+            _is_async_drafter=True,
+            drafter=SimpleNamespace(bucketed_drafts=False),
+            _is_dspark_pd_producer=False,
+            _fence_spec_kv_under_token_copy=True,
+        )
+        log = MagicMock()
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=glm),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=flag,
+            ),
+            patch(f"{_MOD}.logger", log),
+            patch(f"{_MOD}.validate_raiden_pd_config", return_value="X"),
+            pytest.raises(AssertionError),
+        ):
+            worker.register_runner(runner)
+        events = [
+            json.loads(call.args[1])
+            for call in log.info.call_args_list
+            if call.args[:1] == ("%s",)
+        ]
+        assert {
+            "event": "raiden_stage3_register_ahead_bind",
+            "family": family,
+            "register_ahead": register_ahead,
+            "flag": flag,
+            "fence_armed": True,
+            "drafter": "SimpleNamespace",
+        } in events
+
+    def test_register_runner_refuses_ahead_under_bucketed_drafts(self):
+        worker = _glm_dcp_worker()
+        runner = self._runner(bucketed=True)
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=True,
+            ),
+            pytest.raises(ValueError, match="bucketed drafts"),
+        ):
+            worker.register_runner(runner)
+        # With the flag off the bind goes on to admission.
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=False,
+            ),
+            patch(f"{_MOD}.validate_raiden_pd_config", return_value="X"),
+            pytest.raises(AssertionError),
+        ):
+            worker.register_runner(runner)
 
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])

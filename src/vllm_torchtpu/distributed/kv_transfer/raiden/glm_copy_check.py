@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Byte check of the GLM DCP identity transfer: every landed token row
 against the producer's.
 
@@ -7,9 +19,13 @@ byte_spans.lower_glm_dcp_identity_spans) copies producer TP rank r's page o of
 a request whole into decode TP rank r's page o. Under TPU_RAIDEN_GLM_COPY_CHECK
 both peers log, for one load in N, a 32-bit digest of every token's row of
 every copied page, per pool role (latent, rotary, index): the producer when it
-registers the send, the decode when the load lands.
+registers the send (at the finish for a send registered ahead of it, after the
+step's KV writes, the drafter's included), the decode when the load lands.
 scripts/glm_copy_check_digests.py compares them token for token. A copy of
-bytes is checked, so the reading is equality.
+bytes is checked, so the reading is equality. Each record also carries the
+KV cache layers its digests cover against the layers the runner allocates,
+overall and for the drafter's layers (``coverage``): a transfer that read the
+draft layer's pages before the drafter wrote them differs only there.
 
 The switches are registered here and not in envs.py: traced layer code calls
 functions of envs.py, so vLLM hashes its text into every program's compile
@@ -24,7 +40,7 @@ import dataclasses
 import functools
 import json
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 import numpy as np
@@ -117,6 +133,27 @@ def check_pools(
     if missing:
         raise ValueError(f"GLM copy check found no pools for roles {missing}")
     return out
+
+
+def coverage(
+    manifest: PoolManifest,
+    expected_layers: Collection[str] | None,
+    draft_layers: Collection[str],
+) -> dict[str, int]:
+    """KV cache layers whose pages the digests read, against the layers
+    expected: ``read`` / ``expected`` over all of them and ``draft_read`` /
+    ``draft_expected`` over the drafter's. check_pools digests every storage
+    of the manifest, so a layer is read when the manifest holds its cache.
+    ``expected_layers`` None expects the manifest's own layers."""
+    read = {pool.layer_name for pool in manifest.pools}
+    expected = set(read if expected_layers is None else expected_layers)
+    draft = expected & set(draft_layers)
+    return {
+        "read": len(read & expected),
+        "expected": len(expected),
+        "draft_read": len(read & draft),
+        "draft_expected": len(draft),
+    }
 
 
 def token_digests_reference(
@@ -270,6 +307,8 @@ class CopyCheck:
         limit: int,
         log: Callable[[str], None],
         digest: Callable[..., np.ndarray] = token_digests,
+        expected_layers: Collection[str] | None = None,
+        draft_layers: Collection[str] = (),
     ) -> None:
         if dcp_size <= 0 or interleave <= 0 or page_tokens % interleave:
             raise ValueError(
@@ -279,6 +318,7 @@ class CopyCheck:
         self.by_role = check_pools(
             manifest, page_tokens, indexer_seq_along_lane=indexer_seq_along_lane
         )
+        self.coverage = coverage(manifest, expected_layers, draft_layers)
         self.page_tokens = int(page_tokens)
         self.tp_rank = int(tp_rank)
         self.dcp_size = int(dcp_size)
@@ -341,6 +381,7 @@ class CopyCheck:
             "num_tokens": int(num_tokens),
             "ordinals": [int(o) for o in ordinals],
             "pools": self.pool_counts(),
+            "coverage": dict(self.coverage),
             "digests": digests,
         }
         if dst_req_id is not None:

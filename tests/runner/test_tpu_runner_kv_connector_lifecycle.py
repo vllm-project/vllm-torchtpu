@@ -146,6 +146,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
         "_submit_held_kv_loads",
+        "_fence_spec_kv_writes",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
