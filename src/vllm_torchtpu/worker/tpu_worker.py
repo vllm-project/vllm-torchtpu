@@ -975,6 +975,11 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        if envs.VLLM_TPU_PY_SAMPLER_S > 0:
+            from vllm_torchtpu.runner import py_sampler
+
+            # Called on the step thread, which the sampler then watches.
+            py_sampler.start(self.rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

@@ -212,6 +212,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_PY_SAMPLER_S: float = 0.0
+    VLLM_TPU_PY_SAMPLER_INTERVAL_MS: float = 1.0
+    VLLM_TPU_PY_SAMPLER_DELAY_S: float = 600.0
 
 
 def env_with_choices(
@@ -1368,6 +1371,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Sample the step thread's Python stack for N seconds (runner/py_sampler.py).
+    "VLLM_TPU_PY_SAMPLER_S": env_float("VLLM_TPU_PY_SAMPLER_S", 0.0),
+    # Sampling interval in milliseconds for runner/py_sampler.py.
+    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS": env_float(
+        "VLLM_TPU_PY_SAMPLER_INTERVAL_MS", 1.0
+    ),
+    # Delay in seconds after warmup before runner/py_sampler.py begins sampling.
+    "VLLM_TPU_PY_SAMPLER_DELAY_S": env_float("VLLM_TPU_PY_SAMPLER_DELAY_S", 600.0),
 }
 
 
