@@ -6139,6 +6139,14 @@ class TPURaidenConnectorWorker:
                 )
 
                 continue
+            if tp_group is not None and local and self.tp_rank != 0:
+                # q38 r3 ADMIT-LOCAL: no staged check. Every rank enters the load
+                # in _stage3_tp_submits now; a follower builds no submission, and
+                # a leader staging failure reaches it through the outcome
+                # broadcast in this step's poll.
+                self._stage3_tp_submits.add(destination_req_id)
+                self._stage3_inflight_submits.add(destination_req_id)
+                continue
             now = time.time()
             defer_wait_s = (
                 dist_utils.get_stage3_registration_wait_s()
@@ -6162,14 +6170,8 @@ class TPURaidenConnectorWorker:
                 first_attempt_s=now,
             )
             if tp_group is not None and local:
-                # q38 r3 ADMIT-LOCAL: no staged check. Every rank enters the load
-                # in _stage3_tp_submits now; a follower stages nothing, and a
-                # leader staging failure reaches the followers through the
-                # outcome broadcast in this step's poll.
+                # The leader's half of the follower branch above.
                 self._stage3_tp_submits.add(destination_req_id)
-                if self.tp_rank != 0:
-                    self._stage3_inflight_submits.add(destination_req_id)
-                    continue
                 pending.task = self._stage_stage3_submit_task(pending, synchronous)
                 if pending.task is None:
                     continue

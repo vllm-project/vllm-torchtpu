@@ -30,3 +30,13 @@ def test_off_by_default_is_a_no_op(monkeypatch):
     host_phases.begin_step()
     host_phases.mark("a")
     assert host_phases._samples == {}
+
+
+def test_a_span_goes_to_the_hook_only(monkeypatch):
+    monkeypatch.setattr(host_phases, "_samples", {})
+    seen = []
+    monkeypatch.setattr(host_phases, "_hook", lambda n, a, b: seen.append((n, a, b)))
+    host_phases.span("kvl_send", 10, 25)
+    assert seen == [("kvl_send", 10, 25)] and host_phases._samples == {}
+    monkeypatch.setattr(host_phases, "_hook", None)
+    host_phases.span("kvl_send", 10, 25)  # no hook: nothing happens

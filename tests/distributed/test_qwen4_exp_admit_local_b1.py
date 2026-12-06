@@ -25,6 +25,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -87,6 +88,10 @@ class Clock:
 
     def time(self):
         return self.now
+
+
+def _fresh_free_hash(s):
+    return int(np.bitwise_xor.reduce(s._free_keys[s.free.numpy() != 0]))
 
 
 def _staging():
@@ -452,6 +457,11 @@ class Harness:
             assert self.state(rank) == ref, (
                 f"step {self.step_no}: rank {rank} differs from rank 0"
             )
+        for rank, w in enumerate(self.workers):
+            s = w._staging
+            assert s._free_hash == _fresh_free_hash(s), (
+                f"step {self.step_no}: rank {rank}'s running free-map digest drifted"
+            )
 
     def drain(self, steps=40):
         for _ in range(steps):
@@ -675,12 +685,77 @@ def test_device_check_plants_fire_and_drain(monkeypatch):
 def test_a_planted_map_difference_stops_the_engine(h):
     h.start("a", uuid=1)
     h.step()
-    h.workers[3]._staging.free[PAGES - 1] = 0
+    s = h.workers[3]._staging
+    s._free_hash_flip([PAGES - 1], 0)  # a take on one rank only
+    s.free[PAGES - 1] = 0
     h.start("b", uuid=2)
     with pytest.raises(admit_local.DigestMismatch, match="differs"):
         for _ in range(4):
             with contextlib.suppress(AssertionError):
                 h.step()
+
+
+def test_the_running_free_map_digest_follows_every_write():
+    s = _staging()
+    s.start_free_hash()
+    assert s._free_hash == _fresh_free_hash(s)
+    for pages, to in (([3, 5], 0), ([5, 7], 1), ([0, 9, 10], 0), ([9], 1),
+                      ([3, 10, 11], 1), ([], 0)):
+        s._free_hash_flip(pages, to)
+        s.free.numpy()[np.asarray(pages, dtype=np.int64)] = to
+        assert s._free_hash == _fresh_free_hash(s), (pages, to)
+    s.free.numpy()[20:30] = 0  # the map overwritten as a whole (admission restore)
+    s.start_free_hash()
+    assert s._free_hash == _fresh_free_hash(s)
+    other = _staging()
+    other.start_free_hash()
+    assert (other._free_keys == s._free_keys).all()  # the same keys on every rank
+
+
+def _run_to_anchor(h, first_uuid, steps=12, planted=False):
+    """Starts a load a step for ``steps`` steps; ``planted``: the per-step
+    checks that a planted state fails are skipped, the detector's are not."""
+    for i in range(steps):
+        h.start(f"q{i}", uuid=first_uuid + i)
+        skip = contextlib.suppress(AssertionError)
+        with skip if planted else contextlib.nullcontext():
+            h.step()
+
+
+def test_a_map_write_that_bypasses_the_running_digest_is_caught_at_the_anchor(
+    h, monkeypatch
+):
+    monkeypatch.setattr(admit_local, "ANCHOR_EVERY", 4)
+    h.start("a", uuid=1)
+    h.step()
+    for w in h.workers:  # the same write on every rank: the ranks still agree
+        w._staging.free[PAGES - 1] = 0
+    with pytest.raises(admit_local.DigestMismatch, match="running free-map digest"):
+        _run_to_anchor(h, 100, planted=True)
+
+
+def test_a_drifted_running_digest_on_one_rank_is_caught(h, monkeypatch):
+    monkeypatch.setattr(admit_local, "ANCHOR_EVERY", 4)
+    h.start("a", uuid=1)
+    h.step()
+    h.workers[5]._staging._free_hash ^= 1
+    with pytest.raises(admit_local.DigestMismatch):
+        _run_to_anchor(h, 100, planted=True)
+
+
+def test_anchor_passes_read_the_map_and_agree(h, monkeypatch):
+    monkeypatch.setattr(admit_local, "ANCHOR_EVERY", 4)
+    reads = []
+    orig = pd_staging.StagedConsumer.full_free_hash
+
+    def counted(self):
+        reads.append(1)
+        return orig(self)
+
+    monkeypatch.setattr(pd_staging.StagedConsumer, "full_free_hash", counted)
+    _run_to_anchor(h, 100, steps=10)
+    h.drain()
+    assert len(reads) >= TP * 2  # every rank anchored at least twice
 
 
 def test_a_planted_parked_deadline_difference_stops_the_engine(h):

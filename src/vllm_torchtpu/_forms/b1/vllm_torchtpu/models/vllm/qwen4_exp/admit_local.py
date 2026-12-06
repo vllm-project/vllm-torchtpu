@@ -24,7 +24,10 @@ model-owned staging (``pd_staging.StagedConsumer``); a no-op on a producer:
   quarantine and parked loads. The engine compares the digests of each pass
   on arrival; a difference, a gap in a rank's pass numbers, or a pass still
   short of every rank's digest when a rank has reported two passes beyond it
-  stops the engine (``DigestMismatch``).
+  stops the engine (``DigestMismatch``). The free map enters as a running
+  digest kept where the map is written; every ``ANCHOR_EVERY``-th pass reads
+  the whole map instead, and a rank whose running value differs from that
+  read reports the drift, which stops the engine as well.
 """
 
 from __future__ import annotations
@@ -34,6 +37,11 @@ import zlib
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 
 from vllm_torchtpu import envs
+
+
+# Every ANCHOR_EVERY-th pass the free map is read whole (the running digest's
+# anchor).
+ANCHOR_EVERY = 256
 
 
 def enabled() -> bool:
@@ -75,13 +83,19 @@ def refusals() -> list[str]:
     return why
 
 
-def state_digest(staging, waits: dict) -> int:
-    """CRC32 of the admission state a rank holds after a pass: the free map,
-    the reservations (uuid order; each reservation's pages in owner order, by
-    the CRC taken when it was reserved, and its owner counts), the quarantine
-    (steps left and the released reservation's CRC) and the parked loads
-    (request id and deadline, in order)."""
-    crc = zlib.crc32(staging.free.numpy().tobytes())
+def state_digest(staging, waits: dict, free_hash: int | None = None) -> int:
+    """CRC32 of the admission state a rank holds after a pass: the free map
+    (``free_hash``, else its running digest, ``StagedConsumer.start_free_hash``,
+    else its bytes), the reservations (uuid order; each reservation's pages in
+    owner order, by the CRC taken when it was reserved, and its owner counts),
+    the quarantine (steps left and the released reservation's CRC) and the
+    parked loads (request id and deadline, in order)."""
+    if free_hash is None:
+        free_hash = staging.__dict__.get("_free_hash")
+    if free_hash is None:
+        crc = zlib.crc32(staging.free.numpy().tobytes())
+    else:
+        crc = zlib.crc32(int(free_hash).to_bytes(8, "little"))
     takes = staging.__dict__.get("_take_crcs", {})
     reservations = sorted(
         (uuid, takes.get(uuid), tuple(len(p) for p in pages.values()))
@@ -96,14 +110,21 @@ def state_digest(staging, waits: dict) -> int:
 
 
 class AdmitDigests(KVConnectorWorkerMetadata):
-    """Worker metadata: ``{pass: {rank: digest}}``. Truthy when it holds a
-    digest, so a step without a forward still carries it."""
+    """Worker metadata: ``digests`` ``{pass: {rank: digest}}`` and ``drift``
+    ``{pass: {rank: (running, read)}}`` (an anchor pass whose running free-map
+    digest differed from the map read whole). Truthy when it holds either, so a
+    step without a forward still carries it."""
 
-    def __init__(self, digests: dict[int, dict[int, int]] | None = None) -> None:
+    def __init__(
+        self,
+        digests: dict[int, dict[int, int]] | None = None,
+        drift: dict[int, dict[int, tuple[int, int]]] | None = None,
+    ) -> None:
         self.digests = digests or {}
+        self.drift = drift or {}
 
     def __bool__(self) -> bool:
-        return bool(self.digests)
+        return bool(self.digests or self.drift)
 
     def aggregate(self, other) -> AdmitDigests:
         merged = {p: dict(r) for p, r in self.digests.items()}
@@ -113,7 +134,10 @@ class AdmitDigests(KVConnectorWorkerMetadata):
                 if rank in slot and slot[rank] != digest:
                     raise DigestMismatch(f"pass {p}: rank {rank} reported two digests")
                 slot[rank] = digest
-        return AdmitDigests(merged)
+        drift = {p: dict(r) for p, r in self.drift.items()}
+        for p, ranks in getattr(other, "drift", {}).items():
+            drift.setdefault(p, {}).update(ranks)
+        return AdmitDigests(merged, drift)
 
 
 class DigestMismatch(RuntimeError):
@@ -129,7 +153,17 @@ class DigestChecker:
         self.last: dict[int, int] = {}
         self.complete = 0
 
-    def add(self, digests: dict[int, dict[int, int]]) -> None:
+    def add(
+        self,
+        digests: dict[int, dict[int, int]],
+        drift: dict[int, dict[int, tuple[int, int]]] | None = None,
+    ) -> None:
+        for p in sorted(drift or ()):
+            rank, (running, read) = min(drift[p].items())
+            raise DigestMismatch(
+                f"pass {p}: rank {rank}'s running free-map digest {running:#018x} "
+                f"differs from its map read whole {read:#018x}"
+            )
         for p in sorted(digests):
             for rank, digest in sorted(digests[p].items()):
                 last = self.last.get(rank, 0)

@@ -1722,6 +1722,9 @@ class RepackPlan:
 
 # q38 KVL-INWAIT: ``last_draft_rows`` was not set by the planning ``indices`` call.
 _ROWS_UNSET = object()
+# The free-map digest's per-page keys (StagedConsumer.start_free_hash); the same
+# on every rank.
+_FREE_KEY_SEED = 0x51A6ED
 
 
 @dataclasses.dataclass
@@ -2458,6 +2461,7 @@ class StagedConsumer:
                 pages[name] = available[cursor : cursor + count]
                 cursor += count
             for owner_pages in pages.values():
+                self._free_hash_flip(owner_pages, 0)
                 self.free[owner_pages] = 0
                 if reduced_free is not None:
                     reduced_free[owner_pages] = 0
@@ -2496,12 +2500,51 @@ class StagedConsumer:
             take = np.asarray(
                 [p for owner_pages in pages.values() for p in owner_pages], dtype=np.int64
             )
+        else:
+            # q38 r3 LANDOFF: the planner process gets the take as one array
+            # (kvl_offthread.Planner.reserved); the lists stay with the worker.
+            self._last_take = (pages, owners, counts, take)
+        self._free_hash_flip(take, 0)
         self.free.numpy()[take] = 0
         if reduced_free is not None:
             reduced_free.numpy()[take] = 0
         if self.__dict__.get("_digest_takes"):
             self._last_take_crc = zlib.crc32(np.ascontiguousarray(take).tobytes())
         return pages
+
+    def start_free_hash(self) -> None:
+        """Keeps a running 64-bit digest of the free map (q38 r3 ADMIT-LOCAL's
+        per-pass digest): the XOR of a fixed per-page key over the free pages,
+        updated where the map is written, so a pass reads no page of the map.
+        Called again after the map is overwritten as a whole."""
+        keys = self.__dict__.get("_free_keys")
+        if keys is None or len(keys) != int(self.free.numel()):
+            keys = np.random.default_rng(_FREE_KEY_SEED).integers(
+                0, np.iinfo(np.uint64).max, size=int(self.free.numel()),
+                dtype=np.uint64, endpoint=True,
+            )
+            self._free_keys = keys
+        self._free_hash = self.full_free_hash()
+
+    def full_free_hash(self) -> int:
+        """The free-map digest read from the whole map (the running digest's
+        anchor)."""
+        return int(np.bitwise_xor.reduce(self._free_keys[self.free.numpy() != 0]))
+
+    def _free_hash_flip(self, pages, to: int) -> None:
+        """Before ``pages`` are written to ``to`` (0 or 1) in the free map:
+        moves the keys of the pages whose state changes into or out of the
+        running digest. ``pages`` repeats no page (each caller passes one
+        take or released reservations); a repeat would cancel its own key, and
+        the next anchor reports the drift."""
+        keys = self.__dict__.get("_free_keys")
+        if keys is None:
+            return
+        idx = np.asarray(pages, dtype=np.int64)
+        now = self.free.numpy()[idx]
+        changed = idx[(now != 0) != bool(to)]
+        if len(changed):
+            self._free_hash ^= int(np.bitwise_xor.reduce(keys[changed]))
 
     def destination(self, uuid: int) -> tuple[list[str], list[int], list[int]]:
         skip, _ = self.skips.get(uuid, (0, None))
@@ -2596,8 +2639,11 @@ class StagedConsumer:
         """Returns ``pages`` to the free map (QWEN4_EXP_PD_FAST_ADMIT: one
         numpy write through the CPU map's view instead of a list index)."""
         if self._fast():
-            self.free.numpy()[np.asarray(pages, dtype=np.int64)] = 1
+            idx = np.asarray(pages, dtype=np.int64)
+            self._free_hash_flip(idx, 1)
+            self.free.numpy()[idx] = 1
         else:
+            self._free_hash_flip(pages, 1)
             self.free[pages] = 1
 
     def quarantined_pages(self) -> int:

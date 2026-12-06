@@ -14,10 +14,14 @@ every rank of a staged consumer:
   (``_stage3_reserve_destination`` or ``_stage3_reserve_destination_reduced``),
   the main thread takes the plan's inputs: the reservation's page map, its
   ``skips`` entry, its ``draft_zero_end``, a copy of the destination tables and
-  the token count, and queues them. A sender thread pickles and writes them to
-  the child, which plans them (``StagedConsumer.plan_snapshot``, the calls
-  ``plan_repack`` makes) and writes the index vectors back; a reader thread
-  reads them into numpy arrays with ``readv`` (the copy runs outside the GIL).
+  the token count, and queues them. The page map goes as the reserve's take
+  (one array, cut per owner by counts; owner names only when they change)
+  when ``_take_pages`` left it, else as its lists. A sender thread pickles and
+  writes them to the child (the pickle holds the GIL: HOSTADMIT's
+  ``phase.kvl_send`` marks it), which plans them
+  (``StagedConsumer.plan_snapshot``, the calls ``plan_repack`` makes) and
+  writes the index vectors back; a reader thread reads them into numpy arrays
+  with ``readv`` (the copy runs outside the GIL).
 - **Validity key.** A plan keeps the page map object of the reservation it was
   made for. At the named step it is used only if that very object is still
   ``reservations[uuid]`` and the load's tables and token count equal the
@@ -67,6 +71,8 @@ import numpy as np
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
+from . import host_phases
+
 logger = init_logger(__name__)
 
 ENABLED = envs.VLLM_TPU_KVL_OFFTHREAD
@@ -95,6 +101,9 @@ _PER_LOAD = frozenset(
         "_packed_ok",
         "_take_crcs",
         "_last_take_crc",
+        "_free_keys",
+        "_free_hash",
+        "_last_take",
     }
 )
 _SAFE_ROOTS = frozenset(
@@ -213,6 +222,7 @@ class Planner:
         self._sendq: deque = deque()
         self._cv = threading.Condition()
         self._closing = False
+        self._owners_sent = None  # sender thread only
         self.dead: str | None = None
         self._dead_logged = False
         self.ready = False
@@ -309,12 +319,16 @@ class Planner:
         self.jobs[uuid] = _Job(self.seq, pages, skips, zero_end, tables, num_tokens)
         self._sent.append((self.seq, time.monotonic()))
         self.c["submitted"] += 1
+        # The take as one array when reserve left it for these very pages
+        # (StagedConsumer._take_pages), else the page lists.
+        took = staging.__dict__.pop("_last_take", None)
+        form = ("take", *took[1:]) if took is not None and took[0] is pages else pages
         self._submit(
             (
                 "plan",
                 self.seq,
                 uuid,
-                pages,
+                form,
                 skips[0],
                 skips[1],
                 zero_end,
@@ -422,8 +436,21 @@ class Planner:
                     if not self._sendq:
                         return
                     msg = self._sendq.popleft()
+                t0 = time.perf_counter_ns()
+                form = msg[3] if msg[0] == "plan" else None
+                if isinstance(form, tuple):
+                    # The child keeps the last owner names; send them on change.
+                    _, owners, counts, take = form
+                    if owners == self._owners_sent:
+                        owners = None
+                    else:
+                        self._owners_sent = owners
+                    msg = (*msg[:3], ("take", owners, counts, take), *msg[4:])
                 data = pickle.dumps(msg, protocol=5)
                 view = memoryview(_HDR.pack(len(data)) + data)
+                # The GIL-held part of a hand-off (the main thread can lose at
+                # most this much to it): HOSTADMIT's phase.kvl_send.
+                host_phases.span("kvl_send", t0, time.perf_counter_ns())
                 while len(view):
                     view = view[os.write(self._wfd, view) :]
         except Exception as exc:  # pylint: disable=broad-except

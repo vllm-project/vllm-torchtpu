@@ -369,7 +369,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         if checker is not None and isinstance(digests, admit_local.AdmitDigests):
             try:
                 before = checker.complete
-                checker.add(digests.digests)
+                checker.add(digests.digests, digests.drift)
                 if checker.complete // 2000 != before // 2000:
                     logger.info(
                         "q38 ADMIT-LOCAL detector passes_complete=%d pending_passes=%d "
@@ -509,8 +509,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             isinstance(worker, Qwen4ExpRaidenWorker)
             and worker._stage3_local_admission()
         ):
-            digests = worker.take_admit_digests()
-            return admit_local.AdmitDigests(digests) if digests else None
+            digests, drift = worker.take_admit_digests(), worker.take_admit_drift()
+            if not digests and not drift:
+                return None
+            return admit_local.AdmitDigests(digests, drift)
         return super().build_connector_worker_meta()
 
     def start_load_kv(self, *args, **kwargs) -> None:
@@ -1083,10 +1085,12 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 "QWEN4_EXP_PD_LOCAL_ADMISSION is refused: " + "; ".join(why)
             )
         staging._digest_takes = True
+        staging.start_free_hash()
         self._admit_local = True
         self._admit_to_drop: dict[str, int] = {}
         self._admit_pass = 0
         self._admit_digests: dict[int, int] = {}
+        self._admit_drift: dict[int, tuple[int, int]] = {}
         self._admit_was_drained = True
         self._admit_counts = dict.fromkeys(
             ("drops", "native_fail", "stage_fail", "uncertain", "ignored", "landings",
@@ -1106,8 +1110,16 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
 
     def _stage3_local_pass_done(self, admission) -> None:
         self._admit_pass += 1
+        staging = self._staging
+        read = None
+        if self._admit_pass % admit_local.ANCHOR_EVERY == 0:
+            # The anchor: the free map read whole enters this pass's digest (so
+            # the ranks compare it), and the running digest must equal it.
+            read = staging.full_free_hash()
+            if read != staging._free_hash:
+                self._admit_drift[self._admit_pass] = (staging._free_hash, read)
         self._admit_digests[self._admit_pass] = admit_local.state_digest(
-            self._staging, self._stage3_destination_waits
+            staging, self._stage3_destination_waits, read
         )
         if self._admit_pass % _ADMIT_STATE_EVERY == 0:
             logger.info("%s", admit_local.state_line(self, "passes"))
@@ -1120,6 +1132,16 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         self._admit_digests = {}
         rank = int(self.tp_rank)
         return {p: {rank: digest} for p, digest in held.items()}
+
+    def take_admit_drift(self) -> dict[int, dict[int, tuple[int, int]]]:
+        """This rank's anchor drifts since the last call, ``{pass: {rank:
+        (running, read)}}``."""
+        held = self._admit_drift
+        if not held:
+            return {}
+        self._admit_drift = {}
+        rank = int(self.tp_rank)
+        return {p: {rank: pair} for p, pair in held.items()}
 
     def _admit_drop(self, destination_req_id, uuid: int) -> None:
         """A failed terminal at this rank's own time: the pages stay reserved
@@ -1239,6 +1261,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             return
         free, reservations, skips = saved[:3]
         staging.free.copy_(free)
+        if staging.__dict__.get("_free_keys") is not None:
+            staging.start_free_hash()
         staging.reservations.clear()
         staging.reservations.update(reservations)
         staging.skips.clear()

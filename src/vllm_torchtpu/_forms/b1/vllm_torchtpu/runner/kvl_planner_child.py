@@ -14,11 +14,14 @@ the plugin, vLLM or a TPU runtime is imported.
 
 Requests and answers:
 
-- ``("plan", seq, uuid, pages, skip, first, zero_end, tables, num_tokens)``
-  -> a ``("plan", seq, uuid, skip, zero_end, draft_rows, passes, chunks,
-  plan_ns)`` frame whose ``chunks`` describe each chunk's items: ``("a",
-  shape, dtype)`` for an array, whose bytes follow the frame in item order,
-  or ``("o", value)``. ``draft_rows`` is None when ``indices`` reported none.
+- ``("plan", seq, uuid, pages, skip, first, zero_end, tables, num_tokens)``,
+  where ``pages`` is the reservation's page lists by owner or ``("take",
+  owners, counts, take)``: the reserved pages as one array, cut per owner in
+  order (``owners`` None: the previous request's names) -> a ``("plan",
+  seq, uuid, skip, zero_end, draft_rows, passes, chunks, plan_ns)`` frame
+  whose ``chunks`` describe each chunk's items: ``("a", shape, dtype)`` for
+  an array, whose bytes follow the frame in item order, or ``("o", value)``.
+  ``draft_rows`` is None when ``indices`` reported none.
 - A plan that raises -> ``("error", seq, uuid, traceback)``.
 - ``("ping", token)`` -> ``("pong", token)``.
 
@@ -135,6 +138,7 @@ def main() -> int:
     consumer.__dict__.update(pickle.loads(state))
     _follow_affinity(parent_pid)
     checked = time.monotonic()
+    owners_seen = None
     while True:
         try:
             n = _HDR.unpack(_read_exact(rfd, _HDR.size))[0]
@@ -145,6 +149,14 @@ def main() -> int:
             _send(wfd, ("pong", msg[1]))
             continue
         _, seq, uuid, pages, skip, first, zero_end, tables, num_tokens = msg
+        if isinstance(pages, tuple):
+            _, owners, counts, take = pages
+            if owners is not None:
+                owners_seen = owners
+            flat, pages, cursor = take.tolist(), {}, 0
+            for name, count in zip(owners_seen, counts):
+                pages[name] = flat[cursor : cursor + count]
+                cursor += count
         now = time.monotonic()
         if now - checked >= _AFFINITY_EVERY_S:
             checked = now
