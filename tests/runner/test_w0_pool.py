@@ -195,3 +195,20 @@ def test_compare_refuses_a_region_outside_the_span():
             regions=((4, 9),),
             interpret=True,
         )
+
+
+def test_copy_spans_copies_one_span_over_another():
+    pool = _pool(6)
+    out = np.asarray(
+        kp.copy_spans_local(
+            jnp.asarray(pool),
+            _i32([4, -1, 2]),
+            _i32([9, 3, -1]),
+            span_rows=ROWS,
+            width=WIDTH,
+            interpret=True,
+        )
+    )
+    want = pool.copy()
+    want[9] = pool[4]
+    assert np.array_equal(out, want)

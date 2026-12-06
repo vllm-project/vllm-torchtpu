@@ -330,7 +330,9 @@ def _step_model_cls():
                 main_block_table=main_block_table,
                 compressed_block_table=compressed_block_table,
             )
-            tables = w0.fill(positions, context_lens, valid_tokens)
+            tables = w0_tables.plant_tables(
+                w0.fill(positions, context_lens, valid_tokens), plant, w0.k + 1
+            )
             per_step = {
                 "streams": w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
                 "out_mixed": out_mixed,
@@ -724,10 +726,11 @@ class W0:
                 f"{ENV}: the program writes span classes {unknown} that the shadow "
                 "steps cannot save and restore yet (the QSA binding adds them)"
             )
-        if self.mode == "serve" and not pspec.serve_ok:
+        if self.mode == "serve" and not (pspec.serve_ok and pspec.walked()):
             raise RuntimeError(
-                f"{ENV}=serve refused: the bound program (package {pspec.package!r}) "
-                "is not allowed to serve"
+                f"{ENV}=serve refused: the bound program (package {pspec.package!r}, "
+                f"REV {pspec.rev!r}, walked snap {pspec.walk_snap!r}, serve_ok "
+                f"{pspec.serve_ok}) is not a walked package allowed to serve"
             )
         self.program = program
         device = runner.device
@@ -738,8 +741,20 @@ class W0:
         self.entry_tokens = max(1, main_kv_dcp()) * 512
         self.binding = binding
         self.program_op, self.op_name = build_program_op(program, mesh, self.axis)
-        self.plant_off = w0_standin._upload_i32([-1], device)
-        self.plant_on = w0_standin._upload_i32([0], device)
+        # Plant operands by kind (w0_tables.PLANT_*): request 0, the first GDN
+        # layer of the program, request 1 as the address plant's other page.
+        # The stale-page plant is a pool copy before the step (no operand).
+        self.plants = {
+            kind: w0_standin._upload_i32(v, device)
+            for kind, v in (
+                (None, [w0_tables.PLANT_NONE, 0, 0, 0]),
+                ("operand", [w0_tables.PLANT_OPERAND, 0, 0, 0]),
+                ("table", [w0_tables.PLANT_TABLE, 0, 0, 0]),
+                ("address", [w0_tables.PLANT_ADDRESS, 0, 0, 1]),
+            )
+        }
+        self.plants["stale"] = self.plants[None]
+        self.plant_off = self.plants[None]
         # Rows and sink buffers the program writes by plain ref: two for served
         # steps, alternated so a step's rows stay intact while the next step
         # runs, and a private set for shadow steps, whose rows are never served.
@@ -855,6 +870,14 @@ class W0:
             ),
             span_rows=span_rows,
         )
+        copy_op = op(
+            "copy",
+            kp.copy_spans_local,
+            3,
+            1,
+            lambda pool, src, dst: torch.empty_like(pool),
+            span_rows=span_rows,
+        )
         n_spans = int(self.save_buf.shape[0])
         compare = op(
             "compare",
@@ -900,6 +923,12 @@ class W0:
         def swap_program(pool, buf, pages):
             return swap_body(swap, pool, buf, pages)
 
+        def stale_program(pool, pages):
+            # Request 1's page of the first GDN layer over request 0's: both
+            # spans are saved, so the swap after the step puts both back.
+            pool.copy_(copy_op(pool, pages[1:2], pages[0:1]))
+            return pages[:1]
+
         def compare_program(pool, buf, pages):
             return compare(pool, buf, pages, torch.zeros_like(pages))
 
@@ -934,6 +963,7 @@ class W0:
         self.clone_rows_program = _compile(clone_rows_program, "q38_w0_clone_rows")
         self.clone_sink_program = _compile(clone_sink_program, "q38_w0_clone_sink")
         self.save_program = _compile(save_program, "q38_w0_save")
+        self.stale_program = _compile(stale_program, "q38_w0_stale")
         self.swap_program = _compile(swap_program, "q38_w0_swap")
         self.compare_program = _compile(compare_program, "q38_w0_compare")
         self.top1_program = _compile(top1_program, "q38_w0_top1")
@@ -1103,7 +1133,7 @@ class W0:
         from vllm_torchtpu.utils import synchronize_tensors
 
         self.shadows += d.phase == "serving"
-        planted = d.phase == "serving" and self.schedule.planted(self.shadows)
+        planted = self.schedule.planted(self.shadows) if d.phase == "serving" else None
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -1126,12 +1156,14 @@ class W0:
                 len(used),
             )
             return None
+        if planted == "stale":
+            self.stale_program(self.pool, pages)
         om, ost = self.rows_bufs["shadow"]
         outs = self._step(
             input_ids,
             positions,
             kw,
-            self.plant_on if planted else self.plant_off,
+            self.plants[planted],
             om,
             ost,
             self.shadow_sink,
@@ -1167,13 +1199,14 @@ class W0:
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
 
-    def _log_shadow(self, d: Pending, verdict, planted: bool) -> None:
+    def _log_shadow(self, d: Pending, verdict, planted: str | None) -> None:
         if d.phase == "serving":
             self.verdicts.append((self.shadows, verdict.passed, planted))
         if self.tp is not None and int(self.tp.rank_in_group) != 0:
             return
         if planted:
-            state = "PLANT CAUGHT" if not verdict.passed else "PLANT MISSED"
+            caught = "CAUGHT" if not verdict.passed else "MISSED"
+            state = f"PLANT {caught} ({planted})"
         else:
             state = "PASS" if verdict.passed else "FAIL"
         logger.info(
@@ -1248,12 +1281,19 @@ class W0:
             ),
         )
         self.hash_state = state
+        spec = self.program.spec
         if rank == 0:
             logger.info(
-                "q38 W0 EXECUTABLE HASH %s: %s (per rank %s; %d artifact files on "
+                "q38 W0 EXECUTABLE HASH %s: %s; snap REV %s, walked snap %s (%s), "
+                "package %s, export key %s (per rank %s; %d artifact files on "
                 "rank 0)",
                 state.upper(),
                 value,
+                spec.rev,
+                spec.walk_snap,
+                "walked" if spec.walked() else "NOT WALKED",
+                spec.package,
+                spec.export_key,
                 hashes,
                 files,
             )

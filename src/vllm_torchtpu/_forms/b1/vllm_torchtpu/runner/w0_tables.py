@@ -76,15 +76,44 @@ def fill_tables(
     }
 
 
+# Planted binding faults of the shadow steps (Ruling 125 L578): the plant
+# operand is int32[4] = [kind, request, layer, other request].
+PLANT_NONE = 0
+PLANT_OPERAND = 1  # in.streams: the request's first row negated
+PLANT_TABLE = 2  # the request's read offset one off (gdn_unf and gdn_read)
+PLANT_ADDRESS = 3  # gdn_page[layer, request] = gdn_page[layer, other]
+
+
 def entry_rows(
     x: torch.Tensor, live: torch.Tensor, window: int, plant: torch.Tensor
 ) -> torch.Tensor:
     """``in.streams``: rows past the live count zeroed (Compare's entry copies
-    rows as they are), and row ``plant[0]`` negated for the shadow steps'
-    planted wrong operand (-1: none)."""
+    rows as they are); under the operand plant the planted request's first
+    row negated."""
     rows = torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
     x = torch.where(rows < live * window, x, torch.zeros_like(x))
-    return torch.where(rows == plant[0], -x, x)
+    hit = (plant[0] == PLANT_OPERAND) & (rows == plant[1] * window)
+    return torch.where(hit, -x, x)
+
+
+def plant_tables(
+    tables: dict[str, torch.Tensor], plant: torch.Tensor, window: int
+) -> dict[str, torch.Tensor]:
+    """The tables with the table or address plant applied (unchanged for any
+    other kind): small elementwise selects, the same graph for every kind."""
+    page, read = tables["gdn_page"], tables["gdn_read"]
+    lg, reqs = page.shape
+    layer = torch.arange(lg, dtype=torch.int32, device=page.device)[:, None]
+    req = torch.arange(reqs, dtype=torch.int32, device=page.device)[None, :]
+    at_req = req == plant[1]
+    off = torch.where((plant[0] == PLANT_TABLE) & at_req, (read + 1) % window, read)
+    other = page[:, plant[3].long().clamp(0, reqs - 1)][:, None]
+    hit = (plant[0] == PLANT_ADDRESS) & at_req & (layer == plant[2])
+    out = dict(tables)
+    out["gdn_read"] = off
+    out["gdn_unf"] = off[0]
+    out["gdn_page"] = torch.where(hit, other, page)
+    return out
 
 
 def ordered(

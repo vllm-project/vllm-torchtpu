@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """q38 W0: one shadow step end to end on CPU (runner/w0_step.py
-``_shadow_step`` with the save and swap bodies, the pool kernels in interpret
-mode, and a fake program and stock program writing a small int32 pool)."""
+``_shadow_step`` with the save, swap and stale bodies, the table fill and
+its plants, the pool kernels in interpret mode, and a fake program and stock
+program that read their tables and the pool and write a small int32 pool).
+
+Each planted binding fault of gate 3 (Ruling 125 L578: a wrong operand, a
+wrong table entry, a wrong address, a stale page) must fail the compare, and
+the pool must hold the stock program's bytes afterwards."""
 
 import contextlib
 from types import SimpleNamespace
@@ -13,7 +18,7 @@ import torch
 from vllm_torchtpu.runner.w0_check import Schedule
 
 from vllm_torchtpu.kernels import q38_w0_pool as kp
-from vllm_torchtpu.runner import w0_step
+from vllm_torchtpu.runner import w0_step, w0_tables
 
 PAGES, ROWS, WIDTH = 40, 16, 128
 REGIONS = ((0, 8), (8, 10), (10, 16))
@@ -21,6 +26,7 @@ REQS, K = 4, 3
 W = K + 1
 T = REQS * W
 LAYERS = ("g1", "g2")
+HIDDEN = 8
 
 
 def _j(t):
@@ -46,6 +52,14 @@ def fake_swap(pool, buf, pages, rows):
     return _t(p), _t(b)
 
 
+def fake_copy(pool, src, dst):
+    return _t(
+        kp.copy_spans_local(
+            _j(pool), _j(src), _j(dst), span_rows=ROWS, width=WIDTH, interpret=True
+        )
+    )
+
+
 def fake_compare(pool, buf, pages):
     return _t(
         kp.compare_spans_local(
@@ -60,17 +74,12 @@ def fake_compare(pool, buf, pages):
     )
 
 
-def _page_state(page, plant=False):
-    rng = np.random.default_rng(1000 + page)
-    v = rng.standard_normal((ROWS, WIDTH)).astype(np.float32)
-    if plant:
-        v[1, 2] += 0.5
-    return torch.from_numpy(v.view(np.int32))
-
-
-def _rows(x):
-    mixed = x.reshape(T, 4, -1).mean(1)
-    return mixed, x.clone()
+def _gdn(old_words, r, xrow):
+    """A GDN-like step of one (layer, request) page: the new state from the
+    page as read, its read offset and the request's row."""
+    old = old_words.view(torch.float32)
+    new = old * 0.5 + float(r) + float(xrow.sum())
+    return new.view(torch.int32)
 
 
 class Fixture:
@@ -80,38 +89,66 @@ class Fixture:
             rng.standard_normal((PAGES, ROWS, WIDTH)).astype(np.float32).view(np.int32)
         )
         self.pool = self.pool0.clone()
-        self.pages = pages  # [layers][requests]
         self.live = live
-        self.x = torch.from_numpy(rng.standard_normal((T, 32)).astype(np.float32))
+        self.x = torch.from_numpy(
+            rng.standard_normal((T, 4 * HIDDEN)).astype(np.float32)
+        )
+        self.valid = torch.zeros(T, dtype=torch.bool)
+        self.valid[: live * W] = True
         self.md = {
             name: SimpleNamespace(
                 mamba_state_indices=torch.tensor(pages[i], dtype=torch.int32),
-                mamba_slot_read_offsets=torch.zeros(PAGES, dtype=torch.int32),
+                mamba_slot_read_offsets=torch.arange(PAGES, dtype=torch.int32) % W,
             )
             for i, name in enumerate(LAYERS)
         }
-        self.live_pages = [p for layer in pages for p in layer[:live]]  # the write set
+
+    def tables(self):
+        return w0_tables.fill_tables(
+            gdn_state_indices=[self.md[n].mamba_state_indices for n in LAYERS],
+            read_offsets=self.md[LAYERS[0]].mamba_slot_read_offsets,
+            context_lens=torch.full((REQS,), 50),
+            positions=torch.arange(T),
+            valid_tokens=self.valid,
+            window=W,
+            requests=REQS,
+        )
+
+    def run_layers(self, tables, x):
+        for layer in range(len(LAYERS)):
+            for s in range(self.live):
+                page = int(tables["gdn_page"][layer, s])
+                r = int(tables["gdn_unf"][s])
+                self.pool[page] = _gdn(self.pool[page].clone(), r, x[s * W])
 
     def step(self, input_ids, positions, kw, plant, om, ost, sink):
-        """The program: writes every live (layer, request) page, the rows and
-        the sink through the buffers it is given."""
-        planted = int(plant[0]) >= 0
-        x = self.x.clone()
-        if planted:
-            x[0] = -x[0]
-        for i, p in enumerate(self.live_pages):
-            self.pool[p] = _page_state(p, plant=planted and i == 0)
-        mixed, streams = _rows(x)
-        om.copy_(mixed)
-        ost.copy_(streams)
+        """The program as the step model runs it: the fill and its plant,
+        the entry rows, then every live (layer, request) page read and
+        written through the tables; rows and sink into the given buffers."""
+        tables = w0_tables.plant_tables(self.tables(), plant, W)
+        x_in = w0_tables.entry_rows(self.x, tables["live"], W, plant)
+        self.run_layers(tables, x_in)
+        om.copy_(x_in.reshape(T, 4, HIDDEN).mean(1))
+        ost.copy_(x_in)
         sink.fill_(7)
         return om, ost, self.x.clone(), torch.ones(1)
 
     def stock(self, x, input_ids, positions, **kw):
-        for p in self.live_pages:
-            self.pool[p] = _page_state(p)
+        x_in = w0_tables.entry_rows(
+            x, self.tables()["live"], W, torch.zeros(4, dtype=torch.int32)
+        )
+        self.run_layers(self.tables(), x_in)
         self.sink.fill_(7)
-        return _rows(x)
+        return x_in.reshape(T, 4, HIDDEN).mean(1), x_in
+
+    def stock_only(self):
+        """The pool after a stock step from the starting pool."""
+        saved, saved_sink = self.pool, self.sink
+        self.pool = self.pool0.clone()
+        self.sink = torch.zeros(T + 1, 5, dtype=torch.int32)
+        self.stock(self.x, None, None)
+        out, self.pool, self.sink = self.pool, saved, saved_sink
+        return out
 
 
 def _w0(f: Fixture, schedule):
@@ -125,12 +162,18 @@ def _w0(f: Fixture, schedule):
     w.pool = f.pool
     w.save_buf = torch.zeros((len(LAYERS) * REQS, ROWS, WIDTH), dtype=torch.int32)
     w.gdn_prefixes = list(LAYERS)
-    w.rows_bufs = {"shadow": (torch.zeros(T, 32 // 4), torch.zeros(T, 32))}
+    w.rows_bufs = {"shadow": (torch.zeros(T, HIDDEN), torch.zeros(T, 4 * HIDDEN))}
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
     w.sink = torch.zeros(T + 1, 5, dtype=torch.int32)
     f.sink = w.sink
-    w.plant_on = torch.tensor([0], dtype=torch.int32)
-    w.plant_off = torch.tensor([-1], dtype=torch.int32)
+    w.plants = {
+        None: torch.tensor([0, 0, 0, 0], dtype=torch.int32),
+        "operand": torch.tensor([1, 0, 0, 0], dtype=torch.int32),
+        "table": torch.tensor([2, 0, 0, 0], dtype=torch.int32),
+        "address": torch.tensor([3, 0, 0, 1], dtype=torch.int32),
+    }
+    w.plants["stale"] = w.plants[None]
+    w.plant_off = w.plants[None]
     kw = dict(window=W, requests=REQS)
     w.save_program = lambda pool, buf, *a: w0_step.save_body(
         fake_gather, pool, buf, *a, **kw
@@ -138,6 +181,11 @@ def _w0(f: Fixture, schedule):
     w.swap_program = lambda pool, buf, pages: w0_step.swap_body(
         fake_swap, pool, buf, pages
     )
+
+    def stale(pool, pages):
+        pool.copy_(fake_copy(pool, pages[1:2], pages[0:1]))
+
+    w.stale_program = stale
     w.compare_program = fake_compare
     w.top1_program = lambda a, b: (a.argmax(-1), b.argmax(-1))
     w.clone_rows_program = lambda a, b, c: (a.clone(), b.clone(), c.clone())
@@ -148,15 +196,15 @@ def _w0(f: Fixture, schedule):
     return w
 
 
-@pytest.fixture(autouse=True)
-def _cpu(monkeypatch):
+@pytest.fixture
+def cpu(monkeypatch):
     import vllm.forward_context as fc
 
     import vllm_torchtpu.utils as vu
 
     monkeypatch.setattr(vu, "synchronize_tensors", lambda *a, **k: None)
     monkeypatch.setattr(w0_step.w0_check, "GDN_REGION_BOUNDS", (1e-6, 1e-6, 1e-6))
-    yield fc
+    return fc
 
 
 def _run(f, w, monkeypatch, fc):
@@ -167,9 +215,7 @@ def _run(f, w, monkeypatch, fc):
     runner = SimpleNamespace(
         model=SimpleNamespace(model=SimpleNamespace(layers=[None, layer1]))
     )
-    valid = torch.zeros(T, dtype=torch.bool)
-    valid[: f.live * W] = True
-    kw = {"context_lens": torch.full((REQS,), 50), "valid_tokens": valid}
+    kw = {"context_lens": torch.full((REQS,), 50), "valid_tokens": f.valid}
     d = w0_step.Pending("E", None, f.live, "serving", [50] * f.live)
     out = w._shadow_step(runner, torch.zeros(T), torch.arange(T), kw, d)
     assert layer1.ple == "ple"  # held off only while the stock program ran
@@ -177,36 +223,49 @@ def _run(f, w, monkeypatch, fc):
 
 
 PAGES_OK = [[3, 5, 7, 30], [9, 11, 13, 31]]
+KINDS = ["operand", "table", "address", "stale"]
 
 
-def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, _cpu):
+def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, cpu):
     f = Fixture(PAGES_OK)
     w = _w0(f, Schedule())
-    out = _run(f, w, monkeypatch, _cpu)
-    mixed_s, streams_s = out
-    assert torch.equal(mixed_s, _rows(f.x)[0])
-    assert w.verdicts == [(1, True, False)]
-    # Written pages hold stock's bytes; every other page is as it was,
-    # including the pad requests' pages (30, 31) and page 0.
-    want = f.pool0.clone()
-    for p in f.live_pages:
-        want[p] = _page_state(p)
-    assert torch.equal(f.pool, want)
+    mixed_s, _ = _run(f, w, monkeypatch, cpu)
+    assert w.verdicts == [(1, True, None)]
+    want = f.x.reshape(T, 4, HIDDEN).mean(1) * f.valid[:, None]
+    assert torch.equal(mixed_s, want)
+    # Written pages hold stock's bytes, every other page is as it was
+    # (the pad requests' pages 30 and 31, page 0).
+    assert torch.equal(f.pool, f.stock_only())
 
 
-def test_planted_shadow_step_fails_and_leaves_the_pool_stock(monkeypatch, _cpu):
+@pytest.mark.parametrize("kind", KINDS)
+def test_each_planted_binding_fault_fails_and_the_pool_stays_stock(
+    monkeypatch, cpu, kind
+):
+    f = Fixture(PAGES_OK)
+    plant_at = 1 + KINDS.index(kind)
+    w = _w0(f, Schedule(plant=1))
+    for _ in range(plant_at):
+        f.pool.copy_(f.pool0)
+        _run(f, w, monkeypatch, cpu)
+    shadow, passed, planted = w.verdicts[-1]
+    assert (shadow, planted) == (plant_at, kind)
+    assert not passed, f"plant {kind} missed"
+    assert torch.equal(f.pool, f.stock_only())
+
+
+def test_a_shadow_step_after_the_plants_passes_again(monkeypatch, cpu):
     f = Fixture(PAGES_OK)
     w = _w0(f, Schedule(plant=1))
-    _run(f, w, monkeypatch, _cpu)
-    assert w.verdicts == [(1, False, True)]  # PLANT CAUGHT
-    want = f.pool0.clone()
-    for p in f.live_pages:
-        want[p] = _page_state(p)
-    assert torch.equal(f.pool, want)
+    for _ in range(5):
+        f.pool.copy_(f.pool0)
+        _run(f, w, monkeypatch, cpu)
+    assert [v[1] for v in w.verdicts] == [False, False, False, False, True]
+    assert [v[2] for v in w.verdicts] == [*KINDS, None]
 
 
-def test_shadow_step_refuses_duplicate_pages(monkeypatch, _cpu):
+def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     f = Fixture([[3, 5, 3, 30], [9, 11, 13, 31]])
     w = _w0(f, Schedule())
-    assert _run(f, w, monkeypatch, _cpu) is None
+    assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)

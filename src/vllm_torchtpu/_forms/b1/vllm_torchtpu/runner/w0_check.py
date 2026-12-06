@@ -3,7 +3,7 @@
 gates 3 to 5), host side.
 
 - Gate 3, shadow steps: which eligible steps are shadow steps (the first 64,
-  then every 512th), which one carries the planted wrong operand, and the
+  then every 512th), which carry a planted binding fault, and the
   verdict of a shadow step from the program's and the stock program's
   outputs: mixed rows and streams (largest row relative error over the live
   rows), logits top-1 agreement on the live rows (at least 98%), the sink
@@ -16,7 +16,11 @@ gates 3 to 5), host side.
   write, before and after the step, and of the written spans against the
   program's digest when it returns one.
 - Gate 5: one executable across ranks, from the step model's compiled
-  artifacts in vLLM's compile cache, all-gathered over the TP group.
+  artifacts in vLLM's compile cache, all-gathered over the TP group; the
+  line names the snap the program was lowered from and the snap Compare's
+  bit-for-bit walk passed (L578).
+- Design 4.2's compile check: the optimized-HLO dump holds the program in
+  exactly one module (``one_executable``, for resource gate B's dump).
 """
 
 from __future__ import annotations
@@ -40,6 +44,11 @@ TOP1_MIN = 0.98
 ROW_MAX_REL = 0.375
 GDN_REGION_BOUNDS = (1.85e-4, 3.13e-3, 3.13e-3)
 CTX_MARKS = (32_768, 100_000)
+# Gate 3's planted binding faults (Ruling 125 L578), one control each that
+# must fail: a wrong operand, a wrong table entry, a wrong address, a stale
+# page. The end-state compare detects binding faults; composition rests on
+# Compare's bit-for-bit walk of the snap that serves.
+PLANT_KINDS = ("operand", "table", "address", "stale")
 
 
 # Schedules ------------------------------------------------------------------------
@@ -48,9 +57,10 @@ CTX_MARKS = (32_768, 100_000)
 @dataclasses.dataclass(frozen=True)
 class Schedule:
     """Shadow steps among eligible steps (0-based count ``k``): the first
-    ``first``, then every ``every``-th (k = every, 2 * every, ...); the
-    ``plant``-th shadow step (1-based; 0 = none) carries the planted wrong
-    operand; read-back on every ``readback``-th served step (1-based)."""
+    ``first``, then every ``every``-th (k = every, 2 * every, ...); from the
+    ``plant``-th shadow step (1-based; 0 = none) four shadow steps carry one
+    planted binding fault each (``PLANT_KINDS``); read-back on every
+    ``readback``-th served step (1-based)."""
 
     first: int = SHADOW_FIRST
     every: int = SHADOW_EVERY
@@ -60,8 +70,13 @@ class Schedule:
     def shadow(self, k: int) -> bool:
         return k < self.first or (self.every > 0 and k % self.every == 0)
 
-    def planted(self, shadow_index: int) -> bool:
-        return self.plant > 0 and shadow_index == self.plant
+    def planted(self, shadow_index: int) -> str | None:
+        """The binding fault planted on shadow step ``shadow_index``: the
+        ``plant``-th and the three after it carry one kind each."""
+        i = shadow_index - self.plant
+        if self.plant <= 0 or not 0 <= i < len(PLANT_KINDS):
+            return None
+        return PLANT_KINDS[i]
 
     def readback_due(self, served: int) -> bool:
         return self.readback > 0 and served > 0 and served % self.readback == 0
@@ -254,6 +269,29 @@ def readback_verdict(
         m["written_mismatch"] = bad
         ok = ok and bad == 0
     return ok, m
+
+
+# One executable (design 4.2; resource gate B) --------------------------------
+
+
+def program_modules(paths: Sequence[str], fragments: Sequence[str]) -> list[str]:
+    """The optimized-HLO dump files (text) that hold any of ``fragments``
+    (the program's kernel or call names): exactly one must, for the compile
+    check's "one executable holds the program"."""
+    hits = []
+    for path in paths:
+        with open(path, errors="replace") as fh:
+            text = fh.read()
+        if any(f in text for f in fragments):
+            hits.append(path)
+    return hits
+
+
+def one_executable(
+    paths: Sequence[str], fragments: Sequence[str]
+) -> tuple[bool, list[str]]:
+    hits = program_modules(paths, fragments)
+    return len(hits) == 1, hits
 
 
 # Gate 5 -------------------------------------------------------------------------------

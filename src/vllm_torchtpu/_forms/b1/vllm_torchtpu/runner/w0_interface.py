@@ -165,7 +165,14 @@ class ProgramSpec:
     package: str | None  # Compare's snap path; None for the test double
     rev: str | None  # its serving-roofline commit
     export_key: str | None  # the stored lowered module's key (L293)
+    # The snap Compare's bit-for-bit walk (cmp-cutwalk) passed; the engine
+    # serves only a program lowered from it (L578).
+    walk_snap: str | None
     serve_ok: bool
+
+    def walked(self) -> bool:
+        """The program was lowered from the snap the walk passed."""
+        return self.rev is not None and self.walk_snap == self.rev
 
     def names(self, role: str) -> tuple[str, ...]:
         return tuple(o.name for o in self.operands if o.role == role)
@@ -377,6 +384,7 @@ class TestDoubleProgram:
             package=None,
             rev=None,
             export_key=None,
+            walk_snap=None,
             serve_ok=False,
         )
 
@@ -431,8 +439,9 @@ def load_program(
     binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
 ) -> Program:
     """The program to bind: Compare's Flash wrapper on a pinned snapshot when
-    it is installed (its snap, REV and export key are logged at arm and a
-    bind whose REV or key differs is refused), else the test double."""
+    it is installed (its snap, REV, export key and walked snap are logged at
+    arm; a bind whose REV or key differs is refused, and serving needs the
+    REV to be the walked snap), else the test double."""
     return TestDoubleProgram(
         binding, page_rows=page_rows, ssm_rows=ssm_rows, conv_rows=conv_rows
     )

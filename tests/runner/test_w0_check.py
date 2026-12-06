@@ -248,3 +248,21 @@ def test_hash_verdict_and_logging_path(tmp_path):
         str(tmp_path), 0, "model_w0", lambda v: [v] * 7 + ["deadbeef"]
     )
     assert state == "differ"
+
+
+def test_one_executable_holds_the_program(tmp_path):
+    names = []
+    for i, body in enumerate(
+        ["stock only", "custom_call_target=q38_w0_double_rows", "x"]
+    ):
+        p = tmp_path / f"module_{i}.txt"
+        p.write_text(body)
+        names.append(str(p))
+    ok, hits = wc.one_executable(names, ["q38_w0_double_rows", "cmp_decode_step_p0"])
+    assert ok and hits == [names[1]]
+    (tmp_path / "module_3.txt").write_text("cmp_decode_step_p0")
+    ok, hits = wc.one_executable(
+        [*names, str(tmp_path / "module_3.txt")],
+        ["q38_w0_double_rows", "cmp_decode_step_p0"],
+    )
+    assert not ok and len(hits) == 2

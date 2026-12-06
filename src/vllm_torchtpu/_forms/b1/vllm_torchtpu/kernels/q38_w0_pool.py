@@ -18,6 +18,8 @@ whole pages, row 0); ``W0WriteSet`` in runner/w0_check.py builds them.
   save before a shadow step's program);
 - ``swap_spans``: pool spans and buffer rows exchanged (after the program:
   its bytes into the buffer, the saved bytes back into the pool);
+- ``copy_spans``: one span's words copied over another's (the stale-page
+  plant, between two spans of the saved write set);
 - ``compare_spans``: per span and region (static row ranges), the pool's
   words against the buffer's read as f32: max |a - b|, max |b|, and the count
   of unequal words; a NaN or inf in either side counts as unequal and makes
@@ -191,6 +193,59 @@ def swap_spans_local(
         interpret=interpret,
         name="q38_w0_swap_spans",
     )(pages, rows, words, buf)
+
+
+# Copy -------------------------------------------------------------------------
+
+
+def _copy_kernel(src_ref, dst_ref, pool_in, pool_ref, a, sem, *, n, span_rows, f8_pool):
+    del pool_in  # aliased to pool_ref
+    words = _view(pool_ref, f8_pool)
+
+    def body(i, carry):
+        @pl.when((src_ref[i] >= 0) & (dst_ref[i] >= 0))
+        def _():
+            for s, d in (
+                (words.at[src_ref[i], pl.ds(0, span_rows)], a),
+                (a, words.at[dst_ref[i], pl.ds(0, span_rows)]),
+            ):
+                cp = pltpu.make_async_copy(s, d, sem)
+                cp.start()
+                cp.wait()
+
+        return carry
+
+    lax.fori_loop(0, n, body, 0)
+
+
+def copy_spans_local(
+    words,
+    src,
+    dst,
+    *,
+    span_rows: int,
+    width: int = LANES,
+    f8_pool=False,
+    interpret=False,
+):
+    """``words[dst[i], :span_rows] = words[src[i], :span_rows]`` for every
+    entry with both ids used (the shadow steps' stale-page plant, inside the
+    write set); ``words`` is aliased to the output."""
+    n = int(src.shape[0])
+    kernel = functools.partial(_copy_kernel, n=n, span_rows=span_rows, f8_pool=f8_pool)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(words.shape, words.dtype),
+        in_specs=[_smem(), _smem(), _any()],
+        out_specs=_any(),
+        scratch_shapes=[
+            pltpu.VMEM((span_rows, width), _I32),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        input_output_aliases={2: 0},
+        interpret=interpret,
+        name="q38_w0_copy_spans",
+    )(src, dst, words)
 
 
 # Compare ----------------------------------------------------------------------

@@ -272,7 +272,18 @@ def test_schedule_first_64_then_every_512_and_the_plant():
     shadow = [k for k in range(2000) if s.shadow(k)]
     assert shadow[:64] == list(range(64))
     assert shadow[64:] == [512, 1024, 1536]
-    assert not Schedule().planted(1) and Schedule(plant=3).planted(3)
+    assert Schedule().planted(1) is None
+    p = Schedule(plant=3)
+    assert [p.planted(i) for i in range(1, 9)] == [
+        None,
+        None,
+        "operand",
+        "table",
+        "address",
+        "stale",
+        None,
+        None,
+    ]
     assert [n for n in range(1, 1100) if s.readback_due(n)] == [512, 1024]
 
 
@@ -320,13 +331,55 @@ def test_fill_masks_pads_by_the_live_count_only():
         w0_tables.ordered(t, ("gdn_page", "gdn_nreq"))
 
 
+def _plant(kind, req=0, layer=0, other=0):
+    return torch.tensor([kind, req, layer, other], dtype=torch.int32)
+
+
 def test_entry_rows_zero_pads_and_plant_one_row():
     x = torch.arange(1, 8 * 3 + 1, dtype=torch.float32).reshape(8, 3)
     live = torch.tensor([1], dtype=torch.int32)
-    out = w0_tables.entry_rows(x, live, 4, torch.tensor([-1], dtype=torch.int32))
+    out = w0_tables.entry_rows(x, live, 4, _plant(w0_tables.PLANT_NONE))
     assert torch.equal(out[:4], x[:4]) and not out[4:].any()
-    planted = w0_tables.entry_rows(x, live, 4, torch.tensor([2], dtype=torch.int32))
-    assert torch.equal(planted[2], -x[2]) and torch.equal(planted[0], x[0])
+    live2 = torch.tensor([2], dtype=torch.int32)
+    planted = w0_tables.entry_rows(x, live2, 4, _plant(w0_tables.PLANT_OPERAND, req=1))
+    assert torch.equal(planted[4], -x[4])
+    assert torch.equal(planted[:4], x[:4]) and torch.equal(planted[5:], x[5:])
+    # Another kind leaves the rows alone.
+    other = w0_tables.entry_rows(x, live2, 4, _plant(w0_tables.PLANT_TABLE, req=1))
+    assert torch.equal(other, x)
+
+
+def _tables():
+    page = torch.tensor([[10, 11, 12, 0], [20, 21, 22, 0]], dtype=torch.int32)
+    read = torch.tensor([[1, 3, 0, 0], [1, 3, 0, 0]], dtype=torch.int32)
+    return {
+        "gdn_page": page,
+        "gdn_read": read,
+        "gdn_unf": read[0],
+        "live": torch.tensor([3]),
+    }
+
+
+def test_plant_tables_changes_one_entry_per_kind():
+    t = _tables()
+    same = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_NONE), 4)
+    for k in ("gdn_page", "gdn_read", "gdn_unf"):
+        assert torch.equal(same[k], t[k])
+    tab = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_TABLE, req=1), 4)
+    assert tab["gdn_unf"].tolist() == [1, 0, 0, 0]  # (3 + 1) % 4
+    assert tab["gdn_read"][:, 1].tolist() == [0, 0]
+    assert torch.equal(tab["gdn_page"], t["gdn_page"])
+    adr = w0_tables.plant_tables(
+        t, _plant(w0_tables.PLANT_ADDRESS, req=0, layer=1, other=2), 4
+    )
+    want = t["gdn_page"].clone()
+    want[1, 0] = 22
+    assert torch.equal(adr["gdn_page"], want)
+    assert torch.equal(adr["gdn_unf"], t["gdn_unf"])
+    op = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_OPERAND), 4)
+    assert torch.equal(op["gdn_page"], t["gdn_page"]) and torch.equal(
+        op["gdn_unf"], t["gdn_unf"]
+    )
 
 
 def test_gdn_spans_and_untouched_sample():
