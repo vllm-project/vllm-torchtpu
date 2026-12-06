@@ -1044,6 +1044,20 @@ def _merge_queue_pr_extras(
     return latest_extras, latest_actor, None
 
 
+def _add_fail_fast(steps: Sequence[Any]) -> None:
+    """Add `pytest -x` and `cancel_on_build_failing` to each `tests` plugin step."""
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        _add_fail_fast(step.get("steps") or [])
+        for plugin in step.get("plugins") or []:
+            for name, config in plugin.items() if isinstance(plugin, dict) else ():
+                cmd = config.get("test-cmd", "") if isinstance(config, dict) else ""
+                if name.startswith("tests#") and cmd.startswith("pytest "):
+                    config["test-cmd"] = "pytest -x " + cmd.removeprefix("pytest ")
+                    step["cancel_on_build_failing"] = True
+
+
 def upload_with_priority(
     yaml_file: str,
     *,
@@ -1054,6 +1068,7 @@ def upload_with_priority(
     pr_tpu_jobs_per_author: int = PR_TPU_JOBS_PER_AUTHOR,
     env: Mapping[str, str],
     tpu_generation: tpu_generations.TpuGeneration | None = None,
+    fail_fast: bool = False,
 ) -> None:
     """Upload one pipeline YAML file with priority and optional PR TPU capping.
 
@@ -1071,7 +1086,7 @@ def upload_with_priority(
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
     payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
 
-    if tpu_generation is None and not pr_tpu_concurrency_group:
+    if tpu_generation is None and not pr_tpu_concurrency_group and not fail_fast:
         _agent("pipeline", "upload", input_text=payload, env=env)
         return
 
@@ -1116,6 +1131,17 @@ def upload_with_priority(
             )
         except ValueError as exc:
             raise BootstrapError(f"ERROR: {exc}") from exc
+
+    # A PR build's pytest steps stop at their first failure and cancel the
+    # build's other steps. Without the parsed file they go up running every test.
+    if fail_fast:
+        if pipeline is None:
+            print(
+                f"WARNING: could not make {upload} fail fast: {problem}",
+                file=sys.stderr,
+            )
+        else:
+            _add_fail_fast(pipeline.get("steps") or [])
 
     # A pull-request build's TPU steps go in its author's concurrency group. If
     # that fails the file goes up uncapped rather than failing the build.
@@ -1210,6 +1236,7 @@ def upload_stages(
     job_priority = int(_env_or(child_env, "JOB_PRIORITY", str(PRIORITIES["other"][0])))
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
+    fail_fast = child_env.get("PR_FAIL_FAST") == "1"
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
     # anything goes up, for an uploader run by hand.
@@ -1245,6 +1272,7 @@ def upload_stages(
                 "CI_FLEET",
                 "JOB_PRIORITY",
                 "NIGHTLY",
+                "PR_FAIL_FAST",
                 "PR_TPU_CONCURRENCY_GROUP",
             )
             if child_env.get(k)
@@ -1302,6 +1330,7 @@ def upload_stages(
                 pr_tpu_concurrency_group=concurrency_group,
                 env=child_env,
                 tpu_generation=generation,
+                fail_fast=fail_fast,
             )
             _agent("meta-data", "set", meta_key, "1", env=child_env)
     return 0
@@ -1509,6 +1538,16 @@ def run_bootstrap(
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
+    # Only a PR build fails fast. Post-merge, canary and nightly-suite builds
+    # need every failure, as does a TPU generation extra (v6e steps may fail).
+    if (
+        ctx.is_pr
+        and not nightly
+        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
+    ):
+        child_env["PR_FAIL_FAST"] = "1"
+    else:
+        child_env.pop("PR_FAIL_FAST", None)
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
