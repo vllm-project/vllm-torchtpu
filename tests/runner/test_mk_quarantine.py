@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Decode megakernel adapter: the row quarantine's rows, stage 1.
 
 The kernel zeroes a request's non-finite rows at a layer's norm and ORs the
@@ -308,6 +320,7 @@ def quar_engine(monkeypatch, g, entry=None, live=12):
     eng.flag_check, eng._flag_reads = True, []
     eng.quar_buckets = frozenset({64})
     eng.stamp_calls = {}
+    eng._stamp_const = {}
     eng._step_ids = {i: f"cmpl-{i}" for i in range(live)}
     n = op.flags.rows
     mask = torch.zeros(64, dtype=torch.int32) if entry is None else entry
@@ -700,12 +713,29 @@ def test_stamps_are_positive_int32_never_0_and_wrap_to_1():
         assert int(torch.tensor([s], dtype=torch.int32)) == s
 
 
-def test_each_call_of_a_quarantine_bucket_takes_a_fresh_stamp(monkeypatch):
-    """Consecutive calls take stamps 1, 2, 3, each in its own int32 [1]
-    operand (a call in flight keeps its own); at the wrap the stamp goes from
-    0x7FFFFFFF to 1, never 0."""
+def test_stage_1_passes_one_constant_stamp_operand(monkeypatch):
+    """With stage 2 off every call of a quarantine bucket takes the same
+    int32 [1] operand holding stamp 1, and no call count is kept."""
     g = gathered(union_rows(), quar_rows())
     eng = quar_engine(monkeypatch, g)
+    eng.quar_stage2 = False
+    ids = torch.zeros(64, dtype=torch.int32)
+    for _ in range(3):
+        eng._run(64, ids, ids, None)
+    seen = eng.stamps_seen
+    assert [int(s) for s in seen] == [1, 1, 1]
+    assert len({id(s) for s in seen}) == 1
+    assert seen[0].dtype == torch.int32 and seen[0].shape == (1,)
+    assert eng.stamp_calls == {}
+
+
+def test_each_call_of_a_quarantine_bucket_takes_a_fresh_stamp(monkeypatch):
+    """With stage 2 on, consecutive calls take stamps 1, 2, 3, each in its own
+    int32 [1] operand (a call in flight keeps its own); at the wrap the stamp
+    goes from 0x7FFFFFFF to 1, never 0."""
+    g = gathered(union_rows(), quar_rows())
+    eng = quar_engine(monkeypatch, g)
+    eng.quar_stage2 = True
     ids = torch.zeros(64, dtype=torch.int32)
     for _ in range(3):
         eng._run(64, ids, ids, None)

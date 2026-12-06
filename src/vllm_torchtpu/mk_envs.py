@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Switches of the decode megakernel and the tooling it reads.
 
 The decode megakernel (runner/mk_engine.py), the decode-step capture
@@ -129,6 +141,11 @@ if TYPE_CHECKING:
     # on the token copy, which is often the next step's own on the step
     # thread; 0 checks them in that first wait.
     TPU_MK_CUT_FLAGS_AT_RELEASE: bool = True
+    # Stage 2 of the row quarantine (core/row_quarantine.py): a request the
+    # kernel quarantines is ended alone with an error and the engine serves
+    # on, where the engine core and every worker show its conditions; else,
+    # and off, a quarantined row stops the engine. Host only.
+    TPU_MK_QUAR_STAGE2: bool = False
     # After an admitted step's call (no read-back), hold the host until the device
     # has finished the step, the op included, so the piece after the op is
     # launched only once the op has ended.
@@ -350,6 +367,7 @@ environment_variables: dict[str, Any] = {
     "TPU_MK_CUT_FLAGS_AT_RELEASE": env_bool(
         "TPU_MK_CUT_FLAGS_AT_RELEASE", default=True
     ),
+    "TPU_MK_QUAR_STAGE2": env_bool("TPU_MK_QUAR_STAGE2", default=False),
     "TPU_MK_CUT_HOLD_AFTER": env_bool("TPU_MK_CUT_HOLD_AFTER", default=False),
     "TPU_MK_CUT_LAUNCH_LOG": env_int("TPU_MK_CUT_LAUNCH_LOG", 0),
     "TPU_MK_CUT_COMPILE_SLOTS": env_int("TPU_MK_CUT_COMPILE_SLOTS", 0),

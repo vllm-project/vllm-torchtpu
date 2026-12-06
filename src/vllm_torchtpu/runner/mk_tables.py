@@ -1565,8 +1565,12 @@ class CounterRows:
 # keeps both. Only live rows raise: the kernel masks the bits by the step
 # table "sum_live" (word 0, the step's live rows), which `mk_program.fill`
 # lays. Word QUAR_STAMP holds the stamp of the call that last wrote the row,
-# sum_live's word 1 (`stamp`); a cleared row holds 0, which no call lays. The
-# check reads every raised mask bit whatever the stamp.
+# sum_live's word 1 (`stamp`); a cleared row holds 0, which no call lays. A
+# call whose part raises on a row holding another call's stamp writes the
+# mask, layer, point and its own stamp; on its own stamp it ORs the mask in.
+# Stage 1's check reads every raised mask bit whatever the stamp; stage 2's
+# (`QuarFlags.named` with the step's stamp) counts a row's bits only under the
+# step's own stamp.
 QUAR_MASK, QUAR_LAYER, QUAR_POINT, QUAR_STAMP = 0, 1, 2, 3
 QUAR_WORDS = 3
 QUAR_POINTS = ("N1", "N2")
@@ -1577,6 +1581,14 @@ STAMP_MOD = 0x7FFFFFFF
 def stamp(n: int) -> int:
     """The stamp of a bucket's n-th call (n from 0)."""
     return n % STAMP_MOD + 1
+
+
+def stamp_delta(a: int, b: int) -> int:
+    """How far stamp `a` is ahead of stamp `b` (negative: behind) on the
+    stamps' wrapping circle of STAMP_MOD values, in (-STAMP_MOD / 2,
+    STAMP_MOD / 2]."""
+    d = (int(a) - int(b)) % STAMP_MOD
+    return d - STAMP_MOD if d > STAMP_MOD // 2 else d
 
 
 # The first layer of a request whose rows layer 0's entry test zeroed.
@@ -1603,7 +1615,7 @@ def entry_quarantine(
     return h, (bad & (row_req >= 0)).to(torch.int32)
 
 
-def _quar_point(point: int) -> str:
+def quar_point(point: int) -> str:
     return QUAR_POINTS[point] if 0 <= point < len(QUAR_POINTS) else f"point {point}"
 
 
@@ -1650,7 +1662,7 @@ class QuarFlags:
             out.append(
                 f"rank {first + int(i)} ({self.names[j]}): mask {mask:#x}, first "
                 f"layer {int(a[i, j, QUAR_LAYER])} "
-                f"{_quar_point(int(a[i, j, QUAR_POINT]))}"
+                f"{quar_point(int(a[i, j, QUAR_POINT]))}"
             )
         return out
 
@@ -1661,6 +1673,7 @@ class QuarFlags:
         order: Sequence[int] | None = None,
         req_ids: dict[int, str] | None = None,
         entry=None,
+        stamp: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """The requests the step's quarantine names, and its defects. `rows`
         holds every rank's rows in rank order; `entry` is layer 0's entry
@@ -1670,8 +1683,19 @@ class QuarFlags:
         `req_ids`. A bit past the rank's rows, or on a row at or past the
         step's `live_rows`, is a defect. One record a request: its batch index,
         slot, id, rows, ranks and first raise (QUAR_ENTRY for the entry test,
-        else the least (layer, norm point) of its ranks' rows)."""
+        else the least (layer, norm point) of its ranks' rows).
+
+        With the step's `stamp` a raised row counts only under that stamp: a
+        row under a stamp behind it is an earlier call's and is passed over;
+        a stamp ahead of it (no later call has run when the step's flags are
+        stacked) or a raised mask under stamp 0 (which no call writes) is a
+        defect. The entry mask is the step's own output and has no stamp."""
         a = self._rows(rows, self.ranks)
+        if stamp is not None and a.shape[2] <= QUAR_STAMP:
+            raise ValueError(
+                f"quarantine rows of {a.shape[2]} words hold no stamp (word "
+                f"{QUAR_STAMP})"
+            )
         live = self.rows if live_rows is None else int(live_rows)
         by: dict[int, dict[str, Any]] = {}
         defects: list[str] = []
@@ -1707,6 +1731,21 @@ class QuarFlags:
 
         for r, j in zip(*np.nonzero(a[:, :, QUAR_MASK])):
             mask = int(a[r, j, QUAR_MASK]) & 0xFFFFFFFF
+            if stamp is not None:
+                got = int(a[r, j, QUAR_STAMP])
+                ahead = stamp_delta(got, stamp)
+                if got == 0 or ahead > 0:
+                    defects.append(
+                        f"rank {int(r)} ({self.names[j]}): mask {mask:#x} under "
+                        + (
+                            "stamp 0, which no call writes"
+                            if got == 0
+                            else f"stamp {got}, ahead of the step's {int(stamp)}"
+                        )
+                    )
+                    continue
+                if ahead < 0:
+                    continue
             first = (int(a[r, j, QUAR_LAYER]), int(a[r, j, QUAR_POINT]))
             for bit in range(32):
                 if not (mask >> bit) & 1:
@@ -1748,7 +1787,7 @@ class QuarFlags:
             at = (
                 f"first layer {QUAR_ENTRY}"
                 if first == QUAR_ENTRY
-                else f"first layer {first[0]} {_quar_point(first[1])}"
+                else f"first layer {first[0]} {quar_point(first[1])}"
             )
             out.append(f"{req}: rows {h['rows']} on ranks {h['ranks']}, {at}")
         return out
@@ -1950,9 +1989,9 @@ class StepFlags:
         g = self.n_union + self.n_own + self.n_guard
         return a.reshape(r, self.rows, a.shape[1])[:, g : g + self.n_counter]
 
-    def _raised(self, a: np.ndarray) -> bool:
-        """Whether any of the union's, own-token, guard, core or quarantine
-        rows of `a` (every rank's, [ranks, rows, words]) is raised."""
+    def _raised_other(self, a: np.ndarray) -> bool:
+        """Whether any of the union's, own-token, guard or core rows of `a`
+        (every rank's, [ranks, rows, words]) is raised."""
         n = self.n_union + self.n_own
         u, o = a[:, : self.n_union], a[:, self.n_union : n]
         g = a[:, n : n + self.n_guard]
@@ -1961,10 +2000,14 @@ class StepFlags:
             or (self.own is not None and self.own.raised(o))
             or (self.guard is not None and self.guard.raised(g))
             or (self.core is not None and self.core.raised(a[:, self.core_at :]))
-            or (
-                self.quar is not None
-                and self.quar.raised(a[:, self.quar_at : self.core_at])
-            )
+        )
+
+    def _raised(self, a: np.ndarray) -> bool:
+        """Whether any of the union's, own-token, guard, core or quarantine
+        rows of `a` (every rank's, [ranks, rows, words]) is raised."""
+        return self._raised_other(a) or bool(
+            self.quar is not None
+            and self.quar.raised(a[:, self.quar_at : self.core_at])
         )
 
     def quar_rows(self, flags, ranks: int | None = None) -> np.ndarray:
@@ -2031,6 +2074,8 @@ class StepFlags:
         live_rows: int | None = None,
         req_ids: dict[int, str] | None = None,
         entry=None,
+        stamp: int | None = None,
+        quarantined: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """Raises IndexGuardRaised (a guard row raised: the step's tables are
         short for a request), else UnionOverflow (the union's rows raised),
@@ -2041,7 +2086,13 @@ class StepFlags:
         naming every raised row of all of them (requests by batch index under
         the step's share order `order`, and by id where `req_ids` holds it;
         `live_rows` the step's live rows); otherwise the union's window
-        summary when it closes (UnionFlags.check)."""
+        summary when it closes (UnionFlags.check).
+
+        Stage 2 of the row quarantine passes `quarantined`, a list, with the
+        step's `stamp`: the quarantine rows are read under that stamp
+        (QuarFlags.named), and requests they or the entry mask name are
+        appended to it as QuarFlags.named's records instead of raising
+        RowQuarantined. Every other raise is unchanged."""
         a = np.asarray(flags)
         if a.ndim != 2 or a.shape[0] != self.ranks * self.rows:
             raise ValueError(
@@ -2050,16 +2101,17 @@ class StepFlags:
             )
         a = a.reshape(self.ranks, self.rows, a.shape[1])
         u = a[:, : self.n_union]
-        entry_raised = (
-            self.quar is not None and entry is not None and bool(np.any(entry))
-        )
-        if self._raised(a) or entry_raised:
+        named: list[dict[str, Any]] = []
+        defects: list[str] = []
+        if self.quar is not None and (
+            self.quar.raised(a[:, self.quar_at : self.core_at])
+            or (entry is not None and bool(np.any(entry)))
+        ):
+            named, defects = self.quar.named(
+                self.quar_rows(flags), live_rows, order, req_ids, entry, stamp
+            )
+        if self._raised_other(a) or defects or (named and quarantined is None):
             bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order)
-            named, defects = [], []
-            if self.quar is not None:
-                named, defects = self.quar.named(
-                    self.quar_rows(flags), live_rows, order, req_ids, entry
-                )
             bad_q = QuarFlags.lines(named, order is not None)
             parts = (
                 ([_guard_message(bad_g, where)] if bad_g else [])
@@ -2083,6 +2135,8 @@ class StepFlags:
                 else RowQuarantined
             )
             raise kind(" | ".join(parts))
+        if quarantined is not None:
+            quarantined.extend(named)
         if self.union is None:
             return None
         if u.shape[2] <= FLAG_RAISED:

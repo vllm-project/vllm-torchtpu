@@ -124,6 +124,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_raiden_identity_keeps_cp_interleave", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu.core.deferred_step:patch_engine_core_deferred_step", _ENGINE),
+    # After every patch that wraps the scheduler's methods: its wraps are the
+    # outermost (core/row_quarantine.py).
+    Patch(
+        "vllm_torchtpu.core.row_quarantine:patch_engine_core_row_quarantine",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Host admission costs (inert unless their flags are on).
     Patch(

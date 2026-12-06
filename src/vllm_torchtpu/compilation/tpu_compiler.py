@@ -546,6 +546,9 @@ _MK_COMPILE_ENV_IGNORED = {
     # and the embedding table around one step's forward.
     "TPU_MK_PLANT",
     "TPU_MK_QUAR_BOUND",
+    # Stage 2 of the row quarantine (core/row_quarantine.py): host code in
+    # the engine core, the flags check and the step's output.
+    "TPU_MK_QUAR_STAGE2",
     # The megakernel step program's share order: the program's own graph,
     # whose compile-cache folder carries it in its name (MkEngine._build).
     "TPU_MK_CUT_SHARE_ORDER",
