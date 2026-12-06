@@ -89,6 +89,8 @@ LEVERS: dict[str, str] = {
     # runner/l6_mk.py: whole-step driver context/eligibility trim and thin dispatch.
     "mkctx": "VLLM_TPU_L6_MK_CTX",
     "mkthin": "VLLM_TPU_L6_MK_THIN_TT",
+    # compilation/l6_aotskip.py: per-window AOT guard-check toggle.
+    "aotskip": "VLLM_TPU_L6_AOT_SKIP",
 }
 
 _UNIFORM_LOG_MS = 20000
