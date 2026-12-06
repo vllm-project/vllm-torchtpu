@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
     TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
+    TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -2000,6 +2001,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # slower than the unsplit one (T=8: +0.08 ms, T=32: -0.13 ms per step).
     "TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS": lambda: int(
         os.getenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "0") or "0"
+    ),
+    # Under TPU_SPEC_VERIFY_ROW_SPLIT, take this rank's block of the
+    # [rows, vocab] target logits and recovery uniforms with one dynamic
+    # slice instead of a reshape to [tp, rows / tp, vocab], which relayouts
+    # the whole tensor when rows / tp is not a multiple of 8. Same values.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's

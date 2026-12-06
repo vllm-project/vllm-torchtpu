@@ -993,12 +993,12 @@ def _verify_rows_block(
     token, draft probability bits), the rank-local half of
     `_split_verify_rows`."""
     per_rank = target_logits.shape[0] // tp
-    logits = _rank_rows(target_logits, rank, per_rank)
+    logits = _rank_vocab_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
     temps = _rank_rows(temperatures, rank, per_rank)
     row_top_k = _rank_rows(top_k, rank, per_rank)
     row_top_p = _rank_rows(top_p, rank, per_rank)
-    u = _rank_rows(recover_u, rank, per_rank)
+    u = _rank_vocab_rows(recover_u, rank, per_rank)
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,
@@ -1514,6 +1514,46 @@ def _rank_rows(x: torch.Tensor, rank: torch.Tensor, per_rank: int) -> torch.Tens
     gather; see `synthetic_sample_rows_and_assemble`)."""
     blocks = x.reshape(-1, per_rank, *x.shape[1:])
     return blocks.index_select(0, rank.view(-1)).view(per_rank, *x.shape[1:])
+
+
+# Built by `arm_row_block_slice` (TPU_SPEC_VERIFY_ROW_SPLIT_SLICE), eagerly:
+# Dynamo cannot build a jax_op inside a traced function.
+_ROW_BLOCK_OP = None
+
+
+def arm_row_block_slice() -> None:
+    """Build the jax op `_rank_vocab_rows` slices with (idempotent)."""
+    global _ROW_BLOCK_OP
+    if _ROW_BLOCK_OP is not None:
+        return
+    import jax
+    from torch_tpu._internal import pallas
+
+    def _block(x: jax.Array, start: jax.Array, *, per_rank: int) -> jax.Array:
+        return jax.lax.dynamic_slice_in_dim(x, start[0], per_rank, axis=0)
+
+    op = pallas.jax_op("pallas::verify_rank_row_block", _block)
+
+    def _fake(x, start, *, per_rank):
+        return x.new_empty((per_rank, *x.shape[1:]))
+
+    op.register_fake(_fake)
+    _ROW_BLOCK_OP = op
+
+
+def _rank_vocab_rows(
+    x: torch.Tensor, rank: torch.Tensor, per_rank: int
+) -> torch.Tensor:
+    """`_rank_rows` of a ``[rows, vocab]`` tensor. The reshape to
+    ``[tp, per_rank, vocab]`` relayouts the whole tensor on TPU when
+    ``per_rank`` is not a multiple of the 8-row tile (c32: 96 f32 rows x 200k
+    vocab, ~0.09 ms; the bf16 logits ~0.05 ms). Under
+    TPU_SPEC_VERIFY_ROW_SPLIT_SLICE one dynamic slice reads only the block's
+    rows instead. Same values: both copy rows ``rank * per_rank`` onward."""
+    if _ROW_BLOCK_OP is None:
+        return _rank_rows(x, rank, per_rank)
+    start = rank.view(-1).to(torch.int32) * per_rank
+    return _ROW_BLOCK_OP(x, start, per_rank=per_rank)
 
 
 def _gather_rank_tokens_and_assemble(
