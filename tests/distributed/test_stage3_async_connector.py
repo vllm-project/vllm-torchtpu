@@ -1,0 +1,179 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Stage-3 connector sub-mark timing tests (``VLLM_TPU_S3_SUBMARKS``)."""
+
+import contextlib
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.distributed.kv_transfer import stage3_async as _s3a
+from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+    LoadMeta,
+    TPUConnectorMetadata,
+)
+
+from .test_tpu_connector import (
+    _MOD,
+    _FakeRaidenEngine,
+    _flush_stage3_submits,
+    _make_raiden_worker,
+)
+
+ADDR = "prefill-controller.test:27000"
+
+
+def _meta(uuid, src, blocks, **kw):
+    return LoadMeta(
+        uuid=uuid,
+        source_req_id=src,
+        local_block_ids=list(blocks),
+        num_tokens=2048,
+        src_controller_address=ADDR,
+        src_job_name="prefill",
+        src_engine_id="producer-engine",
+        src_data_replica_idx=0,
+        src_parallelism=8,
+        **kw,
+    )
+
+
+def _md(**loads):
+    md = TPUConnectorMetadata()
+    for dest, meta in loads.items():
+        md.reqs_to_load[dest] = meta
+    return md
+
+
+class _Rig:
+    def __init__(self, tp_rank=0, no_room=(), budget=150.0):
+        self.worker = w = _make_raiden_worker(
+            is_producer=False, tp_rank=tp_rank, tp_size=2, block_size=1024
+        )
+        w._raiden_work_unit = MagicMock()
+        w._raiden_transfer_engine = self.engine = _FakeRaidenEngine()
+        self.engine.poll_results = []
+        self.facade = MagicMock()
+        self.facade.start_transfer.return_value = True
+        self.facade.cancel_request_blocks_if_unclaimed.return_value = True
+        w._stage3_source_facades[ADDR] = self.facade
+        self.no_room = set(no_room)
+        self.budget = budget
+        self.group = SimpleNamespace(
+            world_size=2,
+            cpu_group=object(),
+            broadcast_object=lambda obj, src: obj,
+        )
+
+    @contextlib.contextmanager
+    def env(self):
+        w = self.worker
+
+        def reserve_dest(dest, meta, tp_group):
+            return meta.source_req_id not in self.no_room
+
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
+            patch(
+                f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout",
+                return_value=2 * self.budget,
+            ),
+            patch(f"{_MOD}.get_tp_group", return_value=self.group),
+            patch.object(w, "_stage3_tp_group", return_value=self.group),
+            patch(
+                "torch.distributed.all_gather_object",
+                side_effect=lambda out, value, group: out.__setitem__(
+                    slice(None), [value] * len(out)
+                ),
+            ),
+            patch(
+                "torch.distributed.all_reduce",
+                side_effect=lambda t, op=None, group=None: None,
+            ),
+            patch.object(
+                w,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                w, "_stage3_source_work_units", return_value=["src-unit-0"]
+            ),
+            patch.object(
+                w,
+                "_raiden_destination_work_units",
+                return_value=["dst-unit-0", "dst-unit-1"],
+            ),
+            patch.object(w, "_raiden_hbm_memory_type", return_value=3),
+            patch.object(
+                w, "_stage3_reserve_destination", side_effect=reserve_dest
+            ),
+        ):
+            yield
+
+    def step(self, md):
+        self.worker._submit_stage3_loads(md, self.engine)
+
+
+@pytest.mark.parametrize("marks", [False, True])
+def test_submarks_only_with_the_flag(marks):
+    rig = _Rig()
+    charged = []
+    with (
+        rig.env(),
+        patch.object(_s3a, "SUBMARKS", marks),
+        patch.object(
+            _s3a, "charge", side_effect=lambda name, ns: charged.append((name, ns))
+        ),
+    ):
+        rig.step(_md(dA=_meta(61, "sA", [1])))
+        _flush_stage3_submits(rig.worker)
+        rig.worker.get_finished()
+    names = {name for name, _ in charged}
+    if marks:
+        assert {
+            "s3_pass",
+            "s3_adm",
+            "s3_res",
+            "s3_stage",
+            "s3_ag",
+            "s3_disp",
+            "s3_sync",
+        } <= names, names
+        assert all(ns >= 0 for _, ns in charged)
+    else:
+        assert not names
+
+
+def test_submarks_records_expiry_when_destination_full():
+    rig = _Rig(no_room={"sFull"})
+    charged = []
+    with (
+        rig.env(),
+        patch.object(_s3a, "SUBMARKS", True),
+        patch.object(
+            _s3a, "charge", side_effect=lambda name, ns: charged.append(name)
+        ),
+    ):
+        rig.step(_md(dF=_meta(62, "sFull", [1])))
+    names = set(charged)
+    assert {"s3_adm", "s3_res", "s3_exp", "s3_pass"} <= names, names
+
+
+def test_s3_submarks_flag_default_off_and_compile_ignored():
+    assert envs.VLLM_TPU_S3_SUBMARKS is False
+    assert "VLLM_TPU_S3_SUBMARKS" in envs.environment_variables
+    assert "VLLM_TPU_S3_SUBMARKS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
