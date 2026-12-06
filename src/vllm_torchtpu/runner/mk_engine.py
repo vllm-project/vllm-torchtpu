@@ -1007,7 +1007,7 @@ class MkEngine:
         # capture_model's last), and no forward may come between it and the
         # first served step (`begin_step` holds that). From here on the page
         # writers take no row of block 0 (`fill_tables`, `assert_off_null_page`).
-        MT.zero_null_page(self.layer_pools)
+        zeroed = MT.zero_null_page(self.layer_pools)
         why = MT.null_page_refusal(self.layer_pools)
         if not _all_ranks(why is None):
             self.unbound = why or "another rank's zero page is not zero"
@@ -1019,6 +1019,8 @@ class MkEngine:
             xla_entries_warm=_delta(g0, g1),
             xla_entries_replay=_delta(g1, g2),
             seconds=round(time.monotonic() - t0, 1),
+            # (the pools whose block 0 the warmup zeroed and read zero)
+            null_page_pools=zeroed,
             hbm=_hbm(),
             caches=len(self.caches),
             cache_bytes=sum(t.numel() * t.element_size() for t in self.caches),

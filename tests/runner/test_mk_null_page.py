@@ -184,3 +184,77 @@ def test_stage2_reads_the_page_the_warmup_zeroes():
     assert eng.page0_nonzero() == {"2.index": 1}
     why = MT.null_page_refusal(eng.layer_pools)
     assert why is not None and "layer 2's index pool" in why
+
+
+def _warm_engine(monkeypatch):
+    """An engine whose warmup binds and builds nothing and whose dummy run
+    writes one byte into block 0 of every pool, as a dummy run over zero
+    block tables does; the rows of each dummy run."""
+    from vllm_torchtpu.runner import mk_engine
+
+    monkeypatch.setattr(mk_engine, "_all_ranks", lambda ok: ok)
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.rows, eng.steps, eng.warm, eng.caches, eng.scratch = [64], {}, {}, [], []
+    eng.unbound, eng.rank = None, 0
+    eng.check_acc = torch.zeros(1)
+    eng.counts, eng.by_reqs, eng.decisions = {}, {}, 0
+    eng.layer_pools = pools()
+    eng._bind = lambda runner: None
+    eng._build = lambda runner, rows: None
+    eng._log_identity = lambda runner: None
+    eng._unique_ops = lambda: []
+    runs = []
+
+    def dummy(runner, rows):
+        runs.append(rows)
+        eng._forwards += 1
+        for lp in eng.layer_pools:
+            for t in lp.pools.values():
+                t[0].view(torch.uint8).view(-1)[5] = 3
+
+    eng._dummy = dummy
+    return eng, runs
+
+
+def test_warmup_lays_the_zero_page_after_its_dummy_runs(monkeypatch):
+    """Warmup zeroes block 0 of every pool after both rounds of dummy runs,
+    reads it zero, counts the pools in its stats and holds the forward count
+    for the first served step."""
+    eng, runs = _warm_engine(monkeypatch)
+    assert MT.null_page_refusal(eng.layer_pools) is not None
+    eng.warmup(None)
+    assert runs == [64, 64] and eng.unbound is None
+    assert MT.null_page_refusal(eng.layer_pools) is None
+    assert eng.warm["null_page_pools"] == 8
+    assert eng._zeroed_at == eng._forwards == 2
+
+
+def test_the_first_served_step_refuses_a_forward_after_the_zero_page(monkeypatch):
+    """A forward between warmup's zero page and the first served step (a
+    dummy run that writes block 0) leaves the adapter refused, saying how
+    many ran; with none the first step leaves it bound."""
+    from types import SimpleNamespace
+
+    so = SimpleNamespace(num_scheduled_tokens={})
+    for extra in (0, 1):
+        eng, _ = _warm_engine(monkeypatch)
+        eng.warmup(None)
+        eng.enabled, eng.log_every = False, 0
+        eng._forwards += extra
+        eng.begin_step(None, so, 1)
+        assert eng._zeroed_at is None
+        if extra:
+            assert eng.unbound is not None
+            assert eng.unbound.startswith("1 forwards ran after warmup laid block 0")
+        else:
+            assert eng.unbound is None
+
+
+def test_warmup_refuses_a_zero_page_that_reads_back_non_zero(monkeypatch):
+    """A pool whose block 0 does not read back zero leaves the adapter
+    unbound, naming the pool."""
+    eng, _ = _warm_engine(monkeypatch)
+    monkeypatch.setattr(MT, "zero_null_page", lambda layer_pools: 0)
+    eng.warmup(None)
+    assert eng.unbound is not None and "layer 0's nope pool" in eng.unbound
+    assert eng._zeroed_at is None
