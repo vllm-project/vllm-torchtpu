@@ -1181,7 +1181,7 @@ def _served_routing(tokens: int, routing: str, prescale: float, seed: int):
     input), BF16-valued top-k weights, ids, and the padding row count."""
     x, tw, ids = _routing(tokens, SHAPE_B8, routing, seed=seed)
     n_pad = round(tokens * SERVED_PAD_FRACTION)
-    tw = np.asarray(jnp.asarray(tw * prescale, BF16).astype(F32))
+    tw = np.array(jnp.asarray(tw * prescale, BF16).astype(F32))  # writable copy
     tw[-n_pad:] = 0.0
     x_ref = x.copy()
     x_ref[-n_pad:] = 0.0
