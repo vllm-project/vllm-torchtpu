@@ -1999,6 +1999,9 @@ class _FakeRaidenEngine:
             return self.poll_results.pop(0)
         return [], [], []
 
+    def unregister_active_plan(self, uuid):
+        self.calls.append(("unregister_active_plan", uuid))
+
 
 class _FakeAdmissionRaidenEngine:
     def __init__(
@@ -5414,7 +5417,14 @@ class TestTPURaidenConnectorWorker:
             "aborted-load-prefill": "aborted-load-decode"
         }
         assert worker._stage3_finished_loads_pending_cleanup == {"aborted-load-decode"}
-        assert worker.get_block_ids_with_load_errors() == set()
+        assert (
+            worker.get_block_ids_with_load_errors() == set()
+        )  # The receive is cancelled once, before the poll that would see
+        # its native terminal.
+        assert engine.calls == [
+            ("unregister_active_plan", 911),
+            ("poll_stats",),
+        ]
 
         # Native completion is accepted despite the earlier abort, is
         # reported exactly once so the scheduler frees delayed blocks,
@@ -5432,6 +5442,118 @@ class TestTPURaidenConnectorWorker:
         assert worker._stage3_destination_req_ids == {}
         assert worker.get_block_ids_with_load_errors() == expected_errors
         assert worker.get_finished() == (set(), set())
+        assert engine.calls.count(("unregister_active_plan", 911)) == 1
+
+    def test_v4_stage3_cancelled_load_waits_for_its_native_terminal(self):
+        # Nothing expires ahead of raiden: a cancelled receive is reported only
+        # at its native terminal (or the manager's own timeout).
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], []), ([], [], ["p"])]
+        worker._raiden_transfer_engine = engine
+        worker._stage3_submitted_loads["d"] = 5
+        worker._bind_stage3_request_ids("d", "p")
+        worker._stage3_controller_accepted.add("d")
+        worker._load_block_ids["d"] = [71]
+        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
+            assert worker.get_finished({"d"}) == (set(), set())
+            assert set(worker._stage3_cancelled_loads) == {"d"}
+            assert "d" not in worker._stage3_pending_controller_failures
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_finished() == (set(), {"d"})
+        assert worker._stage3_cancelled_loads == {}
+        assert engine.calls.count(("unregister_active_plan", 5)) == 1
+
+    def test_v4_stage3_cancel_ends_the_wait_of_an_uncertain_outcome(self):
+        # A controller RPC that failed after the receive was armed (a staging
+        # lease past its deadline) leaves the load waiting for its native
+        # terminal up to p2p_wait_pull_timeout; once the request finishes, the
+        # cancel ends the receive and its terminal reports it at once.
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], ["p"])]
+        worker._raiden_transfer_engine = engine
+        worker._stage3_submitted_loads["d"] = 5
+        worker._bind_stage3_request_ids("d", "p")
+        worker._stage3_controller_accepted.add("d")
+        worker._stage3_pending_controller_failures["d"] = time.time() + 600.0
+        worker._load_block_ids["d"] = [71]
+        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
+            assert worker.get_finished() == (set(), set())
+            assert engine.calls.count(("unregister_active_plan", 5)) == 0
+            assert worker.get_finished({"d"}) == (set(), {"d"})
+        assert engine.calls == [
+            ("poll_stats",),
+            ("unregister_active_plan", 5),
+            ("poll_stats",),
+        ]
+        assert worker._stage3_pending_controller_failures == {}
+        assert worker.get_block_ids_with_load_errors() == {71}
+
+    def test_v4_stage3_cancel_waits_for_the_submission_outcome(self):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        loads = {"in-flight": 1, "terminal": 2, "tp": 3, "parked": 4}
+        worker._stage3_submitted_loads.update(loads)
+        worker._stage3_controller_accepted.update(loads)
+        worker._stage3_inflight_submits.add("in-flight")
+        worker._stage3_terminal_loads.add("terminal")
+        worker._stage3_tp_submits.add("tp")
+        worker._stage3_pending_submits["parked"] = MagicMock()
+        worker._stage3_finished_loads_pending_cleanup.update(loads)
+        worker._cancel_finished_stage3_loads(engine)
+        assert engine.calls == []
+        worker._stage3_inflight_submits.discard("in-flight")
+        worker._stage3_tp_submits.discard("tp")
+        worker._cancel_finished_stage3_loads(engine)
+        worker._cancel_finished_stage3_loads(engine)
+        assert engine.calls == [
+            ("unregister_active_plan", 1),
+            ("unregister_active_plan", 3),
+        ]
+
+    def test_v4_stage3_cancel_logs_the_ranks_free_staging(self, caplog):
+        import json
+        import logging
+
+        worker = _make_raiden_worker(
+            tp_rank=3, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine._impl = MagicMock()
+        engine._impl.pool_staging_summary_native.return_value = {
+            "storages": [
+                {"bounded": True, "num_slots": 512, "free_slots": 256},
+                {"bounded": True, "num_slots": 512, "free_slots": 300},
+            ]
+        }
+        worker._stage3_submitted_loads["d"] = 5
+        worker._stage3_controller_accepted.add("d")
+        worker._stage3_finished_loads_pending_cleanup.add("d")
+        with caplog.at_level(logging.INFO):
+            worker._cancel_finished_stage3_loads(engine)
+        (record,) = [
+            json.loads(r.getMessage())
+            for r in caplog.records
+            if "raiden_stage3_load_cancelled" in r.getMessage()
+        ]
+        assert record == {
+            "event": "raiden_stage3_load_cancelled",
+            "destination_req_id": "d",
+            "uuid": 5,
+            "tp_rank": 3,
+            "error": None,
+            "staging_slots": 512,
+            "staging_free_min": 256,
+            "staging_free_max": 300,
+        }
 
     @pytest.mark.parametrize(
         ("env", "match"),
