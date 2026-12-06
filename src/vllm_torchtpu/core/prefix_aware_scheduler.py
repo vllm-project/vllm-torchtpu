@@ -24,9 +24,13 @@ prioritizes requests with the fewest uncached prompt tokens. It modifies only
 the admission ordering; memory management, eviction, and preemption policies
 remain untouched.
 
-Cached means resident in HBM or, when the KV connector implements
-`ExternalPrefixProbe` (host offload), loadable from the connector's tier: a
-host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
+Cached means resident in HBM or, with ``--additional-config
+'{"paw_connector_warmth": true}'`` and a KV connector that implements
+`ExternalPrefixProbe` (host offload), also loadable from the connector's tier:
+a host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
+Off by default: host tokens still need new HBM blocks, so with the key unset
+requests rank by HBM warmth only, as before.
+TODO(DRZDONG): decide the default from an on/off A/B at high KV usage.
 Only the top-level connector (`self.connector`) is checked for the probe: a
 probing connector wrapped in `MultiConnector` / `TPUMultiConnector` (the P/D
 stack with offload in docs/user_guide/disaggregated_serving.md) is not found,
@@ -50,6 +54,10 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.request import Request
 
+from vllm_torchtpu.additional_config_flags import (
+    PAW_CONNECTOR_WARMTH_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
 
 logger = init_logger("vllm." + __name__)
@@ -84,9 +92,14 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
+        connector_warmth = additional_config_bool(
+            self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
+        )
         connector = self.connector
         self._paw_probe = (
-            connector if isinstance(connector, ExternalPrefixProbe) else None
+            connector
+            if connector_warmth and isinstance(connector, ExternalPrefixProbe)
+            else None
         )
         self._paw_external_cache = {}
 
