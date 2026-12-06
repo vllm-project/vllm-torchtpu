@@ -89,6 +89,7 @@ from vllm.v1.outputs import (
 from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -340,10 +341,9 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
-_rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
-_rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
+_reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
+_rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
+_rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
 
 
 def _reset_read_offsets(
@@ -511,6 +511,22 @@ def _spec_warmup_num_output_tokens(requests: Any, req_ids: list[str]) -> list[in
     scheduling drops the optimistic placeholders the next rollback expects.
     """
     return [len(requests[req_id].output_token_ids) for req_id in req_ids]
+
+
+def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int], ...]:
+    """Disjoint block ids for one synthetic warmup request, one range per
+    kv-cache group, laid out back to back from ``first``.
+
+    Ids must not repeat across groups, as serving's block pool never repeats
+    them: in a unified pool (one memory pool behind every group) a block id is
+    one pool page for every group, so a shared id makes the warmup request's
+    groups (e.g. attention KV and GDN state) overwrite each other's pages.
+    """
+    ids, lo = [], first
+    for g_nblk in group_nblks:
+        ids.append(list(range(lo, lo + g_nblk)))
+        lo += g_nblk
+    return tuple(ids)
 
 
 @contextmanager
@@ -712,9 +728,10 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
-#   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
-#      (backbone, compute_selected_logits, sample_from_logits/structured_decode,
-#      gather_logprobs) so _dummy_run and execute_model trace identically.
+#   2. Forward is split into 4 compiled subgraphs (the backbone, then the
+#      `tpu_compile` functions compute_selected_logits,
+#      sample_from_logits/structured_decode and gather_logprobs) so _dummy_run
+#      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
 class TPUModelRunner(GPUModelRunner):
@@ -3246,7 +3263,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -8042,8 +8059,8 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_rejection_sampler(self) -> None:
         """Warm the spec-decode verify path so it doesn't recompile at runtime.
 
-        The rejection sampler is ``@torch.compile(backend="tpu",
-        dynamic=False)`` -> a fresh graph per input shape, and the
+        The rejection sampler is compiled with ``tpu_compile``
+        (``dynamic=False``) -> a fresh graph per input shape, and the
         ``logits[...]`` gathers around it are eager. None are covered by
         ``_precompile_sampling_subgraphs`` (non-spec sampling only) or
         ``drafter.precompile()`` (draft forward only), so they recompile every
@@ -8523,21 +8540,20 @@ class TPUModelRunner(GPUModelRunner):
         max_pos = min(self.max_model_len, P + 1)
         assert self.kv_cache_config is not None
         top = int(self.kv_cache_config.num_blocks)
-        block_ids_per_group = []
-        max_nblk = 0
-        for group in self.kv_cache_config.kv_cache_groups:
-            group_block_size = int(group.kv_cache_spec.block_size)
-            group_num_blocks = min(
-                cdiv(max_pos, group_block_size),
-                cdiv(self.max_model_len, group_block_size),
-            )
-            block_ids_per_group.append(list(range(top - group_num_blocks, top)))
-            max_nblk = max(max_nblk, group_num_blocks)
+        # Each group's block-table row length for max_pos, as vLLM sizes it
+        # (DCP sharding, Mamba blocks); see _warmup_one_spec_request.
+        group_nblks = [
+            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        max_nblk = sum(group_nblks)
         if top <= max_nblk + 1:
             raise RuntimeError(
                 "MTP prefill warmup has not enough KV blocks for its "
                 f"synthetic request: num_blocks={top}, required>{max_nblk + 1}"
             )
+        # The top of the pool, one disjoint range per group.
+        block_ids_per_group = _spec_warmup_block_ids(group_nblks, top - max_nblk)
 
         attempt_succeeded = True
         try:
@@ -9257,13 +9273,14 @@ class TPUModelRunner(GPUModelRunner):
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
         max_pos = min(self.max_model_len, P + n_decode * (1 + K))
         # Per-group block counts in the group's own block-table units (see
-        # _warmup_one_spec_request); the per-request stride uses the widest
-        # group so every group's ranges stay disjoint across requests.
+        # _warmup_one_spec_request); a request's groups take back-to-back
+        # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
+        # and requests.
         group_nblks = [
             group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
-        nblk = max(group_nblks)
+        nblk = sum(group_nblks)
         top = int(self.kv_cache_config.num_blocks)
         if top <= R * nblk + 1:
             logger.warning("skip spec-decode warmup R=%d: not enough kv blocks", R)
@@ -9289,9 +9306,7 @@ class TPUModelRunner(GPUModelRunner):
                         mm_features=[],
                         sampling_params=sp,
                         pooling_params=None,
-                        block_ids=tuple(
-                            list(range(lo, lo + g_nblk)) for g_nblk in group_nblks
-                        ),
+                        block_ids=_spec_warmup_block_ids(group_nblks, lo),
                         num_computed_tokens=0,
                         lora_request=None,
                         prefill_token_ids=[0] * P,
@@ -9344,14 +9359,12 @@ class TPUModelRunner(GPUModelRunner):
                 # above never compile them.
                 P_mix = int(self.max_num_tokens) - R * (1 + K)
                 P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+                mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
-                    min(
-                        cdiv(P_mix + 1 + K, int(g.kv_cache_spec.block_size)),
-                        cdiv(self.max_model_len, int(g.kv_cache_spec.block_size)),
-                    )
+                    g.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
-                mix_nblk = max(mix_nblks)
+                mix_nblk = sum(mix_nblks)
                 variants = [[P_mix]]
                 if max_seqs >= R + 2 and P_mix >= 2 * P:
                     variants.append([P_mix // 2, P_mix - P_mix // 2])
@@ -9370,9 +9383,7 @@ class TPUModelRunner(GPUModelRunner):
                                 mm_features=[],
                                 sampling_params=sp,
                                 pooling_params=None,
-                                block_ids=tuple(
-                                    list(range(lo, lo + g_nblk)) for g_nblk in mix_nblks
-                                ),
+                                block_ids=_spec_warmup_block_ids(mix_nblks, lo),
                                 num_computed_tokens=0,
                                 lora_request=None,
                                 prefill_token_ids=[0] * Pk,
@@ -9446,20 +9457,17 @@ class TPUModelRunner(GPUModelRunner):
         # attention), an attention block spans block_size x DCP tokens of
         # context, and the runner-level self.block_size predates the
         # executor's post-load block-size finalization.
+        # Groups get disjoint ranges (_spec_warmup_block_ids).
         max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
         top = int(self.kv_cache_config.num_blocks)
-        block_ids_per_group = []
-        max_nblk = 0
-        for group in self.kv_cache_config.kv_cache_groups:
-            g_nblk = group.kv_cache_spec.max_num_blocks_per_req(
-                self.vllm_config, max_pos
-            )
-            block_ids_per_group.append(list(range(1, 1 + g_nblk)))
-            max_nblk = max(max_nblk, g_nblk)
-        if top <= max_nblk + 1:
+        group_nblks = [
+            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        if top <= sum(group_nblks) + 1:
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
-        block_ids = tuple(block_ids_per_group)
+        block_ids = _spec_warmup_block_ids(group_nblks, 1)
         sp = SamplingParams(temperature=0.0 if greedy else 1.0)
         try:
             # ---- prefill ----
@@ -10077,13 +10085,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -10105,7 +10113,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -10120,7 +10128,7 @@ class TPUModelRunner(GPUModelRunner):
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
@@ -10273,8 +10281,6 @@ class TPUModelRunner(GPUModelRunner):
         safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
         return logits / safe_temperatures
 
-    # TODO: Under SPMD mode, sample_from_logits has correctness issue.
-    #       Re-enable the torch.compile once the issue is fixed in torchxla.
     @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,

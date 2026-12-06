@@ -56,6 +56,23 @@ What this costs an operator:
 - **Disk**: each placement gets its own cache directory, so the cache grows with every placement seen. A slice with H hosts can have up to H! placements: 2 on a 2-host slice, 24 on a 4-host slice.
 - **Single host**: for multi-rank EP on one host, the placement does not change between starts, so it compiles once. For independent `TP=1` engines sharing `VLLM_CACHE_ROOT` on TPU v7x with `FUSED_MOE_DECODE_KERNEL=1`, even cores (device id `0`) and odd cores (device id `1`) each get their own cache directory and compile once each (2 cache directories per host).
 
+## Compiled helper functions and the `tpu_compile` section
+
+Besides the model forward, the runner calls many small compiled programs every step: logits selection, sampling, rejection sampling, the MTP drafter's helpers, state copies. Each is a plain function compiled with `tpu_compile` (`src/vllm_torchtpu/compilation/decorators.py`), which calls `torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)` and wraps the result. The runner's logits, sampling, logprobs, placeholder-substitution and rejection-sampling helpers use `helper_compile(name)` (`src/vllm_torchtpu/compilation/helper_cache.py`), which calls `tpu_compile` with the helper cache's backend (`helper_compile_cache`, above) in place of `"tpu"`. The `tpu_compile` section of `--additional-config` changes how those functions are called:
+
+| Option | Default | Effect when `true` |
+|---|---|---|
+| `fast_compiled_call` | `false` | Once a function has a compiled entry, each call checks the entries' Dynamo guards against its arguments and calls the matching entry's code directly, skipping Dynamo's per-call frame evaluation. A call that no entry accepts goes through Dynamo, which compiles a new entry if needed. The compiled programs and their guards are the same as with the option off. |
+
+```bash
+vllm serve <model> --additional-config '{"tpu_compile": {"fast_compiled_call": true}}'
+```
+
+- **When it applies**: each TPU worker arms the option when it is built, before any compiled function runs. `TpuPlatform.check_and_update_config` refuses a malformed section (an unknown key, or a value that is not a JSON boolean) at startup.
+- **Compile-cache key**: the section is part of `VllmConfig.compile_factors()`, whose hash keys vLLM's AOT compile cache, its piecewise cache directory and the helper cache's `tpu_helper_cache/<hash>` directory under `VLLM_CACHE_ROOT`; only the diagnostics keys in `runner.utils.HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` are left out. A start with the option set the other way does not reuse those artifacts.
+- **Calls that still go through Dynamo**: every call of a function whose signature takes `*args` or `**kwargs`, and any call under a non-default `torch.compiler.set_stance` or inside another compiled function. With `TORCHDYNAMO_DISABLE=1` the decorator returns the plain function, so nothing is compiled or dispatched.
+- **Logs**: with the option on, each worker logs `tpu_compile: fast_compiled_call=True` at startup, `fast_compiled_call: first direct dispatch of <function>` once per function, and `fast_compiled_call: fast=<n> slow=<n>` (direct calls and calls through Dynamo, over the whole process) every 20,000 calls.
+
 ## Compilation Debugging & Telemetry
 
 ### `VLLM_XLA_CHECK_RECOMPILATION` (Runtime Recompilation Detector)
