@@ -259,6 +259,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
+    "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
     # load (layers/adapter/expert_placement.py); every program is the unplaced
     # model's, so a placed server reuses its compile cache.

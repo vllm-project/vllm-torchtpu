@@ -532,6 +532,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
+            "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
             "TPU_LIBRARY_PATH",
             "TPU_VISIBLE_DEVICE_PATHS",
@@ -631,6 +632,69 @@ class TestTpuCompilerCache:
                 ]
             )
             assert self._sc_offload_flags() == expected
+
+    @staticmethod
+    def _sc_all_reduce_flags() -> list[str]:
+        return [
+            token
+            for token in os.environ.get("LIBTPU_INIT_ARGS", "").split()
+            if "sparse_core_all_reduce" in token
+            or "sparse_core_hierarchical_all_reduce" in token
+        ]
+
+    def test_env_override_sc_hierarchical_all_reduce(self):
+        """TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES sets the all-reduce
+        threshold and the hierarchical flag; the all-gather threshold keeps
+        the chip-family default."""
+        env_mock = {
+            "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES": "8388608",
+            "TPU_ACCELERATOR_TYPE": "tpu7x-8",
+        }
+        with patch.dict(os.environ, env_mock, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+
+            assert self._sc_all_reduce_flags() == [
+                "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=8388608",
+                "--xla_tpu_enable_sparse_core_hierarchical_all_reduce=true",
+            ]
+            vmem = _TPU_VMEM_BYTES_PER_TENSOR_CORE["tpu7x"]
+            assert (
+                f"--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes={vmem}"
+                in os.environ["LIBTPU_INIT_ARGS"].split()
+            )
+
+    def test_env_override_sc_hierarchical_all_reduce_off_by_default(self):
+        with patch.dict(os.environ, {"TPU_ACCELERATOR_TYPE": "tpu7x-8"}, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+
+            vmem = _TPU_VMEM_BYTES_PER_TENSOR_CORE["tpu7x"]
+            assert self._sc_all_reduce_flags() == [
+                f"--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes={vmem}"
+            ]
+
+    def test_env_override_sc_hierarchical_all_reduce_user_flag_wins(self):
+        env_mock = {
+            "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES": "8388608",
+            "TPU_ACCELERATOR_TYPE": "tpu7x-8",
+            "LIBTPU_INIT_ARGS": (
+                "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=123"
+            ),
+        }
+        with patch.dict(os.environ, env_mock, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+
+            assert sorted(self._sc_all_reduce_flags()) == sorted(
+                [
+                    "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=123",
+                    "--xla_tpu_enable_sparse_core_hierarchical_all_reduce=true",
+                ]
+            )
 
     @pytest.mark.parametrize("value", ["banana", "-1"])
     def test_env_override_sc_offload_bad_value_raises(self, value):

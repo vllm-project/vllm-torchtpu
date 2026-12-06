@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     TORCH_TPU_TIER2_COMPILATION_CACHE: str = ""
     TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT: str = ""
     SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES: int | None = None
+    TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES: int = 0
     SPEC_WARMUP: bool = True
     RAIDEN_DISABLE_SINGLETON_WORKER: bool = True
     RAIDEN_SHM_KEY: str = ""
@@ -1301,6 +1302,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # env_override.py resolves it from the chip family. 0 sets no flag.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES": env_nonnegative_int_or_auto(
         "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES"
+    ),
+    # All-reduces of at least this many bytes per device run on SparseCore
+    # with its hierarchical algorithm (env_override.py); 0 (default) is off.
+    # Overrides the all-reduce half of SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES.
+    "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES": env_nonnegative_int(
+        "TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES", 0
     ),
     # Enables steady-state fast path token substitution (direct device slicing
     # and persistent index caching) in TPUModelRunner._apply_async_token_substitution.

@@ -255,6 +255,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TORCH_TPU_MP_RENDEZVOUS_PORT", None),
         ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", ""),
         ("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", None),
+        ("TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES", 0),
         ("TPU_VISIBLE_DEVICE_PATHS", ""),
         ("LWS_WORKER_INDEX", None),
         ("LWS_LEADER_ADDRESS", ""),
