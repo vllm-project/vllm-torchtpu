@@ -33,6 +33,12 @@ Core mechanisms:
   retirement across engine steps before acknowledging via `fenced_jobs`.
   The scheduler launches `save()` only after all ranks have acknowledged.
 
+- Load fence: a load whose destination block was freed while a pass built
+  before the free was still in flight ships its job ID in `fence_job_ids`
+  like a store and is submitted once all ranks have acknowledged
+  (offload/load_fence.py, VLLM_TPU_OFFLOAD_LOAD_FENCE); every other load is
+  submitted at once.
+
 - Completion echoes: Terminal jobs discovered by the scheduler manager ship
   down to workers, which echo them back as `completed_jobs` / `finished_recving`
   to unblock waiting requests and maintain reference counting. Failed loads
@@ -90,7 +96,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.offload import lookup_log, victim
+from vllm_torchtpu.offload import load_fence, lookup_log, victim
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     RaidenLoadStoreSpec,
@@ -398,6 +404,19 @@ class _ParkedStore:
     acks: int = 0
 
 
+@dataclass
+class _ParkedLoad:
+    """A load job whose destinations are young (offload/load_fence.py), parked
+    until every worker rank acknowledges the device fence."""
+
+    keys: list[OffloadKey]
+    device_block_ids: list[int]
+    req_id: str
+    pinned: bool
+    parked_at: float
+    acks: int = 0
+
+
 # -- q38 PSTEP-VASYNC (VLLM_TPU_OFFLOAD_VICTIM_ASYNC; default 0 = off) ----------
 #
 # The victim policy stores a block when BlockPool.get_new_blocks evicts it, and
@@ -503,7 +522,8 @@ class _VictimAsync:
     def _release(self, rec: _ParkedVictims, success: bool) -> None:
         pool = rec.pool
         self.count[id(pool)] -= len(rec.blocks)
-        pool.free_block_queue.prepend_n(rec.blocks)
+        with load_fence.requeue():
+            pool.free_block_queue.prepend_n(rec.blocks)
         self._tel("victim_async_done" if success else "victim_async_failed")
         self._tel("victim_async_released_blocks", len(rec.blocks))
         self._tel("victim_async_park_us", int((time.perf_counter() - rec.queued_at) * 1e6))
@@ -625,7 +645,8 @@ class _VictimAsync:
             idle = [b for k, b in zip(keys, take) if k not in want]
             if idle:
                 # Already on the host (or being stored): nothing to wait for.
-                queue.prepend_n(idle)
+                with load_fence.requeue():
+                    queue.prepend_n(idle)
                 self._tel("victim_async_resident", len(idle))
             if store:
                 job_id = sched._generate_job_id()
@@ -695,6 +716,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_exclusive_restore()
         if tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC:
             self._enable_victim_async(tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC)
+        if tpu_envs.VLLM_TPU_OFFLOAD_LOAD_FENCE != "off":
+            self._enable_load_fence(tpu_envs.VLLM_TPU_OFFLOAD_LOAD_FENCE)
 
     @property
     def restores_state_with_every_load(self) -> bool:
@@ -878,6 +901,98 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             "drain timeout fatal" if self._vasync.fatal else "drain timeout poisons",
         )
 
+    def _enable_load_fence(self, mode: str) -> None:
+        """VLLM_TPU_OFFLOAD_LOAD_FENCE (offload/load_fence.py): a tier load whose
+        destination was freed while a pass built before the free was still in
+        flight parks behind the store fence (``on``), or is only counted
+        (``count``)."""
+        fence = load_fence.LoadFence(mode)
+        load_fence.patch_engine_core()
+        load_fence.activate(fence)
+        self._load_fence = fence
+        self._parked_loads: dict[int, _ParkedLoad] = {}
+        logger.info(
+            "TPURaidenOffloadingConnector: load fence %s (a tier load into a block "
+            "freed while an earlier pass was in flight %s, "
+            "VLLM_TPU_OFFLOAD_LOAD_FENCE)",
+            mode,
+            "waits for the store fence" if fence.parks else "is counted, not held",
+        )
+
+    def _load_fence_out(self) -> int | str:
+        """Passes built whose output the engine has not taken (about 11 on a
+        loaded PP8 ring prefill). Growing without bound means the output hook
+        never fires: every freed block then stays young and every load into
+        one waits and is counted as violating."""
+        fence = self.__dict__.get("_load_fence")
+        return "-" if fence is None else fence.built - fence.done
+
+    def _park_load(
+        self,
+        job_id: int,
+        keys: list[OffloadKey],
+        device_block_ids: list[int],
+        req_id: str,
+        pinned: bool,
+    ) -> None:
+        """Holds a load with a young destination until every worker has
+        acknowledged the fence its id ships with (``fence_job_ids``)."""
+        self._parked_loads[job_id] = _ParkedLoad(
+            keys, device_block_ids, req_id, pinned, time.perf_counter()
+        )
+        self.telemetry["loads_waited"] += 1
+
+    def _ack_parked_load(self, job_id: int, count: int) -> None:
+        load = self._parked_loads[job_id]
+        load.acks += count
+        assert load.acks <= self.config.num_workers
+        if load.acks < self.config.num_workers:
+            return
+        del self._parked_loads[job_id]
+        tel = self.telemetry
+        waited = int((time.perf_counter() - load.parked_at) * 1e6)
+        tel["load_wait_us"] += waited
+        tel["load_wait_max_us"] = max(tel["load_wait_max_us"], waited)
+        self._submit_load(
+            job_id, load.keys, load.device_block_ids, load.req_id, load.pinned
+        )
+
+    def _submit_load(
+        self,
+        job_id: int,
+        keys: list[OffloadKey],
+        device_block_ids: list[int],
+        req_id: str,
+        pinned: bool,
+    ) -> None:
+        """Submits a load job's DMA. Precondition, checked here when the load
+        fence is on or counting: no destination is young, i.e. every pass built
+        before each destination's last free has finished on every stage
+        (offload/load_fence.py). A load submitted against it counts in
+        ``loads_violating``, which stays 0 with VLLM_TPU_OFFLOAD_LOAD_FENCE=on."""
+        fence = self.__dict__.get("_load_fence")
+        if fence is not None:
+            young = fence.young(device_block_ids)
+            if young:
+                self.telemetry["loads_violating"] += 1
+                if fence.parks:
+                    logger.warning(
+                        "TPURaidenOffloadingConnector: load job %d (req %s) submitted "
+                        "with %d of %d destinations freed while an earlier pass was "
+                        "in flight (passes built %d, taken below %d)",
+                        job_id,
+                        req_id,
+                        young,
+                        len(device_block_ids),
+                        fence.built,
+                        fence.done,
+                    )
+        self._raiden_manager.submit_load_job(
+            job_id, keys, device_block_ids, req_id, pinned=pinned
+        )
+        self.telemetry["loads"] += 1
+        self.telemetry["load_keys"] += len(keys)
+
     def _store_victims(self) -> None:
         """Store this step's evicted blocks and drain them before the step's
         metadata ships, so the new owners' forward passes cannot overwrite a
@@ -945,6 +1060,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _TELEMETRY_KEYS = (
         "loads", "load_keys", "loads_done", "failed_load_blocks",
         "stores", "store_keys", "stores_done", "stores_cancelled",
+        "loads_waited", "loads_violating", "load_wait_us", "load_wait_max_us",
     )
 
     @property
@@ -959,6 +1075,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         counters = " ".join(f"{k}={v}" for k, v in self.telemetry.items())
         line = (
             f"offload-tier telemetry: {counters} fence_pending={len(self._fence_pending)} "
+            f"loads_parked={len(self.__dict__.get('_parked_loads', ()))} "
+            f"load_fence={getattr(self.__dict__.get('_load_fence'), 'mode', 'off')} "
+            f"load_fence_out={self._load_fence_out()} "
             f"mem_current={gib(mem['current'])} mem_peak={gib(mem['peak'])} "
             f"mem_max={gib(mem['max'])} mem_src={mem['source']}"
         )
@@ -1009,6 +1128,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        fence = self.__dict__.get("_load_fence")
+        if fence is not None:
+            fence.tag(scheduler_output)
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
         if self.__dict__.get("_victim", False):
@@ -1044,8 +1166,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         drained: list = []
 
         def submit_loads() -> None:
-            # Submit load jobs immediately: destination HBM blocks are freshly
-            # allocated and safe to write into.
+            # A load with a destination freed while an earlier pass may still
+            # write it parks behind the store fence (load fence on); every other
+            # load is submitted at once. _submit_load checks the rule.
             for job_id, job in meta.load_jobs.items():
                 src_spec, dst_spec = job.src_spec, job.dst_spec
                 assert isinstance(src_spec, RaidenLoadStoreSpec)
@@ -1056,15 +1179,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     len(device_block_ids),
                     len(src_spec.keys),
                 )
-                manager.submit_load_job(
+                if (
+                    fence is not None
+                    and fence.parks
+                    and fence.young(device_block_ids)
+                ):
+                    self._park_load(
+                        job_id,
+                        src_spec.keys,
+                        device_block_ids,
+                        job.req_id,
+                        src_spec.pinned,
+                    )
+                    new_fence_ids.add(job_id)
+                    continue
+                self._submit_load(
                     job_id,
                     src_spec.keys,
                     device_block_ids,
                     job.req_id,
-                    pinned=src_spec.pinned,
+                    src_spec.pinned,
                 )
-                self.telemetry["loads"] += 1
-                self.telemetry["load_keys"] += len(src_spec.keys)
 
         def flush() -> None:
             nonlocal drained
@@ -1134,6 +1269,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if check_stores and load_destinations:
             check_stores = self._unhashable_as_forget(check_stores, load_destinations)
         self._maybe_log_telemetry()
+        if fence is not None:
+            fence.end_pass()
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -1176,6 +1313,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 totals[name] = [a + b for a, b in zip(mine, counts)]
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
             for job_id, count in meta.fenced_jobs.items():
+                if job_id in self.__dict__.get("_parked_loads", ()):
+                    self._ack_parked_load(job_id, count)
+                    continue
                 parked = self._fence_pending.get(job_id)
                 if parked is None:
                     # Cancelled while the acks were in flight.
@@ -1198,6 +1338,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         tap = self.__dict__.get("_victim_tap")
         if tap is not None:
             victim.deactivate(tap)
+        fence = self.__dict__.get("_load_fence")
+        if fence is not None:
+            load_fence.deactivate(fence)
         super().shutdown()
 
 

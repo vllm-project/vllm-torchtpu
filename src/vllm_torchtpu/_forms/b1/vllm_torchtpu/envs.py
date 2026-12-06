@@ -391,6 +391,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
     VLLM_TPU_OFFLOAD_TIER_CHECK: bool = False
     VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
+    VLLM_TPU_OFFLOAD_LOAD_FENCE: str = "on"
     VLLM_TPU_OFFLOAD_TIER_X2: bool = False
     VLLM_TPU_OFFLOAD_TIER_X2_MISS_TTL_MS: int = 1000
     VLLM_TPU_OFFLOAD_TIER_X2_READ_ROOM: bool = False
@@ -2794,6 +2795,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with KVCacheStore.evict. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
+    ),
+    # Host-tier loads (TPURaidenOffloadingConnector): a load whose destination
+    # block was freed while a pass built before the free had not had its output
+    # taken may land under that pass's last-stage write. "on" (default): such a
+    # load waits for the device fence store jobs wait on, every other load is
+    # submitted at once. "count": every load is submitted at once and those
+    # against the rule are counted (loads_violating in the tier telemetry
+    # line). "off": no hooks, no counts. Scheduler-only
+    # (offload/load_fence.py).
+    "VLLM_TPU_OFFLOAD_LOAD_FENCE": env_with_choices(
+        "VLLM_TPU_OFFLOAD_LOAD_FENCE", "on", ["on", "count", "off"]
     ),
     # With VLLM_TPU_OFFLOAD_TIER_CLASSES: a second host tier in another host's DRAM
     # (TIER-X2). Each class store joins the global registry
