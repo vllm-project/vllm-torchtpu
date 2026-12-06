@@ -2796,14 +2796,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
     ),
-    # Host-tier loads (TPURaidenOffloadingConnector): a load whose destination
-    # block was freed while a pass built before the free had not had its output
-    # taken may land under that pass's last-stage write. "on" (default): such a
-    # load waits for the device fence store jobs wait on, every other load is
-    # submitted at once. "count": every load is submitted at once and those
-    # against the rule are counted (loads_violating in the tier telemetry
-    # line). "off": no hooks, no counts. Scheduler-only
-    # (offload/load_fence.py).
+    # Host-tier loads (TPURaidenOffloadingConnector): a load into a block that
+    # a request scheduled in a pass not yet taken held (the last pass that
+    # scheduled any holder, kept across frees) may land under that pass's
+    # last-stage write. "on" (default): such a load waits for the device fence
+    # store jobs wait on, every other load is submitted at once. "count": every
+    # load is submitted at once and those against the rule are counted
+    # (loads_violating in the tier telemetry line). "off": no hooks, no counts.
+    # Scheduler-only (offload/load_fence.py).
     "VLLM_TPU_OFFLOAD_LOAD_FENCE": env_with_choices(
         "VLLM_TPU_OFFLOAD_LOAD_FENCE", "on", ["on", "count", "off"]
     ),

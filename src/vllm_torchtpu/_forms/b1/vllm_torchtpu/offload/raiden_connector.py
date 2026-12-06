@@ -33,11 +33,10 @@ Core mechanisms:
   retirement across engine steps before acknowledging via `fenced_jobs`.
   The scheduler launches `save()` only after all ranks have acknowledged.
 
-- Load fence: a load whose destination block was freed while a pass built
-  before the free was still in flight ships its job ID in `fence_job_ids`
-  like a store and is submitted once all ranks have acknowledged
-  (offload/load_fence.py, VLLM_TPU_OFFLOAD_LOAD_FENCE); every other load is
-  submitted at once.
+- Load fence: a load into a block that a request scheduled in a pass still
+  in flight held ships its job ID in `fence_job_ids` like a store and is
+  submitted once all ranks have acknowledged (offload/load_fence.py,
+  VLLM_TPU_OFFLOAD_LOAD_FENCE); every other load is submitted at once.
 
 - Completion echoes: Terminal jobs discovered by the scheduler manager ship
   down to workers, which echo them back as `completed_jobs` / `finished_recving`
@@ -902,10 +901,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def _enable_load_fence(self, mode: str) -> None:
-        """VLLM_TPU_OFFLOAD_LOAD_FENCE (offload/load_fence.py): a tier load whose
-        destination was freed while a pass built before the free was still in
-        flight parks behind the store fence (``on``), or is only counted
-        (``count``)."""
+        """VLLM_TPU_OFFLOAD_LOAD_FENCE (offload/load_fence.py): a tier load into a
+        block that a request scheduled in a pass still in flight held parks
+        behind the store fence (``on``), or is only counted (``count``)."""
         fence = load_fence.LoadFence(mode)
         load_fence.patch_engine_core()
         load_fence.activate(fence)
@@ -913,7 +911,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._parked_loads: dict[int, _ParkedLoad] = {}
         logger.info(
             "TPURaidenOffloadingConnector: load fence %s (a tier load into a block "
-            "freed while an earlier pass was in flight %s, "
+            "a request scheduled in a pass still in flight held %s, "
             "VLLM_TPU_OFFLOAD_LOAD_FENCE)",
             mode,
             "waits for the store fence" if fence.parks else "is counted, not held",
@@ -922,8 +920,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def _load_fence_out(self) -> int | str:
         """Passes built whose output the engine has not taken (about 11 on a
         loaded PP8 ring prefill). Growing without bound means the output hook
-        never fires: every freed block then stays young and every load into
-        one waits and is counted as violating."""
+        never fires: every block a scheduled request released then stays young,
+        and every load into one waits and is counted as violating."""
         fence = self.__dict__.get("_load_fence")
         return "-" if fence is None else fence.built - fence.done
 
@@ -966,20 +964,24 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         pinned: bool,
     ) -> None:
         """Submits a load job's DMA. Precondition, checked here when the load
-        fence is on or counting: no destination is young, i.e. every pass built
-        before each destination's last free has finished on every stage
+        fence is on or counting: no destination is young, i.e. the last pass that
+        scheduled a request holding each destination has finished on every stage
         (offload/load_fence.py). A load submitted against it counts in
-        ``loads_violating``, which stays 0 with VLLM_TPU_OFFLOAD_LOAD_FENCE=on."""
+        ``loads_violating``, which stays 0 with VLLM_TPU_OFFLOAD_LOAD_FENCE=on. A
+        load submitted that the wider rule (any pass out at the free) would have
+        held counts in ``loads_wide_only``."""
         fence = self.__dict__.get("_load_fence")
         if fence is not None:
             young = fence.young(device_block_ids)
+            if not young and fence.wide_young(device_block_ids):
+                self.telemetry["loads_wide_only"] += 1
             if young:
                 self.telemetry["loads_violating"] += 1
                 if fence.parks:
                     logger.warning(
                         "TPURaidenOffloadingConnector: load job %d (req %s) submitted "
-                        "with %d of %d destinations freed while an earlier pass was "
-                        "in flight (passes built %d, taken below %d)",
+                        "with %d of %d destinations held by a request scheduled in a "
+                        "pass not yet taken (passes built %d, taken below %d)",
                         job_id,
                         req_id,
                         young,
@@ -1061,6 +1063,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         "loads", "load_keys", "loads_done", "failed_load_blocks",
         "stores", "store_keys", "stores_done", "stores_cancelled",
         "loads_waited", "loads_violating", "load_wait_us", "load_wait_max_us",
+        "loads_wide_only",
     )
 
     @property
@@ -1166,9 +1169,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         drained: list = []
 
         def submit_loads() -> None:
-            # A load with a destination freed while an earlier pass may still
-            # write it parks behind the store fence (load fence on); every other
-            # load is submitted at once. _submit_load checks the rule.
+            # A load into a block that a request scheduled in a pass still in
+            # flight held parks behind the store fence (load fence on); every
+            # other load is submitted at once. _submit_load checks the rule.
             for job_id, job in meta.load_jobs.items():
                 src_spec, dst_spec = job.src_spec, job.dst_spec
                 assert isinstance(src_spec, RaidenLoadStoreSpec)
