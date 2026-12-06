@@ -185,11 +185,10 @@ class PrefixAwareScheduler(AsyncScheduler):
         return queue
 
     def schedule(self, throttle_prefills: bool = False):
-        queue = getattr(self, "kv_holding_waiting", None) or getattr(
-            self, "waiting", None
-        )
-        if queue is not None:
-            self._promote_warmest(queue)
+        # Rank `waiting` also while `kv_holding_waiting` holds requests (KV
+        # loads in flight, WAITING_FOR_REMOTE_KVS): vLLM drains that queue
+        # first and then admits from `waiting` in this order.
+        self._promote_warmest(self.waiting)
         return super().schedule(throttle_prefills)
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
