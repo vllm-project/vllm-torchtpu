@@ -851,6 +851,8 @@ def test_front_graph_settings_are_the_ones_it_traces(cap, monkeypatch):
     assert _front_run(cap, 0, "mg", trace=True) != ref
     monkeypatch.delenv("TPU_MK_CUT_TABLE_CHECK")
     values = {
+        "TPU_RAIDEN_GLM_DCP_FOLD": "4",
+        "TPU_RAIDEN_GLM_DCP_FOLD_WIRE": "lane",
         "TPU_RAIDEN_GLM_DCP_IDENTITY": "1",
         "VLLM_TPU_STEP_RECORD": "100",
     }
