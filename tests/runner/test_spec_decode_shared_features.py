@@ -115,7 +115,21 @@ def test_spec_tail_takes_draft_columns(monkeypatch):
         (torch.tensor([11, 13, 0, 0]), torch.tensor([12, 14, 0, 0])), num_reqs=2
     )
     assert torch.equal(columns.stacked(), torch.tensor([[11, 12], [13, 14]]))
+    calls = []
+
+    def spy(name):
+        real = getattr(spec_step_glue, name)
+
+        def wrapped(*args):
+            calls.append(name)
+            return real(*args)
+
+        return wrapped
+
+    monkeypatch.setattr(spec_step_glue, "spec_tail", spy("spec_tail"))
+    monkeypatch.setattr(spec_step_glue, "spec_tail_columns", spy("spec_tail_columns"))
     for column_rows in (frozenset({4}), frozenset()):
+        calls.clear()
         runner = SimpleNamespace(
             drafter=SimpleNamespace(bucketed_drafts=False),
             max_num_reqs=4,
@@ -136,6 +150,12 @@ def test_spec_tail_takes_draft_columns(monkeypatch):
         )
         assert torch.equal(src, stacked)
         assert torch.equal(t_rejected, rejected)
+        # The warmed column length takes the column tail (which stacks the
+        # columns and runs spec_tail inside); any other length is stacked
+        # first and takes the stacked tail alone.
+        assert calls == (
+            ["spec_tail_columns", "spec_tail"] if column_rows else ["spec_tail"]
+        )
 
 
 class _ColumnsDrafter(Eagle3Proposer):
