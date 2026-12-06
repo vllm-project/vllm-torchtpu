@@ -171,6 +171,9 @@ def _w0(f: Fixture, schedule):
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
     w.host_pack = None
     w.kv = None
+    w.watch = w0_step.w0_check.StepWatch()
+    w.other_roles = ["word"]
+    w.program_steps = 0
     w._runner = SimpleNamespace(device=torch.device("cpu"))
     w.gdn_class = SimpleNamespace(
         regions=tuple((f"r{i}", lo, hi) for i, (lo, hi) in enumerate(REGIONS))
@@ -425,6 +428,28 @@ def test_kv_byte_off_by_two_codes_fails_its_plane(monkeypatch, cpu):
     assert planes["odd.K"]["unequal_bytes"] == 3 * WIDTH
     assert planes["even.K"]["unequal_bytes"] == 0
     assert torch.equal(f.pool, f.stock_only())
+
+
+def test_kv_one_code_off_on_every_byte_fails_its_share(monkeypatch, cpu):
+    """A systematic offset of one code (a slightly wrong scale) passes the
+    one-code bound but not the share of bytes one code off (L617)."""
+    f = KvFixture(PAGES_OK, kv_off=1)
+    w = _kv(_w0(f, Schedule()), f)
+    seen = {}
+    verdict = w0_step.w0_check.shadow_verdict
+
+    def spy(**kw):
+        out = verdict(**kw)
+        seen["v"] = out
+        return out
+
+    monkeypatch.setattr(w0_step.w0_check, "shadow_verdict", spy)
+    _run(f, w, monkeypatch, cpu)
+    v = seen["v"]
+    planes = {e["plane"]: e for e in v.metrics["written_qsa_kv"]}
+    assert planes["odd.K"]["max_steps"] == 1
+    assert planes["odd.K"]["one_step_share"] == pytest.approx(1.0)
+    assert not v.passed and any("odd.K: 1.000 of its bytes" in r for r in v.reasons)
 
 
 def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):

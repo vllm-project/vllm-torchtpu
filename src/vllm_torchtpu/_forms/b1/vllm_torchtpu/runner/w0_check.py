@@ -44,10 +44,12 @@ TOP1_MIN = 0.98
 ROW_MAX_REL = 0.375
 GDN_STATE_BOUND = 1.85e-4
 GDN_ROWS_BOUND = 3.13e-3
-# Written paired KV bytes: the largest e4m3fn code-step distance a shadow
-# compare allows (the end-state bound of one fp8 code, Ruling 125 L578's
-# description of the step compare); for the lead to set.
+# Written paired KV bytes (Ruling 131 L617): the largest e4m3fn code-step
+# distance a shadow compare allows, and the largest share of a plane's
+# compared bytes that may sit exactly one code off (a quarter, the lead's line
+# until the first pod run's shares).
 KV_CODE_STEPS = 1
+KV_ONE_STEP_SHARE_MAX = 0.25
 CTX_MARKS = (32_768, 100_000)
 # Gate 3's planted binding faults (Ruling 125 L578), one control each that
 # must fail: a wrong operand, a wrong table entry, a wrong address, a stale
@@ -200,19 +202,26 @@ def region_errors(
     return out
 
 
-def plane_errors(stats: np.ndarray, used: int, names: Sequence[str]) -> list[dict]:
+def plane_errors(
+    stats: np.ndarray, used: int, names: Sequence[str], span_bytes: int
+) -> list[dict]:
     """Per named byte plane over the first ``used`` spans of
     ``compare_planes`` stats: the largest code-step distance, the unequal
-    bytes, the NaN bytes."""
+    bytes, the NaN bytes, and the bytes one code off with their share of the
+    plane's compared bytes (``span_bytes`` a span)."""
     s = np.asarray(stats[:used], np.float64)
+    compared = used * span_bytes
     out = []
     for k, name in enumerate(names):
+        one = int(s[:, 4 * k + 3].sum())
         out.append(
             {
                 "plane": name,
                 "max_steps": int(s[:, 4 * k].max()) if used else 0,
                 "unequal_bytes": int(s[:, 4 * k + 1].sum()),
                 "nan_bytes": int(s[:, 4 * k + 2].sum()),
+                "one_step_bytes": one,
+                "one_step_share": one / compared if compared else 0.0,
             }
         )
     return out
@@ -234,12 +243,14 @@ def shadow_verdict(
     written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
     live_rows: int,
     ctx: Sequence[int],
-    planes: Sequence[tuple[str, np.ndarray, int, Sequence[str]]] = (),
+    planes: Sequence[tuple[str, np.ndarray, int, Sequence[str], int]] = (),
 ) -> ShadowVerdict:
     """The verdict of one shadow step: (W0, stock) pairs of each output, per
     row class ``(name, compare stats, used spans, region bounds)`` and per
     byte-plane class ``(name, compare_planes stats, used spans, plane
-    names)``: a plane fails past ``KV_CODE_STEPS`` or with a NaN byte."""
+    names, bytes a span)``: a plane fails past ``KV_CODE_STEPS``, with a NaN
+    byte, or with more than ``KV_ONE_STEP_SHARE_MAX`` of its bytes one code
+    off."""
     reasons: list[str] = []
     m = {
         "mixed_row_max_rel": row_max_rel(*mixed, live_rows),
@@ -267,8 +278,8 @@ def shadow_verdict(
                 reasons.append(
                     f"written {name} region {r} max_rel {e['max_rel']:.4g} > {bound}"
                 )
-    for name, stats, used, plane_names in planes:
-        errs = plane_errors(stats, used, plane_names)
+    for name, stats, used, plane_names, span_bytes in planes:
+        errs = plane_errors(stats, used, plane_names, span_bytes)
         m[f"written_{name}"] = errs
         for e in errs:
             if e["max_steps"] > KV_CODE_STEPS or e["nan_bytes"]:
@@ -276,7 +287,87 @@ def shadow_verdict(
                     f"written {name} {e['plane']}: {e['max_steps']} code steps "
                     f"> {KV_CODE_STEPS} or {e['nan_bytes']} NaN bytes"
                 )
+            if e["one_step_share"] > KV_ONE_STEP_SHARE_MAX:
+                reasons.append(
+                    f"written {name} {e['plane']}: {e['one_step_share']:.3f} of its "
+                    f"bytes one code off > {KV_ONE_STEP_SHARE_MAX}"
+                )
     return ShadowVerdict(not reasons, reasons, m)
+
+
+# The program's per-step words (Ruling 131 L615, L616) ---------------------------------
+
+# meta[2]: the program's over-cap flag (a step over the expert caps drops
+# other tokens' rows and only sets this flag).
+META_OVERCAP = 2
+
+
+@dataclasses.dataclass
+class StepWatch:
+    """The program's per-step words, read on the host one program step late
+    (before the next program step runs): the over-cap flag (``meta`` word
+    ``META_OVERCAP``) must be 0, and a non-zero one is counted, logged with
+    its step and, once the ranks agree that one of them saw it
+    (``disarm``), disarms the program for the rest of the run, since its
+    writes are in place; the live rows rowfinite selected out (``rowfinite``:
+    a count, or a flag per row that names the requests) must be 0 and are
+    logged with their requests."""
+
+    overcap_steps: int = 0
+    rowfinite_steps: int = 0
+    rowfinite_rows: int = 0
+    disarmed: str | None = None
+    # The first over-cap this rank read in the last ``drain``.
+    seen: str | None = None
+    pending: list = dataclasses.field(default_factory=list)
+
+    def disarm(self, any_rank: bool) -> None:
+        """Disarms the program when any rank read an over-cap flag."""
+        if any_rank and self.disarmed is None:
+            self.disarmed = self.seen or "an over-cap flag read on another rank"
+
+    def push(
+        self, step: int, phase: str, req_ids, window: int, meta, rowfinite
+    ) -> None:
+        if meta is not None or rowfinite is not None:
+            self.pending.append((step, phase, tuple(req_ids), window, meta, rowfinite))
+
+    def drain(self, to_host: Callable[[Any], np.ndarray]) -> list[str]:
+        """Reads every pending step's words; returns the lines to log."""
+        lines = []
+        self.seen = None
+        for step, phase, req_ids, window, meta, rowfinite in self.pending:
+            if meta is not None:
+                flag = int(np.asarray(to_host(meta)).reshape(-1)[META_OVERCAP])
+                if flag:
+                    self.overcap_steps += 1
+                    if self.seen is None:
+                        self.seen = f"over-cap flag {flag} at {phase} step {step}"
+                    lines.append(
+                        f"OVERCAP {phase} step {step}: meta[{META_OVERCAP}] = {flag}; "
+                        "the program is disarmed for the rest of the run"
+                    )
+            if rowfinite is not None:
+                v = np.asarray(to_host(rowfinite)).reshape(-1)
+                rows = np.nonzero(v)[0] if v.size > 1 else np.zeros(0, np.int64)
+                count = int(rows.size) if v.size > 1 else int(v[0])
+                if count:
+                    self.rowfinite_steps += 1
+                    self.rowfinite_rows += count
+                    reqs = sorted(
+                        {
+                            req_ids[r // window]
+                            for r in rows
+                            if r // window < len(req_ids)
+                        }
+                    )
+                    named = f"requests {reqs}" if v.size > 1 else "requests not named"
+                    lines.append(
+                        f"ROWFINITE {phase} step {step}: {count} live rows selected "
+                        f"out ({named})"
+                    )
+        self.pending.clear()
+        return lines
 
 
 # Gate 4 -------------------------------------------------------------------------------

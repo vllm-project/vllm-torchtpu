@@ -288,12 +288,35 @@ def test_compare_planes_counts_code_steps_per_byte_plane():
         )
     )
     assert out.shape == (8, kp.STAT_LANES)
-    assert out[0, 8:11].tolist() == [3.0, 1.0, 0.0]
-    assert out[0, 0:3].tolist() == [0.0, 0.0, 0.0] and out[0, 4:7].tolist() == [0, 0, 0]
-    assert out[1, 4:7].tolist() == [8.0, 1.0, 0.0]  # 0x05 against 0x83: 5 + 3
-    assert out[1, 12:15].tolist() == [kp.NAN_STEPS, 1.0, 1.0]
+    assert out[0, 8:12].tolist() == [3.0, 1.0, 0.0, 0.0]
+    assert out[0, 0:4].tolist() == [0.0] * 4 and out[0, 4:8].tolist() == [0.0] * 4
+    assert out[1, 4:8].tolist() == [8.0, 1.0, 0.0, 0.0]  # 0x05 against 0x83: 5 + 3
+    assert out[1, 12:16].tolist() == [kp.NAN_STEPS, 1.0, 1.0, 0.0]
     assert not out[2:].any()
     for i, (pg, r) in enumerate(((2, 3), (9, 15))):
         for k in range(4):
             want = kp.plane_stats_np(a[pg, r : r + 1], b[i], k)
-            assert tuple(out[i, 4 * k : 4 * k + 3].astype(int)) == want
+            assert tuple(out[i, 4 * k : 4 * k + 4].astype(int)) == want
+
+
+def test_compare_planes_counts_bytes_one_code_apart():
+    a = _bytes_pool(6)
+    b = a[[4], 0:1].copy()
+    for lane in (0, 3, 9):
+        old = (int(b[0, 0, lane]) >> 8) & 0xFF
+        mag = old & 0x7F
+        _set_byte(
+            b, (0, 0, lane), 1, (old & 0x80) | (mag + 1 if mag < 0x7E else mag - 1)
+        )
+    out = np.asarray(
+        kp.compare_planes_local(
+            jnp.asarray(a),
+            jnp.asarray(b),
+            _i32([4]),
+            _i32([0]),
+            span_rows=1,
+            planes=(1,),
+            interpret=True,
+        )
+    )
+    assert out[0, 0:4].tolist() == [1.0, 3.0, 0.0, 3.0]

@@ -101,6 +101,7 @@ class ProgramFile:
     step: str
     walk_snap: str | None = None
     module: str | None = None
+    walk_order: tuple[int, ...] | None = None
 
     @classmethod
     def read(cls, path: str) -> ProgramFile:
@@ -116,6 +117,7 @@ class ProgramFile:
             str(d["step"]),
             d.get("walk_snap"),
             d.get("module"),
+            tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
         )
 
 
@@ -311,6 +313,7 @@ class StepServeProgram:
             walk_snap=conf.walk_snap,
             serve_ok=False,
             gdn_fill=gdn_fill,
+            walk_order=conf.walk_order,
         )
 
     # The stored module ---------------------------------------------------------------

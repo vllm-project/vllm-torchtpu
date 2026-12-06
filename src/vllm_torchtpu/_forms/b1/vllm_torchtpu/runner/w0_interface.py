@@ -55,6 +55,11 @@ Output roles:
                  selection in served's MTP sink format; the row past the
                  step's is never written, so the engine copies the first
                  ``rows`` rows into its sink
+    meta         the program's meta words; word ``w0_check.META_OVERCAP`` is
+                 the expert caps' over-cap flag, read every step (Ruling 131
+                 L615)
+    rowfinite    the live rows rowfinite selected out of the step: a count,
+                 or a flag per row (L616)
     word         any other output (a small word that keeps the call live, a
                  per-span digest)
 
@@ -99,7 +104,7 @@ ROLES = (
 # uploaded int32 operand that the step model slices.
 FILL_DEVICE = "device"
 FILL_HOST = "host"
-OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "word")
+OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "meta", "rowfinite", "word")
 ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
 # The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
 POOL_PAGE = (512, 1, 4, 256)
@@ -273,6 +278,9 @@ class ProgramSpec:
     walk_snap: str | None
     serve_ok: bool
     gdn_fill: GdnFill | None = None
+    # The EP mesh order the walk ran at (Ruling 131 L612: serving needs the
+    # walk at the engine's order); None when no walk is named.
+    walk_order: tuple[int, ...] | None = None
 
     def walked(self) -> bool:
         """The program was lowered from the snap the walk passed."""
@@ -507,6 +515,8 @@ def _double_local(
         "out.mixed": mixed,
         "qsa.sink": jnp.concatenate([sel, past], axis=0),
         "probe": words,
+        "meta": jnp.zeros((8,), jnp.int32),
+        "rowfinite": jnp.zeros((streams.shape[0],), jnp.int32),
     }
     return tuple(got[n] for n in outputs)
 
@@ -563,6 +573,8 @@ class TestDoubleProgram:
                 OutputSlot("out.mixed", (b.rows, b.hidden), bf, "out_mixed"),
                 OutputSlot("qsa.sink", (b.rows + 1, b.sink_width), i32, "sink"),
                 OutputSlot("probe", (DOUBLE_PROBE,), i32),
+                OutputSlot("meta", (8,), i32, "meta"),
+                OutputSlot("rowfinite", (b.rows,), i32, "rowfinite"),
             ),
             pad_contracts=PAD_CONTRACTS,
             span_classes=(gdn_span_class(page_rows, ssm_rows, conv_rows),),

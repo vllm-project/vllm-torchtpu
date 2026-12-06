@@ -27,7 +27,8 @@ whole pages, row 0); ``W0WriteSet`` in runner/w0_check.py builds them.
 - ``compare_planes``: per span and byte plane (byte ``s`` of every word, a
   paired QSA KV row's K and V of one layer each: ``[K_a, V_a, K_b, V_b]``),
   the pool's bytes against the buffer's read as e4m3fn codes: the largest
-  distance in code steps, the unequal bytes and the NaN bytes;
+  distance in code steps, the unequal bytes, the NaN bytes and the bytes
+  exactly one code apart;
 - ``checksum_spans``: per span two wrapping int32 sums, plain and weighted
   by ``2 * index + 1`` (page 0 and untouched pages before and after a step,
   and written spans against the program's digest).
@@ -364,10 +365,10 @@ NAN_STEPS = 1024
 
 
 def _plane_stats(aw, bw, plane: int, keep):
-    """(largest code-step distance, unequal bytes, NaN bytes) of byte plane
-    ``plane`` of two int32 tiles over the words where ``keep`` holds; e4m3fn
-    codes of one sign are ordered by their low seven bits, codes of opposite
-    signs are their two distances from zero apart."""
+    """(largest code-step distance, unequal bytes, NaN bytes, bytes one code
+    apart) of byte plane ``plane`` of two int32 tiles over the words where
+    ``keep`` holds; e4m3fn codes of one sign are ordered by their low seven
+    bits, codes of opposite signs are their two distances from zero apart."""
     a = lax.shift_right_logical(aw, jnp.int32(8 * plane)) & 0xFF
     b = lax.shift_right_logical(bw, jnp.int32(8 * plane)) & 0xFF
     ma, mb = a & 0x7F, b & 0x7F
@@ -377,7 +378,8 @@ def _plane_stats(aw, bw, plane: int, keep):
     big = jnp.max(jnp.where(keep, steps, 0)).astype(_F32)
     neq = jnp.sum(jnp.where(keep & (a != b), 1.0, 0.0))
     nans = jnp.sum(jnp.where(keep & nan, 1.0, 0.0))
-    return big, neq, nans
+    one = jnp.sum(jnp.where(keep & (steps == 1), 1.0, 0.0))
+    return big, neq, nans, one
 
 
 def _planes_kernel(
@@ -436,10 +438,10 @@ def compare_planes_local(
     interpret=False,
 ):
     """Per used span ``i`` and listed byte plane ``k`` (``planes[k]`` in
-    0..3), lanes ``4k .. 4k + 2`` of ``out[i]``: the largest e4m3fn
+    0..3), lanes ``4k .. 4k + 3`` of ``out[i]``: the largest e4m3fn
     code-step distance between the pool's and the buffer's bytes, the
-    unequal bytes, the NaN bytes. Unused entries are rows of zeros. Returns
-    f32 [pad8(N), 128]."""
+    unequal bytes, the NaN bytes, the bytes exactly one code apart. Unused
+    entries are rows of zeros. Returns f32 [pad8(N), 128]."""
     n = int(pages.shape[0])
     width = int(buf.shape[-1])
     if STATS_PER_REGION * len(planes) > STAT_LANES or any(
@@ -566,7 +568,7 @@ def region_stats_np(
 
 def plane_stats_np(
     a_words: np.ndarray, b_words: np.ndarray, plane: int
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     """Host reference of one byte plane's compare stats."""
     a = (a_words.astype(np.int64) >> (8 * plane)) & 0xFF
     b = (b_words.astype(np.int64) >> (8 * plane)) & 0xFF
@@ -574,7 +576,12 @@ def plane_stats_np(
     nan = (ma == 0x7F) | (mb == 0x7F)
     steps = np.where((a & 0x80) == (b & 0x80), np.abs(ma - mb), ma + mb)
     steps = np.where(nan, NAN_STEPS, steps)
-    return int(steps.max()), int((a != b).sum()), int(nan.sum())
+    return (
+        int(steps.max()),
+        int((a != b).sum()),
+        int(nan.sum()),
+        int((steps == 1).sum()),
+    )
 
 
 # Over the EP mesh -------------------------------------------------------------------

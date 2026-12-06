@@ -159,6 +159,9 @@ def _w0(mode="serve", schedule=None):
     w.served = 0
     w.shadows = 0
     w.host_pack = None
+    w.watch = w0_check.StepWatch()
+    w.other_roles = []
+    w.program_steps = 0
     w.verdicts = []
     w.hash_state = "one"
     w.tp = None
@@ -323,6 +326,83 @@ def test_mesh_order_must_be_the_programs():
         w0_step.check_mesh_order(tuple(range(8)), tpu7x)
 
 
+def test_step_watch_reads_the_overcap_flag_and_rowfinite_rows():
+    watch = w0_check.StepWatch()
+    meta = np.zeros(8, np.int32)
+    rf = np.zeros(16, np.int32)
+    host = lambda t: t  # noqa: E731
+    watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, rf)
+    assert watch.drain(host) == [] and watch.seen is None
+    watch.disarm(False)
+    assert watch.disarmed is None
+    # A flag per row names the requests (rows 5 and 9 of 4-row windows).
+    rf2 = rf.copy()
+    rf2[[5, 9]] = 1
+    watch.push(2, "serving", ("a", "b", "c", "d"), W, meta, rf2)
+    (line,) = watch.drain(host)
+    assert "2 live rows" in line and "['b', 'c']" in line
+    # A count names none.
+    watch.push(3, "serving", ("a",), W, None, np.array([3], np.int32))
+    (line,) = watch.drain(host)
+    assert "3 live rows" in line and "not named" in line
+    assert (watch.rowfinite_steps, watch.rowfinite_rows) == (2, 5)
+    # The over-cap flag: counted, logged with its step, disarming once the
+    # ranks agree.
+    over = meta.copy()
+    over[w0_check.META_OVERCAP] = 1
+    watch.push(4, "serving", ("a",), W, over, None)
+    (line,) = watch.drain(host)
+    assert line.startswith("OVERCAP serving step 4")
+    assert watch.overcap_steps == 1 and watch.disarmed is None
+    watch.disarm(True)
+    assert watch.disarmed == "over-cap flag 1 at serving step 4"
+    # Another rank's flag disarms this one too.
+    other = w0_check.StepWatch()
+    other.disarm(True)
+    assert "another rank" in other.disarmed
+
+
+def test_serve_mode_disarms_after_an_overcap_step(monkeypatch):
+    w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.sink = "sink"
+    w.plant_off = "off"
+    w.other_roles = ["meta", "rowfinite"]
+    flags = [0, 1, 0]
+
+    def step(i, p, kw, plant, sk, host):
+        meta = torch.zeros(8, dtype=torch.int32)
+        meta[w0_check.META_OVERCAP] = flags.pop(0)
+        return ("m", "s", "x", "sel", meta, torch.zeros(256, dtype=torch.int32))
+
+    monkeypatch.setattr(w, "_step", step, raising=False)
+    outs = [_route(w)[0] for _ in range(3)]
+    # The second step set the flag; the third runs stock and so do the rest.
+    assert outs == [True, True, False]
+    assert w.watch.overcap_steps == 1 and "step 2" in w.watch.disarmed
+    assert w.counts["serving"]["stock:disarmed"] == 1
+    assert _route(w)[0] is False
+
+
+def test_serve_refused_without_the_overcap_and_rowfinite_outputs():
+    spec, b = _double_spec(rev="abc", walk_snap="abc", serve_ok=True)
+    outs = tuple(o for o in spec.outputs if o.role != "meta")
+    bad, _ = _double_spec(rev="abc", walk_snap="abc", serve_ok=True, outputs=outs)
+    with pytest.raises(RuntimeError, match="over-cap"):
+        w0_step.check_spec(bad, b, 384, 16, "serve")
+    # Shadow mode does not wait on them.
+    assert w0_step.check_spec(bad, b, 384, 16, "shadow").name == "gdn"
+
+
+def test_serve_needs_the_walk_at_the_engines_order():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)
+    w0_step.check_walk_order("serve", tpu7x, tpu7x)
+    w0_step.check_walk_order("shadow", None, tpu7x)
+    with pytest.raises(RuntimeError, match="walk ran at mesh order"):
+        w0_step.check_walk_order("serve", tuple(range(8)), tpu7x)
+    with pytest.raises(RuntimeError, match="walk ran at mesh order None"):
+        w0_step.check_walk_order("serve", None, tpu7x)
+
+
 def test_placement_rank_at_its_mesh_index():
     tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)
     w0_step.check_placement(tpu7x, 2, 4)
@@ -418,15 +498,27 @@ def test_plane_verdict_bounds_code_steps_and_nan():
         live_rows=4,
         ctx=[10] * 4,
     )
-    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
-    assert v.passed and v.metrics["written_qsa_kv"][0]["unequal_bytes"] == 3
+    stats[0, 3] = 3
+    planes = [("qsa_kv", stats, 2, names, 256)]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    e = v.metrics["written_qsa_kv"][0]
+    assert v.passed and e["unequal_bytes"] == 3
+    assert e["one_step_share"] == pytest.approx(3 / 512)
     stats[1, 8:11] = [2, 1, 0]  # odd.K two steps off
-    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
+    v = w0_check.shadow_verdict(**base, planes=planes)
     assert not v.passed and "odd.K: 2 code steps" in v.reasons[0]
     stats[1, 8:11] = [0, 0, 0]
     stats[1, 12:15] = [0, 0, 1]  # a NaN byte
-    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
+    v = w0_check.shadow_verdict(**base, planes=planes)
     assert not v.passed and "1 NaN" in v.reasons[0]
+    # A quarter of a plane's bytes one code off passes, more fails.
+    stats[1, 12:15] = [0, 0, 0]
+    stats[0, 4:8] = [1, 128, 0, 128]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert v.passed  # 128 of 512 bytes
+    stats[1, 4:8] = [1, 1, 0, 1]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert not v.passed and "even.V: 0.252 of its bytes one code off" in v.reasons[0]
 
 
 # Operands and outputs by role ---------------------------------------------------
@@ -532,6 +624,7 @@ def test_outputs_by_role_in_the_declared_order():
         "out_mixed": "m",
         "sink": "k",
         "word": ["d", "g"],
+        "others": ["d", "g"],
     }
     with pytest.raises(RuntimeError, match="returned 4 outputs"):
         w0_step.outputs_by_role(spec, ["s", "d", "m", "k"])

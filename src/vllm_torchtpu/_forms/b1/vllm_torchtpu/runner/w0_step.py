@@ -165,6 +165,12 @@ def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str, kv_sourc
             f"{g.req_cap} are not the engine's {binding.gdn_layers} / "
             f"{binding.requests}"
         )
+    roles = {o.role for o in spec.outputs}
+    if mode == "serve" and not {"meta", "rowfinite"} <= roles:
+        raise RuntimeError(
+            f"{ENV}=serve refused: the program returns no over-cap flag (meta) or "
+            "rowfinite count, which serving reads every step (Ruling 131 L615, L616)"
+        )
     if mode == "serve" and not (spec.serve_ok and spec.walked()):
         raise RuntimeError(
             f"{ENV}=serve refused: the bound program (package {spec.package!r}, "
@@ -189,6 +195,16 @@ def check_mesh_order(engine_order, program_order) -> None:
             f"indices 0..{len(tuple(engine_order)) - 1}; the program was built for "
             f"{tuple(program_order)} (a host with another order needs its own "
             "module)"
+        )
+
+
+def check_walk_order(mode: str, walk_order, mesh_order) -> None:
+    """Serving needs the walk at the engine's EP mesh order (Ruling 131
+    L612); shadow mode does not wait on it."""
+    if mode == "serve" and tuple(walk_order or ()) != tuple(mesh_order):
+        raise RuntimeError(
+            f"{ENV}=serve refused: the walk ran at mesh order {walk_order}, the "
+            f"engine's is {tuple(mesh_order)}"
         )
 
 
@@ -460,7 +476,7 @@ def _step_model_cls():
             got = outputs_by_role(w0.program.spec, w0.program_op(args))
             rows = got["sink"][: x.shape[0]]
             update_rows_(sink, rows)
-            return (got["out_mixed"], got["out_streams"], x, rows, *got["word"])
+            return (got["out_mixed"], got["out_streams"], x, rows, *got["others"])
 
     return W0StepModel
 
@@ -554,14 +570,17 @@ def program_args(spec, *, streams, tables, host, weights, ops) -> list[torch.Ten
 
 def outputs_by_role(spec, outs) -> dict[str, Any]:
     """The call's outputs by role (``spec.outputs`` order): one tensor each
-    for the streams, the mixed rows and the sink, and the list of the other
-    outputs under ``word``."""
+    for the streams, the mixed rows, the sink and, where declared, the meta
+    words and the rowfinite count; the ``word`` outputs as a list; and every
+    output but the rows and the sink, in order, under ``others``."""
     if len(outs) != len(spec.outputs):
         raise RuntimeError(
             f"W0 program returned {len(outs)} outputs, declares {len(spec.outputs)}"
         )
-    got: dict[str, Any] = {"word": []}
+    got: dict[str, Any] = {"word": [], "others": []}
     for o, t in zip(spec.outputs, outs):
+        if o.role not in ("out_streams", "out_mixed", "sink"):
+            got["others"].append(t)
         if o.role == "word":
             got["word"].append(t)
         else:
@@ -775,6 +794,7 @@ class Pending:
     num_reqs: int
     phase: str
     ctx: list[int]
+    req_ids: tuple = ()
 
 
 class W0:
@@ -817,6 +837,10 @@ class W0:
         self.tp: Any = None
         self.kv: KvSave | None = None
         self.mesh_order: tuple[int, ...] = ()
+        self.watch = w0_check.StepWatch()
+        # Roles of the step model's outputs past the rows and the sink.
+        self.other_roles: list[str] = []
+        self.program_steps = 0
         atexit.register(self.log_counts, "exit")
 
     # Arming -------------------------------------------------------------------
@@ -931,6 +955,7 @@ class W0:
         )
         pspec = program.spec
         check_mesh_order(self.mesh_order, program.rank_order)
+        check_walk_order(self.mode, pspec.walk_order, self.mesh_order)
         gdn_class = check_spec(
             pspec, binding, ssm_rows, conv_rows, self.mode, program.kv_source
         )
@@ -949,6 +974,18 @@ class W0:
             tensors=tensors,
         )
         self.weights_info = tensors.info()
+        self.other_roles = [
+            o.role
+            for o in pspec.outputs
+            if o.role not in ("out_streams", "out_mixed", "sink")
+        ]
+        missing = [r for r in ("meta", "rowfinite") if r not in self.other_roles]
+        if missing and int(tp.rank_in_group) == 0:
+            logger.warning(
+                "q38 W0: the program declares no %s output; the over-cap flag "
+                "(L615) and the rowfinite count (L616) are not read until it does",
+                missing,
+            )
         host = pspec.filled(w0_interface.FILL_HOST)
         self.host_pack = w0_tables.HostPack(host) if host else None
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
@@ -1308,7 +1345,7 @@ class W0:
             runner._dp_target_bucket = int(runner.max_num_tokens)
             runner._w0_e_step = True
         phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
-        self.pending = Pending(kind, reason, num_reqs, phase, ctx)
+        self.pending = Pending(kind, reason, num_reqs, phase, ctx, tuple(req_ids))
 
     def _count(self, phase: str, key: str) -> None:
         c = self.counts[phase]
@@ -1353,6 +1390,10 @@ class W0:
         if self.hash_state == "differ":
             self._count(d.phase, "stock:hash_differ")
             return False, None
+        self._drain()
+        if self.watch.disarmed is not None:
+            self._count(d.phase, "stock:disarmed")
+            return False, None
         if shadow:
             out = self._shadow_step(runner, input_ids, positions, model_kwargs, d)
             if out is None:
@@ -1372,6 +1413,7 @@ class W0:
             self.sink,
             self._host(d),
         )
+        self._watch_push(d, outs)
         self.served += d.phase == "serving"
         if readback:
             self._readback_after(pages, before, d)
@@ -1388,6 +1430,44 @@ class W0:
                 host_pack=host_pack,
                 **kw,
             )
+
+    def _watch_push(self, d: Pending, outs) -> None:
+        """The step's meta words and rowfinite count, kept for ``_drain``."""
+        self.program_steps += 1
+        got = dict(zip(self.other_roles, outs[4:]))
+        self.watch.push(
+            self.program_steps,
+            d.phase,
+            d.req_ids,
+            self.k + 1,
+            got.get("meta"),
+            got.get("rowfinite"),
+        )
+
+    def _drain(self) -> None:
+        """Reads the last program steps' words (their programs are enqueued
+        before this one, so the reads wait on nothing later), logs what they
+        hold, and disarms the program when any rank read an over-cap flag."""
+        if not self.watch.pending:
+            return
+        lines = self.watch.drain(lambda t: t.cpu().numpy())
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        for line in lines:
+            logger.warning("q38 W0 %s (rank %d)", line, rank)
+        self.watch.disarm(self._any_rank(self.watch.seen is not None))
+        if self.watch.disarmed is not None and lines:
+            logger.error("q38 W0 disarmed: %s", self.watch.disarmed)
+
+    def _any_rank(self, seen: bool) -> bool:
+        """Whether any TP rank saw ``seen`` (a max over the TP CPU group; the
+        ranks must disarm together, the program's call is collective)."""
+        if self.tp is None or int(self.tp.world_size) == 1:
+            return seen
+        import torch.distributed as dist
+
+        t = torch.tensor([int(seen)], dtype=torch.int32)
+        dist.all_reduce(t, op=dist.ReduceOp.MAX, group=self.tp.cpu_group)
+        return bool(t.item())
 
     def _host_arrays(self, d: Pending):
         """The step's host-filled operands from the program's host builder
@@ -1455,14 +1535,16 @@ class W0:
             kv.save(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         if planted == "stale":
             self.stale_program(self.pool, pages)
-        mixed_w, streams_w, x, sink_w = self._step(
+        outs = self._step(
             input_ids,
             positions,
             kw,
             self.plants[planted],
             self.shadow_sink,
             self._upload(arrays),
-        )[:4]
+        )
+        mixed_w, streams_w, x, sink_w = outs[:4]
+        self._watch_push(d, outs)
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
@@ -1483,6 +1565,7 @@ class W0:
                     kv_stats,
                     int((kv_pages >= 0).sum()),
                     [name for name, _, _ in kv.cls.regions],
+                    int(kv.buf.shape[1] * kv.buf.shape[2]),
                 )
             )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
@@ -1491,6 +1574,7 @@ class W0:
             [mixed_w, streams_w, sink_w, mixed_s, streams_s, stats, t_w, t_s, sink_s]
             + [p[1] for p in planes]
         )
+        self._drain()
         live_rows = d.num_reqs * (self.k + 1)
         verdict = w0_check.shadow_verdict(
             mixed=(_host(mixed_w, live_rows), _host(mixed_s, live_rows)),
@@ -1507,7 +1591,7 @@ class W0:
             ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
-            planes=[(n, st.cpu().numpy(), u, names) for n, st, u, names in planes],
+            planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
@@ -1629,7 +1713,8 @@ class W0:
         missed = [v for v in self.verdicts if v[1] and v[2]]
         logger.info(
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
-            "(fail %d, plant missed %d); hash %s",
+            "(fail %d, plant missed %d); hash %s; over-cap steps %d, rowfinite "
+            "steps %d (%d rows); disarmed %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -1638,6 +1723,10 @@ class W0:
             len(bad),
             len(missed),
             self.hash_state,
+            self.watch.overcap_steps,
+            self.watch.rowfinite_steps,
+            self.watch.rowfinite_rows,
+            self.watch.disarmed,
         )
 
 

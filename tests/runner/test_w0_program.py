@@ -441,6 +441,19 @@ def test_program_file_and_snapshot_checks(tmp_path):
         json.dumps({"root": "/r", "rev": "abc", "plan": "p.json", "step": "s"})
     )
     assert wp.ProgramFile.read(str(f)) == wp.ProgramFile("/r", "abc", "p.json", "s")
+    f.write_text(
+        json.dumps(
+            {
+                "root": "/r",
+                "rev": "abc",
+                "plan": "p.json",
+                "step": "s",
+                "walk_snap": "abc",
+                "walk_order": [0, 1, 6, 7, 2, 3, 4, 5],
+            }
+        )
+    )
+    assert wp.ProgramFile.read(str(f)).walk_order == (0, 1, 6, 7, 2, 3, 4, 5)
     with pytest.raises(wp.W0ProgramError, match="no bottomup"):
         wp.import_snapshot(str(tmp_path), "abc")
     (tmp_path / "bottomup").mkdir()
