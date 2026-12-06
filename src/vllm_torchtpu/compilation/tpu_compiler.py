@@ -48,7 +48,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, mk_envs, utils
+from vllm_torchtpu import envs, fold_envs, mk_envs, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
 from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
@@ -573,6 +573,30 @@ _MK_COMPILE_ENV_FIXED = {
 }
 
 
+# The GLM DCP fold's Pallas gather/scatter and its lane-exchange op (gather,
+# all-gather, scatter), behind custom-op boundaries. Hashed only on a start
+# that sets the fold (fold_envs.armed()); neither file sits under a folder the
+# key always reads, so any other start keeps the key of the tree without them.
+_FOLD_RUNTIME_CACHE_KEY_PATHS = (
+    "vllm_torchtpu/distributed/kv_transfer/raiden/glm_dcp_fold.py",
+    "vllm_torchtpu/distributed/kv_transfer/raiden/glm_dcp_fold_lanes.py",
+)
+
+# Fold switches (fold_envs) no compiled graph reads; the key leaves them out
+# on an armed start too.
+_FOLD_COMPILE_ENV_IGNORED = {
+    # The fold's wire form: its fold programs are backend="tpu" graphs of
+    # their own outside the backbone graph, named by their geometry.
+    "TPU_RAIDEN_GLM_DCP_FOLD_WIRE",
+    # The transfer check's digests (their own ops, from host code), the lane
+    # probe's landing ranks and the wait before a dispatch: host code.
+    "TPU_RAIDEN_GLM_DCP_FOLD_CHECK",
+    "TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX",
+    "TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES",
+    "TPU_RAIDEN_GLM_DCP_FOLD_FLUSH_WAIT",
+}
+
+
 def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
     """Return runtime source files that affect TPU custom-op lowering."""
     files_by_relpath: dict[str, Path] = {}
@@ -605,6 +629,9 @@ def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
             files_by_relpath[rel_path] = repo_root / rel_path
         else:
             files_by_relpath.pop(rel_path, None)
+    if fold_envs.armed():
+        for rel_path in _FOLD_RUNTIME_CACHE_KEY_PATHS:
+            files_by_relpath[rel_path] = repo_root / rel_path
 
     if envs.TPU_KERNEL_ITER_MODE:
         for relpath in _reloadable_kernel_relpaths(repo_root):
@@ -657,6 +684,15 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
     return factors
+
+
+def _fold_compile_env_factors() -> dict[str, Any]:
+    """Return the fold switches an armed start's compile key takes."""
+    return {
+        name: getter()
+        for name, getter in fold_envs.environment_variables.items()
+        if name not in _FOLD_COMPILE_ENV_IGNORED
+    }
 
 
 def _mk_compile_env_factors() -> dict[str, Any]:
@@ -742,6 +778,8 @@ def compute_tpu_compilation_hash(
         factors["multihost_device_topology"] = topo_tag
     if mk_envs.armed():
         factors["mk_env"] = _mk_compile_env_factors()
+    if fold_envs.armed():
+        factors["fold_env"] = _fold_compile_env_factors()
 
     repo_root = Path(__file__).resolve().parents[2]
     hash_obj = hashlib.sha256(
