@@ -7534,7 +7534,7 @@ class TPURaidenConnectorWorker:
         errors: list[str] = []
         if not self.is_producer:
             errors.append("the engine is a kv_consumer")
-        elif self.config.kv_role == "kv_both":
+        elif self.config is not None and self.config.kv_role == "kv_both":
             errors.append(
                 "the engine is kv_both (it would also receive KV into the "
                 "arena sized for its sends)"
