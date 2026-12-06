@@ -734,6 +734,18 @@ def test_flags_compared_as_libtpu_takes_them(tmp_path, monkeypatch):
         _program(module=side)
 
 
+def test_dump_flags_left_out_of_the_flags_checked(tmp_path, monkeypatch):
+    """XLA's dump flags write files and change no program: a process that
+    dumps still matches a module keyed without them."""
+    monkeypatch.setenv(
+        "LIBTPU_INIT_ARGS",
+        " ".join(FLAGS) + " --xla_dump_to=/tmp/d --xla_dump_hlo_module_re=model_w0",
+    )
+    assert wp.libtpu_flags() == sorted(FLAGS)
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    assert _program(module=side).module
+
+
 def test_process_fields_recorded_and_compared(tmp_path, monkeypatch):
     """The fori patch and CMP_TARGET_HARDWARE (Ruling 137 L648, L651): a key
     without them is refused, and each must equal the process's."""

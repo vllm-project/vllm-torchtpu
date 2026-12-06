@@ -106,11 +106,18 @@ def effective_flags(flags) -> list[str]:
     return sorted(last.values())
 
 
+# Flags that only write files (XLA's dumps) and change no compiled program:
+# left out of the flags a module is keyed and checked by.
+DUMP_FLAG_PREFIXES = ("--xla_dump",)
+
+
 def libtpu_flags() -> list[str]:
     """The libtpu flags this process runs under: LIBTPU_INIT_ARGS as it reads
     when the module loads, after env_override's import defaults and JAX's
-    launch barrier (Ruling 138 L654: the live process, never a file)."""
-    return effective_flags(os.environ.get("LIBTPU_INIT_ARGS", "").split())
+    launch barrier (Ruling 138 L654: the live process, never a file), without
+    the dump flags (``DUMP_FLAG_PREFIXES``)."""
+    flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    return effective_flags([f for f in flags if not f.startswith(DUMP_FLAG_PREFIXES)])
 
 
 def torch_tpu_version() -> str | None:
@@ -493,7 +500,7 @@ class StepServeProgram:
             # against the store's: a "run" setting that differs refuses.
             read, compare = self._settings
             engine = read(
-                os.environ.get("LIBTPU_INIT_ARGS", ""),
+                " ".join(libtpu_flags()),
                 list(self.rank_order),
                 torch_tpu=torch_tpu_version(),
             )

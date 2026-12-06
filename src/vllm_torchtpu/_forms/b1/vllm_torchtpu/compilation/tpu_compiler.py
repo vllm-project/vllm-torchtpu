@@ -898,12 +898,14 @@ class TpuCompilerAdaptor(CompilerInterface):
     def __init__(self):
         self.cache_dir: str | None = None
         self._disable_cache = False
+        self.prefix = ""
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
     ) -> None:
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
+        self.prefix = prefix
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
@@ -963,8 +965,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
         config.reset_scheduling_group_ids()
+        # q38 W0 (runner/w0_step.py): a W0 model's HLO module is named by its
+        # model tag (model_w0, model_w0_stock, ...), so an XLA dump can take the
+        # W0 modules alone (--xla_dump_hlo_module_re=model_w0); every other
+        # module stays unnamed.
+        options = {}
+        if self.prefix.startswith("model_w0"):
+            options["options"] = {"custom_module_name": self.prefix}
         with torch._guards.tracing(tracing_ctx):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+            compiled_fn = _tpu_backend(graph, example_inputs, **options)
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does

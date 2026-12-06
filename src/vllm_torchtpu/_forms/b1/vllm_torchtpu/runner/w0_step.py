@@ -1916,7 +1916,9 @@ class W0:
         )
         pages_h = pages.cpu().numpy()
         used = pages_h[pages_h >= 0]
+        t_host = time.perf_counter_ns()
         arrays = self._host_arrays(d)
+        host_span = (t_host, time.perf_counter_ns())
         kv = self.kv
         kv_pages = kv_rows = np.zeros(0, np.int32)
         kv_pages_d = kv_rows_d = None
@@ -1953,7 +1955,9 @@ class W0:
             key_dev.append((part, pd, rd, int((p >= 0).sum()), lay))
         if planted == "stale":
             self.stale_program(self.pool, pages)
+        t_pack = time.perf_counter_ns()
         host_pack = self._upload(arrays)
+        pack_span = (t_pack, time.perf_counter_ns())
         # Each program timed from its enqueue to its outputs ready (Ruling 132
         # L620), with the device queue drained before each.
         synchronize_tensors(
@@ -1965,6 +1969,8 @@ class W0:
             ]
         )
         times: dict[str, tuple[int, int]] = {}
+        if arrays is not None:
+            times["host"], times["pack"] = host_span, pack_span
         t = time.perf_counter_ns()
         tables = self.fill_program(
             indices, read, kw["context_lens"], positions, kw["valid_tokens"]
@@ -2082,6 +2088,8 @@ class W0:
 
     # The pieces of a shadow step's line (Ruling 132 L620): key, label.
     TIME_PIECES = (
+        ("host", "W0 host step (owner tables read, Compare's builder; L599)"),
+        ("pack", "W0 host pack and upload (L599)"),
         ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
         ("fill", "W0 table fill (alone, no writes)"),
         ("call", "W0 program call alone (dry run, writes restored)"),
