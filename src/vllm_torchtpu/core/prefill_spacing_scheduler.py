@@ -55,13 +55,17 @@ warmest-first admission, each step this scheduler:
   step time stays within every decoding request's slack (no chunk is cut).
 * with ``VLLM_TPU_PREFILL_SRPT`` set, ranks the waiting window, the running
   prefill chunks and the reserve above by one aged shortest-remaining key:
-  uncached prompt tokens left minus ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S``
-  per second since the request arrived. Without it the key is the uncached
-  tokens alone, and a long prompt waits as long as shorter ones keep arriving;
-  with it a prompt with ``R`` tokens left goes ahead of every request that
-  arrived ``R / rate`` seconds or more after it. It changes which prefill a
-  step runs, never whether a step runs prefill (spacing and TPOT holds are
-  unchanged).
+  weighted uncached prompt tokens left minus
+  ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S`` per second since the request
+  arrived. With ``paw_srpt_aging_floor`` in additional config (default 0 =
+  unbounded), prompts whose key input exceeds the floor age down no further
+  than just above the floor so aged cold prompts drain oldest-first among
+  themselves without preempting hot turns at or below the floor (pair with
+  ``paw_max_wait_s`` to bound cold-prompt starvation). Without SRPT the key is
+  the weighted uncached tokens alone (unchanged at default weight 1.0), and a
+  long prompt waits as long as shorter ones keep arriving. It changes which
+  prefill a step runs, never whether a step runs prefill (spacing and TPOT
+  holds are unchanged).
 * with ``VLLM_TPU_PREFILL_DECODE_CADENCE`` = N, runs prefill and decode in
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
@@ -86,9 +90,10 @@ Select with ``--scheduler-cls``
 """
 
 import json
+import math
 import time
 from itertools import chain, islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
@@ -98,11 +103,15 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.prefix_aware_scheduler import (
+    _TIER_AGED,
     _TIER_NORMAL,
+    _TIER_PREEMPTED,
     PrefixAwareScheduler,
     SyncPrefixAwareScheduler,
+    _int_from_config,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.utils import PAW_SRPT_AGING_FLOOR_KEY
 
 logger = init_logger(__name__)
 
@@ -257,6 +266,11 @@ def step_mix(
 # each timed by its own moving average.
 _FIT_BINS = (512, 1024, 2048, 4096)
 
+# Minimum aged SRPT key for prompts whose uncached (or weighted uncached)
+# tokens exceed this floor (additional_config PAW_SRPT_AGING_FLOOR_KEY;
+# 0 = unbounded aging).
+DEFAULT_PAW_SRPT_AGING_FLOOR = 0
+
 
 if TYPE_CHECKING:
     _PrefillSpacingBase = SyncPrefixAwareScheduler
@@ -266,6 +280,8 @@ else:
 
 class _PrefillSpacingMixin(_PrefillSpacingBase):
     """Shared SRPT and prefill-spacing policy for sync and async schedulers."""
+
+    _srpt_aging_floor: int = DEFAULT_PAW_SRPT_AGING_FLOOR
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -279,6 +295,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.srpt = envs.VLLM_TPU_PREFILL_SRPT
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
+        self._srpt_aging_floor = _srpt_aging_floor_from_config(self.vllm_config)
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
@@ -341,13 +358,14 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         logger.info(
             "PrefillSpacingScheduler active (spacing_frac=%.2f, "
             "long_prompt_tokens=%d, max_starved_steps=%d, tpot_target_ms=%.1f, "
-            "srpt=%s, srpt_aging_tokens_per_s=%.0f)",
+            "srpt=%s, srpt_aging_tokens_per_s=%.0f, srpt_aging_floor=%d)",
             self.spacing_frac,
             self.long_prompt_tokens,
             self.max_starved_steps,
             self.tpot_target_s * 1e3,
             self.srpt,
             self.srpt_aging,
+            self._srpt_aging_floor,
         )
         if self.cadence or self.coalesce_tokens:
             logger.info(
@@ -363,23 +381,51 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         """SRPT credit of ``request``: aging rate times seconds since arrival."""
         return self.srpt_aging * max(self._srpt_now - request.arrival_time, 0.0)
 
+    def _aged_key(self, raw_cold: float, request: Request) -> float:
+        """Aged SRPT key, optionally floored so cold prompts stay behind hot turns.
+
+        Prompts with ``raw_cold > floor`` clamp at ``nextafter(floor, inf)`` so
+        a fresh hot turn with exactly ``floor`` tokens still strictly beats
+        aged cold prompts while floored cold prompts tie-break oldest-first.
+        """
+        aged = raw_cold - self._age_tokens(request)
+        floor = self._srpt_aging_floor
+        if floor > 0 and raw_cold > floor:
+            return max(aged, math.nextafter(float(floor), math.inf))
+        return aged
+
+    def _reserve_key(self, rank: tuple[int, float, float], request: Request) -> float:
+        """Reserve comparison key matching ``_rank_and_warmth`` without changing
+        default preemption reserve behavior."""
+        if rank[0] == _TIER_AGED:
+            return float("-inf")
+        if rank[0] == _TIER_PREEMPTED:
+            raw = max(rank[1], 1.0)
+            return self._aged_key(raw, request) if self.srpt else raw
+        if self.srpt:
+            return rank[1]
+        return max(rank[1], 1.0)
+
     def _srpt_key(self, request: Request) -> float:
         """Aged shortest-remaining key of a running prefill chunk."""
-        return self._remaining(request) - self._age_tokens(request)
+        return self._aged_key(float(self._remaining(request)), request)
 
     def _rank_and_warmth(
         self, request: Request
     ) -> tuple[tuple[int, float, float], int]:
         rank, warmth = super()._rank_and_warmth(request)
         if self.srpt and rank[0] == _TIER_NORMAL:
-            rank = (rank[0], rank[1] - self._age_tokens(request), rank[2])
+            rank = (rank[0], self._aged_key(rank[1], request), rank[2])
         return rank, warmth
 
     def _sort_queue_window(
-        self, queue: RequestQueue, live_ids: set[str]
-    ) -> list[tuple[int, Request]]:
+        self,
+        queue: RequestQueue,
+        live_ids: set[str],
+        load_slots: list[int] | None,
+    ) -> list[tuple[tuple[int, float, float], int, Request]]:
         """Sort ``queue``'s lookahead window in-place and return its admissible
-        ``(warmth, request)`` entries in admission order."""
+        ``(rank, warmth, request)`` entries in admission order."""
         window = list(islice(queue, self.WINDOW))
         live_ids.update(r.request_id for r in window)
         scored = sorted(
@@ -390,15 +436,21 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             queue.remove_requests(window)
             # prepend_requests() reverses its argument.
             queue.prepend_requests(reversed(ordered))
-        # Requests held this step (unfinished async load or sibling hold)
-        # reserve no budget: cutting a running chunk for them cannot admit them
-        # on this step.
-        return [
-            (warmth, r)
-            for (_, warmth), r in scored
-            if not self._is_waiting_blocked(r)
-            and not (self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r))
-        ]
+        # Requests held this step (unfinished async load, sibling hold, or
+        # in-flight load cap) reserve no budget: cutting a running chunk for
+        # them cannot admit them on this step.
+        admissible: list[tuple[tuple[int, float, float], int, Request]] = []
+        for (rank, warmth), r in scored:
+            if self._is_waiting_blocked(r) or (
+                self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r)
+            ):
+                continue
+            if load_slots is not None and self._would_start_external_load(r):
+                if load_slots[0] <= 0:
+                    continue
+                load_slots[0] -= 1
+            admissible.append((rank, warmth, r))
+        return admissible
 
     def _promote_all_waiting(self) -> None:
         """Sort the lookahead window of every non-empty waiting queue once per
@@ -407,6 +459,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         if self._sorted_at_step == self.current_step:
             return
         self._sorted_at_step = self.current_step
+        self._refresh_inflight_loads()
         self._window_cold = []
         self._window_key = []
         queues = self._waiting_queues()
@@ -414,16 +467,19 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             return
         self._paw_step += 1
         live: set[str] = set()
-        admissible: list[tuple[int, Request]] = []
+        load_slots = (
+            [max(self._paw_max_inflight_loads - self._paw_inflight_loads, 0)]
+            if self._paw_max_inflight_loads > 0
+            else None
+        )
+        admissible: list[tuple[tuple[int, float, float], int, Request]] = []
         for q in queues:
-            admissible.extend(self._sort_queue_window(q, live))
+            admissible.extend(self._sort_queue_window(q, live, load_slots))
         self._prune_external_cache(live)
-        self._window_cold = [max(r.num_tokens - warmth, 1) for warmth, r in admissible]
-        if self.srpt:
-            self._window_key = [
-                max(r.num_tokens - warmth, 1) - self._age_tokens(r)
-                for warmth, r in admissible
-            ]
+        self._window_cold = [
+            max(r.num_tokens - warmth, 1) for _, warmth, r in admissible
+        ]
+        self._window_key = [self._reserve_key(rank, r) for rank, _, r in admissible]
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.srpt:
@@ -623,9 +679,11 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     def _plan_reserve(self, prefilling: list[Request]) -> dict[str, int]:
         """Order RUNNING and size each prefill chunk's reserve for the
         shorter waiting requests the free running slots can admit."""
-        # Off: both sides rank by tokens left; SRPT: by the aged key.
+        # Off: running chunks rank by tokens left; SRPT: by the aged key.
+        # Waiting requests always use `_window_key`, which carries priority
+        # tiers, external-warmth weighting, and (when SRPT is on) aged keys.
         rank = self._srpt_key if self.srpt else self._remaining
-        window_rank = self._window_key if self.srpt else self._window_cold
+        window_rank = self._window_key
         self.running[:] = [r for r in self.running if not r.is_prefill_chunk] + sorted(
             prefilling, key=rank
         )
@@ -863,3 +921,12 @@ class SyncPrefillSpacingScheduler(_PrefillSpacingMixin, SyncPrefixAwareScheduler
         return SyncPrefixAwareScheduler.update_from_output(
             self, scheduler_output, model_runner_output
         )
+
+
+def _srpt_aging_floor_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_SRPT_AGING_FLOOR
+) -> int:
+    """`paw_srpt_aging_floor` from `--additional-config` (default 0 = off)."""
+    return _int_from_config(
+        vllm_config, PAW_SRPT_AGING_FLOOR_KEY, default=default, min_value=0
+    )

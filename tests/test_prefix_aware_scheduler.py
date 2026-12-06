@@ -24,12 +24,18 @@ from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import (
+    DEFAULT_PAW_EXTERNAL_WEIGHT,
+    DEFAULT_PAW_MAX_INFLIGHT_LOADS,
     DEFAULT_PAW_WINDOW,
     PrefixAwareScheduler,
+    _external_weight_from_config,
+    _max_inflight_loads_from_config,
     _window_from_config,
 )
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    PAW_EXTERNAL_WEIGHT_KEY,
+    PAW_MAX_INFLIGHT_LOADS_KEY,
     PAW_WINDOW_KEY,
 )
 
@@ -380,3 +386,147 @@ def test_window_from_config_defaults_parses_and_validates():
             _window_from_config(
                 SimpleNamespace(additional_config={PAW_WINDOW_KEY: bad})
             )
+
+
+def test_external_weight_and_inflight_load_config_validation():
+    assert PAW_EXTERNAL_WEIGHT_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert PAW_MAX_INFLIGHT_LOADS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+
+    assert _external_weight_from_config(None) == DEFAULT_PAW_EXTERNAL_WEIGHT
+    assert (
+        _external_weight_from_config(
+            SimpleNamespace(additional_config={PAW_EXTERNAL_WEIGHT_KEY: 0.0})
+        )
+        == 0.0
+    )
+    assert (
+        _external_weight_from_config(
+            SimpleNamespace(additional_config={PAW_EXTERNAL_WEIGHT_KEY: "0.75"})
+        )
+        == 0.75
+    )
+    for bad in (True, False, -0.1, 1.01, float("nan"), float("inf"), None, "x", []):
+        with pytest.raises(ValueError, match="paw_external_weight"):
+            _external_weight_from_config(
+                SimpleNamespace(additional_config={PAW_EXTERNAL_WEIGHT_KEY: bad})
+            )
+
+    assert _max_inflight_loads_from_config(None) == DEFAULT_PAW_MAX_INFLIGHT_LOADS
+    assert (
+        _max_inflight_loads_from_config(
+            SimpleNamespace(additional_config={PAW_MAX_INFLIGHT_LOADS_KEY: 0})
+        )
+        == 0
+    )
+    assert (
+        _max_inflight_loads_from_config(
+            SimpleNamespace(additional_config={PAW_MAX_INFLIGHT_LOADS_KEY: "4"})
+        )
+        == 4
+    )
+    for bad in (True, False, -1, 1.5, 4.0, None, "x", []):
+        with pytest.raises(ValueError, match="paw_max_inflight_loads"):
+            _max_inflight_loads_from_config(
+                SimpleNamespace(additional_config={PAW_MAX_INFLIGHT_LOADS_KEY: bad})
+            )
+
+
+def test_external_weight_prioritizes_hbm_over_host_while_beating_cold():
+    now = time.time()
+    r_cold = _make_request("cold", num_tokens=100_000, arrival_time=now - 30)
+    r_ext = _make_request("ext", num_tokens=100_000, arrival_time=now - 20)
+    r_hbm = _make_request("hbm", num_tokens=100_000, arrival_time=now - 10)
+    r_done = _make_request(
+        "done", num_tokens=100_000, arrival_time=now - 5, num_computed_tokens=96_000
+    )
+    probe = SimpleNamespace(
+        peek_external_prefix_tokens=lambda req, local: 96_000
+        if req.request_id == "ext"
+        else 0
+    )
+
+    # Default weight=1.0: older external ties local on cold_tokens=4000 and wins.
+    s_eq = _make_scheduler([r_cold, r_ext, r_hbm], {"cold": 0, "ext": 0, "hbm": 96_000})
+    s_eq._paw_probe = probe
+    s_eq._paw_external_cache = {}
+    s_eq._promote_all_waiting()
+    assert [r.request_id for r in s_eq.waiting][0] == "ext"
+
+    # Discounted weight=0.8: HBM (4k) beats external (23.2k), which beats cold (100k).
+    s_wt = _make_scheduler([r_cold, r_ext, r_hbm], {"cold": 0, "ext": 0, "hbm": 96_000})
+    s_wt._paw_probe = probe
+    s_wt._paw_external_cache = {}
+    s_wt._paw_external_weight = 0.8
+    rank_ext, warmth_ext = s_wt._rank_and_warmth(r_ext)
+    rank_hbm, warmth_hbm = s_wt._rank_and_warmth(r_hbm)
+    rank_cold, _ = s_wt._rank_and_warmth(r_cold)
+    rank_done, warmth_done = s_wt._rank_and_warmth(r_done)
+    assert warmth_ext == 96_000
+    assert warmth_hbm == 96_000
+    assert warmth_done == 96_000
+    assert rank_hbm < rank_done < rank_ext < rank_cold
+    s_wt._promote_all_waiting()
+    assert [r.request_id for r in s_wt.waiting][0] == "hbm"
+
+
+def test_max_inflight_loads_caps_external_starts_and_allows_hbm_and_finished():
+    now = time.time()
+    r_inf1 = _make_request("inf1", num_tokens=1000, arrival_time=now - 30)
+    r_inf1.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    r_pd_other = _make_request("pd_other", num_tokens=1000, arrival_time=now - 28)
+    r_pd_other.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    r_fin = _make_request(
+        "fin", num_tokens=1000, arrival_time=now - 25, num_computed_tokens=800
+    )
+    r_fin.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    r_ext1 = _make_request("ext1", num_tokens=1000, arrival_time=now - 20)
+    r_ext1.status = RequestStatus.WAITING
+    r_ext2 = _make_request("ext2", num_tokens=1000, arrival_time=now - 15)
+    r_ext2.status = RequestStatus.WAITING
+    r_preempt_ext = _make_request(
+        "preempt_ext", num_tokens=1000, arrival_time=now - 12, num_preemptions=1
+    )
+    r_preempt_ext.status = RequestStatus.PREEMPTED
+    r_hbm = _make_request("hbm", num_tokens=1000, arrival_time=now - 10)
+    r_hbm.status = RequestStatus.WAITING
+
+    s = _make_scheduler(
+        [r_ext1, r_ext2, r_preempt_ext, r_hbm],
+        {"ext1": 0, "ext2": 0, "preempt_ext": 0, "hbm": 800},
+    )
+    s.kv_holding_waiting.add_request(r_inf1)
+    s.kv_holding_waiting.add_request(r_pd_other)
+    s.kv_holding_waiting.add_request(r_fin)
+    s.finished_recving_kv_req_ids.add("fin")
+    # Only inf1 and fin were admitted through this host-load gate; pd_other is
+    # an unrelated remote KV transfer (e.g. P/D pull) and must not consume cap.
+    s._paw_gated_load_ids = {"inf1", "fin", "stale_gone"}
+    s._paw_step_has_ext = {}
+    s._paw_probe = SimpleNamespace(
+        peek_external_prefix_tokens=lambda req, local: 800
+        if req.request_id in {"ext1", "ext2", "preempt_ext"}
+        else 0
+    )
+    s._paw_external_cache = {}
+    s._paw_max_inflight_loads = 2
+
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
+    ):
+        s._refresh_inflight_loads()
+        # Only gated unfinished inf1 counts; fin, pd_other, and stale_gone do not.
+        assert s._paw_inflight_loads == 1
+        assert s._paw_gated_load_ids == {"inf1"}
+        # Finished load passes without consuming an in-flight slot.
+        assert s._handle_blocked_waiting_request(r_fin) is True
+        assert s._paw_inflight_loads == 1
+        # First new external load takes the remaining slot (1 -> 2).
+        assert s._handle_blocked_waiting_request(r_ext1) is True
+        assert s._paw_inflight_loads == 2
+        assert "ext1" in s._paw_gated_load_ids
+        # Both WAITING and PREEMPTED host-load requests are deferred while at cap.
+        assert s._handle_blocked_waiting_request(r_ext2) is False
+        assert s._handle_blocked_waiting_request(r_preempt_ext) is False
+        # HBM-only request still proceeds immediately.
+        assert s._handle_blocked_waiting_request(r_hbm) is True

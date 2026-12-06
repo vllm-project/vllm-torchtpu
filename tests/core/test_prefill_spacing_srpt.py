@@ -51,8 +51,14 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core import prefill_spacing_scheduler as pss
 from vllm_torchtpu.core.prefill_spacing_scheduler import (
+    DEFAULT_PAW_SRPT_AGING_FLOOR,
     PrefillSpacingScheduler,
     SyncPrefillSpacingScheduler,
+    _srpt_aging_floor_from_config,
+)
+from vllm_torchtpu.runner.utils import (
+    HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    PAW_SRPT_AGING_FLOOR_KEY,
 )
 
 BLOCK_SIZE = 16
@@ -588,3 +594,325 @@ def test_paw_window_additional_config_promotes_past_default_window_and_preserves
     assert "short_tail" not in s_default.schedule().num_scheduled_tokens
     scheduled_wide = s_wide.schedule().num_scheduled_tokens
     assert scheduled_wide["short_tail"] == 32
+
+
+def test_srpt_aging_floor_config_validation_and_hash_invariance(
+    model_config, monkeypatch
+):
+    assert PAW_SRPT_AGING_FLOOR_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert _srpt_aging_floor_from_config(None) == DEFAULT_PAW_SRPT_AGING_FLOOR
+    assert (
+        _srpt_aging_floor_from_config(
+            SimpleNamespace(additional_config={PAW_SRPT_AGING_FLOOR_KEY: "4096"})
+        )
+        == 4096
+    )
+    for bad in (True, False, -1, 1.5, 48.0, None, "abc", []):
+        with pytest.raises(ValueError, match="paw_srpt_aging_floor"):
+            _srpt_aging_floor_from_config(
+                SimpleNamespace(additional_config={PAW_SRPT_AGING_FLOOR_KEY: bad})
+            )
+
+    s_base, _ = _build(model_config, monkeypatch, srpt=True, aging=10.0, sync=True)
+    s_tuned, _ = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=10.0,
+        sync=True,
+        additional_config={
+            "paw_window": 512,
+            "paw_external_weight": 0.8,
+            "paw_max_inflight_loads": 4,
+            "paw_srpt_aging_floor": 8192,
+        },
+    )
+    assert s_tuned.vllm_config.compute_hash() == s_base.vllm_config.compute_hash()
+
+
+def test_srpt_aging_floor_protects_hot_turns_and_preserves_cold_fairness(
+    model_config, monkeypatch, clock
+):
+    """With paw_srpt_aging_floor=48, an aged 256-token cold prompt never
+    preempts a fresh 32-token hot turn (including reserve from a running chunk),
+    cold prompts still drain oldest-first at the floor, a running cold prompt's
+    final <=48 chunk drops below the floor to finish, and paw_max_wait_s still
+    promotes starving cold prompts via _TIER_AGED."""
+    # Unfloored control: aged cold (256 - 1000 = -744) preempts fresh hot (32).
+    s_unfloored, h_u = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=10.0,
+        max_num_batched_tokens=32,
+        sync=True,
+    )
+    s_unfloored.add_request(_req("cold", 256, h_u, 1, T0 - 100))
+    s_unfloored.add_request(_req("hot", 32, h_u, 2, T0))
+    assert s_unfloored.schedule().num_scheduled_tokens == {"cold": 32}
+
+    # Floored at 48: fresh hot (48, exact boundary) beats aged cold (floored
+    # just above 48), and fresh hot (32) also beats aged cold.
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=10.0,
+        max_num_batched_tokens=48,
+        sync=True,
+        additional_config={"paw_srpt_aging_floor": 48},
+    )
+    s.add_request(_req("cold_old", 256, h, 1, T0 - 100))
+    s.add_request(_req("cold_mid", 128, h, 2, T0 - 50))
+    s.add_request(_req("cold_fresh", 96, h, 3, T0))
+    s.add_request(_req("hot_eq", 48, h, 4, T0))
+    assert s.schedule().num_scheduled_tokens == {"hot_eq": 48}
+    s.finish_requests(["hot_eq"], RequestStatus.FINISHED_ABORTED)
+
+    s.max_num_scheduled_tokens = 32
+    s.add_request(_req("hot", 32, h, 7, T0))
+    assert s.schedule().num_scheduled_tokens == {"hot": 32}
+    s.finish_requests(["hot"], RequestStatus.FINISHED_ABORTED)
+
+    # Next step (no hot turn): cold_old beats cold_mid by arrival_time at floor 48,
+    # and both beat cold_fresh (key 96).
+    assert s.schedule().num_scheduled_tokens == {"cold_old": 32}
+
+    # While cold_old is running (remaining=224 > 48), a new hot turn reserves 16
+    # tokens and cuts in immediately on the next step (budget=32 -> 16 cold + 16 hot).
+    s.add_request(_req("hot2", 16, h, 5, T0))
+    out = s.schedule().num_scheduled_tokens
+    assert out == {"cold_old": 16, "hot2": 16}
+    s.finish_requests(["hot2"], RequestStatus.FINISHED_ABORTED)
+
+    # Once cold_old's remaining drops to <= 48, its key drops below the floor
+    # so it finishes without being preempted by a fresh hot turn.
+    cold_old = s.requests["cold_old"]
+    cold_old.num_computed_tokens = cold_old.num_tokens - 32
+    s.add_request(_req("hot3", 16, h, 6, T0))
+    assert s.schedule().num_scheduled_tokens == {"cold_old": 32}
+
+    # paw_max_wait_s upper starvation valve (_TIER_AGED) still overrides floor.
+    s_aged, h_a = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=10.0,
+        max_num_batched_tokens=32,
+        sync=True,
+        additional_config={"paw_srpt_aging_floor": 48, "paw_max_wait_s": 60.0},
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.prefix_aware_scheduler.time",
+        SimpleNamespace(time=lambda: clock.t),
+    )
+    s_aged.add_request(_req("starving_cold", 256, h_a, 1, T0 - 100))
+    s_aged.add_request(_req("hot", 32, h_a, 2, T0))
+    assert s_aged.schedule().num_scheduled_tokens == {"starving_cold": 32}
+
+
+def test_external_weight_keeps_window_cold_exact_and_inflight_cap_skips_reserve(
+    model_config, monkeypatch, clock
+):
+    """External weighting ranks HBM ahead of host without inflating _window_cold,
+    and external loads capped by paw_max_inflight_loads do not reserve budget
+    from running prefill chunks."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        sync=True,
+        additional_config={"paw_external_weight": 0.5, "paw_max_inflight_loads": 1},
+    )
+    s._paw_probe = SimpleNamespace(
+        peek_external_prefix_tokens=lambda req, local: 160
+        if req.request_id == "ext_wait"
+        else 0
+    )
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"running_big": 64}
+
+    # 1 gated external load already in-flight -> cap (1) is reached.
+    inflight = _req("inflight", 128, h, 2, T0 - 10)
+    inflight.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    inflight.num_computed_tokens = 112
+    s.requests[inflight.request_id] = inflight
+    s.kv_holding_waiting.add_request(inflight)
+    s.deferred_waiting.add(inflight)
+    s._paw_gated_load_ids.add(inflight.request_id)
+
+    # ext_wait has 160 external tokens + 16 uncached (176 total); capped -> no reserve!
+    s.add_request(_req("ext_wait", 176, h, 3, T0))
+    assert s.schedule().num_scheduled_tokens == {"running_big": 64}
+    assert s._window_cold == []
+
+    # Lift the cap: ext_wait is now admissible, _window_cold is true 16 (not 96),
+    # and its weighted key (176 - 0.5*160 = 96) is < running_big remaining (128).
+    s._paw_max_inflight_loads = 2
+    s._sorted_at_step = -1
+    s._promote_all_waiting()
+    assert s._window_cold == [16]
+    assert s._window_key == [96.0]
+
+
+@pytest.mark.parametrize("srpt", [False, True])
+def test_preempted_request_preserves_default_reserve_under_normal_and_tight_hbm(
+    model_config, monkeypatch, clock, srpt
+):
+    """Under default knobs, a long preempted waiting request must NOT reserve
+    its full uncached tokens ahead of a shorter running prefill chunk (nor
+    stall the chunk when tight HBM prevents admitting the preempted request)."""
+    # Normal HBM: chunk (36 remaining) finishes alongside 28 tokens of pre (200).
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=srpt,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        num_blocks=64,
+        sync=True,
+    )
+    chunk = _req("chunk", 100, h, 1, T0 - 10)
+    s.add_request(chunk)
+    assert s.schedule().num_scheduled_tokens == {"chunk": 64}
+    pre = _req("pre", 200, h, 2, T0 - 5)
+    pre.num_preemptions = 1
+    pre.status = RequestStatus.PREEMPTED
+    s.requests[pre.request_id] = pre
+    s.waiting.add_request(pre)
+    assert s.schedule().num_scheduled_tokens == {"chunk": 36, "pre": 28}
+
+    # Tight HBM (10 blocks): pre cannot allocate, chunk must still run step 1.
+    s_tight, h_t = _build(
+        model_config,
+        monkeypatch,
+        srpt=srpt,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        num_blocks=10,
+        sync=True,
+    )
+    chunk_t = _req("chunk", 100, h_t, 1, T0 - 10)
+    s_tight.add_request(chunk_t)
+    assert s_tight.schedule().num_scheduled_tokens == {"chunk": 64}
+    pre_t = _req("pre", 200, h_t, 2, T0 - 5)
+    pre_t.num_preemptions = 1
+    pre_t.status = RequestStatus.PREEMPTED
+    s_tight.requests[pre_t.request_id] = pre_t
+    s_tight.waiting.add_request(pre_t)
+    assert s_tight.schedule().num_scheduled_tokens == {"chunk": 36}
+
+
+@pytest.mark.parametrize("cap", [0, 2])
+def test_max_inflight_loads_caps_real_async_loads_end_to_end(
+    model_config, monkeypatch, clock, cap
+):
+    """End-to-end through upstream Scheduler.schedule() with a fake connector:
+    with cap=2, at most 2 external loads enter WAITING_FOR_REMOTE_KVS while
+    cold/HBM requests still prefill and capped requests never reach
+    allocate_slots; with cap=0 (control), all 5 start at once."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+    )
+
+    from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+
+    class _FakeOffloadConnector(KVConnectorBase_V1, ExternalPrefixProbe):
+        def __init__(self, ext_tokens_by_req: dict[str, int]) -> None:
+            self._ext = ext_tokens_by_req
+            self.alloc_reqs: list[str] = []
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            return None
+
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            return None
+
+        def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs) -> None:
+            return None
+
+        def wait_for_save(self) -> None:
+            return None
+
+        def peek_external_prefix_tokens(
+            self, request: Request, num_local_tokens: int
+        ) -> int:
+            return max(self._ext.get(request.request_id, 0) - num_local_tokens, 0)
+
+        def get_num_new_matched_tokens(
+            self, request: Request, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            n = self.peek_external_prefix_tokens(request, num_computed_tokens)
+            return (n, n > 0)
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            if num_external_tokens > 0:
+                self.alloc_reqs.append(request.request_id)
+
+        def get_loaded_kv_cache_group_ids(self, request):
+            return (0,)
+
+        def build_connector_meta(self, scheduler_output):
+            return None
+
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=128,
+        sync=True,
+        additional_config={"paw_max_inflight_loads": cap},
+    )
+    ext_map = {f"ext_{i}": 48 for i in range(5)}
+    conn = _FakeOffloadConnector(ext_map)
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+
+    for i in range(5):
+        s.add_request(_req(f"ext_{i}", 64, h, i + 1, T0 - (10 - i)))
+    s.add_request(_req("cold", 32, h, 99, T0))
+
+    out1 = s.schedule()
+    inflight_1 = [
+        r.request_id
+        for r in s.kv_holding_waiting
+        if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    ]
+    assert out1.num_scheduled_tokens == {"cold": 32}
+
+    if cap == 0:
+        assert len(inflight_1) == 5
+        assert len(conn.alloc_reqs) == 5
+        return
+
+    assert len(inflight_1) == 2
+    assert len(conn.alloc_reqs) == 2
+
+    # Step 2 while 2 loads remain in-flight: 0 new loads start.
+    s.finish_requests(["cold"], RequestStatus.FINISHED_ABORTED)
+    s.schedule()
+    inflight_2 = [
+        r.request_id
+        for r in s.kv_holding_waiting
+        if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    ]
+    assert inflight_2 == inflight_1
+    assert len(conn.alloc_reqs) == 2
+
+    # Complete one load -> it drains into running AND exactly 1 new load starts.
+    finished_id = inflight_1[0]
+    s.finished_recving_kv_req_ids.add(finished_id)
+    out3 = s.schedule()
+    assert finished_id in out3.num_scheduled_tokens
+    inflight_3 = [
+        r.request_id
+        for r in s.kv_holding_waiting
+        if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    ]
+    assert len(inflight_3) == 2
+    assert len(conn.alloc_reqs) == 3

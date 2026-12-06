@@ -27,6 +27,15 @@ memory management, eviction, and preemption policies remain untouched.
 Cached means resident in HBM or, when the KV connector implements
 `ExternalPrefixProbe` (host offload), loadable from the connector's tier: a
 host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
+With `paw_external_weight` in additional config (default 1.0, range `[0, 1]`),
+host-resident tokens are weighted relative to HBM-local tokens for ranking
+while true warmth is kept for budget accounting and telemetry.
+
+With `paw_max_inflight_loads` in additional config (default 0 = unlimited), at
+most that many async external loads admitted through this scheduler's gate may
+be in flight (`WAITING_FOR_REMOTE_KVS`) concurrently before further external
+load starts are deferred until a gated load completes, preventing offload load
+bursts from pinning HBM and starving write-back staging rows.
 
 Warmest-first alone starves long cold prompts: while warmer requests keep
 arriving they never reach the front, their session stalls, and its cached
@@ -49,6 +58,7 @@ Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
 """
 
+import math
 import time
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
@@ -70,7 +80,12 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.core import reuse_aware_eviction
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
-from vllm_torchtpu.runner.utils import PAW_MAX_WAIT_S_KEY, PAW_WINDOW_KEY
+from vllm_torchtpu.runner.utils import (
+    PAW_EXTERNAL_WEIGHT_KEY,
+    PAW_MAX_INFLIGHT_LOADS_KEY,
+    PAW_MAX_WAIT_S_KEY,
+    PAW_WINDOW_KEY,
+)
 
 logger = init_logger("vllm." + __name__)
 
@@ -88,6 +103,16 @@ DEFAULT_PAW_MAX_WAIT_S = 0.0
 # Lookahead window of waiting requests evaluated per step
 # (additional_config PAW_WINDOW_KEY).
 DEFAULT_PAW_WINDOW = 64
+
+# Ranking weight applied to host/external prefix tokens relative to HBM-local
+# tokens (additional_config PAW_EXTERNAL_WEIGHT_KEY; 1.0 treats HBM and host
+# hits equally, < 1.0 prioritizes HBM-resident prefixes over host DMA loads).
+DEFAULT_PAW_EXTERNAL_WEIGHT = 1.0
+
+# Maximum concurrent in-flight async external KV loads allowed before deferring
+# new external-load starts (additional_config PAW_MAX_INFLIGHT_LOADS_KEY;
+# 0 = unlimited).
+DEFAULT_PAW_MAX_INFLIGHT_LOADS = 0
 
 
 def is_waiting_request_blocked(scheduler: Any, request: Request) -> bool:
@@ -141,6 +166,11 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
+    _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
+    _paw_max_inflight_loads: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
+    _paw_inflight_loads: int = 0
+    _paw_gated_load_ids: set[str] | None = None
+    _paw_step_has_ext: dict[str, bool] | None = None
     _paw_probe: ExternalPrefixProbe | None = None
     _paw_step: int = 0
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
@@ -161,6 +191,11 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self._paw_scoring_broken = False
         self._paw_max_wait_s = _max_wait_from_config(getattr(self, "vllm_config", None))
         self.WINDOW = _window_from_config(self.vllm_config, default=type(self).WINDOW)
+        self._paw_external_weight = _external_weight_from_config(self.vllm_config)
+        self._paw_max_inflight_loads = _max_inflight_loads_from_config(self.vllm_config)
+        self._paw_inflight_loads = 0
+        self._paw_gated_load_ids = set()
+        self._paw_step_has_ext = {}
         # Before the connector sees the block pool: contiguous_alloc keeps a
         # reference to the free queue this replaces.
         kvm = getattr(self, "kv_cache_manager", None)
@@ -186,19 +221,21 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
-            "connector warmth=%s)",
+            "external_weight=%.2f, max_inflight_loads=%d, connector warmth=%s)",
             self.WINDOW,
             self._paw_max_wait_s,
+            self._paw_external_weight,
+            self._paw_max_inflight_loads,
             self._paw_probe is not None,
         )
 
-    def _prefix_warmth(self, request: Request) -> int:
-        """Prompt tokens of ``request`` resident in the KV cache."""
+    def _prefix_warmth_parts(self, request: Request) -> tuple[int, int]:
+        """Return ``(local_hbm_tokens, external_tokens)`` cached for ``request``."""
         kvm = self.kv_cache_manager
         if not kvm.enable_caching or request.skip_reading_prefix_cache:
-            return 0
+            return 0, 0
         if request.num_computed_tokens > 0:
-            return request.num_computed_tokens
+            return request.num_computed_tokens, 0
         try:
             result = kvm.coordinator.find_longest_cache_hit(
                 request.block_hashes, max(request.num_tokens - 1, 0)
@@ -212,8 +249,11 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 logger.exception(
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
-            return 0
-        return local + self._external_warmth(request, local)
+            return 0, 0
+        external = self._external_warmth(request, local)
+        if self._paw_max_inflight_loads > 0 and self._paw_step_has_ext is not None:
+            self._paw_step_has_ext[request.request_id] = external > 0
+        return local, external
 
     def _external_warmth(self, request: Request, local: int) -> int:
         """Prompt tokens past `local` the KV connector could load (0 if none)."""
@@ -251,17 +291,78 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     def _waiting_queues(self) -> tuple[RequestQueue, ...]:
         return active_waiting_queues(self)
 
+    def _count_inflight_loads(self) -> int:
+        """Count unfinished async loads admitted through this scheduler's gate.
+
+        Tracks only request IDs that passed this gate so unrelated remote KV
+        transfers (such as P/D consumer pulls) are never counted against the
+        host-offload cap. Any ID that did not enter ``WAITING_FOR_REMOTE_KVS``
+        or has since completed is pruned on the next step.
+        """
+        gated = self._paw_gated_load_ids
+        if not gated:
+            return 0
+        still_loading: set[str] = set()
+        for r in self.kv_holding_waiting:
+            if (
+                r.request_id in gated
+                and r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and r.request_id not in self.finished_recving_kv_req_ids
+            ):
+                still_loading.add(r.request_id)
+        gated.intersection_update(still_loading)
+        return len(still_loading)
+
+    def _refresh_inflight_loads(self) -> None:
+        if self._paw_step_has_ext is not None:
+            self._paw_step_has_ext.clear()
+        if self._paw_max_inflight_loads > 0:
+            self._paw_inflight_loads = self._count_inflight_loads()
+        else:
+            self._paw_inflight_loads = 0
+
+    def _would_start_external_load(self, request: Request) -> bool:
+        """Whether admitting ``request`` (WAITING or PREEMPTED with 0 computed
+        tokens) would query the connector for an external prefix load."""
+        if (
+            self._paw_probe is None
+            or request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            or request.num_computed_tokens > 0
+            or request.skip_reading_prefix_cache
+            or self._paw_scoring_broken
+            or not self.kv_cache_manager.enable_caching
+        ):
+            return False
+        step_cache = self._paw_step_has_ext
+        if step_cache is not None and request.request_id in step_cache:
+            return step_cache[request.request_id]
+        _, external = self._prefix_warmth_parts(request)
+        return external > 0
+
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         ready = super()._handle_blocked_waiting_request(request)
+        if not ready:
+            return False
         if (
-            ready
-            and self._sib_hold
+            self._sib_hold
             and self._sib_max_s > 0
             and self._sibling_held(request, start=True)
         ):
             # Skipped for this step only: it stays at its place in the queue.
             return False
-        return ready
+        if self._paw_max_inflight_loads > 0 and self._would_start_external_load(
+            request
+        ):
+            if self._paw_inflight_loads >= self._paw_max_inflight_loads:
+                return False
+            # Count conservatively for the remainder of this step; if upstream
+            # skips the request later (e.g. LoRA/alloc fail/sync load), the
+            # next step's `_count_inflight_loads` prunes it automatically.
+            self._paw_inflight_loads += 1
+            if self._paw_gated_load_ids is None:
+                self._paw_gated_load_ids = set()
+            self._paw_gated_load_ids.add(request.request_id)
+        return True
 
     def _sibling_held(self, request: Request, start: bool = False) -> bool:
         """Whether ``request`` waits this step for a running request to
@@ -390,8 +491,11 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self, request: Request
     ) -> tuple[tuple[int, float, float], int]:
         """Return (sort_key, warmth). Lower sort_key is admitted first."""
-        warmth = self._prefix_warmth(request)
-        cold_tokens = float(request.num_tokens - warmth)
+        local, external = self._prefix_warmth_parts(request)
+        warmth = local + external
+        cold_tokens = float(
+            request.num_tokens - local - self._paw_external_weight * external
+        )
         if request.num_preemptions > 0:
             tier = _TIER_PREEMPTED
         elif self._is_aged(request):
@@ -418,6 +522,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         falls through to ``waiting`` in the same step, so ``waiting`` must be
         promoted even when ``kv_holding_waiting`` is non-empty.
         """
+        self._refresh_inflight_loads()
         queues = self._waiting_queues()
         if not queues or self.policy != SchedulingPolicy.FCFS:
             return
@@ -542,16 +647,17 @@ def _max_wait_from_config(vllm_config: Any) -> float:
     return value
 
 
-def _window_from_config(vllm_config: Any, default: int = DEFAULT_PAW_WINDOW) -> int:
-    """`paw_window` from `--additional-config` (default 64, must be >= 1)."""
+def _int_from_config(
+    vllm_config: Any, key: str, *, default: int, min_value: int
+) -> int:
+    """Parse an integer ``additional_config[key]`` >= ``min_value``."""
     additional = vllm_config.additional_config if vllm_config is not None else None
-    if not isinstance(additional, dict) or PAW_WINDOW_KEY not in additional:
+    if not isinstance(additional, dict) or key not in additional:
         return default
-    raw = additional[PAW_WINDOW_KEY]
+    raw = additional[key]
     if isinstance(raw, bool):
         raise ValueError(
-            f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
-            f"integer, got {raw!r}"
+            f"additional_config[{key!r}] must be an integer >= {min_value}, got {raw!r}"
         )
     if isinstance(raw, int):
         value = raw
@@ -560,16 +666,57 @@ def _window_from_config(vllm_config: Any, default: int = DEFAULT_PAW_WINDOW) -> 
             value = int(raw)
         except ValueError:
             raise ValueError(
-                f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
-                f"integer, got {raw!r}"
+                f"additional_config[{key!r}] must be an integer >= {min_value}, "
+                f"got {raw!r}"
             ) from None
     else:
         raise ValueError(
-            f"additional_config[{PAW_WINDOW_KEY!r}] must be a positive "
-            f"integer, got {raw!r}"
+            f"additional_config[{key!r}] must be an integer >= {min_value}, got {raw!r}"
         )
-    if value < 1:
+    if value < min_value:
         raise ValueError(
-            f"additional_config[{PAW_WINDOW_KEY!r}] must be >= 1, got {value}"
+            f"additional_config[{key!r}] must be >= {min_value}, got {value}"
+        )
+    return value
+
+
+def _window_from_config(vllm_config: Any, default: int = DEFAULT_PAW_WINDOW) -> int:
+    """`paw_window` from `--additional-config` (default 64, must be >= 1)."""
+    return _int_from_config(vllm_config, PAW_WINDOW_KEY, default=default, min_value=1)
+
+
+def _max_inflight_loads_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
+) -> int:
+    """`paw_max_inflight_loads` from `--additional-config` (default 0 = off)."""
+    return _int_from_config(
+        vllm_config, PAW_MAX_INFLIGHT_LOADS_KEY, default=default, min_value=0
+    )
+
+
+def _external_weight_from_config(
+    vllm_config: Any, default: float = DEFAULT_PAW_EXTERNAL_WEIGHT
+) -> float:
+    """`paw_external_weight` from `--additional-config` in [0.0, 1.0]."""
+    additional = vllm_config.additional_config if vllm_config is not None else None
+    if not isinstance(additional, dict) or PAW_EXTERNAL_WEIGHT_KEY not in additional:
+        return default
+    raw = additional[PAW_EXTERNAL_WEIGHT_KEY]
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be a number in "
+            f"[0, 1], got {raw!r}"
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be a number in "
+            f"[0, 1], got {raw!r}"
+        ) from None
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValueError(
+            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be in [0, 1], "
+            f"got {value}"
         )
     return value
