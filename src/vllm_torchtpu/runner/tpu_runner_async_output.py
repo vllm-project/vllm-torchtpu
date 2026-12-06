@@ -24,6 +24,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
@@ -355,9 +357,8 @@ def extract_draft_token_ids(
 # against every request-side shape they can see: the real spec-decode warmup
 # pairs large token buckets with only one request count, and a mid-serving
 # compile allocates HBM scratch. Other devices run the eager functions.
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_subtract_num_rejected_tokens_tpu = _tpu_compile(subtract_num_rejected_tokens)
-_extract_draft_token_ids_tpu = _tpu_compile(extract_draft_token_ids)
+_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
+_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
 
 
 def compiled_subtract_num_rejected_tokens(
@@ -400,7 +401,7 @@ def _subtract_rejected_packed(
     )
 
 
-_subtract_rejected_packed_tpu = _tpu_compile(_subtract_rejected_packed)
+_subtract_rejected_packed_tpu = tpu_compile(_subtract_rejected_packed)
 
 
 def compiled_subtract_rejected_packed(
