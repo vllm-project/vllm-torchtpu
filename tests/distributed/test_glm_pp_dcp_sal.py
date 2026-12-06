@@ -666,4 +666,10 @@ def test_decode_refuses_a_producer_with_the_other_indexer_layout(
         assert reason is None
     else:
         assert "indexer K cache layouts differ" in reason
+        # The advice changes this engine to the producer's layout, which
+        # works whichever layouts the producer can ship.
+        assert (
+            "set VLLM_TPU_INDEXER_KV_CACHE_MODE on this engine to match the "
+            "producer: sal for 'seq_along_lane', has for 'head_along_sublane'"
+        ) in reason
         assert "VLLM_TPU_INDEXER_KV_CACHE_MODE" in reason

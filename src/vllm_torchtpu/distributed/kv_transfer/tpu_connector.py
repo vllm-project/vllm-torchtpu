@@ -1825,7 +1825,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # The pages copy as raw bytes, so both legs' indexer K caches must share
         # one layout. Per-layer pool tags keep the measured indexer page out of
         # the compared layout fingerprint, so name the cause here, early. (A DCP
-        # identity pair keeps the indexer in its fingerprint instead.)
+        # identity pair keeps the indexer in its fingerprint instead.) The
+        # advice changes this engine: matching the producer works whichever
+        # layouts the producer can ship.
         if _use_raiden_glm_admission() and not _raiden_glm_dcp_identity():
             src_layout = params.get(_GLM_INDEXER_LAYOUT_PARAM, _GLM_INDEXER_LAYOUT_HAS)
             layout = _glm_indexer_layout_name(self.vllm_config)
@@ -1833,8 +1835,10 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 return (
                     "Stage-3 GLM producer and decode indexer K cache layouts "
                     f"differ: {_GLM_INDEXER_LAYOUT_PARAM}={src_layout!r}, this "
-                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE to the "
-                    "same value (sal or has) on both legs"
+                    f"engine {layout!r}; set VLLM_TPU_INDEXER_KV_CACHE_MODE on "
+                    "this engine to match the producer: sal for "
+                    f"{_GLM_INDEXER_LAYOUT_SAL!r}, has for "
+                    f"{_GLM_INDEXER_LAYOUT_HAS!r}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
