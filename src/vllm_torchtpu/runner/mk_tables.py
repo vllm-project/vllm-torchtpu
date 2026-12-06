@@ -1382,7 +1382,7 @@ class CoreFlags:
             if not hit.size:
                 continue
             on = [first + int(i) for i in hit]
-            h = {
+            h: dict[str, Any] = {
                 "kind": core_kind(name),
                 "flag": name,
                 "layers": list(self.layers[name]),
@@ -1889,6 +1889,71 @@ def check_activation_bounds(
                 )
             if comb / ACT_BF16_MAX > worst[0]:
                 worst = (comb / ACT_BF16_MAX, layer, "combine", "sum")
+    return worst
+
+
+# The same bound on the attention's query side: a row finite after the input
+# norm keeps the query and index query projections finite. Each stage is an
+# L1 bound in times the largest |weight| after its scale (an e4m3 weight's is
+# ACT_F8_MAX x its largest scale, a bf16 weight's its largest value); a norm
+# resets the bound to its width x max|gain|. Every stage's output is bf16 on
+# the served paths, so each is held below ACT_BF16_MAX. A rotated rotary value
+# is at most ACT_ROPE times its pair's largest (|x cos - y sin| <= |x| + |y|).
+ACT_ROPE = 2.0
+
+
+def query_bound(
+    gain: dict[str, float], w: dict[str, float], H: int, q_lora: int, nope: int
+) -> dict[str, float]:
+    """Bounds one layer's query stages. `gain` holds the max |gain| of the
+    input norm ("input") and of the q latent's norm ("q_a"); `w` the largest
+    |weight| after its scale of the latent projection ("qkv_a", its q latent,
+    kv latent and rotary key columns), q_b ("q_b"), the absorbed W_UK ("uk"),
+    and on an indexer layer the index query's wq_b ("wq_b") and the fused
+    index key and head weights projection ("wk_weights"). `H` is the hidden
+    size, `q_lora` the q latent's width and `nope` a head's non-rotary query
+    width. "query" bounds the absorbed query's columns (a nope dot through
+    W_UK or a rotated rotary value: the sum of their bounds), "index_q" the
+    rotated index query, "index_kw" the index key before its norm and the
+    index head weights."""
+    x_h = ACT_SLACK * H * gain["input"]
+    x_q = ACT_SLACK * q_lora * gain["q_a"]
+    q_b = x_q * w["q_b"]
+    out = {
+        "qkv_a": x_h * w["qkv_a"],
+        "q_b": q_b,
+        "query": ACT_SLACK * q_b * (nope * w["uk"] + ACT_ROPE),
+    }
+    if "wq_b" in w:
+        out["index_q"] = ACT_SLACK * ACT_ROPE * x_q * w["wq_b"]
+        out["index_kw"] = x_h * w["wk_weights"]
+    return out
+
+
+def check_query_bounds(
+    layers: dict[int, tuple[dict[str, float], dict[str, float]]],
+    H: int,
+    q_lora: int,
+    nope: int,
+    *,
+    margin: float = 1.0,
+) -> tuple[float, int | None, str | None]:
+    """Asserts every layer's query stages stay finite (query_bound): raises
+    ValueError naming the first layer and stage whose bound reaches
+    ACT_BF16_MAX over `margin`, a NaN or inf input included. `layers` maps a
+    layer to its (gain, w). Returns the worst ratio of bound to limit, with
+    its layer and stage."""
+    worst: tuple[float, int | None, str | None] = (0.0, None, None)
+    for layer, (gain, w) in layers.items():
+        for q, v in query_bound(gain, w, H, q_lora, nope).items():
+            if not v < ACT_BF16_MAX / margin:
+                raise ValueError(
+                    f"layer {layer} attention: {q} bound {v:.4g} reaches "
+                    f"{ACT_BF16_MAX:.4g} / {margin:g}; norm max |w| {gain!r}, "
+                    f"weight max {w!r}"
+                )
+            if v / ACT_BF16_MAX > worst[0]:
+                worst = (v / ACT_BF16_MAX, layer, q)
     return worst
 
 
