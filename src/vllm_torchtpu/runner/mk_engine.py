@@ -742,6 +742,15 @@ class MkEngine:
                 op.clear_own_flags()
         bb = self.backbone
         cfg = bb.config
+        if not envs.TPU_MK_QUAR_BOUND:
+            if self.rank == 0:
+                logger.warning(
+                    "Decode megakernel adapter: row quarantine on buckets %s; "
+                    "the checkpoint's activation bound is NOT asserted "
+                    "(TPU_MK_QUAR_BOUND=0, for an engine without a checkpoint)",
+                    sorted(self.quar_buckets),
+                )
+            return None
         try:
             inputs = activation_inputs(
                 dict(runner.model.named_parameters(remove_duplicate=False)),

@@ -506,6 +506,31 @@ def test_quar_bind_clears_the_rows_and_asserts_the_activation_bound(monkeypatch)
         eng.warmup(runner)
 
 
+def test_quar_bind_skips_the_bound_on_an_engine_without_a_checkpoint(monkeypatch):
+    """With TPU_MK_QUAR_BOUND=0 the bind still notes the quarantine buckets and
+    zeroes their rows, and reads no weight or config field for the bound, as
+    a rehearsal's engine holds neither."""
+    op = quar_op()
+    op.args[0][0, 0] = 7
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.ops, eng.rank = {64: op}, 0
+    eng.backbone = types.SimpleNamespace(
+        config=types.SimpleNamespace(hidden_size=6144, index_topk=2048),
+        start_layer=0,
+        end_layer=5,
+    )
+    runner = types.SimpleNamespace(
+        model=types.SimpleNamespace(
+            named_parameters=lambda remove_duplicate=False: iter(())
+        ),
+        vllm_config=types.SimpleNamespace(kv_transfer_config=None),
+    )
+    monkeypatch.setenv("TPU_MK_QUAR_BOUND", "0")
+    assert eng._quar_bind(runner) is None
+    assert eng.bound_why is None
+    assert eng.quar_buckets == frozenset({64}) and int(op.args[0].abs().sum()) == 0
+
+
 # ---------------------------------------------------------------- activation bound
 
 GLM = types.SimpleNamespace(

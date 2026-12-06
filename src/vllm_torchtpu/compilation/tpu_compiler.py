@@ -494,6 +494,7 @@ _MK_COMPILE_ENV_IGNORED = {
     # The served plant (runner/mk_plant.py): host-side writes into the pools
     # and the embedding table around one step's forward.
     "TPU_MK_PLANT",
+    "TPU_MK_QUAR_BOUND",
     # The megakernel step program's share order: the program's own graph,
     # whose compile-cache folder carries it in its name (MkEngine._build).
     "TPU_MK_CUT_SHARE_ORDER",
