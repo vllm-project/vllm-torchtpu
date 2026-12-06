@@ -207,6 +207,13 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # q38 L6-STEADY (runner/l6_steady.py), set by `_prepare_inputs` only with
+    # the steady lever on, for a step's single target chunk: this chunk's host
+    # sequence lengths (num_computed + num_scheduled, numpy int64) and the
+    # largest async rejected-draft subtraction, which bound the device
+    # seq_lens to [hi - K, hi]. None everywhere else (draft and dummy walks).
+    steady_seq_lens_hi: Any = None
+    steady_max_rejected: int = 0
 
 
 def _gather_prefill_ckpt_ids(
@@ -782,6 +789,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
 
 # VLLM_TPU_BLOCK_TABLE_STAGE_INC: with the flag on, the BlockTable patch below
 # records, per BlockTable, the rows each mutation touched (`_q38_dirty`;
+# Bumped by every BlockTable mutation that can change a row's contents, so
+# L6-STEADY can tell an unchanged table set in O(1) without walking every table.
+_BLOCK_TABLE_VERSION = [0]
+
 # `_q38_dirty_all` after clear()), so the staged pack can copy just those rows.
 # Read at import; tests set the module globals.
 _STAGE_INC = envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC
@@ -823,36 +834,43 @@ def _patch_block_table_cls_dirty(block_table_cls: Any) -> None:
 
     @functools.wraps(orig_append)
     def append_row(self, block_ids, row_idx):
-        if block_ids and _STAGE_INC:
-            _mark_row(self, row_idx)
+        if block_ids:
+            _BLOCK_TABLE_VERSION[0] += 1
+            if _STAGE_INC:
+                _mark_row(self, row_idx)
         return orig_append(self, block_ids, row_idx)
 
     @functools.wraps(orig_add)
     def add_row(self, block_ids, row_idx):
+        _BLOCK_TABLE_VERSION[0] += 1
         if _STAGE_INC:
             _mark_row(self, row_idx)
         return orig_add(self, block_ids, row_idx)
 
     @functools.wraps(orig_clear_row)
     def clear_row(self, row_idx):
+        _BLOCK_TABLE_VERSION[0] += 1
         if _STAGE_INC:
             _mark_row(self, row_idx)
         return orig_clear_row(self, row_idx)
 
     @functools.wraps(orig_move)
     def move_row(self, src, tgt):
+        _BLOCK_TABLE_VERSION[0] += 1
         if _STAGE_INC:
             _mark_two_rows(self, src, tgt)
         return orig_move(self, src, tgt)
 
     @functools.wraps(orig_swap)
     def swap_row(self, src, tgt):
+        _BLOCK_TABLE_VERSION[0] += 1
         if _STAGE_INC:
             _mark_two_rows(self, src, tgt)
         return orig_swap(self, src, tgt)
 
     @functools.wraps(orig_clear)
     def clear(self):
+        _BLOCK_TABLE_VERSION[0] += 1
         if _STAGE_INC:
             self._q38_dirty_all = True
         return orig_clear(self)
@@ -883,8 +901,7 @@ def _install_block_table_dirty_tracking() -> None:
         pass
 
 
-if _STAGE_INC:
-    _install_block_table_dirty_tracking()
+_install_block_table_dirty_tracking()
 
 
 def _bt_numpy(bt: Any) -> Any:

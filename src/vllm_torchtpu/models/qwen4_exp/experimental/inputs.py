@@ -26,6 +26,7 @@ from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu import envs as top_envs
+from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -621,11 +622,27 @@ class Qwen4ExpAdapter(ModelAdapter):
 
     def _block_tables(self, snapshot, rows):
         attention = f"{self.attention_prefix}.self_attn"
-        return [
-            # Metadata uses the genuine native group table, never state slots.
-            snapshot.attention_metadata[name].block_tables.reshape(rows, -1)
+        # Metadata uses the genuine native group table, never state slots.
+        sources = [
+            snapshot.attention_metadata[name].block_tables
             for name in (self._main_owner(attention), self._compressed_owner(attention))
         ]
+        if not (_l6_ab.ACTIVE and _l6_ab.on("steady")):
+            return [table.reshape(rows, -1) for table in sources]
+        # q38 L6-STEADY: the same source tensors (a steady step reuses the last
+        # full walk's tables) give the same views; skip the two reshapes.
+        prev = self.__dict__.get("_l6_steady_tables")
+        if (
+            prev is not None
+            and prev[0] == rows
+            and prev[1] is sources[0]
+            and prev[2] is sources[1]
+        ):
+            _l6_ab.note("steady", "tbl_reuse")
+            return list(prev[3])
+        views = [table.reshape(rows, -1) for table in sources]
+        self._l6_steady_tables = (rows, sources[0], sources[1], tuple(views))
+        return views
 
     def _host_upload(self, array):
         """Upload a small host array, owned by the runner until a staging
