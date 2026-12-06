@@ -823,6 +823,7 @@ def _build_streamidx_ops(monkeypatch, configs, kernels=None):
             topk_tokens=topk,
             k_cache=SimpleNamespace(prefix=prefix),
             _shared_meta=mla_attention_op._streamidx_shared_meta_for(prefix),
+            kv_cache_mode=mla_attention_op._explicit_indexer_kv_cache_mode(),
         )
         VllmTPUSparseAttnIndexer._build_streamidx_op(indexer)
     return names
@@ -856,7 +857,34 @@ def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
         "shared_meta",
         "topk",
         "verify_share_cfg",
+        "scheduling_group_slot",
     }
+
+
+def test_streamidx_op_is_per_layer_when_its_buckets_are_pipelined(monkeypatch):
+    """A pipelined bucket needs the layer's own scheduling group ids, so with
+    TPU_STREAMIDX_CHUNK_TOKENS set every layer builds its own op, and each op
+    passes its layer's slot to the kernel for a pipelined bucket only."""
+    kernels = []
+    names = _build_streamidx_ops(
+        monkeypatch,
+        [
+            (f"model.layers.{i}.self_attn.indexer.k_cache", 2048, 128, None, None)
+            for i in range(3)
+        ],
+        kernels,
+    )
+
+    assert len(set(names)) == 3
+    slots = [
+        dict(zip(k.__code__.co_freevars, k.__closure__, strict=True))[
+            "scheduling_group_slot"
+        ].cell_contents
+        for k in kernels
+    ]
+    assert slots == [0, 1, 2]
+    assert mla_attention_op.chunked_scheduling_group_slot(1, 256, 128) == 1
+    assert mla_attention_op.chunked_scheduling_group_slot(1, 128, 128) is None
 
 
 @pytest.mark.parametrize(

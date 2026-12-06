@@ -68,6 +68,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     verify_share,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
+    chunked_scheduling_group_slot,
+    layer_scheduling_group_slot,
     register_indexer_layer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -1068,6 +1070,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         verify_share_cfg = getattr(self, "_verify_share", None)
+        # Each layer calls the same jitted kernel with the same shapes, so
+        # without its own slot every layer after the first would reuse the
+        # first one's cached trace -- and its chunked-pipeline scheduling group
+        # ids. The slot is keyed below, so layers share this op only when no
+        # bucket is pipelined.
+        scheduling_group_slot = (
+            layer_scheduling_group_slot(self.k_cache.prefix)
+            if chunk_tokens is not None
+            else None
+        )
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -1180,6 +1192,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
+                scheduling_group_slot=chunked_scheduling_group_slot(
+                    scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
@@ -1226,6 +1241,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta,
                 kv_cache_mode,
                 verify_share_cfg,
+                scheduling_group_slot,
             ),
             build_op,
         )
@@ -1279,6 +1295,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         verify_share_cfg = getattr(self, "_verify_share", None)
+        # The layer's slot, as in `_build_streamidx_op`: a layer runs one of its
+        # top-k ops in a forward.
+        scheduling_group_slot = layer_scheduling_group_slot(self.k_cache.prefix)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1408,6 +1427,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
                 chunk_tokens=chunk_tokens,
+                scheduling_group_slot=chunked_scheduling_group_slot(
+                    scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
                 global_scheduling_group_id=global_group,
@@ -1710,6 +1732,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         verify_share_cfg = getattr(self, "_verify_share", None)
+        # The layer's slot, as in `_build_streamidx_op`: a layer runs one of its
+        # top-k ops in a forward.
+        scheduling_group_slot = layer_scheduling_group_slot(self.k_cache.prefix)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1831,6 +1856,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 skip_empty_decode=skip_empty_decode,
                 skip_empty_decode_chunked=skip_empty_decode_chunked,
                 chunk_tokens=chunk_tokens,
+                scheduling_group_slot=chunked_scheduling_group_slot(
+                    scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
                 global_scheduling_group_id=global_group,
