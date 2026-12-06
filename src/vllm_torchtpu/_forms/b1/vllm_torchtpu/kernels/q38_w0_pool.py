@@ -740,7 +740,8 @@ def plane_stats_np(
 
 def sharded(local_fn, mesh, axis: str, n_in: int, n_out: int, **static):
     """``local_fn`` on every member of ``mesh``, every operand and output
-    sharded on dim 0 (each member reads and writes its own)."""
+    sharded on dim 0 (each member reads and writes its own), as a function of
+    ``n_in`` annotated arrays (``typed``)."""
     from jax.sharding import PartitionSpec
 
     spec = PartitionSpec(axis)
@@ -752,4 +753,21 @@ def sharded(local_fn, mesh, axis: str, n_in: int, n_out: int, **static):
             body, mesh=mesh, in_specs=(spec,) * n_in, out_specs=outs, check_vma=False
         )(*args)
 
-    return fn
+    return typed(getattr(local_fn, "__name__", "w0_pool_op"), fn, n_in, n_out)
+
+
+def typed(name: str, fn, n_in: int, n_out: int):
+    """``fn`` behind ``n_in`` positional parameters annotated ``jax.Array``,
+    returning one array or a tuple of ``n_out``: torch_tpu's ``jax_op``
+    builds the op's schema from the function's annotations and refuses
+    ``*args``."""
+    params = [f"x{i}" for i in range(n_in)]
+    ret = "jax.Array" if n_out == 1 else f"tuple[{', '.join(['jax.Array'] * n_out)}]"
+    src = (
+        f"def {name}({', '.join(p + ': jax.Array' for p in params)}) -> {ret}:\n"
+        f"    return _fn({', '.join(params)})\n"
+    )
+    ns = {"jax": jax, "_fn": fn}
+    # dont_inherit: this module's postponed annotations would make them strings.
+    exec(compile(src, f"<{name}>", "exec", dont_inherit=True), ns)  # noqa: S102
+    return ns[name]

@@ -389,3 +389,32 @@ def test_compare_rows_bounds_a_wrong_owner_and_a_shifted_ring_not_rounding():
     w0[0, 0, 0] = (w0[0, 0, 0] & ~0xFFFF) | 0x7FC0
     _, fails = check(w0, 0, key_spec, ("bf16",) * 8)
     assert fails == ["0.bf16: 1 non-finite elements"]
+
+
+@pytest.mark.parametrize("n_out", [1, 2])
+def test_sharded_ops_carry_the_signature_jax_op_reads(n_out):
+    """torch_tpu's jax_op builds the op's schema from the function's
+    annotations and refuses ``*args`` ("Missing argument type annotation",
+    resource gate B j-4404ec44): the pool programs take ``n_in`` annotated
+    arrays and return one array or a tuple of ``n_out``."""
+    import inspect
+
+    import jax
+    from jax.sharding import Mesh
+
+    def local(a, b, c, *, k):
+        return (a + b + c) * k if n_out == 1 else (a + k, b + c)
+
+    mesh = Mesh(np.array(jax.devices()[:1]), ("ep",))
+    fn = kp.sharded(local, mesh, "ep", 3, n_out, k=2)
+    sig = inspect.signature(fn)
+    assert [p.annotation for p in sig.parameters.values()] == [jax.Array] * 3
+    want = jax.Array if n_out == 1 else tuple[(jax.Array,) * n_out]
+    assert sig.return_annotation == want
+    pallas = pytest.importorskip("torch_tpu._internal.pallas.pallas")
+    pallas._verify_signature(sig)
+    x = jnp.arange(4, dtype=jnp.float32)
+    got = fn(x, x, x)
+    ref = local(x, x, x, k=2)
+    for g, r in zip(got if n_out > 1 else [got], ref if n_out > 1 else [ref]):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(r))
