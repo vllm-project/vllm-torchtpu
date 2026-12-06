@@ -116,7 +116,7 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
-    # Qwen3.5 serving defaults and settings; see models/qwen3_5/hooks.py.
+    # vLLM's Qwen3.5 checks and the Qwen3.5 settings; see models/qwen3_5/hooks.py.
     for arch in QWEN3_5_ARCHS:
         MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
 
