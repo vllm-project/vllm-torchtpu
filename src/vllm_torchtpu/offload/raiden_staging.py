@@ -328,6 +328,7 @@ class StagingLayout:
 _DMA_LANES = 512
 _DMA_UNIT_BYTES = 4 * _DMA_LANES
 _DMA_QUARTER = 128
+_DMA_HALF = 256
 
 
 @dataclass(frozen=True)
@@ -353,7 +354,7 @@ def _dma_page_form(geom: PoolGeometry, num_blocks: int) -> tuple[str, int, int] 
     rest = tuple(geom.shape[1:])
     if geom.itemsize == 1 and len(rest) >= 3 and rest[-2] == 4:
         width = rest[-1]
-        if width in (_DMA_LANES, _DMA_QUARTER):
+        if width in (_DMA_LANES, _DMA_HALF, _DMA_QUARTER):
             return "b1", math.prod(rest[:-2]), width
     if geom.itemsize == 4 and len(rest) == 2 and rest[1] == _DMA_QUARTER:
         return "w4", rest[0], _DMA_QUARTER
@@ -364,41 +365,42 @@ def plan_dma_copies(
     pools: Sequence[PoolGeometry], num_blocks: int, row_bytes: int
 ) -> tuple[DmaCopy, ...] | None:
     """Places every array's page in a row: full-lane pages first, then the
-    quarter-lane pages four to a region (same view and height), then the
-    leftovers of each kind (fewer than four) as one-unit rows, four to a
-    unit."""
+    narrower pages (half-lane: two to a region, quarter-lane: four to a
+    region; same view, height and width), then the leftovers of each width
+    (fewer than a full region) as one-unit rows, 512 // width to a unit."""
     forms = [_dma_page_form(g, num_blocks) for g in pools]
     if any(f is None for f in forms):
         return None
     copies: list[DmaCopy] = []
     unit = 0
-    quarters: dict[tuple[str, int], list[int]] = {}
+    parts: dict[tuple[str, int, int], list[int]] = {}
     for i, (view, units, width) in enumerate(forms):
         if width == _DMA_LANES:
             copies.append(DmaCopy(i, view, 0, units, unit, 0, width))
             unit += units
         else:
-            quarters.setdefault((view, units), []).append(i)
-    # Leftovers (fewer than four of a kind): one-unit rows, four to a unit.
-    chunks = [
-        (i, view, r)
-        for (view, units), members in quarters.items()
-        for i in members[len(members) - len(members) % 4 :]
-        for r in range(units)
-    ]
-    for (view, units), members in quarters.items():
-        full = len(members) - len(members) % 4
-        for g in range(0, full, 4):
-            for lane, i in enumerate(members[g : g + 4]):
-                copies.append(
-                    DmaCopy(i, view, 0, units, unit, lane * _DMA_QUARTER, _DMA_QUARTER)
-                )
+            parts.setdefault((view, units, width), []).append(i)
+    # Leftovers (fewer than a full region of a kind): one-unit rows, grouped
+    # by width, 512 // width to a unit.
+    chunks: dict[int, list[tuple[int, str, int]]] = {}
+    for (view, units, width), members in parts.items():
+        per = _DMA_LANES // width
+        for i in members[len(members) - len(members) % per :]:
+            for r in range(units):
+                chunks.setdefault(width, []).append((i, view, r))
+    for (view, units, width), members in parts.items():
+        per = _DMA_LANES // width
+        full = len(members) - len(members) % per
+        for g in range(0, full, per):
+            for lane, i in enumerate(members[g : g + per]):
+                copies.append(DmaCopy(i, view, 0, units, unit, lane * width, width))
             unit += units
-    for g in range(0, len(chunks), 4):
-        for lane, (i, view, r) in enumerate(chunks[g : g + 4]):
-            lane *= _DMA_QUARTER
-            copies.append(DmaCopy(i, view, r, 1, unit, lane, _DMA_QUARTER))
-        unit += 1
+    for width, items in chunks.items():
+        per = _DMA_LANES // width
+        for g in range(0, len(items), per):
+            for lane, (i, view, r) in enumerate(items[g : g + per]):
+                copies.append(DmaCopy(i, view, r, 1, unit, lane * width, width))
+            unit += 1
     if unit * _DMA_UNIT_BYTES > row_bytes or row_bytes % _DMA_UNIT_BYTES:
         return None
     return tuple(copies)
