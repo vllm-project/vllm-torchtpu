@@ -114,6 +114,8 @@ def test_mk_packer_follows_flag_not_shape(monkeypatch):
 def test_pretranspose_off_by_default(monkeypatch):
     monkeypatch.delenv("VLLM_TPU_HC_UP_PRETRANSPOSE", raising=False)
     monkeypatch.delenv("TPU_QWEN4_HC_DECODE_FUSED", raising=False)
+    monkeypatch.delenv("TPU_QWEN4_HC_DECODE_WIDE", raising=False)
+    monkeypatch.delenv("TPU_QWEN4_HC_DECODE_COMPARE", raising=False)
     hc = _module(True, seed=7)
     before = hc.input_mix_weight_up.weight
     hc.transpose_up_weight()
@@ -121,6 +123,31 @@ def test_pretranspose_off_by_default(monkeypatch):
     assert hc.input_mix_weight_up.weight is before
     # Unset follows TPU_QWEN4_HC_DECODE_FUSED.
     monkeypatch.setenv("TPU_QWEN4_HC_DECODE_FUSED", "1")
+    hc.transpose_up_weight()
+    assert hc._up_transposed
+
+
+@pytest.mark.usefixtures("cpu_vllm_config")
+@pytest.mark.parametrize(
+    ("env_name", "env_val"),
+    [("TPU_QWEN4_HC_DECODE_WIDE", "1"), ("TPU_QWEN4_HC_DECODE_COMPARE", "1")],
+)
+def test_pretranspose_default_off_under_wide_or_compare(env_name, env_val, monkeypatch):
+    """Wide/compare decode kernels take untransposed up weights; default off."""
+    monkeypatch.delenv("VLLM_TPU_HC_UP_PRETRANSPOSE", raising=False)
+    monkeypatch.setenv("TPU_QWEN4_HC_DECODE_FUSED", "1")
+    monkeypatch.delenv("TPU_QWEN4_HC_DECODE_WIDE", raising=False)
+    monkeypatch.delenv("TPU_QWEN4_HC_DECODE_COMPARE", raising=False)
+    monkeypatch.setenv(env_name, env_val)
+
+    hc = _module(True, seed=9)
+    before = hc.input_mix_weight_up.weight
+    hc.transpose_up_weight()
+    assert not hc._up_transposed
+    assert hc.input_mix_weight_up.weight is before
+
+    # Explicit VLLM_TPU_HC_UP_PRETRANSPOSE=1 still overrides the default.
+    monkeypatch.setenv("VLLM_TPU_HC_UP_PRETRANSPOSE", "1")
     hc.transpose_up_weight()
     assert hc._up_transposed
 
