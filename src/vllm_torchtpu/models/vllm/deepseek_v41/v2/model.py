@@ -1735,9 +1735,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         )
         self._prefix_replay = prefix_replay_enabled(vllm_config)
         if self._ced_enabled:
-            # The decoder half's MoE layers split their routing exchange around
-            # the shared expert; in the encoder half the split measured slower.
-            for i in range(max(self._ced_boundary, self.start_layer), self.end_layer):
+            # Under CED every MoE layer splits its routing exchange around the
+            # shared expert's gate_up (the only execution measured with it).
+            for i in range(self.start_layer, self.end_layer):
                 experts = getattr(getattr(self.layers[i], "ffn", None), "experts", None)
                 if experts is not None:
                     mark_split_exchange_moe(experts)
