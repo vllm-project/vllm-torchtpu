@@ -26,6 +26,9 @@ flag off and on, in the processed runtime layouts (bf16 unflipped / flipped,
 FP8 with a blockwise scale), at decode (16) and mixed (4096) token counts, and
 check: q_fp8 is exactly P of the old one per head, weights are unchanged, k
 matches P of the old one to LayerNorm reassociation, and the scores match.
+Flag on runs the engine's rope class (`TpuRotaryEmbedding`); the flag-off
+side runs the published GLM lane's rope (`forward_static` in bf16), since the
+class's own FP32 rotation is a different numerics.
 Two positive controls (q-only; wk without k_norm) must fail. On a TPU the
 flag-on scores must select the same top-k keys.
 """
@@ -42,7 +45,7 @@ import vllm.model_executor.custom_op as custom_op_mod
 import vllm.model_executor.layers.linear as linear_mod
 import vllm.model_executor.models.deepseek_v2 as deepseek_v2
 import vllm.model_executor.parameter as parameter_mod
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationConfig, CompilationMode
 from vllm.model_executor.layers.mla import MLAModules
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -137,7 +140,10 @@ def _indexer(layout="unflipped", seed=0):
         index_head_dim=HEAD_DIM,
         qk_rope_head_dim=ROPE,
     )
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=MAX_POS))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=MAX_POS),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=1),
+    )
     with (
         patch.object(deepseek_v2, "DeepseekV32IndexerCache", _StubIndexerCache),
         patch.object(deepseek_v2, "SparseAttnIndexer", MagicMock()),
@@ -145,6 +151,9 @@ def _indexer(layout="unflipped", seed=0):
         patch.object(linear_mod, "get_tensor_model_parallel_world_size", lambda: 1),
         patch.object(parameter_mod, "get_tensor_model_parallel_rank", lambda: 0),
         patch.object(parameter_mod, "get_tensor_model_parallel_world_size", lambda: 1),
+        # Its k_norm LayerNorm, a CustomOp, picks its forward from the current
+        # config's compilation settings.
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))),
         _default_dtype(torch.bfloat16),
     ):
         ind = Indexer(
@@ -183,6 +192,39 @@ def _rope(is_neox_style=False):
         )
 
 
+class _PublishedRope(torch.nn.Module):
+    """The published GLM lane's rope over `rope`'s cache: vLLM's
+    `RotaryEmbedding.forward_static` in the activation dtype, GPT-J order."""
+
+    def __init__(self, rope):
+        super().__init__()
+        self.rope = rope
+
+    def forward(self, positions, query, key):
+        return RotaryEmbedding.forward_static(
+            positions,
+            query,
+            key,
+            ROPE,
+            ROPE,
+            self.rope._match_cos_sin_cache_dtype(query),
+            False,
+        )
+
+
+def _engine_rope(monkeypatch):
+    """`_rope` as the engine builds it with the plugin loaded: the out-of-tree
+    `TpuRotaryEmbedding`, whose own forward rotates in FP32."""
+    from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
+
+    monkeypatch.setitem(
+        custom_op_mod.op_registry_oot, "RotaryEmbedding", tpu_rope.TpuRotaryEmbedding
+    )
+    rope = _rope()
+    assert type(rope) is tpu_rope.TpuRotaryEmbedding
+    return rope
+
+
 def _inputs(num_tokens, seed=1):
     gen = torch.Generator().manual_seed(seed)
     hidden = torch.randn(num_tokens, HIDDEN, generator=gen).bfloat16()
@@ -219,13 +261,13 @@ MIXED_TOKENS = 4096
 @pytest.mark.parametrize(
     "num_tokens", [DECODE_TOKENS, MIXED_TOKENS], ids=["decode16", "mixed4096"]
 )
-def test_flag_on_matches_flag_off(layout, num_tokens):
-    rope = _rope()
+def test_flag_on_matches_the_published_lane(monkeypatch, layout, num_tokens):
+    rope = _engine_rope(monkeypatch)
     off, on = _indexer(layout), _indexer(layout)
     on.permute_rope_to_half_split()
     assert on._rope_neox_permuted
     hidden, qr, positions = _inputs(num_tokens)
-    q0, k0, w0 = _triple(off, rope, hidden, qr, positions)
+    q0, k0, w0 = _triple(off, _PublishedRope(rope), hidden, qr, positions)
     q1, k1, w1 = _triple(on, rope, hidden, qr, positions)
     hp = _head_perm()
     # weights_proj columns untouched; q per-head fp8 rows exactly P of the old

@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Where the runner submits Stage-3 loads under
 TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: held in maybe_setup_kv_connector,
 submitted at the start of get_finished_kv_transfers, on every path a step
@@ -10,10 +22,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from runner_output_test_utils import _host_copy_state
 
 from tests.runner.test_tpu_runner_kv_connector_lifecycle import (
     _fake_runner,
-    _host_copy,
     _recording_connector,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -64,13 +76,18 @@ def _bind(runner, *names):
 
 
 def _setup_runner(events):
-    runner = SimpleNamespace(_held_kv_loads=None, _stage_timing=MagicMock())
+    runner = SimpleNamespace(
+        _held_kv_loads=None,
+        _stage_timing=MagicMock(),
+        _pp_pending_kv_save_nan_check=None,
+    )
     runner._stage_timing.take_samples.return_value = ([], [])
     _bind(
         runner,
         "maybe_setup_kv_connector",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
+        "_build_kv_connector_output",
         "_submit_held_kv_loads",
         "kv_connector_no_forward",
         "_sample_tokens_pp_intermediate_stage",
@@ -107,7 +124,9 @@ def test_on_holds_at_setup_and_submits_before_the_poll():
 
 def test_off_is_todays_calls_one_for_one():
     connector = MagicMock()
-    connector.get_finished.return_value = (set(), set())
+    connector.get_transfer_results.return_value = SimpleNamespace(
+        finished_sending=set(), finished_recving=set(), failed_recving=set()
+    )
     connector.get_block_ids_with_load_errors.return_value = set()
     connector.build_connector_worker_meta.return_value = None
     connector.get_kv_connector_stats.return_value = None
@@ -120,7 +139,7 @@ def test_off_is_todays_calls_one_for_one():
         "handle_preemptions",
         "bind_connector_metadata",
         "start_load_kv",
-        "get_finished",
+        "get_transfer_results",
         "get_block_ids_with_load_errors",
         "build_connector_worker_meta",
         "get_kv_connector_stats",
@@ -176,7 +195,9 @@ def test_sample_tokens_submits_after_the_drafter_before_the_poll(
     with (
         _switch(True),
         _group(connector),
-        patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
     ):
         runner.maybe_setup_kv_connector(so)
         events.append("forward")

@@ -20,9 +20,12 @@ output -- unchanged. Checked at two levels:
 
 * the wrapper (torch, any device): real projections in their processed
   runtime layouts (bf16 flipped / unflipped, FP8 with a blockwise scale), the
-  real vLLM `RotaryEmbedding`, q-replicate on and off, decode and prefill
-  shapes, the MTP-drafter configuration; plus a positive control that permutes
-  q but not k and must fail.
+  rope class the engine builds with the plugin loaded (`TpuRotaryEmbedding`),
+  q-replicate on and off, decode and prefill shapes, the MTP-drafter
+  configuration; plus a positive control that permutes q but not k and must
+  fail. Flag on, the rope is the published GLM lane's (`forward_static` in
+  bf16) bit for bit; flag off, it is the plugin class's FP32 rotation, within
+  two bf16 steps at each element's operand magnitude.
 * the sparse-MLA kernels (JAX, TPU only): the wrapper's q_pe / k_pe written
   into the paged caches -- TensorCore and SparseCore layouts, the latter being
   the rope-pipe SC gather -- and attended, unsharded and DCP position-sharded.
@@ -240,6 +243,50 @@ DECODE_TOKENS = 16
 PREFILL_TOKENS = 96
 
 
+class _PublishedRope(torch.nn.Module):
+    """The published GLM lane's rope over `rope`'s cache: vLLM's
+    `RotaryEmbedding.forward_static` in the activation dtype, GPT-J order."""
+
+    def __init__(self, rope):
+        super().__init__()
+        self.rope = rope
+
+    def forward(self, positions, query, key):
+        return RotaryEmbedding.forward_static(
+            positions,
+            query,
+            key,
+            ROPE,
+            ROPE,
+            self.rope._match_cos_sin_cache_dtype(query),
+            False,
+        )
+
+
+def _engine_rope(monkeypatch):
+    """`_rope` as the engine builds it with the plugin loaded: the out-of-tree
+    `TpuRotaryEmbedding`, whose own forward rotates in FP32."""
+    from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
+
+    monkeypatch.setitem(
+        custom_op_mod.op_registry_oot, "RotaryEmbedding", tpu_rope.TpuRotaryEmbedding
+    )
+    rope = _rope()
+    assert type(rope) is tpu_rope.TpuRotaryEmbedding
+    return rope
+
+
+def _bits(t):
+    return t.contiguous().view(torch.int16)
+
+
+def _bf16_step(magnitude):
+    """One bf16 step (ulp) at each element's magnitude."""
+    _, exponent = torch.frexp(magnitude)
+    eps = torch.full_like(magnitude, torch.finfo(torch.bfloat16).eps)
+    return torch.ldexp(eps, exponent - 1)
+
+
 @pytest.mark.parametrize("layout", ["flipped", "unflipped", "fp8"])
 @pytest.mark.parametrize(
     "num_tokens", [DECODE_TOKENS, PREFILL_TOKENS], ids=["decode16", "prefill96"]
@@ -247,39 +294,124 @@ PREFILL_TOKENS = 96
 @pytest.mark.parametrize(
     "heads,group_size,rank", [(16, 1, 0), (4, 4, 2)], ids=["qrep_off", "qrep_on"]
 )
-def test_flag_on_matches_flag_off(layout, num_tokens, heads, group_size, rank):
-    off = _wrapper(
-        heads=heads, group_size=group_size, rank_in_group=rank, layout=layout
-    )
-    on = _wrapper(heads=heads, group_size=group_size, rank_in_group=rank, layout=layout)
+def test_flag_on_is_the_published_rope(
+    monkeypatch, layout, num_tokens, heads, group_size, rank
+):
+    """Flag on, the wrapper hands attention exactly P of what the published
+    lane does (vLLM 0.34's `forward_static` in bf16 over the same cache), bit
+    for bit, with the engine's rope class registered."""
+    rope = _engine_rope(monkeypatch)
+    kw = dict(heads=heads, group_size=group_size, rank_in_group=rank, layout=layout)
+    lane = _wrapper(**kw, rope=_PublishedRope(rope))
+    on = _wrapper(**kw, rope=rope)
     on.permute_rope_to_half_split()
     assert on._rope_neox_permuted
     hidden, positions = _inputs(num_tokens)
-    r_off, r_on = _run(off, hidden, positions), _run(on, hidden, positions)
-    _assert_equivalent(r_off, r_on, heads)
+    r_lane, r_on = _run(lane, hidden, positions), _run(on, hidden, positions)
+    _assert_equivalent(r_lane, r_on, heads)
+    for name in ("q_pe", "k_pe"):
+        assert torch.equal(_bits(r_on[name]), _bits(r_lane[name][..., P])), name
     if group_size > 1:
+        assert torch.equal(_bits(r_on["rep"][1]), _bits(r_lane["rep"][1][..., P]))
         # The replicated q spans the group; its scores agree head for head too.
         gh = heads * group_size
-        rep_off = dict(r_off, q_nope=r_off["rep"][0], q_pe=r_off["rep"][1])
+        rep_lane = dict(r_lane, q_nope=r_lane["rep"][0], q_pe=r_lane["rep"][1])
         rep_on = dict(r_on, q_nope=r_on["rep"][0], q_pe=r_on["rep"][1])
         gen = torch.Generator().manual_seed(9)
         w_uk = torch.randn(gh, NOPE, KV_LORA, generator=gen) / math.sqrt(NOPE)
         torch.testing.assert_close(
-            _scores(rep_on, w_uk), _scores(rep_off, w_uk), rtol=1e-5, atol=1e-4
+            _scores(rep_on, w_uk), _scores(rep_lane, w_uk), rtol=1e-5, atol=1e-4
         )
 
 
-def test_drafter_configuration():
+class _Capture(torch.nn.Module):
+    """`rope`, keeping the q / k it is handed (GPT-J order, before the rope)."""
+
+    def __init__(self, rope):
+        super().__init__()
+        self.rope = rope
+        self.seen = None
+
+    def forward(self, positions, query, key):
+        self.seen = (query.clone(), key.clone())
+        return self.rope(positions, query, key)
+
+
+def _pair_magnitude(x):
+    """Each rope element's operand magnitude: max(|x[2i]|, |x[2i+1]|) of the
+    GPT-J pair it is rotated from, in half-split order."""
+    pair = torch.maximum(x[..., 0::2].abs(), x[..., 1::2].abs())
+    return torch.stack([pair, pair], dim=-1).reshape(x.shape)[..., P]
+
+
+@pytest.mark.parametrize("layout", ["flipped", "unflipped", "fp8"])
+@pytest.mark.parametrize(
+    "num_tokens", [DECODE_TOKENS, PREFILL_TOKENS], ids=["decode16", "prefill96"]
+)
+@pytest.mark.parametrize(
+    "heads,group_size,rank", [(16, 1, 0), (4, 4, 2)], ids=["qrep_off", "qrep_on"]
+)
+def test_flag_on_against_flag_off_bf16_steps(
+    monkeypatch, layout, num_tokens, heads, group_size, rank
+):
+    """Flag off, the rope is the module's own: `TpuRotaryEmbedding`'s FP32
+    rotation. Its q_pe / k_pe differ from flag on's (the published bf16) by the
+    bf16 rounding of the two products each element sums: at most two bf16
+    steps at the magnitude of the element's GPT-J operand pair. Printed: the
+    count of differing elements, the max abs difference, and how many differ
+    by more than one bf16 step at their own magnitude."""
+    rope = _engine_rope(monkeypatch)
+    kw = dict(heads=heads, group_size=group_size, rank_in_group=rank, layout=layout)
+    capture = _Capture(rope)
+    off = _wrapper(**kw, rope=capture)
+    on = _wrapper(**kw, rope=rope)
+    on.permute_rope_to_half_split()
+    hidden, positions = _inputs(num_tokens)
+    r_off, r_on = _run(off, hidden, positions), _run(on, hidden, positions)
+    assert torch.equal(r_on["q_nope"], r_off["q_nope"])
+    assert torch.equal(r_on["kv_c"], r_off["kv_c"])
+    q_in, k_in = capture.seen
+    # Under q-replicate the rope runs on the group's heads (the replicated q).
+    q = "rep" if group_size > 1 else None
+    pairs = {
+        "q_pe": (
+            r_on["rep"][1] if q else r_on["q_pe"],
+            r_off["rep"][1] if q else r_off["q_pe"],
+            q_in,
+        ),
+        "k_pe": (r_on["k_pe"], r_off["k_pe"], k_in),
+    }
+    for name, (t_on, t_off, x) in pairs.items():
+        a, b = t_on.float(), t_off[..., P].float()
+        diff = (a - b).abs()
+        own = _bf16_step(torch.maximum(a.abs(), b.abs()))
+        bound = 2 * _bf16_step(_pair_magnitude(x.float().reshape(t_off.shape)))
+        print(
+            f"{layout} T={num_tokens} heads={heads}x{group_size} {name}: "
+            f"{int((diff > 0).sum())} of {diff.numel()} elements differ, "
+            f"max abs {diff.max().item():g}; {int((diff > own).sum())} by more "
+            f"than one bf16 step at their own magnitude"
+        )
+        over = diff > bound
+        assert not bool(over.any()), (
+            f"{name}: {int(over.sum())} elements differ by more than two bf16 "
+            f"steps at their operand pair's magnitude, max {diff[over].max().item():g}"
+        )
+
+
+def test_drafter_configuration(monkeypatch):
     """The MTP draft layer is the same wrapper class, built replicated (TP 1,
     no q-replicate) and reusing the shared top-k buffer, with its own weights
-    and its own cache rows -- its own permutation is self-consistent."""
-    off = _wrapper(heads=64, seed=3)
-    on = _wrapper(heads=64, seed=3)
+    and its own cache rows -- its own permutation is self-consistent, and its
+    rope is the published lane's."""
+    rope = _engine_rope(monkeypatch)
+    lane = _wrapper(heads=64, seed=3, rope=_PublishedRope(rope))
+    on = _wrapper(heads=64, seed=3, rope=rope)
     on.permute_rope_to_half_split()
     for n in (DECODE_TOKENS, 48):
         hidden, positions = _inputs(n, seed=n)
         _assert_equivalent(
-            _run(off, hidden, positions), _run(on, hidden, positions), 64
+            _run(lane, hidden, positions), _run(on, hidden, positions), 64
         )
 
 
@@ -914,6 +1046,7 @@ def test_decode_prologue_impl_routes_to_rope_op(monkeypatch):
         attn_mod.PallasMLAttentionBackendImpl
     )
     impl.dcp_size = g
+    impl.pcp_kv_gather = False
     monkeypatch.setattr(
         attn_mod,
         "merge_lse_partials_scatter_heads",

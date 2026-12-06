@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """A new request's prompt reaches the worker as an int32 array with the same
 contents and the same worker state (VLLM_TPU_PROMPT_TOKEN_ARRAY).
 
@@ -13,6 +25,7 @@ a message-queue slot is copied before the slot can be reused.
 """
 
 import dataclasses
+import importlib.util
 import pickle
 import random
 from types import SimpleNamespace
@@ -20,16 +33,24 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-from vllm.v1.engine.core import EngineCore
-from vllm.v1.request import Request
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from vllm_torchtpu.core import prompt_token_array as pta
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+if importlib.util.find_spec("vllm.v1.token_buffer") is not None:
+    pytest.skip(
+        "vLLM ships prompts as int32 TokenBuffers itself and the patch installs "
+        "nothing (tests/test_prompt_token_array_native.py)",
+        allow_module_level=True,
+    )
+
+from vllm.pooling_params import PoolingParams  # noqa: E402
+from vllm.sampling_params import SamplingParams  # noqa: E402
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput  # noqa: E402
+from vllm.v1.engine.core import EngineCore  # noqa: E402
+from vllm.v1.request import Request  # noqa: E402
+from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch  # noqa: E402
+from vllm.v1.worker.gpu_model_runner import GPUModelRunner  # noqa: E402
+
+from vllm_torchtpu.core import prompt_token_array as pta  # noqa: E402
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner  # noqa: E402
 
 # vLLM's MessageQueue pickles buffers of this size and more out of band.
 _OOB_BYTES = 1024 * 1024

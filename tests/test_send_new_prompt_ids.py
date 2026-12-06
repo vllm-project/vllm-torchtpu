@@ -1,8 +1,21 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The engine core rebuilds every prompt the API server sends with only its new ids."""
 
 import asyncio
 import random
+from types import SimpleNamespace
 
 import pytest
 from vllm import SamplingParams
@@ -51,6 +64,8 @@ class Engine:
 
     mm_receiver_cache = None
     request_block_hasher = None
+    prefix_hash_config = None
+    vllm_config = SimpleNamespace(watermark_config=None)
 
     def __init__(self):
         self.decoder = MsgpackDecoder(EngineCoreRequest)
@@ -60,7 +75,8 @@ class Engine:
         request, _ = EngineCore.preprocess_add_request(
             self, self.decoder.decode(frames)
         )
-        return request.prompt_token_ids
+        # The request holds its prompt as an int32 array.
+        return [int(t) for t in request.prompt_token_ids]
 
 
 @pytest.fixture
@@ -171,9 +187,8 @@ def test_ineligible_requests_are_sent_unchanged(patched, fields):
     prompt = list(range(2 * PROBE_EVERY))
     _send(client, _request("a", list(prompt)))
     message = _send(client, _request("b", list(prompt), **fields))
-    assert (
-        MsgpackDecoder(EngineCoreRequest).decode(message[1:]).prompt_token_ids == prompt
-    )
+    sent = MsgpackDecoder(EngineCoreRequest).decode(message[1:]).prompt_token_ids
+    assert [int(t) for t in sent] == prompt
 
 
 def test_each_client_has_its_own_slots(patched):

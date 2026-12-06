@@ -875,6 +875,10 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    # TPU_SAMPLER_LIGHT and fast top-p off: the sampler takes no static kwargs.
+    runner._sampler_light = False
+    runner._sampler_fast_top_p = False
+    runner._h2d_reuse = {}
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -1054,6 +1058,9 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _fence_spec_kv_under_token_copy=False,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
+        _mk_engine=None,
+        _mk_plant=None,
+        _vp_target_this_step=lambda: False,
         _get_sampling_generator=lambda: None,
         _update_mamba_slot_read_offsets=lambda *_a: None,
         _update_num_xla_graphs=lambda *_a: None,
