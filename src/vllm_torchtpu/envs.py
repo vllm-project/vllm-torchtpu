@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
+    MOE_FUSED_EP_BF16: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
@@ -923,6 +924,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Build each rank's two consumed routing-plan slices instead of
     # replicating the full T * topk * experts plan arithmetic on every rank.
     "MOE_FUSED_EP_V2_SHARDED_PLAN": env_bool("MOE_FUSED_EP_V2_SHARDED_PLAN"),
+    # Serve unquantized (bf16) experts through the fused EP kernel, as the
+    # fp8 / fp4 methods do (USE_MOE_FUSED_EP_KERNEL must be on too).
+    "MOE_FUSED_EP_BF16": env_bool("MOE_FUSED_EP_BF16"),
     # Keep the fused EP MoE mesh in EP-rank order and do the activation
     # all-gather outside the kernel's program, over a process group in
     # ascending device-id order, so the SparseCore gather gets its
