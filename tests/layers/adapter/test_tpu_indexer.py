@@ -578,16 +578,19 @@ def test_streamidx_block_sizes_mixed_kv_pages():
 
 def test_streamidx_block_sizes_decode_pack():
     """TPU_STREAMIDX_DECODE_PACK picks the small-bucket kv block by bucket
-    (T <= 8: 32)."""
+    (T <= 8: 32); with TPU_STREAMIDX_DECODE_RING every small bucket takes 32."""
     from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
         STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP,
         _streamidx_block_sizes,
     )
 
-    def mixed_bkvp(t, bkvp=None, pack=True):
-        return _streamidx_block_sizes(t, 4, bkvp, 64, None, pack)[0][2]
+    def mixed_bkvp(t, bkvp=None, pack=True, ring=False):
+        sizes = _streamidx_block_sizes(t, 4, bkvp, 64, None, pack, decode_ring=ring)
+        return sizes[0][2]
 
     assert [mixed_bkvp(t) for t in (4, 8, 16, 32, 64)] == [32, 32, 16, 16, 16]
+    assert [mixed_bkvp(t, ring=True) for t in (4, 8, 16, 32, 64)] == [32] * 5
+    assert mixed_bkvp(16, bkvp=8, ring=True) == 8
     # An explicit TPU_STREAMIDX_SMALL_BUCKET_BKVP wins; off keeps the default.
     assert mixed_bkvp(4, bkvp=8) == 8
     assert mixed_bkvp(4, pack=False) == STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP

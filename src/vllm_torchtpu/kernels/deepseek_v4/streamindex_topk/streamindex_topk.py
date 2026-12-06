@@ -67,7 +67,9 @@ DCP_AXIS_NAME = "dcp"
 # buffer_count: KV ring depth of a packed pass (at least); the packed body is
 # short enough that a deeper lookahead still pays (−3…−4.5 % at 47k–67k keys
 # per rank, bkvp 32, v7x).
-_DECODE_PACK_OPTS = {"interior_skip": True, "buffer_count": 6}
+# tail_min_keys: the fewest keys a half block may hold for a request's last block
+# to be scored as one (0: every block whole).
+_DECODE_PACK_OPTS = {"interior_skip": True, "buffer_count": 6, "tail_min_keys": 4096}
 # Score blocks of the packed body's manual ring (TPU_STREAMIDX_DECODE_RING):
 # step i fills one while step i - 1's is copied out and step i - 2's lands.
 _DECODE_RING_SCORE_SLOTS = 3
@@ -451,6 +453,17 @@ def kernel(
     # MXU-native packed layout -- so no relayout is needed on the key path.
     # ------------------------------------------------------------------------
     num_lane_tiles_bkv = bkv_sz // 128
+    # Packed decode ring: a request's last block whose local keys fit half the
+    # block scores only that half (`half_step` of `packed_decode_step`), if half
+    # a block holds whole (8, 128) score tiles per token and at least
+    # tail_min_keys keys.
+    half_tail = bool(
+        decode_ring
+        and _DECODE_PACK_OPTS["tail_min_keys"]
+        and bkv_p % 2 == 0
+        and num_lane_tiles_bkv // 2 * 128 >= _DECODE_PACK_OPTS["tail_min_keys"]
+        and num_lane_tiles_bkv // 2 % 8 == 0
+    )
 
     def seq_along_lane_block_rows(bkv_vmem):
         return bkv_vmem.bitcast(jnp.uint32).reshape(
@@ -637,6 +650,8 @@ def kernel(
         w2_ref,
         p_id=None,
         before_store=None,
+        scores_half=None,
+        whole_block=None,
     ):
         """One (q block, kv block) step of the packed decode path.
 
@@ -645,6 +660,10 @@ def kernel(
         KV half s, so each head's scores for both halves fill one (8, 128) f32
         tile with row 2t + s. That order makes every output tile one strided
         store (row 2t + s goes to score row t * nsub + s * nsub / 2 + j).
+
+        With `scores_half`, a step `whole_block` says is not whole (a request's
+        last block whose local keys fit its first half) scores only that half,
+        into `scores_half` at half the token pitch.
 
         Args:
           q_vmem: [bq, H, D] query block (bq = q_packing tokens).
@@ -656,7 +675,9 @@ def kernel(
           q2_ref: [8 * H, 2 * D] block-diagonal query, rebuilt once per q block.
           w2_ref: [8, H] f32 weights in query row order, once per q block.
           p_id: the step; `pl.program_id(0)` under `emit_pipeline`.
-          before_store: runs after the head sum, before the scores are stored.
+          before_store: runs before the scores are stored.
+          scores_half: [bq, nsub / 2, 128] i32 output block of a half step.
+          whole_block: step -> whether it scores the whole block.
         """
         if p_id is None:
             p_id = pl.program_id(0)
@@ -664,7 +685,6 @@ def kernel(
         bq_idx = bq_block(p_id)
         bkv_idx = bkv_block(p_id)
         cp_rank = cp_rank_ref[0]
-        half = bkv_sz // 2
         tiles_half = num_lane_tiles_bkv // 2
         rows8 = 2 * bq_sz
 
@@ -690,35 +710,6 @@ def kernel(
                 w2_ref[pl.ds(r, 1), :] = w[r // 2 : r // 2 + 1, :]
 
         rows = seq_along_lane_block_rows(bkv_vmem)
-        keys = [seq_along_lane_key_tile(rows, 0, j) for j in range(num_lane_tiles_bkv)]
-        scls = [
-            seq_along_lane_scale_tile(rows, 0, j) for j in range(num_lane_tiles_bkv)
-        ]
-        # [2D, bkv/2]: key dims of the first half on top of the second half's.
-        k2 = jnp.concatenate(
-            [
-                jnp.concatenate(keys[:tiles_half], axis=1),
-                jnp.concatenate(keys[tiles_half:], axis=1),
-            ],
-            axis=0,
-        )
-        st = jnp.einsum(
-            "nd,dm->nm", q2_ref[...], k2, preferred_element_type=jnp.float32
-        ).reshape(num_q_heads, rows8, half)
-        w2 = w2_ref[...]
-        acc = jnp.maximum(st[0], 0.0) * w2[:, 0:1]
-        for h in range(1, num_q_heads):
-            acc = acc + jnp.maximum(st[h], 0.0) * w2[:, h : h + 1]
-
-        row = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
-        sel_hi = (row & 1) == 1
-        scale2 = jnp.where(
-            sel_hi,
-            jnp.concatenate(scls[tiles_half:], axis=1),
-            jnp.concatenate(scls[:tiles_half], axis=1),
-        )
-        acc = acc * scale2
-
         seq_len = seq_lens_ref[batch_start_seq_idx]
         kv_len = seq_len >> shift_comp
         q_s = cu_q_lens_ref[batch_start_seq_idx]
@@ -727,46 +718,94 @@ def kernel(
         pos0 = seq_len - q_l + block_start
         scores_rows = scores_vmem.reshape(bq_sz * num_sublanes_bkv, 128)
 
-        def store(vals):
-            # Row 2t + s of lane tile j -> score row (2t + s) * tiles_half + j.
-            for jj in range(tiles_half):
-                scores_rows[pl.ds(jj, rows8, stride=tiles_half)] = pltpu.bitcast(
-                    vals[:, jj * 128 : (jj + 1) * 128], jnp.int32
-                )
+        def head_sum(th):
+            """relu(q . k) weighted-summed over heads for the block's first
+            2 * th lane tiles (half s = tiles [s * th, (s + 1) * th)), scaled."""
+            keys = [seq_along_lane_key_tile(rows, 0, j) for j in range(2 * th)]
+            scls = [seq_along_lane_scale_tile(rows, 0, j) for j in range(2 * th)]
+            # [2D, th * 128]: key dims of the first half on top of the second's.
+            k2 = jnp.concatenate(
+                [
+                    jnp.concatenate(keys[:th], axis=1),
+                    jnp.concatenate(keys[th:], axis=1),
+                ],
+                axis=0,
+            )
+            st = jnp.einsum(
+                "nd,dm->nm", q2_ref[...], k2, preferred_element_type=jnp.float32
+            ).reshape(num_q_heads, rows8, th * 128)
+            w2 = w2_ref[...]
+            acc = jnp.maximum(st[0], 0.0) * w2[:, 0:1]
+            for h in range(1, num_q_heads):
+                acc = acc + jnp.maximum(st[h], 0.0) * w2[:, h : h + 1]
+            sel_hi = (lax.broadcasted_iota(jnp.int32, acc.shape, 0) & 1) == 1
+            scale2 = jnp.where(
+                sel_hi,
+                jnp.concatenate(scls[th:], axis=1),
+                jnp.concatenate(scls[:th], axis=1),
+            )
+            return acc * scale2
 
-        def masked():
+        def masked(acc, th):
+            row = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             k_local = (
                 bkv_idx * bkv_sz
                 + lax.broadcasted_iota(jnp.int32, acc.shape, 1)
-                + jnp.where(sel_hi, half, 0)
+                + jnp.where((row & 1) == 1, th * 128, 0)
             )
             k_span = cp_local_to_global(k_local, cp_rank, cp_size, interleave_c)
             q_pos = pos0 + (row >> 1)
             mask = jnp.logical_and(k_span < kv_len, k_span <= (q_pos >> shift_comp))
             return jnp.where(mask, acc, -jnp.inf)
 
-        if before_store is not None:
-            before_store()
-        if _DECODE_PACK_OPTS["interior_skip"]:
-            # Every key of a block before the last one a row can see is
-            # visible to all rows: the mask would select `acc` everywhere.
-            last_key = cp_local_to_global(
-                (bkv_idx + 1) * bkv_sz - 1, cp_rank, cp_size, interleave_c
-            )
-            interior = jnp.logical_and(
-                last_key < kv_len, last_key <= (pos0 >> shift_comp)
-            )
+        def store(score_rows, vals, th):
+            # Row 2t + s of lane tile j -> score row (2t + s) * th + j.
+            for jj in range(th):
+                score_rows[pl.ds(jj, rows8, stride=th)] = pltpu.bitcast(
+                    vals[:, jj * 128 : (jj + 1) * 128], jnp.int32
+                )
 
-            @pl.when(interior)
-            def _():
-                store(acc)
+        def full_step():
+            acc = head_sum(tiles_half)
+            if before_store is not None:
+                before_store()
+            if _DECODE_PACK_OPTS["interior_skip"]:
+                # Every key of a block before the last one a row can see is
+                # visible to all rows: the mask would select `acc` everywhere.
+                last_key = cp_local_to_global(
+                    (bkv_idx + 1) * bkv_sz - 1, cp_rank, cp_size, interleave_c
+                )
+                interior = jnp.logical_and(
+                    last_key < kv_len, last_key <= (pos0 >> shift_comp)
+                )
 
-            @pl.when(jnp.logical_not(interior))
-            def _():
-                store(masked())
+                @pl.when(interior)
+                def _():
+                    store(scores_rows, acc, tiles_half)
 
-        else:
-            store(masked())
+                @pl.when(jnp.logical_not(interior))
+                def _():
+                    store(scores_rows, masked(acc, tiles_half), tiles_half)
+
+            else:
+                store(scores_rows, masked(acc, tiles_half), tiles_half)
+
+        if scores_half is None:
+            full_step()
+            return
+
+        def half_step():
+            # The block's first half, as if it were the whole block (never an
+            # interior one), at half the token pitch.
+            th = tiles_half // 2
+            vals = masked(head_sum(th), th)
+            if before_store is not None:
+                before_store()
+            store(scores_half.reshape(bq_sz * 2 * th, 128), vals, th)
+
+        whole = whole_block(p_id)
+        pl.when(whole)(full_step)
+        pl.when(jnp.logical_not(whole))(half_step)
 
     def blocked_prefill_step(
         q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
@@ -972,9 +1011,43 @@ def kernel(
         )
         w_rows = align_to(chunk_tokens, 8)
 
+        def block_is_whole(p_id):
+            """Whether step `p_id` scores its whole block (else only its first
+            half, which holds every local key of the step's request). A half
+            step leaves the second half's score rows unwritten: the top-k reads
+            a row only up to its row length."""
+            kv_len = seq_lens_ref[seq_tile(p_id)] >> shift_comp
+            local_len = cp_local_length(kv_len, cp_rank_ref[0], cp_size, interleave_c)
+            return local_len - bkv_block(p_id) * bkv_sz > bkv_sz // 2
+
+        # A step's width is read when its copies start, when it waits for them,
+        # scores, copies its scores out and waits for that (steps p - 3 .. p +
+        # slots - 1 of step p): computed once, at the first, into a ring of flags.
+        num_whole_flags = 1 << (slots + _DECODE_RING_SCORE_SLOTS).bit_length()
+
         def run_steps(
-            q_res, w_res, w_blk, kv_ring, scores_ring, qw_sems, kv_sems, o_sems
+            q_res,
+            w_res,
+            w_blk,
+            kv_ring,
+            scores_ring,
+            qw_sems,
+            kv_sems,
+            o_sems,
+            scores_half_ring=None,
+            whole_flags=None,
         ):
+            def whole_block(p_id):
+                return whole_flags[p_id % num_whole_flags] != 0
+
+            def copy_kv_in(p_id, slot, enabled):
+                if half_tail:
+                    p_c = jnp.minimum(p_id, num_steps - 1)
+                    whole_flags[p_c % num_whole_flags] = block_is_whole(p_c).astype(
+                        jnp.int32
+                    )
+                ring.copy_kv_in(kv_src, p_id, slot, enabled)
+
             ring = bref_override.StreamIndexDecodeRing(
                 kv_ring=kv_ring,
                 kv_sems=kv_sems,
@@ -986,6 +1059,8 @@ def kernel(
                 bq_sz=bq_sz,
                 num_sublanes=num_sublanes_bkv,
                 chunk_idx=chunk_idx,
+                whole_block=whole_block if half_tail else None,
+                scores_half_ring=scores_half_ring,
             )
             q_copy = pltpu.make_async_copy(
                 q_hbm_ref.at[pl.ds(tok_lo, num_tok)],
@@ -999,8 +1074,13 @@ def kernel(
             )
             q_copy.start()
             w_copy.start()
-            for p_id in range(slots - 1):
-                ring.copy_kv_in(kv_src, p_id, p_id, p_id < num_steps)
+
+            def prime(p_id, carry):
+                copy_kv_in(p_id, p_id, p_id < num_steps)
+                return carry
+
+            # A loop, not unrolled: one slot's page copies of code, not slots - 1.
+            lax.fori_loop(0, slots - 1, prime, 0)
             w_copy.wait()
 
             def spread_weights(tile, _):
@@ -1015,12 +1095,11 @@ def kernel(
 
             def step(p_id, carry):
                 slot, score_slot = carry
-                ring.wait_kv_in(slot)
+                ring.wait_kv_in(slot, p_id)
 
                 def before_store():
                     ahead = p_id + slots - 1
-                    ring.copy_kv_in(
-                        kv_src,
+                    copy_kv_in(
                         ahead,
                         jnp.where(slot == 0, slots - 1, slot - 1),
                         ahead < num_steps,
@@ -1052,6 +1131,12 @@ def kernel(
                     w2_ref,
                     p_id=p_id,
                     before_store=before_store,
+                    scores_half=(
+                        None
+                        if scores_half_ring is None
+                        else scores_half_ring.at[score_slot]
+                    ),
+                    whole_block=whole_block if half_tail else None,
                 )
                 return (
                     jnp.where(slot == slots - 1, 0, slot + 1),
@@ -1091,6 +1176,17 @@ def kernel(
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((slots,)),
             pltpu.SemaphoreType.DMA((score_slots,)),
+            *(
+                (
+                    pltpu.VMEM(
+                        (score_slots, bq_sz, num_sublanes_bkv // 2, 128),
+                        scores_hbm_ref.dtype,
+                    ),
+                    pltpu.SMEM((num_whole_flags,), jnp.int32),
+                )
+                if half_tail
+                else ()
+            ),
         )
 
     def _run_all(q_hm_ref=None, wb_ref=None, q2_ref=None, w2_ref=None):
