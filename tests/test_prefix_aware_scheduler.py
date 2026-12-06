@@ -331,16 +331,39 @@ def test_external_warmth_respects_the_cache_hit_limit():
 
 
 @pytest.mark.parametrize(
-    "connector, on",
-    [(_Probe({}), True), (object(), False), (None, False)],
+    "connector, additional_config, on",
+    [
+        (_Probe({}), {"paw_connector_warmth": True}, True),
+        (_Probe({}), {}, False),
+        (_Probe({}), {"paw_connector_warmth": False}, False),
+        (object(), {"paw_connector_warmth": True}, False),
+        (None, {"paw_connector_warmth": True}, False),
+    ],
 )
-def test_init_detects_the_probe_on_the_connector(connector, on):
+def test_init_probes_the_connector_only_when_the_key_is_set(
+    connector, additional_config, on
+):
     def base_init(self, *args, **kwargs):
         self.connector = connector
+        self.vllm_config = SimpleNamespace(additional_config=additional_config)
 
     with patch.object(AsyncScheduler, "__init__", base_init):
         s = PrefixAwareScheduler()
     assert (s._paw_probe is connector) if on else (s._paw_probe is None)
+
+
+def test_init_rejects_a_non_bool_connector_warmth_value():
+    def base_init(self, *args, **kwargs):
+        self.connector = None
+        self.vllm_config = SimpleNamespace(
+            additional_config={"paw_connector_warmth": "yes"}
+        )
+
+    with (
+        patch.object(AsyncScheduler, "__init__", base_init),
+        pytest.raises(ValueError, match="paw_connector_warmth"),
+    ):
+        PrefixAwareScheduler()
 
 
 def test_connector_probe_failure_disables_probe():
