@@ -26,6 +26,7 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     FRONTEND_OPTIONS_SECTION,
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -147,6 +148,16 @@ def test_diagnostic_key_is_dropped_next_to_live_keys(patched_compile_factors):
     assert patched_compile_factors(
         _StubVllmConfig({"some_plugin_knob": 1, KEY: 128})
     ) == patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
+
+
+def test_tpu_compile_section_changes_the_factors(patched_compile_factors):
+    """``tpu_compile`` is not one of the diagnostics-only keys the patch
+    carves out, so turning one of its options on changes the compile-cache
+    key, as any other section does."""
+    assert compile_options.SECTION not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert patched_compile_factors(
+        _StubVllmConfig({compile_options.SECTION: {"fast_compiled_call": True}})
+    ) != patched_compile_factors(_StubVllmConfig({}))
 
 
 def test_untouched_configs_keep_their_upstream_factors(patched_compile_factors):
