@@ -580,6 +580,13 @@ def patch_api_server_cpu_pin() -> None:
 #   RAIDEN  per rank: raiden's socket threads (see ThreadPlacement).
 #   ENGINE  the EngineCore process, pinned at engine-core start.
 #   API     the API-server process, pinned at platform activation.
+#   TOPOLOGY  the host's NUMA node CPU lists the sets were written for, node 0 first,
+#           joined by ";". Required with any set above. On a host whose node lists
+#           differ, or whose pod cpuset does not hold the sets, the hook logs one line
+#           and stays off, so the VLLM_TPU_CPU_PIN plan (today's slices) applies.
+#   POOL_WIDTH  the number of CPUs each worker is created on (the first whole cores of
+#           its MAIN set), which sizes the thread pools that libtpu and XLA create from
+#           the CPU mask; MAIN replaces it at the end of warmup. Needs MAIN.
 #
 # (each key is VLLM_TPU_AFFINITY_<name>). ENGINE and API need MAIN: without it the
 # workers would start on the engine's CPUs.
@@ -592,6 +599,8 @@ AFFINITY_KEYS = (
     "VLLM_TPU_AFFINITY_ENGINE",
     "VLLM_TPU_AFFINITY_API",
 )
+# Thread names (comm, 15 characters) printed with their counts on the pools line.
+POOL_LINE_TOP = 12
 # Thread-count check period of the socket-thread scan, and the control-line schedule
 # (seconds after the warmup-end pin, then every period; plus one a delay after the first
 # socket threads are found).
@@ -658,6 +667,18 @@ def pod_cpus() -> set[int]:
     return set(range(os.cpu_count() or 1))
 
 
+def host_nodes() -> list[set[int]]:
+    """The host's NUMA node CPU lists in node order."""
+    out = []
+    paths = glob.glob("/sys/devices/system/node/node[0-9]*/cpulist")
+    for path in sorted(paths, key=lambda q: int(q.split("/node")[-1].split("/")[0])):
+        try:
+            out.append(set(_cpulist(_read(path))))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
 @dataclass(frozen=True)
 class Affinity:
     main: list[set[int]] | None
@@ -665,15 +686,34 @@ class Affinity:
     raiden: list[set[int]] | None
     engine: set[int] | None
     api: set[int] | None
+    pool_width: int | None = None
 
 
-def affinity_config(allowed: set[int] | None = None) -> Affinity | None:
-    """Parsed VLLM_TPU_AFFINITY_* keys, None when all are unset; refuses bad ones."""
+_OFF_LOGGED: list[str] = []
+
+
+def _off(reason: str) -> None:
+    """Logs once per process why the hook stays off on this host."""
+    if reason not in _OFF_LOGGED:
+        _OFF_LOGGED.append(reason)
+        logger.warning(
+            "AFFINITY off: %s; the VLLM_TPU_CPU_PIN plan applies (pid %d)",
+            reason,
+            os.getpid(),
+        )
+
+
+def affinity_config(
+    allowed: set[int] | None = None, nodes: list[set[int]] | None = None
+) -> Affinity | None:
+    """Parsed VLLM_TPU_AFFINITY_* keys; None when all are unset or the host differs."""
     from vllm_torchtpu import envs
 
     raw = {key: (getattr(envs, key) or "").strip() for key in AFFINITY_KEYS}
     if not any(raw.values()):
         return None
+    topo_text = (envs.VLLM_TPU_AFFINITY_TOPOLOGY or "").strip()
+    width_text = (envs.VLLM_TPU_AFFINITY_POOL_WIDTH or "").strip()
     try:
         main = parse_rank_cpus(raw["VLLM_TPU_AFFINITY_MAIN"])
         step = parse_rank_cpus(raw["VLLM_TPU_AFFINITY_STEP"])
@@ -688,8 +728,25 @@ def affinity_config(allowed: set[int] | None = None) -> Affinity | None:
             if raw["VLLM_TPU_AFFINITY_API"]
             else None
         )
+        topo = parse_rank_cpus(topo_text)
+        width = int(width_text) if width_text else None
     except ValueError as exc:
         raise SlicePinError(f"VLLM_TPU_AFFINITY_*: {exc}") from exc
+    if topo is None:
+        raise SlicePinError(
+            "VLLM_TPU_AFFINITY_TOPOLOGY must name the node CPU lists the sets were "
+            "written for"
+        )
+    if width is not None:
+        if main is None:
+            raise SlicePinError(
+                "VLLM_TPU_AFFINITY_POOL_WIDTH needs VLLM_TPU_AFFINITY_MAIN"
+            )
+        if width < 1 or any(width > len(cpus) for cpus in main):
+            raise SlicePinError(
+                f"VLLM_TPU_AFFINITY_POOL_WIDTH={width}: must be 1..the size of every "
+                "MAIN set"
+            )
     if (engine is not None or api is not None) and main is None:
         raise SlicePinError(
             "VLLM_TPU_AFFINITY_ENGINE / _API need VLLM_TPU_AFFINITY_MAIN"
@@ -700,6 +757,15 @@ def affinity_config(allowed: set[int] | None = None) -> Affinity | None:
         raise SlicePinError(
             "VLLM_TPU_AFFINITY_ENGINE / _API and VLLM_TPU_CPU_PIN_ENGINE are both set"
         )
+    nodes = host_nodes() if nodes is None else nodes
+    if nodes != topo:
+        _off(
+            "host nodes "
+            + ";".join(cpus_text(x) for x in nodes)
+            + " differ from VLLM_TPU_AFFINITY_TOPOLOGY "
+            + ";".join(cpus_text(x) for x in topo)
+        )
+        return None
     allowed = pod_cpus() if allowed is None else allowed
     for key, sets in (
         ("VLLM_TPU_AFFINITY_MAIN", main),
@@ -711,10 +777,42 @@ def affinity_config(allowed: set[int] | None = None) -> Affinity | None:
         for cpus in sets or ():
             if not cpus <= allowed:
                 outside = cpus_text(cpus - allowed)
-                raise SlicePinError(
-                    f"{key}: CPUs {outside} are outside the pod's {cpus_text(allowed)}"
-                )
-    return Affinity(main, step, raiden, engine, api)
+                _off(f"{key} CPUs {outside} are outside the pod's {cpus_text(allowed)}")
+                return None
+    return Affinity(main, step, raiden, engine, api, width)
+
+
+def pool_cpus(main: set[int], width: int | None) -> set[int]:
+    """The CPUs a worker is created on: ``main``'s first whole cores, ``width`` CPUs."""
+    if width is None or width >= len(main):
+        return set(main)
+    order = []
+    for cpu in sorted(main):
+        try:
+            sib = _cpulist(
+                _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            )
+        except (OSError, ValueError):
+            sib = [cpu]
+        order.append((min(sib), cpu))
+    return {cpu for _, cpu in sorted(order)[:width]}
+
+
+def pool_widths(task_dir: str = "/proc/self/task") -> tuple[int, list[tuple[str, int]]]:
+    """Thread count of this process and its threads per name, most first."""
+    names: collections.Counter = collections.Counter()
+    for tid in _tids(task_dir):
+        try:
+            names[_read(f"{task_dir}/{tid}/comm")] += 1
+        except OSError:
+            continue
+    return sum(names.values()), names.most_common()
+
+
+def pools_line(rank: int, at: str, task_dir: str = "/proc/self/task") -> str:
+    total, names = pool_widths(task_dir)
+    shown = " ".join(f"{nm}={c}" for nm, c in names[:POOL_LINE_TOP])
+    return f"AFFINITY pools: rank={rank} at={at} threads={total} {shown}"
 
 
 def _tids(task_dir: str = "/proc/self/task") -> list[int]:
@@ -772,10 +870,22 @@ def patch_worker_spawn_affinity() -> None:
         return
     orig = WorkerProc.make_worker_process
     main = aff.main
+    width = aff.pool_width
+    logged: list[int] = []
 
     def wrapped(vllm_config, local_rank, rank, *args, **kwargs):
-        want = cpus_for(main, local_rank, "VLLM_TPU_AFFINITY_MAIN")
+        want = pool_cpus(cpus_for(main, local_rank, "VLLM_TPU_AFFINITY_MAIN"), width)
         before = os.sched_getaffinity(0)
+        if not logged:
+            # Lines from the engine_core stage do not reach the log, so the engine's own
+            # mask is stated again here, read back from this thread.
+            logged.append(1)
+            logger.info(
+                "CPU pin engine: role=engine_core pid=%d cpus %s "
+                "(read back at worker spawn)",
+                os.getpid(),
+                sorted(before),
+            )
         os.sched_setaffinity(0, want)
         try:
             return orig(vllm_config, local_rank, rank, *args, **kwargs)
@@ -829,19 +939,22 @@ def affinity_at_start(rank: int, local_rank: int) -> None:
         except (OSError, ValueError):
             continue
     want = (
-        cpus_for(aff.main, local_rank, "VLLM_TPU_AFFINITY_MAIN")
+        pool_cpus(
+            cpus_for(aff.main, local_rank, "VLLM_TPU_AFFINITY_MAIN"), aff.pool_width
+        )
         if aff.main is not None
         else None
     )
     n = pin_exact(want) if want is not None else 0
     logger.info(
-        "AFFINITY start: rank %d local_rank %d created on %s; main %s "
-        "(%d threads read back); nodes %s",
+        "AFFINITY start: rank %d local_rank %d created on %s; until warmup ends %s "
+        "(%d threads read back; pool width %s); nodes %s",
         rank,
         local_rank,
         cpus_text(inherited),
         cpus_text(want) if want is not None else "unchanged",
         n,
+        len(want) if want is not None else "-",
         " / ".join(nodes),
     )
 
@@ -1007,6 +1120,7 @@ def start_placement(rank: int, local_rank: int, aff: Affinity) -> ThreadPlacemen
     ).start()
     if step is not None:
         os.sched_setaffinity(main_tid, step)
+    logger.info("%s", pools_line(rank, "pin"))
     logger.info(
         "AFFINITY placement: rank %d local_rank %d main+helpers %s step %s raiden %s; "
         "comm %r, %d threads at the pin",
@@ -1055,6 +1169,7 @@ def _placement_loop(tracker: ThreadPlacement, rank: int, t_pin: float) -> None:
                 load_due = float("inf")
                 since = now - (tracker.first_raiden_t or now)
                 logger.info("%s", tracker.control_line(rank, f"load+{since:.0f}s"))
+                logger.info("%s", pools_line(rank, f"load+{since:.0f}s"))
             if now >= next_periodic:
                 at = f"pin+{now - t_pin:.0f}s"
                 logger.info("%s", tracker.control_line(rank, at))

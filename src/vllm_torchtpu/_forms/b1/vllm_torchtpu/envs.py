@@ -501,6 +501,8 @@ if TYPE_CHECKING:
     VLLM_TPU_AFFINITY_RAIDEN: str = ""
     VLLM_TPU_AFFINITY_ENGINE: str = ""
     VLLM_TPU_AFFINITY_API: str = ""
+    VLLM_TPU_AFFINITY_TOPOLOGY: str = ""
+    VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
     VLLM_TPU_GLUE_FOLD: bool = False
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
@@ -3260,6 +3262,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_AFFINITY_RAIDEN": env_str("VLLM_TPU_AFFINITY_RAIDEN", ""),
     "VLLM_TPU_AFFINITY_ENGINE": env_str("VLLM_TPU_AFFINITY_ENGINE", ""),
     "VLLM_TPU_AFFINITY_API": env_str("VLLM_TPU_AFFINITY_API", ""),
+    # TOPOLOGY: the host node CPU lists the sets were written for (";" between nodes);
+    # required with any set, and on a host that differs the hook stays off with a log
+    # line. POOL_WIDTH: the CPUs each worker is created on (its MAIN set's first whole
+    # cores), which sizes the libtpu / XLA thread pools; MAIN replaces it at warmup end.
+    "VLLM_TPU_AFFINITY_TOPOLOGY": env_str("VLLM_TPU_AFFINITY_TOPOLOGY", ""),
+    "VLLM_TPU_AFFINITY_POOL_WIDTH": env_str("VLLM_TPU_AFFINITY_POOL_WIDTH", ""),
     # Async scheduling: wait for the previous step's sampled-token copy after
     # launching this step's draft rather than before it (sample_tokens).
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(

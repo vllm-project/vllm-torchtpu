@@ -43,25 +43,102 @@ def test_parse_keys():
         cpu_pinning.parse_cpus("+")
 
 
-def test_config_reads_and_checks_env(monkeypatch):
-    for key in cpu_pinning.AFFINITY_KEYS:
+NODES = [
+    set(range(56)) | set(range(112, 168)),
+    set(range(56, 112)) | set(range(168, 224)),
+]
+TOPO = "0-55+112-167;56-111+168-223"
+ALL_KEYS = cpu_pinning.AFFINITY_KEYS + (
+    "VLLM_TPU_AFFINITY_TOPOLOGY",
+    "VLLM_TPU_AFFINITY_POOL_WIDTH",
+)
+
+
+def _clear(monkeypatch):
+    for key in ALL_KEYS:
         monkeypatch.delenv(key, raising=False)
+
+
+def test_config_reads_and_checks_env(monkeypatch):
+    _clear(monkeypatch)
     assert cpu_pinning.affinity_config() is None
     pod = set(range(224))
     monkeypatch.setenv("VLLM_TPU_AFFINITY_RAIDEN", "16-55+128-167")
-    aff = cpu_pinning.affinity_config(allowed=pod)
+    with pytest.raises(cpu_pinning.SlicePinError, match="TOPOLOGY"):
+        cpu_pinning.affinity_config(allowed=pod, nodes=NODES)
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_TOPOLOGY", TOPO)
+    aff = cpu_pinning.affinity_config(allowed=pod, nodes=NODES)
     assert (
         aff.raiden == [set(range(16, 56)) | set(range(128, 168))] and aff.main is None
     )
     monkeypatch.setenv("VLLM_TPU_AFFINITY_ENGINE", "104-111+216-223")
     with pytest.raises(cpu_pinning.SlicePinError, match="need VLLM_TPU_AFFINITY_MAIN"):
-        cpu_pinning.affinity_config(allowed=pod)
+        cpu_pinning.affinity_config(allowed=pod, nodes=NODES)
     monkeypatch.setenv("VLLM_TPU_AFFINITY_MAIN", "56-61+168-173;62-67+174-179")
-    assert cpu_pinning.affinity_config(allowed=pod).engine == set(
-        range(104, 112)
-    ) | set(range(216, 224))
-    with pytest.raises(cpu_pinning.SlicePinError, match="outside the pod"):
-        cpu_pinning.affinity_config(allowed=set(range(196)))
+    aff = cpu_pinning.affinity_config(allowed=pod, nodes=NODES)
+    assert aff.engine == set(range(104, 112)) | set(range(216, 224))
+    assert aff.pool_width is None
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_POOL_WIDTH", "12")
+    assert cpu_pinning.affinity_config(allowed=pod, nodes=NODES).pool_width == 12
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_POOL_WIDTH", "13")
+    with pytest.raises(cpu_pinning.SlicePinError, match="POOL_WIDTH"):
+        cpu_pinning.affinity_config(allowed=pod, nodes=NODES)
+
+
+def test_other_host_falls_back_with_a_log_line(monkeypatch, caplog):
+    _clear(monkeypatch)
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_TOPOLOGY", TOPO)
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_RAIDEN", "16-55+128-167")
+    monkeypatch.setattr(cpu_pinning, "_OFF_LOGGED", [])
+    seen = []
+    monkeypatch.setattr(
+        cpu_pinning.logger, "warning", lambda msg, *a: seen.append(msg % a)
+    )
+    # a 196-CPU host (two nodes of 49 cores) and a host with the same CPUs but one node
+    exos = [
+        set(range(49)) | set(range(98, 147)),
+        set(range(49, 98)) | set(range(147, 196)),
+    ]
+    assert cpu_pinning.affinity_config(allowed=set(range(196)), nodes=exos) is None
+    one = [set(range(224))]
+    assert cpu_pinning.affinity_config(allowed=set(range(224)), nodes=one) is None
+    assert len(seen) == 2 and all(
+        m.startswith("AFFINITY off: host nodes") for m in seen
+    )
+    # same topology, a pod cpuset that does not hold the sets: off as well
+    assert cpu_pinning.affinity_config(allowed=set(range(100)), nodes=NODES) is None
+    assert "outside the pod" in seen[-1]
+    # logged once per reason
+    cpu_pinning.affinity_config(allowed=set(range(196)), nodes=exos)
+    assert len(seen) == 3
+
+
+def test_pool_cpus_take_whole_cores_first(monkeypatch):
+    sib = {c: (c % 112, c % 112 + 112) for c in range(224)}
+    monkeypatch.setattr(
+        cpu_pinning,
+        "_read",
+        lambda path: "{},{}".format(*sib[int(path.split("/cpu")[2].split("/")[0])]),
+    )
+    main = set(range(56, 62)) | set(range(168, 174))
+    assert cpu_pinning.pool_cpus(main, 12) == main
+    assert cpu_pinning.pool_cpus(main, None) == main
+    assert cpu_pinning.pool_cpus(main, 4) == {56, 57, 168, 169}
+
+
+def test_pools_line_counts_threads_by_name():
+    stop = threading.Event()
+    ts = [threading.Thread(target=stop.wait, daemon=True) for _ in range(3)]
+    for t in ts:
+        t.start()
+    try:
+        total, names = cpu_pinning.pool_widths()
+        assert total == len(os.listdir("/proc/self/task"))
+        assert sum(c for _, c in names) == total
+        line = cpu_pinning.pools_line(0, "pin")
+        assert line.startswith(f"AFFINITY pools: rank=0 at=pin threads={total} ")
+    finally:
+        stop.set()
 
 
 class _Planted:
@@ -182,13 +259,49 @@ def test_spawn_wrapper_creates_the_worker_on_its_cpus(monkeypatch):
     mod = types.ModuleType("vllm.v1.executor.multiproc_executor")
     mod.WorkerProc = WorkerProc
     monkeypatch.setitem(sys.modules, "vllm.v1.executor.multiproc_executor", mod)
-    for key in cpu_pinning.AFFINITY_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    _clear(monkeypatch)
     other = cpu_pinning.cpus_text(set(ALLOWED[:2]))
     monkeypatch.setenv(
         "VLLM_TPU_AFFINITY_MAIN", f"{other};{cpu_pinning.cpus_text(want)}"
+    )
+    monkeypatch.setenv(
+        "VLLM_TPU_AFFINITY_TOPOLOGY",
+        ";".join(cpu_pinning.cpus_text(n) for n in cpu_pinning.host_nodes()),
     )
     cpu_pinning.patch_worker_spawn_affinity()
     WorkerProc.make_worker_process(None, local_rank=1, rank=1)
     assert set(q.get(timeout=30)) == want
     assert os.sched_getaffinity(0) == before
+
+
+@needs4
+def test_spawn_wrapper_uses_the_pool_width(monkeypatch):
+    import sys
+    import types
+
+    want = set(ALLOWED[2:4])
+    ctx = multiprocessing.get_context("fork")
+    q = ctx.Queue()
+
+    class WorkerProc:
+        @staticmethod
+        def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+            p = ctx.Process(target=_report_mask, args=(q,))
+            p.start()
+            p.join()
+            return p
+
+    mod = types.ModuleType("vllm.v1.executor.multiproc_executor")
+    mod.WorkerProc = WorkerProc
+    monkeypatch.setitem(sys.modules, "vllm.v1.executor.multiproc_executor", mod)
+    _clear(monkeypatch)
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_MAIN", cpu_pinning.cpus_text(want))
+    monkeypatch.setenv("VLLM_TPU_AFFINITY_POOL_WIDTH", "1")
+    monkeypatch.setenv(
+        "VLLM_TPU_AFFINITY_TOPOLOGY",
+        ";".join(cpu_pinning.cpus_text(n) for n in cpu_pinning.host_nodes()),
+    )
+    cpu_pinning.patch_worker_spawn_affinity()
+    WorkerProc.make_worker_process(None, local_rank=0, rank=0)
+    got = set(q.get(timeout=30))
+    assert len(got) == 1 and got <= want

@@ -245,6 +245,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_AFFINITY_RAIDEN",
     "VLLM_TPU_AFFINITY_ENGINE",
     "VLLM_TPU_AFFINITY_API",
+    "VLLM_TPU_AFFINITY_TOPOLOGY",
+    "VLLM_TPU_AFFINITY_POOL_WIDTH",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.
     # TPU_RAIDEN_ADVERTISE_HOST is the pod IP in the P/D recipes, so hashing it
