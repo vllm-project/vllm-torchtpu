@@ -7534,7 +7534,7 @@ class TPURaidenConnectorWorker:
         errors: list[str] = []
         if not self.is_producer:
             errors.append("the engine is a kv_consumer")
-        elif getattr(self.config, "kv_role", None) == "kv_both":
+        elif self.config.kv_role == "kv_both":
             errors.append(
                 "the engine is kv_both (it would also receive KV into the "
                 "arena sized for its sends)"
@@ -7550,14 +7550,8 @@ class TPURaidenConnectorWorker:
             )
         for name, size in (
             ("tensor_parallel_size", self.tp_size),
-            (
-                "prefill_context_parallel_size",
-                getattr(parallel, "prefill_context_parallel_size", 1),
-            ),
-            (
-                "decode_context_parallel_size",
-                getattr(parallel, "decode_context_parallel_size", 1),
-            ),
+            ("prefill_context_parallel_size", parallel.prefill_context_parallel_size),
+            ("decode_context_parallel_size", parallel.decode_context_parallel_size),
         ):
             if int(size or 1) > 1:
                 errors.append(f"{name}={int(size)} within the stage")
@@ -7598,7 +7592,7 @@ class TPURaidenConnectorWorker:
             return 0
         errors = self._glm_producer_bounded_staging_scope_errors()
         if errors:
-            if not getattr(self, "_glm_producer_off_scope_logged", False):
+            if not self._glm_producer_off_scope_logged:
                 self._glm_producer_off_scope_logged = True
                 logger.info(
                     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 has no effect "
