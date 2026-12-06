@@ -6324,7 +6324,7 @@ def test_glm_admission_topology_rejects_unsupported_shapes(
 # ---------------------------------------------------------------------------
 
 
-def test_glm_admission_accepts_seq_along_lane_indexer_only_on_dcp_engine():
+def test_glm_admission_refuses_seq_along_lane_indexer_on_a_tp8_prefill():
     worker = _make_raiden_worker(tp_rank=0, tp_size=8, block_size=256)
     worker.named_kv_caches = {"model.layers.0.self_attn.indexer": object()}
 
