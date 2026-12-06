@@ -53,7 +53,7 @@ def prepare_ckpt(
         vh, KD, VD = layout.vh_per_rank(ex.R), layout.KD, layout.VD
         QKV = layout.qkv_per_rank(ex.R)
         taps = layout.conv_taps
-        ssm_u32_rows = (vh * KD) // 2
+        ssm_u32_rows = layout.ssm_u32_rows(ex.R)
         conv_rows = (taps * QKV) // LANES
         conv_rows_pad = layout.conv_rows_pad(ex.R)
         conv_tile = layout.conv_tile  # sublane tile rows: 16 bf16 / 8 f32
@@ -216,17 +216,22 @@ def start_scatter_seq(
         for t in range(T):
             s_km = rec_buf[slot, pl.ds(t * vh, vh)]
             if bool(interpret):
-                bf16_pairs = s_km.reshape(ssm_u32_rows, 2, VD).swapaxes(1, 2)
-                bf16_pad = (
+                # bf16: rows `2i, 2i + 1` share u32 row `i`; f32: one row each.
+                if s_km.dtype.itemsize == 2:
+                    rec_words = s_km.reshape(ssm_u32_rows, 2, VD).swapaxes(1, 2)
+                else:
+                    rec_words = s_km.reshape(ssm_u32_rows, VD)
+                rec_pad = (
                     jnp.pad(
-                        bf16_pairs,
-                        ((0, rec_u32_cap - ssm_u32_rows), (0, 0), (0, 0)),
+                        rec_words,
+                        ((0, rec_u32_cap - ssm_u32_rows),)
+                        + ((0, 0),) * (rec_words.ndim - 1),
                     )
                     if ssm_u32_rows < rec_u32_cap
-                    else bf16_pairs
+                    else rec_words
                 )
                 page_buf[slot, pl.ds(t * pps, rec_pages)] = (
-                    lax.bitcast_convert_type(bf16_pad, FP8)
+                    lax.bitcast_convert_type(rec_pad, FP8)
                     .reshape(rec_u32_cap, VD, 4)
                     .swapaxes(1, 2)
                     .reshape(rec_pages, *page_shape)

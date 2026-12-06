@@ -26,7 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, FP8
+from ..ops import F32, FP8
 from .backend import check_ckpt_bounds
 from .config import cache_exec, resolved_max_pages_per_seq
 from .layout import LANES, PoolLayout
@@ -68,18 +68,22 @@ def raw_page_to_kv(raw_page: Any) -> tuple[jax.Array, jax.Array]:
 
 
 def ssm_to_raw_pages(rec_slice: Any, layout: PoolLayout | None = None) -> jax.Array:
-    """Pack key-major `(vh, KD, VD) bf16` into the slot's recurrent pages.
+    """Pack key-major `(vh, KD, VD)` state into the slot's recurrent pages.
 
-    Returns `(rec_pages_per_slot, *kv_page_shape) fp8` (`(4, 2, 64, 4, 128)`).
+    The state is stored as `layout.rec_dtype`: bf16 rows pack in pairs per u32
+    row (each u32 lane holds rows `2i` and `2i + 1`), f32 rows are one u32 row
+    each. Returns `(rec_pages_per_slot, *kv_page_shape) fp8`
+    (`(4, 2, 64, 4, 128)` for the bf16 default).
     """
     lay = _DEFAULT_LAYOUT if layout is None else layout
     k2, h4, _, ps = lay.kv_page_shape
     cap = lay.rec_u32_rows
     vh, KD, VD = rec_slice.shape
-    ssm_u32_rows = (vh * KD) // 2
-    s_t = np.asarray(rec_slice, dtype=jnp.dtype(BF16)).reshape(vh * KD, VD)
+    per = lay.rec_per_u32
+    ssm_u32_rows = (vh * KD) // per
+    s_t = np.asarray(rec_slice, dtype=jnp.dtype(lay.rec_dtype)).reshape(vh * KD, VD)
     u32_val = (
-        s_t.reshape(ssm_u32_rows, 2, LANES)
+        s_t.reshape(ssm_u32_rows, per, LANES)
         .transpose(0, 2, 1)
         .copy()
         .view(np.uint32)
@@ -102,9 +106,10 @@ def raw_pages_to_ssm(
     VD: int = 128,
     layout: PoolLayout | None = None,
 ) -> jax.Array:
-    """Unpack `(rec_pages_per_slot, *kv_page_shape) fp8` into `(vh, KD, VD) bf16`."""
+    """Unpack `(rec_pages_per_slot, *kv_page_shape) fp8` into `(vh, KD, VD)`
+    of `layout.rec_dtype` (the inverse of `ssm_to_raw_pages`)."""
     lay = _DEFAULT_LAYOUT if layout is None else layout
-    ssm_u32_rows = (vh * KD) // 2
+    ssm_u32_rows = (vh * KD) // lay.rec_per_u32
     arr_u8 = np.asarray(raw_4pages).view(np.uint8)
     u32_val = (
         arr_u8.transpose(0, 1, 2, 4, 3)
@@ -112,13 +117,13 @@ def raw_pages_to_ssm(
         .view(np.uint32)
         .reshape(lay.rec_u32_rows, LANES)[:ssm_u32_rows, :]
     )
-    bf16_pairs = (
+    rows = (
         u32_val.reshape(ssm_u32_rows, LANES, 1)
-        .view(jnp.dtype(BF16))
+        .view(jnp.dtype(lay.rec_dtype))
         .transpose(0, 2, 1)
         .reshape(vh, KD, VD)
     )
-    return jnp.asarray(bf16_pairs)
+    return jnp.asarray(rows)
 
 
 def conv_to_raw_page(taps_qkv: Any, layout: PoolLayout | None = None) -> jax.Array:
@@ -352,7 +357,7 @@ def pool_to_states(
         vh, KD, VD = layout.vh_per_rank(R), layout.KD, layout.VD
         QKV = layout.qkv_per_rank(R)
         ngdn = layout.num_recurrent_layers
-        rec_out = np.zeros((R, ngdn, B * vh, KD, VD), dtype=jnp.dtype(BF16))
+        rec_out = np.zeros((R, ngdn, B * vh, KD, VD), dtype=jnp.dtype(layout.rec_dtype))
         conv_out = np.zeros((R, ngdn, NS, T, layout.conv_taps, QKV), dtype=np.float32)
     else:
         ckpt_is_3d = False

@@ -886,7 +886,8 @@ def _check_cliff_single_and_group_scopes(
 def test_all_four_fusion_scopes_reachable() -> None:
     """Prove `whole_step`, `single_layer`, `layer_group`, and `per_op` each win."""
     qwen_bf16 = advisor.resolve_model_profile("qwen3.5-397b")
-    qwen_fp32 = dataclasses.replace(qwen_bf16, state_dtype="fp32")
+    # A state dtype the core does not store (f32 and bf16 GDN state are core).
+    qwen_fp32 = dataclasses.replace(qwen_bf16, state_dtype="fp16")
     small_dense = _small_dense_profile()
     large_dense = models.finalize_model_profile(
         advisor.ModelProfile(

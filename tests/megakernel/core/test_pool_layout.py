@@ -158,4 +158,35 @@ def test_layout_f32_conv_geometry_and_in_kernel_windows():
     with pytest.raises(MegakernelConfigError, match="bf16 or f32"):
         replace(bf16, conv_dtype=jnp.float16).validate()
     with pytest.raises(MegakernelConfigError, match="recurrent checkpoints"):
-        replace(bf16, rec_dtype=jnp.float32).validate()
+        replace(bf16, rec_dtype=jnp.float16).validate()
+
+
+def test_layout_f32_recurrent_state_geometry():
+    """An f32 recurrent state (vLLM's `mamba_ssm_cache_dtype="float32"`) takes
+    one u32 row per state row, twice the bf16 bytes: at Qwen3.5 TP8 (8 value
+    heads of 128 x 128 per rank) that is 1024 u32 rows, 8 recurrent pages, so
+    the conv page moves to page 8 of a 9-page slot. It is validated for 4 or 8
+    recurrent pages; bf16 stays at 4."""
+    bf16 = replace(_layout(3), kh=16, vh=64, conv_dtype=jnp.float32)
+    f32 = replace(bf16, rec_dtype=jnp.float32, rec_pages_per_slot=8)
+    assert (bf16.rec_itemsize, f32.rec_itemsize) == (2, 4)
+    assert (bf16.rec_per_u32, f32.rec_per_u32) == (2, 1)
+    assert (bf16.ssm_u32_rows(8), f32.ssm_u32_rows(8)) == (512, 1024)
+    assert (bf16.rec_u32_rows, f32.rec_u32_rows) == (512, 1024)
+    assert f32.pages_per_slot == 9 and f32.conv_page == 8
+    assert f32.reserved_pages == 27 and f32.page_base(7, 2, 2) == 7 * 27 + 18
+    split = with_cache(_exec(R=8, B=8, T=4), paged_kv=True)
+    bf16.validate(split)
+    f32.validate(split)
+    f32.validate(with_cache(split, pool_gather=True))
+    # Four pages hold only half of an f32 state at R=8, enough at R=16.
+    short = replace(f32, rec_pages_per_slot=4)
+    with pytest.raises(MegakernelConfigError, match="exceeds 4 recurrent pages"):
+        short.validate(split)
+    short.validate(with_cache(_exec(R=16, B=8, T=4), paged_kv=True))
+    for bad in (
+        replace(f32, rec_pages_per_slot=6),
+        replace(bf16, rec_pages_per_slot=8),
+    ):
+        with pytest.raises(MegakernelConfigError, match="recurrent \\+"):
+            bad.validate()

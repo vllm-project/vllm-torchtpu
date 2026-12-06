@@ -25,7 +25,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec
-from ..ops import BF16, FP8, I32
+from ..ops import FP8, I32
 from .backend import check_ckpt_bounds, resolve_active_seqs
 from .checks import check_step_pool_metadata
 from .config import cache_exec
@@ -177,7 +177,7 @@ def scatter_pool_states(
         scratch.update(
             {
                 "page_buf": pltpu.VMEM((2, pps * T, *page_shape), FP8),
-                "rec_buf": pltpu.VMEM((2, T * vh, KD, VD), BF16),
+                "rec_buf": pltpu.VMEM((2, T * vh, KD, VD), layout.rec_dtype),
                 "conv_buf": pltpu.VMEM(conv_buf_shape, conv_buf_dt),
                 "sem_in": pltpu.SemaphoreType.DMA((2, 2)),
                 "sem_p": pltpu.SemaphoreType.DMA((2, T)),
@@ -270,6 +270,9 @@ def scatter_pool_states(
         knew = jnp.clip(knew, -448.0, 448.0).astype(FP8)
     if vnew.dtype != FP8:
         vnew = jnp.clip(vnew, -448.0, 448.0).astype(FP8)
+    if has_gdn and rec is not None and rec.dtype != layout.rec_dtype:
+        # The kernel copies `rec` into its `layout.rec_dtype` VMEM buffer as is.
+        rec = rec.astype(layout.rec_dtype)
     if not bool(interpret):
         knew = pltpu.with_memory_space_constraint(knew, pltpu.HBM)
         vnew = pltpu.with_memory_space_constraint(vnew, pltpu.HBM)

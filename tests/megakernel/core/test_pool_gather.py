@@ -95,7 +95,7 @@ def _random_states(lay: PoolLayout, ex: ExecSpec, seed: int) -> dict[str, jax.Ar
         "conv": _bf16_f32(k[2], (R, ngdn, NS, lay.conv_taps, qkv)),
         "rec": (
             jax.random.normal(k[3], (R, ngdn, NS * vh, lay.KD, lay.VD)) * 0.1
-        ).astype(jnp.bfloat16),
+        ).astype(lay.rec_dtype),
     }
 
 

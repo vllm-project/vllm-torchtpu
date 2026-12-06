@@ -49,6 +49,8 @@ from .decls import (
     bind_gdn_module,
     gdn_cache_decl,
     gdn_hf_params,
+    gdn_state_dtype,
+    gdn_state_dtype_name,
     resolve_gdn_binding,
     validate_gdn_gate,
     validate_gdn_options,
@@ -102,6 +104,7 @@ class GDNModule(Module):
         prefix: str = "linear_attn",
         gate: str | None = None,
         weight_dtypes: Mapping[str, str] | None = None,
+        state_dtype: str | None = None,
     ) -> None:
         self.pool_layout = pool_layout
         self.geometry = geometry
@@ -121,6 +124,12 @@ class GDNModule(Module):
             opts["gate"] = self.gate
         if weight_dtypes is not None:
             opts["weight_dtypes"] = self.weight_dtypes
+        # Recurrent state storage dtype ("bf16" default, or "f32").
+        self.state_dtype = (
+            None if state_dtype is None else gdn_state_dtype_name(state_dtype)
+        )
+        if self.state_dtype is not None:
+            opts["state_dtype"] = self.state_dtype
         self._validate_options(opts)  # kept to match GQAModule
         self.options = FrozenDict(opts)
 
@@ -137,6 +146,13 @@ class GDNModule(Module):
             return self._explicit_gate
         g_gate = _geom_gate(g if g is not None else self.geometry)
         return validate_gdn_gate(g_gate) if g_gate is not None else self.gate
+
+    def rec_dtype(self, g: Any = None) -> Any:
+        """Recurrent state dtype (`pool_layout.rec_dtype` when bound)."""
+        del g
+        if self.pool_layout is not None:
+            return self.pool_layout.rec_dtype
+        return gdn_state_dtype(self.state_dtype)
 
     def conv_dtype(self, g: Any) -> Any:
         """Pooled conv window dtype (`pool_layout.conv_dtype` when bound)."""
@@ -243,7 +259,10 @@ class GDNModule(Module):
         return [
             StateDecl("conv", shape=conv_shape, dtype=F32, access="rw"),
             StateDecl(
-                "rec", shape=(ex.NS * lay.vh, lay.KD, lay.VD), dtype=BF16, access="rw"
+                "rec",
+                shape=(ex.NS * lay.vh, lay.KD, lay.VD),
+                dtype=self.rec_dtype(g),
+                access="rw",
             ),
         ]
 
@@ -264,7 +283,7 @@ class GDNModule(Module):
                 StateDecl(
                     "rec_ckpt",
                     shape=(ex.B * lay.vh, lay.KD, lay.VD),
-                    dtype=BF16,
+                    dtype=self.rec_dtype(g),
                     access="w",
                 ),
             ]
@@ -273,7 +292,10 @@ class GDNModule(Module):
                 "conv", shape=(round_up(taps * ex.B, 8), lay.QKV), dtype=F32, access="w"
             ),
             StateDecl(
-                "rec", shape=(ex.B * lay.vh, lay.KD, lay.VD), dtype=BF16, access="w"
+                "rec",
+                shape=(ex.B * lay.vh, lay.KD, lay.VD),
+                dtype=self.rec_dtype(g),
+                access="w",
             ),
         ]
 
@@ -308,6 +330,7 @@ class GDNModule(Module):
             gate=self._effective_gate(g),
             in_scaled=(self.weight_dtypes["lin_in"] == "fp8"),
             out_scaled=(self.weight_dtypes["lin_out"] == "fp8"),
+            rec_dtype=self.rec_dtype(g),
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
@@ -316,9 +339,9 @@ class GDNModule(Module):
             return fused_io().gdn_fused_scratch(ex, gp, plan)
         scr: dict[str, Any] = {
             "recb": (
-                pltpu.VMEM((gp.NRB, gp.CBV, gp.KD, gp.VD), BF16)
+                pltpu.VMEM((gp.NRB, gp.CBV, gp.KD, gp.VD), gp.rec_dtype)
                 if gp.GCH
-                else pltpu.VMEM((ex.B * gp.vh, gp.KD, gp.VD), BF16)
+                else pltpu.VMEM((ex.B * gp.vh, gp.KD, gp.VD), gp.rec_dtype)
             ),
             "sbuf": pltpu.VMEM((gp.vh, gp.KD, gp.VD), F32),
             "convb": pltpu.VMEM(
@@ -437,14 +460,19 @@ class GDNModule(Module):
         )
 
     def cache_decl(self, g: Any = None) -> RecurrentCacheDecl:
-        return gdn_cache_decl(self._require_geometry(g))
+        return gdn_cache_decl(self._require_geometry(g), self.state_dtype)
 
     def init_logical_states(
         self, key: Any, g: Any, ex: ExecSpec, n_layers: int
     ) -> dict[str, Any]:
         geom = self._require_geometry(g)
         return gdn_init_logical_states(
-            key, geom, ex, n_layers, conv_taps=self.cache_decl(geom).conv_taps
+            key,
+            geom,
+            ex,
+            n_layers,
+            conv_taps=self.cache_decl(geom).conv_taps,
+            rec_dtype=self.rec_dtype(geom),
         )
 
     def pack_logical_states(
@@ -452,7 +480,11 @@ class GDNModule(Module):
     ) -> dict[str, Any]:
         geom = self._require_geometry(g)
         return gdn_pack_logical_states(
-            logical_states, geom, ex, conv_taps=self.cache_decl(geom).conv_taps
+            logical_states,
+            geom,
+            ex,
+            conv_taps=self.cache_decl(geom).conv_taps,
+            rec_dtype=self.rec_dtype(geom),
         )
 
     def unpack_kernel_states(
@@ -479,4 +511,5 @@ class GDNModule(Module):
         )
         geom = self._require_geometry(g)
         kw.setdefault("gate", self._effective_gate(geom))
+        kw.setdefault("rec_dtype", self.rec_dtype(geom))
         return gdn_reference(params, x, state, g=geom, **kw)

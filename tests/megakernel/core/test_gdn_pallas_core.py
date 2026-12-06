@@ -133,9 +133,9 @@ def _gdn_core_scratch(gp: GDNParams, ex: ExecSpec, sm_width: int) -> dict[str, A
         "mix": pltpu.VMEM((ex.MB, gp.Z), F32),
         "sm": pltpu.VMEM((1, 1, sm_width), F32),
         "recb": (
-            pltpu.VMEM((gp.NRB, gp.CBV, gp.KD, gp.VD), BF16)
+            pltpu.VMEM((gp.NRB, gp.CBV, gp.KD, gp.VD), gp.rec_dtype)
             if gp.GCH
-            else pltpu.VMEM((ex.B * gp.vh, gp.KD, gp.VD), BF16)
+            else pltpu.VMEM((ex.B * gp.vh, gp.KD, gp.VD), gp.rec_dtype)
         ),
         "sbuf": pltpu.VMEM((gp.vh, gp.KD, gp.VD), F32),
         "convb": pltpu.VMEM((ex.NS, gp.HR, gp.QKV) if ex.VER else (gp.CR, gp.QKV), F32),
@@ -185,6 +185,7 @@ def _run_gdn_pallas_case(
     gdn_bufs: int,
     gpr: bool = False,
     conv_dtype: Any = F32,
+    rec_dtype: Any = BF16,
     interpret: bool = True,
 ) -> None:
     tiles = dataclasses.replace(
@@ -218,6 +219,7 @@ def _run_gdn_pallas_case(
             slots_per_pool=1,
             kh=g.KH,
             vh=g.VH,
+            rec_dtype=rec_dtype,
             rec_pages_per_slot=4,
             conv_pages_per_slot=1,
             conv_taps=3,
@@ -266,7 +268,15 @@ def _run_gdn_pallas_case(
         gdn_head_major=head_major,
     )
     gp = derive_params(
-        g, ex, p, tt, "fake_gqa", gate="silu", in_scaled=False, out_scaled=False
+        g,
+        ex,
+        p,
+        tt,
+        "fake_gqa",
+        gate="silu",
+        in_scaled=False,
+        out_scaled=False,
+        rec_dtype=rec_dtype,
     )
     assert gp.GCH is chunked and gp.head_major is head_major and gp.GPR is gpr
 
@@ -407,7 +417,7 @@ def _run_gdn_pallas_case(
         out_shape=[
             jax.ShapeDtypeStruct((ex.MB, gp.Z), F32),
             jax.ShapeDtypeStruct(conv_sh, conv_out_dt),
-            jax.ShapeDtypeStruct(rec_out_sh, BF16),
+            jax.ShapeDtypeStruct(rec_out_sh, rec_dtype),
         ],
         in_specs=in_specs,
         out_specs=[
@@ -431,10 +441,12 @@ def _run_gdn_pallas_case(
         sm = sm.at[:, :, o_sm : o_sm + w_sm].set(base)
     sm = sm + jax.random.normal(keys[2], sm.shape, dtype=F32) * 0.05
 
-    st_raw = gdn_init_logical_states(keys[3], g, ex, n_layers=1, conv_taps=3)
+    st_raw = gdn_init_logical_states(
+        keys[3], g, ex, n_layers=1, conv_taps=3, rec_dtype=rec_dtype
+    )
     st_log = {
         "conv": st_raw["conv"] * 8.0,
-        "rec": (st_raw["rec"].astype(F32) * 8.0).astype(BF16),
+        "rec": (st_raw["rec"].astype(F32) * 8.0).astype(rec_dtype),
     }
 
     if gpr:
@@ -467,7 +479,9 @@ def _run_gdn_pallas_case(
             "rec": st_log["rec"].at[:, :, -1].set(0.0),
         }
     else:
-        st_packed = gdn_pack_logical_states(st_log, g, ex, conv_taps=3)
+        st_packed = gdn_pack_logical_states(
+            st_log, g, ex, conv_taps=3, rec_dtype=rec_dtype
+        )
         mix_out, conv_out, rec_out = jax.jit(call)(
             x_in, w_in, sm, st_packed["conv"], st_packed["rec"]
         )
@@ -478,7 +492,9 @@ def _run_gdn_pallas_case(
         o_sm, w_sm = p.smalls_layout[fname]
         ref_params[fname] = sm[:, 0, o_sm : o_sm + w_sm]
     with jax.default_device(jax.devices("cpu")[0]):
-        ref_out, ref_st = gdn_reference(ref_params, x_in[:B], st_ref_in, g=g, ex=ex)
+        ref_out, ref_st = gdn_reference(
+            ref_params, x_in[:B], st_ref_in, g=g, ex=ex, rec_dtype=rec_dtype
+        )
 
     assert float(jnp.max(jnp.abs(ref_out))) >= 0.25
     assert float(jnp.max(jnp.abs(ref_st[rec_out_key][0].astype(F32)))) >= 0.25
@@ -533,6 +549,20 @@ def _run_gdn_pallas_case(
         rtol=bf16_2ulp,
         atol=1e-2,
     )
+    assert rec_out.dtype == jnp.dtype(rec_dtype)
+    if jnp.dtype(rec_dtype) == jnp.dtype(F32):
+        # An f32 state is never rounded to bf16: the kernel's f32 state matches
+        # the f32 reference to f32 accumulation-order differences (a bf16 ULP
+        # of these states is ~1e-2).
+        rec_tol = 1e-4 if interpret else 1e-3
+        np.testing.assert_allclose(
+            np.asarray(rec_out[0], np.float32),
+            np.asarray(ref_st[rec_out_key][0], np.float32),
+            rtol=rec_tol,
+            atol=rec_tol,
+        )
+        rec_np = np.asarray(rec_out[0], np.float32)
+        assert np.mean(rec_np != np.asarray(rec_out[0].astype(BF16), np.float32)) > 0.5
     # Must-fail control: a dropped delta update (keeping initial rec state) must fail
     if T == 1:
         init_rec = st_ref_in["rec"][0, 0].reshape(B * gp.vh, gp.KD, gp.VD).astype(F32)
@@ -566,10 +596,12 @@ def _run_gdn_pallas_case(
         "verify_t4_b24_ring_nrb2",
     ],
 )
+@pytest.mark.parametrize("rec_dtype", [BF16, F32], ids=["rec_bf16", "rec_f32"])
 def test_gdn_pallas_core_conv_and_recurrence_match_reference(
-    T: int, B: int, chunked: bool, head_major: bool, gdn_bufs: int
+    T: int, B: int, chunked: bool, head_major: bool, gdn_bufs: int, rec_dtype: Any
 ):
-    """Execute `gdn_in`, `conv_step`, `gdn_rec`, and `gdn_rec_chunked` in Pallas."""
+    """Execute `gdn_in`, `conv_step`, `gdn_rec`, and `gdn_rec_chunked` in Pallas,
+    with the recurrent state stored as bf16 or f32."""
     _run_gdn_pallas_case(
         T=T,
         B=B,
@@ -577,13 +609,16 @@ def test_gdn_pallas_core_conv_and_recurrence_match_reference(
         head_major=head_major,
         gdn_bufs=gdn_bufs,
         gpr=False,
+        rec_dtype=rec_dtype,
         interpret=True,
     )
 
 
+@pytest.mark.parametrize("rec_dtype", [BF16, F32], ids=["rec_bf16", "rec_f32"])
 @pytest.mark.parametrize("conv_dtype", [BF16, F32], ids=["bf16_conv", "f32_conv"])
-def test_gdn_pallas_core_gpr_gather_matches_reference(conv_dtype: Any):
-    """Verify in-kernel gather (`GPR=True`) with bf16/f32 conv and an inactive seq."""
+def test_gdn_pallas_core_gpr_gather_matches_reference(conv_dtype: Any, rec_dtype: Any):
+    """Verify in-kernel gather (`GPR=True`) with bf16/f32 conv, bf16/f32
+    recurrent state and an inactive seq."""
     _run_gdn_pallas_case(
         T=4,
         B=8,
@@ -592,11 +627,13 @@ def test_gdn_pallas_core_gpr_gather_matches_reference(conv_dtype: Any):
         gdn_bufs=2,
         gpr=True,
         conv_dtype=conv_dtype,
+        rec_dtype=rec_dtype,
         interpret=True,
     )
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("rec_dtype", [BF16, F32], ids=["rec_bf16", "rec_f32"])
 @pytest.mark.parametrize(
     ("T", "B", "chunked", "head_major", "gdn_bufs", "gpr", "conv_dtype"),
     [
@@ -626,6 +663,7 @@ def test_gdn_pallas_core_on_tpu(
     gdn_bufs: int,
     gpr: bool,
     conv_dtype: Any,
+    rec_dtype: Any,
 ):
     """Run GDN Pallas conv and recurrence paths on TPU (`interpret=False`)."""
     try:
@@ -643,5 +681,6 @@ def test_gdn_pallas_core_on_tpu(
             gdn_bufs=gdn_bufs,
             gpr=gpr,
             conv_dtype=conv_dtype,
+            rec_dtype=rec_dtype,
             interpret=False,
         )

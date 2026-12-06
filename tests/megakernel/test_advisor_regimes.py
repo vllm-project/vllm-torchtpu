@@ -99,35 +99,36 @@ def _assert_qwen_auto_sweeps() -> tuple[
     advisor.AdvisorSweepReport,
     advisor.AdvisorSweepReport,
 ]:
-    """Assert Qwen3.5 fp32 vs default bf16 auto-parallelism 12-regime sweeps."""
-    qwen_fp32 = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="fp32")
-    sweep_fp32 = advisor.advise_regimes(
-        qwen_fp32,
+    """Assert Qwen3.5 fp16-state (a state dtype the core does not store) vs
+    default bf16 auto-parallelism 12-regime sweeps."""
+    qwen_fp16 = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="fp16")
+    sweep_fp16 = advisor.advise_regimes(
+        qwen_fp16,
         "tpu7x",
         options=advisor.RegimeSweepOptions(deployment_preset=False),
     )
-    assert sweep_fp32.parallelism.auto_selected is True
-    assert (sweep_fp32.parallelism.tp, sweep_fp32.parallelism.ep) == (8, 8)
-    assert "2x2x1" in sweep_fp32.parallelism.topology
-    assert len(sweep_fp32.regimes) == EXPECTED_DEFAULT_REGIMES
-    fp32_by_label = {entry.label: entry for entry in sweep_fp32.regimes}
-    fp32_small = fp32_by_label["Decode Small (B=4, T=1, 4K)"]
+    assert sweep_fp16.parallelism.auto_selected is True
+    assert (sweep_fp16.parallelism.tp, sweep_fp16.parallelism.ep) == (8, 8)
+    assert "2x2x1" in sweep_fp16.parallelism.topology
+    assert len(sweep_fp16.regimes) == EXPECTED_DEFAULT_REGIMES
+    fp16_by_label = {entry.label: entry for entry in sweep_fp16.regimes}
+    fp16_small = fp16_by_label["Decode Small (B=4, T=1, 4K)"]
     _assert_core_readiness_entry(
-        fp32_small,
+        fp16_small,
         recommended_scope="whole_step",
         core_support="outside_core_limits",
         core_ready=False,
         core_ready_scope="per_op",
     )
-    assert "kv_or_state_dtype_not_in_core" in fp32_small.core_blockers
-    assert "hypothetical_best" not in fp32_small.to_dict()
-    fp32_whole_scope = next(
+    assert "kv_or_state_dtype_not_in_core" in fp16_small.core_blockers
+    assert "hypothetical_best" not in fp16_small.to_dict()
+    fp16_whole_scope = next(
         scope_dict
-        for scope_dict in fp32_small.scopes
+        for scope_dict in fp16_small.scopes
         if scope_dict["scope"] == "whole_step"
     )
-    assert fp32_whole_scope["support"] == "outside_core_limits"
-    whole_blockers = cast("list[str] | tuple[str, ...]", fp32_whole_scope["blockers"])
+    assert fp16_whole_scope["support"] == "outside_core_limits"
+    whole_blockers = cast("list[str] | tuple[str, ...]", fp16_whole_scope["blockers"])
     assert "kv_or_state_dtype_not_in_core" in whole_blockers
 
     qwen_bf16 = advisor.resolve_model_profile("qwen3.5-397b")
@@ -137,7 +138,7 @@ def _assert_qwen_auto_sweeps() -> tuple[
         "tpu7x",
         options=advisor.RegimeSweepOptions(deployment_preset=False),
     )
-    return fp32_by_label, sweep_fp32, sweep_bf16
+    return fp16_by_label, sweep_fp16, sweep_bf16
 
 
 def _assert_qwen_bf16_regimes(bf16_by_label: Mapping[str, advisor.RegimeEntry]) -> None:
@@ -187,7 +188,7 @@ def _assert_qwen_bf16_regimes(bf16_by_label: Mapping[str, advisor.RegimeEntry]) 
 
 def test_bare_minimum_auto_parallelism_and_regime_table() -> None:
     """Verify auto-parallelism 12-regime sweep, state_dtype core gate, and table."""
-    fp32_by_label, sweep_fp32, sweep_bf16 = _assert_qwen_auto_sweeps()
+    fp16_by_label, sweep_fp16, sweep_bf16 = _assert_qwen_auto_sweeps()
     _assert_qwen_bf16_regimes({entry.label: entry for entry in sweep_bf16.regimes})
 
     sweep_dcp = advisor.advise_regimes(
@@ -199,7 +200,7 @@ def test_bare_minimum_auto_parallelism_and_regime_table() -> None:
     dcp_by_label = {entry.label: entry for entry in sweep_dcp.regimes}
     assert (
         dcp_by_label["Long Prefill (B=1, T=4096)"].active_tokens
-        == fp32_by_label["Long Prefill (B=1, T=4096)"].active_tokens // 2
+        == fp16_by_label["Long Prefill (B=1, T=4096)"].active_tokens // 2
     )
 
     sweep_k3 = advisor.advise_regimes("kimi-k3", "tpu7x")
@@ -213,7 +214,7 @@ def test_bare_minimum_auto_parallelism_and_regime_table() -> None:
         core_ready=False,
         core_ready_scope="per_op",
     )
-    assert "kv_or_state_dtype_not_in_core" in k3_small.core_blockers
+    assert "family_not_in_core" in k3_small.core_blockers
     _assert_core_readiness_entry(
         sweep_k3.regimes[-1],
         recommended_scope="layer_group",
@@ -235,9 +236,9 @@ def test_bare_minimum_auto_parallelism_and_regime_table() -> None:
     ):
         assert marker in table_text
 
-    fp32_table_text = advisor.format_regime_table(sweep_fp32)
-    assert "outside_core_limits" in fp32_table_text
-    assert "kv_or_state_dtype_not_in_core" in fp32_table_text
+    fp16_table_text = advisor.format_regime_table(sweep_fp16)
+    assert "outside_core_limits" in fp16_table_text
+    assert "kv_or_state_dtype_not_in_core" in fp16_table_text
 
 
 @pytest.mark.parametrize(
@@ -525,16 +526,16 @@ def test_cli_json_and_plain_text_outputs(
     )
     assert default_payload["core_blockers"] == []
 
-    assert advisor.main([*base_args, "--state-dtype", "fp32"]) == 0
-    fp32_payload = json.loads(capsys.readouterr().out)
+    assert advisor.main([*base_args, "--state-dtype", "fp16"]) == 0
+    fp16_payload = json.loads(capsys.readouterr().out)
     _assert_cli_core_json_fields(
-        fp32_payload,
+        fp16_payload,
         core_support="outside_core_limits",
         core_ready=False,
         core_ready_scope="per_op",
         build_megakernel=True,
     )
-    assert "kv_or_state_dtype_not_in_core" in fp32_payload["core_blockers"]
+    assert "kv_or_state_dtype_not_in_core" in fp16_payload["core_blockers"]
 
     assert advisor.main([*base_args, "--state-dtype", "bf16"]) == 0
     bf16_payload = json.loads(capsys.readouterr().out)
@@ -941,14 +942,16 @@ def _assert_qwen_disagg_regimes() -> advisor.AdvisorSweepReport:
     q_fp32_med = {entry.label: entry for entry in q_fp32_sweep.regimes}[
         "Decode Med (B=16, T=1, 4K)"
     ]
+    # f32 GDN state is a core recurrent state dtype (`GDNModule(state_dtype=
+    # "f32")`): the medium decode regime stays core ready.
     _assert_core_readiness_entry(
         q_fp32_med,
         recommended_scope="whole_step",
-        core_support="outside_core_limits",
-        core_ready=False,
-        core_ready_scope="per_op",
+        core_support="within_core_limits",
+        core_ready=True,
+        core_ready_scope="whole_step",
     )
-    assert "kv_or_state_dtype_not_in_core" in q_fp32_med.core_blockers
+    assert q_fp32_med.core_blockers == ()
     q_fp32_sat = next(
         entry
         for entry in q_fp32_sweep.regimes
@@ -1329,7 +1332,7 @@ def test_regime_entry_uses_recommended_scope_not_hypothetical() -> None:
     assert dec_small.core_support == "outside_core_limits"
     assert dec_small.core_ready is False
     assert dec_small.core_ready_scope == "per_op"
-    assert "kv_or_state_dtype_not_in_core" in dec_small.core_blockers
+    assert "family_not_in_core" in dec_small.core_blockers
     whole_sc = next(
         scope_dict
         for scope_dict in dec_small.scopes
@@ -1342,7 +1345,7 @@ def test_regime_entry_uses_recommended_scope_not_hypothetical() -> None:
     assert serialized["core_support"] == "outside_core_limits"
     assert serialized["core_ready"] is False
     assert serialized["core_ready_scope"] == "per_op"
-    assert "kv_or_state_dtype_not_in_core" in cast(
+    assert "family_not_in_core" in cast(
         "tuple[str, ...] | list[str]", serialized["core_blockers"]
     )
 
@@ -1621,7 +1624,7 @@ def test_format_report_core_readiness_and_low_gain_phrasing() -> None:
     assert "Core Blockers" in kimi_table
     assert "outside_core_limits" in kimi_table
     assert "core_ready=per_op" in kimi_table
-    assert "kv_or_state_dtype_not_in_core" in kimi_table
+    assert "family_not_in_core" in kimi_table
     assert "% vs per_op)" in kimi_table
     assert "Fusion gain (estimate)=" in kimi_table
 

@@ -228,8 +228,20 @@ def verify_core_limits_sync() -> list[str]:
         if pool_page_dtype == core_fp8_dtype
         else f"mismatch(PoolLayout={pool_page_dtype}, FP8={core_fp8_dtype})"
     )
-    pool_rec_dtype = str(jnp.dtype(pool_cfg.rec_dtype))
-    gdn_rec_dtype = str(jnp.dtype(gdn_decls.gdn_cache_decl(_GdnProbeGeom()).rec_dtype))
+    # Every recurrent state dtype the pool kernels store and GDNModule accepts.
+    pool_rec_dtype = "|".join(
+        sorted({str(jnp.dtype(d)) for d in pool_layout.VALIDATED_REC_DTYPES})
+    )
+    gdn_rec_dtype = "|".join(
+        sorted(
+            {
+                str(
+                    jnp.dtype(gdn_decls.gdn_cache_decl(_GdnProbeGeom(), name).rec_dtype)
+                )
+                for name in gdn_decls.GDN_STATE_DTYPES
+            }
+        )
+    )
     core_rec_dtype = (
         pool_rec_dtype
         if pool_rec_dtype == gdn_rec_dtype

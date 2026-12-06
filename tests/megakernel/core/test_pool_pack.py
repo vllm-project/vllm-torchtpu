@@ -36,7 +36,7 @@ def _use_cpu_default_device():
         yield
 
 
-def _layout(slots: int, num_pools: int = 2) -> PoolLayout:
+def _layout(slots: int, num_pools: int = 2, rec_dtype=jnp.bfloat16) -> PoolLayout:
     return PoolLayout(
         num_pools=num_pools,
         slots_per_pool=slots,
@@ -46,6 +46,7 @@ def _layout(slots: int, num_pools: int = 2) -> PoolLayout:
         vh=4 if slots else 0,
         KD=128,
         VD=128,
+        rec_dtype=rec_dtype,
     )
 
 
@@ -81,7 +82,7 @@ def _random_states(lay: PoolLayout, ex: ExecSpec, seed: int) -> dict[str, jax.Ar
         st["conv"] = _bf16_f32(k[2], (R, ngdn, NS, lay.conv_taps, qkv))
         st["rec"] = (
             jax.random.normal(k[3], (R, ngdn, NS * vh, lay.KD, lay.VD)) * 0.1
-        ).astype(jnp.bfloat16)
+        ).astype(lay.rec_dtype)
     return st
 
 
@@ -102,9 +103,10 @@ def _bytes(x: jax.Array) -> np.ndarray:
     return np.asarray(x).view(np.uint8)
 
 
+@pytest.mark.parametrize("rec_dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
 @pytest.mark.parametrize("name", list(SLOTS))
-def test_page_pack_unpack_roundtrip(name: str):
-    lay = _layout(SLOTS[name])
+def test_page_pack_unpack_roundtrip(name: str, rec_dtype):
+    lay = _layout(SLOTS[name], rec_dtype=rec_dtype)
     R = 2
     k = jax.random.split(jax.random.key(3), 4)
     kp = (jax.random.normal(k[0], (lay.page_size, lay.hd)) * 0.3).astype(FP8)
@@ -116,11 +118,17 @@ def test_page_pack_unpack_roundtrip(name: str):
     np.testing.assert_array_equal(_bytes(v_rt), _bytes(vp))
 
     vh, qkv = lay.vh_per_rank(R), lay.qkv_per_rank(R)
-    rec = (jax.random.normal(k[2], (vh, lay.KD, lay.VD)) * 0.1).astype(jnp.bfloat16)
+    rec = (jax.random.normal(k[2], (vh, lay.KD, lay.VD)) * 0.1).astype(rec_dtype)
     raw_rec = pool.ssm_to_raw_pages(rec, lay)
     assert raw_rec.shape == (lay.rec_pages_per_slot, *lay.kv_page_shape)
     rec_rt = pool.raw_pages_to_ssm(raw_rec, vh, lay.KD, lay.VD, lay)
-    np.testing.assert_array_equal(np.asarray(rec_rt), np.asarray(rec))
+    assert rec_rt.dtype == jnp.dtype(rec_dtype)
+    np.testing.assert_array_equal(_bytes(rec_rt), _bytes(rec))
+    if vh and jnp.dtype(rec_dtype) == jnp.float32:
+        # f32 rows are one u32 row each, in row-major order (no bf16 pairing).
+        words = _bytes(raw_rec).reshape(-1, 4, 128).transpose(0, 2, 1).copy()
+        rows = words.view(np.float32).reshape(-1, 128)[: vh * lay.KD]
+        np.testing.assert_array_equal(rows, np.asarray(rec).reshape(-1, 128))
 
     taps = _bf16_f32(k[3], (lay.conv_taps, qkv))
     raw_conv = pool.conv_to_raw_page(taps, lay)
@@ -130,12 +138,13 @@ def test_page_pack_unpack_roundtrip(name: str):
     )
 
 
+@pytest.mark.parametrize("rec_dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
 @pytest.mark.parametrize(
     "name,ckpt_ndim",
     [("slots3", 3), ("slots3", 2), ("slots1", 3), ("slots1", 2), ("kv_only", 3)],
 )
-def test_states_to_pool_roundtrip(name: str, ckpt_ndim: int):
-    lay = _layout(SLOTS[name])
+def test_states_to_pool_roundtrip(name: str, ckpt_ndim: int, rec_dtype):
+    lay = _layout(SLOTS[name], rec_dtype=rec_dtype)
     ex = _exec(R=2, B=2, T=1)
     st = _random_states(lay, ex, seed=11 + SLOTS[name])
     pt, ckpt, roff = _tables(lay, ex, ckpt_ndim)
@@ -151,6 +160,7 @@ def test_states_to_pool_roundtrip(name: str, ckpt_ndim: int):
     if not lay.has_recurrent:
         assert "rec" not in out and "conv" not in out
         return
+    assert out["rec"].dtype == jnp.dtype(rec_dtype)
     np.testing.assert_array_equal(np.asarray(out["rec"]), np.asarray(st["rec"]))
     np.testing.assert_array_equal(
         np.asarray(out["conv"][:, :, :, 0]), np.asarray(st["conv"])

@@ -537,7 +537,11 @@ def test_shipped_presets_all_scopes_and_phases_satisfy_physics_invariants(
         if est.scope == "whole_step":
             if phase not in constants.FUSED_ELIGIBLE_PHASES:
                 assert "phase_not_in_core" in est.blockers
-            if profile.num_linear_layers > 0 and profile.state_dtype.lower() != "bf16":
+            if (
+                profile.num_linear_layers > 0
+                and profile.state_dtype.lower()
+                not in constants.CORE_SUPPORTED_STATE_DTYPES
+            ):
                 assert "kv_or_state_dtype_not_in_core" in est.blockers
             if models.has_dsa_profile(profile):
                 assert "family_not_in_core" in est.blockers
@@ -956,7 +960,7 @@ def _apply_sync_drift_patch(monkeypatch: pytest.MonkeyPatch, drift_kind: str) ->
         "recurrent_state_dtype": (
             spec_bridge,
             "CORE_STATE_DTYPE_ALIASES",
-            {**constants.CORE_STATE_DTYPE_ALIASES, "fp32": "float32"},
+            {**constants.CORE_STATE_DTYPE_ALIASES, "fp16": "float16"},
         ),
     }
     if drift_kind in ("core_pool_page_dtype", "core_gdn_rec_dtype"):
@@ -972,9 +976,11 @@ def _apply_sync_drift_patch(monkeypatch: pytest.MonkeyPatch, drift_kind: str) ->
                 spec_bridge.pool_layout, "PoolLayout", lambda: fake_pool
             )
         else:
-            fake_decl = types.SimpleNamespace(rec_dtype=spec_bridge.jnp.float32)
+            fake_decl = types.SimpleNamespace(rec_dtype=spec_bridge.jnp.float16)
             monkeypatch.setattr(
-                spec_bridge.gdn_decls, "gdn_cache_decl", lambda _geom: fake_decl
+                spec_bridge.gdn_decls,
+                "gdn_cache_decl",
+                lambda _geom, _state_dtype=None: fake_decl,
             )
         return
     target, attr_name, value = simple_patches[drift_kind]
@@ -1558,7 +1564,7 @@ def test_core_legality_gates(model_slug: str) -> None:
         assert "kv_or_state_dtype_not_in_core" in bad_kv_whole.blockers
 
     if profile.num_linear_layers > 0:
-        for bad_state in ("fp8", "fp32"):
+        for bad_state in ("fp8", "fp16"):
             bad_st_prof = advisor.resolve_model_profile(
                 model_slug, kv_dtype="fp8_e4m3fn", state_dtype=bad_state
             )
