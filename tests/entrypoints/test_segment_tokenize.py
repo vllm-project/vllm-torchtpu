@@ -202,6 +202,19 @@ def test_cache_is_bounded():
         assert seg._cached_tokens <= 500
 
 
+def test_cached_pieces_leave_the_cyclic_collector():
+    tok = _toy_tokenizer()
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000)
+    rng = random.Random(5)
+    text = _random_text(rng, 40)
+    want = tok.encode(text, add_special_tokens=False).ids
+    assert seg.encode(text) == want
+    assert seg._cache and all(type(ids) is tuple for ids in seg._cache.values())
+    gc.collect()
+    assert not any(gc.is_tracked(ids) for ids in seg._cache.values())
+    assert seg.encode(text) == want  # served from the cache
+
+
 def test_shared_backend_truncation_does_not_leak():
     tok = _toy_tokenizer()
     seg = SegmentTokenizer(tok, max_cached_tokens=10_000)

@@ -73,6 +73,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -399,15 +400,18 @@ class SegmentTokenizer:
                 "prefix-tree regex; splitting with a longest-first alternation."
             )
             self._split = re.compile("|".join(re.escape(a) for a in alts))
-        # Cached pieces are lists over one shared table of int objects: 8 B
+        # Cached pieces are tuples over one shared table of int objects: 8 B
         # per cached token, and ``list.extend`` copies pointers instead of
-        # boxing a fresh int per token.
+        # boxing a fresh int per token. A tuple of ints leaves the cyclic
+        # collector's lists after its first collection, so a full collection
+        # of the API server does not walk the cache (up to tens of millions of
+        # pointers) each time.
         vocab = max(
             self._backend.get_vocab_size(with_added_tokens=True),
             max(added, default=0) + 1,
         )
         self._ints = list(range(vocab))
-        self._cache: OrderedDict[str, list[int]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[int, ...]] = OrderedDict()
         self._cached_tokens = 0
         self._max_cached_tokens = max_cached_tokens
         self._lock = threading.Lock()
@@ -474,7 +478,7 @@ class SegmentTokenizer:
             pieces.append((False, text[pos:]))
 
         with self._lock:
-            found: dict[str, list[int]] = {}
+            found: dict[str, Sequence[int]] = {}
             todo: list[str] = []
             for is_added, piece in pieces:
                 if is_added or piece in found:
@@ -496,10 +500,10 @@ class SegmentTokenizer:
                 )
             )
             for piece, cut in zip(todo, parts):
-                ids: list[int] = []
+                piece_ids: list[int] = []
                 for _ in cut:
-                    ids.extend(map(self._ints.__getitem__, next(encs).ids))
-                found[piece] = ids
+                    piece_ids.extend(map(self._ints.__getitem__, next(encs).ids))
+                found[piece] = piece_ids
             with self._lock:
                 for piece in todo:
                     if len(piece) >= _MIN_CACHED_CHARS:
@@ -515,12 +519,12 @@ class SegmentTokenizer:
                 out.extend(found[piece])
         return TokenizedPrompt(text, out, token_starts, token_ends, ids_through_token)
 
-    def _insert(self, piece: str, ids: list[int]) -> None:
+    def _insert(self, piece: str, ids: Sequence[int]) -> None:
         if len(ids) > self._max_cached_tokens:
             return
         if piece in self._cache:
             return
-        self._cache[piece] = ids
+        self._cache[piece] = tuple(ids)
         self._cached_tokens += len(ids)
         while self._cached_tokens > self._max_cached_tokens:
             _, old = self._cache.popitem(last=False)
