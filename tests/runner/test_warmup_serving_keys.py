@@ -143,8 +143,9 @@ def test_spec_seed_rows_are_warmed_for_serving(compiles):
         packed[0] = [5, 0, 1, 9, 5, 6, 7, 8]
         inbuild_seed.dispatch(r, [("rows", (packed,), r._mamba_copy_plan[0][1])])
 
-    assert compiles.count("spec_seed_rows") == len(LADDER)
+    warmed = compiles.count("spec_seed_rows")
     assert _serve(compiles, call) == []
+    assert warmed == len(LADDER)
     assert len(r._pending_mamba_state_copies) == len(LADDER)
 
 
