@@ -2351,7 +2351,9 @@ class W0:
         missed = [v for v in self.verdicts if v[1] and v[2]]
         logger.info(
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
-            "(fail %d, plant missed %d); hash %s; steps dropping rows at a cap %d "
+            "(fail %d, plant missed %d; the serving ones, the first of them the "
+            "first compare that counts; warm-up shadow steps %d apart, their "
+            "compare not read); hash %s; steps dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
             "refuses nothing); meta not live on %d; ex.fin not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
@@ -2363,6 +2365,7 @@ class W0:
             self.shadows,
             len(bad),
             len(missed),
+            self.counts["warmup"].get("shadow", 0),
             self.hash_state,
             self.watch.overcap_steps,
             self.watch.refusal or "no cap form stated: lanes logged only",

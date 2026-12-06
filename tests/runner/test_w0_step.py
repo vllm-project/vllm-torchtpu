@@ -1466,3 +1466,22 @@ def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
     runner._warmup_spec_batch = ok
     w.warmup(runner)
     assert hashed == [1]
+
+
+def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
+    """Ruling 163 L782: the warm-up's shadow steps (compare not read) are
+    counted apart from the serving ones, whose first is the first compare that
+    counts."""
+    w = _w0("shadow")
+    w.counts["warmup"] = {"shadow": 16, "stock:not_shadow": 16}
+    w.counts["serving"] = {"shadow": 2}
+    w.shadows, w.verdicts = 2, [(1, True, None), (2, False, None)]
+    w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
+    lines = []
+    monkeypatch.setattr(
+        w0_step.logger, "info", lambda fmt, *a: lines.append(fmt % a), raising=False
+    )
+    w.log_counts("exit")
+    (line,) = lines
+    assert "shadow steps 2 (fail 1, plant missed 0; the serving ones" in line
+    assert "warm-up shadow steps 16 apart, their compare not read" in line
