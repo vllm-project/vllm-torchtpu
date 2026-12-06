@@ -487,6 +487,7 @@ def test_quar_bind_clears_the_rows_and_asserts_the_activation_bound(monkeypatch)
     eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
     eng.ops, eng.rank = {64: op, 128: types.SimpleNamespace(flags=None)}, 0
     eng.backbone = types.SimpleNamespace(config=GLM, start_layer=0, end_layer=5)
+    eng.layer_pools = glm_pools(5, INDEXED)
     named = glm_weights()
     runner = types.SimpleNamespace(
         model=types.SimpleNamespace(
@@ -504,6 +505,33 @@ def test_quar_bind_clears_the_rows_and_asserts_the_activation_bound(monkeypatch)
     eng._bind = lambda runner: why
     with pytest.raises(ValueError, match="layer 4 shared"):
         eng.warmup(runner)
+
+
+def test_quar_bind_asserts_the_query_bound_on_the_indexer_layers_it_finds():
+    """The bind's query bound reads the same weights: a latent projection
+    scale large enough to overflow fails naming its layer and stage, and an
+    indexer layer (one with an index pool) whose wq_b scale the engine does
+    not hold fails by that parameter's name."""
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.ops, eng.rank = {64: quar_op()}, 0
+    eng.backbone = types.SimpleNamespace(config=GLM, start_layer=0, end_layer=5)
+    eng.layer_pools = glm_pools(5, INDEXED)
+    named = glm_weights()
+    runner = types.SimpleNamespace(
+        model=types.SimpleNamespace(
+            named_parameters=lambda remove_duplicate=False: iter(named.items())
+        ),
+        vllm_config=types.SimpleNamespace(kv_transfer_config=None),
+    )
+    assert eng._quar_bind(runner) is None
+    named["model.layers.2.self_attn.fused_qkv_a_proj.weight_scale"][9] = 1e33
+    why = eng._quar_bind(runner)
+    assert why.startswith("rank 0: the checkpoint's activation bound failed")
+    assert "layer 2 attention: qkv_a bound" in why
+    named["model.layers.2.self_attn.fused_qkv_a_proj.weight_scale"][9] = 1e-3
+    eng.layer_pools = glm_pools(5, (*INDEXED, 4))
+    why = eng._quar_bind(runner)
+    assert "no model.layers.4.self_attn.indexer.wq_b.weight_scale" in why
 
 
 def test_quar_bind_skips_the_bound_on_an_engine_without_a_checkpoint(monkeypatch):
@@ -540,7 +568,24 @@ GLM = types.SimpleNamespace(
     n_shared_experts=1,
     num_experts_per_tok=8,
     routed_scaling_factor=2.5,
+    q_lora_rank=2048,
+    qk_nope_head_dim=192,
 )
+# The layers of glm_weights that hold an indexer.
+INDEXED = (0, 3)
+
+
+def glm_pools(layers, indexed):
+    """Each layer's KV pools as the bind finds them: an index pool on the
+    layers in `indexed`."""
+    return [
+        types.SimpleNamespace(
+            layer=li,
+            pools={"nope": None, "rope": None}
+            | ({"index": None} if li in indexed else {}),
+        )
+        for li in range(layers)
+    ]
 
 
 def glm_weights(layers=5, dense=3):
@@ -560,6 +605,30 @@ def glm_weights(layers=5, dense=3):
         s = p + "mlp.shared_experts."
         named[s + "gate_up_proj.weight_scale"] = torch.full((256,), 1e-3)
         named[s + "down_proj.weight_scale"] = torch.full((384,), 1e-3)
+    named.update(glm_query_weights(layers))
+    return named
+
+
+def glm_query_weights(layers=5, indexed=INDEXED):
+    """The engine's weights the query bound reads, at the checkpoint's sizes
+    of magnitude (gains below 1.4, scales near 1e-3, W_UK_T and the index
+    key weights below 0.3), on this rank's shards: the q latent 2048 wide,
+    q_b 16 heads of 256, W_UK_T 4 heads."""
+    named = {}
+    for li in range(layers):
+        a = f"model.layers.{li}.self_attn."
+        named[f"model.layers.{li}.input_layernorm.weight"] = torch.full((6144,), 0.2)
+        named[a + "q_a_layernorm.weight"] = torch.full((2048,), 1.3)
+        named[a + "fused_qkv_a_proj.weight_scale"] = torch.full((2624,), 1e-3)
+        named[a + "q_b_proj.weight_scale"] = torch.full((4096,), 2e-3)
+        named[a + "mla_attn.mla_attn.W_UK_T"] = torch.full(
+            (4, 192, 512), 0.25, dtype=torch.bfloat16
+        )
+        if li in indexed:
+            named[a + "indexer.wq_b.weight_scale"] = torch.full((4096,), 4e-3)
+            named[a + "indexer.wk_weights_proj.weight"] = torch.full(
+                (160, 6144), 0.05, dtype=torch.bfloat16
+            )
     return named
 
 
@@ -608,6 +677,83 @@ def test_a_planted_bad_layer_raises_with_its_name():
         MT.check_activation_bounds(planted(5, "shared", "down", math.nan), 6144)
     with pytest.raises(ValueError, match="layer 2 dense: gate"):
         MT.check_activation_bounds(planted(2, "dense", "norm", math.inf), 6144)
+
+
+def test_query_inputs_read_each_layers_chain_from_the_weights():
+    """The input norm's and q latent norm's gains, e4m3 scales times 448, the
+    bf16 weights' largest values; the index stages on the indexed layers
+    alone; a W_UK_T quantized on load times its scale. A parameter a layer's
+    chain needs that the engine does not hold raises by name."""
+    named = glm_query_weights()
+    named["model.layers.3.self_attn.q_b_proj.weight_scale"][11] = 5e-3
+    named["model.layers.3.self_attn.indexer.wk_weights_proj.weight"][7, 9] = -0.75
+    got = mk_engine.query_inputs(named, range(5), INDEXED)
+    gain, w = got[3]
+    assert gain == {"input": pytest.approx(0.2), "q_a": pytest.approx(1.3)}
+    assert w["q_b"] == pytest.approx(448 * 5e-3)
+    assert w["qkv_a"] == pytest.approx(448 * 1e-3)
+    assert w["uk"] == 0.25 and w["wk_weights"] == 0.75
+    assert w["wq_b"] == pytest.approx(448 * 4e-3)
+    assert sorted(got[1][1]) == ["q_b", "qkv_a", "uk"]
+    uk = "model.layers.1.self_attn.mla_attn.mla_attn.W_UK_T"
+    named[uk + "_scale"] = torch.full((4, 1, 512), 0.01)
+    assert mk_engine.query_inputs(named, [1], ())[1][1]["uk"] == pytest.approx(0.0025)
+    for gone in (
+        "model.layers.4.self_attn.mla_attn.mla_attn.W_UK_T",
+        "model.layers.0.self_attn.indexer.wq_b.weight_scale",
+        "model.layers.2.self_attn.q_a_layernorm.weight",
+    ):
+        less = {k: v for k, v in named.items() if k != gone}
+        with pytest.raises(ValueError, match=f"no {gone} among"):
+            mk_engine.query_inputs(less, range(5), INDEXED)
+
+
+def test_a_planted_query_stage_raises_with_its_layer_and_stage():
+    """The checkpoint's sizes of magnitude pass far under bf16's limit; a q
+    latent projection scale large enough to overflow raises naming layer 40
+    and qkv_a; an infinite q latent gain, a NaN W_UK_T and a large wq_b scale
+    raise naming q_b, query and index_q."""
+    base = mk_engine.query_inputs(glm_query_weights(), range(5), INDEXED)
+    layers = {li: base[3 if li % 2 else 1] for li in range(78)}
+    worst = MT.check_query_bounds(layers, 6144, 2048, 192)
+    assert worst[0] < 1e-25 and worst[1] is not None and worst[2] == "query"
+
+    def planted(li, part, key, value):
+        out = {k: (dict(g), dict(w)) for k, (g, w) in layers.items()}
+        out[li][0 if part == "gain" else 1][key] = value
+        return out
+
+    with pytest.raises(ValueError, match="layer 40 attention: qkv_a bound"):
+        MT.check_query_bounds(planted(40, "w", "qkv_a", 448 * 1e33), 6144, 2048, 192)
+    with pytest.raises(ValueError, match="layer 7 attention: q_b bound inf"):
+        MT.check_query_bounds(planted(7, "gain", "q_a", math.inf), 6144, 2048, 192)
+    with pytest.raises(ValueError, match="layer 9 attention: query bound nan"):
+        MT.check_query_bounds(planted(9, "w", "uk", math.nan), 6144, 2048, 192)
+    with pytest.raises(ValueError, match="layer 11 attention: index_q bound"):
+        MT.check_query_bounds(planted(11, "w", "wq_b", 448 * 1e34), 6144, 2048, 192)
+
+
+def test_query_bound_stages_by_hand():
+    """Each stage's bound, from the formula: the norms' L1 bounds times the
+    largest weight, the absorbed query over the nope width plus the rotary
+    columns' rotation, the index query rotated."""
+    s = MT.ACT_SLACK
+    b = MT.query_bound(
+        {"input": 0.5, "q_a": 2.0},
+        {"qkv_a": 3.0, "q_b": 5.0, "uk": 0.5, "wq_b": 7.0, "wk_weights": 11.0},
+        H=8,
+        q_lora=4,
+        nope=6,
+    )
+    x_h, x_q = s * 8 * 0.5, s * 4 * 2.0
+    assert b["qkv_a"] == pytest.approx(x_h * 3.0)
+    assert b["q_b"] == pytest.approx(x_q * 5.0)
+    assert b["query"] == pytest.approx(s * x_q * 5.0 * (6 * 0.5 + 2.0))
+    assert b["index_q"] == pytest.approx(s * 2.0 * x_q * 7.0)
+    assert b["index_kw"] == pytest.approx(x_h * 11.0)
+    assert "index_q" not in MT.query_bound(
+        {"input": 0.5, "q_a": 2.0}, {"qkv_a": 3.0, "q_b": 5.0, "uk": 0.5}, 8, 4, 6
+    )
 
 
 def test_exporting_connector_names_a_producer_or_an_offloading_tier():

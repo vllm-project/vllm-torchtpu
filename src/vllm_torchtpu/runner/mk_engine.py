@@ -273,6 +273,14 @@ def exporting_connector(kv_transfer_config: Any) -> str | None:
     return None
 
 
+def _abs_max(named: dict[str, torch.Tensor], name: str) -> float:
+    """The largest |value| of the engine's parameter `name`; one the engine
+    does not hold raises by name."""
+    if name not in named:
+        raise ValueError(f"no {name} among the engine's weights")
+    return float(named[name].detach().float().abs().max().item())
+
+
 def activation_inputs(
     named: dict[str, torch.Tensor], config: Any, layers: Any
 ) -> dict[int, dict[str, tuple[float, dict[str, float], int]]]:
@@ -285,9 +293,7 @@ def activation_inputs(
     routed experts and no shared expert where the model has one, raises."""
 
     def mx(name: str) -> float:
-        if name not in named:
-            raise ValueError(f"no {name} among the engine's weights")
-        return float(named[name].detach().abs().max().float().item())
+        return _abs_max(named, name)
 
     shared_n = int(config.n_shared_experts or 0)
     out: dict[int, dict[str, tuple[float, dict[str, float], int]]] = {}
@@ -323,6 +329,40 @@ def activation_inputs(
                 "among the engine's weights"
             )
         out[int(li)] = kinds
+    return out
+
+
+def query_inputs(
+    named: dict[str, torch.Tensor], layers: Any, indexed: Any
+) -> dict[int, tuple[dict[str, float], dict[str, float]]]:
+    """Each layer's query bound inputs (MT.check_query_bounds) from the
+    weights as the engine holds them on this rank: the input norm's and the
+    q latent norm's max |gain|, and the largest |weight| after its scale of
+    the latent projection, q_b and the absorbed W_UK_T, and on a layer in
+    `indexed` (the layers with an index pool) of the indexer's wq_b and its
+    fused wk and weights_proj. A parameter the layer's chain needs that the
+    engine does not hold raises by name."""
+    f8 = MT.ACT_F8_MAX
+    out: dict[int, tuple[dict[str, float], dict[str, float]]] = {}
+    for li in layers:
+        p = f"model.layers.{li}."
+        a = p + "self_attn."
+        uk = a + "mla_attn.mla_attn.W_UK_T"
+        gain = {
+            "input": _abs_max(named, p + "input_layernorm.weight"),
+            "q_a": _abs_max(named, a + "q_a_layernorm.weight"),
+        }
+        w = {
+            "qkv_a": f8 * _abs_max(named, a + "fused_qkv_a_proj.weight_scale"),
+            "q_b": f8 * _abs_max(named, a + "q_b_proj.weight_scale"),
+            # (W_UK_T quantized on load carries a scale beside it)
+            "uk": _abs_max(named, uk)
+            * (_abs_max(named, uk + "_scale") if uk + "_scale" in named else 1.0),
+        }
+        if li in indexed:
+            w["wq_b"] = f8 * _abs_max(named, a + "indexer.wq_b.weight_scale")
+            w["wk_weights"] = _abs_max(named, a + "indexer.wk_weights_proj.weight")
+        out[int(li)] = (gain, w)
     return out
 
 
@@ -725,7 +765,9 @@ class MkEngine:
     def _quar_bind(self, runner: Any) -> str | None:
         """Notes the buckets whose op returns the row quarantine's rows and
         zeroes those rows; asserts the checkpoint's activation bound on this
-        rank's weights (MT.check_activation_bounds), returning why it failed.
+        rank's weights (MT.check_activation_bounds for the MLP,
+        MT.check_query_bounds for the query and index query projections, an
+        indexer layer being one with an index pool), returning why it failed.
         Logs once whether the instance's KV connector can export blocks: a
         flagged step's blocks, and those of the step in flight behind it, can
         reach a store before the engine stops."""
@@ -752,16 +794,20 @@ class MkEngine:
                 )
             return None
         try:
-            inputs = activation_inputs(
-                dict(runner.model.named_parameters(remove_duplicate=False)),
-                cfg,
-                range(bb.start_layer, bb.end_layer),
-            )
+            named = dict(runner.model.named_parameters(remove_duplicate=False))
+            layers = range(bb.start_layer, bb.end_layer)
             worst = MT.check_activation_bounds(
-                inputs,
+                activation_inputs(named, cfg, layers),
                 int(cfg.hidden_size),
                 n_pick=int(cfg.num_experts_per_tok),
                 route_max=float(cfg.routed_scaling_factor),
+            )
+            indexed = {lp.layer for lp in self.layer_pools if "index" in lp.pools}
+            q_worst = MT.check_query_bounds(
+                query_inputs(named, layers, indexed),
+                int(cfg.hidden_size),
+                int(cfg.q_lora_rank),
+                int(cfg.qk_nope_head_dim),
             )
         except ValueError as e:
             self.bound_why = (
@@ -774,10 +820,11 @@ class MkEngine:
             logger.info(
                 "Decode megakernel adapter: row quarantine on buckets %s (a "
                 "quarantined row stops the engine); activation bound's worst "
-                "ratio to its limit %.3g (layer %s %s %s); KV connector that "
-                "can export blocks: %s",
+                "ratio to its limit %.3g (layer %s %s %s), the query side's "
+                "%.3g (layer %s %s); KV connector that can export blocks: %s",
                 sorted(self.quar_buckets),
                 *worst,
+                *q_worst,
                 exporting_connector(runner.vllm_config.kv_transfer_config) or "none",
             )
         return None
