@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Reuse a recent prompt's block hashes for the blocks a new prompt shares with it.
 
 Opt-in with ``VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS=<n>``, the number of recent
@@ -53,7 +65,7 @@ class HashedPrompt:
     hashes: list[BlockHash]
 
 
-def packed(token_ids: list[int], blocks: int, block_size: int) -> bytes:
+def packed(token_ids: list[int] | array, blocks: int, block_size: int) -> bytes:
     """The token ids of the first ``blocks`` full blocks as 4-byte integers.
 
     Kept prompts are compared as bytes: comparing two lists of separately
@@ -61,10 +73,12 @@ def packed(token_ids: list[int], blocks: int, block_size: int) -> bytes:
     one object per token; a bytes compare is a memcmp and a drop frees one
     buffer.
     """
-    ids = array("I")
-    ids.fromlist(token_ids)
-    del ids[blocks * block_size :]
-    return ids.tobytes()
+    end = blocks * block_size
+    if isinstance(token_ids, array) and token_ids.itemsize == 4:
+        # vLLM's TokenBuffer holds the ids as int32; they are non-negative, so
+        # these are the same bytes as the uint32 ones.
+        return memoryview(token_ids)[:end].tobytes()
+    return array("I", token_ids[:end]).tobytes()
 
 
 def longest_extended(
@@ -298,8 +312,16 @@ def patch_block_hash_reuse() -> None:
         return
 
     @functools.wraps(upstream_factory)
-    def get_request_block_hasher(hash_block_size, caching_hash_fn):
-        upstream = upstream_factory(hash_block_size, caching_hash_fn)
+    def get_request_block_hasher(
+        hash_block_size, caching_hash_fn, num_hash_lookahead_tokens=0
+    ):
+        upstream = upstream_factory(
+            hash_block_size, caching_hash_fn, num_hash_lookahead_tokens
+        )
+        if num_hash_lookahead_tokens:
+            # Lookahead hashes fold the tokens after each block into its extra
+            # keys, which the hashes kept from recent prompts do not carry.
+            return upstream
         return reusing_block_hasher(
             hash_block_size, caching_hash_fn, upstream, capacity
         )

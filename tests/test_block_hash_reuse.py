@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """A reused block hash equals the hash upstream computes for that block."""
 
 import random
@@ -239,3 +251,9 @@ def test_patch_installs_only_when_enabled(monkeypatch):
     hasher = core.get_request_block_hasher(BLOCK_SIZE, sha256)
     assert kv_cache_utils.get_request_block_hasher is core.get_request_block_hasher
     assert hasher.recent.capacity == 8
+    # The engine core passes vLLM's hash lookahead; with one, each hash covers
+    # the tokens after its block, so upstream's hasher runs unwrapped.
+    hasher = core.get_request_block_hasher(BLOCK_SIZE, sha256, 0)
+    assert hasher.recent.capacity == 8
+    lookahead = core.get_request_block_hasher(BLOCK_SIZE, sha256, 1)
+    assert not hasattr(lookahead, "recent")

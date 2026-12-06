@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Send the engine core only the prompt ids it has not seen yet.
 
 Opt-in with ``VLLM_TPU_SEND_NEW_PROMPT_IDS=<n>``, the number of recent
@@ -47,6 +59,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import msgspec
+import numpy as np
 
 from vllm_torchtpu.logger import init_logger
 
@@ -85,10 +98,11 @@ class Header:
         return ids
 
     @classmethod
-    def decode(cls, ids: list[int] | None) -> Header | None:
-        if not ids or ids[0] != MARK:
+    def decode(cls, ids: list[int] | np.ndarray | None) -> Header | None:
+        # vLLM 0.34's frontends send prompts as int32 arrays (see `eligible`).
+        if ids is None or len(ids) == 0 or ids[0] != MARK:
             return None
-        return cls(*ids[1:HEADER_IDS])
+        return cls(*(int(i) for i in ids[1:HEADER_IDS]))
 
 
 @dataclass
@@ -357,7 +371,11 @@ def receive_new_prompt_ids(capacity: int) -> None:
             clients = received.setdefault(
                 request.client_index, ReceivedPrompts(capacity)
             )
-            request.prompt_token_ids = clients.join(header, request.prompt_token_ids)
+            ids = request.prompt_token_ids
+            # The message decoder may hand the ids over as an int32 array.
+            if isinstance(ids, np.ndarray):
+                ids = ids.tolist()
+            request.prompt_token_ids = clients.join(header, ids)
         return upstream(self, request)
 
     EngineCore.preprocess_add_request = preprocess_add_request
