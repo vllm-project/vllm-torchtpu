@@ -229,6 +229,7 @@ def test_gpt_oss_mxfp4_loads_all_experts_in_one_call(device):
 
 def test_unaligned_intermediate_forward_matches_reference(device):
     """Lane padding of the intermediate dim must not change the MoE output."""
+    torch.manual_seed(0)
     layer, method = _build_gpt_oss_layer_and_method(device)
     for name in ("w13_weight_scale", "w2_weight_scale"):
         # e8m0 scales 2^-9..2^-4 keep activations inside swigluoai's clamp.
