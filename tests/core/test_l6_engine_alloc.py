@@ -1153,3 +1153,38 @@ def test_ab_windows_resolve_without_served_ab(lever):
     lever.setenv("VLLM_TPU_L6_AB_STEPS", "200")
     l6_ab._resolve()
     assert l6_ab.WINDOWED
+
+
+def test_install_skips_without_error_when_kv_decode_fast_path_installed(lever):
+    """When VLLM_TPU_KV_DECODE_FAST_PATH already patches KVCacheManager.allocate_slots,
+    engalloc skips cleanly (INFO in uniform mode, WARNING in windowed A/B mode)
+    rather than logging a false-alarm ERROR."""
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    orig_alloc = KVCacheManager.allocate_slots
+
+    def wrapped_alloc(*args, **kwargs):
+        return orig_alloc(*args, **kwargs)
+
+    wrapped_alloc._tpu_kv_decode_fast_path_patch = True
+    lever.setattr(KVCacheManager, "allocate_slots", wrapped_alloc)
+
+    infos, warns, errs = [], [], []
+    lever.setattr(ea_mod.logger, "info", lambda fmt, *a: infos.append(fmt % a))
+    lever.setattr(ea_mod.logger, "warning", lambda fmt, *a: warns.append(fmt % a))
+    lever.setattr(ea_mod.logger, "error", lambda fmt, *a: errs.append(fmt % a))
+
+    m, _ = _manager("fine", 400)
+    lever.setenv(ENV, "1")
+    l6_ab._resolve()
+    assert ea_mod.install(m) is None
+    assert not errs and not warns
+    assert any("VLLM_TPU_KV_DECODE_FAST_PATH" in msg for msg in infos)
+
+    infos.clear()
+    lever.setenv(ENV, "ab:1")
+    lever.setenv("VLLM_TPU_L6_AB_STEPS", "200")
+    l6_ab._resolve()
+    assert ea_mod.install(m) is None
+    assert not errs and not infos
+    assert any("VLLM_TPU_KV_DECODE_FAST_PATH" in msg for msg in warns)
