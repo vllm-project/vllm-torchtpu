@@ -1,7 +1,8 @@
-"""TPU_MINIMAX_M3_INDEX_FOLD_OPT gather / compose / lookup: `msa.partial_block_scores`
-folds the index heads by a gather and unfolds the scores inside
-`block_scores`' own layout gather, with the same bits as the scatter and the
-second row gather (Pallas interpret mode, 4-bit folded index cache)."""
+"""TPU_MINIMAX_M3_INDEX_FOLD_OPT gather / compose / lookup / heads:
+`msa.partial_block_scores` folds the index heads by a gather and unfolds the
+scores inside `block_scores`' own layout gather (or, ``heads``, scores a
+uniform decode step without folding), with the same bits as the scatter and
+the second row gather (Pallas interpret mode, 4-bit folded index cache)."""
 
 import functools
 
@@ -88,3 +89,24 @@ def test_fold_gather_same_rows(monkeypatch, case):
     for opt in opts[1:]:
         for a, b in zip(out[""], out[opt]):
             np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("base_opt", ["gather+compose+lookup", ""])
+@pytest.mark.parametrize("case", range(len(CASES)))
+def test_heads_layout_same_bits(monkeypatch, case, base_opt):
+    """``heads``: a uniform decode step's scores straight from the kernel in
+    (head, token) order; other steps fold as before. Same bits on every
+    request's rows."""
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+lanes+ds+spread+pages256+even"
+    )
+    ctx, q_lens, num_tokens = CASES[case]
+    args, cu = _case(5 + case, ctx, q_lens, num_tokens, 6, 512)
+    base = _run(monkeypatch, base_opt, args)
+    got = _run(monkeypatch, "+".join(filter(None, [base_opt, "heads"])), args)
+    assert got.shape == base.shape
+    for i, c in enumerate(ctx):
+        pages = -(-c // S)
+        b = base[:, cu[i] : cu[i + 1], :pages]
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(got[:, cu[i] : cu[i + 1], :pages], b)
