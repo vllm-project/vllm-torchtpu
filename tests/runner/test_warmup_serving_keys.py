@@ -146,3 +146,17 @@ def test_spec_seed_rows_are_warmed_for_serving(compiles):
     assert compiles.count("spec_seed_rows") == len(LADDER)
     assert _serve(compiles, call) == []
     assert len(r._pending_mamba_state_copies) == len(LADDER)
+
+
+def test_seed_copies_are_warmed_for_serving(compiles):
+    r = _runner()
+    _warm_up(r)
+    raws = r._mamba_copy_plan[0][1]
+
+    def call(n):
+        src = torch.zeros(n, dtype=torch.int32)
+        dst = torch.zeros(n, dtype=torch.int32)
+        r._pending_mamba_state_copies.append((raws, src, dst))
+        r._flush_mamba_state_seed_copies()
+
+    assert _serve(compiles, call) == []

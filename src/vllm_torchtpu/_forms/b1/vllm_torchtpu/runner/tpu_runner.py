@@ -8297,6 +8297,9 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
             self._precompile_spec_seed_rows()
+            # Again at the serving thread count, which dynamo guards on: the
+            # KV-cache init's run comes before compile_or_warm_up_model sets it.
+            self._precompile_mamba_state_seed_copies()
             precompile_inputs = getattr(
                 self.model_adapter, "precompile_fused_inputs", None
             )
@@ -8654,11 +8657,12 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_mamba_state_seed_copies(self) -> None:
         """Warm the seed-copy program for every raw-pool set at every bucket
         length, so the first real block-boundary crossing does not compile
-        mid-serving. Runs right after the pool zero-fill sync: the pools must
-        be quiescent when their donation is first compiled (see the note in
-        initialize_kv_cache). All-zero indices copy the null block onto
-        itself; src and dst are distinct tensors (dynamo specializes on
-        src-is-dst otherwise).
+        mid-serving. Runs right after the pool zero-fill sync at KV-cache init,
+        and again in capture_model at the serving thread count; each run first
+        waits for the pools, which must be quiescent when their donation is
+        compiled (see the note in initialize_kv_cache). All-zero indices copy
+        the null block onto itself; src and dst are distinct tensors (dynamo
+        specializes on src-is-dst otherwise).
         """
         if not self._mamba_copy_plan and not self.kv_cache_raw_tensors:
             return
@@ -8673,6 +8677,8 @@ class TPUModelRunner(GPUModelRunner):
         # Serving calls the program under execute_model's no_grad, and dynamo
         # guards on grad mode: compile it the same way.
         with self._precompile_timed("mamba state seed copies"), torch.no_grad():
+            for raws in raw_sets.values():
+                synchronize_tensors(raws)
             num_groups = max(
                 1,
                 len(self._mamba_copy_plan),
