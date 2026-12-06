@@ -1935,7 +1935,16 @@ class W0:
             kv_rows,
             [(part.name, p, r, part.span_rows) for part, (p, r), _ in key_spans],
         )
-        if why:
+        if why and d.phase == "warmup":
+            # The warm-up's dummy batches share pages, which hold no request's
+            # data yet: the step runs so that every program it needs compiles,
+            # and its verdict is not taken (warm-up verdicts never are).
+            logger.info(
+                "q38 W0 shadow (warmup): %s; the programs run to compile, the "
+                "compare is not read",
+                why,
+            )
+        elif why:
             logger.warning(
                 "q38 W0 shadow (%s): %s; stock serves the step without the program",
                 d.phase,
@@ -2204,8 +2213,8 @@ class W0:
         # model that raises would leave W0 armed with nothing compiled.
         if not any(not k.startswith("stock:") for k in counts):
             raise RuntimeError(
-                f"{ENV}: the warm-up ran no W0 program step ({counts}); see the "
-                "spec-decode warm-up errors above"
+                f"{ENV}: the warm-up ran no W0 program step ({counts}); the W0 "
+                "shadow lines and spec-decode warm-up errors above say why"
             )
         self.log_hash()
 

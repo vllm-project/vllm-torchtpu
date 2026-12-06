@@ -236,7 +236,7 @@ def cpu(monkeypatch):
     return fc
 
 
-def _run(f, w, monkeypatch, fc):
+def _run(f, w, monkeypatch, fc, phase="serving"):
     monkeypatch.setattr(
         fc, "get_forward_context", lambda: SimpleNamespace(attn_metadata=f.md)
     )
@@ -245,7 +245,7 @@ def _run(f, w, monkeypatch, fc):
         model=SimpleNamespace(model=SimpleNamespace(layers=[None, layer1]))
     )
     kw = {"context_lens": torch.full((REQS,), 50), "valid_tokens": f.valid}
-    d = w0_step.Pending("E", None, f.live, "serving", [50] * f.live)
+    d = w0_step.Pending("E", None, f.live, phase, [50] * f.live)
     out = w._shadow_step(runner, torch.zeros(T), torch.arange(T), kw, d)
     assert layer1.ple == "ple"  # held off only while the stock program ran
     return out
@@ -327,6 +327,16 @@ def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     w = _w0(f, Schedule())
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+
+
+def test_warmup_shadow_step_on_shared_pages_runs_to_compile(monkeypatch, cpu):
+    """The warm-up's dummy batches share pages (resource gate B j-23296c70:
+    every warm-up shadow step refused, so nothing compiled): a warm-up shadow
+    step runs its programs on them, and no verdict is recorded."""
+    f = Fixture([[3, 5, 3, 30], [9, 11, 13, 31]])
+    w = _w0(f, Schedule())
+    out = _run(f, w, monkeypatch, cpu, phase="warmup")
+    assert out is not None and w.verdicts == [] and w.shadows == 0
 
 
 # The paired KV class --------------------------------------------------------------
