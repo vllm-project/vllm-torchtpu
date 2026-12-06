@@ -120,6 +120,7 @@ from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
     moe_skip_policy,
+    rope_numerics,
     small_all_reduce_op,
     token_padding,
 )
@@ -7410,6 +7411,14 @@ class TPUModelRunner(GPUModelRunner):
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
         expert_placement.check_routers_permuted()
+
+        # After the drafter, whose MLA layers rope rows too, and after every
+        # layer's post-load rope permute.
+        rope_numerics.check(
+            self.model,
+            self._async_drafter.draft_model if self._is_async_drafter else None,
+            self.model_config,
+        )
 
         # After the drafter has bound its heads (an MTP draft's shared heads are the
         # target's lm_head module) and before any program is compiled.
