@@ -359,6 +359,7 @@ def _block_scores(
     scale_row=None,
     index_heads=1,
     row_order=None,
+    q_heads=None,
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
     `index_heads` heads per token (`block_score_options`)."""
@@ -367,6 +368,8 @@ def _block_scores(
     extra = {} if row_order is None else {"row_order": row_order}
     if row_order is not None and envs.TPU_MINIMAX_M3_INDEXER_COL_LOOKUP:
         extra["col_lookup"] = True
+    if q_heads is not None:
+        extra["q_heads"] = q_heads
     return msa_indexer.block_scores(
         index_q,
         index_cache,
@@ -618,7 +621,10 @@ def index_fold_opt() -> str:
     """`TPU_MINIMAX_M3_INDEX_FOLD_OPT`: ``gather`` folds the index heads by a
     gather instead of a scatter, ``compose`` takes the unfolded scores from
     `block_scores`' own gather, ``lookup`` reads the cu table per row by a
-    one-hot sum; ``+``-joined. Same values either way."""
+    one-hot sum, ``heads`` scores uniform decode steps without folding
+    (`partial_block_scores`; other steps fold per the other items);
+    ``+``-joined. Same values
+    either way."""
     global _index_fold_logged
     from vllm_torchtpu import envs
 
@@ -651,6 +657,83 @@ def partial_block_scores(
     rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order), so one
     `block_scores` call reads the shard's pages once per query tile.
     """
+    num_heads, num_tokens = index_q.shape[1], index_q.shape[0]
+    max_num_seqs = seq_lens.shape[0]
+    tile = block_score_options(num_heads)["transposed_tile_q"]
+    if (
+        "heads" in index_fold_opt()
+        and scale_row is None
+        and tile == _DECODE_ROWS * num_heads
+        and msa_indexer.heads_layout_supported(index_cache)
+        and num_tokens % _DECODE_ROWS == 0
+        and not msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs)
+    ):
+        # Every request a decode request of _DECODE_ROWS tokens: one tile
+        # each, whose scores the kernel writes in (head, token) order from
+        # the unfolded queries (no head fold, no row gather; ``heads``).
+        q_len = cu_q_lens[1:] - cu_q_lens[:-1]
+        uniform = jnp.all(
+            (q_len == _DECODE_ROWS) | (jnp.arange(max_num_seqs) >= num_seqs)
+        )
+
+        def heads():
+            return _block_scores(
+                index_q.reshape(num_heads * num_tokens, 1, -1),
+                index_cache,
+                -(-seq_lens // shards),
+                block_tables,
+                num_heads * cu_q_lens,
+                num_seqs,
+                interpret,
+                scale_cache,
+                scale_row,
+                index_heads=num_heads,
+                q_heads=index_q,
+            )
+
+        def folded():
+            return _partial_block_scores_folded(
+                index_q,
+                index_cache,
+                seq_lens,
+                block_tables,
+                cu_q_lens,
+                num_seqs,
+                shards=shards,
+                interpret=interpret,
+                scale_cache=scale_cache,
+                scale_row=scale_row,
+            )
+
+        return jax.lax.cond(uniform, heads, folded)
+    return _partial_block_scores_folded(
+        index_q,
+        index_cache,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        num_seqs,
+        shards=shards,
+        interpret=interpret,
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+    )
+
+
+def _partial_block_scores_folded(
+    index_q,
+    index_cache,
+    seq_lens,
+    block_tables,
+    cu_q_lens,
+    num_seqs,
+    *,
+    shards,
+    interpret,
+    scale_cache,
+    scale_row,
+):
+    """`partial_block_scores` by folding the heads into query rows."""
     num_heads = index_q.shape[1]
     folded, rows = fold_index_heads(index_q, seq_lens, cu_q_lens)
     # block_scores counts a request's pages from its length and the cache's
