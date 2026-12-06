@@ -158,9 +158,7 @@ def assemble_spec_tail(
         return None
     columns = None
     if isinstance(drafts, DraftColumns):
-        if drafts.columns[0].shape[0] in runner.__dict__.get(
-            "_spec_tail_column_rows", ()
-        ):
+        if drafts.columns[0].shape[0] in runner._spec_tail_column_rows:
             columns = drafts.columns
         else:
             drafts = drafts.stacked()
