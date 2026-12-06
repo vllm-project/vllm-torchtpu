@@ -165,7 +165,7 @@ class VllmMoERunner(MoERunner):
             self.moe_config, "skip_final_all_reduce", False
         ):
             return True
-        if not (envs.USE_MOE_FUSED_EP_KERNEL or envs.USE_ROUTING_MOE) or getattr(
+        if not (envs.USE_MOE_FUSED_EP_KERNEL or envs.TPU_USE_ROUTING_MOE) or getattr(
             self.moe_config, "skip_final_all_reduce", False
         ):
             return _upstream_fused_output_is_reduced(self)

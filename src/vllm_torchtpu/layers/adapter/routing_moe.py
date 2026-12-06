@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Torch bridge for tokamax's routing MoE kernel (USE_ROUTING_MOE=1).
+"""Torch bridge for tokamax's routing MoE kernel (TPU_USE_ROUTING_MOE=1).
 
 tokamax's routing_moe (tokamax/_src/ops/experimental/routing_moe) all-gathers
 the tokens over the EP axis; each device then gathers its experts' token rows
@@ -27,7 +27,7 @@ kernel its own share of them (TokenReplicaLayout), so every token is routed
 once, and the group all-gathers the results. The experts are picked here as
 moe_router.select_experts picks them: score, top-k, renormalize.
 
-ROUTING_MOE_REMOTE_SCATTER=0 selects the kernel's local mode instead of the remote
+TPU_ROUTING_MOE_REMOTE_SCATTER=0 selects the kernel's local mode instead of the remote
 scatter above: each device sums its experts' rows into a partial result for
 every token, and a reduce-scatter combines the partial results.
 """
@@ -50,6 +50,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_token_replica_groups,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -83,14 +84,28 @@ def unsupported_reason(layer) -> str | None:
     """
     if not layer.moe_config.moe_parallel_config.use_ep:
         return "the experts are not expert-parallel"
+    if layer.moe_config.pcp_size > 1:
+        return "prefill context parallelism isn't wired up here"
     if layer.scoring_func not in ("softmax", "sigmoid"):
         return f"routing here doesn't score with {layer.scoring_func}"
     if layer.e_score_correction_bias is not None:
         return "the score correction bias isn't wired up here"
     if float(layer.routed_scaling_factor) != 1.0:
         return "routed_scaling_factor isn't wired up here"
+    if layer.custom_routing_function is not None:
+        return "a custom_routing_function isn't wired up here"
+    if (
+        layer.use_grouped_topk
+        and layer.num_expert_group > 1
+        and layer.topk_group < layer.num_expert_group
+    ):
+        return "grouped top-k routing isn't wired up here"
     if getattr(layer, "hash_indices_table", None) is not None:
         return "hash routing isn't wired up here"
+    # The op routes by itself, so a requested routing simulation would not
+    # be in effect.
+    if moe_routing._SIMULATION_STRATEGY is not None:
+        return "VLLM_MOE_ROUTING_SIMULATION_STRATEGY isn't wired up here"
     if (
         getattr(layer, "w13_bias", None) is not None
         or getattr(layer, "w2_bias", None) is not None
@@ -127,7 +142,7 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _build_op(
+def _moe_fn(
     mesh,
     topk: int,
     renormalize: bool,
@@ -137,26 +152,13 @@ def _build_op(
     replica_groups: tuple[tuple[int, ...], ...],
     remote_scatter: bool,
 ):
-    key = (
-        topk,
-        renormalize,
-        scoring_fn,
-        activation,
-        mesh_expert_order,
-        replica_groups,
-        remote_scatter,
-    )
-    cached = _OPS.get(key)
-    if cached is not None:
-        return cached
-    # Imported here, where USE_ROUTING_MOE has asked for the kernel: this module
-    # is imported for every model, and only this path needs tokamax.
+    """The JAX function _build_op exports: global operands sharded on axis 0
+    over the EP mesh, as jax_op passes them."""
+    # Imported here, where TPU_USE_ROUTING_MOE has asked for the kernel: this
+    # module is imported for every model, and only this path needs tokamax.
     from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
     from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
-    # A distinct torch op name per closure: two ops registered under one name
-    # would share a dispatch entry (see fused_moe_ep._build_op).
-    name = ROUTING_MOE_OP_NAME if not _OPS else f"{ROUTING_MOE_OP_NAME}_{len(_OPS)}"
     ep = mesh.shape[EP_AXIS_NAME]
     spec = PartitionSpec(EP_AXIS_NAME)
 
@@ -224,6 +226,45 @@ def _build_op(
             check_vma=False,
         )(out)
 
+    return moe
+
+
+def _build_op(
+    mesh,
+    topk: int,
+    renormalize: bool,
+    scoring_fn: str,
+    activation: str,
+    mesh_expert_order: tuple[int, ...] | None,
+    replica_groups: tuple[tuple[int, ...], ...],
+    remote_scatter: bool,
+):
+    key = (
+        topk,
+        renormalize,
+        scoring_fn,
+        activation,
+        mesh_expert_order,
+        replica_groups,
+        remote_scatter,
+    )
+    cached = _OPS.get(key)
+    if cached is not None:
+        return cached
+    # A distinct torch op name per closure: two ops registered under one name
+    # would share a dispatch entry (see fused_moe_ep._build_op).
+    name = ROUTING_MOE_OP_NAME if not _OPS else f"{ROUTING_MOE_OP_NAME}_{len(_OPS)}"
+    spec = PartitionSpec(EP_AXIS_NAME)
+    moe = _moe_fn(
+        mesh,
+        topk,
+        renormalize,
+        scoring_fn,
+        activation,
+        mesh_expert_order,
+        replica_groups,
+        remote_scatter,
+    )
     op = jax_op(
         name,
         moe,
@@ -247,24 +288,22 @@ def _build_op(
 def _refusal(reason: str) -> ValueError:
     return ValueError(
         f"routing_moe can't run this MoE layer: {reason}. "
-        "Unset USE_ROUTING_MOE to use another MoE kernel."
+        "Unset TPU_USE_ROUTING_MOE to use another MoE kernel."
     )
 
 
 def prebuild_routing_moe(
     layer, topk: int, renormalize: bool, activation: str
 ) -> Any | None:
-    """Build the routing MoE op for one layer, or None if USE_ROUTING_MOE is
+    """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
     backend.
 
     Called from process_weights_after_loading: resolving the mesh gathers from
     every rank, which a compiled forward can't do.
     """
-    if not envs.USE_ROUTING_MOE:
+    if not envs.TPU_USE_ROUTING_MOE:
         return None
-    if envs.USE_MOE_FUSED_EP_KERNEL:
-        raise ValueError("USE_ROUTING_MOE and USE_MOE_FUSED_EP_KERNEL are exclusive")
     reason = unsupported_reason(layer)
     if reason is not None:
         raise _refusal(reason)
@@ -294,7 +333,7 @@ def prebuild_routing_moe(
         ep,
         local_experts,
         replica_groups,
-        "remote" if envs.ROUTING_MOE_REMOTE_SCATTER else "local",
+        "remote" if envs.TPU_ROUTING_MOE_REMOTE_SCATTER else "local",
     )
     return _build_op(
         mesh,
@@ -304,7 +343,7 @@ def prebuild_routing_moe(
         activation,
         None if order == tuple(range(ep)) else order,
         replica_groups,
-        envs.ROUTING_MOE_REMOTE_SCATTER,
+        envs.TPU_ROUTING_MOE_REMOTE_SCATTER,
     )
 
 

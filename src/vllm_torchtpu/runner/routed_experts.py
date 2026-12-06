@@ -133,7 +133,7 @@ def _reject_uncapturable_layers(model: torch.nn.Module) -> None:
             f"--enable-return-routed-experts cannot capture MoE layers "
             f"{layer_ids}: a fused kernel picks their experts. Unset "
             "USE_MOE_FUSED_EP_KERNEL, MOE_FUSED_EP_KERNEL_IMPL, "
-            "USE_MOE_TP_DECODE_KERNEL and USE_ROUTING_MOE."
+            "USE_MOE_TP_DECODE_KERNEL and TPU_USE_ROUTING_MOE."
         )
 
 

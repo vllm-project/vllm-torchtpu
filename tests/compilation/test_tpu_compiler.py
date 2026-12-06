@@ -306,6 +306,7 @@ class TestTpuCompilerCache:
             "jax": "1",
             "jaxlib": "1",
             "libtpu": "1",
+            "tokamax": "1",
         }
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",

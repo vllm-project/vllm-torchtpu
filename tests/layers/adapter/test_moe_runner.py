@@ -131,7 +131,7 @@ def test_direct_forward_entry():
     ("kernel_flag", "op_attr"),
     [
         ("USE_MOE_FUSED_EP_KERNEL", FUSED_MOE_EP_OP_ATTR),
-        ("USE_ROUTING_MOE", ROUTING_MOE_OP_ATTR),
+        ("TPU_USE_ROUTING_MOE", ROUTING_MOE_OP_ATTR),
     ],
 )
 @pytest.mark.parametrize(
