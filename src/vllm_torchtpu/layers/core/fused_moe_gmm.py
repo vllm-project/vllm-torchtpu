@@ -197,6 +197,24 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+def fp4_to_packed_bytes(w: jax.Array) -> jax.Array:
+    """Native ``float4_e2m1fn`` [..., N] -> uint8 [..., N/2], two values per
+    byte along the last axis, low nibble = even index (``bitcast`` order)."""
+    pairs = w.reshape(*w.shape[:-1], w.shape[-1] // 2, 2)
+    return jax.lax.bitcast_convert_type(pairs, jnp.uint8)
+
+
+def packed_bytes_to_fp4(b: jax.Array) -> jax.Array:
+    """Inverse of ``fp4_to_packed_bytes``."""
+    pairs = jax.lax.bitcast_convert_type(b, jnp.float4_e2m1fn)
+    return pairs.reshape(*b.shape[:-1], b.shape[-1] * 2)
+
+
+def packed_fp4_bytes_l1_sum(b: jax.Array) -> jax.Array:
+    """float32 L1 sum of the fp4 values held in packed bytes."""
+    return fp4_l1_sum(packed_bytes_to_fp4(b))
+
+
 def fp4_l1_sum(w: jax.Array) -> jax.Array:
     """float32 L1 sum of a native ``float4_e2m1fn`` array (unscaled values)."""
     return jnp.sum(jnp.abs(w.astype(jnp.float32)), dtype=jnp.float32)
