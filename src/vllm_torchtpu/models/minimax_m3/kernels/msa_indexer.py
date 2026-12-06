@@ -788,6 +788,7 @@ def _kernel_v3(
     max_chunk=0,
     dyn_slot=False,
     issue_chunks=_DMA_ISSUE_CHUNKS,
+    q_heads=0,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -807,7 +808,19 @@ def _kernel_v3(
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
-    block_q = q_ref.shape[0]
+    # q_heads: q_ref is one request's tokens x (head, dim), scored as the
+    # head-major folded rows, and o_ref the [heads, tokens, pages] block.
+    block_q = q_ref.shape[0] * max(q_heads, 1)
+
+    def q_load():
+        q = q_ref[...]
+        if not q_heads:
+            return q
+        d = q.shape[1] // q_heads
+        return jnp.concatenate(
+            [q[:, h * d : (h + 1) * d] for h in range(q_heads)], axis=0
+        )
+
     folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
@@ -930,7 +943,7 @@ def _kernel_v3(
         row0 = pl.multiple_of((entry >> _TILE_SHIFT) * block_q, _ROW_ALIGN)
         col0 = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
     if quad:
-        q = q_ref[...].astype(jnp.float32)
+        q = q_load().astype(jnp.float32)
         amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
         amax = jnp.where(amax > 0, amax, 1.0)
         q_pair = _block_diag_query(
@@ -938,16 +951,16 @@ def _kernel_v3(
         )
         row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
     elif fp8_q:
-        q = q_ref[...].astype(jnp.float32)
+        q = q_load().astype(jnp.float32)
         amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
         amax = jnp.where(amax > 0, amax, 1.0)
         q_pair = _paired_query((q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn))
         row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
     elif unpaired:
-        q_pair = q_ref[...].astype(jnp.bfloat16)  # [Bq, D]
+        q_pair = q_load().astype(jnp.bfloat16)  # [Bq, D]
         row_scale = None
     else:
-        q_pair = _paired_query(q_ref[...].astype(jnp.bfloat16))
+        q_pair = _paired_query(q_load().astype(jnp.bfloat16))
         row_scale = None
     num_chunks = pages_per_step // chunk
     # The ahead group's descriptors, spread over the first `issue_chunks`
@@ -1150,7 +1163,7 @@ def _kernel_v3(
             if defer:
                 o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = acc
             else:
-                o_ref[...] = acc
+                o_ref[...] = acc.reshape(o_ref.shape) if q_heads else acc
         elif defer:
             # Chunks scored here (the deferred one and those past the
             # request's end are filled in later / never read).
@@ -1370,12 +1383,18 @@ def _class_scores(
     scale_row=None,
     q_pad=None,
     fp8_q=False,
+    q_heads=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
     them as ``[tiles * block_q, P]`` instead, so a token's scores are one row.
     The query rows are padded by ``q_pad >= block_q`` rows (default
-    `block_q`): classes sharing it share one padded copy."""
+    `block_q`): classes sharing it share one padded copy.
+
+    `q_heads` (``[T, H, D]``, decode steps whose requests all have
+    ``block_q / H`` tokens, tile ``s`` = request ``s``): the kernel reads
+    each tile's queries from it and writes ``scores [H, T, P]`` in (head,
+    token) order; `index_q` / `cu_q_lens` stay the folded rows."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1402,7 +1421,11 @@ def _class_scores(
             f"at most {_SEQ_MASK + 1} requests, got {max_num_seqs}"
         )
     q_pad = block_q if q_pad is None else q_pad
-    q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
+    if q_heads is not None:
+        heads = q_heads.shape[1]
+        q_rows = q_heads.reshape(q_heads.shape[0], -1).astype(jnp.float32)
+    else:
+        q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
     tile_info = (
         jnp.clip(tile_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
     ) | tile_seq
@@ -1484,6 +1507,14 @@ def _class_scores(
             (block_q, pages_per_step),
             lambda w, work, *_: (work[w] >> _TILE_SHIFT, work[w] & _GROUP_MASK),
         )
+        if q_heads is not None:
+            out_shape = jax.ShapeDtypeStruct(
+                (heads, q_heads.shape[0], out_shape.shape[1]), jnp.float32
+            )
+            out_specs = pl.BlockSpec(
+                (heads, block_q // heads, pages_per_step),
+                lambda w, work, *_: (0, work[w] >> _TILE_SHIFT, work[w] & _GROUP_MASK),
+            )
     params = pltpu.CompilerParams(
         dimension_semantics=("arbitrary",), disable_bounds_checks=kernel == "v3"
     )
@@ -1513,6 +1544,16 @@ def _class_scores(
             dopt = decode_opt()
             if dopt.quad and chunk % 4:
                 dopt = dopt._replace(quad=False)
+            if q_heads is not None:
+                if (
+                    not dopt.lanes
+                    or dopt.tail
+                    or dopt.quad
+                    or dopt.token_scores
+                    or fp8_q
+                ):
+                    raise NotImplementedError("q_heads needs DecodeOpt lanes")
+                dopt = dopt._replace(defer=False)
             # The resident output must fit VMEM next to the ring.
             if dopt.defer and (
                 not token_major
@@ -1562,7 +1603,16 @@ def _class_scores(
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20 or dopt.dyn_slot,
             issue_chunks=pages_per_step // chunk if dopt.spread else _DMA_ISSUE_CHUNKS,
+            q_heads=0 if q_heads is None else heads,
         )
+        q_spec = grid_spec.in_specs[0]
+        if q_heads is not None and not v3_options["lane_maxima"]:
+            raise NotImplementedError("q_heads needs the folded decode tiles' lanes")
+        if q_heads is not None:
+            q_spec = pl.BlockSpec(
+                (block_q // heads, q_rows.shape[1]),
+                lambda w, work, tile_info, *_: (work[w] >> _TILE_SHIFT, 0),
+            )
         ring_scratch = [
             pltpu.VMEM(
                 (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
@@ -1589,7 +1639,7 @@ def _class_scores(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
                 grid=grid_spec.grid,
-                in_specs=[grid_spec.in_specs[0], *in_specs],
+                in_specs=[q_spec, *in_specs],
                 out_specs=out_specs,
                 scratch_shapes=[*ring_scratch, *defer_scratch],
             ),
@@ -1631,6 +1681,19 @@ def _class_scores(
     col = jnp.clip(col, 0, max_tiles * block_q - 1)
     return ClassScores(
         scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start
+    )
+
+
+def heads_layout_supported(index_cache: jax.Array) -> bool:
+    """Whether `block_scores(q_heads=...)` takes this cache under the
+    decode options (folded 4-bit or fp8 pages scored transposed, lane
+    maxima, bf16 queries)."""
+    dopt = decode_opt()
+    return (
+        msa_fp4.scales_in_page(index_cache.shape[1], index_cache.dtype)
+        and _scores_transposed(16, index_cache.shape[1], index_cache.dtype)
+        and dopt.lanes
+        and not (dopt.tail or dopt.quad or dopt.token_scores)
     )
 
 
@@ -1881,6 +1944,7 @@ def block_scores(
     fp8_q: bool | None = None,
     row_order: jax.Array | None = None,
     col_lookup: bool = False,
+    q_heads: jax.Array | None = None,
 ) -> jax.Array:
     """Block-max index scores ``[T, 1, P]`` (``P`` padded to the page group).
 
@@ -1913,6 +1977,9 @@ def block_scores(
       col_lookup: on decode steps, compose ``small_col[row_order]`` by a
         one-hot `lookup` ahead of the large/small conditional instead of a
         gather inside it (TPU_MINIMAX_M3_INDEXER_COL_LOOKUP); same indices.
+      q_heads: ``[T, H, D]`` (`_class_scores`): the small class's
+        scores ``[H, T, P]`` straight from the kernel, for a decode step
+        whose requests all have one tile of rows (the caller checks).
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
@@ -1938,6 +2005,10 @@ def block_scores(
     num_tokens = index_q.shape[0]
     max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
+    if q_heads is not None:
+        small = plan.small(q_heads=q_heads).scores  # [H, T, P]
+        pages = max(small.shape[2], plan.large_pages)
+        return jnp.pad(small, ((0, 0), (0, 0), (0, pages - small.shape[2])))
     small, small_col, *_ = plan.small()
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
