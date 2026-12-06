@@ -26,6 +26,7 @@ import queue
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -770,8 +771,17 @@ def test_car_h_stack_keeps_the_fast_path(admit):
     assert "fp_mismatch_at_install=[] fast_path_flag=1 kvm_unchanged=1 admit_off=%d " % int(admit) in line[0], line[0]
 
 
-# The deferral (VLLM_TPU_ADMIT_OFF_DEFER). Each check runs once under the rule and once under a control that breaks the
-# part it covers; the check must hold under the rule and fail under the control.
+# The deferral (VLLM_TPU_ADMIT_OFF_DEFER, design-engine-admit-3). Each check runs once under the rule and once under a
+# control that breaks the part it covers; the check must hold under the rule and fail under the control.
+
+
+def _defer_state():
+    return {"k": 0, "cap": 0, "run": 0, "kind": "off", "skipped": False, "extra": 0, "not_async": None,
+            "early_seq": {}}
+
+
+# The class attributes the patches replace, as `fresh` leaves them (unpatched).
+_UNPATCHED = {}
 
 
 @pytest.fixture
@@ -780,8 +790,25 @@ def dfr(fresh):
     if not hasattr(ao, "DEFER"):
         pytest.skip("this form's core/admit_off.py has no deferral")
     fresh.setattr(ao, "DEFER", 0)
-    fresh.setattr(ao, "_defer", {"k": 0, "cap": 0, "run": 0, "kind": "off", "skipped": False, "early_seq": {}})
+    fresh.setattr(ao, "_defer", _defer_state())
+    _UNPATCHED.clear()
+    for owner, names in ((Scheduler, ("schedule", "_handle_blocked_waiting_request", "finish_requests")),
+                         (SpinCondition, ("wait", "record_read")), (EngineCoreProc, ("__init__",))):
+        _UNPATCHED.update(((owner, name), owner.__dict__[name]) for name in names)
     return fresh
+
+
+def _reset_module(mp):
+    """Unpatched classes and module state as the fixtures leave them, for a second sequence in one test (`fresh`
+    restores the class attributes at teardown)."""
+    for (owner, name), fn in _UNPATCHED.items():
+        setattr(owner, name, fn)
+    ao.PENDING.clear()
+    ao.HELD.clear()
+    mp.setattr(ao, "stats", {k: 0 for k in ao.stats})
+    mp.setattr(ao, "_state", {"engine": None, "limit": 0, "seq": 0, "window_n": 0, "charge_due": 0,
+                              "stalled_seq": -1, "in_sched": False, "busy": False, "ab_window": None})
+    mp.setattr(ao, "_defer", _defer_state())
 
 
 def _defer_setup(mp, *, k=2, cap=4, limit=4, max_num_seqs=16, num_blocks=NUM_BLOCKS, queue_size=2):
@@ -803,11 +830,19 @@ def _arrive(e, ids, **kw):
     _drain(e)
 
 
-def _pass(s, e, inflight=1):
-    """One schedule() pass with ``inflight`` older steps in the engine's batch queue; returns the request ids whose
-    loads the pass's connector metadata carries."""
+def _queue_only(e, ids):
+    """Arrivals left in the input queue, for the wait to pull."""
+    for i in ids:
+        e.input_queue.put_nowait((ADD, (_req(i), 0)))
+
+
+def _pass(s, e, inflight=1, tokens=1):
+    """One schedule() pass with ``inflight`` older steps of ``tokens`` scheduled tokens in the engine's batch queue
+    (entries as ``step_with_batch_queue`` appends them); returns the request ids whose loads the pass's connector
+    metadata carries."""
     e.batch_queue.clear()
-    e.batch_queue.extend(object() for _ in range(inflight))
+    for _ in range(inflight):
+        e.batch_queue.appendleft((None, SimpleNamespace(total_num_scheduled_tokens=tokens), None))
     n = len(s.connector.log)
     s.schedule()
     builds = [x[1] for x in s.connector.log[n:] if x[0] == "build"]
@@ -827,8 +862,58 @@ def _rid(*ids):
     return tuple(f"r{i:02d}" for i in ids)
 
 
+def _wrap_pass_kind(mp, around):
+    real = ao.pass_kind
+    mp.setattr(ao, "pass_kind", lambda sched: around(real, sched))
+
+
+def _no_condition_c(mp):
+    """Control: D1 without condition c (a pass after a wait that admitted may defer)."""
+
+    def around(real, sched):
+        n = ao._state["window_n"]
+        ao._state["window_n"] = 0
+        try:
+            return real(sched)
+        finally:
+            ao._state["window_n"] = n
+
+    _wrap_pass_kind(mp, around)
+
+
+def _no_fallback_reset(mp):
+    """Control: a fallback pass does not reset D3's count."""
+
+    def around(real, sched):
+        run = ao._defer["run"]
+        kind = real(sched)
+        if kind == "fallback":
+            ao._defer["run"] = run
+        return kind
+
+    _wrap_pass_kind(mp, around)
+
+
+def _no_empty_reset(mp):
+    """Control: a pass with an empty waiting queue does not reset D3's count."""
+
+    def around(real, sched):
+        run = ao._defer["run"]
+        kind = real(sched)
+        if kind == "empty":
+            ao._defer["run"] = run
+        return kind
+
+    _wrap_pass_kind(mp, around)
+
+
+def _defer_any_head(mp):
+    """Control: D1 without condition d's narrow-case check on the head."""
+    _wrap_pass_kind(mp, lambda real, sched: (lambda k: "defer" if k == "head" else k)(real(sched)))
+
+
 def _no_wait_reset(mp):
-    """Control: an in-wait admission does not reset the count of deferring passes that skipped a request."""
+    """Control: an in-wait admission does not reset D3's count."""
     real = ao.step_window
 
     def step_window():
@@ -839,33 +924,9 @@ def _no_wait_reset(mp):
     mp.setattr(ao, "step_window", step_window)
 
 
-def _no_empty_reset(mp):
-    """Control: a pass with an empty waiting queue does not reset that count."""
-    real = ao.pass_kind
-
-    def pass_kind(sched):
-        run = ao._defer["run"]
-        kind = real(sched)
-        ao._defer["run"] = run
-        return kind
-
-    mp.setattr(ao, "pass_kind", pass_kind)
-
-
-def _defer_any_head(mp):
-    """Control: D1 without its narrow-case condition on the head."""
-    real = ao.pass_kind
-
-    def pass_kind(sched):
-        kind = real(sched)
-        return "defer" if kind == "head" else kind
-
-    mp.setattr(ao, "pass_kind", pass_kind)
-
-
 @pytest.mark.parametrize("control", [None, "no_charge", "requeue_reversed"])
 def test_defer_pass_starts_no_load_and_keeps_queue_order(dfr, control):
-    """Section 6: a pass with a step in flight and an eligible head starts no load and keeps the queue order (I1)."""
+    """Kept case: a pass with a step in flight and an eligible head starts no load and keeps the queue order (I1)."""
     s, e = _defer_setup(dfr)
     if control == "no_charge":
         ao._defer["cap"] = 0  # the deferring pass is charged the in-wait count only
@@ -882,12 +943,13 @@ def test_defer_pass_starts_no_load_and_keeps_queue_order(dfr, control):
           and _allocs(s, n) == list(_rid(0, 1, 2, 3)))
     assert ok is (control is None), (control, build, order, _allocs(s))
     if control is None:
-        assert (ao.stats["defer"], ao.stats["defer_skip"], ao.stats["sched_admit_defer"]) == (1, 1, 0), ao.stats
+        assert (ao.stats["defer"], ao.stats["defer_skip"], ao.stats["defer_req"]) == (1, 1, 4), ao.stats
+        assert ao.stats["sched_admit_defer"] == 0
 
 
 @pytest.mark.parametrize("control", [None, "wait_backs_out"])
 def test_next_wait_admits_the_deferred_head_and_its_load_rides_the_next_pass(dfr, control):
-    """Section 6: the next wait admits the head; its load goes out one pass after a schedule admission would (I2)."""
+    """Kept case: the next wait admits the head; its load goes out one pass after a schedule admission would (I2)."""
     s, e = _defer_setup(dfr)
     if control == "wait_backs_out":
         dfr.setattr(ao, "admit_one", lambda sched, request: False)
@@ -909,63 +971,77 @@ def test_without_the_key_the_same_arrival_loads_in_the_first_pass(dfr):
     assert ao.stats["defer"] == 0 and ao.stats["sched_admit_off"] == 1
 
 
-@pytest.mark.parametrize("control", [None, "one_per_wait"])
-def test_four_queued_are_admitted_in_one_wait_and_ride_one_pass(dfr, control):
-    """Section 6 and I2b: a group of four deferred requests starts in one pass, as many start passes as without the
-    key."""
-    s, e = _defer_setup(dfr, limit=1 if control == "one_per_wait" else 4)
+@pytest.mark.parametrize("limit,control", [(1, None), (2, None), (4, None), (2, "no_condition_c")])
+def test_a_group_the_wait_does_not_finish_starts_in_one_pass(dfr, limit, control):
+    """Case 1 (I2b, condition c): four queued at a wait limit below four: the wait admits some, the next pass's scan
+    admits the rest, all in one start pass."""
+    s, e = _defer_setup(dfr, limit=limit)
+    if control == "no_condition_c":
+        _no_condition_c(dfr)
     _arrive(e, range(4))
     builds = [_pass(s, e)]
-    for _ in range(5):
+    for _ in range(4):
         _window()
         builds.append(_pass(s, e))
     starts = [b for b in builds if b]
-    ok = builds[0] == () and builds[1] == _rid(0, 1, 2, 3) and len(starts) == 1
+    ok = builds[0] == () and starts == [_rid(0, 1, 2, 3)]
     assert ok is (control is None), (control, builds)
+    if control is None:
+        assert ao.stats["sched_admit_waited"] == 4 - limit and ao.stats["admitted"] == limit, ao.stats
 
 
-@pytest.mark.parametrize("control", [None, "no_fallback", "no_empty_reset"])
-def test_after_k_deferring_passes_the_pass_admits_as_stock_up_to_the_cap(dfr, control):
-    """Section 6 and I2's bound: with no in-wait admission, the K-th pass after the first deferral admits as stock, up to
-    the cap; a pass with an empty waiting queue resets the count (D3)."""
+@pytest.mark.parametrize("control", [None, "no_fallback_reset", "no_fallback"])
+def test_waits_that_admit_nothing_alternate_two_deferrals_and_a_fallback(dfr, control):
+    """Case 2 (D3, I2's bound): eight queued and no wait admitting: defer, defer, fallback of 4, defer, defer, fallback
+    of 4."""
     s, e = _defer_setup(dfr, k=2, cap=4)
-    if control == "no_fallback":
+    if control == "no_fallback_reset":
+        _no_fallback_reset(dfr)
+    elif control == "no_fallback":
         ao._defer["k"] = 10**9
-    elif control == "no_empty_reset":
-        _no_empty_reset(dfr)
-    _arrive(e, range(6))
-    builds = [_pass(s, e) for _ in range(5)]  # no wait opens between these passes
-    _arrive(e, [6])
-    builds.append(_pass(s, e))
-    want = [(), (), _rid(0, 1, 2, 3), _rid(4, 5), (), ()]
+    _arrive(e, range(8))
+    builds = [_pass(s, e) for _ in range(6)]
+    want = [(), (), _rid(0, 1, 2, 3), (), (), _rid(4, 5, 6, 7)]
     assert (builds == want) is (control is None), (control, builds)
     if control is None:
-        assert (ao.stats["defer"], ao.stats["defer_skip"], ao.stats["fallback"]) == (3, 3, 2), ao.stats
-        assert (ao.stats["sched_admit_fallback"], ao.stats["sched_admit_defer"]) == (6, 0), ao.stats
-        assert [x.request_id for x in s.waiting] == ["r06"] and ao._defer["run"] == 1
+        assert (ao.stats["defer"], ao.stats["defer_skip"], ao.stats["fallback"]) == (4, 4, 2), ao.stats
+        assert (ao.stats["sched_admit_fallback"], ao.stats["sched_admit_defer"], ao.stats["defer_req"]) == (8, 0, 8)
+
+
+@pytest.mark.parametrize("control", [None, "no_empty_reset"])
+def test_an_empty_waiting_queue_resets_the_count(dfr, control):
+    """D3: a pass with an empty waiting queue resets the count a deferral left behind."""
+    s, e = _defer_setup(dfr, k=2)
+    if control == "no_empty_reset":
+        _no_empty_reset(dfr)
+    _arrive(e, [0])
+    builds = [_pass(s, e), _pass(s, e, inflight=0), _pass(s, e)]  # defer; no device wait: stock; empty
+    _arrive(e, [1])
+    builds += [_pass(s, e), _pass(s, e), _pass(s, e)]
+    want = [(), _rid(0), (), (), (), _rid(1)]
+    assert (builds == want) is (control is None), (control, builds)
 
 
 @pytest.mark.parametrize("control", [None, "no_wait_reset"])
-def test_in_wait_admissions_reset_the_fallback_count(dfr, control):
-    """D3: each in-wait admission resets the count, so arrivals the wait serves keep being deferred, never falling back."""
-    s, e = _defer_setup(dfr, k=2)
+def test_an_in_wait_admission_resets_the_count(dfr, control):
+    """D3: the count resets at an in-wait admission, so the queue's rest is deferred again, not taken by a fallback."""
+    s, e = _defer_setup(dfr, k=2, limit=1)
     if control == "no_wait_reset":
         _no_wait_reset(dfr)
-    builds = []
-    for i in range(3):
-        _arrive(e, [i])
-        builds.append(_pass(s, e))
-        _window()
-    builds.append(_pass(s, e))
-    ok = builds == [(), _rid(0), _rid(1), _rid(2)] and ao.stats["fallback"] == 0 and ao.stats["sched_admit"] == 0
+    _arrive(e, range(6))
+    builds = [_pass(s, e), _pass(s, e)]  # two deferrals, no wait between
+    _window()  # admits r00 (wait limit 1)
+    builds.append(_pass(s, e))  # stock after a wait that admitted: r00, and r01..r03 up to the cap
+    builds.append(_pass(s, e))  # r04, r05 still queued
+    ok = builds == [(), (), _rid(0, 1, 2, 3), ()] and ao.stats["fallback"] == 0
     assert ok is (control is None), (control, builds, ao.stats["fallback"])
 
 
 @pytest.mark.parametrize("control", [None, "always_in_flight"])
-@pytest.mark.parametrize("queue_size,inflight", [(2, 0), (0, 0), (3, 1)])
-def test_a_pass_without_a_wait_after_its_send_is_stock(dfr, control, queue_size, inflight):
-    """Section 6 and I7: an empty batch queue (start, idle), no batch queue, or a send that does not fill the queue
-    leaves the pass stock."""
+@pytest.mark.parametrize("queue_size,inflight,tokens", [(2, 0, 1), (0, 0, 1), (3, 1, 1), (2, 1, 0)])
+def test_a_pass_without_a_device_wait_after_its_send_is_stock(dfr, control, queue_size, inflight, tokens):
+    """Kept case and case 3 (I7, condition b): an empty batch queue, no batch queue, a queue of 3 holding one step, and
+    a 0-token step at the queue's right end leave the pass stock."""
     s, e = _defer_setup(dfr, queue_size=queue_size)
     if queue_size == 0:
         e.batch_queue = None
@@ -976,21 +1052,31 @@ def test_a_pass_without_a_wait_after_its_send_is_stock(dfr, control, queue_size,
         s.schedule()
         build = [x[1] for x in s.connector.log if x[0] == "build"][-1]
     else:
-        build = _pass(s, e, inflight=inflight)
+        build = _pass(s, e, inflight=inflight, tokens=tokens)
     ok = build == _rid(0, 1, 2) and ao.stats["defer"] == 0 and ao.stats["sched_admit_idle"] == 3
     assert ok is (control is None), (control, build, ao.stats["defer"])
 
 
-def test_a_send_that_fills_a_deeper_batch_queue_defers(dfr):
-    s, e = _defer_setup(dfr, queue_size=3)
+@pytest.mark.parametrize("queue_size,inflight", [(2, 1), (3, 2)])
+def test_a_device_wait_reads_the_step_at_the_queue_right_end(dfr, queue_size, inflight):
+    """Condition b reads the step the wait blocks on: ``step_with_batch_queue`` appends at the left and pops at the
+    right, so a 0-token step at the left end with a step of tokens at the right end defers, and the reverse does not."""
+    s, e = _defer_setup(dfr, queue_size=queue_size)
     _arrive(e, range(3))
-    assert _pass(s, e, inflight=2) == () and ao.stats["defer"] == 1
+    assert _pass(s, e, inflight=inflight) == () and ao.stats["defer"] == 1
+    e.batch_queue.clear()
+    if inflight == 2:
+        e.batch_queue.appendleft((None, SimpleNamespace(total_num_scheduled_tokens=0), None))
+        e.batch_queue.appendleft((None, SimpleNamespace(total_num_scheduled_tokens=5), None))
+        assert not ao.step_in_flight(e)  # right end: 0 tokens
+        e.batch_queue.reverse()
+        assert ao.step_in_flight(e)  # right end: 5 tokens
 
 
 @pytest.mark.parametrize("control", [None, "no_charge"])
-def test_the_cap_holds_with_in_wait_and_fallback_admissions_mixed(dfr, control):
-    """Section 6 and I4: no pass's metadata starts more loads than the cap across deferring, fallback, in-wait and
-    stock passes; the in-wait count is charged to the next pass whatever its kind."""
+def test_the_cap_holds_with_in_wait_fallback_and_stock_passes_mixed(dfr, control):
+    """Kept case (I4): no pass's metadata starts more loads than the cap across deferring, fallback, after-wait and
+    no-wait passes; a pass is charged the full cap with no in-wait load, or the in-wait count."""
     if control == "no_charge":
         dfr.setattr(ao, "make_handle_blocked", lambda orig: orig)  # neither the in-wait nor the deferral charge
     s, e = _defer_setup(dfr, k=1, cap=4)
@@ -998,11 +1084,11 @@ def test_the_cap_holds_with_in_wait_and_fallback_admissions_mixed(dfr, control):
     builds = [_pass(s, e)]  # defer
     builds.append(_pass(s, e))  # fallback: stock up to the cap
     _window()  # four in the wait
-    builds.append(_pass(s, e, inflight=0))  # stock (no step in flight), charged the four
+    builds.append(_pass(s, e))  # after a wait that admitted: stock, charged the four
     builds.append(_pass(s, e))  # defer
     builds.append(_pass(s, e))  # fallback
     _window()
-    builds.append(_pass(s, e, inflight=0))
+    builds.append(_pass(s, e, inflight=0))  # no device wait: stock, charged the two
     allocs = _allocs(s)
     ok = all(len(b) <= 4 for b in builds) and allocs == list(_rid(*range(14))) and sum(map(len, builds)) == 14
     assert ok is (control is None), (control, builds)
@@ -1012,7 +1098,7 @@ def test_the_cap_holds_with_in_wait_and_fallback_admissions_mixed(dfr, control):
 
 @pytest.mark.parametrize("control", [None, "no_hold"])
 def test_abort_between_the_in_wait_admission_and_the_next_pass_is_held(dfr, control):
-    """Section 6 and I5: a finish for a deferred request admitted in the wait is re-issued after the next pass, once its
+    """Kept case (I5): a finish for a deferred request admitted in the wait is re-issued after the next pass, once its
     load is in the connector metadata."""
     if control == "no_hold":
         dfr.setattr(ao, "make_finish_requests", lambda orig: orig)
@@ -1046,7 +1132,7 @@ def _head(kind, i):
 @pytest.mark.parametrize("control", [None, "defer_any_head"])
 @pytest.mark.parametrize("kind", ["kind", "not_fresh", "no_remote_load"])
 def test_a_head_outside_the_narrow_case_is_not_deferred(dfr, control, kind):
-    """Section 6: the pass is stock when the waiting queue's head is outside the narrow case."""
+    """Kept case (condition d): the pass is stock when the waiting queue's head is outside the narrow case."""
     s, e = _defer_setup(dfr)
     if control == "defer_any_head":
         _defer_any_head(dfr)
@@ -1058,6 +1144,172 @@ def test_a_head_outside_the_narrow_case_is_not_deferred(dfr, control, kind):
     scheduled = head.status == RequestStatus.RUNNING if kind == "no_remote_load" else "r00" in build
     ok = scheduled and ao.stats["defer"] == 0
     assert ok is (control is None), (control, kind, build, head.status)
+
+
+def _not_async_head(mp):
+    """r01 loads, runs and finishes (its prompt's blocks stay cached); r02 repeats the prompt and its producer published
+    only the 32 tokens the local hit covers. r02 is deferred once and backs out of the wait as not_async."""
+    s, e = _defer_setup(mp)
+    _queue_only(e, [1])
+    _window()
+    _pass(s, e)
+    _land(s, ["r01"])
+    _pass(s, e)
+    s.finish_requests(["r01"], RequestStatus.FINISHED_STOPPED)
+    _pass(s, e)
+    r = _req(2, prompt_of=1, num_tokens=32)
+    e.input_queue.put_nowait((ADD, (r, 0)))
+    _drain(e)
+    assert _pass(s, e) == () and ao.stats["defer"] == 1
+    _window()
+    assert ao.stats["backout"] == 1 and ao._defer["not_async"] == "r02", (ao.stats, ao._defer)
+    return s, e, r
+
+
+@pytest.mark.parametrize("control", [None, "no_record"])
+def test_a_not_async_head_is_not_deferred_again(dfr, control):
+    """Case 4 (condition d): after its not_async back-out the head's next pass is stock and schedules it."""
+    s, e, r = _not_async_head(dfr)
+    if control == "no_record":
+        ao._defer["not_async"] = None
+    _pass(s, e)
+    ok = r.status == RequestStatus.RUNNING and ao.stats["defer"] == 1
+    assert ok is (control is None), (control, r.status, ao.stats["defer"])
+
+
+@pytest.mark.parametrize("control", [None, "lookup_repeated"])
+def test_a_not_async_head_is_not_looked_up_again_in_the_next_wait(dfr, control):
+    """Case 4: while that head stays at the head of the queue (here a pause keeps the pass from scheduling it), the
+    next wait refuses it without repeating its lookup."""
+    from vllm.v1.core.sched.interface import PauseState
+
+    s, e, r = _not_async_head(dfr)
+    s.set_pause_state(PauseState.PAUSED_NEW)
+    _pass(s, e)
+    s.set_pause_state(PauseState.UNPAUSED)
+    assert _ids(s.waiting) == ["r02"]
+    if control == "lookup_repeated":
+        ao._defer["not_async"] = None
+    _window()
+    ok = ao.stats["backout"] == 1 and ao.stats["inel_not_async"] == 1 and r.status == RequestStatus.WAITING
+    assert ok is (control is None), (control, dict(ao.stats))
+
+
+@pytest.mark.parametrize("control", [None, "any_false_counts"])
+def test_a_loading_request_refusal_is_not_a_pacing_skip(dfr, control):
+    """Case 5 (D3): a False from vLLM's blocked-request check for a still-loading request does not add to the count.
+    Here the landed load takes the last slot, so the scan never reaches the deferred head."""
+    s, e = _defer_setup(dfr, max_num_seqs=2)
+    if control == "any_false_counts":
+        dfr.setattr(ao, "fresh_remote_load", lambda request, waiting: True)
+    s.add_request(_req(0, remote=False))
+    _pass(s, e, inflight=0)
+    _queue_only(e, [1, 2])
+    _window()  # r01 and r02 pulled and admitted in the wait
+    assert _pass(s, e) == _rid(1, 2)
+    _land(s, ["r02"])
+    _arrive(e, [3])
+    _pass(s, e)  # defer: r01 still loading (refused by vLLM's check), r02 promoted into the last slot
+    ok = (ao.stats["defer"] == 1 and ao._defer["run"] == 0 and ao.stats["defer_skip"] == 0
+          and s.requests["r02"].status == RequestStatus.RUNNING and s.requests["r03"].status == RequestStatus.WAITING)
+    assert ok is (control is None), (control, ao._defer, dict(ao.stats))
+
+
+def _charged_sequence(mp, k):
+    s, e = _defer_setup(mp, k=k)
+    _queue_only(e, [0])
+    _window()  # the same in-wait admission with the key at 0 and on
+    builds = [_pass(s, e)]
+    _arrive(e, [1, 2, 3])
+    builds += [_pass(s, e) for _ in range(3)]  # key 0: stock; key 2: defer, defer, fallback
+    return ao.stats["charged"], builds
+
+
+@pytest.mark.parametrize("control", [None, "deferral_charged"])
+def test_the_deferral_adds_nothing_to_charged(dfr, control):
+    """Case 5: ``charged`` (the in-wait starts charged to the next pass) reads the same with the key at 0 and at 2."""
+    off, off_builds = _charged_sequence(dfr, 0)
+    _reset_module(dfr)
+    if control == "deferral_charged":
+
+        def around(real, sched):
+            kind = real(sched)
+            if kind == "defer":
+                ao._state["window_n"] = ao._defer["cap"]  # the deferral's charge goes through the in-wait count
+            return kind
+
+        _wrap_pass_kind(dfr, around)
+    on, on_builds = _charged_sequence(dfr, 2)
+    assert off_builds == [_rid(0), _rid(1, 2, 3), (), ()] and on_builds == [_rid(0), (), (), _rid(1, 2, 3)]
+    assert (on == off == 1) is (control is None), (control, off, on)
+
+
+@pytest.mark.parametrize("control", [None, "guard_ignored"])
+@pytest.mark.parametrize("guard", ["engine", "cap", "ab"])
+def test_guards_leave_the_pass_stock(dfr, monkeypatch, control, guard):
+    """Case 6 (condition a): no engine attached, a pacing cap of 0, or an AB window that is off: stock passes."""
+    s, e = _defer_setup(dfr, cap=0 if guard == "cap" else 4)
+    if guard == "engine":
+        if control is None:
+            ao._state["engine"] = None
+    elif guard == "cap":
+        assert ao._defer["k"] == 0
+        if control:
+            ao._defer["k"] = 2
+    else:
+        monkeypatch.setattr(ao, "AB_MS", 1000)
+        monkeypatch.setattr(ao.time, "time_ns", lambda: 7 * 1_000_000_000)  # odd window: off
+        if control:
+            monkeypatch.setattr(ao, "ab_on", lambda now_ns=None: True)
+    _arrive(e, range(3))
+    build = _pass(s, e)
+    ok = build == _rid(0, 1, 2) and ao.stats["defer"] == 0
+    assert ok is (control is None), (control, guard, build, ao.stats["defer"])
+
+
+def _uncounted_at(mp, site):
+    """Control: the refusal at one ineligible() call site does not end the deferred request's tracking."""
+    real = getattr(ao, site)
+
+    def call(*args):
+        refused = ao._refused
+        ao._refused = lambda request, why: None
+        try:
+            return real(*args)
+        finally:
+            ao._refused = refused
+
+    mp.setattr(ao, site, call)
+
+
+@pytest.mark.parametrize("control", [None, "no_landing", "site_not_counted"])
+@pytest.mark.parametrize("site", ["wait", "pass"])
+def test_a_landing_that_takes_the_last_slot_counts_as_lost_slot(dfr, site, control):
+    """Case 7 (I2's condition, D4): one free slot, a deferring pass, a wait that admits nothing, and a landing promoted
+    in the next pass (after that pass's D1 check): the deferred request's next refusal is no_slot, seen by the wait
+    after that pass or by the D1 check of the pass after it, and lost_slot reads 1."""
+    s, e = _defer_setup(dfr, max_num_seqs=2)
+    if control == "site_not_counted":
+        _uncounted_at(dfr, "step_window" if site == "wait" else "pass_kind")
+    s.add_request(_req(0, remote=False))
+    _pass(s, e, inflight=0)
+    _queue_only(e, [5])
+    _window()
+    assert _pass(s, e) == _rid(5)
+    _arrive(e, [1])
+    assert _pass(s, e) == () and ao.stats["defer_req"] == 1  # one slot free: deferred
+    if control != "no_landing":
+        _land(s, ["r05"])
+    _pass(s, e)  # D1 sees the free slot and defers; the scan then promotes the landing into it
+    if site == "wait":
+        _window()
+    else:
+        _pass(s, e)
+    refused = ao.stats["inel_no_slot"] == 1 if site == "wait" else ao._defer["kind"] == "head"
+    ok = ao.stats["lost_slot"] == 1 and refused and s.requests["r01"].status == RequestStatus.WAITING
+    assert ok is (control is None), (control, site, dict(ao.stats), ao._defer["kind"], s.requests["r01"].status)
+    if control is None:
+        assert not s.requests["r01"].__dict__.get(ao._DEFERRED)  # counted once: tracking ends at the refusal
 
 
 @pytest.mark.parametrize("control", [None, "wait_without_slot_gate"])
@@ -1081,34 +1333,36 @@ def test_slot_gate_applies_to_the_deferral_and_the_wait(dfr, control):
     admitted = _pass(s, e)
     ok = held_back and deferred == () and admitted == _rid(1) and ao.stats["inel_no_slot"] == 1
     assert ok is (control is None), (control, blocked, deferred, admitted, dict(ao.stats))
+    if control is None:
+        assert ao.stats["lost_slot"] == 0
 
 
-def _groups(mp, k, limit=4):
-    """Arrivals between passes, each pass followed by a wait; returns (pass index, request ids) for every pass whose
-    metadata starts loads, and each request's registered external tokens."""
+def _load_passes(mp, k, limit=4):
+    """Arrivals between passes, each pass followed by a wait; returns the pass index that carries each request's load,
+    the number of passes that start loads, and each request's registered external tokens."""
     s, e = _defer_setup(mp, k=k, limit=limit)
-    out = []
+    at, starts = {}, 0
     for n, ids in enumerate(((0, 1, 2), (3,), (4, 5, 6, 7, 8), (), (), ())):
         _arrive(e, ids)
         b = _pass(s, e)
-        if b:
-            out.append((n, b))
+        starts += bool(b)
+        at.update((r, n) for r in b)
         _window()
-    return out, {x[1]: x[2] for x in s.connector.log if x[0] == "alloc"}
+    return at, starts, {x[1]: x[2] for x in s.connector.log if x[0] == "alloc"}
 
 
-@pytest.mark.parametrize("control", [None, "one_per_wait"])
-def test_workers_get_the_same_load_groups_one_pass_later(dfr, control):
-    """I6 and I2b: the connector metadata carries the same groups of loads, with the same external tokens, as without
-    the key, each one pass later; only the pass that carries a group moves."""
-    stock, stock_tok = _groups(dfr, k=0)
-    ao.PENDING.clear()
-    dfr.setattr(ao, "stats", {k: 0 for k in ao.stats})
-    dfr.setattr(ao, "_state", {"engine": None, "limit": 0, "seq": 0, "window_n": 0, "charge_due": 0,
-                               "stalled_seq": -1, "in_sched": False, "busy": False, "ab_window": None})
-    lever, lever_tok = _groups(dfr, k=2, limit=1 if control == "one_per_wait" else 4)
-    assert [g for _, g in stock] == [_rid(0, 1, 2), _rid(3), _rid(4, 5, 6, 7), _rid(8)], stock
-    ok = [g for _, g in lever] == [g for _, g in stock] and [n for n, _ in lever] == [n + 1 for n, _ in stock]
+@pytest.mark.parametrize("limit,control", [(4, None), (1, None), (1, "no_condition_c")])
+def test_workers_get_the_same_loads_at_most_one_pass_later_on_no_more_rows(dfr, limit, control):
+    """I6 and I2b: the connector metadata carries the same loads, with the same external tokens, as with the key at 0;
+    each starts at most one pass later, and no more passes start loads."""
+    stock, stock_starts, stock_tok = _load_passes(dfr, k=0)
+    _reset_module(dfr)
+    if control == "no_condition_c":
+        _no_condition_c(dfr)
+    lever, lever_starts, lever_tok = _load_passes(dfr, k=2, limit=limit)
+    assert stock_starts == 4 and len(stock) == 9, stock
+    ok = (set(lever) == set(stock) and all(lever[r] - stock[r] in (0, 1) for r in stock)
+          and lever_starts <= stock_starts)
     assert ok is (control is None), (control, stock, lever)
     if control is None:
         assert lever_tok == stock_tok, (stock_tok, lever_tok)
@@ -1127,32 +1381,34 @@ def test_an_ab_window_that_is_off_leaves_the_pass_stock(dfr, monkeypatch):
 
 
 def test_runtime_line_carries_the_deferral_counters(dfr, monkeypatch):
-    """D4: deferring and fallback passes, schedule admissions by pass kind, early returns and ineligible reasons on the
-    ADMIT_AHEAD line, before unwritten_miss / miss_tok / wait_tok."""
+    """D4: deferring and fallback passes, deferred requests and lost_slot, schedule admissions by pass kind, early
+    returns and the wait's refusals on the ADMIT_AHEAD line, before unwritten_miss / miss_tok / wait_tok."""
     lines = []
     monkeypatch.setattr(ao.logger, "info", lambda fmt, *a: lines.append(fmt % a))
     monkeypatch.setattr(ao, "LOG_EVERY", 1)
     s, e = _defer_setup(dfr)
     _arrive(e, range(5))
-    _pass(s, e)  # defer
+    _pass(s, e)  # defer: five deferred
     _window()  # r00..r03, then the limit
+    _pass(s, e)  # after a wait that admitted: stock, cap full, r04 skipped
     _pass(s, e)  # defer (r04)
     _pass(s, e)  # defer
     _pass(s, e)  # fallback: r04 in schedule
-    _pass(s, e)  # empty waiting queue: the count resets
+    _pass(s, e)  # empty waiting queue
     _arrive(e, [9], remote=False)
-    _window()  # head r09 has no remote load: ineligible, then stalled
+    _window()  # head r09 has no remote load: refused, then stalled
     _pass(s, e)  # head r09: stock
     _arrive(e, [6])
     _pass(s, e)  # defer
     _window()  # r06: the line
     line = [x for x in lines if x.startswith("ADMIT_AHEAD ")][-1]
-    want = dict(defer=4, defer_skip=4, fallback=1, sched_admit=1, sched_admit_off=0, sched_admit_idle=0,
-                sched_admit_head=0, sched_admit_fallback=1, sched_admit_defer=0, early_busy=0, early_in_sched=0,
-                early_limit=1, early_stalled=1, inel_no_remote_load=1, inel_no_slot=0)
+    want = dict(defer=4, defer_skip=4, fallback=1, defer_req=6, lost_slot=0, sched_admit=1, sched_admit_off=0,
+                sched_admit_idle=0, sched_admit_waited=0, sched_admit_head=0, sched_admit_fallback=1,
+                sched_admit_defer=0, early_busy=0, early_in_sched=0, early_limit=1, early_stalled=1,
+                inel_no_remote_load=1, inel_no_slot=0, inel_not_async=0)
     got = dict(kv.split("=") for kv in line.split()[1:])
     assert {k: int(got[k]) for k in want} == want, line
-    assert got["ahead"] == "5" and set("inel_" + r for r in ao.INELIGIBLE) <= set(got)
+    assert got["ahead"] == "5" and got["charged"] == "4" and set("inel_" + r for r in ao.WAIT_REFUSALS) <= set(got)
     assert line.endswith(" unwritten_miss=0 miss_tok=0 wait_tok=200"), line
 
 
