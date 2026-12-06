@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Decode megakernel adapter: the cut step's flags.
 
 The cut step returns each rank's union counts rows (int32 [rows, 8]: requests,
@@ -251,6 +263,10 @@ def test_flags_checked_in_the_first_wait_with_the_release_switch_off(monkeypatch
     """TPU_MK_CUT_FLAGS_AT_RELEASE=0: the check runs in the copy's first wait,
     whichever thread makes it, and only once."""
     monkeypatch.setenv("TPU_MK_CUT_FLAGS_AT_RELEASE", "0")
+    # Once an earlier test has run envs.enable_envs_cache(), the switches are
+    # read from a cache that the env var no longer reaches; a module dict entry
+    # wins over both and is removed again at teardown.
+    monkeypatch.setitem(vars(mk_engine.envs), "TPU_MK_CUT_FLAGS_AT_RELEASE", False)
     g = rows()
     g[at(5, 2), MT.FLAG_RAISED] = 1
     eng, _ = engine(monkeypatch, g, own_words())

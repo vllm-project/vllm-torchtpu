@@ -175,6 +175,7 @@ def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
     try_forward runs its program."""
     eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
     eng.rows, eng.ctx_cap, eng.op = [128], 131072, mk_engine.StandinOp()
+    eng.ops = {128: eng.op}
     eng.enabled, eng.unbound, eng.log_every, eng.rank = True, None, 0, 0
     eng.counts, eng.decisions, eng.calls = {}, 0, {}
     eng.by_reqs, eng._step_reqs = {}, 0
@@ -3018,6 +3019,7 @@ def _order_engine(monkeypatch, seqs, bucket=64, ireq=4, own_scan=True):
     keeps the order operand it is given."""
     eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
     eng.rows, eng.ctx_cap, eng.op = [bucket], 1048576, mk_engine.StandinOp()
+    eng.ops = {bucket: eng.op}
     eng.enabled, eng.unbound, eng.log_every, eng.rank = True, None, 0, 0
     eng.counts, eng.decisions, eng.calls = {}, 0, {}
     eng.by_reqs, eng._step_reqs = {}, 0

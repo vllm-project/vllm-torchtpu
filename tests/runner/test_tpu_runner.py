@@ -85,6 +85,21 @@ from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
+def _tpu_device() -> bool:
+    try:
+        torch.device("tpu")
+    except RuntimeError:
+        return False
+    return True
+
+
+# A VllmConfig resolves its device to torch's "tpu", which exists only on a
+# host with chips.
+needs_tpu_device = pytest.mark.skipif(
+    not _tpu_device(), reason="needs torch_tpu's tpu device (a TPU host)"
+)
+
+
 def _warmup_requests():
     return defaultdict(lambda: SimpleNamespace(output_token_ids=[]))
 
@@ -1638,6 +1653,7 @@ class TestTPURunner:
     def teardown_method(self):
         self._find_non_ssm_backend_patcher.stop()
 
+    @needs_tpu_device
     @pytest.mark.parametrize("submit_after_dispatch", [False, True])
     def test_maybe_setup_kv_connector_fences_preemptions_before_bind(
         self, submit_after_dispatch
@@ -1688,6 +1704,7 @@ class TestTPURunner:
             < names.index(load)
         )
 
+    @needs_tpu_device
     def test_mrope_positions_buffer_is_int32(self):
         """Run the real TPUModelRunner.__init__ (with parent's __init__ and
         a few heavy TPU-only helpers patched out) on the setup_method mock
@@ -2953,6 +2970,7 @@ def test_block_size_resolution_needs_no_ambient_config(monkeypatch):
 
 
 @pytest.mark.tpu_test
+@needs_tpu_device
 def test_tpu_platform_block_size_override_is_dsv4_only(vllm_config_context):
     """Only DSv4 takes the MLA page size; other MLA models keep vLLM's path.
 
@@ -3717,6 +3735,7 @@ class TestAsyncSpecDecodeTokenAccounting:
 
 
 @pytest.mark.tpu_test
+@needs_tpu_device
 def test_upload_unless_unchanged_reuses_only_identical_values(device):
     """Spec steps reuse the previous upload of a small tensor while its values
     repeat. New values, dtype or shape upload again, and slots never share an
@@ -4121,6 +4140,8 @@ def _precompile_runner(
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         sample_from_logits_func=_recording_sampler(record),
         speculative_config=speculative_config,
+        # TPU_SAMPLER_LIGHT and fast top-p off: no light variants.
+        _sampler_light_variants=lambda: [],
     )
 
 
@@ -4835,6 +4856,7 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         model_config=SimpleNamespace(quantization=None, seed=42),
         is_pooling_model=False,
         _sampling_generator=None,
+        _sampler_graph_rng=False,
     )
     runner._get_sampling_generator = spy_get_sampling_generator.__get__(runner)
 

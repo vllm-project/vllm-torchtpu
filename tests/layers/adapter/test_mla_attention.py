@@ -2223,8 +2223,14 @@ def test_sparse_attn_indexer_resolves_the_kv_cache_mode_before_its_ops(monkeypat
 
     cls = mla_attention_op.VllmTPUSparseAttnIndexer
     seen = []
+    # The upstream constructor owns k_cache; its prefix names the layer whose
+    # shared top-k metadata and verify-share config the indexer looks up.
     monkeypatch.setattr(
-        mla_attention_op.SparseAttnIndexer, "__init__", lambda self, *a, **k: None
+        mla_attention_op.SparseAttnIndexer,
+        "__init__",
+        lambda self, *a, **k: setattr(
+            self, "k_cache", SimpleNamespace(prefix="model.layers.0.indexer.k_cache")
+        ),
     )
     monkeypatch.setattr(
         cls, "_build_streamidx_op", lambda self: seen.append(self.kv_cache_mode)
