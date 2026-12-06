@@ -492,6 +492,87 @@ def update_sparse_mla_kv_cache_jax(
     )
 
 
+# Rows per block of the two-level search in `_compact_dcp_rows`.
+_COMPACT_BLOCK = 256
+# Smallest step, in rows, whose DCP write compacts the rows a rank owns
+# first. Measured on TPU v7x with both caches in the SPARSECORE layout: below
+# this the gather that compacts costs more than the scatter rows it saves.
+_DCP_COMPACT_MIN_TOKENS = 8192
+
+
+def _dcp_owned_rows_bound(
+    num_tokens: int, *, num_seqs: int, dcp_size: int, interleave_size: int
+) -> int:
+    """Upper bound on the rows of one step that any single DCP rank owns.
+
+    A rank owns `interleave_size` consecutive positions out of every
+    `dcp_size * interleave_size`. A sequence writing q consecutive positions
+    covers q // cycle whole cycles, each giving the rank `interleave_size`
+    rows, and a remainder shorter than one cycle, which gives it at most
+    `interleave_size` more. Summed over sequences that is at most
+    num_tokens / dcp_size + interleave_size * num_seqs.
+    """
+    cap = -(-num_tokens // dcp_size) + interleave_size * num_seqs
+    return align_to(cap, 8)
+
+
+def _compact_dcp_rows(
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    page: jax.Array,
+    slot: jax.Array,
+    *,
+    num_seqs: int,
+    dcp_size: int,
+    interleave_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Move the rows this rank owns to the front and drop the rest.
+
+    Only about 1 / dcp_size of a step's rows have `page < OOB_PAGE` on a
+    given rank. Keeps them in order in the first `_dcp_owned_rows_bound` rows
+    (`OOB_PAGE` after the last one), so the scatter packs and walks that many
+    rows rather than every token. Returns the inputs unchanged where the
+    bound does not shorten them.
+    """
+    num_tokens = kv_c_normed.shape[0]
+    cap = _dcp_owned_rows_bound(
+        num_tokens,
+        num_seqs=num_seqs,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+    if cap >= num_tokens:
+        return kv_c_normed, k_pe, page, slot
+    owned = page < OOB_PAGE
+    csum = jnp.cumsum(owned.astype(jnp.int32))
+    out = jnp.arange(cap, dtype=jnp.int32)
+    # Source row of output row j: the count of prefix sums <= j. Searched by
+    # block and then within the block, to keep the compare [cap, 256] wide.
+    if num_tokens >= 2 * _COMPACT_BLOCK and num_tokens % _COMPACT_BLOCK == 0:
+        num_blocks = num_tokens // _COMPACT_BLOCK
+        csum_blocks = csum.reshape(num_blocks, _COMPACT_BLOCK)
+        blk = jnp.sum(
+            (csum_blocks[:, -1][None, :] <= out[:, None]).astype(jnp.int32), axis=1
+        )
+        in_blk = jnp.sum(
+            (csum_blocks[jnp.minimum(blk, num_blocks - 1)] <= out[:, None]).astype(
+                jnp.int32
+            ),
+            axis=1,
+        )
+        src = blk * _COMPACT_BLOCK + in_blk
+    else:
+        src = jnp.sum((csum[None, :] <= out[:, None]).astype(jnp.int32), axis=1)
+    src = jnp.minimum(src, num_tokens - 1)
+    keep = out < csum[-1]
+    return (
+        jnp.take(kv_c_normed, src, axis=0),
+        jnp.take(k_pe, src, axis=0),
+        jnp.where(keep, jnp.take(page, src), jnp.int32(OOB_PAGE)),
+        jnp.where(keep, jnp.take(slot, src), 0),
+    )
+
+
 def update_sparse_mla_kv_cache_dcp(
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
@@ -561,6 +642,20 @@ def update_sparse_mla_kv_cache_dcp(
         dcp_size=dcp_size,
         interleave_size=interleave_size,
     )
+    if (
+        kv_c_normed.shape[0] >= _DCP_COMPACT_MIN_TOKENS
+        and nope_spec.layout is KVCacheLayout.SPARSECORE
+        and rope_spec.layout is KVCacheLayout.SPARSECORE
+    ):
+        kv_c_normed, k_pe, page, slot = _compact_dcp_rows(
+            kv_c_normed,
+            k_pe,
+            page,
+            slot,
+            num_seqs=seq_lens.shape[0],
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+        )
     return _scatter_caches(
         kv_cache_nope,
         kv_cache_rope,
