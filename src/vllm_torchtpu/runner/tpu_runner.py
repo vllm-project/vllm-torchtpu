@@ -1397,6 +1397,9 @@ class TPUModelRunner(GPUModelRunner):
         # subst_extract_fused: the verified drafts the substitution program
         # gathered this chunk (execute_model, spec_step_glue.substitute_fresh_ids).
         self._subst_extract_out: torch.Tensor | None = None
+        # spec_tail_compiled: the draft-column lengths precompile_spec_tail
+        # warmed spec_tail_columns for (empty: the tail takes stacked drafts).
+        self._spec_tail_column_rows: frozenset[int] = frozenset()
 
         self._init_phased_profiling()
         # stage_timing_needs_sink / stage_timing_host_only pick the variant.
@@ -3636,7 +3639,7 @@ class TPUModelRunner(GPUModelRunner):
         returns columns, the tail is warmed for them, and no replicated-draft pin,
         structured-output staging or KV fence reads them first."""
         return bool(
-            self.__dict__.get("_spec_tail_column_rows")
+            self._spec_tail_column_rows
             and model_features.current().spec_tail_compiled
             and isinstance(self.drafter, Eagle3Proposer)
             and self.drafter.returns_draft_columns
