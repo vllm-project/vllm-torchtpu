@@ -7058,22 +7058,6 @@ class TPUModelRunner(GPUModelRunner):
             # barrier does not materialize their writes before Raiden reads.
             synchronize_tensors()
 
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
-            # A Raiden producer registers a request's KV blocks ahead of its
-            # finish, so a consumer may pull as soon as the first token is
-            # out, while the drafter's KV writes above are still deferred.
-            # Enqueue the drafter's graph now through its own output (the
-            # draft tokens depend on the draft-layer attention that performs
-            # those writes) and move the sampled-token copy's ready event
-            # behind it, so the host sees this step's tokens only once every
-            # KV write of the step has executed. Rooting the enqueue on the
-            # draft tokens keeps the graph to the drafter itself; rooting it
-            # on the KV cache tensors was measured to enqueue work the size
-            # of the whole forward again.
-            if isinstance(eagle3_drafts, torch.Tensor):
-                synchronize_tensors([eagle3_drafts], wait=False)
-            copy_state.fence_pending_device_work()
-
         host_phases.mark("draft_propose")
         if copy_state is not None and self._fence_spec_kv_under_token_copy:
             # A Raiden producer registers a request's KV blocks ahead of its
