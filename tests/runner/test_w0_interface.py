@@ -133,9 +133,10 @@ def test_double_spec_follows_compares_call_form():
         ("out.mixed", "out_mixed"),
         ("qsa.sink", "sink"),
         ("probe", "word"),
-        ("meta", "meta"),
-        ("rowfinite", "rowfinite"),
+        ("ex.fin", "rowfinite"),
+        ("ex.meta", "meta"),
     ]
+    assert s.outputs[4].shape == (b.rows, 128) and s.outputs[5].shape == (8, 128)
     assert s.outputs[2].shape == (b.rows + 1, b.sink_width)
     (gdn,) = s.span_classes
     assert gdn.name == "gdn" and gdn.span_rows == 512
@@ -376,8 +377,8 @@ def test_double_entry_takes_the_call_form_and_returns_the_outputs_in_order():
         token_topk=b.token_topk,
     )
     assert [tuple(g.shape) for g in got] == [o.shape for o in p.spec.outputs]
-    _, mixed, sink, probe, meta, rowfinite = (np.asarray(g) for g in got)
-    assert not meta.any() and not rowfinite.any() and rowfinite.shape == (b.rows,)
+    _, mixed, sink, probe, fin, meta = (np.asarray(g) for g in got)
+    assert not meta.any() and not fin.any() and fin.shape == (b.rows, 128)
     want_m, _ = wi.np_reference_rows(
         np.asarray(a["in.streams"].astype(jnp.float32)),
         np.ones(b.hidden, np.float32),

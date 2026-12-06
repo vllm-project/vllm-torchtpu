@@ -363,6 +363,40 @@ def test_step_watch_reads_the_overcap_flag_and_rowfinite_rows():
     assert "another rank" in other.disarmed
 
 
+def test_step_watch_reads_compares_counter_outputs():
+    """Compare's ex.meta [8, 128] (row 0: most entries, most sorted rows,
+    over-cap OR) and ex.fin [rows, 128] (lane 0 a flag a row)."""
+    watch = w0_check.StepWatch()
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :3] = [120, 3100, 0]
+    fin = np.zeros((16, 128), np.int32)
+    fin[6, :] = 1
+    watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, fin)
+    (line,) = watch.drain(lambda t: t)
+    assert "1 live rows" in line and "['b']" in line
+    assert (watch.max_entries, watch.max_sorted) == (120, 3100)
+    meta2 = meta.copy()
+    meta2[0, :3] = [142, 3840, 1]
+    watch.push(2, "serving", ("a",), W, meta2, None)
+    (line,) = watch.drain(lambda t: t)
+    assert "entries 142, sorted rows 3840" in line and watch.seen is not None
+    assert (watch.max_entries, watch.max_sorted) == (142, 3840)
+
+
+def test_rowfinite_read_on_rank_0_only():
+    w = _w0()
+    w.other_roles = ["rowfinite", "meta"]
+    pushed = []
+    w.watch.push = lambda *a: pushed.append(a)
+    d = w0_step.Pending("E", None, 1, "serving", [10], ("r0",))
+    outs = ("m", "s", "x", "sel", "FIN", "META")
+    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+    w._watch_push(d, outs)
+    w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
+    w._watch_push(d, outs)
+    assert [(a[4], a[5]) for a in pushed] == [("META", None), ("META", "FIN")]
+
+
 def test_serve_mode_disarms_after_an_overcap_step(monkeypatch):
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
     w.sink = "sink"

@@ -65,6 +65,9 @@ ROW_OUTPUTS = {
     "out.mixed": "out_mixed",
     "qsa.sink": "sink",
 }
+# The serving counters a step returns (Compare's rows_io.FIN / EXMETA, from
+# v2-cmp-qsainside c7704f247; Flash Ruling 131 L615, L616): name -> role.
+COUNTER_OUTPUTS = {"ex.fin": "rowfinite", "ex.meta": "meta"}
 TORCH_DTYPES = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
@@ -267,16 +270,26 @@ class StepServeProgram:
         operands = [
             self._slot(binding, arg, role, names) for arg, role, names in self.form
         ]
-        if sorted(want) != sorted(ROW_OUTPUTS):
-            raise W0ProgramError(f"the call returns {want}, not {sorted(ROW_OUTPUTS)}")
+        roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
+        unknown = [n for n in want if n not in roles]
+        if not set(ROW_OUTPUTS) <= set(want) or unknown:
+            raise W0ProgramError(
+                f"the call returns {want}: needs {sorted(ROW_OUTPUTS)}, binds also "
+                f"{sorted(COUNTER_OUTPUTS)}, not {unknown}"
+            )
         b = binding
         shapes = {
             "out.streams": ((b.rows, b.hc * b.hidden), torch.bfloat16),
             "out.mixed": ((b.rows, b.hidden), torch.bfloat16),
             "qsa.sink": ((b.sink_rows, b.sink_width), torch.int32),
+            # ex.fin: row r every lane 1 where the experts' finite select took a
+            # non-finite value out of live row r; ex.meta: row 0 lanes 0-2 the
+            # most entries, the most sorted rows a layer took, the over-cap OR.
+            "ex.fin": ((b.rows, 128), torch.int32),
+            "ex.meta": ((8, 128), torch.int32),
         }
         outputs = tuple(
-            wi.OutputSlot(n, shapes[n][0], shapes[n][1], ROW_OUTPUTS[n]) for n in want
+            wi.OutputSlot(n, shapes[n][0], shapes[n][1], roles[n]) for n in want
         )
         g = fill.get("gdn")
         gdn_fill = None

@@ -302,8 +302,12 @@ def shadow_verdict(
 
 # The program's per-step words (Ruling 131 L615, L616) ---------------------------------
 
-# meta[2]: the program's over-cap flag (a step over the expert caps drops
-# other tokens' rows and only sets this flag).
+# The meta words (Compare's ex.meta row 0): the most touched-list entries and
+# the most sorted rows a layer took, and the over-cap flag (a step over the
+# expert caps drops other tokens' rows and only sets this flag), OR'ed over
+# the main pass; each rank's own.
+META_ENTRIES = 0
+META_SORTED = 1
 META_OVERCAP = 2
 
 
@@ -321,6 +325,10 @@ class StepWatch:
     overcap_steps: int = 0
     rowfinite_steps: int = 0
     rowfinite_rows: int = 0
+    # The most entries and sorted rows any step's layer took (how near the
+    # caps steps run).
+    max_entries: int = 0
+    max_sorted: int = 0
     disarmed: str | None = None
     # The first over-cap this rank read in the last ``drain``.
     seen: str | None = None
@@ -343,17 +351,25 @@ class StepWatch:
         self.seen = None
         for step, phase, req_ids, window, meta, rowfinite in self.pending:
             if meta is not None:
-                flag = int(np.asarray(to_host(meta)).reshape(-1)[META_OVERCAP])
+                words = np.asarray(to_host(meta)).reshape(-1)
+                self.max_entries = max(self.max_entries, int(words[META_ENTRIES]))
+                self.max_sorted = max(self.max_sorted, int(words[META_SORTED]))
+                flag = int(words[META_OVERCAP])
                 if flag:
                     self.overcap_steps += 1
                     if self.seen is None:
                         self.seen = f"over-cap flag {flag} at {phase} step {step}"
                     lines.append(
-                        f"OVERCAP {phase} step {step}: meta[{META_OVERCAP}] = {flag}; "
-                        "the program is disarmed for the rest of the run"
+                        f"OVERCAP {phase} step {step}: meta[{META_OVERCAP}] = {flag} "
+                        f"(entries {int(words[META_ENTRIES])}, sorted rows "
+                        f"{int(words[META_SORTED])}); the program is disarmed for the "
+                        "rest of the run"
                     )
             if rowfinite is not None:
-                v = np.asarray(to_host(rowfinite)).reshape(-1)
+                v = np.asarray(to_host(rowfinite))
+                # A flag a row in lane 0 of [rows, 128] (Compare's ex.fin), or
+                # flat flags, or a count.
+                v = v[:, 0] if v.ndim == 2 else v.reshape(-1)
                 rows = np.nonzero(v)[0] if v.size > 1 else np.zeros(0, np.int64)
                 count = int(rows.size) if v.size > 1 else int(v[0])
                 if count:

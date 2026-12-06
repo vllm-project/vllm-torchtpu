@@ -268,6 +268,29 @@ def test_bind_refuses_the_host_filled_operands_without_a_host_builder():
         p.host_step(wi.HostStep(40, (100,) * 40))
 
 
+def test_counter_outputs_bound_by_name():
+    """Compare's serving counters (c7704f247): ex.fin [256, 128] as the
+    rowfinite flags and ex.meta [8, 128] as the meta words, in the call's
+    output order; an output of another name is refused."""
+    serve = FakeServe()
+    jax_fn = serve.jax_fn
+
+    def with_counters(mesh, axis):
+        call, form, _ = jax_fn(mesh, axis)
+        return call, form, [*OUTPUTS, "ex.fin", "ex.meta"]
+
+    serve.jax_fn = with_counters
+    p = _program(serve)
+    assert [(o.name, o.role, o.shape) for o in p.spec.outputs[3:]] == [
+        ("ex.fin", "rowfinite", (256, 128)),
+        ("ex.meta", "meta", (8, 128)),
+    ]
+    assert wo.check_outputs(p.spec, torch.full((257, 2051), -1, dtype=torch.int32))
+    serve.jax_fn = lambda mesh, axis: (*jax_fn(mesh, axis)[:2], [*OUTPUTS, "ex.other"])
+    with pytest.raises(wp.W0ProgramError, match="ex.other"):
+        _program(serve)
+
+
 def test_a_build_without_owned_rows_or_at_other_pages_is_refused():
     with pytest.raises(wp.W0ProgramError, match="owned_rows"):
         _program(FakeServe(owned=False))

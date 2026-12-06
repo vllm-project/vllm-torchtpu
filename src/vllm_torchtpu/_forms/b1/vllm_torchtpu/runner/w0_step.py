@@ -1588,13 +1588,16 @@ class W0:
         """The step's meta words and rowfinite count, kept for ``_drain``."""
         self.program_steps += 1
         got = dict(zip(self.other_roles, outs[4:]))
+        # ex.fin is the same on every rank: rank 0 reads it. The meta words are
+        # each rank's own (its experts' counts), so every rank reads them.
+        first = self.tp is None or int(self.tp.rank_in_group) == 0
         self.watch.push(
             self.program_steps,
             d.phase,
             d.req_ids,
             self.k + 1,
             got.get("meta"),
-            got.get("rowfinite"),
+            got.get("rowfinite") if first else None,
         )
 
     def _drain(self) -> None:
@@ -1960,7 +1963,8 @@ class W0:
         logger.info(
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
             "(fail %d, plant missed %d); hash %s; over-cap steps %d, rowfinite "
-            "steps %d (%d rows); disarmed %s",
+            "steps %d (%d rows); most expert-list entries %d, sorted rows %d (rank "
+            "0); disarmed %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -1972,6 +1976,8 @@ class W0:
             self.watch.overcap_steps,
             self.watch.rowfinite_steps,
             self.watch.rowfinite_rows,
+            self.watch.max_entries,
+            self.watch.max_sorted,
             self.watch.disarmed,
         )
 
