@@ -40,7 +40,7 @@ from vllm_torchtpu.weight_sync.manifest_generator import (
 
 FP4 = FP4_PACKED_DTYPE
 # The class name is what the generator keys on (no torch_tpu on CPU).
-VllmFp8MoEMethodTPU = type("VllmFp8MoEMethodTPU", (), {})
+VllmFp8MoEMethodTPU = type("VllmFp8MoEMethodTPU", (nn.Module,), {})
 
 EXPERT = "model.layers.0.mlp.experts.routed_experts"
 

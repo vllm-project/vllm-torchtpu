@@ -197,6 +197,11 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+def fp4_l1_sum(w: jax.Array) -> jax.Array:
+    """float32 L1 sum of a native ``float4_e2m1fn`` array (unscaled values)."""
+    return jnp.sum(jnp.abs(w.astype(jnp.float32)), dtype=jnp.float32)
+
+
 def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
     """Inverse of the packing in ``quantize_to_native_fp4_kmajor(pack=True)``.
 

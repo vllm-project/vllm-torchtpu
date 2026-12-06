@@ -301,7 +301,6 @@ def collect_variables_from_manifest(
 
 # |e2m1| for each 4-bit code; the sign is bit 3.
 _FP4_ABS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0) * 2
-_fp4_l1_sum_op: Any = None
 
 
 def _fp4_l1_sum(t: torch.Tensor) -> torch.Tensor:
@@ -316,17 +315,10 @@ def _fp4_l1_sum(t: torch.Tensor) -> torch.Tensor:
         lut = torch.tensor(_FP4_ABS_VALUES, dtype=torch.float64)
         total = lut[codes & 0x0F].sum() + lut[codes >> 4].sum()
         return total.to(torch.float32)
-    global _fp4_l1_sum_op
-    if _fp4_l1_sum_op is None:
-        # Lazy: keeps this module importable without torch_tpu / JAX.
-        import jax.numpy as jnp
-        from torch_tpu._internal import pallas
+    # Lazy: keeps this package free of torch_tpu / JAX imports.
+    from vllm_torchtpu.layers.adapter.fused_moe import fp4_l1_sum_torch
 
-        def _l1(x):  # x: float4_e2m1fn [..., N] across the bridge
-            return jnp.sum(jnp.abs(x.astype(jnp.float32)), dtype=jnp.float32)
-
-        _fp4_l1_sum_op = pallas.jax_op("pallas::raiden_fp4_l1_sum", _l1)
-    return _fp4_l1_sum_op(t)
+    return fp4_l1_sum_torch(t)
 
 
 def _l1_sum(t: torch.Tensor) -> torch.Tensor:
