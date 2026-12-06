@@ -1004,9 +1004,12 @@ def _kernel(
             signalling semaphore ``sem_at``. Streaming without a page cache,
             every copy of a ring slot signals its one semaphore, so a wait sized
             to ``n`` pages waits for any ``n`` of them."""
-            src = kv_hbm_ref.at[
-                pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)
-            ]
+            if kv_hbm_ref.shape[-1] == row_width:  # one KV head: whole rows
+                src = kv_hbm_ref.at[pl.ds(page, n)]
+            else:
+                src = kv_hbm_ref.at[
+                    pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)
+                ]
             copies = [pltpu.make_async_copy(src, buf_ref.at[at], sem_ref.at[sem_at])]
             if fp4:
                 copies.append(
