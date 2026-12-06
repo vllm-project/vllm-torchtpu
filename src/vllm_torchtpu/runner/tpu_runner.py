@@ -216,8 +216,9 @@ from vllm_torchtpu.runner import l4_agree as _l4agree
 from vllm_torchtpu.runner import l4_samp2 as _l4_samp2
 from vllm_torchtpu.runner import l4_vpshost as _l4_vpshost
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
-from vllm_torchtpu.runner import l6_steady as _l6_steady
+from vllm_torchtpu.runner import l6_prep_short as _l6_pshort
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import seedfix as _seedfix
@@ -3124,7 +3125,12 @@ class TPUModelRunner(GPUModelRunner):
         self._has_mamba_state = True
 
     def _build_mamba_state_indices(
-        self, start_index: int, num_reqs: int, target_num_reqs: int
+        self,
+        start_index: int,
+        num_reqs: int,
+        target_num_reqs: int,
+        *,
+        reuse_slot: str | None = None,
     ) -> torch.Tensor:
         """Build the device `mamba_state_indices` for the current chunk.
 
@@ -3157,9 +3163,18 @@ class TPUModelRunner(GPUModelRunner):
                 self._free_mamba_slots.append(self._mamba_slot_by_req_id.pop(req_id))
                 self._mamba_offset_seeded.discard(req_id)
 
-        # Per-call buffer: draft steps rebuild this between fences, so a
-        # shared scratch could be refilled while an upload is in flight.
-        indices = zeros_h2d_source(self, target_num_reqs)
+        if reuse_slot is not None:
+            host = self.__dict__.get("mamba_state_indices_cpu")
+            if host is None or host.shape[0] < target_num_reqs:
+                host = self.mamba_state_indices_cpu = torch.zeros(
+                    max(self.max_num_reqs, target_num_reqs), dtype=torch.int32
+                )
+            indices = host[:target_num_reqs]
+            indices.zero_()
+        else:
+            # Per-call buffer: draft steps rebuild this between fences, so a
+            # shared scratch could be refilled while an upload is in flight.
+            indices = zeros_h2d_source(self, target_num_reqs)
         req_ids = self.input_batch.req_ids
         num_live = max(0, min(num_reqs, len(req_ids) - start_index))
         for i in range(num_live):
@@ -3172,6 +3187,8 @@ class TPUModelRunner(GPUModelRunner):
                 slot = self._free_mamba_slots.pop()
                 self._mamba_slot_by_req_id[req_id] = slot
             indices[i] = slot
+        if reuse_slot is not None:
+            return _decode_carry.reuse_upload(self, reuse_slot, indices, "mamba")
         return stage_h2d_upload(self, indices)
 
     def _build_mamba_copy_plan(
@@ -5130,6 +5147,23 @@ class TPUModelRunner(GPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        # q38 L6 lever pshort (runner/l6_prep_short.py): a carried steady step's
+        # short path returns here; None runs the full path below.
+        if (
+            _l6_ab.ACTIVE
+            and (
+                short := _l6_pshort.run(
+                    self,
+                    scheduler_output,
+                    start_index,
+                    num_decode_reqs,
+                    num_windowed_reqs,
+                    rpa_num_decode_reqs,
+                )
+            )
+            is not None
+        ):
+            return short
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -5614,11 +5648,20 @@ class TPUModelRunner(GPUModelRunner):
         # built for hybrid models (slot pool initialized in
         # initialize_kv_cache); None otherwise so non-mamba models are
         # unaffected.
-        mamba_state_indices = (
-            self._build_mamba_state_indices(start_index, num_reqs, target_num_reqs)
-            if self._has_mamba_state
-            else None
-        )
+        if not self._has_mamba_state:
+            mamba_state_indices = None
+        elif l6 is None:
+            mamba_state_indices = self._build_mamba_state_indices(
+                start_index, num_reqs, target_num_reqs
+            )
+        else:
+            # q38 L6 lever carry: reuse the previous upload while unchanged.
+            mamba_state_indices = self._build_mamba_state_indices(
+                start_index,
+                num_reqs,
+                target_num_reqs,
+                reuse_slot="l6_mamba_state_indices",
+            )
 
         # Spec decode with mamba layers: the GDN kernel's windowed segment
         # covers 1-token decodes AND speculative verify windows (the batch is
@@ -5649,6 +5692,11 @@ class TPUModelRunner(GPUModelRunner):
                     self._cached_comb_dev = combined.to(self.device, non_blocking=True)
                     self._cached_comb_key = chunk_comb_key
                 combined_device = self._cached_comb_dev
+            elif l6 is not None:
+                # q38 L6 lever carry: reuse the previous upload while unchanged.
+                combined_device = _decode_carry.reuse_upload(
+                    self, "l6_comb_request_distribution", combined, "comb"
+                )
             else:
                 _l6_fskip.S.n += 1
                 combined_device = combined.to(self.device, non_blocking=True)
