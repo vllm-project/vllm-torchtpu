@@ -10,15 +10,23 @@ bound by its role:
 - ``weight``: the program's packed copies of the other weights of layers
   1-47, built once at load by the program's packer; each a fresh device
   tensor of the declared shape and dtype;
-- ``static``: the static tables, packed into int32 operands (one in
-  Compare's serve build), uploaded once at bind;
-- ``scratch``: rows the kernel writes before it reads, allocated once;
+- ``static``: the rank's static tables, packed into int32 operands (one in
+  Compare's serve build, ``serve:static``), uploaded once at bind;
+- ``scratch``: buffers the kernel writes before it reads, allocated once and
+  zeroed (Compare's SparseCore lane flags start at zero);
+- ``plant``: the router's plant, which live routing never reads: allocated
+  once, zeros;
+- ``zero``: the run-time zero a SparseCore lane step's calls take;
 - ``pool``: the engine's unified pool, plain: every pool operand (the GDN
   served pool, the QSA paired KV pool, the packed key pool) is declared
   f8e4m3fn [pool_pages, 512, 1, 4, 256] and binds that one tensor, the
   kernel making any word view inside (GDN pages at m 1 and the QSA rows are
   tables into it: the program reads and writes them in place);
-- ``streams``, ``table``: per step (runner/w0_step.py, runner/w0_tables.py).
+- ``streams``, ``table``, ``step``: per step (runner/w0_step.py,
+  runner/w0_tables.py): a table the engine's device fill makes
+  (``FILL_DEVICE``, one of ``FILLED_TABLES``) or an operand the program's
+  host builder fills (``FILL_HOST``), every host operand of a step packed
+  into one upload.
 
 The outputs are bound by role too (``check_outputs``): the streams, the mixed
 rows and the sink are the call's returned values at the shapes the tail and
@@ -27,8 +35,8 @@ the engine's sink take.
 The op limits of design 4.4 are checked at arm: at most 64 arguments of the
 torch op (the operand list counts once), entries plus outputs plus 1 under
 1,024, and at most 4 operands whose history holds a host-to-device copy
-(each static operand, and what the weight packer uploads; a packed operand
-computed on the device is not).
+(each static operand, the step's host pack, and what the weight packer
+uploads; a packed operand computed on the device is not).
 """
 
 from __future__ import annotations
@@ -39,7 +47,14 @@ from typing import Any
 
 import torch
 
-from vllm_torchtpu.runner.w0_interface import OUTPUT_ROLES, ROLES, ROW_OUTPUT_ROLES
+from vllm_torchtpu.runner.w0_interface import (
+    FILL_DEVICE,
+    FILL_HOST,
+    FILLED_TABLES,
+    OUTPUT_ROLES,
+    ROLES,
+    ROW_OUTPUT_ROLES,
+)
 
 MAX_OP_ARGS = 64
 MAX_ENTRIES = 1024
@@ -60,6 +75,8 @@ class Operands:
     scratch: dict[str, torch.Tensor]
     # Every pool operand's name, each bound to the engine's one pool tensor.
     pools: dict[str, torch.Tensor]
+    # Plants and the zero: allocated once, never read for a value.
+    fixed: dict[str, torch.Tensor]
     n_operands: int
     uploaded: int
     n_outputs: int
@@ -136,9 +153,14 @@ def hbm_line(ops: Operands, model: Any) -> str:
     count; the experts (parameters) do not."""
     from vllm_torchtpu.megakernel_runtime.operand_hold import hbm_summary
 
-    own = [*ops.weights.values(), *ops.static.values(), *ops.scratch.values()]
+    own = [
+        *ops.weights.values(),
+        *ops.static.values(),
+        *ops.scratch.values(),
+        *ops.fixed.values(),
+    ]
     return (
-        f"packed + static + scratch {hbm_summary(own, model)}; "
+        f"packed + static + scratch + plants {hbm_summary(own, model)}; "
         f"experts {hbm_summary(list(ops.experts.values()), model)}"
     )
 
@@ -201,12 +223,45 @@ def check_outputs(spec: Any, sink: torch.Tensor) -> dict[str, str]:
     return names
 
 
+def check_fills(program: Any) -> None:
+    """Every per-step operand has a filler: a device-filled table is one the
+    engine's fill makes, a device-filled step operand has no engine rule, and
+    host-filled operands need the program's host builder."""
+    spec = program.spec
+    bad = []
+    for o in spec.operands:
+        if o.role not in ("table", "step"):
+            continue
+        if o.fill == FILL_DEVICE and (o.role == "step" or o.name not in FILLED_TABLES):
+            bad.append(f"{o.name}: no device fill in the engine")
+        elif o.fill not in (FILL_DEVICE, FILL_HOST):
+            bad.append(f"{o.name}: fill {o.fill!r}")
+    if bad:
+        raise W0BindError("W0 per-step operands without a filler: " + "; ".join(bad))
+    host = spec.filled(FILL_HOST)
+    if host and not program.host_ready:
+        raise W0BindError(
+            f"W0 program has {len(host)} host-filled operands "
+            f"({', '.join(o.name for o in host[:6])}, ...) and no host builder the "
+            "engine can call"
+        )
+
+
 def bind(
-    program: Any, model: Any, device: Any, pool: torch.Tensor, sink: torch.Tensor
+    program: Any,
+    model: Any,
+    device: Any,
+    pool: torch.Tensor,
+    sink: torch.Tensor,
+    *,
+    rank: int = 0,
+    tensors: Any = None,
 ) -> Operands:
     """Binds the engine's pool to every pool operand and the outputs by role,
-    packs the non-expert weights, collects the experts in place, makes the
-    static tables and allocates the scratch."""
+    checks every per-step operand's filler, packs the non-expert weights
+    (``tensors``: the engine's tensors by checkpoint name, runner/
+    w0_weights.py), collects the experts in place, makes the rank's static
+    tables and allocates the scratch, the plants and the zero."""
     spec = program.spec
     unknown = sorted({o.role for o in spec.operands} - set(ROLES))
     if unknown:
@@ -219,9 +274,10 @@ def bind(
         )
     pools = bind_pools(by_role["pool"], pool)
     check_outputs(spec, sink)
-    weights = dict(program.pack_weights(model))
+    check_fills(program)
+    weights = dict(program.pack_weights(model, tensors))
     experts = dict(program.expert_tensors(model))
-    static = dict(program.static_tables(device))
+    static = dict(program.static_tables(device, rank))
     _check_declared("weights", weights, by_role["weight"])
     _check_declared("experts", experts, by_role["expert"])
     _check_declared("static tables", static, by_role["static"])
@@ -238,17 +294,23 @@ def bind(
                 f"W0 packed weight {name} is a view; pack it as a fresh tensor"
             )
     scratch = {
-        o.name: torch.empty(o.shape, dtype=o.dtype, device=device)
+        o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
         for o in by_role["scratch"]
     }
+    fixed = {
+        o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
+        for o in by_role["plant"] + by_role["zero"]
+    }
+    host_pack = 1 if spec.filled(FILL_HOST) else 0
     ops = Operands(
         weights=weights,
         experts=experts,
         static=static,
         scratch=scratch,
         pools=pools,
+        fixed=fixed,
         n_operands=len(spec.operands),
-        uploaded=len(static) + int(program.packer_uploads),
+        uploaded=len(static) + host_pack + int(program.packer_uploads),
         n_outputs=len(spec.outputs),
     )
     check_limits(ops)

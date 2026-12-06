@@ -9,7 +9,10 @@ compiled once at 256 rows:
 1. the stock front: embedding, layer 0 and layer 1's PLE, exactly as the
    stock forward runs them (layer 0 hands whole streams to layer 1 because
    the HC decode fold never defers into a PLE layer);
-2. the table fill (runner/w0_tables.py);
+2. the table fill (runner/w0_tables.py): the GDN step tables on the device
+   from the step's metadata (Compare's ``gdn_fill`` rule), and the operands
+   the program's host builder fills, packed into one upload a step and
+   sliced here;
 3. the program, layers 1-47 and the final mixer: one torch op over the EP
    mesh whose JAX entry is Compare's (runner/w0_interface.py), its operands
    bound by role (runner/w0_operands.py). It writes the pool in place
@@ -95,7 +98,72 @@ DEBUG_HOOKS = (
 )
 # Pages of the read-back's untouched sample besides page 0.
 READBACK_SAMPLE = 63
+# Rows a shadow step saves of each written GDN page, from row 0: the whole
+# page, a superset of the class's rows that keeps every copy tile-aligned.
+SAVE_ROWS = 512
 LOG_EVERY = 4096
+
+
+def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str):
+    """The bound program's spec against what this build binds; returns its
+    GDN write class. Refused: another write form or GDN m, a write class
+    without row spans or other than GDN (the shadow save cannot restore
+    it), GDN regions off served's page geometry, a GDN fill whose layers or
+    request slots are not the engine's, and serving a program that is not a
+    walked package allowed to serve."""
+    from vllm_torchtpu.runner import w0_interface
+
+    if spec.write_form != w0_interface.WRITE_FORM_PLAIN_REF:
+        raise RuntimeError(
+            f"{ENV}: write form {spec.write_form!r}; this build binds plain_ref"
+        )
+    if spec.gdn_m != 1:
+        raise RuntimeError(f"{ENV}: GDN at m {spec.gdn_m}; this build binds m 1")
+    other = [
+        c.name for c in spec.span_classes if c.name != "gdn" or c.span_rows is None
+    ]
+    if other:
+        raise RuntimeError(
+            f"{ENV}: the program writes classes {other} that the shadow steps cannot "
+            "save and restore: each needs its written rows as spans of the step "
+            "(page, first row, rows), from tables the step model has"
+        )
+    gdn = [c for c in spec.span_classes if c.name == "gdn"]
+    if len(gdn) != 1:
+        raise RuntimeError(f"{ENV}: {len(gdn)} GDN write classes")
+    (cls,) = gdn
+    regions = {name: (lo, hi) for name, lo, hi in cls.regions}
+    want = {"state": (0, ssm_rows), "conv": (ssm_rows, ssm_rows + conv_rows)}
+    bad = [
+        f"{name} {regions.get(name)} != {span}"
+        for name, span in want.items()
+        if regions.get(name) != span
+    ]
+    if not cls.span_rows <= SAVE_ROWS or any(
+        not 0 <= lo < hi <= cls.span_rows for _, lo, hi in cls.regions
+    ):
+        bad.append(f"rows {cls.span_rows}, regions {cls.regions}")
+    if bad:
+        raise RuntimeError(
+            f"{ENV}: the GDN write class is off served's page geometry: "
+            + "; ".join(bad)
+        )
+    g = spec.gdn_fill
+    if g is None:
+        raise RuntimeError(f"{ENV}: the program names no GDN fill")
+    if tuple(g.layers) != tuple(binding.gdn_layers) or g.req_cap != binding.requests:
+        raise RuntimeError(
+            f"{ENV}: the GDN fill's layers {tuple(g.layers)} / request slots "
+            f"{g.req_cap} are not the engine's {binding.gdn_layers} / "
+            f"{binding.requests}"
+        )
+    if mode == "serve" and not (spec.serve_ok and spec.walked()):
+        raise RuntimeError(
+            f"{ENV}=serve refused: the bound program (package {spec.package!r}, "
+            f"REV {spec.rev!r}, walked snap {spec.walk_snap!r}, serve_ok "
+            f"{spec.serve_ok}) is not a walked package allowed to serve"
+        )
+    return cls
 
 
 def mode_and_schedule() -> tuple[str, Schedule]:
@@ -326,6 +394,7 @@ def _step_model_cls():
             compressed_block_table,
             plant,
             sink,
+            host_pack=None,
         ):
             w0 = self._w0
             x = front(
@@ -347,6 +416,7 @@ def _step_model_cls():
                 w0.program.spec,
                 streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
                 tables=tables,
+                host={} if host_pack is None else w0.host_pack.unpack(host_pack),
                 weights={n: getattr(self, a) for n, a in self.w0_names.items()},
                 ops=w0.ops,
             )
@@ -412,19 +482,28 @@ def _stock_model_cls():
 # The program op ---------------------------------------------------------------
 
 
-def program_args(spec, *, streams, tables, weights, ops) -> list[torch.Tensor]:
+def program_args(spec, *, streams, tables, host, weights, ops) -> list[torch.Tensor]:
     """The operand list in the program's call order, each bound by its role:
     the entry streams, the engine's one pool tensor for every pool operand,
-    the filled tables, the packed weights (the step model's parameters), the
-    experts in place, the packed statics and the scratch."""
+    the tables (the device fill's, or the host builder's from ``host``, the
+    unpacked host pack) at their operands' lengths, the host-filled step
+    operands, the packed weights (the step model's parameters), the experts
+    in place, the packed statics, the scratch, the plants and the zero."""
+    from vllm_torchtpu.runner.w0_interface import FILL_HOST
+
     args = []
     for o in spec.operands:
         if o.role == "streams":
             args.append(streams)
         elif o.role == "pool":
             args.append(ops.pools[o.name])
+        elif o.role in ("table", "step") and o.fill == FILL_HOST:
+            args.append(host[o.name])
         elif o.role == "table":
-            args.append(w0_tables.ordered(tables, (o.name,))[0])
+            t = w0_tables.ordered(tables, (o.name,))[0]
+            args.append(w0_tables.fit(t, o.shape[0]) if o.shape else t)
+        elif o.role in ("plant", "zero"):
+            args.append(ops.fixed[o.name])
         elif o.role == "weight":
             args.append(weights[o.name])
         elif o.role == "expert":
@@ -751,30 +830,33 @@ class W0:
         ssm_rows, conv_rows = int(geo.ssm_tokens), int(geo.conv_tokens)
         binding = self._binding(runner)
         program = w0_interface.load_program(
-            binding, page_rows=512, ssm_rows=ssm_rows, conv_rows=conv_rows
+            binding,
+            page_rows=512,
+            ssm_rows=ssm_rows,
+            conv_rows=conv_rows,
+            mesh=mesh,
+            axis=self.axis,
+            program_file=envs.VLLM_TPU_W0_PROGRAM,
         )
         pspec = program.spec
-        if pspec.write_form != w0_interface.WRITE_FORM_PLAIN_REF:
-            raise RuntimeError(
-                f"{ENV}: write form {pspec.write_form!r}; this build binds plain_ref"
-            )
-        if pspec.gdn_m != 1:
-            raise RuntimeError(f"{ENV}: GDN at m {pspec.gdn_m}; this build binds m 1")
-        unknown = [c.name for c in pspec.span_classes if c.name != "gdn"]
-        if unknown:
-            raise RuntimeError(
-                f"{ENV}: the program writes span classes {unknown} that the shadow "
-                "steps cannot save and restore yet (the QSA binding adds them)"
-            )
-        if self.mode == "serve" and not (pspec.serve_ok and pspec.walked()):
-            raise RuntimeError(
-                f"{ENV}=serve refused: the bound program (package {pspec.package!r}, "
-                f"REV {pspec.rev!r}, walked snap {pspec.walk_snap!r}, serve_ok "
-                f"{pspec.serve_ok}) is not a walked package allowed to serve"
-            )
+        gdn_class = check_spec(pspec, binding, ssm_rows, conv_rows, self.mode)
         self.program = program
         device = runner.device
-        self.ops = w0_operands.bind(program, runner.model, device, self.pool, self.sink)
+        from vllm_torchtpu.runner.w0_weights import EngineTensors
+
+        tensors = EngineTensors(runner.model, tp)
+        self.ops = w0_operands.bind(
+            program,
+            runner.model,
+            device,
+            self.pool,
+            self.sink,
+            rank=int(tp.rank_in_group),
+            tensors=tensors,
+        )
+        self.weights_info = tensors.info()
+        host = pspec.filled(w0_interface.FILL_HOST)
+        self.host_pack = w0_tables.HostPack(host) if host else None
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
         qsa0 = layers[binding.qsa_layers[0]].self_attn
         self.main_cache_name = qsa0.main_cache_name
@@ -799,21 +881,21 @@ class W0:
         # sink rows there, never into the engine's sink, which the stock
         # program writes on those steps. Allocation only; nothing reads it.
         self.shadow_sink = torch.empty_like(self.sink)
-        gdn_class = pspec.span_classes[0]
         self.gdn_class = gdn_class
         n_spans = len(binding.gdn_layers) * binding.requests
-        # Allocation only (no device op): the gather fills every used span.
+        # Whole pages from row 0 (a superset of the class's rows, every copy
+        # tile-aligned). Allocation only: the gather fills every used span.
         self.save_buf = torch.empty(
-            (n_spans, gdn_class.span_rows, 256), dtype=torch.int32, device=device
+            (n_spans, SAVE_ROWS, 256), dtype=torch.int32, device=device
         )
         self._build_programs(runner)
         logger.info(
             "q38 W0 armed: mode %s, schedule %s; program %s (package %s, REV %s, "
             "export key %s, serve_ok %s, write form %s, GDN m %d); op %s over the "
             "EP mesh %s; operands by role %s; pool operands %s bound to the "
-            "engine's pool; outputs %s; limits %s; HBM %s; save buffer "
-            "%d spans of %d rows (%.2f GiB); pool %s; sink %s; GDN page rows: "
-            "state %d, conv %d",
+            "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
+            "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
+            "pool %s; sink %s; GDN page rows: state %d, conv %d",
             self.mode,
             dataclasses.asdict(self.schedule),
             type(program).__name__,
@@ -830,9 +912,14 @@ class W0:
             [(o.name, o.role) for o in pspec.outputs],
             w0_operands.check_limits(self.ops),
             w0_operands.hbm_line(self.ops, runner.model),
+            self.weights_info,
+            None
+            if self.host_pack is None
+            else (len(self.host_pack.entries), self.host_pack.words),
             n_spans,
-            gdn_class.span_rows,
+            SAVE_ROWS,
             self.save_buf.numel() * 4 / 2**30,
+            gdn_class.regions,
             tuple(self.pool.shape),
             tuple(self.sink.shape),
             ssm_rows,
@@ -855,8 +942,8 @@ class W0:
             )
         from vllm_torchtpu.kernels import q38_w0_pool as kp
 
-        span_rows = self.gdn_class.span_rows
-        regions = self.gdn_class.regions
+        span_rows = SAVE_ROWS
+        regions = tuple((lo, hi) for _, lo, hi in self.gdn_class.regions)
         mesh, axis = self.mesh, self.axis
         from jax.sharding import PartitionSpec
         from torch_tpu._internal.pallas import jax_op
@@ -1018,6 +1105,7 @@ class W0:
 
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
+        g = self.program.spec.gdn_fill
         return w0_tables.fill_tables(
             gdn_state_indices=indices,
             read_offsets=md[self.gdn_prefixes[0]].mamba_slot_read_offsets,
@@ -1026,6 +1114,8 @@ class W0:
             valid_tokens=valid_tokens,
             window=self.k + 1,
             requests=self.binding.requests,
+            rpt=g.rpt,
+            period=g.period,
         )
 
     # The per-step guard ---------------------------------------------------------
@@ -1112,22 +1202,41 @@ class W0:
         before = pages = None
         if readback:
             pages, before = self._readback_before(model_kwargs)
-        outs = self._step(input_ids, positions, model_kwargs, self.plant_off, self.sink)
+        outs = self._step(
+            input_ids,
+            positions,
+            model_kwargs,
+            self.plant_off,
+            self.sink,
+            self._host(d),
+        )
         self.served += d.phase == "serving"
         if readback:
             self._readback_after(pages, before, d)
         self._count(d.phase, "served")
         return True, (outs[0], outs[1])
 
-    def _step(self, input_ids, positions, kw, plant, sink):
+    def _step(self, input_ids, positions, kw, plant, sink, host_pack=None):
         with self._contexts(self._runner, TAG):
             return self.step_model(
                 input_ids=input_ids,
                 positions=positions,
                 plant=plant,
                 sink=sink,
+                host_pack=host_pack,
                 **kw,
             )
+
+    def _host(self, d: Pending):
+        """The step's host-filled operands from the program's host builder,
+        packed and uploaded as one int32 operand (None without any)."""
+        if self.host_pack is None:
+            return None
+        from vllm_torchtpu.runner.w0_interface import HostStep
+
+        arrays = self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx)))
+        flat = self.host_pack.pack(arrays)
+        return torch.from_numpy(flat).to(self._runner.device)
 
     def _shadow_step(self, runner, input_ids, positions, kw, d: Pending):
         """Save, the step model (its sink rows into the private buffer),
@@ -1167,7 +1276,12 @@ class W0:
         if planted == "stale":
             self.stale_program(self.pool, pages)
         mixed_w, streams_w, x, sink_w = self._step(
-            input_ids, positions, kw, self.plants[planted], self.shadow_sink
+            input_ids,
+            positions,
+            kw,
+            self.plants[planted],
+            self.shadow_sink,
+            self._host(d),
         )[:4]
         self.swap_program(self.pool, self.save_buf, pages)
         with (
@@ -1190,7 +1304,12 @@ class W0:
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
             sink=(_host(sink_w, live_rows), _host(sink_s, live_rows)),
             written=[
-                ("gdn", stats.cpu().numpy(), int(used.size), w0_check.GDN_REGION_BOUNDS)
+                (
+                    "gdn",
+                    stats.cpu().numpy(),
+                    int(used.size),
+                    w0_check.region_bounds(self.gdn_class.regions),
+                )
             ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],

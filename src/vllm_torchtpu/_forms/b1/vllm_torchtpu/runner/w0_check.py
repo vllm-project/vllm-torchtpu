@@ -42,7 +42,8 @@ READBACK_EVERY = 512
 # other GDN rows: gate 1's bounds (cmp-gdnserved: state 1.85e-4, rows 3.13e-3).
 TOP1_MIN = 0.98
 ROW_MAX_REL = 0.375
-GDN_REGION_BOUNDS = (1.85e-4, 3.13e-3, 3.13e-3)
+GDN_STATE_BOUND = 1.85e-4
+GDN_ROWS_BOUND = 3.13e-3
 CTX_MARKS = (32_768, 100_000)
 # Gate 3's planted binding faults (Ruling 125 L578), one control each that
 # must fail: a wrong operand, a wrong table entry, a wrong address, a stale
@@ -113,6 +114,14 @@ def parse_options(raw: str) -> tuple[str, Schedule]:
 
 
 # Gate 3 -------------------------------------------------------------------------------
+
+
+def region_bounds(regions: Sequence[tuple[str, int, int]]) -> tuple[float, ...]:
+    """Each named region's bound: the state region gate 1's state bound,
+    every other region (conv window, log, log conv inputs) its rows bound."""
+    return tuple(
+        GDN_STATE_BOUND if name == "state" else GDN_ROWS_BOUND for name, _, _ in regions
+    )
 
 
 def row_max_rel(a: np.ndarray, b: np.ndarray, rows: int) -> float:

@@ -510,6 +510,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GLUE_FOLD: bool = False
     VLLM_TPU_W0_STANDIN: float = 0.0
     VLLM_TPU_W0: str = ""
+    VLLM_TPU_W0_PROGRAM: str = ""
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3360,6 +3361,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # plant= (the n-th shadow step feeds the program a wrong operand and must
     # fail). Unset, empty or 0: off.
     "VLLM_TPU_W0": lambda: os.getenv("VLLM_TPU_W0", "").strip(),
+    # q38 W0: a JSON file naming the program to bind (runner/w0_program.py:
+    # snapshot root, REV, plan, step, walked snap); unset binds the test double.
+    "VLLM_TPU_W0_PROGRAM": lambda: os.getenv("VLLM_TPU_W0_PROGRAM", "").strip(),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

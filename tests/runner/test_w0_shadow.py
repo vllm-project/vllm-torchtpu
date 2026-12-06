@@ -125,7 +125,7 @@ class Fixture:
                 r = int(tables["gdn_unf"][s])
                 self.pool[page] = _gdn(self.pool[page].clone(), r, x[s * W])
 
-    def step(self, input_ids, positions, kw, plant, sink):
+    def step(self, input_ids, positions, kw, plant, sink, host_pack=None):
         """The program as the step model runs it: the fill and its plant,
         the entry rows, then every live (layer, request) page read and
         written in place through the tables; the rows and the sink rows
@@ -169,6 +169,10 @@ def _w0(f: Fixture, schedule):
     w.save_buf = torch.zeros((len(LAYERS) * REQS, ROWS, WIDTH), dtype=torch.int32)
     w.gdn_prefixes = list(LAYERS)
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
+    w.host_pack = None
+    w.gdn_class = SimpleNamespace(
+        regions=tuple((f"r{i}", lo, hi) for i, (lo, hi) in enumerate(REGIONS))
+    )
     w.sink = torch.full((T + 1, 5), -1, dtype=torch.int32)
     f.sink = w.sink
     w.plants = {
@@ -206,7 +210,9 @@ def cpu(monkeypatch):
     import vllm_torchtpu.utils as vu
 
     monkeypatch.setattr(vu, "synchronize_tensors", lambda *a, **k: None)
-    monkeypatch.setattr(w0_step.w0_check, "GDN_REGION_BOUNDS", (1e-6, 1e-6, 1e-6))
+    monkeypatch.setattr(
+        w0_step.w0_check, "region_bounds", lambda regions: (1e-6,) * len(regions)
+    )
     return fc
 
 

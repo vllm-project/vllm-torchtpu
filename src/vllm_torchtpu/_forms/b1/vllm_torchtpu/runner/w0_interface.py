@@ -27,17 +27,24 @@ bottomup/compose/step_serve.py):
 Operand roles:
 
     streams      in.streams: the streams after layer 1's PLE, pad rows zeroed
-    pool         a pool operand: the engine's unified KV pool, f8e4m3fn
-                 [pool_pages, 512, 1, 4, 256], plain (never aliased or
-                 donated); every pool operand binds that one tensor (the GDN
-                 served pool, the QSA paired KV pool, the packed key pool),
-                 any word view made inside the kernel
-    scratch      rows the kernel writes before it reads: allocated once
-    table        per-step table, filled on the device (runner/w0_tables.py)
-    static       the static tables packed into one int32 operand, made once
-                 at bind
+    pool         the engine's unified KV pool, f8e4m3fn [pool_pages, 512, 1,
+                 4, 256], plain (never aliased or donated): Compare's call
+                 form takes it once and its entry lays it at every pool
+                 operand (the GDN served pool, the QSA paired KV pool, the
+                 packed key pool), any word view made inside the kernel
+    scratch      buffers the kernel writes before it reads: allocated once,
+                 zeroed
+    table        per-step table: filled on the device by the engine
+                 (``FILL_DEVICE``) or by the program's host builder
+                 (``FILL_HOST``), at its operand's length
+    step         per-step HBM operand of the host builder (QSA page-table
+                 values, rotary rows)
+    static       the rank's static tables packed into one int32 operand,
+                 made once at bind
     weight       packed non-expert weight, made once at bind
     expert       a stored routed-expert tensor, read in place
+    plant        the router's plant, never read under live routing: zeros
+    zero         the run-time zero a SparseCore lane step's calls take
 
 Output roles:
 
@@ -82,7 +89,16 @@ ROLES = (
     "static",
     "weight",
     "expert",
+    "step",
+    "plant",
+    "zero",
 )
+# Who fills a per-step operand (roles ``table`` and ``step``): the engine's
+# device fill inside the step model (runner/w0_tables.py), or the program's
+# host builder every step, all of a step's host operands packed into one
+# uploaded int32 operand that the step model slices.
+FILL_DEVICE = "device"
+FILL_HOST = "host"
 OUTPUT_ROLES = ("out_streams", "out_mixed", "sink", "word")
 ROW_OUTPUT_ROLES = ("out_streams", "out_mixed", "sink")
 # The engine's unified KV pool: f8e4m3fn [pages, page tokens, 1, 4, 256].
@@ -91,9 +107,18 @@ POOL_DTYPE = torch.float8_e4m3fn
 # The double's sink row past the step's: Compare's is never written; the
 # double fills it with this value so a test sees the engine never copies it.
 SINK_UNWRITTEN = -2
-# Per-step tables the engine fill makes (runner/w0_tables.py). Compare's
-# fill spec names the rest (gdn_nreq, gdn_req0, gdn_ntiles, the QSA tables).
-FILLED_TABLES = ("live", "ctx", "positions", "gdn_page", "gdn_read", "gdn_unf")
+# Per-step tables the engine's device fill makes (runner/w0_tables.py).
+FILLED_TABLES = (
+    "live",
+    "ctx",
+    "positions",
+    "gdn_page",
+    "gdn_read",
+    "gdn_unf",
+    "gdn_ntiles",
+    "gdn_req0",
+    "gdn_nreq",
+)
 # Design 4.2's pad contracts and Compare's engine guarantees (cmp-w0iface 5).
 PAD_CONTRACTS = (
     "writes: none past the live count; pad table entries never dereferenced",
@@ -163,6 +188,7 @@ class OperandSlot:
     role: str
     shape: tuple[int, ...]  # per rank; () when the engine's tensor decides
     dtype: Any  # torch dtype; None when the engine's tensor decides
+    fill: str = ""  # FILL_DEVICE or FILL_HOST for roles table and step
 
 
 @dataclasses.dataclass(frozen=True)
@@ -175,13 +201,37 @@ class OutputSlot:
 
 @dataclasses.dataclass(frozen=True)
 class SpanClass:
-    """Pool spans of one length the program writes: GDN pages (whole pages)
-    or the QSA binding's row classes. ``regions`` are the row ranges the
-    shadow compare reports separately."""
+    """Pool rows the program writes, by class: each written page's rows
+    ``[0, span_rows)`` (GDN pages), ``regions`` the named row ranges the
+    shadow compare reports apart. A class without row spans (``span_rows``
+    None: Compare's QSA classes so far) cannot be saved."""
 
     name: str
-    span_rows: int
-    regions: tuple[tuple[int, int], ...]
+    span_rows: int | None
+    regions: tuple[tuple[str, int, int], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class GdnFill:
+    """Constants of the GDN step tables' device fill (Compare's
+    ``step_serve.gdn_fill``): the request slots, the core's requests a tile
+    and tiles a period, and the program's GDN layers in its order as model
+    layers."""
+
+    req_cap: int
+    rpt: int
+    period: int
+    layers: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class HostStep:
+    """What a program's host builder reads for one step: the live requests,
+    their context lengths, and the main KV block table rows on the host."""
+
+    num_reqs: int
+    ctx: tuple[int, ...]
+    block_table: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,6 +250,7 @@ class ProgramSpec:
     # serves only a program lowered from it (L578).
     walk_snap: str | None
     serve_ok: bool
+    gdn_fill: GdnFill | None = None
 
     def walked(self) -> bool:
         """The program was lowered from the snap the walk passed."""
@@ -211,18 +262,28 @@ class ProgramSpec:
     def output_names(self, role: str) -> tuple[str, ...]:
         return tuple(o.name for o in self.outputs if o.role == role)
 
+    def filled(self, fill: str) -> tuple[OperandSlot, ...]:
+        """The per-step operands (tables and step operands) ``fill`` fills."""
+        return tuple(
+            o for o in self.operands if o.role in ("table", "step") and o.fill == fill
+        )
+
 
 class Program(Protocol):
     spec: ProgramSpec
     # Operands the weight packer makes by upload at bind; each static operand
-    # is one more (design 4.4 allows 4 in all).
+    # and the step's host pack are one more (design 4.4 allows 4 in all).
     packer_uploads: int
+    # Whether ``host_step`` can fill the program's host-filled operands.
+    host_ready: bool
 
-    def pack_weights(self, model: Any) -> dict[str, torch.Tensor]: ...
+    def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]: ...
 
     def expert_tensors(self, model: Any) -> dict[str, torch.Tensor]: ...
 
-    def static_tables(self, device: Any) -> dict[str, torch.Tensor]: ...
+    def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]: ...
+
+    def host_step(self, step: HostStep) -> dict[str, np.ndarray]: ...
 
     def jax_fn(self, mesh: Any, axis: str) -> Any: ...
 
@@ -234,7 +295,7 @@ def gdn_span_class(page_rows: int, ssm_rows: int, conv_rows: int) -> SpanClass:
     return SpanClass(
         "gdn",
         page_rows,
-        ((0, ssm_rows), (ssm_rows, lo), (lo, page_rows)),
+        (("state", 0, ssm_rows), ("conv", ssm_rows, lo), ("rest", lo, page_rows)),
     )
 
 
@@ -350,12 +411,18 @@ def double_rows(
     return mixed, out_streams, sink
 
 
-def _pool_probe(pool):
-    """A few words of a pool operand read in place (a slice, no copy)."""
-    words = lax.slice(pool, (0,) * pool.ndim, (1,) * (pool.ndim - 1) + (16,))
+def _probe(x):
+    """A few words of an operand read in place (a slice, no copy), summed."""
+    words = lax.slice(x, (0,) * x.ndim, tuple(min(d, 16) for d in x.shape))
     return jnp.nan_to_num(
         jnp.sum(words.astype(jnp.float32)), nan=0.0, posinf=0.0, neginf=0.0
     )
+
+
+# The pool operands the double's entry lays the one pool argument at, as
+# Compare's ``StepServe.jax_fn`` does.
+DOUBLE_POOLS = ("gdn_pool", "qsa_pool", "qsai_cpool")
+DOUBLE_PROBE = 8
 
 
 def _double_local(
@@ -368,24 +435,26 @@ def _double_local(
     ratio: int,
     token_topk: int,
 ):
-    """One member's double step over the operands in call order; returns
-    the outputs in ``outputs`` order."""
+    """One member's double step over the arguments in call order; returns
+    the outputs in ``outputs`` order. ``probe`` echoes what the bound
+    operands held: the live count (gdn_nreq), the host table's first entry,
+    gdn_ntiles, the first page, the static rank, the zero word, the plant's
+    and the scratch flag's first words."""
     a = dict(zip(names, args, strict=True))
-    static = unpack_static(a["statics"], layout)
-    probe = sum(_pool_probe(a[n]) for n in ("gdn_pool", "qsa_pool", "qsai_cpool"))
-    probe = probe + jnp.sum(
-        a["gdn_page"][:, :1] + a["gdn_unf"][:1] + a["ctx"][:1] + static["layers"][:1]
-    ).astype(jnp.float32)
+    for n in DOUBLE_POOLS:
+        a[n] = a["pool"]
+    static = unpack_static(a["serve:static"], layout)
+    live = a["gdn_nreq"][:1]
+    probe = sum(_probe(a[n]) for n in DOUBLE_POOLS) + _probe(a["qsa_trq"])
     for n in names:
         if n.startswith(("w13:", "w2:", "s13:", "s2:")):
-            flat = a[n].reshape(-1)[:1].astype(jnp.float32)
-            probe = probe + jnp.nan_to_num(flat[0], nan=0.0, posinf=0.0, neginf=0.0)
+            probe = probe + _probe(a[n])
     mixed, streams, sel = double_rows(
         a["in.streams"],
         a["norm"],
         static["rel_table"],
         a["positions"],
-        a["live"],
+        live,
         hc=hc,
         window=window,
         ratio=ratio,
@@ -393,43 +462,68 @@ def _double_local(
     )
     mixed = (mixed.astype(jnp.float32) + probe * 0.0).astype(mixed.dtype)
     past = jnp.full((1, sel.shape[1]), SINK_UNWRITTEN, jnp.int32)
+    words = jnp.stack(
+        [
+            a["gdn_nreq"][0],
+            a["qsa_req"][0],
+            a["gdn_ntiles"][0],
+            a["gdn_page"][0],
+            static["rank"][0],
+            a["zero"].reshape(-1)[0].astype(jnp.int32),
+            a["plant:t0"].reshape(-1)[0],
+            a["qsai_tcflag"][0],
+        ]
+    ).astype(jnp.int32)
     got = {
         "out.streams": streams,
         "out.mixed": mixed,
         "qsa.sink": jnp.concatenate([sel, past], axis=0),
+        "probe": words,
     }
     return tuple(got[n] for n in outputs)
 
 
 class TestDoubleProgram:
-    """Compare's program until its wrapper lands: the roles and call form of
-    the interface, no pool writes, never allowed to serve."""
+    """Compare's program until its wrapper is bound: the call form of
+    ``StepServe.jax_fn`` (the streams, the one pool argument, the packed
+    statics, the step tables, a host-filled table and step operand, a
+    weight, the experts, a scratch flag, a plant and the zero), no pool
+    writes, never allowed to serve."""
 
     __test__ = False  # not a pytest class
     packer_uploads = 0  # the norm is computed on the device
+    host_ready = True
 
     def __init__(
         self, binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
     ):
         b = binding
         lg = len(b.gdn_layers)
-        bf, i32 = torch.bfloat16, torch.int32
-        self._static, self.layout = pack_static(self._static_tables(b))
+        bf, i32, f32 = torch.bfloat16, torch.int32, torch.float32
+        flat, self.layout = pack_static(self._static_tables(b, 0))
+        words = int(flat.size)
+        dev, host = FILL_DEVICE, FILL_HOST
         ops = [
             OperandSlot("in.streams", "streams", (b.rows, b.hc * b.hidden), bf),
-            OperandSlot("gdn_pool", "pool", b.pool_shape, POOL_DTYPE),
-            OperandSlot("qsa_pool", "pool", b.pool_shape, POOL_DTYPE),
-            OperandSlot("qsai_cpool", "pool", b.pool_shape, POOL_DTYPE),
-            OperandSlot("gdn_page", "table", (lg, b.requests), i32),
-            OperandSlot("gdn_unf", "table", (b.requests,), i32),
-            OperandSlot("live", "table", (1,), i32),
-            OperandSlot("ctx", "table", (b.requests,), i32),
-            OperandSlot("positions", "table", (b.rows,), i32),
-            OperandSlot("statics", "static", tuple(self._static.shape), i32),
+            OperandSlot("pool", "pool", b.pool_shape, POOL_DTYPE),
+            OperandSlot("serve:static", "static", (words,), i32),
+            OperandSlot("gdn_ntiles", "table", (2,), i32, dev),
+            OperandSlot("gdn_req0", "table", (2,), i32, dev),
+            OperandSlot("gdn_nreq", "table", (2,), i32, dev),
+            OperandSlot("gdn_unf", "table", (b.requests,), i32, dev),
+            OperandSlot("gdn_page", "table", (lg * b.requests,), i32, dev),
+            OperandSlot("positions", "table", (b.rows,), i32, dev),
+            OperandSlot("qsa_req", "table", (b.requests,), i32, host),
+            OperandSlot("qsa_trq", "step", (b.requests, 4), f32, host),
             OperandSlot("norm", "weight", (b.hidden,), bf),
         ]
         for _, _, name in expert_names(b.program_layers, b.layer_types):
             ops.append(OperandSlot(name, "expert", (), None))
+        ops += [
+            OperandSlot("qsai_tcflag", "scratch", (1024,), i32),
+            OperandSlot("plant:t0", "plant", (lg, 8, 128), i32),
+            OperandSlot("zero", "zero", (1,), i32),
+        ]
         self.spec = ProgramSpec(
             binding=b,
             write_form=WRITE_FORM_PLAIN_REF,
@@ -438,6 +532,7 @@ class TestDoubleProgram:
                 OutputSlot("out.streams", (b.rows, b.hc * b.hidden), bf, "out_streams"),
                 OutputSlot("out.mixed", (b.rows, b.hidden), bf, "out_mixed"),
                 OutputSlot("qsa.sink", (b.rows + 1, b.sink_width), i32, "sink"),
+                OutputSlot("probe", (DOUBLE_PROBE,), i32),
             ),
             pad_contracts=PAD_CONTRACTS,
             span_classes=(gdn_span_class(page_rows, ssm_rows, conv_rows),),
@@ -447,20 +542,22 @@ class TestDoubleProgram:
             export_key=None,
             walk_snap=None,
             serve_ok=False,
+            gdn_fill=GdnFill(req_cap=b.requests, rpt=2, period=2, layers=b.gdn_layers),
         )
 
     @staticmethod
-    def _static_tables(b: Binding) -> dict[str, np.ndarray]:
-        """The selection template M-host's sink reads, and the program's
-        layer ids (a stand-in for Compare's layer table)."""
+    def _static_tables(b: Binding, rank: int) -> dict[str, np.ndarray]:
+        """The selection template M-host's sink reads, the program's layer ids
+        and the rank (a table that differs by rank, as Compare's do)."""
         from vllm_torchtpu.runner.w0_standin import load_template
 
         return {
             "rel_table": load_template(),
             "layers": np.asarray(b.program_layers, np.int32),
+            "rank": np.asarray([rank], np.int32),
         }
 
-    def pack_weights(self, model: Any) -> dict[str, torch.Tensor]:
+    def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]:
         """The norm (the final mixer's first parameter's leading values, or
         ones) as a fresh device result."""
         b = self.spec.binding
@@ -474,8 +571,20 @@ class TestDoubleProgram:
     def expert_tensors(self, model: Any) -> dict[str, torch.Tensor]:
         return collect_expert_tensors(model, self.spec.binding)
 
-    def static_tables(self, device: Any) -> dict[str, torch.Tensor]:
-        return {"statics": torch.from_numpy(self._static).to(device)}
+    def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]:
+        flat, layout = pack_static(self._static_tables(self.spec.binding, rank))
+        if layout != self.layout:
+            raise ValueError(f"rank {rank}'s static layout differs from rank 0's")
+        return {"serve:static": torch.from_numpy(flat).to(device)}
+
+    def host_step(self, step: HostStep) -> dict[str, np.ndarray]:
+        """The host-filled operands: each live request's context length, and
+        rows of it over 1000 as the step operand; zero past the live count."""
+        r = self.spec.binding.requests
+        req = np.zeros(r, np.int32)
+        req[: step.num_reqs] = np.asarray(step.ctx[: step.num_reqs], np.int32)
+        trq = np.repeat((req.astype(np.float32) / 1000.0)[:, None], 4, axis=1)
+        return {"qsa_req": req, "qsa_trq": trq}
 
     def jax_fn(self, mesh: Any, axis: str):
         from jax.sharding import PartitionSpec
@@ -508,12 +617,23 @@ class TestDoubleProgram:
 
 
 def load_program(
-    binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int
+    binding: Binding,
+    *,
+    page_rows: int,
+    ssm_rows: int,
+    conv_rows: int,
+    mesh: Any = None,
+    axis: str = "",
+    program_file: str = "",
 ) -> Program:
-    """The program to bind: Compare's Flash wrapper on a pinned snapshot when
-    it is installed (its snap, REV, export key and walked snap are logged at
-    arm; a bind whose REV or key differs is refused, and serving needs the
+    """The program to bind: Compare's serving build (``StepServe``) from the
+    laid snapshot that ``program_file`` names (runner/w0_program.py; its
+    REV, export key and walked snap are logged at arm, and serving needs the
     REV to be the walked snap), else the test double."""
+    if program_file:
+        from vllm_torchtpu.runner.w0_program import StepServeProgram
+
+        return StepServeProgram.load(program_file, binding, mesh=mesh, axis=axis)
     return TestDoubleProgram(
         binding, page_rows=page_rows, ssm_rows=ssm_rows, conv_rows=conv_rows
     )

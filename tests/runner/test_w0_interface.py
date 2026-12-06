@@ -63,9 +63,11 @@ def _sink(b=None):
 
 def _bind(p, model, **kw):
     b = p.spec.binding
-    args = {"pool": _pool(b), "sink": _sink(b)}
+    args = {"pool": _pool(b), "sink": _sink(b), "rank": 0}
     args.update(kw)
-    return wo.bind(p, model, torch.device("cpu"), args["pool"], args["sink"])
+    return wo.bind(
+        p, model, torch.device("cpu"), args["pool"], args["sink"], rank=args["rank"]
+    )
 
 
 def _model():
@@ -86,6 +88,10 @@ def _model():
     return model
 
 
+def _respec(p, **kw):
+    p.spec = type(p.spec)(**{**p.spec.__dict__, **kw})
+
+
 def test_binding_layers():
     b = _binding()
     assert b.program_layers == (1, 2, 3, 4, 5)
@@ -93,7 +99,7 @@ def test_binding_layers():
     assert b.sink_width == 19
 
 
-def test_double_spec_roles_names_and_form():
+def test_double_spec_follows_compares_call_form():
     p = _double()
     s = p.spec
     names = [o.name for o in s.operands]
@@ -101,29 +107,38 @@ def test_double_spec_roles_names_and_form():
     assert s.write_form == wi.WRITE_FORM_PLAIN_REF and s.gdn_m == 1
     assert not s.serve_ok and s.package is None
     assert all(o.role in wi.ROLES for o in s.operands)
-    assert s.names("streams") == ("in.streams",)
-    # The GDN pool read and written through one operand, the QSA paired KV
-    # pool and the packed key pool, each declared as the engine's pool.
-    assert s.names("pool") == ("gdn_pool", "qsa_pool", "qsai_cpool")
+    # StepServe.call_order: the streams, the one pool argument, the packed
+    # statics, then the step tables, step operands, weights, experts,
+    # scratch, plants and the zero.
+    roles = [o.role for o in s.operands]
+    assert roles[:3] == ["streams", "pool", "static"]
+    assert names[:3] == ["in.streams", "pool", "serve:static"]
+    order = ["table", "step", "weight", "expert", "scratch", "plant", "zero"]
+    ranks = [order.index(r) for r in roles[3:]]
+    assert ranks == sorted(ranks)
     b = s.binding
-    for o in s.operands:
-        if o.role == "pool":
-            assert o.shape == (6, 512, 1, 4, 256) == b.pool_shape
-            assert o.dtype == torch.float8_e4m3fn
-    assert set(s.names("table")) <= set(wi.FILLED_TABLES)
-    assert s.names("static") == ("statics",)
-    # The rows and the sink are the call's own outputs, in rows_io.OUTPUTS
-    # order, none of them an operand.
+    (pool,) = (o for o in s.operands if o.role == "pool")
+    assert pool.shape == (6, 512, 1, 4, 256) == b.pool_shape
+    assert pool.dtype == torch.float8_e4m3fn
+    # Each per-step operand names its filler: the GDN tables the device, the
+    # QSA stand-ins the host builder.
+    assert {o.name for o in s.filled(wi.FILL_DEVICE)} <= set(wi.FILLED_TABLES)
+    assert [o.name for o in s.filled(wi.FILL_HOST)] == ["qsa_req", "qsa_trq"]
+    lg = len(b.gdn_layers)
+    shapes = {o.name: o.shape for o in s.operands}
+    assert shapes["gdn_page"] == (lg * b.requests,) and shapes["gdn_ntiles"] == (2,)
+    # The rows and the sink are the call's own outputs.
     assert [(o.name, o.role) for o in s.outputs] == [
         ("out.streams", "out_streams"),
         ("out.mixed", "out_mixed"),
         ("qsa.sink", "sink"),
+        ("probe", "word"),
     ]
     assert s.outputs[2].shape == (b.rows + 1, b.sink_width)
-    assert not {o.name for o in s.operands} & {o.name for o in s.outputs}
     (gdn,) = s.span_classes
     assert gdn.name == "gdn" and gdn.span_rows == 512
-    assert gdn.regions == ((0, 384), (384, 400), (400, 512))
+    assert gdn.regions == (("state", 0, 384), ("conv", 384, 400), ("rest", 400, 512))
+    assert s.gdn_fill == wi.GdnFill(4, 2, 2, b.gdn_layers)
 
 
 def test_expert_names_follow_compare_kinds():
@@ -172,24 +187,29 @@ def test_bind_reads_experts_in_place_and_packs_the_rest():
     model = _model()
     p = _double()
     pool = _pool()
-    ops = _bind(p, model, pool=pool)
+    ops = _bind(p, model, pool=pool, rank=3)
     assert len(ops.experts) == 4 * 5
     params = {id(t) for t in model.parameters()}
     assert all(id(t) in params for t in ops.experts.values())
     assert set(ops.weights) == {"norm"}
     assert torch.equal(ops.weights["norm"], torch.arange(8.0).to(torch.bfloat16))
-    assert ops.scratch == {}
-    # The engine's one pool tensor itself bound to all three pool operands.
-    assert set(ops.pools) == {"gdn_pool", "qsa_pool", "qsai_cpool"}
-    assert all(t is pool for t in ops.pools.values())
-    # One packed int32 static operand: the one upload.
+    # The engine's one pool tensor itself for the pool argument.
+    assert ops.pools == {"pool": pool} and ops.pools["pool"] is pool
+    # The rank's packed statics: the double's rank table reads 3.
     (st,) = ops.static.values()
     assert st.dtype == torch.int32 and st.ndim == 1
+    got = wi.unpack_static(jnp.asarray(st.numpy()), p.layout)
+    assert int(got["rank"][0]) == 3
+    # Scratch, plant and zero allocated once, zeroed.
+    assert set(ops.scratch) == {"qsai_tcflag"} and not ops.scratch["qsai_tcflag"].any()
+    assert set(ops.fixed) == {"plant:t0", "zero"}
+    assert not any(t.any() for t in ops.fixed.values())
+    # Uploads: the statics and the step's host pack.
     counts = wo.check_limits(ops)
     assert counts == {
         "op_args": 1,
-        "entries_plus_outputs_plus_1": len(p.spec.operands) + 3 + 1,
-        "uploaded": 1,
+        "entries_plus_outputs_plus_1": len(p.spec.operands) + 4 + 1,
+        "uploaded": 2,
     }
 
 
@@ -213,8 +233,7 @@ def test_outputs_bound_by_role_against_the_tail_and_the_engine_sink():
     }
     with pytest.raises(wo.W0BindError, match="sink"):
         _bind(p, model, sink=torch.full((17, 18), -1, dtype=torch.int32))
-    outs = tuple(o for o in s.outputs if o.role != "out_mixed")
-    p.spec = type(s)(**{**s.__dict__, "outputs": outs})
+    _respec(p, outputs=tuple(o for o in s.outputs if o.role != "out_mixed"))
     with pytest.raises(wo.W0BindError, match="one out_mixed output"):
         _bind(p, model)
     wrong = tuple(
@@ -223,16 +242,14 @@ def test_outputs_bound_by_role_against_the_tail_and_the_engine_sink():
         else o
         for o in s.outputs
     )
-    p.spec = type(s)(**{**s.__dict__, "outputs": wrong})
+    p.spec = s
+    _respec(p, outputs=wrong)
     with pytest.raises(wo.W0BindError, match="out.streams"):
         _bind(p, model)
-    extra = s.outputs + (wi.OutputSlot("done", (16,), torch.int32, "flag"),)
-    p.spec = type(s)(**{**s.__dict__, "outputs": extra})
+    p.spec = s
+    _respec(p, outputs=s.outputs + (wi.OutputSlot("done", (16,), torch.int32, "flag"),))
     with pytest.raises(wo.W0BindError, match="output roles"):
         _bind(p, model)
-    words = s.outputs + (wi.OutputSlot("done", (16,), torch.int32),)
-    p.spec = type(s)(**{**s.__dict__, "outputs": words})
-    assert _bind(p, model).n_outputs == 4
 
 
 def test_static_tables_pack_into_one_int32_operand_and_unpack_exactly():
@@ -258,32 +275,43 @@ def test_bind_refuses_unpacked_static_tables():
     model = _model()
 
     class Unpacked(wi.TestDoubleProgram):
-        def static_tables(self, device):
-            return {"statics": super().static_tables(device)["statics"].float()}
+        def static_tables(self, device, rank):
+            t = super().static_tables(device, rank)
+            return {k: v.float() for k, v in t.items()}
 
     q = Unpacked(_binding(), page_rows=512, ssm_rows=384, conv_rows=16)
-    s = q.spec
     ops = tuple(
         wi.OperandSlot(o.name, o.role, o.shape, None) if o.role == "static" else o
-        for o in s.operands
+        for o in q.spec.operands
     )
-    q.spec = type(s)(**{**s.__dict__, "operands": ops})
+    _respec(q, operands=ops)
     with pytest.raises(wo.W0BindError, match="packed int32"):
         _bind(q, model)
 
 
-def test_double_entry_returns_the_outputs_in_order():
-    """The double's member body on host arrays: the statics unpacked, the
-    outputs in the spec's order, the sink's row past the step's left
-    unwritten (the double's marker)."""
-    rng = np.random.default_rng(2)
+def test_bind_refuses_per_step_operands_without_a_filler():
+    model = _model()
     p = _double()
+    s = p.spec
+    # A device-filled table the engine's fill does not make.
+    extra = (wi.OperandSlot("qsa_kvrow", "table", (8,), torch.int32, wi.FILL_DEVICE),)
+    _respec(p, operands=s.operands + extra)
+    with pytest.raises(wo.W0BindError, match="qsa_kvrow: no device fill"):
+        _bind(p, model)
+    # Host-filled operands and no host builder (Compare's today).
+    p.spec = s
+    p.host_ready = False
+    with pytest.raises(wo.W0BindError, match="no host builder"):
+        _bind(p, model)
+
+
+def _double_args(p, *, live, rank=0, plant=0, flag=0):
+    """The double's arguments as host arrays in call order (the experts and
+    the pool small stand-ins), with a live count and the host operands."""
+    rng = np.random.default_rng(2)
     b = p.spec.binding
-    # A template at the test binding's width (the recorded one is 512 wide).
-    rel = np.sort(rng.random((7, b.token_topk // b.ratio)).astype(np.float32), 1)
-    p._static, p.layout = wi.pack_static(
-        {"rel_table": rel, "layers": np.asarray(b.program_layers, np.int32)}
-    )
+    host = p.host_step(wi.HostStep(live, tuple(range(100, 100 + live))))
+    flat, _ = wi.pack_static(p._static_tables(b, rank))
     a = {}
     for o in p.spec.operands:
         if o.role == "expert":
@@ -291,19 +319,48 @@ def test_double_entry_returns_the_outputs_in_order():
         elif o.role == "pool":
             a[o.name] = jnp.zeros((2, 512, 1, 4, 256), jnp.float8_e4m3fn)
         elif o.role == "static":
-            a[o.name] = jnp.asarray(p._static)
+            a[o.name] = jnp.asarray(flat)
+        elif o.fill == wi.FILL_HOST:
+            a[o.name] = jnp.asarray(host[o.name])
         elif o.name == "in.streams":
             a[o.name] = jnp.asarray(
                 rng.standard_normal(o.shape).astype(np.float32)
             ).astype(jnp.bfloat16)
-        elif o.name == "live":
-            a[o.name] = jnp.asarray([2], jnp.int32)
+        elif o.name in ("gdn_nreq", "gdn_ntiles"):
+            a[o.name] = jnp.asarray([live, 0], jnp.int32)
+        elif o.name == "gdn_page":
+            a[o.name] = jnp.arange(o.shape[0], dtype=jnp.int32) + 5
         elif o.name == "positions":
             a[o.name] = jnp.arange(b.rows, dtype=jnp.int32) + 40
         elif o.name == "norm":
             a[o.name] = jnp.ones(o.shape, jnp.bfloat16)
+        elif o.role == "plant":
+            a[o.name] = jnp.full(o.shape, plant, jnp.int32)
+        elif o.role == "scratch":
+            a[o.name] = jnp.full(o.shape, flag, jnp.int32)
         else:
             a[o.name] = jnp.zeros(o.shape, jnp.int32)
+    return a
+
+
+def test_double_entry_takes_the_call_form_and_returns_the_outputs_in_order():
+    """The double's member body on host arrays: the one pool argument laid
+    at three operands, the statics unpacked by rank, the host operands read,
+    the outputs in the spec's order, the sink's row past the step's left
+    unwritten (the double's marker)."""
+    p = _double()
+    b = p.spec.binding
+    # A template at the test binding's width (the recorded one is 512 wide).
+    rel = np.sort(
+        np.random.default_rng(3).random((7, b.token_topk // b.ratio)), 1
+    ).astype(np.float32)
+    p._static_tables = lambda b_, rank: {
+        "rel_table": rel,
+        "layers": np.asarray(b_.program_layers, np.int32),
+        "rank": np.asarray([rank], np.int32),
+    }
+    p.layout = wi.pack_static(p._static_tables(b, 0))[1]
+    a = _double_args(p, live=2, rank=5, plant=9, flag=4)
     names = tuple(o.name for o in p.spec.operands)
     outputs = tuple(o.name for o in p.spec.outputs)
     got = wi._double_local(
@@ -317,8 +374,8 @@ def test_double_entry_returns_the_outputs_in_order():
         token_topk=b.token_topk,
     )
     assert [tuple(g.shape) for g in got] == [o.shape for o in p.spec.outputs]
-    streams, mixed, sink = (np.asarray(g) for g in got)
-    want_m, want_s = wi.np_reference_rows(
+    _, mixed, sink, probe = (np.asarray(g) for g in got)
+    want_m, _ = wi.np_reference_rows(
         np.asarray(a["in.streams"].astype(jnp.float32)),
         np.ones(b.hidden, np.float32),
         2,
@@ -328,6 +385,17 @@ def test_double_entry_returns_the_outputs_in_order():
     np.testing.assert_allclose(mixed.astype(np.float32), want_m, rtol=2e-2, atol=2e-2)
     assert (sink[b.rows] == wi.SINK_UNWRITTEN).all()
     assert (sink[2 * b.window : b.rows] == -1).all()
+    # live 2, host table's first entry 100, ntiles, first page 5, rank 5,
+    # zero 0, plant 9, flag 4.
+    assert probe.tolist() == [2, 100, 2, 5, 5, 0, 9, 4]
+
+
+def test_double_host_step_fills_live_requests_only():
+    p = _double()
+    got = p.host_step(wi.HostStep(2, (300, 700)))
+    assert got["qsa_req"].tolist() == [300, 700, 0, 0]
+    assert got["qsa_trq"].shape == (4, 4) and got["qsa_trq"][1, 0] == np.float32(0.7)
+    assert not got["qsa_trq"][2:].any()
 
 
 def test_bind_refuses_an_expert_copy_or_view():
@@ -358,14 +426,14 @@ def test_bind_refuses_undeclared_or_misshapen_weights():
     model = _model()
 
     class Extra(wi.TestDoubleProgram):
-        def pack_weights(self, m):
-            w = super().pack_weights(m)
+        def pack_weights(self, m, tensors):
+            w = super().pack_weights(m, tensors)
             w["stray"] = torch.zeros(3)
             return w
 
     class Shape(wi.TestDoubleProgram):
-        def pack_weights(self, m):
-            w = super().pack_weights(m)
+        def pack_weights(self, m, tensors):
+            w = super().pack_weights(m, tensors)
             w["norm"] = torch.zeros(9, dtype=torch.bfloat16)
             return w
 
@@ -382,20 +450,22 @@ def test_bind_allocates_scratch_and_checks_limits():
     extra = tuple(
         wi.OperandSlot(f"scr{i}", "scratch", (4, 8), torch.bfloat16) for i in range(2)
     )
-    p.spec = type(s)(**{**s.__dict__, "operands": s.operands + extra})
+    _respec(p, operands=s.operands + extra)
     ops = _bind(p, model)
-    assert set(ops.scratch) == {"scr0", "scr1"} and ops.scratch["scr0"].shape == (4, 8)
+    assert {"scr0", "scr1"} <= set(ops.scratch) and ops.scratch["scr0"].shape == (4, 8)
     many = tuple(
         wi.OperandSlot(f"t{i}", "scratch", (1,), torch.int32) for i in range(1100)
     )
-    p.spec = type(s)(**{**s.__dict__, "operands": s.operands + many})
+    p.spec = s
+    _respec(p, operands=s.operands + many)
     with pytest.raises(wo.W0BindError, match="entries"):
         _bind(p, model)
     p.spec = s
-    # One static upload plus what the packer uploads: four pass, five do not.
-    p.packer_uploads = 3
+    # The statics, the host pack and what the packer uploads: four pass, five
+    # do not.
+    p.packer_uploads = 2
     assert _bind(p, model).uploaded == 4
-    p.packer_uploads = 4
+    p.packer_uploads = 3
     with pytest.raises(wo.W0BindError, match="uploaded"):
         _bind(p, model)
 
@@ -404,27 +474,20 @@ def test_bind_refuses_unknown_roles_and_missing_outputs():
     model = _model()
     p = _double()
     s = p.spec
-    p.spec = type(s)(
-        **{
-            **s.__dict__,
-            "operands": s.operands
-            + (wi.OperandSlot("q", "qsa_bank", (1,), torch.int32),),
-        }
-    )
+    _respec(p, operands=s.operands + (wi.OperandSlot("q", "qsa_bank", (1,), None),))
     with pytest.raises(wo.W0BindError, match="roles"):
         _bind(p, model)
     # A rows operand written in place is not a role this build binds.
     rows_in = (wi.OperandSlot("out.mixed", "out_mixed", (16, 8), torch.bfloat16),)
-    p.spec = type(s)(**{**s.__dict__, "operands": s.operands + rows_in})
+    p.spec = s
+    _respec(p, operands=s.operands + rows_in)
     with pytest.raises(wo.W0BindError, match="roles"):
         _bind(p, model)
-    p.spec = type(s)(
-        **{**s.__dict__, "outputs": tuple(o for o in s.outputs if o.role != "sink")}
-    )
+    p.spec = s
+    _respec(p, outputs=tuple(o for o in s.outputs if o.role != "sink"))
     with pytest.raises(wo.W0BindError, match="one sink output"):
         _bind(p, model)
-    p.spec = type(s)(
-        **{**s.__dict__, "operands": tuple(o for o in s.operands if o.role != "pool")}
-    )
+    p.spec = s
+    _respec(p, operands=tuple(o for o in s.operands if o.role != "pool"))
     with pytest.raises(wo.W0BindError, match="no pool operand"):
         _bind(p, model)

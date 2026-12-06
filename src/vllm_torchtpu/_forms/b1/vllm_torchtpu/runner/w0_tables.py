@@ -23,16 +23,24 @@ Tables (names as Compare's laid list where it has them, cmp-w0iface 2.5):
     gdn_unf     int32[R]      read offset of each request (every layer of a
                               request holds the same one at m 1; the first
                               layer's)
+    gdn_nreq    int32[1]      the live count
+    gdn_req0    int32[1]      0 (one wave)
+    gdn_ntiles  int32[1]      the core's tiles: ceil(live / rpt) rounded up
+                              to a multiple of ``period``
 
-Compare's fill spec adds the tiling tables (``gdn_nreq``, ``gdn_req0``,
-``gdn_ntiles``) and the QSA binding the QSA tables; ``ordered`` refuses a
-table nobody filled.
+The last three and ``gdn_page`` / ``gdn_unf`` are Compare's GDN step tables
+(``step_serve.gdn_fill``, the host's ``decode.gdn_served_tables`` rule);
+the program takes ``gdn_page`` layer-major and every table padded with
+zeros to its operand's length (``fit``). ``ordered`` refuses a table nobody
+filled. Operands the program's host builder fills (``HostPack``) travel
+packed in one uploaded int32 operand a step, sliced inside the step model.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import torch
 
 
@@ -50,6 +58,8 @@ def fill_tables(
     valid_tokens: torch.Tensor,
     window: int,
     requests: int,
+    rpt: int = 1,
+    period: int = 1,
 ) -> dict[str, torch.Tensor]:
     """The engine-filled tables above.
 
@@ -66,6 +76,7 @@ def fill_tables(
     read = read_offsets.to(torch.int32)[pages.reshape(-1).long()].reshape(pages.shape)
     read = torch.where(keep[None, :], read, 0)
     ctx = torch.where(keep, context_lens[:requests].to(torch.int32), 0)
+    tiles = (live + rpt - 1) // rpt
     return {
         "live": live,
         "ctx": ctx,
@@ -73,6 +84,9 @@ def fill_tables(
         "gdn_page": pages,
         "gdn_read": read,
         "gdn_unf": read[0],
+        "gdn_nreq": live,
+        "gdn_req0": torch.zeros_like(live),
+        "gdn_ntiles": (tiles + period - 1) // period * period,
     }
 
 
@@ -114,6 +128,67 @@ def plant_tables(
     out["gdn_unf"] = off[0]
     out["gdn_page"] = torch.where(hit, other, page)
     return out
+
+
+def fit(table: torch.Tensor, length: int) -> torch.Tensor:
+    """``table`` flattened and padded with zeros to ``length`` entries (a
+    table operand's length, Compare's ``emit.table_len``)."""
+    flat = table.reshape(-1)
+    if flat.shape[0] > length:
+        raise ValueError(
+            f"W0 table of {flat.shape[0]} entries > its operand's {length}"
+        )
+    if flat.shape[0] == length:
+        return flat
+    return torch.nn.functional.pad(flat, (0, length - flat.shape[0]))
+
+
+class HostPack:
+    """The step's host-filled operands (``slots``: tables and step operands
+    of int32 or float32) in one int32 array, each at a multiple of 128
+    words: ``pack`` on the host, one upload, ``unpack`` inside the step
+    model (a slice each, bitcast where the operand is float32)."""
+
+    def __init__(self, slots) -> None:
+        self.entries = []
+        offset = 0
+        for o in slots:
+            if o.dtype not in (torch.int32, torch.float32):
+                raise ValueError(f"W0 host operand {o.name}: dtype {o.dtype}")
+            n = int(np.prod(o.shape, dtype=np.int64))
+            self.entries.append((o.name, offset, tuple(o.shape), o.dtype))
+            offset += -(-n // 128) * 128
+        self.words = max(offset, 128)
+
+    def pack(self, arrays: dict[str, np.ndarray]) -> np.ndarray:
+        want = {name for name, *_ in self.entries}
+        if set(arrays) != want:
+            raise ValueError(
+                f"W0 host builder gave {sorted(arrays)}, the program takes "
+                f"{sorted(want)}"
+            )
+        out = np.zeros(self.words, np.int32)
+        for name, offset, shape, dtype in self.entries:
+            np_dtype = np.int32 if dtype == torch.int32 else np.float32
+            a = np.ascontiguousarray(arrays[name])
+            if a.shape != shape or a.dtype != np_dtype:
+                raise ValueError(
+                    f"W0 host operand {name}: {a.shape} {a.dtype}, the program "
+                    f"takes {shape} {np.dtype(np_dtype)}"
+                )
+            flat = a.reshape(-1).view(np.int32)
+            out[offset : offset + flat.size] = flat
+        return out
+
+    def unpack(self, flat: torch.Tensor) -> dict[str, torch.Tensor]:
+        out = {}
+        for name, offset, shape, dtype in self.entries:
+            n = int(np.prod(shape, dtype=np.int64))
+            words = flat[offset : offset + n]
+            if dtype == torch.float32:
+                words = words.view(torch.float32)
+            out[name] = words.reshape(shape)
+        return out
 
 
 def ordered(

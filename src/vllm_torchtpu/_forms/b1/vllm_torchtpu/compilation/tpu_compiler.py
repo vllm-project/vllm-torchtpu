@@ -391,6 +391,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # the stock forward) and the shadow and read-back schedule; no existing
     # program compiles differently.
     "VLLM_TPU_W0",
+    # q38 W0: the program the W0 step model binds; it enters only the W0 step
+    # model, whose program op is named by the program's snapshot, REV and
+    # export key.
+    "VLLM_TPU_W0_PROGRAM",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

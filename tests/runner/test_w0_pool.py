@@ -212,3 +212,34 @@ def test_copy_spans_copies_one_span_over_another():
     want = pool.copy()
     want[9] = pool[4]
     assert np.array_equal(out, want)
+
+
+def test_compare_regions_need_no_tile_alignment():
+    """Regions that start and end off the 8-row tile (Compare's GDN page:
+    state, conv, log, log conv inputs, rows past them not compared): a
+    planted word counts in its own region only, and a change past the last
+    region counts nowhere."""
+    a = _f32_pool(4)
+    regions = ((0, 5), (5, 11), (11, 13), (13, 15))
+    bad = a[[6]].copy()
+    bad[0, 12, 3] = np.float32(bad[0, 12, 3].view(np.float32) + 2.0).view(np.int32)
+    bad[0, 15, 0] = np.float32(bad[0, 15, 0].view(np.float32) + 9.0).view(np.int32)
+    out = np.asarray(
+        kp.compare_spans_local(
+            jnp.asarray(a),
+            jnp.asarray(bad),
+            _i32([6]),
+            _i32([0]),
+            span_rows=ROWS,
+            regions=regions,
+            interpret=True,
+        )
+    )
+    unequal = [out[0, 4 * r + 2] for r in range(4)]
+    assert unequal == [0.0, 0.0, 1.0, 0.0]
+    assert out[0, 8] == pytest.approx(2.0, rel=1e-5)
+    for r, (lo, hi) in enumerate(regions):
+        want = kp.region_stats_np(a[6, lo:hi], bad[0, lo:hi])
+        assert np.isclose(out[0, 4 * r], want[0]) and np.isclose(
+            out[0, 4 * r + 1], want[1]
+        )

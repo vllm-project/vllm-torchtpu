@@ -158,6 +158,7 @@ def _w0(mode="serve", schedule=None):
     w.eligible = {"warmup": 0, "serving": 0}
     w.served = 0
     w.shadows = 0
+    w.host_pack = None
     w.verdicts = []
     w.hash_state = "one"
     w.tp = None
@@ -221,8 +222,8 @@ def test_serve_mode_serves_the_returned_rows_and_reads_back(monkeypatch):
     seen, rb = [], []
     monkeypatch.setattr(w, "_shadow_step", lambda *a: ("m", "s"), raising=False)
 
-    def step(i, p, kw, plant, sk):
-        seen.append((plant, sk))
+    def step(i, p, kw, plant, sk, host):
+        seen.append((plant, sk, host))
         n = len(seen)
         return (f"mixed{n}", f"streams{n}", "x", "sel")
 
@@ -240,7 +241,7 @@ def test_serve_mode_serves_the_returned_rows_and_reads_back(monkeypatch):
         (f"mixed{n}", f"streams{n}") for n in (1, 2, 3, 4)
     ]
     # Served steps write the engine's sink, never with a plant.
-    assert seen == [("off", "sink")] * 4
+    assert seen == [("off", "sink", None)] * 4
     # Read-back on served steps 2 and 4.
     assert rb == ["b", "a", "b", "a"] and w.served == 4
 
@@ -260,6 +261,65 @@ def test_stock_steps_are_counted_by_reason():
     w.pending = w0_step.Pending("stock", "low_rows", 20, "serving", [])
     assert w.try_forward(None, None, None, None, None, {}) == (False, None)
     assert w.counts["serving"] == {"stock:low_rows": 1}
+
+
+# The bound program's spec -----------------------------------------------------
+
+
+def _double_spec(**kw):
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    types = ("linear_attention",) * 3 + ("full_attention",) + ("linear_attention",) * 4
+    b = wi.Binding(
+        rows=16,
+        requests=4,
+        window=4,
+        hidden=8,
+        hc=4,
+        num_layers=len(types),
+        layer_types=types,
+        ratio=4,
+        token_topk=16,
+        tp=8,
+        sink_rows=17,
+        pool_pages=6,
+    )
+    p = wi.TestDoubleProgram(b, page_rows=512, ssm_rows=384, conv_rows=16)
+    return type(p.spec)(**{**p.spec.__dict__, **kw}), b
+
+
+def test_check_spec_takes_the_double_and_refuses_what_it_cannot_bind():
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    spec, b = _double_spec()
+    cls = w0_step.check_spec(spec, b, 384, 16, "shadow")
+    assert cls.name == "gdn" and cls.span_rows == 512
+    with pytest.raises(RuntimeError, match="page geometry"):
+        w0_step.check_spec(spec, b, 384, 32, "shadow")
+    g = spec.gdn_fill
+    bad, _ = _double_spec(gdn_fill=wi.GdnFill(g.req_cap, g.rpt, g.period, (1, 2, 4)))
+    with pytest.raises(RuntimeError, match="GDN fill's layers"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    bad, _ = _double_spec(gdn_fill=None)
+    with pytest.raises(RuntimeError, match="no GDN fill"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    extra = spec.span_classes + (wi.SpanClass("qsa_kv", None, ()),)
+    bad, _ = _double_spec(span_classes=extra)
+    with pytest.raises(RuntimeError, match="qsa_kv"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    with pytest.raises(RuntimeError, match="serve refused"):
+        w0_step.check_spec(spec, b, 384, 16, "serve")
+    walked, _ = _double_spec(rev="abc", walk_snap="abc", serve_ok=True)
+    assert w0_step.check_spec(walked, b, 384, 16, "serve").name == "gdn"
+
+
+def test_region_bounds_by_name():
+    regions = (("state", 0, 384), ("conv", 384, 400), ("log", 400, 414))
+    assert w0_check.region_bounds(regions) == (
+        w0_check.GDN_STATE_BOUND,
+        w0_check.GDN_ROWS_BOUND,
+        w0_check.GDN_ROWS_BOUND,
+    )
 
 
 # Operands and outputs by role ---------------------------------------------------
@@ -291,41 +351,60 @@ def test_binding_takes_the_engine_sink_rows_and_pool_pages():
     assert b.layer_types == tuple(types)
 
 
-def test_program_args_bind_each_role_and_the_one_pool():
+def test_program_args_bind_each_role_in_the_call_form():
     slot = w0_interface.OperandSlot
+    dev, host = w0_interface.FILL_DEVICE, w0_interface.FILL_HOST
+    i32 = torch.int32
     spec = SimpleNamespace(
         operands=(
             slot("in.streams", "streams", (), None),
-            slot("gdn_pool", "pool", (), None),
-            slot("qsa_pool", "pool", (), None),
-            slot("qsai_cpool", "pool", (), None),
-            slot("live", "table", (), None),
-            slot("statics", "static", (), None),
+            slot("pool", "pool", (), None),
+            slot("serve:static", "static", (), None),
+            slot("gdn_nreq", "table", (2,), i32, dev),
+            slot("gdn_page", "table", (8,), i32, dev),
+            slot("qsa_req", "table", (4,), i32, host),
+            slot("qsa_trq", "step", (4, 2), torch.float32, host),
             slot("norm", "weight", (), None),
             slot("w13:t0#0", "expert", (), None),
             slot("res.hcA", "scratch", (), None),
-            slot("gdn_page", "table", (), None),
+            slot("plant:t0", "plant", (), None),
+            slot("zero", "zero", (), None),
         )
     )
     pool = torch.zeros(2)
     ops = SimpleNamespace(
-        pools={"gdn_pool": pool, "qsa_pool": pool, "qsai_cpool": pool},
-        static={"statics": "S"},
+        pools={"pool": pool},
+        static={"serve:static": "S"},
         experts={"w13:t0#0": "E"},
         scratch={"res.hcA": "R"},
+        fixed={"plant:t0": "PL", "zero": "Z"},
     )
+    tables = {
+        "gdn_nreq": torch.tensor([3], dtype=i32),
+        "gdn_page": torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=i32),
+    }
+    host_ops = {"qsa_req": "HQ", "qsa_trq": "HT"}
     args = w0_step.program_args(
         spec,
         streams="X",
-        tables={"live": "L", "gdn_page": "P"},
+        tables=tables,
+        host=host_ops,
         weights={"norm": "N"},
         ops=ops,
     )
-    assert args[0] == "X" and args[4:] == ["L", "S", "N", "E", "R", "P"]
-    assert all(a is pool for a in args[1:4])
+    assert args[0] == "X" and args[1] is pool and args[2] == "S"
+    # Device tables flattened (layer-major) and padded to their operands.
+    assert args[3].tolist() == [3, 0]
+    assert args[4].tolist() == [1, 2, 3, 4, 5, 6, 0, 0]
+    assert args[5:] == ["HQ", "HT", "N", "E", "R", "PL", "Z"]
     with pytest.raises(KeyError, match="not filled"):
         w0_step.program_args(
-            spec, streams="X", tables={"live": "L"}, weights={"norm": "N"}, ops=ops
+            spec,
+            streams="X",
+            tables={"gdn_nreq": tables["gdn_nreq"]},
+            host=host_ops,
+            weights={"norm": "N"},
+            ops=ops,
         )
 
 
@@ -414,8 +493,91 @@ def test_fill_masks_pads_by_the_live_count_only():
     assert np.array_equal(t["gdn_unf"].numpy(), want_read[0])
     assert t["ctx"].tolist() == [7, 8, 9, 10, 11, 0, 0, 0]
     assert t["positions"].dtype == torch.int32
-    with pytest.raises(KeyError, match="gdn_nreq"):
-        w0_tables.ordered(t, ("gdn_page", "gdn_nreq"))
+    # Compare's GDN count tables at rpt 1, period 1.
+    assert t["gdn_nreq"].tolist() == [live] and t["gdn_req0"].tolist() == [0]
+    assert t["gdn_ntiles"].tolist() == [live]
+    with pytest.raises(KeyError, match="qsa_req"):
+        w0_tables.ordered(t, ("gdn_page", "qsa_req"))
+
+
+def _gdn_fill_ref(live, pages, unf, *, rpt, period, req_cap):
+    """Compare's step_serve.gdn_fill on numpy (its rule, copied for the
+    test; the tree does not import Compare's code)."""
+    keep = np.arange(req_cap) < live
+    pg = np.where(keep[None, :], pages[:, :req_cap], 0)
+    u = np.where(keep, unf[:req_cap], 0)
+    tiles = (live + rpt - 1) // rpt
+    ntiles = (tiles + period - 1) // period * period
+    return {
+        "gdn_ntiles": [ntiles],
+        "gdn_req0": [0],
+        "gdn_nreq": [live],
+        "gdn_unf": u,
+        "gdn_page": pg.reshape(-1),
+    }
+
+
+@pytest.mark.parametrize("live", [0, 1, 3, 7, 8])
+def test_fill_gives_compares_gdn_tables_at_their_operand_lengths(live):
+    """The engine fill against Compare's gdn_fill rule at rpt 2, period 4,
+    with stale ids past the live count; each table flattened and padded to
+    its operand's length as the call takes it (gdn_page layer-major)."""
+    req, lg, rpt, period = 8, 3, 2, 4
+    rng = np.random.default_rng(live)
+    pages = rng.integers(1, 500, size=(lg, req)).astype(np.int32)
+    read = rng.integers(0, W, size=600).astype(np.int32)
+    valid = torch.zeros(req * W, dtype=torch.bool)
+    valid[: live * W] = True
+    t = w0_tables.fill_tables(
+        gdn_state_indices=[torch.from_numpy(pages[i]) for i in range(lg)],
+        read_offsets=torch.from_numpy(read),
+        context_lens=torch.full((req,), 50),
+        positions=torch.arange(req * W),
+        valid_tokens=valid,
+        window=W,
+        requests=req,
+        rpt=rpt,
+        period=period,
+    )
+    unf = read[pages[0]]
+    want = _gdn_fill_ref(live, pages, unf, rpt=rpt, period=period, req_cap=req)
+    lengths = {
+        "gdn_ntiles": 2,
+        "gdn_req0": 2,
+        "gdn_nreq": 2,
+        "gdn_unf": req,
+        "gdn_page": lg * req,
+    }
+    for name, n in lengths.items():
+        got = w0_tables.fit(t[name], n).numpy()
+        w = np.asarray(want[name], np.int32)
+        assert got.shape == (n,)
+        assert np.array_equal(got[: w.size], w) and not got[w.size :].any(), name
+    with pytest.raises(ValueError, match="entries"):
+        w0_tables.fit(t["gdn_page"], 5)
+
+
+def test_host_pack_round_trips_and_refuses_off_shape_arrays():
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    slots = (
+        wi.OperandSlot("qsa_req", "table", (5,), torch.int32, wi.FILL_HOST),
+        wi.OperandSlot("qsa_trq", "step", (3, 4), torch.float32, wi.FILL_HOST),
+    )
+    hp = w0_tables.HostPack(slots)
+    assert [e[1] for e in hp.entries] == [0, 128] and hp.words == 256
+    req = np.array([1, -2, 3, 4, 5], np.int32)
+    trq = np.arange(12, dtype=np.float32).reshape(3, 4) / 7
+    flat = hp.pack({"qsa_req": req, "qsa_trq": trq})
+    assert flat.dtype == np.int32 and flat.shape == (256,)
+    got = hp.unpack(torch.from_numpy(flat))
+    assert got["qsa_req"].tolist() == req.tolist()
+    assert got["qsa_trq"].dtype == torch.float32
+    assert np.array_equal(got["qsa_trq"].numpy(), trq)
+    with pytest.raises(ValueError, match="takes"):
+        hp.pack({"qsa_req": req, "qsa_trq": trq.astype(np.float64)})
+    with pytest.raises(ValueError, match="gave"):
+        hp.pack({"qsa_req": req})
 
 
 def _plant(kind, req=0, layer=0, other=0):

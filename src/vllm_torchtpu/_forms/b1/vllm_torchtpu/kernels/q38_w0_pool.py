@@ -251,14 +251,16 @@ def copy_spans_local(
 # Compare ----------------------------------------------------------------------
 
 
-def _region_stats(aw, bw):
-    """(max |a - b|, max |b|, unequal words) of two int32 tiles read as f32."""
+def _region_stats(aw, bw, keep):
+    """(max |a - b|, max |b|, unequal words) of two int32 tiles read as f32,
+    over the words where ``keep`` holds (a row mask, so a region's bounds
+    need no tile alignment)."""
     a = lax.bitcast_convert_type(aw, _F32)
     b = lax.bitcast_convert_type(bw, _F32)
     bad = jnp.logical_not(jnp.isfinite(a) & jnp.isfinite(b))
-    diff = jnp.where(bad, jnp.inf, jnp.abs(a - b))
-    ref = jnp.where(jnp.isfinite(b), jnp.abs(b), jnp.inf)
-    neq = jnp.sum((aw != bw).astype(_F32))
+    diff = jnp.where(keep, jnp.where(bad, jnp.inf, jnp.abs(a - b)), 0.0)
+    ref = jnp.where(keep, jnp.where(jnp.isfinite(b), jnp.abs(b), jnp.inf), 0.0)
+    neq = jnp.sum(jnp.where(keep & (aw != bw), 1.0, 0.0))
     return jnp.max(diff), jnp.max(ref), neq
 
 
@@ -294,8 +296,10 @@ def _compare_kernel(
                 cp.start()
                 cp.wait()
             row = jnp.zeros((1, STAT_LANES), _F32)
+            aw, bw = a[...], b[...]
+            at = lax.broadcasted_iota(_I32, aw.shape, 0)
             for r, (lo, hi) in enumerate(regions):
-                stats = _region_stats(a[lo:hi, :], b[lo:hi, :])
+                stats = _region_stats(aw, bw, (at >= lo) & (at < hi))
                 for k, v in enumerate(stats):
                     row = jnp.where(lane == STATS_PER_REGION * r + k, v, row)
             out_ref[pl.ds(i, 1), :] = row
