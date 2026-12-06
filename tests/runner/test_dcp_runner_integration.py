@@ -88,7 +88,7 @@ def test_smem_page_table_budget_splits_short_decode_batch(
             start_index:end_index, computed : computed + scheduled_per_req
         ].flatten()
         torch.testing.assert_close(
-            runner.input_ids[: num_reqs * scheduled_per_req], expected_tokens
+            runner._step_input_ids_cpu[: num_reqs * scheduled_per_req], expected_tokens
         )
         chunks.append(num_reqs)
         start_index = end_index

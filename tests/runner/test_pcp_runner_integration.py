@@ -218,13 +218,13 @@ def test_prepare_inputs_builds_rank_local_partial_layout(monkeypatch):
     )
 
     md = attn_metadata["layer.0"]
-    assert runner.input_ids.shape[0] == 256
+    assert runner._step_input_ids_cpu.shape[0] == 256
     assert runner.position_ids.shape[0] == 256
     torch.testing.assert_close(
-        runner.input_ids[:16].cpu(), torch.arange(116, 132, dtype=torch.int32)
+        runner._step_input_ids_cpu[:16].cpu(), torch.arange(116, 132, dtype=torch.int32)
     )
     torch.testing.assert_close(
-        runner.input_ids[16:].cpu(), torch.zeros(240, dtype=torch.int32)
+        runner._step_input_ids_cpu[16:].cpu(), torch.zeros(240, dtype=torch.int32)
     )
     torch.testing.assert_close(
         runner.position_ids[:16].cpu(), torch.arange(16, 32, dtype=torch.int32)
@@ -295,7 +295,7 @@ def test_prepare_inputs_pcp_mtp_snapshots_request_major_tokens_before_pack(monke
     )
     # The target input still owns the packed rank-local representation.
     torch.testing.assert_close(
-        runner.input_ids[:9].cpu(), torch.arange(116, 125, dtype=torch.int32)
+        runner._step_input_ids_cpu[:9].cpu(), torch.arange(116, 125, dtype=torch.int32)
     )
 
 
@@ -362,13 +362,14 @@ def test_prepare_inputs_builds_rank_local_multi_request_partial_layout(monkeypat
     )
 
     md = attn_metadata["layer.0"]
-    assert runner.input_ids.shape[0] == 512
+    assert runner._step_input_ids_cpu.shape[0] == 512
     assert runner.position_ids.shape[0] == 512
     torch.testing.assert_close(
-        runner.input_ids[:16].cpu(), torch.arange(116, 132, dtype=torch.int32)
+        runner._step_input_ids_cpu[:16].cpu(), torch.arange(116, 132, dtype=torch.int32)
     )
     torch.testing.assert_close(
-        runner.input_ids[256:272].cpu(), torch.arange(216, 232, dtype=torch.int32)
+        runner._step_input_ids_cpu[256:272].cpu(),
+        torch.arange(216, 232, dtype=torch.int32),
     )
     torch.testing.assert_close(
         runner.position_ids[:16].cpu(), torch.arange(16, 32, dtype=torch.int32)
@@ -401,12 +402,12 @@ def test_prepare_inputs_builds_rank_local_unaligned_partial_layout(monkeypatch):
     )
 
     md = attn_metadata["layer.0"]
-    assert runner.input_ids.shape[0] == 256
+    assert runner._step_input_ids_cpu.shape[0] == 256
     torch.testing.assert_close(
-        runner.input_ids[:9].cpu(), torch.arange(116, 125, dtype=torch.int32)
+        runner._step_input_ids_cpu[:9].cpu(), torch.arange(116, 125, dtype=torch.int32)
     )
     torch.testing.assert_close(
-        runner.input_ids[9:].cpu(), torch.zeros(247, dtype=torch.int32)
+        runner._step_input_ids_cpu[9:].cpu(), torch.zeros(247, dtype=torch.int32)
     )
     torch.testing.assert_close(
         runner.position_ids[:9].cpu(), torch.arange(16, 25, dtype=torch.int32)
@@ -580,10 +581,10 @@ def test_prepare_inputs_batch_flat_decode_can_leave_rank_with_only_padding(monke
     )
 
     md = attn_metadata["layer.0"]
-    assert runner.input_ids.shape[0] == 2
+    assert runner._step_input_ids_cpu.shape[0] == 2
     assert runner.position_ids.shape[0] == 2
     torch.testing.assert_close(
-        runner.input_ids.cpu(), torch.zeros(2, dtype=torch.int32)
+        runner._step_input_ids_cpu.cpu(), torch.zeros(2, dtype=torch.int32)
     )
     torch.testing.assert_close(
         runner.position_ids.cpu(), torch.zeros(2, dtype=torch.int32)
@@ -665,7 +666,7 @@ def test_prepare_inputs_batch_flat_owner_preserves_history_positions_and_logits(
             torch.zeros(16, dtype=torch.int32),
         )
     )
-    torch.testing.assert_close(runner.input_ids.cpu(), expected_ids)
+    torch.testing.assert_close(runner._step_input_ids_cpu.cpu(), expected_ids)
     torch.testing.assert_close(runner.position_ids.cpu(), expected_positions)
     torch.testing.assert_close(
         logits_indices.cpu(),
