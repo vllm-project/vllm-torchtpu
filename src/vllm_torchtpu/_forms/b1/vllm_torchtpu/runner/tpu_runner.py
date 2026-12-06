@@ -3575,6 +3575,16 @@ class TPUModelRunner(GPUModelRunner):
         spec_num_rejected = (
             torch.cat(num_rejected_chunks) if num_rejected_chunks else None
         )
+        md0 = state.spec_decode_metadata_list[0]
+        if (
+            envs.VLLM_TPU_GLUE_FOLD
+            and len(num_rejected_chunks) == 1
+            and md0 is not None
+        ):
+            # q38 DEC-STEP-3 GLUE_FOLD: the subtract fold reads the verify rows.
+            _glue_park_rejected(
+                self, spec_num_rejected, (next_tokens_per_chunk[0], md0.draft_lengths)
+            )
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
@@ -3633,6 +3643,9 @@ class TPUModelRunner(GPUModelRunner):
         spec_num_rejected = (
             torch.cat(num_rejected_chunks) if num_rejected_chunks else None
         )
+        if envs.VLLM_TPU_GLUE_FOLD and spec_num_rejected is not None:
+            # q38 DEC-STEP-3 GLUE_FOLD: all zeros (the subtract fold's zero form).
+            _glue_park_rejected(self, spec_num_rejected, None)
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
@@ -7779,6 +7792,23 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(out.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
+    def _precompile_glue_subtract(self) -> None:
+        """Warms the GLUE_FOLD subtract at every operand shape a step can give it.
+
+        Its rejected operand comes from the previous step, so the live warmup's
+        request-count sweep, where both steps have the same count, does not
+        reach the shapes of a step whose count changed.
+        """
+        if not (
+            envs.VLLM_TPU_GLUE_FOLD
+            and self.scheduler_config.async_scheduling
+            and self.speculative_config is not None
+        ):
+            return
+        with self._precompile_timed("glue_fold subtract"):
+            calls = _glue_subtract_warm(self)
+        logger.info("glue_fold subtract: %d operand shapes", calls)
+
     def _precompile_spec_logprobs(self) -> None:
         """Warm the logprobs graphs of a spec-decode verify step.
 
@@ -8303,6 +8333,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
+                self._precompile_glue_subtract()
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
                 # dispatch fuses them differently, so the first real
@@ -10034,7 +10065,9 @@ def _get_num_slices_per_kv_cache_update_block(page_size_bytes: int) -> int:
 #   asm   after the drafter: the [bonus, drafts] source + its append-pad to the
 #         fixed bound (stock: eager cat, cat, pad);
 #   sub   in the next step's _prepare_inputs: subtract_num_rejected_tokens as
-#         one program (stock: eager new_zeros / sub / sub);
+#         one program (stock: eager new_zeros / sub / sub), with the rejected
+#         counts recomputed from the verify's padded rows so every operand
+#         shape is a bucket the warmup runs (_glue_subtract_warm);
 #   pre   before the forward: the warmed source cast + the placeholder
 #         substitution scatter + extract_draft_token_ids (stock: an eager cast,
 #         the substitution program and an eager gather).
@@ -10126,6 +10159,7 @@ _glue_assemble_compiled = _static_shape_args(_tpu_compile(_glue_assemble_impl))
 _glue_pre_compiled = _static_shape_args(_tpu_compile(_glue_pre_impl))
 _glue_pre_identity_compiled = _static_shape_args(_tpu_compile(_glue_pre_identity_impl))
 _glue_subtract_compiled = None  # built on first use (tpu_runner_async_output)
+_glue_subtract_rows_compiled = None  # built on first use (tpu_runner_async_output)
 
 
 def _glue_on_tpu(t: torch.Tensor) -> bool:
@@ -10268,6 +10302,7 @@ def _glue_assemble(runner: Any, drafts: Any, next_tokens_per_chunk: list, state:
         _glue_check_add(runner, "asm", (ref != src).sum())
     next_token_indices = {r: r for r in range(num_reqs)}
     num_draft_per_req = {r: int(md.draft_lengths_cpu[r]) for r in range(num_reqs)}
+    _glue_park_rejected(runner, rejected, (nt, md.draft_lengths))
     return [src], next_token_indices, rejected, num_draft_per_req
 
 
@@ -10285,15 +10320,156 @@ def _glue_subtract_fn():
     return _glue_subtract_compiled
 
 
-def _glue_subtract(runner: Any, seq_lens, positions, rejected, seq_idx, pos_idx):
-    """The fold of subtract_num_rejected_tokens: the same function compiled
-    as one program (CPU: the function itself)."""
+def _glue_subtract_rows_fn():
+    """Builds subtract_num_rejected_rows as one program, once."""
+    global _glue_subtract_rows_compiled
+    if _glue_subtract_rows_compiled is None:
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            subtract_num_rejected_rows,
+        )
+
+        _glue_subtract_rows_compiled = _static_shape_args(
+            _tpu_compile(subtract_num_rejected_rows)
+        )
+    return _glue_subtract_rows_compiled
+
+
+_GLUE_SUB_ZERO = "zero"
+
+
+def _glue_park_rejected(runner: Any, rejected: torch.Tensor, rows: Any) -> None:
+    """Records how the next step's subtract fold reads ``rejected``.
+
+    ``rows`` is (next_tokens, draft_lengths) of the verify that produced it,
+    each with the verify's padded row count; None marks ``rejected`` as all
+    zeros. ``rejected`` has the live request count unless the drafter buckets
+    its rows.
+    """
+    runner._glue_sub_src = (rejected, rows)
+
+
+def _glue_sub_source(runner: Any, rejected: torch.Tensor):
+    """Looks up how the subtract fold reads ``rejected``.
+
+    Returns its verify's (next_tokens, draft_lengths), `_GLUE_SUB_ZERO`, or
+    None when nothing usable was parked for this tensor.
+    """
+    parked = runner.__dict__.get("_glue_sub_src")
+    if parked is None or parked[0] is not rejected:
+        return None
+    if parked[1] is None:
+        return _GLUE_SUB_ZERO
+    nt, draft_lengths = parked[1]
+    if nt.dim() != 2 or nt.shape[0] != draft_lengths.shape[0]:
+        return None
+    return nt, draft_lengths
+
+
+def _glue_zero_rejected(runner: Any, device: Any) -> torch.Tensor:
+    """Returns max_num_reqs int32 zeros on ``device``, uploaded once."""
+    zeros = runner.__dict__.get("_glue_sub_zeros")
+    if zeros is None:
+        zeros = torch.zeros(runner.max_num_reqs, dtype=torch.int32).to(device)
+        runner._glue_sub_zeros = zeros
+    return zeros
+
+
+def _glue_subtract_shapes(runner: Any) -> tuple[list[int], list[int], list[int], int]:
+    """Lists the operand sizes the subtract fold takes.
+
+    seq_lens / seq_idx lengths, positions / pos_idx lengths, verify row counts
+    of the rows form (the spec-decode metadata's request padding) and the
+    rejected length of the zero form.
+    """
+    seq_lens_lens = sorted(
+        {
+            n
+            for n in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+            if n is not None
+        }
+    )
+    rows = sorted(
+        {
+            _get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs)
+            for n in range(1, runner.max_num_reqs + 1)
+        }
+    )
+    return seq_lens_lens, list(runner.num_tokens_paddings), rows, runner.max_num_reqs
+
+
+@torch.no_grad()
+def _glue_subtract_warm(runner: Any) -> int:
+    """Compiles the subtract fold at every operand shape it takes.
+
+    Runs it once per shape of `_glue_subtract_shapes`, under execute_model's
+    grad mode, and returns the number of calls. Index operands are all -1:
+    nothing is subtracted.
+    """
     from vllm_torchtpu.runner.tpu_runner_async_output import (
+        INVALID_TOKEN_ID,
+        subtract_num_rejected_rows,
         subtract_num_rejected_tokens,
     )
 
-    fn = _glue_subtract_fn() if _glue_on_tpu(seq_lens) else subtract_num_rejected_tokens
-    out = fn(seq_lens, positions, rejected, seq_idx, pos_idx)
+    assert runner.speculative_config is not None
+    width = 1 + runner.speculative_config.num_speculative_tokens
+    seq_lens_lens, token_lens, row_counts, zeros_len = _glue_subtract_shapes(runner)
+    device = runner.device
+    positions_cpu = runner.positions_cpu
+    if runner.uses_mrope:
+        positions_cpu = runner.mrope_positions.cpu
+    calls = 0
+    for n_seq in seq_lens_lens:
+        seq_lens = torch.zeros(n_seq, dtype=runner.seq_lens_cpu.dtype).to(device)
+        seq_idx = torch.full((n_seq,), -1, dtype=torch.int32).to(device)
+        on_tpu = _glue_on_tpu(seq_lens)
+        rows_fn = _glue_subtract_rows_fn() if on_tpu else subtract_num_rejected_rows
+        vec_fn = _glue_subtract_fn() if on_tpu else subtract_num_rejected_tokens
+        for n_tok in token_lens:
+            shape = (*positions_cpu.shape[:-1], n_tok)
+            positions = torch.zeros(shape, dtype=positions_cpu.dtype).to(device)
+            pos_idx = torch.full((n_tok,), -1, dtype=torch.int32).to(device)
+            for n_rows in row_counts:
+                nt = torch.full((n_rows, width), INVALID_TOKEN_ID, dtype=torch.int32)
+                draft_lengths = torch.zeros(n_rows, dtype=torch.int32).to(device)
+                out = rows_fn(
+                    seq_lens, positions, nt.to(device), draft_lengths, seq_idx, pos_idx
+                )
+                synchronize_tensors(out)
+                calls += 1
+            zeros = torch.zeros(zeros_len, dtype=torch.int32).to(device)
+            synchronize_tensors(vec_fn(seq_lens, positions, zeros, seq_idx, pos_idx))
+            calls += 1
+    return calls
+
+
+def _glue_subtract(runner: Any, seq_lens, positions, rejected, seq_idx, pos_idx):
+    """Folds subtract_num_rejected_tokens into one program of bucketed shapes.
+
+    ``rejected`` has the previous step's live request count. With the verify
+    rows its assembler parked, the program reads them instead
+    (subtract_num_rejected_rows); with a parked all-zero ``rejected`` it reads
+    max_num_reqs zeros. Either way its operand shapes are those of
+    `_glue_subtract_shapes`, and since the index operands select only rows
+    below the previous step's request count, the values are the same. CPU runs
+    the functions themselves.
+    """
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        subtract_num_rejected_rows,
+        subtract_num_rejected_tokens,
+    )
+
+    on_tpu = _glue_on_tpu(seq_lens)
+    src = _glue_sub_source(runner, rejected)
+    if src is not None and src is not _GLUE_SUB_ZERO:
+        fn = _glue_subtract_rows_fn() if on_tpu else subtract_num_rejected_rows
+        out = fn(seq_lens, positions, src[0], src[1], seq_idx, pos_idx)
+    else:
+        operand = rejected
+        if src is _GLUE_SUB_ZERO and rejected.shape[0] <= runner.max_num_reqs:
+            operand = _glue_zero_rejected(runner, rejected.device)
+        fn = _glue_subtract_fn() if on_tpu else subtract_num_rejected_tokens
+        out = fn(seq_lens, positions, operand, seq_idx, pos_idx)
     _glue_count(runner, "sub")
     if _glue_check_on(runner):
         ref = subtract_num_rejected_tokens(seq_lens, positions, rejected, seq_idx, pos_idx)

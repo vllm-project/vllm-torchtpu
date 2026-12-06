@@ -378,3 +378,28 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def subtract_num_rejected_rows(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    next_tokens: torch.Tensor,
+    num_draft: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Subtracts the rejected counts of the previous verify's padded rows.
+
+    `subtract_num_rejected_tokens` on `compute_num_rejected` of the rows.
+    ``next_tokens`` ``[rows, K+1]`` and ``num_draft`` ``[rows]`` keep the
+    verify's padded row count, so a compiled form of this function is keyed on
+    request and token buckets only. Rows past the live requests carry counts
+    that no index selects.
+    """
+    return subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        compute_num_rejected(next_tokens, num_draft),
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
