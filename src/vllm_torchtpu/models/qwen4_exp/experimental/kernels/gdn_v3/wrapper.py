@@ -599,6 +599,11 @@ def outer_kernel(
         recurrent_state_ref = conv_state_ref
         recurrent_state_out_ref = conv_state_out_ref
 
+    pack_kb3 = bool(
+        cfg.pack_kb3_dma
+        and cfg.is_window_log
+        and memory_ref.can_pack_kb3(cfg.state_plan)
+    )
     (
         qkv_alloc,
         b_alloc,
@@ -617,6 +622,7 @@ def outer_kernel(
         conv_state_ref=conv_state_ref,
         recurrent_state_ref=recurrent_state_ref,
         cfg=cfg,
+        pack_kb3=pack_kb3,
     )
 
     num_tiles = metadata_ref.num_tiles[...]
@@ -626,7 +632,44 @@ def outer_kernel(
     log_in_allocs: tuple[pltpu.BufferedRef, ...] = ()
     log_out_allocs: tuple[pltpu.BufferedRef, ...] = ()
     body = functools.partial(inner_kernel, cfg=cfg)
-    if cfg.is_window_log:
+    if pack_kb3:
+        plan = cfg.state_plan
+        assert plan is not None and plan.log is not None and plan.log_conv is not None
+        c_n, l_n, lc_n = plan.conv.nrows, plan.log.nrows, plan.log_conv.nrows
+
+        def body(qkv, b, a, conv_in, recurrent_in, *refs):
+            out, conv_out, recurrent_out = refs[:3]
+            scratch_refs = refs[3:]
+            conv_in_sub = conv_in.at[:, :, :, pl.ds(0, c_n)]
+            log_in_sub = (
+                conv_in.at[:, :, :, pl.ds(c_n, l_n)],
+                conv_in.at[:, :, :, pl.ds(c_n + l_n, lc_n)],
+            )
+            if cfg.writes_window_log:
+                conv_out_sub = conv_out.at[:, :, :, pl.ds(0, c_n)]
+                log_out_sub = (
+                    conv_out.at[:, :, :, pl.ds(c_n, l_n)],
+                    conv_out.at[:, :, :, pl.ds(c_n + l_n, lc_n)],
+                )
+            else:
+                conv_out_sub = conv_out
+                log_out_sub = None
+            inner_kernel(
+                qkv,
+                b,
+                a,
+                conv_in_sub,
+                recurrent_in,
+                out,
+                conv_out_sub,
+                recurrent_out,
+                *scratch_refs,
+                cfg=cfg,
+                log_in_slot_refs=log_in_sub,
+                log_out_slot_refs=log_out_sub,
+            )
+
+    elif cfg.is_window_log:
         log_in_allocs, log_out_allocs = memory_ref.create_log_allocs(
             metadata_ref,
             conv_state_ref,
@@ -1012,6 +1055,7 @@ def unpack_kernel_metadata(
         "g1_body",
         "window_tile_mode",
         "lean_glue",
+        "pack_kb3_dma",
     ),
 )
 def fused_conv1d_gdn(
@@ -1062,6 +1106,7 @@ def fused_conv1d_gdn(
     g1_body: bool | None = None,
     window_tile_mode: bool | None = None,
     lean_glue: bool | tuple[str, ...] | None = None,
+    pack_kb3_dma: bool | None = None,
     slot_rows: metadata.GdnSlotRows | None = None,
 ) -> (
     tuple[tuple[jax.Array, jax.Array], jax.Array]
@@ -1261,6 +1306,8 @@ def fused_conv1d_gdn(
         bf16_qkv_2d = envs.VLLM_TPU_GDN_PREFILL_BF16_QKV_2D
     if g1_body is None:
         g1_body = envs.VLLM_TPU_GDN_G1_BODY
+    if pack_kb3_dma is None:
+        pack_kb3_dma = envs.VLLM_TPU_GDN_PACK_KB3_DMA
     if window_tile_mode is None:
         window_tile_mode = bool(
             envs.VLLM_TPU_GDN_WINDOW_TILE or envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
@@ -1582,6 +1629,7 @@ def fused_conv1d_gdn(
             log_positions=num_spec_tokens if window_log else 0,
             factored_window=factored_window and mode == config.GDNMode.BATCHED,
             ba_packed=ba_packed,
+            pack_kb3_dma=bool(pack_kb3_dma and window_log),
         )
         if mode != config.GDNMode.PER_SEQ and g1_body:
             if g1_select.g1_reason(cfg) is None:

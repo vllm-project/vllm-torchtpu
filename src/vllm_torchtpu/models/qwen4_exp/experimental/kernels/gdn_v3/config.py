@@ -309,6 +309,9 @@ class GDNConfig:
     # aligned_gate_dim] array (b first). Left out of the kernel metadata while
     # False.
     ba_packed: bool = False
+    # Coalesce contiguous conv/log/log_conv regions in block kb0=3 into one
+    # DMA stream. Left out of kernel metadata while False.
+    pack_kb3_dma: bool = False
 
     # Output rows zeroed per DMA by the in-kernel zero-fill.
     ZERO_OUT_ROWS: ClassVar[int] = 32
@@ -526,6 +529,8 @@ class GDNConfig:
             cfgs_dict.pop("zero_fill_rows", None)
         if not self.ba_packed:
             cfgs_dict.pop("ba_packed", None)
+        if not self.pack_kb3_dma:
+            cfgs_dict.pop("pack_kb3_dma", None)
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")

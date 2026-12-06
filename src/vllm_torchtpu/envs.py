@@ -413,6 +413,10 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_DIRECT_SOLVE: bool = False
     VLLM_TPU_QSA_PREFILL_ALIGN_DMA: bool = False
     QWEN4_EXP_PACK_COMPRESSED_K_128: bool = False
+    VLLM_TPU_GDN_G1_BODY: bool = False
+    VLLM_TPU_GDN_PACK_KB3_DMA: bool = False
+    VLLM_TPU_GDN_SCATTER_FREE_META: bool = False
+    VLLM_TPU_QSA_SCATTER_FREE_META: bool = False
 
 
 def env_with_choices(
@@ -2450,6 +2454,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Align DMA tile loads in QSA prefill kernel (default off).
     "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": env_bool(
         "VLLM_TPU_QSA_PREFILL_ALIGN_DMA", default=False
+    ),
+    # GDN v3: run the sublane-packed G1 body for factored LOG decode tiles.
+    "VLLM_TPU_GDN_G1_BODY": env_bool("VLLM_TPU_GDN_G1_BODY", default=False),
+    # GDN v3: coalesce contiguous conv/log/log_conv regions in block kb0=3
+    # into a single input/output DMA stream.
+    "VLLM_TPU_GDN_PACK_KB3_DMA": env_bool(
+        "VLLM_TPU_GDN_PACK_KB3_DMA", default=False
+    ),
+    # GDN v3 metadata: replace jnp.repeat scatter with VPU segment prefix sum.
+    "VLLM_TPU_GDN_SCATTER_FREE_META": env_bool(
+        "VLLM_TPU_GDN_SCATTER_FREE_META", default=False
+    ),
+    # QSA/StreamIndex metadata: replace scatter/nonzero with VPU prefix sum.
+    "VLLM_TPU_QSA_SCATTER_FREE_META": env_bool(
+        "VLLM_TPU_QSA_SCATTER_FREE_META", default=False
     ),
 }
 

@@ -455,6 +455,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_LEAN_GLUE": env_bool("VLLM_TPU_GDN_LEAN_GLUE"),
     "VLLM_TPU_GDN_LEAN_GLUE3": env_bool("VLLM_TPU_GDN_LEAN_GLUE3"),
     "VLLM_TPU_GDN_MIXED_TILE_POW2": env_bool("VLLM_TPU_GDN_MIXED_TILE_POW2"),
+    "VLLM_TPU_GDN_PACK_KB3_DMA": env_bool("VLLM_TPU_GDN_PACK_KB3_DMA", default=False),
+    "VLLM_TPU_GDN_SCATTER_FREE_META": env_bool(
+        "VLLM_TPU_GDN_SCATTER_FREE_META", default=False
+    ),
     "VLLM_TPU_GDN_PREFILL_BF16_QKV_2D": env_bool("VLLM_TPU_GDN_PREFILL_BF16_QKV_2D"),
     "VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT": env_bool("VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT"),
     "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool(
@@ -912,6 +916,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_QSA_RING_DMA_BATCH", 0
     ),
     "VLLM_TPU_QSA_RING_SELECT": env_bool("VLLM_TPU_QSA_RING_SELECT", default=False),
+    "VLLM_TPU_QSA_SCATTER_FREE_META": env_bool(
+        "VLLM_TPU_QSA_SCATTER_FREE_META", default=False
+    ),
     "VLLM_TPU_QSA_SHARED_RANK_OPERANDS": env_bool(
         "VLLM_TPU_QSA_SHARED_RANK_OPERANDS", default=False
     ),

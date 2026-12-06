@@ -34,6 +34,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     config,
     memory_ref,
@@ -251,9 +252,30 @@ def compute_per_seq_metadata(
     # introduces padding to p_id_to_s_idx[i] where i >= num_tiles. Since the
     # kernel only checks value up-to p_id_to_s_idx[num_tiles-1], padded value
     # will not impact kernel execution.
-    p_id_to_s_idx = jnp.repeat(
-        all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tokens
-    )
+    if envs.VLLM_TPU_GDN_SCATTER_FREE_META:
+        # Scatter-free VPU prefix lookup: avoids SparseCore scatter_offload.
+        starts_hi = s_idx_to_start_p_id[1:, None]
+        if max_seqs * max_tokens <= 65536:
+            p_id_to_s_idx = jnp.sum(
+                starts_hi <= all_tokens[None, :], axis=0, dtype=jnp.int32
+            )
+        else:
+            tile = max(1, min(max_tokens, 65536 // max(1, max_seqs)))
+            pad = (-max_tokens) % tile
+            padded_toks = (
+                jnp.pad(all_tokens, (0, pad), constant_values=max_tokens)
+                if pad
+                else all_tokens
+            )
+            p_id_to_s_idx = jax.lax.map(
+                lambda t: jnp.sum(starts_hi <= t[None, :], axis=0, dtype=jnp.int32),
+                padded_toks.reshape(-1, tile),
+            ).reshape(-1)[:max_tokens]
+        p_id_to_s_idx = jnp.minimum(p_id_to_s_idx, max_seqs - 1)
+    else:
+        p_id_to_s_idx = jnp.repeat(
+            all_seqs, s_idx_to_num_tiles, total_repeat_length=max_tokens
+        )
     # Map program id (p_id) to tile id of a sequence.
     p_id_to_t_id = all_tokens - s_idx_to_start_p_id[p_id_to_s_idx]
     # Map tile index to starting row of its activation.

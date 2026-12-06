@@ -1504,6 +1504,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 bool(envs.VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT),
                 bool(envs.VLLM_TPU_GDN_DIRECT_SOLVE),
                 bool(envs.VLLM_TPU_GDN_G1_BODY),
+                bool(envs.VLLM_TPU_GDN_PACK_KB3_DMA),
+                bool(envs.VLLM_TPU_GDN_SCATTER_FREE_META),
                 bool(
                     envs.VLLM_TPU_GDN_WINDOW_TILE or envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
                 ),

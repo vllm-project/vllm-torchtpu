@@ -1001,7 +1001,9 @@ def write_compressed_pairs(pool, pair, write, mask, values, *, lane_offset: int 
     return view.reshape(pool.shape)
 
 
-def write_compressed_pairs_unique(pool, pair, write, mask, values, *, lane_offset: int = 0):
+def write_compressed_pairs_unique(
+    pool, pair, write, mask, values, *, lane_offset: int = 0
+):
     """``write_compressed_pairs`` for steps whose writers hit distinct pairs.
 
     The writers (``write``) are compacted to the front in order and handled by
@@ -1200,7 +1202,14 @@ def write_compressed(
         )
 
         return write_runs(
-            view, pair, write, mask, values, len(context), ratio, lane_offset=lane_offset
+            view,
+            pair,
+            write,
+            mask,
+            values,
+            len(context),
+            ratio,
+            lane_offset=lane_offset,
         ).reshape(pool.shape)
     tile = 128
     if not per_pair and len(keys) >= tile and len(keys) % tile == 0:
@@ -1352,7 +1361,34 @@ def _request_window(t0, size, starts, context):
     num_requests = len(context)
     begins, ends = starts[:-1], starts[1:]
     overlap = (ends > begins) & (begins < t0 + size) & (ends > t0)
-    (ids,) = jnp.nonzero(overlap, size=size, fill_value=num_requests)
+    if envs.VLLM_TPU_QSA_SCATTER_FREE_META:
+        # Scatter-free / sort-free VPU prefix compaction: avoids XLA
+        # nonzero bitonic sort + SparseCore scatter_offload at any window size.
+        pos = jnp.cumsum(overlap.astype(jnp.int32)) - 1
+        req_idx = jnp.arange(num_requests, dtype=jnp.int32)[None, :]
+        ov = overlap[None, :]
+        ps = pos[None, :]
+
+        def _match(slots):
+            hit = ov & (ps == slots[:, None])
+            return jnp.where(
+                jnp.any(hit, axis=1),
+                jnp.sum(jnp.where(hit, req_idx, 0), axis=1),
+                num_requests,
+            )
+
+        all_slots = jnp.arange(size, dtype=jnp.int32)
+        if size * num_requests <= 65536:
+            ids = _match(all_slots)
+        else:
+            tile = max(1, min(size, 65536 // max(1, num_requests)))
+            pad = (-size) % tile
+            padded = (
+                jnp.pad(all_slots, (0, pad), constant_values=size) if pad else all_slots
+            )
+            ids = jax.lax.map(_match, padded.reshape(-1, tile)).reshape(-1)[:size]
+    else:
+        (ids,) = jnp.nonzero(overlap, size=size, fill_value=num_requests)
     real = ids < num_requests
     ids = jnp.minimum(ids, num_requests - 1)
     window_end = jnp.minimum(ends[ids], t0 + size)

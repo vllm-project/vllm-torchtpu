@@ -27,6 +27,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
 # --------------------------------------------------------------------------- #
 # Context-parallel helpers.
 # --------------------------------------------------------------------------- #
@@ -289,31 +291,59 @@ def compute_batched_seq_metadata(
         seg_num_steps = num_bq.reshape(-1) * seg_num_bkv
         seg_start_step_id = jnp.cumulative_sum(seg_num_steps, include_initial=True)
 
-        # Each step takes the value of the segment it falls in. Segments own
-        # contiguous, increasing step ranges, so scatter each segment's change at
-        # its first step and prefix-sum over the steps: O(segments + steps), not
-        # an O(segments * steps) ownership mask. A TPU scatter costs the same at
-        # any size, so one scatter carries (num_bkv, seq_tile, parity) packed
-        # linearly; parity flips at every non-empty segment, marking its first step.
-        seg_parity = jnp.cumulative_sum((seg_num_steps > 0).astype(jnp.int32)) & 1
-        tile_mult = 2 * max_seq_tiles
-        seg_packed = seg_num_bkv * tile_mult + seg_seq_tiles * 2 + seg_parity
-        change = seg_packed - jnp.pad(seg_packed[:-1], (1, 0))
-        packed = jnp.zeros((max_steps,), jnp.int32)
-        packed = packed.at[seg_start_step_id[:-1]].add(change, mode="drop")
         live_step = all_steps < seg_start_step_id[-1]
-        packed = jnp.where(live_step, jnp.cumsum(packed), 0)
+        if envs.VLLM_TPU_QSA_SCATTER_FREE_META:
+            # Scatter-free VPU segment lookup: small single-shot [segs, steps]
+            # or step-tiled lax.map so even c128 max_steps > 8192 schedules
+            # never fall back to SparseCore scatter_offload.
+            starts_hi = seg_start_step_id[1:, None]
+            if len(seg_num_steps) * max_steps <= 131072:
+                seg_idx = jnp.sum(
+                    starts_hi <= all_steps[None, :], axis=0, dtype=jnp.int32
+                )
+            else:
+                step_tile = 512 if len(seg_num_steps) > 128 else 1024
+                pad = (-max_steps) % step_tile
+                padded_steps = (
+                    jnp.pad(all_steps, (0, pad), constant_values=max_steps)
+                    if pad
+                    else all_steps
+                )
+                seg_idx = jax.lax.map(
+                    lambda s: jnp.sum(starts_hi <= s[None, :], axis=0, dtype=jnp.int32),
+                    padded_steps.reshape(-1, step_tile),
+                ).reshape(-1)[:max_steps]
+            seg_idx = jnp.minimum(seg_idx, len(seg_num_steps) - 1)
+            first_step = jnp.where(live_step, seg_start_step_id[seg_idx], 0)
+            batch_tile_idx = (
+                jnp.where(live_step, seg_seq_tiles[seg_idx], 0) * seq_batch_size
+            )
+            nbkv_per_step_id = jnp.where(live_step, seg_num_bkv[seg_idx], 0)
+        else:
+            # Each step takes the value of the segment it falls in. Segments own
+            # contiguous, increasing step ranges, so scatter each segment's change at
+            # its first step and prefix-sum over the steps: O(segments + steps), not
+            # an O(segments * steps) ownership mask. A TPU scatter costs the same at
+            # any size, so one scatter carries (num_bkv, seq_tile, parity) packed
+            # linearly; parity flips at every non-empty segment, marking its first step.
+            seg_parity = jnp.cumulative_sum((seg_num_steps > 0).astype(jnp.int32)) & 1
+            tile_mult = 2 * max_seq_tiles
+            seg_packed = seg_num_bkv * tile_mult + seg_seq_tiles * 2 + seg_parity
+            change = seg_packed - jnp.pad(seg_packed[:-1], (1, 0))
+            packed = jnp.zeros((max_steps,), jnp.int32)
+            packed = packed.at[seg_start_step_id[:-1]].add(change, mode="drop")
+            packed = jnp.where(live_step, jnp.cumsum(packed), 0)
 
-        parity = packed & 1
-        is_first = (all_steps == 0) | (parity != jnp.pad(parity[:-1], (1, 0)))
-        first_step = jax.lax.cummax(jnp.where(is_first, all_steps, 0))
-        first_step = jnp.where(live_step, first_step, 0)
-        batch_tile_idx = packed // 2 % max_seq_tiles * seq_batch_size
+            parity = packed & 1
+            is_first = (all_steps == 0) | (parity != jnp.pad(parity[:-1], (1, 0)))
+            first_step = jax.lax.cummax(jnp.where(is_first, all_steps, 0))
+            first_step = jnp.where(live_step, first_step, 0)
+            batch_tile_idx = packed // 2 % max_seq_tiles * seq_batch_size
+            nbkv_per_step_id = packed // tile_mult
         # Local step index within the segment's sequence tile.
         tile_step_id = all_steps - first_step
         # KV blocks per step for the step's segment; row = tile_step_id // width,
         # col = tile_step_id % width. jnp.maximum(1, ...) guards inactive steps.
-        nbkv_per_step_id = packed // tile_mult
 
         bq_idx = jnp.maximum(0, tile_step_id // jnp.maximum(1, nbkv_per_step_id))
         bkv_idx = jnp.maximum(0, tile_step_id % jnp.maximum(1, nbkv_per_step_id))
