@@ -294,6 +294,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_draft_tier",
         "patch_pin_waiting_prefix",
         "patch_kv_cache_manager_for_twins",
+        "patch_kv_cache_manager_for_engine_alloc",
+        "patch_engine_core_for_engine_alloc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_kv_coord",
         "patch_engine_core_cpu_pin",
