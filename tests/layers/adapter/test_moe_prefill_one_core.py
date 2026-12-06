@@ -459,3 +459,69 @@ def test_body_runs_under_jit_with_a_static_branch(kernel, gmm):
     out = jax.jit(body)(*_operands(2048))
     assert np.asarray(out, np.float32).min() == 1.0
     assert 2048 in mod._traced_tokens
+
+
+# ==============================================================================
+# The changed call site under Dynamo: fullgraph, dynamic token count
+# ==============================================================================
+
+
+class _GraphCaptured(Exception):
+    """Raised by the recording backend once Dynamo has handed it the graph, so
+    nothing is executed on CPU."""
+
+
+@needs_fp4
+def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
+    kernel, monkeypatch
+):
+    """``apply_monolithic`` with the flag on, compiled as vLLM compiles the
+    model (``fullgraph=True``, token count marked dynamic), on an armed layer
+    whose op is the real ``pallas.jax_op`` with its fake. Dynamo must trace the
+    call site in one graph that calls the one-core op, and nothing in it may
+    pin the token count. The first trace of a stage is the case that matters,
+    so the admission tally starts unlogged. Routing is stubbed with a
+    traceable stand-in; the backend stops before anything runs."""
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE", "1")
+    monkeypatch.setenv("USE_MOE_TP_DECODE_NVFP4_KERNEL", "1")  # J6p's value
+    monkeypatch.setattr(
+        fp8_mod.moe_routing,
+        "route",
+        lambda layer, x, logits: (
+            torch.softmax(logits.float(), dim=-1)[:, :TOPK].to(torch.bfloat16),
+            torch.topk(logits.float(), TOPK, dim=-1).indices.to(torch.int32),
+        ),
+    )
+    qm = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
+    layer = _layer(_experts_start=torch.zeros((), dtype=torch.int32))
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    assert mod._admission["logged"] is None
+
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        raise _GraphCaptured
+
+    def forward(x, logits):
+        return fp8_mod.VllmFp8MoEMethodTPU.apply_monolithic(qm, layer, x, logits)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(forward, backend=backend, fullgraph=True, dynamic=True)
+    x = torch.zeros((2048, H), dtype=torch.bfloat16)
+    logits = torch.zeros((2048, 16), dtype=torch.float32)
+    torch._dynamo.mark_dynamic(x, 0)
+    torch._dynamo.mark_dynamic(logits, 0)
+    with pytest.raises(Exception) as excinfo:
+        compiled(x, logits)
+    assert len(graphs) == 1, f"not one graph: {excinfo.value!r}"
+    calls = [
+        node
+        for node in graphs[0].graph.nodes
+        if node.op == "call_function"
+        and "fused_moe_prefill_one_core" in str(node.target)
+    ]
+    assert len(calls) == 1
+    out = calls[0].meta["example_value"]
+    assert isinstance(out.shape[0], torch.SymInt)
+    assert tuple(out.shape[1:]) == (H,) and out.dtype == torch.bfloat16
