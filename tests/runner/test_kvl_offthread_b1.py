@@ -176,65 +176,6 @@ def test_planner_plan_equals_the_inline_plan(engaged):
     assert c.draft_zero_end(13, _N) == 9600
 
 
-def _plant_take(c, uuid, page_base, skip=0):
-    """A reservation as ``_take_pages`` leaves it: one take cut per owner, and
-    the take kept for the planner."""
-    owners = list(c._src_owner)
-    counts = [300 + 10 * i for i in range(len(owners))]
-    take = np.arange(page_base, page_base + sum(counts), dtype=np.int64)
-    flat, pages, cursor = take.tolist(), {}, 0
-    for name, count in zip(owners, counts):
-        pages[name] = flat[cursor : cursor + count]
-        cursor += count
-    c.reservations[uuid] = pages
-    c._last_take = (pages, owners, counts, take)
-    c.skips[uuid] = (skip, [skip // 3200] * len(c.src_groups))
-    c.tokens[uuid] = _N
-    return SimpleNamespace(uuid=uuid, num_tokens=_N, group_block_ids=_tables())
-
-
-def test_the_take_goes_as_one_array_and_plans_as_the_lists_do(engaged, monkeypatch):
-    from vllm_torchtpu.runner import host_phases
-
-    c, w, off = engaged
-    spans = []
-    monkeypatch.setattr(host_phases, "_hook", lambda n, a, b: spans.append((n, b - a)))
-    sent = []
-    orig_dumps = kvl_offthread.pickle.dumps
-
-    def dumps(msg, *args, **kwargs):
-        if isinstance(msg, tuple) and msg and msg[0] == "plan":
-            sent.append(msg[3])
-        return orig_dumps(msg, *args, **kwargs)
-
-    monkeypatch.setattr(kvl_offthread.pickle, "dumps", dumps)
-    metas = []
-    for uuid, base, skip in ((21, 1, 0), (22, 100, 4096)):
-        metas.append(_plant_take(c, uuid, base, skip=skip))
-        kvl_inwait.reserved(metas[-1])
-        assert "_last_take" not in c.__dict__  # consumed by the hand-off
-    stale = _plant_take(c, 23, 200)
-    c._last_take = (dict(c.reservations[23]), *c._last_take[1:])  # not these pages
-    kvl_inwait.reserved(stale)
-    _wait(lambda: off.c["answered"] >= 3)
-    assert off.c["errors"] == 0
-    # The first take names its owners, the second leans on them, the stale
-    # stash falls back to the lists.
-    assert sent[0][0] == "take" and sent[0][1] == list(c._src_owner)
-    assert sent[1][0] == "take" and sent[1][1] is None
-    assert isinstance(sent[2], dict)
-    assert isinstance(sent[0][3], np.ndarray)
-    for i, m in enumerate([*metas, stale]):
-        tables = [list(t) for t in m.group_block_ids]
-        pending = (m.uuid, tables, _N)
-        w._pending_repacks[f"t{i}"] = pending
-        planned = kvl_inwait.take(f"t{i}", pending)
-        assert planned is not None
-        _check_equal(planned, _inline(c, m.uuid, tables))
-    names = [n for n, _ in spans]
-    assert names.count("kvl_send") == 3 and all(d >= 0 for _, d in spans)
-
-
 def test_a_restore_keeps_a_plan_made_before_it_and_drops_rolled_back_ones(engaged):
     from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
         Qwen4ExpRaidenWorker as QW,

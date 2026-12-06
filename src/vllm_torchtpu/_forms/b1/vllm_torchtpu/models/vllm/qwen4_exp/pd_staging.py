@@ -2500,10 +2500,6 @@ class StagedConsumer:
             take = np.asarray(
                 [p for owner_pages in pages.values() for p in owner_pages], dtype=np.int64
             )
-        else:
-            # q38 r3 LANDOFF: the planner process gets the take as one array
-            # (kvl_offthread.Planner.reserved); the lists stay with the worker.
-            self._last_take = (pages, owners, counts, take)
         self._free_hash_flip(take, 0)
         self.free.numpy()[take] = 0
         if reduced_free is not None:

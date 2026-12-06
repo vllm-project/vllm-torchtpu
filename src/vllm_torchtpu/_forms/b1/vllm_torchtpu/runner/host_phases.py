@@ -37,14 +37,6 @@ def set_hook(hook) -> None:
     _hook = hook
 
 
-def span(name: str, start_ns: int, end_ns: int) -> None:
-    """Hands a span timed by the caller, on any thread, to the hook only (no
-    per-step sample)."""
-    hook = _hook
-    if hook is not None:
-        hook(name, start_ns, end_ns)
-
-
 def begin_step() -> None:
     global _steps
     if not _EVERY:
