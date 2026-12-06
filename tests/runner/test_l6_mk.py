@@ -758,6 +758,40 @@ def test_mkthin_off_leaves_torch_tpu_unpatched(clean):
     )
 
 
+def test_mkthin_composes_over_split_direct_call(clean):
+    """VLLM_TPU_SPLIT_DIRECT_CALL patches _SplitCompiledExecutable.__call__ at
+    worker_init; MK-THIN-TT must unwrap _tpu_direct to verify torch_tpu's
+    original source and install cleanly on top of it."""
+    from torch_tpu._internal.compile import split_compiler as sc
+
+    from vllm_torchtpu.compilation import split_direct_call
+
+    off = mkthin_stream(7)
+    split_cls = sc._SplitCompiledExecutable
+    wrapper_cls = sc._WrapperModule
+    orig_split_call = split_cls.__dict__["__call__"]
+    had_wrapper_call = "__call__" in vars(wrapper_cls)
+    orig_wrapper_call = wrapper_cls.__dict__.get("__call__")
+    try:
+        split_direct_call.install(split_cls, wrapper_cls)
+        assert getattr(split_cls.__dict__["__call__"], "_tpu_direct", False)
+        _set(clean, VLLM_TPU_L6_MK_THIN_TT="1", VLLM_TPU_L6_MK_THIN_TT_CHECK="2")
+        assert l6_mk.install_mkthin() is True
+        on = mkthin_stream(7)
+        assert on == off
+        got = counts()
+        assert got.get("mkthin.thin", 0) > 0
+        assert got.get("mkthin.check_ok", 0) > 0
+        assert got.get("mkthin.mismatch", 0) == 0
+    finally:
+        l6_mk.uninstall_mkthin_for_tests()
+        split_cls.__call__ = orig_split_call
+        if had_wrapper_call:
+            wrapper_cls.__call__ = orig_wrapper_call
+        elif "__call__" in vars(wrapper_cls):
+            del wrapper_cls.__call__
+
+
 # ---------------------------------------------------------------------------------- reg
 def test_levers_registered_and_compile_ignored():
     from vllm_torchtpu import envs
