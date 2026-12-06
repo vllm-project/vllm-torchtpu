@@ -120,6 +120,7 @@ _VLLM_KVM = "/vllm/v1/core/kv_cache_manager.py"
 _VLLM_POOL = "/vllm/v1/core/block_pool.py"
 _RETENTION_FILE = "/vllm_torchtpu/core/mamba_checkpoint_retention.py"
 _RETENTION_FLAG = "_tpu_mamba_checkpoint_retention_patch"
+_KV_DECODE_FAST_PATH_FLAG = "_tpu_kv_decode_fast_path_patch"
 
 _FA_METHODS = (
     "remove_skipped_blocks",
@@ -845,8 +846,25 @@ def _unsupported(kvm) -> str:
 
 
 def install(kvm, check: int | None = None) -> EngineAllocFast | None:
-    """Install the fast path on one KVCacheManager; None (one ERROR) when it cannot be
-    modelled."""
+    """Install the fast path on one KVCacheManager; None when superseded or
+    unsupported."""
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    if type(kvm) is KVCacheManager and getattr(
+        KVCacheManager.allocate_slots, _KV_DECODE_FAST_PATH_FLAG, False
+    ):
+        if _ab._cfg.get(LEVER, (False, None))[1] is not None:
+            logger.warning(
+                "q38 L6 engalloc: NOT installed because "
+                "VLLM_TPU_KV_DECODE_FAST_PATH is already active; unset "
+                "VLLM_TPU_KV_DECODE_FAST_PATH to run engalloc A/B windows"
+            )
+        else:
+            logger.info(
+                "q38 L6 engalloc: skipped (superseded by "
+                "VLLM_TPU_KV_DECODE_FAST_PATH, which is already installed)"
+            )
+        return None
     reason = _unsupported(kvm)
     if reason:
         logger.error(
