@@ -36,6 +36,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     extract_draft_token_ids,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 
 K = 2
 
@@ -542,6 +543,13 @@ def _dynamo_graphs() -> int:
     return torch._dynamo.utils.counters["stats"]["unique_graphs"]
 
 
+def _num_compilations() -> int:
+    """XLA programs compiled so far: also counts the `as_strided` program
+    torch_tpu runs for a view that enters a compiled function, which Dynamo's
+    graph count misses."""
+    return torch.tpu._get_cache_stats().num_compilations
+
+
 def _warmup_runner(max_num_reqs: int = 4):
     """What `precompile_spec_tail`, `precompile_subst_fresh_ids` and the
     served calls read, on TPU, with the runner's real `_precompile_timed`
@@ -577,10 +585,10 @@ def _bucketed_draft_rows(num_reqs: int) -> list[int]:
 @pytest.mark.parametrize("bucketed", [False, True])
 def test_spec_tail_warmup_covers_a_served_step(monkeypatch, bucketed):
     """After `precompile_spec_tail`, a served one-chunk verify step (three
-    live requests, the sampler's padded rows) traces no new graph, and
-    returns what the eager tail does: an exact-count drafter's `[num_reqs, K]`
-    int32 drafts, or a bucketed drafter's int64 argmax drafts at its own row
-    bucket."""
+    live requests, the sampler's padded rows) traces no new graph, compiles
+    no new XLA program, and returns what the eager tail does: an exact-count
+    drafter's `[num_reqs, K]` int32 drafts, or a bucketed drafter's int64
+    argmax drafts at its own row bucket."""
     _features(monkeypatch, spec_tail_compiled=True)
     runner = _warmup_runner()
     if bucketed:
@@ -609,11 +617,19 @@ def test_spec_tail_warmup_covers_a_served_step(monkeypatch, bucketed):
         draft_lengths_cpu=draft_lengths.numpy(),
     )
     state = SimpleNamespace(num_reqs_list=[num_reqs], spec_decode_metadata_list=[md])
+    served_next_tokens = next_tokens.to(runner.device)
+    synchronize_tensors(
+        [served_next_tokens, md.draft_lengths]
+        + (served_drafts if bucketed else [served_drafts])
+    )
+    compiles = _num_compilations()
     with torch.no_grad():
         out = spec_step_glue.assemble_spec_tail(
-            runner, served_drafts, [next_tokens.to(runner.device)], state
+            runner, served_drafts, [served_next_tokens], state
         )
     assert out is not None
+    synchronize_tensors([out[0][0], out[2]])
+    assert _num_compilations() == compiles
     src, num_rejected = out[0][0].cpu(), out[2].cpu()
     assert _dynamo_graphs() == graphs
     ref_src, ref_rejected = spec_step_glue.spec_tail(

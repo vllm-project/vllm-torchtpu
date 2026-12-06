@@ -119,7 +119,10 @@ subst_prefix_extract_compiled = static_shape_args(
 
 
 def assemble_spec_tail(
-    runner: TPUModelRunner, drafts: torch.Tensor, next_tokens_per_chunk, state
+    runner: TPUModelRunner,
+    drafts: torch.Tensor | list[torch.Tensor],
+    next_tokens_per_chunk,
+    state,
 ) -> tuple[list[torch.Tensor], dict[int, int], torch.Tensor, dict[int, int]] | None:
     """`TPUModelRunner._assemble_async_spec_substitution`'s result from the
     compiled tail (`SharedFeatures.spec_tail_compiled`), or None when the
@@ -147,9 +150,14 @@ def assemble_spec_tail(
     on_tpu = nt_chunk.device.type == "tpu"
     bound = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
     spec_tail_fn = spec_tail_compiled if on_tpu else spec_tail
+    # One chunk: pass the drafter's tensor itself, the base tensor that
+    # `precompile_spec_tail` warms. An exact-count drafter returns exactly
+    # `[num_reqs, K]`, so `_drafts_per_chunk`'s `drafts[0:num_reqs]` would be a
+    # same-shape view, and torch_tpu runs an extra `as_strided` program for a
+    # view that enters a compiled function.
     src, num_rejected = spec_tail_fn(
         nt_chunk,
-        runner._drafts_per_chunk(drafts, state.num_reqs_list)[0],
+        drafts[0] if isinstance(drafts, list) else drafts,
         md0.draft_lengths,
         nt_chunk.shape[0] if bucketed else num_reqs,
         None if bucketed else num_reqs,
