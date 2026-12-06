@@ -108,6 +108,31 @@ def test_the_fold_takes_the_identity_transfers_place(fold_env):
     assert tc._raiden_glm_dcp_identity()
 
 
+def test_fold_decode_keeps_the_indexer_pool_along_the_lane(fold_env):
+    from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        get_kv_cache_shape,
+        indexer_kv_layout,
+    )
+
+    fold_env.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
+    decode = _dcp_worker(is_producer=False, tp_rank=13, dcp=4, dst_dcp=4)
+    # The served page (--block-size 256); SEQ_ALONG_LANE needs a multiple of 128.
+    page = 256
+    decode.vllm_config.cache_config.block_size = page
+    assert indexer_kv_layout(page) == KVLayout.SEQ_ALONG_LANE
+    assert tc._glm_indexer_seq_along_lane(decode.vllm_config)
+    # The pool the fold re-deals: [P, 33, 4, page] u8, tokens on the lane.
+    shape = get_kv_cache_shape(8, page, 128, KVLayout.SEQ_ALONG_LANE)
+    assert shape[-1] == page
+    assert gf.page_kind(shape, page, seq_along_lane=True) == gf.TOKEN_MINOR
+    # Without the identity switch the indexer pool falls back to
+    # HEAD_ALONG_SUBLANE, which is why the connector refuses such a fold.
+    fold_env.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", "0")
+    assert indexer_kv_layout(page) == KVLayout.HEAD_ALONG_SUBLANE
+
+
 def test_fold_decode_refuses_inline_loads(fold_env):
     decode = _dcp_worker(is_producer=False, tp_rank=1, dcp=4, dst_dcp=4)
     with (
