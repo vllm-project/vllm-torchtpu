@@ -76,6 +76,8 @@ LEVERS: dict[str, str] = {
     "carry": "VLLM_TPU_L6_DECODE_CARRY",
     # runner/l6_carry_lean.py: CARRY's host check / record from STEADY's verdict.
     "clean": "VLLM_TPU_L6_CARRY_LEAN",
+    # runner/l6_prep_short.py: the carried steady step's short _prepare_inputs.
+    "pshort": "VLLM_TPU_L6_PREP_SHORT",
     # runner/l6_fskip.py: no input-staging fence on a carried chunk without uploads.
     "fskip": "VLLM_TPU_L6_FENCE_SKIP",
     # runner/adapt_carry.py: merged post-forward/carry + adapter step inputs.
