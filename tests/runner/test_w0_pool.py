@@ -320,3 +320,72 @@ def test_compare_planes_counts_bytes_one_code_apart():
         )
     )
     assert out[0, 0:4].tolist() == [1.0, 3.0, 0.0, 3.0]
+
+
+def _bf16_words(x):
+    """int32 words of bf16 values [rows, 2 * words] (pairs low, high)."""
+    b = (np.asarray(x, np.float32).view(np.uint32) >> 16).astype(np.uint32)
+    b = b.reshape(b.shape[0], -1, 2)
+    return (b[..., 0] | (b[..., 1] << 16)).view(np.int32)
+
+
+def test_compare_rows_bounds_a_wrong_owner_and_a_shifted_ring_not_rounding():
+    """Ruling 141 L672's unit controls: a key block of another owner and a ring
+    one row off read a row-norm ratio near 1.4 and fail the 1/8 bound;
+    one-step bf16 rounding reads under 0.01 and passes; the stats equal the
+    host reference."""
+    from vllm_torchtpu.runner import w0_check
+
+    rng = np.random.default_rng(3)
+    keys = (rng.standard_normal((2, 8, 256)) * 0.3).astype(np.float32)
+    ring = (rng.standard_normal((3, 512)) * 0.5).astype(np.float32)
+    stock = np.zeros((4, 16, 256), np.int32)
+    stock[0, :8, :128] = _bf16_words(keys[0])
+    stock[1, :2] = _bf16_words(ring[:2])
+    stock[1, 2, :16] = np.arange(16)
+    key_spec = (("bf16", 128),) * 8
+    ring_spec = (("bf16", 256), ("bf16", 256), ("int", 256))
+
+    def check(w0, page, row_spec, kinds):
+        n = len(row_spec)
+        buf = w0[page : page + 1, :n].copy()
+        out = kp.compare_rows_local(
+            jnp.asarray(stock),
+            jnp.asarray(buf),
+            jnp.asarray(np.array([page], np.int32)),
+            jnp.asarray(np.array([0], np.int32)),
+            span_rows=n,
+            row_spec=row_spec,
+            interpret=True,
+        )
+        st = np.asarray(out)
+        for r, (k, w) in enumerate(row_spec):
+            want = kp.row_stats_np(stock[page, r], buf[0, r], k, w)
+            assert st[0, 4 * r : 4 * r + 4] == pytest.approx(want, rel=1e-5)
+        return w0_check.row_norm_errors(st, np.array([0]), 1, kinds)
+
+    # Rounding: every element one bf16 step off.
+    w0 = stock.copy()
+    w0[0, :8, :128] += 1
+    planes, fails = check(w0, 0, key_spec, ("bf16",) * 8)
+    assert not fails and 0 < planes["0.bf16"]["max"] < 0.01
+    # A key block of another owner (other keys).
+    w0 = stock.copy()
+    w0[0, :8, :128] = _bf16_words(keys[1])
+    planes, fails = check(w0, 0, key_spec, ("bf16",) * 8)
+    assert planes["0.bf16"]["max"] > 1.0 and any("row norm ratio" in f for f in fails)
+    # A ring one row off: rows 0-1 hold rows 1-2 of the keys.
+    w0 = stock.copy()
+    w0[1, :2] = _bf16_words(ring[1:3])
+    planes, fails = check(w0, 1, ring_spec, ("bf16", "bf16", "int"))
+    assert planes["0.bf16"]["max"] > 1.0 and any("0.bf16: row norm" in f for f in fails)
+    assert planes["0.int"] == {"rows": 1, "bit_equal": 1}
+    # A tag off and a NaN key.
+    w0 = stock.copy()
+    w0[1, 2, 3] += 1
+    _, fails = check(w0, 1, ring_spec, ("bf16", "bf16", "int"))
+    assert fails == ["0.int: 1 unequal words, exact"]
+    w0 = stock.copy()
+    w0[0, 0, 0] = (w0[0, 0, 0] & ~0xFFFF) | 0x7FC0
+    _, fails = check(w0, 0, key_spec, ("bf16",) * 8)
+    assert fails == ["0.bf16: 1 non-finite elements"]

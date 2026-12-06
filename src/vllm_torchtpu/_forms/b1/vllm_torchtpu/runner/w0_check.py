@@ -127,11 +127,11 @@ def parse_options(raw: str) -> tuple[str, Schedule]:
 # Gate 3 -------------------------------------------------------------------------------
 
 
-# Bounds of the compressed-key class's regions (runner/w0_step.py
-# ``KEY_REGIONS``): the ring tags exact; the keys and raw ring keys (bf16)
-# with no bound of their own yet, reported, and failing only on a NaN or inf.
-EXACT = "exact"
-KEY_BOUNDS = {"keys": None, "ring": None, "tags": EXACT}
+# The compressed keys' and raw ring keys' bound on a shadow step (Flash Ruling
+# 141 L672): each compared row's |W0 - stock|_2 at most this share of
+# |stock|_2. A wrong row, page or owner, or a stale ring, reads about 1.4;
+# rounding reads under 0.01. Any non-finite element fails; the tags are exact.
+KEY_ROW_NORM_MAX = 1 / 8
 
 
 def region_bounds(regions: Sequence[tuple[str, int, int]]) -> tuple[float, ...]:
@@ -252,15 +252,18 @@ def shadow_verdict(
     streams: tuple[np.ndarray, np.ndarray],
     top1: tuple[np.ndarray, np.ndarray],
     sink: tuple[np.ndarray, np.ndarray],
-    written: Sequence[tuple[str, np.ndarray, int, Sequence[Any]]],
+    written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
     live_rows: int,
     ctx: Sequence[int],
     planes: Sequence[tuple[str, np.ndarray, int, Sequence[str], int]] = (),
+    row_norms: Sequence[tuple[str, np.ndarray, np.ndarray, int, Sequence[str]]] = (),
 ) -> ShadowVerdict:
     """The verdict of one shadow step: (W0, stock) pairs of each output, per
-    row class ``(name, compare stats, used spans, region bounds)`` (a bound a
-    largest max-diff / max-ref ratio; ``EXACT`` no unequal word; None only
-    finite) and per
+    row class ``(name, compare stats, used spans, region bounds)``, per
+    row-norm class ``(name, compare_rows stats, layer of each span, used
+    spans, row kinds)`` (``row_norm_errors``: a bf16 row fails past
+    ``KEY_ROW_NORM_MAX`` or with a non-finite element, an exact row with an
+    unequal word) and per
     byte-plane class ``(name, compare_planes stats, used spans, plane
     names, bytes a span)``: a plane fails past ``KV_CODE_STEPS``, with a NaN
     byte, or with more than ``KV_ONE_STEP_SHARE_MAX`` of its bytes one code
@@ -288,16 +291,7 @@ def shadow_verdict(
         errs = region_errors(stats, used, len(bounds))
         m[f"written_{name}"] = errs
         for r, (e, bound) in enumerate(zip(errs, bounds)):
-            if bound == EXACT:
-                if e["unequal_words"]:
-                    reasons.append(
-                        f"written {name} region {r}: {e['unequal_words']} unequal "
-                        "words, exact"
-                    )
-            elif bound is None:
-                if not np.isfinite(e["max_rel"]):
-                    reasons.append(f"written {name} region {r}: NaN or inf")
-            elif not e["max_rel"] <= bound:
+            if not e["max_rel"] <= bound:
                 reasons.append(
                     f"written {name} region {r} max_rel {e['max_rel']:.4g} > {bound}"
                 )
@@ -315,7 +309,54 @@ def shadow_verdict(
                     f"written {name} {e['plane']}: {e['one_step_share']:.3f} of its "
                     f"bytes one code off > {KV_ONE_STEP_SHARE_MAX}"
                 )
+    for name, stats, layers, used, kinds in row_norms:
+        planes_m, fails = row_norm_errors(stats, layers, used, kinds)
+        m[f"written_{name}"] = planes_m
+        reasons += [f"written {name} {f}" for f in fails]
     return ShadowVerdict(not reasons, reasons, m)
+
+
+def row_norm_errors(
+    stats: np.ndarray, layers: np.ndarray, used: int, kinds: Sequence[str]
+) -> tuple[dict, list[str]]:
+    """Per plane (layer, row kind) over the first ``used`` spans of
+    ``compare_rows`` stats (``kinds[r]`` the kind of span row r): the rows
+    compared, the rows bit-equal, and for a "bf16" plane the median and the
+    largest |W0 - stock|_2 / |stock|_2 of a row (0 for two zero rows, inf
+    for a zero stock row against another) and the non-finite elements. A
+    "bf16" row fails past ``KEY_ROW_NORM_MAX`` or with a non-finite element,
+    an "int" row with an unequal word. Returns (the planes, the failures)."""
+    s = np.asarray(stats[:used], np.float64)
+    lay = np.asarray(layers[:used])
+    out, fails = {}, []
+    for kind in dict.fromkeys(kinds):
+        rows = [r for r, k in enumerate(kinds) if k == kind]
+        for layer in sorted(set(lay.tolist())):
+            at = s[lay == layer][:, [4 * r for r in rows]]
+            ref = s[lay == layer][:, [4 * r + 1 for r in rows]]
+            neq = s[lay == layer][:, [4 * r + 2 for r in rows]]
+            bad = s[lay == layer][:, [4 * r + 3 for r in rows]]
+            key = f"{layer}.{kind}"
+            plane = {"rows": int(neq.size), "bit_equal": int((neq == 0).sum())}
+            if kind == "int":
+                if neq.sum():
+                    fails.append(f"{key}: {int(neq.sum())} unequal words, exact")
+            else:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    ratio = np.where(
+                        ref > 0, np.sqrt(at / ref), np.where(at > 0, np.inf, 0.0)
+                    )
+                plane["median"] = float(np.median(ratio)) if ratio.size else 0.0
+                plane["max"] = float(ratio.max()) if ratio.size else 0.0
+                plane["nonfinite"] = int(bad.sum())
+                if plane["nonfinite"]:
+                    fails.append(f"{key}: {plane['nonfinite']} non-finite elements")
+                if plane["max"] > KEY_ROW_NORM_MAX:
+                    fails.append(
+                        f"{key}: row norm ratio {plane['max']:.4g} > {KEY_ROW_NORM_MAX}"
+                    )
+            out[key] = plane
+    return out, fails
 
 
 # The program's per-step words (Ruling 131 L615, L616) ---------------------------------

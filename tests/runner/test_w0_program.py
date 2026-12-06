@@ -246,13 +246,20 @@ def test_write_set_gdn_class_passes_the_geometry_qsa_classes_refused():
         "gdn",
         429,
         (("state", 0, 384), ("conv", 384, 400), ("log", 400, 414), ("logc", 414, 429)),
+        operand="gdn_pool",
     )
     assert kv.span_rows is None and keys.span_rows is None
     with pytest.raises(RuntimeError, match=r"\['qsa_kv', 'qsa_keys'\].*spans"):
         w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow")
     # With only its GDN class, the spec passes served's page geometry.
     q = _program()
-    q.spec = type(q.spec)(**{**q.spec.__dict__, "span_classes": (gdn,)})
+    q.spec = type(q.spec)(
+        **{
+            **q.spec.__dict__,
+            "span_classes": (gdn,),
+            "in_place": (("gdn_pool", "pool"),),
+        }
+    )
     assert w0_step.check_spec(q.spec, _binding(), 384, 16, "shadow") is gdn
     with pytest.raises(RuntimeError, match="page geometry"):
         w0_step.check_spec(q.spec, _binding(), 368, 16, "shadow")
@@ -559,7 +566,9 @@ def test_write_set_kv_class_as_paired_planes():
     }
     serve.write_set = lambda: base
     p = _program(serve)
-    assert p.spec.span_classes[1] == wi.kv_span_class()
+    assert p.spec.span_classes[1] == dataclasses.replace(
+        wi.kv_span_class(), operand="qsa_pool"
+    )
     # A single qsa_kvrow table (one pair's) is no source: the arm refuses the
     # class; the keys class has no row rule at all.
     assert p.kv_source is None
@@ -597,7 +606,44 @@ def test_key_source_where_the_per_owner_key_and_ring_tables_are_laid():
     assert [t.ctab for t in src.sets] == ["qsai_ctab", "qsai_wctab"]
     assert [t.rtab for t in src.sets] == ["qsai_rtab", "qsai_wrtab"]
     assert src.capacity({o.name: o.shape for o in p.spec.operands}) > 0
-    w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow", p.kv_source, src)
+    spec = dataclasses.replace(p.spec, in_place=())
+    w0_step.check_spec(spec, _binding(), 384, 16, "shadow", p.kv_source, src)
+
+
+def test_derived_write_set_from_the_sidecar(tmp_path, monkeypatch):
+    """Ruling 141 L670: the stored module's derived write set (the sidecar's
+    operands written in place, with the roles it names) is the spec's
+    in_place; a pool operand no save class names (a draft pool) is left
+    unsaved, and so is the set of a sidecar without one."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    assert _program(module=side).spec.in_place is None
+    with open(side) as fh:
+        d = json.load(fh)
+    pools = ("gdn_pool", "qsa_pool", "qsai_cpool", "dqsa_pool")
+    d["roles"] = {n: ["pool", ["t0", "gdn"]] for n in pools}
+    d["roles"]["qsai_tcflag"] = ["scratch", "flag"]
+    d[wp.DERIVED_WRITE_SET] = [
+        ["gdn_pool", 17920],
+        {"operand": "qsa_pool", "rows": 234},
+    ]
+    d[wp.DERIVED_WRITE_SET] += [["qsai_cpool", 6392], ["qsai_tcflag", 1]]
+    with open(side, "w") as fh:
+        json.dump(d, fh)
+    p = _program(module=side)
+    assert p.spec.in_place == (
+        ("gdn_pool", "pool"),
+        ("qsa_pool", "pool"),
+        ("qsai_cpool", "pool"),
+        ("qsai_tcflag", "scratch"),
+    )
+    assert w0_step.unsaved_in_place(p.spec) == []
+    d[wp.DERIVED_WRITE_SET].append(["dqsa_pool", 128])
+    with open(side, "w") as fh:
+        json.dump(d, fh)
+    assert w0_step.unsaved_in_place(_program(module=side).spec) == [
+        "dqsa_pool (a pool operand of no save class)"
+    ]
 
 
 def _store(tmp_path, p, *, flags, change=None, key=None):

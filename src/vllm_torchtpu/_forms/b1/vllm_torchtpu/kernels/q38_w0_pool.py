@@ -21,10 +21,13 @@ whole pages, row 0); ``W0WriteSet`` in runner/w0_check.py builds them.
 - ``copy_spans``: one span's words copied over another's (the stale-page
   plant, between two spans of the saved write set);
 - ``compare_spans``: per span and region (static row ranges), the pool's
-  words against the buffer's read as f32 (or each word's two bf16 halves,
-  the compressed keys and raw rings, or exactly, the ring tags): max |a - b|,
-  max |b|, and the count of unequal words (halves); a NaN or inf in either
-  side counts as unequal and makes the difference inf;
+  words against the buffer's read as f32: max |a - b|, max |b|, and the count
+  of unequal words; a NaN or inf in either side counts as unequal and makes
+  the difference inf;
+- ``compare_rows``: per span and row, over the row's first words as bf16
+  halves (the compressed keys, the raw ring keys) or exactly (the ring
+  tags): the sum of squared differences, the sum of the buffer's squares,
+  the unequal halves (words) and the non-finite halves;
 - ``compare_planes``: per span and byte plane (byte ``s`` of every word, a
   paired QSA KV row's K and V of one layer each: ``[K_a, V_a, K_b, V_b]``),
   the pool's bytes against the buffer's read as e4m3fn codes: the largest
@@ -270,28 +273,6 @@ def _region_stats(aw, bw, keep):
     return jnp.max(diff), jnp.max(ref), neq
 
 
-def _bf16_stats(aw, bw, keep):
-    """(max |a - b|, max |b|, unequal halves) of two int32 tiles read as bf16
-    pairs (each word's low and high half), over the words where ``keep``
-    holds; a bf16 half is the high half of an f32 word."""
-    out = []
-    for shift in (16, 0):
-        ha = lax.shift_left(aw, jnp.int32(shift)) & jnp.int32(-65536)
-        hb = lax.shift_left(bw, jnp.int32(shift)) & jnp.int32(-65536)
-        out.append(_region_stats(ha, hb, keep))
-    (d0, r0, n0), (d1, r1, n1) = out
-    return jnp.maximum(d0, d1), jnp.maximum(r0, r1), n0 + n1
-
-
-def _int_stats(aw, bw, keep):
-    """(0, 0, unequal words) of two int32 tiles compared exactly."""
-    neq = jnp.sum(jnp.where(keep & (aw != bw), 1.0, 0.0))
-    return jnp.float32(0.0), jnp.float32(0.0), neq
-
-
-_STATS = {"f32": _region_stats, "bf16": _bf16_stats, "int": _int_stats}
-
-
 def _compare_kernel(
     pages_ref,
     rows_ref,
@@ -305,7 +286,6 @@ def _compare_kernel(
     n,
     span_rows,
     regions,
-    kinds,
     f8_pool,
 ):
     words = _view(pool_ref, f8_pool)
@@ -327,8 +307,8 @@ def _compare_kernel(
             row = jnp.zeros((1, STAT_LANES), _F32)
             aw, bw = a[...], b[...]
             at = lax.broadcasted_iota(_I32, aw.shape, 0)
-            for r, ((lo, hi), kind) in enumerate(zip(regions, kinds)):
-                stats = _STATS[kind](aw, bw, (at >= lo) & (at < hi))
+            for r, (lo, hi) in enumerate(regions):
+                stats = _region_stats(aw, bw, (at >= lo) & (at < hi))
                 for k, v in enumerate(stats):
                     row = jnp.where(lane == STATS_PER_REGION * r + k, v, row)
             out_ref[pl.ds(i, 1), :] = row
@@ -346,23 +326,17 @@ def compare_spans_local(
     *,
     span_rows: int,
     regions: tuple[tuple[int, int], ...],
-    kinds: tuple[str, ...] | None = None,
     f8_pool=False,
     interpret=False,
 ):
     """Per used span ``i`` and region ``r`` (rows ``[lo, hi)`` of the span),
     lanes ``4r .. 4r + 2`` of ``out[i]``: max |pool - buf| and max |buf| over
-    the region read as its kind (``kinds[r]``: "f32" the words, the default;
-    "bf16" each word's two halves; "int" exact, the differences 0), and the
-    count of unequal words (halves for "bf16"). Unused entries are rows of
-    zeros. Returns f32 [pad8(N), 128]."""
+    the region read as f32, and the count of unequal words. Unused entries
+    are rows of zeros. Returns f32 [pad8(N), 128]."""
     n = int(pages.shape[0])
     width = int(buf.shape[-1])
-    kinds = tuple(kinds) if kinds is not None else ("f32",) * len(regions)
     if STATS_PER_REGION * len(regions) > STAT_LANES:
         raise ValueError(f"{len(regions)} regions do not fit a stats row")
-    if len(kinds) != len(regions) or not set(kinds) <= set(_STATS):
-        raise ValueError(f"region kinds {kinds} for {len(regions)} regions")
     for lo, hi in regions:
         if not 0 <= lo < hi <= span_rows:
             raise ValueError(f"region [{lo}, {hi}) outside a {span_rows}-row span")
@@ -371,7 +345,6 @@ def compare_spans_local(
         n=n,
         span_rows=span_rows,
         regions=tuple(regions),
-        kinds=kinds,
         f8_pool=f8_pool,
     )
     return pl.pallas_call(
@@ -387,6 +360,153 @@ def compare_spans_local(
         interpret=interpret,
         name="q38_w0_compare_spans",
     )(pages, rows, words, buf)
+
+
+# Rows -------------------------------------------------------------------------
+
+# Stats of compare_rows: lanes ROW_STATS * r + (0 sum of squared differences,
+# 1 sum of the buffer's squares, 2 unequal halves or words, 3 non-finite
+# halves) for span row r.
+ROW_STATS = 4
+
+
+def _halves(w):
+    """The two bf16 halves of int32 words as f32 (each half the high half of
+    an f32 word)."""
+    mask = jnp.int32(-65536)
+    lo = lax.bitcast_convert_type(lax.shift_left(w, jnp.int32(16)) & mask, _F32)
+    hi = lax.bitcast_convert_type(w & mask, _F32)
+    return lo, hi
+
+
+def _row_stats(aw, bw, kind: str, words: int):
+    """(sum (a - b)^2, sum b^2, unequal, non-finite) of one row's first
+    ``words`` words of two int32 rows [1, W]."""
+    keep = lax.broadcasted_iota(_I32, aw.shape, 1) < words
+    if kind == "int":
+        neq = jnp.sum(jnp.where(keep & (aw != bw), 1.0, 0.0))
+        return jnp.float32(0.0), jnp.float32(0.0), neq, jnp.float32(0.0)
+    d2 = r2 = neq = bad = jnp.float32(0.0)
+    for a, b, shift in zip(_halves(aw), _halves(bw), (16, 0)):
+        fin = jnp.isfinite(a) & jnp.isfinite(b)
+        diff = jnp.where(keep & fin, a - b, 0.0)
+        ref = jnp.where(keep & fin, b, 0.0)
+        d2 = d2 + jnp.sum(diff * diff)
+        r2 = r2 + jnp.sum(ref * ref)
+        ha = lax.shift_left(aw, jnp.int32(shift)) & jnp.int32(-65536)
+        hb = lax.shift_left(bw, jnp.int32(shift)) & jnp.int32(-65536)
+        neq = neq + jnp.sum(jnp.where(keep & (ha != hb), 1.0, 0.0))
+        bad = bad + jnp.sum(jnp.where(keep & jnp.logical_not(fin), 1.0, 0.0))
+    return d2, r2, neq, bad
+
+
+def _rows_kernel(
+    pages_ref,
+    rows_ref,
+    pool_ref,
+    buf_ref,
+    out_ref,
+    a,
+    b,
+    sem,
+    *,
+    n,
+    span_rows,
+    row_spec,
+    f8_pool,
+):
+    words = _view(pool_ref, f8_pool)
+    lane = lax.broadcasted_iota(_I32, (1, STAT_LANES), 1)
+    out_ref[...] = jnp.zeros(out_ref.shape, _F32)
+
+    def body(i, carry):
+        page = pages_ref[i]
+
+        @pl.when(page >= 0)
+        def _():
+            for src, dst in (
+                (words.at[page, pl.ds(rows_ref[i], span_rows)], a),
+                (buf_ref.at[i], b),
+            ):
+                cp = pltpu.make_async_copy(src, dst, sem)
+                cp.start()
+                cp.wait()
+            row = jnp.zeros((1, STAT_LANES), _F32)
+            for r, (kind, width) in enumerate(row_spec):
+                stats = _row_stats(a[pl.ds(r, 1), :], b[pl.ds(r, 1), :], kind, width)
+                for k, v in enumerate(stats):
+                    row = jnp.where(lane == ROW_STATS * r + k, v, row)
+            out_ref[pl.ds(i, 1), :] = row
+
+        return carry
+
+    lax.fori_loop(0, n, body, 0)
+
+
+def compare_rows_local(
+    words,
+    buf,
+    pages,
+    rows,
+    *,
+    span_rows: int,
+    row_spec: tuple[tuple[str, int], ...],
+    f8_pool=False,
+    interpret=False,
+):
+    """Per used span ``i`` and row ``r`` (``row_spec[r]`` = (kind, words):
+    "bf16" the row's first ``words`` words as two bf16 halves each, "int"
+    exactly), lanes ``4r .. 4r + 3`` of ``out[i]``: the sum of squared
+    differences pool - buf, the sum of buf's squares (finite elements on both
+    sides), the unequal halves (words for "int") and the non-finite halves.
+    Unused entries are rows of zeros. Returns f32 [pad8(N), 128]."""
+    n = int(pages.shape[0])
+    width = int(buf.shape[-1])
+    if len(row_spec) != span_rows or ROW_STATS * span_rows > STAT_LANES:
+        raise ValueError(f"row spec {row_spec} for {span_rows}-row spans")
+    if any(k not in ("bf16", "int") or not 0 < w <= width for k, w in row_spec):
+        raise ValueError(f"row spec {row_spec} for {width}-word rows")
+    kernel = functools.partial(
+        _rows_kernel,
+        n=n,
+        span_rows=span_rows,
+        row_spec=tuple((str(k), int(w)) for k, w in row_spec),
+        f8_pool=f8_pool,
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((_pad8(n), STAT_LANES), _F32),
+        in_specs=[_smem(), _smem(), _any(), _any()],
+        out_specs=_vmem(),
+        scratch_shapes=[
+            pltpu.VMEM((span_rows, width), _I32),
+            pltpu.VMEM((span_rows, width), _I32),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=interpret,
+        name="q38_w0_compare_rows",
+    )(pages, rows, words, buf)
+
+
+def row_stats_np(a_words: np.ndarray, b_words: np.ndarray, kind: str, words: int):
+    """Host reference of one row's ``compare_rows`` stats."""
+    a = np.asarray(a_words, np.int32)[:words]
+    b = np.asarray(b_words, np.int32)[:words]
+    if kind == "int":
+        return 0.0, 0.0, int((a != b).sum()), 0
+    d2 = r2 = 0.0
+    neq = bad = 0
+    for shift in (16, 0):
+        ha = (a.astype(np.int64) << shift) & 0xFFFF0000
+        hb = (b.astype(np.int64) << shift) & 0xFFFF0000
+        fa = ha.astype(np.uint32).view(np.float32).astype(np.float64)
+        fb = hb.astype(np.uint32).view(np.float32).astype(np.float64)
+        fin = np.isfinite(fa) & np.isfinite(fb)
+        d2 += float(((fa - fb)[fin] ** 2).sum())
+        r2 += float((fb[fin] ** 2).sum())
+        neq += int((ha != hb).sum())
+        bad += int((~fin).sum())
+    return d2, r2, neq, bad
 
 
 # Byte planes ------------------------------------------------------------------

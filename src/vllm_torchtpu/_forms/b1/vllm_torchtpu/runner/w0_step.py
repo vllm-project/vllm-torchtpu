@@ -108,6 +108,30 @@ SAVE_ROWS = 512
 LOG_EVERY = 4096
 
 
+# Roles of operands the program may write in place without a save class: its
+# own scratch and the per-step tables and operands the engine lays anew each
+# step. Every other operand is live state or persists across steps.
+IN_PLACE_PRIVATE = ("scratch", "table:step", "step")
+
+
+def unsaved_in_place(spec) -> list[str]:
+    """The operands of the module's derived write set (``spec.in_place``) no
+    save class restores: a pool operand that is no saved class's operand, any
+    operand of a role outside ``IN_PLACE_PRIVATE``; all of them where the
+    program states no derived write set."""
+    if spec.in_place is None:
+        return ["(the program states no derived write set)"]
+    saved = {c.operand for c in spec.span_classes if c.operand}
+    bad = []
+    for name, role in spec.in_place:
+        if role == "pool":
+            if name not in saved:
+                bad.append(f"{name} (a pool operand of no save class)")
+        elif role not in IN_PLACE_PRIVATE:
+            bad.append(f"{name} ({role})")
+    return bad
+
+
 def check_spec(
     spec,
     binding,
@@ -150,6 +174,13 @@ def check_spec(
             "save and restore: each needs its written rows as spans of the step "
             "(page, first row, rows) from the tables it takes (qsa_kv: the stacked "
             "qsa_kvrow; qsa_keys: the per-owner key and ring tables of both sets)"
+        )
+    unsaved = unsaved_in_place(spec)
+    if unsaved:
+        raise RuntimeError(
+            f"{ENV}: the program writes in place {unsaved}, which no shadow save "
+            "class restores: a shadow step would advance them twice in live state "
+            "(Flash Ruling 141 L670)"
         )
     gdn = [c for c in spec.span_classes if c.name == "gdn"]
     if len(gdn) != 1:
@@ -886,27 +917,25 @@ class KvSave:
 
 
 # The compressed-key class's spans (runner/w0_tables.py ``KeySource``) and
-# their compared regions (name, first row, end row, kind): a key block, its
-# pair rows' words as bf16 halves; a raw ring, rows 0-1 the bf16 raw keys and
-# row 2 the tags (int32, exact).
+# how each of a span's rows is compared (kind, words from 0): a key block's 8
+# pair rows, words [0, CK_LANES) as bf16 halves (the rest unwritten); a raw
+# ring's rows 0-1, the bf16 raw keys over the whole row, and row 2 the tags,
+# exact over the whole row.
 KEY_PARTS = (
-    (
-        "keys",
-        w0_tables.KEY_BLOCK_ROWS,
-        (("keys", 0, w0_tables.KEY_BLOCK_ROWS, "bf16"),),
-    ),
-    ("rings", w0_tables.RING_ROWS, (("ring", 0, 2, "bf16"), ("tags", 2, 3, "int"))),
+    ("keys", w0_tables.KEY_BLOCK_ROWS, (("bf16", w0_tables.CK_LANES),) * 8),
+    ("rings", w0_tables.RING_ROWS, (("bf16", 256), ("bf16", 256), ("int", 256))),
 )
 
 
 @dataclasses.dataclass
 class SpanSave:
-    """One part of a class's save set: rows a span, its compared regions,
-    its save buffer and its gather, swap and compare programs."""
+    """One part of a class's save set: rows a span, how each row is compared
+    (``KEY_PARTS``), its save buffer and its gather, swap and compare
+    programs."""
 
     name: str
     span_rows: int
-    regions: tuple
+    row_spec: tuple
     buf: Any
     save: Any = None
     swap: Any = None
@@ -1515,8 +1544,6 @@ class W0:
         for part in self.keys.parts:
             n = int(part.buf.shape[0])
             rows = part.span_rows
-            regions = tuple((lo, hi) for _, lo, hi, _ in part.regions)
-            kinds = tuple(k for _, _, _, k in part.regions)
             gather = op(
                 f"key_gather_{rows}",
                 kp.gather_spans_local,
@@ -1537,16 +1564,15 @@ class W0:
                 span_rows=rows,
             )
             compare = op(
-                f"key_compare_{rows}",
-                kp.compare_spans_local,
+                f"key_rows_{rows}",
+                kp.compare_rows_local,
                 4,
                 1,
                 lambda pool, buf, pages, rows_, n=n: buf.new_empty(
                     (-(-n // 8) * 8, kp.STAT_LANES), dtype=torch.float32
                 ),
                 span_rows=rows,
-                regions=regions,
-                kinds=kinds,
+                row_spec=part.row_spec,
             )
 
             def key_save(pool, buf, pages, rows_, gather=gather):
@@ -1829,11 +1855,12 @@ class W0:
         key_spans = []
         if keys is not None:
             key_spans = list(zip(keys.parts, keys.source.spans(arrays)))
+            key_spans = [(part, (p, r), lay) for part, (p, r, lay) in key_spans]
         why = disjoint_spans(
             pages_h,
             kv_pages,
             kv_rows,
-            [(part.name, p, r, part.span_rows) for part, (p, r) in key_spans],
+            [(part.name, p, r, part.span_rows) for part, (p, r), _ in key_spans],
         )
         if why:
             logger.warning(
@@ -1848,11 +1875,11 @@ class W0:
             kv_rows_d = torch.from_numpy(kv_rows).to(dev)
             kv.save(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         key_dev = []
-        for part, (p, r) in key_spans:
+        for part, (p, r), lay in key_spans:
             dev = self._runner.device
             pd, rd = torch.from_numpy(p).to(dev), torch.from_numpy(r).to(dev)
             part.save(self.pool, part.buf, pd, rd)
-            key_dev.append((part, pd, rd, int((p >= 0).sum())))
+            key_dev.append((part, pd, rd, int((p >= 0).sum()), lay))
         if planted == "stale":
             self.stale_program(self.pool, pages)
         host_pack = self._upload(arrays)
@@ -1863,7 +1890,7 @@ class W0:
                 self.save_buf,
                 self.pool,
                 *([kv.buf] if kv else []),
-                *(part.buf for part, *_ in key_dev),
+                *(d[0].buf for d in key_dev),
             ]
         )
         times: dict[str, tuple[int, int]] = {}
@@ -1890,7 +1917,7 @@ class W0:
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
-        for part, pd, rd, _ in key_dev:
+        for part, pd, rd, *_ in key_dev:
             part.swap(self.pool, part.buf, pd, rd)
         synchronize_tensors([self.save_buf, self.pool])
         t = time.perf_counter_ns()
@@ -1917,14 +1944,15 @@ class W0:
                     int(kv.buf.shape[1] * kv.buf.shape[2]),
                 )
             )
-        key_written = []
-        for part, pd, rd, used_k in key_dev:
-            key_written.append(
+        key_rows = []
+        for part, pd, rd, used_k, lay in key_dev:
+            key_rows.append(
                 (
                     f"{keys.cls.name}.{part.name}",
                     part.compare(self.pool, part.buf, pd, rd),
+                    lay,
                     used_k,
-                    tuple(w0_check.KEY_BOUNDS[name] for name, *_ in part.regions),
+                    tuple(k for k, _ in part.row_spec),
                 )
             )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
@@ -1932,7 +1960,7 @@ class W0:
         synchronize_tensors(
             [mixed_w, streams_w, sink_w, mixed_s, streams_s, stats, t_w, t_s, sink_s]
             + [p[1] for p in planes]
-            + [k[1] for k in key_written]
+            + [k[1] for k in key_rows]
         )
         self._drain()
         live_rows = d.num_reqs * (self.k + 1)
@@ -1948,11 +1976,11 @@ class W0:
                     int(used.size),
                     w0_check.region_bounds(self.gdn_class.regions),
                 )
-            ]
-            + [(n, st.cpu().numpy(), u, b) for n, st, u, b in key_written],
+            ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
             planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],
+            row_norms=[(n, st.cpu().numpy(), ly, u, k) for n, st, ly, u, k in key_rows],
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s

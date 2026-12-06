@@ -325,6 +325,9 @@ class KvSource:
         return kv_spans(rows, np.full(self.pairs, n), self.page_rows)
 
 
+# Words of a key pair row the keys fill (Compare's qsa_math.CK_LANES); the
+# row's other words are neither read nor written.
+CK_LANES = 128
 # Compare's QSA request tables (templates/qsa_cfg.py): REQ words a request,
 # its context, new rows and first compressed-table word; the scal words'
 # member and request count.
@@ -379,10 +382,11 @@ class KeySource:
         return reqs * self.layers
 
     def spans(self, host: dict[str, np.ndarray]):
-        """((key pages, key first rows), (ring pages, ring first rows)) of
-        the step, each padded with page -1 to ``capacity``."""
+        """((key pages, key first rows, key layers), (ring pages, ring first
+        rows, ring layers)) of the step, each padded with page -1 (layer -1)
+        to ``capacity``; a span's layer is its QSA ordinal."""
         groups = -(-self.layers // CK_SLOTS)
-        kp, kr, rp = [], [], []
+        kp, kr, kl, rp, rl = [], [], [], [], []
         cap = 0
         for t in self.sets:
             scal = np.asarray(host[t.scal]).reshape(-1)
@@ -396,6 +400,7 @@ class KeySource:
                     int(req[REQ_WORDS * q + f]) for f in (R_CTX, R_NEW, R_CTAB)
                 )
                 rp.extend(int(rtab[o, q]) for o in range(self.layers))
+                rl.extend(range(self.layers))
                 e0 = ctx + (3 - ctx % 4)
                 g = e0 // self.ratio
                 if not (e0 < ctx + new and (g // CK_UNIT) % self.world == member):
@@ -406,14 +411,16 @@ class KeySource:
                     grp, slot = divmod(o, CK_SLOTS)
                     kp.append(int(ctab[grp, base + go // CK_UNIT]))
                     kr.append(CK_SLOT_ROWS * slot + row)
+                    kl.append(o)
 
-        def pad(pages, rows):
+        def pad(pages, rows, layers):
             p = np.full(cap, -1, np.int32)
             r = np.zeros(cap, np.int32)
-            p[: len(pages)], r[: len(rows)] = pages, rows
-            return p, r
+            lay = np.full(cap, -1, np.int32)
+            p[: len(pages)], r[: len(rows)], lay[: len(layers)] = pages, rows, layers
+            return p, r, lay
 
-        return pad(kp, kr), pad(rp, [0] * len(rp))
+        return pad(kp, kr, kl), pad(rp, [0] * len(rp), rl)
 
 
 def kv_spans(

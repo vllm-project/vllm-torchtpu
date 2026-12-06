@@ -426,6 +426,7 @@ class StepServeProgram:
             serve_ok=False,
             gdn_fill=gdn_fill,
             walk_order=conf.walk_order,
+            in_place=derived_in_place(self.side),
         )
 
     # The stored module ---------------------------------------------------------------
@@ -897,6 +898,25 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
     return out
 
 
+DERIVED_WRITE_SET = "derived_write_set"
+
+
+def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:
+    """The operands the stored module writes in place, with their roles
+    (``table:static`` / ``table:step`` for a table): the sidecar's derived
+    write set (``DERIVED_WRITE_SET``: entries (operand, rows), a pair or a
+    dict) and its roles; None without a sidecar or without that set."""
+    if side is None or DERIVED_WRITE_SET not in side:
+        return None
+    roles = side.get("roles") or {}
+    out = []
+    for e in side[DERIVED_WRITE_SET]:
+        name = str(e["operand"] if isinstance(e, dict) else e[0])
+        role, detail = (roles.get(name) or ["unknown", None])[:2]
+        out.append((name, f"table:{detail}" if role == "table" else str(role)))
+    return tuple(out)
+
+
 def kv_source_of(operands, writes, binding: wi.Binding):
     """The paired KV class's write set source where the program lays
     Compare's per-owner KV tables: a qsa_kv class, ``qsa_kvrow`` stacked one
@@ -1067,9 +1087,12 @@ def span_class(w: dict) -> wi.SpanClass:
     parity; any other as its named row regions (a class without row spans
     keeps ``span_rows`` None)."""
     rows = w.get("span_rows")
+    operand = str(w.get("operand") or "")
     if w["class"] == "qsa_kv" and rows == 1:
-        return wi.kv_span_class()
+        return dataclasses.replace(wi.kv_span_class(), operand=operand)
     regions = tuple(
         (str(n), int(lo), int(hi)) for n, lo, hi in (w.get("regions") or ())
     )
-    return wi.SpanClass(str(w["class"]), None if rows is None else int(rows), regions)
+    return wi.SpanClass(
+        str(w["class"]), None if rows is None else int(rows), regions, operand=operand
+    )

@@ -572,6 +572,38 @@ def test_check_spec_takes_the_kv_class_only_with_a_source():
     assert w0_step.check_spec(with_keys, b, 384, 16, "shadow", src, ksrc).name == "gdn"
 
 
+def test_check_spec_refuses_an_in_place_operand_no_save_class_restores():
+    """Ruling 141 L670: a module writing an operand in place that no shadow
+    save class restores is refused (an extra pool operand, an expert, the
+    static pack, an unstated derived write set); its scratch and per-step
+    tables pass."""
+    import dataclasses
+
+    spec, b = _double_spec()
+    gdn = dataclasses.replace(spec.span_classes[0], operand="gdn_pool")
+    ok = dataclasses.replace(
+        spec,
+        span_classes=(gdn,),
+        in_place=(
+            ("gdn_pool", "pool"),
+            ("qsai_tcflag", "scratch"),
+            ("qsa_req", "table:step"),
+        ),
+    )
+    assert w0_step.check_spec(ok, b, 384, 16, "shadow").name == "gdn"
+    for extra, match in (
+        (("dqsa_pool", "pool"), "dqsa_pool .a pool operand of no save class"),
+        (("w13:t0#0", "expert"), r"w13:t0#0 \(expert\)"),
+        (("serve:static", "table:static"), r"serve:static \(table:static\)"),
+    ):
+        bad = dataclasses.replace(ok, in_place=ok.in_place + (extra,))
+        with pytest.raises(RuntimeError, match=match):
+            w0_step.check_spec(bad, b, 384, 16, "shadow")
+    none = dataclasses.replace(ok, in_place=None)
+    with pytest.raises(RuntimeError, match="states no derived write set"):
+        w0_step.check_spec(none, b, 384, 16, "shadow")
+
+
 def test_qsa_constants_one_scale_pair_and_one_rotary_table():
     rope = (
         torch.arange(12 * 128, dtype=torch.float32).reshape(12, 128).to(torch.bfloat16)
@@ -629,7 +661,7 @@ def test_key_source_spans_from_both_table_sets():
         for p in ("", "w")
     )
     src = w0_tables.KeySource(sets, layers, 4)
-    (kp_, kr), (rp, rr) = src.spans(host)
+    (kp_, kr, kl), (rp, rr, rl) = src.spans(host)
     assert src.capacity({n: a.shape for n, a in host.items()}) == 2 * cap * layers
     assert kp_.shape == rp.shape == (2 * cap * layers,)
     used = kp_ >= 0
@@ -640,6 +672,8 @@ def test_key_source_spans_from_both_table_sets():
     assert kr[used].tolist() == 2 * (
         [64 * s for s in range(8)] + [64 * s for s in range(4)]
     )
+    assert kl[used].tolist() == 2 * list(range(12)) and (kl[~used] == -1).all()
+    assert rl[rp >= 0].tolist() == 3 * list(range(12))
     # Rings: own requests 0 and 1, then the other set's request 0, every layer:
     # layer o's page of request q at word cap o + q of the set's rtab.
     want = [200 + cap * o + q for q in range(2) for o in range(layers)]

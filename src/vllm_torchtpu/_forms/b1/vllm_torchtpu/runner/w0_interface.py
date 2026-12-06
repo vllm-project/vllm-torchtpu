@@ -212,12 +212,14 @@ class SpanClass:
     token row each). ``unit`` "rows": ``regions`` are named row ranges
     compared as f32 words; "planes": ``regions`` are named byte planes
     ``[lo, hi)`` of every word, compared as e4m3fn codes. A class without
-    row spans (``span_rows`` None) cannot be saved."""
+    row spans (``span_rows`` None) cannot be saved. ``operand``: the pool
+    operand the class's rows are of (Compare's write-set entry)."""
 
     name: str
     span_rows: int | None
     regions: tuple[tuple[str, int, int], ...]
     unit: str = "rows"
+    operand: str = ""
 
 
 def paired_planes(ordinal: int) -> tuple[int, int]:
@@ -294,6 +296,9 @@ class ProgramSpec:
     # The EP mesh order the walk ran at (Ruling 131 L612: serving needs the
     # walk at the engine's order); None when no walk is named.
     walk_order: tuple[int, ...] | None = None
+    # The operands the module writes in place, with their roles (Compare's
+    # derived write set; Flash Ruling 141 L670); None when it states none.
+    in_place: tuple[tuple[str, str], ...] | None = None
 
     def walked(self) -> bool:
         """The program was lowered from the snap the walk passed."""
@@ -602,6 +607,7 @@ class TestDoubleProgram:
             walk_snap=None,
             serve_ok=False,
             gdn_fill=GdnFill(req_cap=b.requests, rpt=2, period=2, layers=b.gdn_layers),
+            in_place=(),
         )
 
     @staticmethod
