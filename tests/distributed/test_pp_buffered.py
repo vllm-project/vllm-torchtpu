@@ -782,3 +782,88 @@ def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
         )
     with pytest.raises(ValueError, match="depth of at least 1"):
         pp_buffered.PPBuffered(torch.device("cpu"), MAX_ROWS, _template(False), depth=0)
+
+
+def test_send_timing_is_off_without_the_stage_timing_log(monkeypatch):
+    monkeypatch.delenv("TPU_STAGE_TIMING_LOG_INTERVAL", raising=False)
+    _, handoffs = _build(monkeypatch, stages=2)
+    assert all(h._timing is None for h in handoffs.values())
+
+
+def test_send_timing_counts_the_wait_for_the_receivers_post(monkeypatch):
+    """A first stage that runs ahead of a second stage that has posted
+    nothing: its send thread waits inside isend for the receive (credit) and
+    its forward thread waits for room in the queue (queue_full), each for
+    about as long as the second stage holds back."""
+    monkeypatch.setenv("TPU_STAGE_TIMING_LOG_INTERVAL", "1e9")  # count, never log
+    transport, handoffs = _build(monkeypatch, stages=2, depth=1)
+    first, second = handoffs[0, 0], handoffs[1, 0]
+    assert first._timing is not None and second._timing is not None
+    warmups = [threading.Thread(target=r.warmup, daemon=True) for r in (first, second)]
+    for t in warmups:
+        t.start()
+    for t in warmups:
+        t.join(TIMEOUT)
+    rows = [16, 8, 32]
+    hold = 0.3
+
+    def run_first():
+        for g, n in enumerate(rows):
+            _forward(first, transport, first.start_forward(n), n, g, 0)
+
+    def run_second():
+        threading.Event().wait(hold)  # the next stage takes up its step late
+        second.begin_step(rows)
+        for g, n in enumerate(rows):
+            _forward(second, transport, second.start_forward(n), n, g, 0)
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (run_first, run_second)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(TIMEOUT)
+        assert not t.is_alive()
+    first.close()
+    second.close()
+    timing = first._timing
+    assert timing.sends == len(rows)
+    assert timing.count["credit"] == len(rows)
+    assert timing.count["fence"] == len(rows) and timing.count["copy"] == len(rows)
+    # The first send waited for the second stage's post.
+    assert timing.max["credit"] >= 0.8 * hold
+    # depth 1: the second forward waited for the first transfer to leave.
+    assert timing.count["queue_full"] >= 1
+    assert timing.max["queue_full"] >= 0.5 * hold
+    # The last stage sends nothing: it only waits on its forwards' fences.
+    last = second._timing
+    assert last.sends == 0 and last.count["credit"] == 0
+    assert last.count["fence"] == len(rows)
+
+
+def test_send_timing_line_carries_each_wait_and_resets():
+    timing = pp_buffered._SendTiming(1e-9, rank=6)
+    timing.sends = 2
+    timing.note("fence", 0.001)
+    timing.note("credit", 0.004)
+    timing.note("credit", 0.002)
+    timing.note("copy", 0.0005)
+    timing.note("queue_full", 0.003)
+    lines = []
+    from unittest.mock import patch
+
+    with patch.object(
+        pp_buffered.logger, "info", lambda fmt, *a: lines.append(fmt % a)
+    ):
+        timing.maybe_log()
+    (line,) = lines
+    assert line.startswith("PP buffered send timing | rank=6 | wall=")
+    for part in (
+        "sends=2",
+        "fence_wait n=1 sum=1.000ms max=1.000ms",
+        "credit_wait n=2 sum=6.000ms max=4.000ms",
+        "copy_wait n=1 sum=0.500ms max=0.500ms",
+        "queue_full_wait n=1 sum=3.000ms max=3.000ms",
+    ):
+        assert part in line, (part, line)
+    assert timing.sends == 0 and timing.count["credit"] == 0
+    assert timing.total["credit"] == 0.0 and timing.max["credit"] == 0.0

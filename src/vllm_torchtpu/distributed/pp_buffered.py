@@ -85,6 +85,7 @@ forwards.
 
 import math
 import threading
+import time
 from collections import deque
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
@@ -92,6 +93,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -119,6 +121,56 @@ _LIBTPU_REQUIREMENT = (
 # receive flags, and a receive posted beyond them stalls its sender without
 # an error; the hand-off keeps one spare.
 _MAX_RECEIVES = 7
+
+
+class _SendTiming:
+    """Host time the hand-off spends waiting, summed per interval and logged
+    as one line, while TPU_STAGE_TIMING_LOG_INTERVAL > 0 (log-only).
+
+    On the send thread, each transfer waits for its forward's fence
+    (`fence`), then inside `isend`, which returns only once the next stage
+    has posted the matching receive (`credit`), then for the copies
+    (`copy`). On the thread that runs the forwards, end_forward waits while
+    `depth` transfers are already queued (`queue_full`). Updated under the
+    hand-off's condition lock."""
+
+    _KINDS = ("fence", "credit", "copy", "queue_full")
+
+    def __init__(self, interval_s: float, rank: int):
+        self.interval_s = interval_s
+        self.rank = rank
+        self.start = time.perf_counter()
+        self.sends = 0
+        self.count = dict.fromkeys(self._KINDS, 0)
+        self.total = dict.fromkeys(self._KINDS, 0.0)
+        self.max = dict.fromkeys(self._KINDS, 0.0)
+
+    def note(self, kind: str, seconds: float) -> None:
+        self.count[kind] += 1
+        self.total[kind] += seconds
+        self.max[kind] = max(self.max[kind], seconds)
+
+    def maybe_log(self) -> None:
+        now = time.perf_counter()
+        if now - self.start < self.interval_s:
+            return
+        parts = [
+            f"{kind}_wait n={self.count[kind]} sum={self.total[kind] * 1e3:.3f}ms "
+            f"max={self.max[kind] * 1e3:.3f}ms"
+            for kind in self._KINDS
+        ]
+        logger.info(
+            "PP buffered send timing | rank=%d | wall=%.3fs | sends=%d | %s",
+            self.rank,
+            now - self.start,
+            self.sends,
+            " | ".join(parts),
+        )
+        self.start = now
+        self.sends = 0
+        for kind in self._KINDS:
+            self.count[kind] = 0
+            self.total[kind] = self.max[kind] = 0.0
 
 
 def pp_rank_flags(parallel_config: Any) -> tuple[bool, bool]:
@@ -302,6 +354,10 @@ class PPBuffered:
         # 64 MiB for buckets of 16 to 8192 rows of 2048 bfloat16 values. The
         # KV-cache budget reserves them (hbm_reserve_bytes).
         self._zero_residuals: dict[int, torch.Tensor] = {}
+        interval_s = envs.TPU_STAGE_TIMING_LOG_INTERVAL
+        self._timing: _SendTiming | None = (
+            _SendTiming(interval_s, self.rank) if interval_s > 0 else None
+        )
         logger.info(
             "PP buffered: rank %d/%d column %d/%d (global rank %d, from %s, to %s), "
             "depth %d, hand-off carries %s",
@@ -605,10 +661,13 @@ class PPBuffered:
         with self._cv:
             # A fence alone holds no outputs and waits for no room.
             if outgoing and len(self._sends) >= self.depth and self._error is None:
+                t0 = time.perf_counter()
                 with TraceAnnotation("PP:SendQueueFull"):
                     self._cv.wait_for(
                         lambda: len(self._sends) < self.depth or self._error is not None
                     )
+                if self._timing is not None:
+                    self._timing.note("queue_full", time.perf_counter() - t0)
             self._raise_send_failure_locked()
             self._sends.append((transfer, outgoing, fence))
             self._cv.notify_all()
@@ -621,8 +680,11 @@ class PPBuffered:
         the transfer's forward completed, its receives count as landed."""
         import torch.distributed as dist
 
+        timing = self._timing
         with TraceAnnotation("PP:Send"):
+            t0 = time.perf_counter()
             fence.synchronize()
+            t1 = time.perf_counter()
             with self._cv:
                 self.landed_through = transfer
                 self._cv.notify_all()
@@ -630,9 +692,19 @@ class PPBuffered:
                 dist.isend(x, dst=self.next, tag=self._tag(transfer, i))
                 for i, x in enumerate(outgoing)
             ]
+            t2 = time.perf_counter()
             for work in works:
                 assert work is not None
                 work.wait()
+            if timing is not None:
+                t3 = time.perf_counter()
+                with self._cv:
+                    timing.note("fence", t1 - t0)
+                    if outgoing:
+                        timing.sends += 1
+                        timing.note("credit", t2 - t1)
+                        timing.note("copy", t3 - t2)
+                    timing.maybe_log()
 
     def _send_loop(self) -> None:
         while True:
