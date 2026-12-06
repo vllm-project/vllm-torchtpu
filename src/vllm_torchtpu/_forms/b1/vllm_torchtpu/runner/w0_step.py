@@ -2198,9 +2198,15 @@ class W0:
             small = int(runner.num_tokens_paddings[0])
             for r in range(reqs // 2 + 1, reqs + 1):
                 runner._warmup_spec_batch(r, small, short=True, **kw)
-        logger.info(
-            "q38 W0 warm-up steps %s", dict(sorted(self.counts["warmup"].items()))
-        )
+        counts = dict(sorted(self.counts["warmup"].items()))
+        logger.info("q38 W0 warm-up steps %s", counts)
+        # The runner's spec warm-up logs a failed batch and goes on, so a step
+        # model that raises would leave W0 armed with nothing compiled.
+        if not any(not k.startswith("stock:") for k in counts):
+            raise RuntimeError(
+                f"{ENV}: the warm-up ran no W0 program step ({counts}); see the "
+                "spec-decode warm-up errors above"
+            )
         self.log_hash()
 
     def log_hash(self) -> None:

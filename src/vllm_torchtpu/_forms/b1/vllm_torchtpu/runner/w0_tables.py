@@ -229,10 +229,15 @@ class OwnerTables:
 
     def read(self, md: dict) -> dict[str, np.ndarray]:
         """One step's tables on the host by kind, int32 [owners, requests,
-        entries], each owner's rows padded with zeros to the kind's widest."""
+        entries], each owner's rows padded with zeros to the kind's widest. A
+        raw ring's table is one state slot a request ([requests]), laid as its
+        entry 0."""
 
         def stack(names):
-            tabs = [md[n].block_tables for n in names]
+            tabs = [
+                md[n].block_tables.reshape(md[n].block_tables.shape[0], -1)
+                for n in names
+            ]
             width = max(int(t.shape[-1]) for t in tabs)
             tabs = [
                 torch.nn.functional.pad(t, (0, width - int(t.shape[-1]))) for t in tabs

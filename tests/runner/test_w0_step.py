@@ -602,6 +602,13 @@ def test_owner_tables_in_the_programs_block_order():
     assert got["pair_tables"][0, 0].tolist() == [0, 0, 0, 0]
     assert got["key_tables"].shape == (2, 4, 4) and got["ring_tables"].shape[0] == 12
     assert got["ring_tables"][11, 2].tolist()[:3] == [19, 19, 19]
+    # The engine's raw rings hold one state slot a request (resource gate B
+    # j-75e22df2: Compare's engine_state reads ring_tables[:, :live, 0]).
+    for o, n in enumerate(own.rings):
+        md[n] = SimpleNamespace(block_tables=torch.arange(4) + 10 * o)
+    rings = own.read(md)["ring_tables"]
+    assert rings.shape == (12, 4, 1) and rings.dtype == np.int32
+    assert rings[:, :3, 0].tolist()[11] == [110, 111, 112]
     bad = list(attns)
     bad[3] = attn(3, main="pair9")
     with pytest.raises(ValueError, match="pair 1: main owners"):
@@ -1169,3 +1176,49 @@ def test_mesh_layout_from_the_device_objects():
     assert w0_step.layout_line(w0_step.mesh_layout(bare, (0,))) == (
         "m0 rank 0 device 0 coords unavailable core unavailable"
     )
+
+
+def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
+    """The runner's spec warm-up logs a failed batch and goes on (resource
+    gate B j-75e22df2: every shadow step raised in the host builder and the
+    warm-up counted only stock steps); W0's warm-up then refuses to leave the
+    program armed with nothing compiled."""
+    import contextlib
+    import sys
+
+    tr = SimpleNamespace(
+        _warmup_sampling_kwargs=lambda head: [{}],
+        _suspend_kv_transfer_group=contextlib.nullcontext,
+        _spec_warmup_steps=lambda runner: contextlib.nullcontext(),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.runner.tpu_runner", tr)
+    import vllm_torchtpu.runner as runner_pkg
+
+    monkeypatch.setattr(runner_pkg, "tpu_runner", tr, raising=False)
+    w = _w0("shadow")
+    hashed = []
+    w.log_hash = lambda: hashed.append(1)
+    batches = []
+
+    def batch(r, small, short, **kw):
+        batches.append(r)
+        w._count("warmup", "stock:not_shadow" if r % 2 else "stock:mixed")
+
+    runner = SimpleNamespace(
+        _shard_head_owner=None,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        max_num_reqs=4,
+        num_tokens_paddings=[16, 256],
+        _warmup_spec_batch=batch,
+    )
+    with pytest.raises(RuntimeError, match="ran no W0 program step"):
+        w.warmup(runner)
+    assert batches == [3, 4] and hashed == []
+    w.counts["warmup"] = {}
+
+    def ok(r, small, short, **kw):
+        w._count("warmup", "shadow" if r % 2 else "stock:not_shadow")
+
+    runner._warmup_spec_batch = ok
+    w.warmup(runner)
+    assert hashed == [1]
