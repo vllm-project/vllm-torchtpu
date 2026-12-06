@@ -1114,11 +1114,6 @@ def _check_against_references(
         # final BF16 rounding, and of rounding the float64 truth once to BF16.
         maxabs_f64_at=worst(got),
         shipped_tp_maxabs_f64_at=worst(tp_sum),
-        # Each max-abs in BF16 spacings at its worst element's |truth| (report
-        # only): the spacing doubles at each power of two.
-        maxabs_f64_spacings=float(np.max(np.abs(got - truth))) / (2 * worst(got)[1]),
-        shipped_tp_maxabs_f64_spacings=float(np.max(np.abs(tp_sum - truth)))
-        / (2 * worst(tp_sum)[1]),
         same_quant_maxabs_f64=float(np.max(np.abs(same - truth))),
         gmm_w4a16_maxabs_f64=float(np.max(np.abs(gmm - truth))),
         shipped_tp_prefinal_maxabs_f64=float(np.max(np.abs(tp_f32 - truth))),
