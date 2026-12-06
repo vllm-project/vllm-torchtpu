@@ -143,8 +143,10 @@ def decode_index(env: Mapping[str, str]) -> tuple[int | None, str]:
         return int(m.group(1)), f"hostname {host}"
     return (
         None,
-        f"none of {', '.join(INDEX_SOURCES)} set and hostname {host!r} "
-        "names no decode index",
+        (
+            f"none of {', '.join(INDEX_SOURCES)} set and hostname {host!r} "
+            "names no decode index"
+        ),
     )
 
 

@@ -75,9 +75,11 @@ def test_engagement_line_and_kernel_input(
         assert xkl.live_rows_for_bucket(8) == 1
     lines = [r.getMessage() for r in caplog.records if "X-K-LIVE" in r.getMessage()]
     assert lines == [
-        "q38 X-K-LIVE whole step: VLLM_TPU_MK_LIVE_ROWS=1 "
-        "VLLM_TPU_MK_LIVE_GDN_COMPUTE=0 (kernel input live_rows; GDN pad requests: "
-        "gather DMAs skipped)"
+        (
+            "q38 X-K-LIVE whole step: VLLM_TPU_MK_LIVE_ROWS=1 "
+            "VLLM_TPU_MK_LIVE_GDN_COMPUTE=0 (kernel input live_rows; GDN pad requests: "
+            "gather DMAs skipped)"
+        )
     ]
     qsl = jnp.array([0, 4, 8, 8, 8], jnp.int32)
     assert xkl.live_rows_inputs(SimpleNamespace(live_rows=0), qsl, 4, 4) == {}

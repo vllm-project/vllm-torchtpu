@@ -107,8 +107,10 @@ def test_mark_lean_draft_marks_armed_methods_once(
     assert getattr(shared, bridge._LEAN_DRAFT_ATTR) is True
     assert not hasattr(unarmed, bridge._LEAN_DRAFT_ATTR)
     assert [r.getMessage() for r in caplog.records] == [
-        "q38 HXSMALL VLLM_TPU_HXS_LEAN_DRAFT engaged: draft MoE: 1 armed layer(s) "
-        "route all-zero (pad) rows nowhere"
+        (
+            "q38 HXSMALL VLLM_TPU_HXS_LEAN_DRAFT engaged: draft MoE: 1 armed layer(s) "
+            "route all-zero (pad) rows nowhere"
+        )
     ]
 
 

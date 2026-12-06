@@ -126,6 +126,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.runner import (
+    adapt_carry as _adapt_carry,
+)
+from vllm_torchtpu.runner import (
+    decode_carry as _decode_carry,
+)
+from vllm_torchtpu.runner import (
     distributed_sampling,
     gc_worker,
     greedy_top_tokens,
@@ -134,8 +140,6 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     step_buckets,
 )
-from vllm_torchtpu.runner import adapt_carry as _adapt_carry
-from vllm_torchtpu.runner import decode_carry as _decode_carry
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import seedfix as _seedfix
