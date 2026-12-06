@@ -548,6 +548,8 @@ class MkEngine:
     # until its flag take.
     stamp_calls: dict[int, int]
     _stamp: int | None = None
+    # Stage 1's one stamp operand a device (stamp 1), shared by every call.
+    _stamp_const: dict[torch.device, torch.Tensor]
     # Stage 2 of the row quarantine (spec-rowquar-adapter r2): on, a
     # quarantined request is ended alone (the ids go out on the step's
     # ModelRunnerOutput, core/row_quarantine.py) instead of stopping the
@@ -623,6 +625,7 @@ class MkEngine:
         self.logits_fn: Any = None
         self._flag_reads = []
         self.stamp_calls = {}
+        self._stamp_const: dict[torch.device, torch.Tensor] = {}
         self.order_on = bool(envs.TPU_MK_CUT_SHARE_ORDER)
         self.share_scan = {}
         # Admitted steps the order ran on, those it moved a request in, and
@@ -1153,12 +1156,24 @@ class MkEngine:
             args.append(dev)
         self._stamp = None
         if self._quar(bucket):
-            # (a fresh operand each call: a call still in flight keeps its own)
-            n = self.stamp_calls.get(bucket, 0)
-            self.stamp_calls[bucket] = n + 1
-            self._stamp = MT.stamp(n)
-            st = torch.tensor([self._stamp], dtype=torch.int32)
-            args += [None] * (1 - len(args)) + [st.to(input_ids.device)]
+            if self.quar_stage2:
+                # Stage 2 reads each call's stamp: a fresh operand each call
+                # (a call still in flight keeps its own).
+                n = self.stamp_calls.get(bucket, 0)
+                self.stamp_calls[bucket] = n + 1
+                self._stamp = MT.stamp(n)
+                st = torch.tensor([self._stamp], dtype=torch.int32).to(input_ids.device)
+            else:
+                # Stage 1 raises on any bit and reads no stamp, so one constant
+                # operand (stamp 1, never written in place) serves every call.
+                self._stamp = MT.stamp(0)
+                st = self._stamp_const.get(input_ids.device)
+                if st is None:
+                    st = torch.tensor([self._stamp], dtype=torch.int32).to(
+                        input_ids.device
+                    )
+                    self._stamp_const[input_ids.device] = st
+            args += [None] * (1 - len(args)) + [st]
         got = self.steps[bucket](input_ids, positions, self.scratch, *args)
         if isinstance(got, tuple):
             # (a bucket with the row quarantine: its rows and layer 0's entry
