@@ -23,17 +23,19 @@ dtype, elements and leading dimension); ``scratch``, ``plant``, ``zero`` ->
 allocated once. The call returns ``rows_io.OUTPUTS`` (the build's
 ``owned_rows``).
 
-``host_ready`` is False: Compare's QSA tables and step operands come from its
-host builder over its own recorded requests (``qsa.rank_operands`` over
-``qsa_step.build``), which takes no engine step yet, so the bind refuses
-the program until a builder over the engine's step exists. Its tables are
-per owner, stacked under one name each in block order (a page table per
-main-KV pair, one per compressed-key owner group, the ring pages per
-layer); the engine hands the builder its block tables in that order
-(``HostStep``, runner/w0_tables.py ``OwnerTables``), and they ride the one
-packed upload. ``kv_source`` reads the paired KV write set from the stacked
-``qsa_kvrow`` (``kv_source_of``). ``serve_ok`` is False: no walked snap is
-bound yet.
+Compare's QSA tables and step operands come from its host builder over the
+engine's step (``StepServe.qsa_host_step``, compose/qsa_fill.py, from
+270165ea2): ``host_ready`` holds where the snapshot has it, and the bind
+refuses a program without it. Its tables are per owner, stacked under one
+name each in block order (a page table per main-KV pair, one per
+compressed-key owner group, the ring pages per layer); the engine hands the
+builder its block tables in that order with its TP rank, KV scales and
+rotary rows (``HostStep``, runner/w0_tables.py ``OwnerTables`` and
+``qsa_constants``), and the operands ride the one packed upload.
+``kv_source`` reads the paired KV write set from the stacked ``qsa_kvrow``
+(``kv_source_of``), ``key_source`` the key blocks and rings from the
+per-owner key and ring tables (``key_source_of``). ``serve_ok`` is False: no
+walked snap is bound yet.
 
 The stored module (L293): the program file's ``module`` names the sidecar
 ``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. The step is
@@ -109,6 +111,17 @@ def libtpu_flags() -> list[str]:
     when the module loads, after env_override's import defaults and JAX's
     launch barrier (Ruling 138 L654: the live process, never a file)."""
     return effective_flags(os.environ.get("LIBTPU_INIT_ARGS", "").split())
+
+
+def torch_tpu_version() -> str | None:
+    """The installed torch_tpu's version (the engine's op that calls the
+    module), None where it is not installed."""
+    from importlib import metadata
+
+    try:
+        return metadata.version("torch_tpu")
+    except metadata.PackageNotFoundError:
+        return None
 
 
 def fori_patch_applied() -> bool:
@@ -227,7 +240,6 @@ class StepServeProgram:
     """Compare's serving build bound by its call form (module docstring)."""
 
     packer_uploads = 0
-    host_ready = False
     rank_order: tuple[int, ...] | None = None
 
     @classmethod
@@ -264,11 +276,21 @@ class StepServeProgram:
             pool_pages=binding.pool_pages,
             **words,
         )
-        # A stored module's step is declared only (no kernel traced, L293).
+        # A stored module's step is declared only (no kernel traced, L293),
+        # with the built kernels' tables and the call form's inputs from the
+        # sidecar where the snapshot's declared takes them (e4d118757).
         if conf.module:
-            serve = ss.StepServe.declared(cfg, ranks=binding.tp)
+            import inspect
+
+            stored = {}
+            if "stored" in inspect.signature(ss.StepServe.declared).parameters:
+                stored["stored"] = conf.module
+            serve = ss.StepServe.declared(cfg, ranks=binding.tp, **stored)
         else:
             serve = ss.StepServe(cfg, ranks=binding.tp)
+        settings = None
+        if hasattr(ss, "compare_settings"):
+            settings = (ss.process_settings, ss.compare_settings)
         return cls(
             serve,
             binding,
@@ -278,6 +300,7 @@ class StepServeProgram:
             mesh=mesh,
             axis=axis,
             export_key=ss.export_key,
+            settings=settings,
         )
 
     def __init__(
@@ -291,8 +314,13 @@ class StepServeProgram:
         mesh: Any,
         axis: str,
         export_key: Any = None,
+        settings: Any = None,
     ) -> None:
         self.serve = serve
+        self._settings = settings
+        # Compare's host builder over the engine's step (qsa_fill, 270165ea2).
+        self.host_ready = hasattr(serve, "qsa_host_step")
+        self.qsa_kinds = [c for c, m in serve.db.mixers.items() if m == "qsa"]
         self.conf = conf
         self.members_checked = 0
         self.win_checked = 0
@@ -456,6 +484,28 @@ class StepServeProgram:
         if _norm(form) != _norm(mine["call_form"]):
             bad.append("call_form")
             detail.append(_field_detail("call_form", mine["call_form"], form))
+        self.settings_report = []
+        if self._settings is not None and "process" in stored:
+            # Compare's own reading of the process (step_serve.process_settings)
+            # against the store's: a "run" setting that differs refuses.
+            read, compare = self._settings
+            engine = read(
+                os.environ.get("LIBTPU_INIT_ARGS", ""),
+                list(self.rank_order),
+                torch_tpu=torch_tpu_version(),
+            )
+            self.settings_report = compare(stored["process"], engine)
+            run = [d for d in self.settings_report if d["effect"] == "run"]
+            if run:
+                bad.append("process")
+                detail.append(
+                    "process settings: "
+                    + "; ".join(
+                        f"{d['setting']} the process's {d['engine']!r}, the module's "
+                        f"{d['stored']!r}"
+                        for d in run
+                    )
+                )
         for f in process_fields():
             if f not in stored:
                 bad.append(f)
@@ -469,11 +519,12 @@ class StepServeProgram:
                 )
         logger.info(
             "q38 W0 stored module %s: the process runs libtpu flags %s; fori patch %s; "
-            "CMP_TARGET_HARDWARE %s; %s",
+            "CMP_TARGET_HARDWARE %s; process settings apart from the store's %s; %s",
             key,
             " ".join(mine["flags"]),
             mine["fori_patch"],
             mine["cmp_target_hardware"],
+            [(d["setting"], d["effect"]) for d in self.settings_report],
             f"refused, {bad} differ" if bad else "every key field equal",
         )
         if bad:
@@ -735,10 +786,60 @@ class StepServeProgram:
         return experts
 
     def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
-        raise W0ProgramError(
-            "Compare's QSA host builder takes no engine step (qsa.rank_operands over "
-            "qsa_step.build reads the build's recorded requests)"
+        """The host-filled operands of one step from Compare's builder over the
+        engine's arrays (``StepServe.qsa_host_step``: the live contexts, the
+        per-owner block tables, the KV scales and the rotary rows), each laid
+        at its operand's shape: a table flattened and padded with zeros to its
+        length, a step operand as it is."""
+        if not self.host_ready:
+            raise W0ProgramError(
+                "Compare's QSA host builder takes no engine step in this snapshot "
+                "(qsa.rank_operands over qsa_step.build reads the build's recorded "
+                "requests)"
+            )
+        if len(self.qsa_kinds) != 1:
+            raise W0ProgramError(
+                f"QSA kinds {self.qsa_kinds}: the engine's owner tables are one kind's"
+            )
+        (c,) = self.qsa_kinds
+        rope = None
+        if step.rope is not None:
+            rot = int(step.rope.shape[1])
+            want = int(self.serve.db.qcfgs[c].rot)
+            if rot != want:
+                raise W0ProgramError(
+                    f"the engine's rotary dim {rot}, the program's {want}"
+                )
+            rope = step.rope.reshape(step.rope.shape[0], 2, rot // 2)
+        got = self.serve.qsa_host_step(
+            self.ranks[step.rank],
+            step.num_reqs,
+            np.asarray(step.ctx, np.int64),
+            {c: (step.pair_tables, step.key_tables, step.ring_tables)},
+            {c: tuple(step.kv_scales)},
+            rope=rope,
         )
+        out, bad = {}, []
+        for o in self.spec.filled(wi.FILL_HOST):
+            if o.name not in got:
+                bad.append(f"{o.name}: not built")
+                continue
+            np_dtype = np.float32 if o.dtype == torch.float32 else np.int32
+            a = np.asarray(got[o.name])
+            if o.role == "table":
+                flat = a.reshape(-1).astype(np_dtype)
+                n = int(np.prod(o.shape))
+                if flat.size > n:
+                    bad.append(f"{o.name}: {flat.size} entries > its operand's {n}")
+                    continue
+                out[o.name] = np.pad(flat, (0, n - flat.size)).reshape(o.shape)
+            elif tuple(a.shape) != tuple(o.shape):
+                bad.append(f"{o.name}: {tuple(a.shape)}, the operand {tuple(o.shape)}")
+            else:
+                out[o.name] = a.astype(np_dtype)
+        if bad:
+            raise W0ProgramError("Compare's host builder: " + "; ".join(bad))
+        return out
 
     def jax_fn(self, mesh: Any, axis: str):
         """Compare's entry with each reshaped expert and each bitcast operand

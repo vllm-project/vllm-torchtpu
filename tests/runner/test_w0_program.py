@@ -5,6 +5,7 @@ operand list of the serving config (cmp-w0serve data/w0-operands.json and
 prog-w0s-eng2.json: 249 kernel inputs at 110,592 pool pages a rank). No
 code of Compare's is imported."""
 
+import dataclasses
 import json
 import os
 from types import SimpleNamespace
@@ -266,6 +267,63 @@ def test_bind_refuses_the_host_filled_operands_without_a_host_builder():
         wo.check_fills(p)
     with pytest.raises(wp.W0ProgramError, match="takes no engine step"):
         p.host_step(wi.HostStep(40, (100,) * 40))
+
+
+def test_host_step_from_compares_builder_over_the_engines_arrays():
+    """The host-filled operands from ``StepServe.qsa_host_step`` on the
+    engine's HostStep: tables padded to their operand's length, step
+    operands at their shape; the rank, tables, scales and rotary rows passed
+    through; a missing or oversized operand refused."""
+    serve = FakeServe()
+    serve.db.qcfgs["t3"].rot = 64
+    seen = {}
+    p0 = _program(serve)
+    host = p0.spec.filled(wi.FILL_HOST)
+
+    def build(rank, live, ctx, tables, scales, rope=None):
+        seen.update(rank=rank, live=live, ctx=list(ctx), tables=tables, scales=scales)
+        seen["rope"] = None if rope is None else rope.shape
+        out = {}
+        for o in host:
+            if o.role == "table":
+                out[o.name] = np.arange(3, dtype=np.int64)
+            else:
+                out[o.name] = np.ones(o.shape, np.float64)
+        return out
+
+    serve.qsa_host_step = build
+    p = _program(serve)
+    assert p.host_ready and p.qsa_kinds == ["t3"]
+    pair, key, ring = (np.zeros((k, 64, 5), np.int32) for k in (6, 2, 12))
+    step = wi.HostStep(
+        3,
+        (10, 20, 30),
+        pair,
+        key,
+        ring,
+        rank=5,
+        kv_scales=(1.0, 1.0),
+        rope=np.zeros((100, 64), np.float32),
+    )
+    got = p.host_step(step)
+    assert seen["rank"] == 5 and seen["live"] == 3 and seen["ctx"] == [10, 20, 30]
+    assert seen["tables"]["t3"][0] is pair and seen["scales"] == {"t3": (1.0, 1.0)}
+    assert seen["rope"] == (100, 2, 32)
+    for o in host:
+        a = got[o.name]
+        assert a.shape == tuple(o.shape)
+        assert a.dtype == (np.float32 if o.dtype == torch.float32 else np.int32)
+        if o.role == "table":
+            assert a.reshape(-1)[:4].tolist() == [0, 1, 2, 0]
+    w0_tables.HostPack(host).pack(got)
+    first = host[0].name
+    serve.qsa_host_step = lambda *a, **k: {
+        n: v for n, v in build(*a, **k).items() if n != first
+    }
+    with pytest.raises(wp.W0ProgramError, match=f"{first}: not built"):
+        _program(serve).host_step(step)
+    with pytest.raises(wp.W0ProgramError, match="rotary dim 48"):
+        p.host_step(dataclasses.replace(step, rope=np.zeros((10, 48), np.float32)))
 
 
 def test_counter_outputs_bound_by_name():

@@ -572,6 +572,23 @@ def test_check_spec_takes_the_kv_class_only_with_a_source():
     assert w0_step.check_spec(with_keys, b, 384, 16, "shadow", src, ksrc).name == "gdn"
 
 
+def test_qsa_constants_one_scale_pair_and_one_rotary_table():
+    rope = (
+        torch.arange(12 * 128, dtype=torch.float32).reshape(12, 128).to(torch.bfloat16)
+    )
+
+    def attn(k=1.0, cache=rope):
+        return SimpleNamespace(_k_scale_float=k, _v_scale_float=1.0, rope_cache=cache)
+
+    scales, rows = w0_tables.qsa_constants([attn(), attn()], 64)
+    assert scales == (1.0, 1.0) and rows.shape == (12, 64) and rows.dtype == np.float32
+    assert rows[1, :2].tolist() == [128.0, 129.0]
+    with pytest.raises(ValueError, match="KV scales"):
+        w0_tables.qsa_constants([attn(), attn(k=0.5)], 64)
+    with pytest.raises(ValueError, match="rotary tables differ"):
+        w0_tables.qsa_constants([attn(), attn(cache=rope * 2)], 64)
+
+
 def test_key_source_spans_from_both_table_sets():
     """Compare's rule (qsa_index ``_completed`` / ``ckey_page``, qsa_dcpwrites
     ``owner_unit`` / ``ring_src``): each request's rings, every layer; and a

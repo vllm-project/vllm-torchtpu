@@ -1165,8 +1165,11 @@ class W0:
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
         qsa0 = layers[binding.qsa_layers[0]].self_attn
         self.main_cache_name = qsa0.main_cache_name
-        self.owners = w0_tables.owner_tables(
-            [layers[i].self_attn for i in binding.qsa_layers]
+        attns = [layers[i].self_attn for i in binding.qsa_layers]
+        self.owners = w0_tables.owner_tables(attns)
+        text = runner.model_config.hf_text_config
+        self.kv_scales, self.rope_rows = w0_tables.qsa_constants(
+            attns, int(attns[0].head_dim * text.partial_rotary_factor)
         )
         self.entry_tokens = max(1, main_kv_dcp()) * 512
         self.binding = binding
@@ -1770,7 +1773,15 @@ class W0:
         from vllm_torchtpu.runner.w0_interface import HostStep
 
         tables = self.owners.read(get_forward_context().attn_metadata)
-        return self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx), **tables))
+        step = HostStep(
+            d.num_reqs,
+            tuple(d.ctx),
+            **tables,
+            rank=int(self.tp.rank_in_group),
+            kv_scales=self.kv_scales,
+            rope=self.rope_rows,
+        )
+        return self.program.host_step(step)
 
     def _upload(self, arrays):
         """The host operands packed and uploaded as one int32 operand."""

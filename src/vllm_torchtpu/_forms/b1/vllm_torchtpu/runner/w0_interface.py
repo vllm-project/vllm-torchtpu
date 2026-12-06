@@ -266,6 +266,12 @@ class HostStep:
     pair_tables: np.ndarray | None = None
     key_tables: np.ndarray | None = None
     ring_tables: np.ndarray | None = None
+    # The engine's TP rank, the QSA layers' one KV scale pair, and their one
+    # rotary table: cos and sin rows [positions, rotary_dim] float32, cos in
+    # the first half (runner/w0_tables.py ``qsa_constants``).
+    rank: int = 0
+    kv_scales: tuple[float, float] = (1.0, 1.0)
+    rope: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)

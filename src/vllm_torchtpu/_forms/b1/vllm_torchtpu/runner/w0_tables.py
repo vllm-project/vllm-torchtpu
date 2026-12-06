@@ -282,6 +282,30 @@ def owner_tables(attns: Sequence) -> OwnerTables:
     return OwnerTables(tuple(pairs), tuple(groups), rings)
 
 
+def qsa_constants(attns: Sequence, rotary_dim: int):
+    """The QSA layers' one KV scale pair and one rotary table (the first
+    layer's ``rope_cache`` [positions, rotary_dim] as float32 on the host:
+    vLLM's cos_sin_cache rows, cos then sin), checked to be every layer's."""
+    attns = list(attns)
+    scales = {(float(a._k_scale_float), float(a._v_scale_float)) for a in attns}
+    if len(scales) != 1:
+        raise ValueError(
+            f"W0: the QSA layers hold KV scales {sorted(scales)}, not one pair"
+        )
+    first = attns[0].rope_cache
+    if any(
+        a.rope_cache.shape != first.shape or not torch.equal(a.rope_cache, first)
+        for a in attns[1:]
+    ):
+        raise ValueError("W0: the QSA layers' rotary tables differ")
+    if first.shape[-1] < rotary_dim:
+        raise ValueError(
+            f"W0: rotary table {tuple(first.shape)} for rotary dim {rotary_dim}"
+        )
+    rope = first[:, :rotary_dim].to(torch.float32).cpu().numpy()
+    return scales.pop(), rope
+
+
 @dataclasses.dataclass(frozen=True)
 class KvSource:
     """Where a step's paired KV write set comes from: the host operand
