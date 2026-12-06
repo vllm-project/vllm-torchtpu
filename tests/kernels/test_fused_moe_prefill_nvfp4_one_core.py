@@ -39,6 +39,7 @@ import collections
 import functools
 import json
 import math
+import re
 from typing import Any
 
 import jax
@@ -57,6 +58,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
     kernel as nvfp4_kernel,
 )
+from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
 from vllm_torchtpu.kernels.fused_moe.v2 import kernel as v2_kernel
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import DN, _intermediate_rows
 
@@ -1413,9 +1415,63 @@ def test_tpu_lowering_glm52_tp1_one_core(
         f"-{act_mode}-nb4-nc2048-ic512"
     )
     assert tag in hlo
-    # The expert kernel, then the local combine in chunks of at most 2048 tokens.
-    chunk = tokens // prefill_v2.token_chunks(tokens)
-    assert hlo.count("tpu_custom_call") >= 1 + tokens // chunk
-    assert f"moe_v2_combine_t{chunk}_k8_" in hlo
+    # The expert kernel, then the local combine in one call over all the tokens:
+    # chunk calls joined by a concatenate would let XLA fold the join into the
+    # shared-expert fusion that follows, which overflows its scoped VMEM at 4096.
+    assert hlo.count("tpu_custom_call") >= 2
+    combines = re.findall(r'kernel_name = "(moe_v2_combine_[^"]+)"', hlo)
+    assert len(combines) == 1, combines
+    assert combines[0].startswith(f"moe_v2_combine_t{tokens}_k8_"), combines
     found = [c for c in _COLLECTIVES if c in hlo]
     assert not found, found
+
+
+def test_one_core_combine_sums_all_tokens_in_one_call(monkeypatch: pytest.MonkeyPatch):
+    """The one-core build's local combine at 4096 tokens is one flat combine
+    call over all the tokens (t_local 4096, a size the chunked path never
+    builds), bit-equal to the two 2048-token chunk calls it replaces. The flat
+    combine kernel runs in Pallas interpret mode; invalid routes read the zero
+    rows past the routes, as in the op."""
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: 63 << 20)
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
+    )
+    tokens, topk, hidden = 4096, 8, 512
+    routes = tokens * topk
+    rng = np.random.default_rng(1234)
+    slab = jnp.asarray(
+        rng.standard_normal((routes + 16, hidden // 128, 128)).astype(np.float32), BF16
+    )
+    slab = slab.at[routes:].set(0)
+    slab_row = rng.integers(0, routes, size=(tokens, topk)).astype(np.int32)
+    invalid = rng.random((tokens, topk)) < 0.05
+    slab_row[invalid] = routes
+    coeff = (rng.uniform(0.0, 1.0, (tokens, topk)) * ROUTED_SCALE).astype(np.float32)
+    coeff[invalid] = 0.0
+    built = []
+    build = prefill_v2.build_combine
+
+    def counted_build(**kwargs):
+        built.append(kwargs["t_local"])
+        return build(**kwargs)
+
+    monkeypatch.setattr(prefill_v2, "build_combine", counted_build)
+    build.cache_clear()
+    try:
+        rows, weights = jnp.asarray(slab_row), jnp.asarray(coeff)
+        whole = nvfp4_kernel._combine_local(slab, rows, weights, flat=True, whole=True)
+        assert built == [tokens]
+        chunked = nvfp4_kernel._combine_local(slab, rows, weights, flat=True)
+        assert built == [tokens, 2048, 2048]
+    finally:
+        build.cache_clear()
+    whole, chunked = np.asarray(whole), np.asarray(chunked)
+    assert whole.shape == (tokens, hidden) and whole.dtype == BF16
+    assert np.array_equal(whole.view(np.uint16), chunked.view(np.uint16))
+    gathered = slab.reshape(-1, hidden)[slab_row].astype(F32)
+    ref = np.asarray(jnp.sum(gathered * coeff[..., None], axis=1))
+    assert np.all(np.isfinite(whole.astype(np.float32)))
+    err = np.max(np.abs(whole.astype(np.float32) - ref))
+    assert err <= 2.0**-7 * np.max(np.abs(ref)), err

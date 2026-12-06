@@ -1333,15 +1333,19 @@ def build_expert_kernel_nvfp4(
     return call, scale_rows, token_rows
 
 
-def _combine_local(slab, slab_row, coeff, *, flat):
+def _combine_local(slab, slab_row, coeff, *, flat, whole=False):
     """Each token's sum of its slab rows times their coefficients, on this core
     only: ``prefill_v2.combine``'s local step (its flat combine kernel, or the
     XLA gather-sum where that kernel does not take the chunk's token count) over
     the same token chunks (their tables fit SMEM), with no cross-core
-    reduction."""
+    reduction. ``whole`` (the one-core build) sums all tokens in one flat
+    combine call where that kernel takes the token count, so there is no
+    concatenate of chunk outputs for XLA to fuse into the consumer."""
     tokens, slots = slab_row.shape
     h = slab.shape[1] * _LANES
     chunk = tokens // prefill_v2.token_chunks(tokens)
+    if whole and flat and prefill_v2.combine_step_tokens(tokens):
+        chunk = tokens
     outs = []
     for c0 in range(0, tokens, chunk):
         rows = slice(c0, c0 + chunk)
@@ -1632,7 +1636,7 @@ def fused_moe_prefill_nvfp4(
             else None
         )
     if axis_name is None:
-        return _combine_local(slab, slab_row, coeff, flat=flat)
+        return _combine_local(slab, slab_row, coeff, flat=flat, whole=one_core)
     if core_major:
         ranks = lax.axis_size(axis_name)
         slab_row = prefill_v2.in_token_order(slab_row, ranks)

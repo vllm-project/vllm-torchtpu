@@ -600,16 +600,26 @@ def _served_meta_operands(tokens: int):
 
 @needs_fp4
 @pytest.mark.parametrize(
-    "tokens,kernels,absent",
+    "tokens,kernels,absent,combines",
     [
-        (512, ("gmm_v2-",), "fused_moe_prefill_nvfp4-"),
-        (1024, ("gmm_v2-",), "fused_moe_prefill_nvfp4-"),
-        (2048, ("fused_moe_prefill_nvfp4-t_2048-", "moe_v2_combine_"), "gmm_v2-"),
-        (4096, ("fused_moe_prefill_nvfp4-t_4096-", "moe_v2_combine_"), "gmm_v2-"),
+        (512, ("gmm_v2-",), "fused_moe_prefill_nvfp4-", []),
+        (1024, ("gmm_v2-",), "fused_moe_prefill_nvfp4-", []),
+        (
+            2048,
+            ("fused_moe_prefill_nvfp4-t_2048-",),
+            "gmm_v2-",
+            ["moe_v2_combine_t2048_"],
+        ),
+        (
+            4096,
+            ("fused_moe_prefill_nvfp4-t_4096-",),
+            "gmm_v2-",
+            ["moe_v2_combine_t4096_"],
+        ),
     ],
 )
 def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
-    monkeypatch, tokens, kernels, absent
+    monkeypatch, tokens, kernels, absent, combines
 ):
     """On a TPU, torch_tpu's pallas call (``JaxCallable.__call__``) takes three
     steps before it registers the kernel: it normalizes the op's arguments,
@@ -619,8 +629,12 @@ def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
     reaches that step; a flag-on boot failed there (a dict static is not
     hashable). This takes the same three steps on the op that arming builds,
     at the served shapes and MoE settings, for each bucket, and checks which
-    kernels each bucket's program calls. There is no TPU: an abstract mesh
-    names the chip, as JAX asks for an export without one."""
+    kernels each bucket's program calls. The one-core build sums all of a
+    bucket's tokens in one combine call: two chunk calls joined by a
+    concatenate let XLA fold the join into the shared-expert fusion that
+    follows, which then overflows its scoped VMEM at 4096 and compiles in a
+    smaller fallback window. There is no TPU: an abstract mesh names the chip,
+    as JAX asks for an export without one."""
     from torch_tpu._internal.pallas.pallas import JaxCallable
 
     for name, value in (
@@ -653,6 +667,10 @@ def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
     for prefix in kernels:
         assert any(n.startswith(prefix) for n in names), names
     assert not any(n.startswith(absent) for n in names), names
+    combine_calls = [n for n in names if n.startswith("moe_v2_combine_")]
+    assert len(combine_calls) == len(combines), combine_calls
+    for call_name, prefix in zip(combine_calls, combines):
+        assert call_name.startswith(prefix), combine_calls
 
 
 def _served_cpu_operands(tokens: int):
