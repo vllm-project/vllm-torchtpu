@@ -21,7 +21,7 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`sample_from_logits`, `precompile_verify` and `precompile`. A factory may
+`precompile_verify` and `precompile`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -159,29 +159,6 @@ class ModelHooks:
         logits). Under data-parallel lockstep an idle engine's `_dummy_run`
         issues `compute_selected_logits`, so the result must come from the
         same TP collective."""
-        return None
-
-    def sample_from_logits(
-        self,
-        runner: Any,
-        logits: torch.Tensor,
-        temperatures: torch.Tensor,
-        u: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
-        *,
-        all_greedy: bool = False,
-        topk_candidates: int = 0,
-        apply_topk_topp: bool = True,
-        precompile: bool = False,
-    ) -> torch.Tensor | None:
-        """`TPUModelRunner.sample_from_logits_func`'s default: the [rows, 1]
-        sampled token ids when the model samples ``logits`` itself, else None
-        (the stock `sample_from_logits`). ``precompile`` is True on the stock
-        `_precompile_sample_from_logits` sweep, where a model may also warm
-        its own variants at that shape. That sweep is rotated per local rank
-        under `TPU_PARALLEL_PRECOMPILE` (`_rotate_precompile_sweep`), so the
-        programs this hook runs must hold no collective."""
         return None
 
     def precompile_verify(self, runner: Any) -> bool:

@@ -1182,10 +1182,7 @@ class TPUModelRunner(GPUModelRunner):
         ] = {}
         self._refresh_smem_request_caps()
 
-        # The model's `ModelHooks.sample_from_logits`, else the stock sampler.
-        self.sample_from_logits_func = self._sample_from_logits_with_hooks
-        # True during the stock `_precompile_sample_from_logits` sweep.
-        self._sample_from_logits_precompile = False
+        self.sample_from_logits_func = self.sample_from_logits
 
         # TPU async-scheduling state (passed between execute_model and
         # sample_tokens, mirroring vLLM's async path).
@@ -8052,50 +8049,45 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_rows: %d", num_rows)
 
     def _precompile_sample_from_logits(self) -> None:
-        # Tells a model's `ModelHooks.sample_from_logits` this is the sweep.
-        self._sample_from_logits_precompile = True
-        try:
-            with self._precompile_timed("sample_from_logits"):
-                for num_reqs in _rotate_precompile_sweep(
-                    self.num_reqs_paddings, "sample_from_logits"
-                ):
-                    dummy_logits = self._dummy_logits(num_reqs)
-                    dummy_temperatures = torch.ones(
-                        (num_reqs, 1), dtype=self._hidden_states_dtype
-                    ).to(self.device)
-                    dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
-                    dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
-                        self.device
+        with self._precompile_timed("sample_from_logits"):
+            for num_reqs in _rotate_precompile_sweep(
+                self.num_reqs_paddings, "sample_from_logits"
+            ):
+                dummy_logits = self._dummy_logits(num_reqs)
+                dummy_temperatures = torch.ones(
+                    (num_reqs, 1), dtype=self._hidden_states_dtype
+                ).to(self.device)
+                dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
+                dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
+                    self.device
+                )
+                dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
+                    self.device
+                )
+                # (all_greedy, topk_candidates, apply_topk_topp): each graph the
+                # random path picks from (random_sampler_variants; per step,
+                # _sampler_topk_candidates and _sampler_applies_topk_topp
+                # choose), then the all-greedy one (_greedy_sample).
+                variants = [
+                    (False, *variant)
+                    for variant in random_sampler_variants(
+                        self._topk_candidate_blocks()
                     )
-                    dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
-                        self.device
+                ]
+                variants.append((True, 0, True))
+                for all_greedy, topk_candidates, apply_topk_topp in variants:
+                    out = self.sample_from_logits_func(
+                        dummy_logits,
+                        dummy_temperatures,
+                        dummy_u,
+                        dummy_top_k,
+                        dummy_top_p,
+                        all_greedy=all_greedy,
+                        topk_candidates=topk_candidates,
+                        apply_topk_topp=apply_topk_topp,
                     )
-                    # (all_greedy, topk_candidates, apply_topk_topp): each graph the
-                    # random path picks from (random_sampler_variants; per step,
-                    # _sampler_topk_candidates and _sampler_applies_topk_topp
-                    # choose), then the all-greedy one (_greedy_sample).
-                    variants = [
-                        (False, *variant)
-                        for variant in random_sampler_variants(
-                            self._topk_candidate_blocks()
-                        )
-                    ]
-                    variants.append((True, 0, True))
-                    for all_greedy, topk_candidates, apply_topk_topp in variants:
-                        out = self.sample_from_logits_func(
-                            dummy_logits,
-                            dummy_temperatures,
-                            dummy_u,
-                            dummy_top_k,
-                            dummy_top_p,
-                            all_greedy=all_greedy,
-                            topk_candidates=topk_candidates,
-                            apply_topk_topp=apply_topk_topp,
-                        )
-                        synchronize_tensors(out)
-                    logger.info("  -- num_seqs: %d", num_reqs)
-        finally:
-            self._sample_from_logits_precompile = False
+                    synchronize_tensors(out)
+                logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_gather_logprobs(self) -> None:
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
@@ -10722,45 +10714,6 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
         return logits / safe_temperatures
-
-    def _sample_from_logits_with_hooks(
-        self,
-        logits: torch.Tensor,
-        temperatures: torch.Tensor,
-        u: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
-        all_greedy: bool = False,
-        topk_candidates: int = 0,
-        apply_topk_topp: bool = True,
-    ) -> torch.Tensor:
-        """`sample_from_logits_func`'s default: the model's
-        `ModelHooks.sample_from_logits` when it samples, else the stock
-        `sample_from_logits`."""
-        owned = model_hooks(self).sample_from_logits(
-            self,
-            logits,
-            temperatures,
-            u,
-            top_k,
-            top_p,
-            all_greedy=all_greedy,
-            topk_candidates=topk_candidates,
-            apply_topk_topp=apply_topk_topp,
-            precompile=self.__dict__.get("_sample_from_logits_precompile", False),
-        )
-        if owned is not None:
-            return owned
-        return self.sample_from_logits(
-            logits,
-            temperatures,
-            u,
-            top_k,
-            top_p,
-            all_greedy=all_greedy,
-            topk_candidates=topk_candidates,
-            apply_topk_topp=apply_topk_topp,
-        )
 
     @helper_compile("sample_from_logits")
     def sample_from_logits(

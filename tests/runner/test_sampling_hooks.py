@@ -11,11 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sampling hook points (`ModelHooks.sample_from_logits`,
-`ModelHooks.precompile_verify`): the defaults keep the stock sampler and
-rejection-sampler sweep; a model's hooks take them over."""
+"""Verify hook points (`ModelHooks.precompile_verify`, `verify_logits`): the
+defaults keep the stock rejection-sampler sweep; a model's hooks take it
+over."""
 
-import contextlib
 from types import SimpleNamespace as NS
 
 import pytest
@@ -27,15 +26,10 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
 class _Sampler(ModelHooks):
-    def __init__(self, owned=None, warmed=False):
+    def __init__(self, warmed=False):
         self.calls = []
-        self.owned = owned
         self.warmed = warmed
         self.grad_enabled = []
-
-    def sample_from_logits(self, runner, logits, *args, **kwargs):
-        self.calls.append(("sample_from_logits", kwargs))
-        return self.owned
 
     def precompile_verify(self, runner):
         self.calls.append("precompile_verify")
@@ -43,15 +37,8 @@ class _Sampler(ModelHooks):
         return self.warmed
 
 
-def _args():
-    logits = torch.zeros(2, 8)
-    one = torch.ones(2, 1)
-    return logits, one, torch.zeros(2, 8), one.int(), one
-
-
 def test_defaults():
     hooks = ModelHooks()
-    assert hooks.sample_from_logits(object(), *_args()) is None
     assert hooks.precompile_verify(object()) is False
     assert (
         hooks.verify_logits(
@@ -65,7 +52,6 @@ def _runner(hooks, greedy_head_owner=None):
     stock = []
     runner = NS(
         model_hooks=hooks,
-        sample_from_logits=lambda *a, **k: stock.append(k) or "stock",
         _precompile_rejection_sampler=lambda: stock.append("sweep"),
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
@@ -73,46 +59,6 @@ def _runner(hooks, greedy_head_owner=None):
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
     runner._update_num_xla_graphs = lambda case: stock.append(case)
     return runner, stock
-
-
-def test_sample_from_logits_falls_back_to_the_stock_sampler():
-    runner, stock = _runner(_Sampler())
-    out = TPUModelRunner._sample_from_logits_with_hooks(
-        runner, *_args(), topk_candidates=4
-    )
-    assert out == "stock"
-    assert stock[0]["topk_candidates"] == 4
-    (call,) = runner.model_hooks.calls
-    assert call[1]["precompile"] is False and call[1]["topk_candidates"] == 4
-
-
-def test_sample_from_logits_hook_can_sample():
-    owned = torch.zeros(2, 1, dtype=torch.long)
-    runner, stock = _runner(_Sampler(owned=owned))
-    assert TPUModelRunner._sample_from_logits_with_hooks(runner, *_args()) is owned
-    assert stock == []
-
-
-def test_precompile_sweep_flags_the_hook(monkeypatch):
-    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
-    hooks = _Sampler()
-    runner, _ = _runner(hooks)
-    runner.__dict__.update(
-        _precompile_timed=lambda name: contextlib.nullcontext(),
-        num_reqs_paddings=[2],
-        _dummy_logits=lambda n: torch.zeros(n, 8),
-        _hidden_states_dtype=torch.float32,
-        device="cpu",
-        _topk_candidate_blocks=lambda: 0,
-    )
-    runner.sample_from_logits_func = (
-        TPUModelRunner._sample_from_logits_with_hooks.__get__(runner)
-    )
-    TPUModelRunner._precompile_sample_from_logits(runner)
-    assert hooks.calls and all(call[1]["precompile"] for call in hooks.calls)
-    assert runner._sample_from_logits_precompile is False
-    TPUModelRunner._sample_from_logits_with_hooks(runner, *_args())
-    assert hooks.calls[-1][1]["precompile"] is False
 
 
 def test_precompile_verify_skips_the_stock_sweep():
