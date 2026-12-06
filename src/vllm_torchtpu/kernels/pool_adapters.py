@@ -130,7 +130,8 @@ def gather_region(
     pay no XLA lane-crossing relayout; the remaining outside reshape is
     lane-preserving (free). An ``out_lanes`` that is a multiple of the
     pool's lane count merges consecutive typed rows in-kernel instead,
-    for state rows wider than a pool row.
+    for state rows wider than a pool row; that merge needs a 32-bit
+    ``out_dtype`` (see ``typed_ldst._merge_view``).
     """
     if split > 1:
         kernel_bs = pool.shape[1]

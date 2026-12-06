@@ -416,7 +416,7 @@ def _pooled_kda_core(
         state_indices = ckpt_indices.reshape(-1)
     num_heads = a_log.shape[0]
     head_k = dt_bias.shape[0] // num_heads
-    # The value head may be wider than the key head (OLMo 3.5).
+    # The value head may be wider than the key head.
     head_v = norm_weight.shape[0]
     conv_dim = num_heads * (2 * head_k + head_v)
     kernel_size = conv_weight.shape[0]
@@ -436,14 +436,36 @@ def _pooled_kda_core(
         ),
         token_bytes=tok_bytes,
     )
+    # Stage-3 stores whole, padded prefill-head shards in rank order; the
+    # shard reshapes below assume (3, shard_heads, head_k) channels. Checked
+    # before any pool access.
+    shard_heads = num_heads if conv_shard_heads is None else conv_shard_heads
+    if shard_heads <= 0 or num_heads % shard_heads:
+        raise ValueError("KDA conv layout requires whole source head shards")
+    conv_shards = num_heads // shard_heads
+    if conv_shards > 1 and head_k != head_v:
+        raise NotImplementedError(
+            "The KDA conv rank-block layout requires equal key and value head "
+            f"widths; got {head_k} and {head_v}."
+        )
     # state_indices are MANAGER block ids, and the region offsets are
-    # manager-block-relative. The pool's shape[1] unit is a packed token
-    # row (an MLA pool packs `pool.shape[2]` tokens per row), and a backend
-    # with a fixed kernel block size splits each manager block into `split`
-    # consecutive pool blocks — so measure the regions against the manager
-    # block and let gather_region/scatter_region remap the ids
-    # (`state_indices * split + kb`) through their split branch.
-    tokens_per_row = pool.shape[2] if pool.ndim > 3 else 1
+    # manager-block-relative. The pool's shape[1] unit is a pool row: the
+    # 4-D MLA pool `(blocks, rows, packing, lanes)` packs `pool.shape[2]`
+    # tokens per row, while the 5-D RPA pool
+    # `(blocks, tokens, kv_head_groups, packing, lanes)` keeps one token per
+    # row (its third dim is KV heads, not tokens). A backend with a fixed
+    # kernel block size splits each manager block into `split` consecutive
+    # pool blocks — so measure the regions against the manager block and let
+    # gather_region/scatter_region remap the ids (`state_indices * split +
+    # kb`) through their split branch.
+    if pool.ndim == 4:
+        tokens_per_row = pool.shape[2]
+    elif pool.ndim == 5:
+        tokens_per_row = 1
+    else:
+        raise ValueError(
+            f"Pooled KDA needs a 4-D MLA or 5-D RPA pool; got shape {tuple(pool.shape)}"
+        )
     if pool_block_tokens % tokens_per_row != 0:
         raise ValueError(
             "Manager block size is not a whole number of pool "
@@ -480,20 +502,11 @@ def _pooled_kda_core(
         num_reqs, num_heads, head_k, head_v
     )
 
-    # Stage-3 stores whole, padded prefill-head shards in rank order. Each
-    # shard occupies whole pool rows, so Raiden can concatenate
-    # aligned byte ranges without half-word scatter/gather. Restore logical
-    # (taps, qkv, heads, dim) order in the existing pooled adapter, just as
-    # Qwen's pair-blocked layout does. Ordinary serving has one shard.
-    shard_heads = num_heads if conv_shard_heads is None else conv_shard_heads
-    if shard_heads <= 0 or num_heads % shard_heads:
-        raise ValueError("KDA conv layout requires whole source head shards")
-    conv_shards = num_heads // shard_heads
-    if conv_shards > 1 and head_k != head_v:
-        raise NotImplementedError(
-            "The KDA conv rank-block layout requires equal key and value head "
-            f"widths; got {head_k} and {head_v}."
-        )
+    # Each Stage-3 conv shard occupies whole pool rows, so Raiden can
+    # concatenate aligned byte ranges without half-word scatter/gather.
+    # Restore logical (taps, qkv, heads, dim) order in the existing pooled
+    # adapter, just as Qwen's pair-blocked layout does. Ordinary serving has
+    # one shard.
     if layout.conv_tokens % conv_shards:
         raise ValueError("KDA conv shards must occupy whole packed pool rows")
     shard_elems = (kernel_size - 1) * conv_dim // conv_shards

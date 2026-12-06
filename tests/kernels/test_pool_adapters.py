@@ -392,11 +392,15 @@ class TestLaneMergeGather:
 
     def _vals(self, num_reqs, ntok):
         # One f32 per pool token row and lane; merged into OUT_LANES rows.
+        # BF16 values widened to f32, so each word's low half is zero: the
+        # pool is BF16, and TPU canonicalizes BF16 NaN payloads and flushes
+        # BF16 denormals when it moves the pool, which arbitrary f32 low
+        # halves could hit.
         rows = ntok * self.LANES // self.OUT_LANES
         rng = np.random.default_rng(2)
         return jnp.asarray(
-            rng.standard_normal((num_reqs, rows, self.OUT_LANES)), dtype=jnp.float32
-        )
+            rng.standard_normal((num_reqs, rows, self.OUT_LANES)), dtype=jnp.bfloat16
+        ).astype(jnp.float32)
 
     def test_f32_lane_merge_matches_reference(self):
         pool = self._pool()

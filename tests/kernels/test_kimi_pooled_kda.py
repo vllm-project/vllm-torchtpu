@@ -25,6 +25,7 @@ bitwise exact).
 
 import dataclasses
 import math
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
@@ -32,6 +33,7 @@ import pytest
 
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 from vllm_torchtpu.kernels import pool_adapters
+from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
     _build_fused_core,
     _pooled_kda_core,
@@ -92,8 +94,11 @@ class _Geometry:
         return (*self.row_heads, _pool_pack(pool_dtype), self.lanes)
 
     def pool_block_tokens(self, pool_dtype=jnp.bfloat16):
-        # The op counts tokens per row from the pool's third dim.
-        return self.block_size * self.pool_row(pool_dtype)[0]
+        # A 4-D MLA pool packs its third dim's worth of tokens per row; a
+        # 5-D RPA pool (row_heads set) holds one token per row.
+        if self.row_heads:
+            return self.block_size
+        return self.block_size * _pool_pack(pool_dtype)
 
 
 # Kimi-Linear TP8 shard geometry on an MLA pool. The block size is the
@@ -124,6 +129,10 @@ OLMO = _Geometry(
     beta_scale=2.0,
     split_rows=16,
 )
+# The same KDA head at TP4: two KDA heads and two KV heads per rank, so the
+# RPA pool's third dim (KV head groups) is 2 and must not be read as tokens
+# per row. 2048 B per token; the state takes 512 + 16 tokens.
+OLMO_TP4 = dataclasses.replace(OLMO, num_heads=2, row_heads=(2,))
 
 LOWER_BOUND = None
 EPS = 1e-5
@@ -364,6 +373,7 @@ def _run_pooled(
         ([1, 5, 3], [9, 5, 11], 1, None, OLMO),
         ([1, 1], [4, 7], 2, None, OLMO),
         ([6, 2], [6, 2], 0, None, OLMO),
+        ([1, 5, 3], [9, 5, 11], 1, None, OLMO_TP4),
     ],
     ids=[
         "mixed",
@@ -373,6 +383,7 @@ def _run_pooled(
         "olmo-mixed",
         "olmo-decode-only",
         "olmo-prefill-fresh",
+        "olmo-tp4-mixed",
     ],
 )
 def test_pooled_kda_matches_dense_bitwise(
@@ -385,14 +396,18 @@ def test_pooled_kda_matches_dense_bitwise(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    "conv_shard_heads", [None, 1], ids=["one-shard", "rank-blocked"]
+    ("conv_shard_heads", "geo"),
+    [(None, KIMI), (1, KIMI), (None, OLMO), (None, OLMO_TP4)],
+    ids=["one-shard", "rank-blocked", "olmo", "olmo-tp4"],
 )
-def test_pooled_kda_fp8_pool_keeps_fp32_conv(conv_shard_heads):
-    """An fp8 KV pool changes how many tokens an attention row packs, not the
-    KDA state. Conv stays fp32 in the rows that block sizing and the Raiden
-    manifest reserve for it, so it round-trips the pool bit for bit."""
+def test_pooled_kda_fp8_pool_keeps_fp32_conv(conv_shard_heads, geo):
+    """An fp8 KV pool changes the pool's packing, not the KDA state. Conv
+    stays fp32 in the rows that block sizing and the Raiden manifest reserve
+    for it, so it round-trips the pool bit for bit; OLMo's value heads, wider
+    than a pool row, go through the lane-merge gather and scatter on the fp8
+    pool's typed view."""
     _check_pooled_matches_dense(
-        [1, 5, 3], [9, 5, 11], 1, conv_shard_heads, jnp.float8_e4m3fn
+        [1, 5, 3], [9, 5, 11], 1, conv_shard_heads, jnp.float8_e4m3fn, geo
     )
 
 
@@ -539,7 +554,9 @@ def test_pooled_kda_rejects_invalid_speculative_metadata(
         )
 
 
-@pytest.mark.parametrize("geo", [KIMI, OLMO], ids=["kimi", "olmo"])
+@pytest.mark.parametrize(
+    "geo", [KIMI, OLMO, OLMO_TP4], ids=["kimi", "olmo", "olmo-tp4"]
+)
 def test_pooled_kda_rejects_oversized_state(geo):
     inputs = _inputs(np.random.default_rng(0), [2], [2], geo)
     rows = geo.layout.required_tokens - 1
@@ -551,13 +568,96 @@ def test_pooled_kda_rejects_oversized_state(geo):
             tiny_pool,
             [1],
             jnp.asarray([0, 1, 1], dtype=jnp.int32),
-            pool_block_tokens=rows * row[0],
+            pool_block_tokens=dataclasses.replace(
+                geo, block_size=rows
+            ).pool_block_tokens(),
             geo=geo,
         )
 
 
+def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
+    """The Stage-3 rank-blocked conv layout assumes equal key and value head
+    widths. With wide value heads and more than one shard the op raises
+    before it touches the pool."""
+    inputs = _inputs(np.random.default_rng(0), [2], [2], OLMO_TP4)
+    pool = jnp.zeros(
+        (OLMO_TP4.num_blocks, OLMO_TP4.block_size, *OLMO_TP4.pool_row()),
+        dtype=jnp.bfloat16,
+    )
+    with pytest.raises(NotImplementedError, match="equal key and value head"):
+        _run_pooled(
+            inputs,
+            pool,
+            [1],
+            jnp.asarray([0, 1, 1], dtype=jnp.int32),
+            pool_block_tokens=OLMO_TP4.pool_block_tokens(),
+            conv_shard_heads=1,
+            geo=OLMO_TP4,
+        )
+
+
+@pytest.mark.parametrize("row", [(512,), (1, 1, 2, 256)], ids=["3d", "6d"])
+def test_pooled_kda_rejects_unknown_pool_rank(row):
+    """Only the 4-D MLA and 5-D RPA pools say how many tokens a row holds."""
+    inputs = _inputs(np.random.default_rng(0), [2], [2], OLMO)
+    pool = jnp.zeros((OLMO.num_blocks, OLMO.block_size, *row), jnp.bfloat16)
+    with pytest.raises(ValueError, match="4-D MLA or 5-D RPA pool"):
+        _run_pooled(
+            inputs,
+            pool,
+            [1],
+            jnp.asarray([0, 1, 1], dtype=jnp.int32),
+            pool_block_tokens=OLMO.pool_block_tokens(),
+            geo=OLMO,
+        )
+
+
+@pytest.mark.parametrize(
+    ("beta_scale", "suffix"), [(1.0, ""), (2.0, "_beta2"), (0.5, "_beta0p5")]
+)
+def test_build_pooled_op_forwards_beta_scale(monkeypatch, beta_scale, suffix):
+    """The builder passes beta_scale to the core, and a scale other than 1
+    goes in the op name: vLLM's compile cache is keyed on the op name, not
+    the op body."""
+    built = {}
+
+    class _FakeJaxOp:
+        def __init__(self, name, fn, donate_argnums):
+            built.update(name=name, fn=fn)
+
+        def register_fake(self, fn):
+            pass
+
+    def fake_core(*args, **kwargs):
+        built.update(core_kwargs=kwargs)
+        return None, None
+
+    monkeypatch.setattr(kda_attention_op.pallas, "jax_op", _FakeJaxOp)
+    monkeypatch.setattr(kda_attention_op, "_pooled_kda_core", fake_core)
+    monkeypatch.setattr(
+        kda_attention_op.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", False
+    )
+    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=544))
+    kda_attention_op.build_kimi_pooled_kda_op(
+        "model.layers.0.mixer",
+        lower_bound=None,
+        eps=EPS,
+        vllm_config=vllm_config,
+        beta_scale=beta_scale,
+    )
+
+    assert built["name"] == (
+        "pallas::kimi_pooled_kda_fused_model_layers_0_mixer_conv_float32" + suffix
+    )
+    built["fn"](*[None] * 13)
+    assert built["core_kwargs"]["beta_scale"] == beta_scale
+    assert built["core_kwargs"]["pool_block_tokens"] == 544
+
+
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("geo", [KIMI, OLMO], ids=["kimi", "olmo"])
+@pytest.mark.parametrize(
+    "geo", [KIMI, OLMO, OLMO_TP4], ids=["kimi", "olmo", "olmo-tp4"]
+)
 def test_pooled_kda_manager_block_split(geo):
     """Manager ids on a pool born at kernel-block granularity (split > 1).
 
