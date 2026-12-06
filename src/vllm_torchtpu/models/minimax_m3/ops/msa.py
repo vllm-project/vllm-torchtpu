@@ -1619,6 +1619,13 @@ def _get_msa_dcp_fp4_op(
             dcp_rank = dcp_rank + dcp_lane * 0
         if not reuse:
             index_reuse = None
+        # A Full layer's attention op of an index-reuse step (the fused call
+        # when eligible).
+        select_op = (
+            _fused_reuse(am_select_op, fused_select_op, k.shape[0])
+            if index_reuse is not None and am_select_op is not None
+            else None
+        )
         shared = index_reuse is not None and not full
         if shared and am_given_op is not None:
             # Shared layer, one KV head: write (and rotate this rank's
@@ -1750,7 +1757,17 @@ def _get_msa_dcp_fp4_op(
                 mine = pallas_all_reduce.tp_group_exchange(
                     by_lane, stride, gather=False
                 )
-            if mine is not None:
+            # A Full layer's fused attention call merges the lanes' lists itself
+            # (`msa_dcp_fused`: in the call, ahead of its barrier).
+            parts_to_fused = (
+                mine is not None
+                and kv_heads == 1
+                and select_op is not None
+                and select_op is fused_select_op
+            )
+            if parts_to_fused:
+                candidates = mine.squeeze(1)  # [lanes, T, 2 * topk]
+            elif mine is not None:
                 candidates = split_merge_mine_op(mine)
             else:
                 parts = pallas_all_reduce.tp_all_gather(parts.unsqueeze(0), dim=0)
@@ -1882,10 +1899,8 @@ def _get_msa_dcp_fp4_op(
         kv_cache.copy_(new_kv_cache)
         index_cache.copy_(new_index_cache)
         scale_cache.copy_(new_scale_cache)
-        if index_reuse is not None and am_select_op is not None:
-            out, index_reuse["selected"] = _fused_reuse(
-                am_select_op, fused_select_op, k.shape[0]
-            )(
+        if select_op is not None:
+            out, index_reuse["selected"] = select_op(
                 dcp_rank,
                 q,
                 kv_cache,

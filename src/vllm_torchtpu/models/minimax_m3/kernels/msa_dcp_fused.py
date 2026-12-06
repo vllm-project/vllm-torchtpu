@@ -221,6 +221,8 @@ def probe(spec: str | None = None) -> frozenset:
 # its own barrier, so the counts cannot run ahead).
 _COLLECTIVE_ID = 0
 _BLOCK_Q = msa_attention.SMALL_BATCH_BLOCK_Q
+# Candidates `_merge_parts` compares per loop step (code size vs loop overhead).
+_MERGE_UNROLL = 8
 # The largest step the fused call takes (VMEM and the unrolled key stores).
 # Steps attend in the unfused program's groups (`msa_dcp._SMALL_BATCH_PAGES_PER_STEP`,
 # `msa_dcp.DECODE_STEP_WIDTHS`; `fused_opt` "g32" excepted), so they stay bitwise.
@@ -306,6 +308,39 @@ def _wait(ref, sem):
     pltpu.make_async_copy(ref, ref, sem).wait()
 
 
+def _merge_parts(c_ref, topk, merge_ref):
+    """`msa_dcp.merge_packed_candidates` of the packed lists ``c_ref [parts,
+    T, 2 * topk]`` in VMEM: lists on sublanes, tokens on lanes, every place
+    ranked at once, the candidates read back a row at a time from
+    `merge_ref` ``[2, parts * topk, >= T]``. The same packed ``[T, 2 *
+    topk]`` (a real candidate's place is the number of real ones ahead of
+    it: a higher score, or the same score and a lower block)."""
+    lists = [c_ref[p].T for p in range(c_ref.shape[0])]  # [2 * topk, T] each
+    s = jnp.concatenate([c[:topk] for c in lists], axis=0)
+    b = jnp.concatenate([c[topk:] for c in lists], axis=0)
+    num_tokens = s.shape[1]
+    merge_ref[0, :, :num_tokens] = s
+    merge_ref[1, :, :num_tokens] = b
+    real = s > msa_dcp._NEG_INF
+
+    def count(j, place):
+        s_j = merge_ref[0, pl.ds(j, 1), :num_tokens]
+        b_j = merge_ref[1, pl.ds(j, 1), :num_tokens]
+        ahead = (s_j > msa_dcp._NEG_INF) & ((s_j > s) | ((s_j == s) & (b_j < b)))
+        return place + ahead.astype(jnp.int32)
+
+    place = jax.lax.fori_loop(
+        0, s.shape[0], count, jnp.zeros(s.shape, jnp.int32), unroll=_MERGE_UNROLL
+    )
+    place = jnp.where(real, place, topk)
+    picks = [
+        jnp.max(jnp.where(place == k, x, empty), axis=0, keepdims=True)
+        for x, empty in ((s, msa_dcp._NEG_INF), (b, -1.0))
+        for k in range(topk)
+    ]
+    return jnp.concatenate(picks, axis=0).T
+
+
 def _device(axis, device, interpret):
     # The CPU interpreter's discharge of a remote DMA takes a bare index on a
     # 1-D mesh (its dict form gathers a tuple); TPU takes the named axis.
@@ -337,6 +372,8 @@ def _kernel_packed(
     three ``[T, 1]`` scratch refs last that the words are split into.
     `rows_ahead` ("rp"): the scalar prefetch also holds, from word 4, the
     table word of each table-row ring slot's early window copy (-1 none)."""
+    if kwargs.pop("parts_build", False):  # the last scratch: `_merge_parts`'
+        kwargs["merge_ref"], refs = refs[-1], refs[:-1]
     if from_scores is not None:  # "cs": the scores in, the local top-k here
         cand_own, *slot_scratch = refs[-8:]
         refs = refs[:-8]
@@ -402,7 +439,10 @@ def _kernel(
     buffers) absent for 8/16-bit caches, and the selection output present
     only for selection "return". `rows`: the page table is the input after
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
-    are the table-row ring (rows, semaphores, windows)."""
+    are the table-row ring (rows, semaphores, windows). `parts_build`: the
+    last scratch ref is `_merge_parts`' (after those)."""
+    if kwargs.pop("parts_build", False):  # the last scratch: `_merge_parts`'
+        kwargs["merge_ref"], refs = refs[-1], refs[:-1]
     if rows:
         kwargs["table_rows"] = refs[-3:]
         refs = refs[:-3]
@@ -432,7 +472,8 @@ def _body(
     tile_offset_ref,  # [1] zero (read by no index map here)
     # in
     q_ref,  # [Hl, T, D] this rank's query heads (rotated for a 4-bit cache)
-    cand_ref,  # [T, 2 * topk] f32 this rank's packed candidates
+    cand_ref,  # [T, 2 * topk] f32 this rank's packed candidates, or [parts, T,
+    # 2 * topk] packed lists over disjoint blocks (`msa_dcp.split_merge`'s)
     local_page_ref,  # [T, 1] page key of each token's own block on this rank, -1 none
     local_limit_ref,  # [T, 1] visible slots of that page
     base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding tokens
@@ -483,6 +524,7 @@ def _body(
     rows_ahead=None,
     async_in=None,
     cand_fill=None,
+    merge_ref=None,  # VMEM [2, parts * topk, >= T] f32 (`_merge_parts`)
     levers: frozenset = frozenset(),
     pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
     step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
@@ -536,6 +578,15 @@ def _body(
     xin = "noxin" not in probes
     xout = "noxout" not in probes
 
+    # This rank's packed candidates, merged here (ahead of the barrier) from
+    # its parts' lists.
+    cand_own = cand_ref
+    if not given and len(cand_ref.shape) == 3:
+        if async_in is not None or cand_fill is not None:
+            raise ValueError("candidate parts: not with ai / cs")
+        cand_all[me] = _merge_parts(cand_ref, topk, merge_ref)
+        cand_own = cand_all.at[me]
+
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
     _SC.enter("x_bar")
@@ -563,7 +614,7 @@ def _body(
     if not xin:
         q_all[theirs] = q_ref[...]
         if not given:
-            cand_all[other] = cand_ref[...]
+            cand_all[other] = cand_own[...]
     if xin:
         _remote(
             q_ref,
@@ -576,7 +627,7 @@ def _body(
         ).start()
     if xin and not given:
         _remote(
-            cand_ref,
+            cand_own,
             cand_all.at[me],
             send_sem.at[1],
             recv_sem.at[1],
@@ -586,7 +637,7 @@ def _body(
         ).start()
     if async_in is None:
         q_all[mine_heads] = q_ref[...]
-        if not given:
+        if not given and cand_own is cand_ref:
             cand_all[me] = cand_ref[...]
     else:  # "ai": the inputs are in HBM; local copies beside the remote ones
         in_sems, after_inputs = async_in
@@ -778,7 +829,7 @@ def _body(
         for h in range(num_heads):
             o_ref[:, h * head_dim : (h + 1) * head_dim] = own_part[h].astype(o_ref.dtype)
         _SC.close()
-        _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout, tiled)
+        _final_waits(q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled)
         return
     first = me == 0
     if early_send:  # this rank's heads only: own lanes past the partner's,
@@ -827,7 +878,7 @@ def _body(
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
     _SC.close()
-    _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout, tiled)
+    _final_waits(q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled)
     if interpret and _CHECK_SEMS:
         # The page-ring semaphores are left out: the CPU interpreter leaves
         # them nonzero for the served (TPU-clean) configurations too, its
@@ -924,7 +975,9 @@ def fused_attend_and_merge(
     ``[T, 1, topk]`` int32, "given" takes it as `candidates`) in one Pallas call: the same arguments inside a ``shard_map`` over
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
-    [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
+    [T, 2 * topk]`` (or ``[parts, T, 2 * topk]``: packed lists over disjoint
+    blocks, merged in the call as `msa_dcp.split_merge` merges them; OPT "ai"
+    merges them in XLA first) -> its heads' merged (unrotated) output ``[T, Hl * D]``,
     bitwise equal to the unfused program's (`fused_opt` "pv1" / "g32": f32
     rounding apart)."""
     if dcp != 2:
@@ -1027,6 +1080,26 @@ def fused_attend_and_merge(
     if from_scores is not None and not (packed and selection == "candidates"
                                          and not async_inputs):
         raise ValueError("from_scores needs OPT pk (not ai) and selection candidates")
+    if candidates.ndim == 3 and selection != "given" and async_inputs:
+        # "ai" copies the candidates from HBM: the parts merge here.
+        candidates = msa_dcp.merge_packed_candidates(candidates.astype(jnp.float32), topk)
+    parts_build = candidates.ndim == 3 and selection != "given"
+    if parts_build and from_scores is not None:
+        raise ValueError("from_scores takes block scores, not candidate parts")
+    parts_scratch = (
+        [
+            pltpu.VMEM(
+                (
+                    2,
+                    candidates.shape[0] * topk,
+                    msa_attention_lse._round_up(num_tokens, 128),
+                ),
+                jnp.float32,
+            )
+        ]
+        if parts_build
+        else []
+    )
     if packed:
         num_sp = 1 if stream_rows else 2
         in_specs = (
@@ -1103,6 +1176,7 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((1,)),
             *rows_scratch,
             *pk_scratch,
+            *parts_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -1126,6 +1200,7 @@ def fused_attend_and_merge(
             ),
             fp4=fp4,
             selection=selection,
+            **({"parts_build": True} if parts_build else {}),
             rows=stream_rows,
             pair=pair,
             merge_t="mt" in opt,

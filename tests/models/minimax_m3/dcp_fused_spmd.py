@@ -103,9 +103,10 @@ def main():
     ctx = [int(x) for x in sys.argv[2].split(",")]
     pad, control = int(sys.argv[3]), sys.argv[4] == "1"
     rng = np.random.default_rng(len(ctx) * 7 + pad)
-    # "bigtable": 1024 table pages a sequence (a table past one 24-row window).
+    # "bigtable": 1024 table pages a sequence (a table past one 24-row window);
+    # "pps128": served-like block-table rows (a multiple of 128 entries).
     num_tokens, num_real, meta, pages = step(
-        ctx, pad, rng, 1024 if "bigtable" in modes else 0
+        ctx, pad, rng, 1024 if "bigtable" in modes else 128 if "pps128" in modes else 0
     )
 
     def bf16(*shape):
@@ -158,6 +159,11 @@ def main():
         return np.asarray(out.astype(jnp.float32))
 
     cand = jnp.concatenate(cands)
+    for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
+        if m.startswith("opt="):
+            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
+    if "checksems" in modes:  # every DMA semaphore 0 at the fused call's exit
+        msa_dcp_fused._CHECK_SEMS = True
     if "reuse" in modes:
         # MSA index reuse (TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE): a Full layer
         # returns the merged selection, a Shared layer attends a given one;
@@ -166,6 +172,23 @@ def main():
         got, got_sel = run(msa_dcp_fused.fused_attend_and_merge, cand, selection="return")
         assert np.array_equal(want_sel, got_sel), "selection differs"
         assert int((want != got).sum()) == 0, "return: output differs"
+        if "parts" in modes:
+            # Each rank's candidates as 4 packed lists over disjoint blocks
+            # (`msa_dcp.split_merge`'s parts): merged in the fused call.
+            c = np.asarray(cand).reshape(DCP, num_tokens, 2 * TOPK)
+            parts = np.empty((DCP, 4, num_tokens, 2 * TOPK), np.float32)
+            parts[..., :TOPK], parts[..., TOPK:] = -np.inf, -1
+            for p in range(4):
+                n = len(range(p, TOPK, 4))
+                parts[:, p, :, :n] = c[:, :, p:TOPK:4]
+                parts[:, p, :, TOPK : TOPK + n] = c[:, :, TOPK + p :: 4]
+            got_p, sel_p = run(
+                msa_dcp_fused.fused_attend_and_merge,
+                jnp.asarray(parts.reshape(DCP * 4, num_tokens, 2 * TOPK)),
+                selection="return",
+            )
+            assert np.array_equal(sel_p, got_sel), "parts: selection differs"
+            assert int((got_p != got).sum()) == 0, "parts: output differs"
         assert np.isfinite(want).all() and np.abs(want).max() > 0
         sel = jnp.asarray(want_sel)
         # A Shared layer of the next step: other queries over the same selection.
@@ -181,14 +204,9 @@ def main():
         assert not np.array_equal(alt, got_g), "given: selection ignored"
         print("OK")
         return
-    if "checksems" in modes:  # every DMA semaphore 0 at the fused call's exit
-        msa_dcp_fused._CHECK_SEMS = True
     if "unsafe" in modes:  # keep the items pair mode drops (fault repro)
         msa_dcp_fused._ALLOW_UNSAFE_PAIR = True
     want = run(msa_dcp.attend_and_merge, cand)
-    for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
-        if m.startswith("opt="):
-            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
     if {"mutes", "mutpk", "mutrp"} & modes:  # a wrong half / column / window must show
         msa_dcp_fused._MUTATE_ES = "mutes" in modes
         msa_dcp_fused._MUTATE_PK = "mutpk" in modes
