@@ -52,16 +52,18 @@ FORMS = {
     "idx": ((33, 4, 256), "uint8", gf.TOKEN_MINOR),
 }
 
-# (dcp, form, placement, mutant). Meshes of 8 of the 16 host devices (fold 4
-# lanes x DCP 2): a mesh over every host device hangs in its collectives when
-# the process runs on 4 cores.
+# (dcp, form, placement, chunks, mutant). Meshes of 8 of the 16 host devices
+# (fold 4 lanes x DCP 2): a mesh over every host device hangs in its
+# collectives when the process runs on 4 cores.
 CASES = [
-    (2, "nope", "xla", None),
-    (2, "rope", "xla", None),
-    (2, "idx", "xla", None),
-    (2, "idx", "mxu", None),
+    (2, "nope", "xla", 1, None),
+    (2, "nope", "xla", 4, None),
+    (2, "rope", "xla", 1, None),
+    (2, "rope", "rows", 1, None),
+    (2, "idx", "xla", 1, None),
+    (2, "idx", "mxu", 1, None),
 ]
-MUTANTS = [(2, "nope", "xla", "peer")]
+MUTANTS = [(2, "nope", "xla", 1, "peer")]
 
 
 def plans() -> tuple[list[gf.FoldGroup], int, dict[int, int]]:
@@ -112,12 +114,35 @@ def test_plans_cover_the_in_place_and_head_group_cases():
 
 
 def test_placement_choices():
-    assert gp.placement_of(None, gf.TOKEN_MINOR) == "mxu"
-    assert gp.placement_of({gf.TOKEN_MINOR: "xla"}, gf.TOKEN_MINOR) == "xla"
+    geom = gf.FoldGeometry(fold=FOLD, page_tokens=PAGE, interleave=INTERLEAVE)
+    nope, rope, idx = (
+        gf.PoolForm(kind, shape, dtype) for shape, dtype, kind in FORMS.values()
+    )
+    assert [gp.default_placement(f, geom) for f in (nope, rope, idx)] == [
+        "xla",
+        "rows",
+        "mxu",
+    ]
+    assert gp.placement_of({gf.TOKEN_MINOR: "xla"}, idx, geom) == "xla"
+    assert gp.placement_of({gf.TOKEN_MAJOR: "xla"}, rope, geom) == "xla"
     with pytest.raises(ValueError, match="byte pages"):
-        gp.placement_of({gf.TOKEN_MAJOR: "mxu"}, gf.TOKEN_MAJOR)
+        gp.placement_of({gf.TOKEN_MAJOR: "mxu"}, nope, geom)
+    with pytest.raises(ValueError, match="two interleave runs"):
+        gp.placement_of({gf.TOKEN_MAJOR: "rows"}, nope, geom)
     with pytest.raises(ValueError, match="not one of"):
-        gp.placement_of({gf.TOKEN_MAJOR: "dma"}, gf.TOKEN_MAJOR)
+        gp.placement_of({gf.TOKEN_MAJOR: "dma"}, nope, geom)
+
+
+def test_rows_fold_equals_the_reference_fold():
+    geom = gf.FoldGeometry(fold=FOLD, page_tokens=PAGE, interleave=INTERLEAVE)
+    rng = np.random.default_rng(11)
+    pages = rng.integers(0, 2**32, (3 * FOLD, 32, 128), dtype=np.uint64).astype(
+        np.uint32
+    )
+    got = np.asarray(gp.fold_two_runs_a_row(pages, geom))
+    np.testing.assert_array_equal(
+        got, gf.fold_pages_reference(pages, gf.TOKEN_MAJOR, geom)
+    )
 
 
 def test_mxu_fold_equals_the_reference_fold():
@@ -137,7 +162,7 @@ def test_mxu_fold_equals_the_reference_fold():
 # ---------------------------------------------------------------------------
 
 
-def _check_case(dcp, form, placement, mutant) -> dict:
+def _check_case(dcp, form, placement, chunks, mutant) -> dict:
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh
@@ -210,6 +235,7 @@ def _check_case(dcp, form, placement, mutant) -> dict:
                 geom=geom,
                 dcp_size=dcp,
                 placement=placement,
+                chunks=chunks,
                 interpret=True,
             )
 
@@ -273,13 +299,13 @@ def _results() -> dict:
     return json.loads(lines[-1][len("RESULT ") :])
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda c: f"d{c[0]}-{c[1]}-{c[2]}")
+@pytest.mark.parametrize("case", CASES, ids=lambda c: f"d{c[0]}-{c[1]}-{c[2]}-c{c[3]}")
 def test_push_fold_equals_the_full_landing_fold_on_every_lane(case):
     result = _results()[json.dumps(list(case))]
     assert result["ok"], result
 
 
-@pytest.mark.parametrize("case", MUTANTS, ids=lambda c: f"d{c[0]}-{c[1]}-{c[3]}")
+@pytest.mark.parametrize("case", MUTANTS, ids=lambda c: f"d{c[0]}-{c[1]}-{c[4]}")
 def test_push_fold_catches_a_wrong_peer(case):
     result = _results()[json.dumps(list(case))]
     assert "error" not in result, result

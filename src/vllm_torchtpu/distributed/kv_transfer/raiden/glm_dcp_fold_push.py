@@ -34,12 +34,14 @@ at once, the fold program here runs three kernels:
 The exchange reads and writes only program temps, and only the placement
 writes the pool, after the exchange's waits; so a group whose landing block
 is its first target page folds in place, a head group's prefix page is never
-written, and the pool is no operand of the communicating kernel. The
-placement's permutation is ``placement["token_major"]`` for nope and rope
-pages and ``placement["token_minor"]`` for the SAL indexer pages: ``"xla"``,
-the transpose of ``glm_dcp_fold.fold_pages_jax``; or, for token-minor pages,
+written, and the pool is no operand of the communicating kernel.
+
+The placement's permutation, per pool form (``default_placement``): ``"xla"``,
+the transpose of ``glm_dcp_fold.fold_pages_jax``, for pages of one token a
+row (nope); ``"rows"``, row moves and a half-row lane roll that keep the
+128-word rows whole, for pages of two interleave runs a row (packed rope);
 ``"mxu"``, one matmul of the pages' bytes in bf16 with the fold's one-hot
-permutation, exact for byte values.
+permutation, exact for byte values, for token-minor pages (SAL indexer).
 """
 
 from __future__ import annotations
@@ -63,16 +65,42 @@ DCP_AXIS = gl.DCP_AXIS
 # rank's (lane, DCP) coordinates.
 PUSH_OPERANDS = (*gl.LANE_OPERANDS, "coords")
 
-PLACEMENTS = ("xla", "mxu")
-DEFAULT_PLACEMENT: Mapping[str, str] = {gf.TOKEN_MAJOR: "xla", gf.TOKEN_MINOR: "mxu"}
+PLACEMENTS = ("xla", "rows", "mxu")
 
 
-def placement_of(placement: Mapping[str, str] | None, kind: str) -> str:
-    choice = (placement or DEFAULT_PLACEMENT).get(kind, DEFAULT_PLACEMENT[kind])
+def _two_runs_a_row(form: gf.PoolForm, geom: gf.FoldGeometry) -> bool:
+    rows = form.page_shape[0]
+    return (
+        form.kind == gf.TOKEN_MAJOR
+        and len(form.page_shape) == 2
+        and geom.page_tokens % rows == 0
+        and geom.page_tokens // rows == 2 * geom.interleave
+        and geom.fold % 2 == 0
+        and form.page_shape[1] % 2 == 0
+    )
+
+
+def default_placement(form: gf.PoolForm, geom: gf.FoldGeometry) -> str:
+    """The placement a pool form folds with (see the module docstring)."""
+    if form.kind == gf.TOKEN_MINOR:
+        return "mxu"
+    return "rows" if _two_runs_a_row(form, geom) else "xla"
+
+
+def placement_of(
+    placement: Mapping[str, str] | None, form: gf.PoolForm, geom: gf.FoldGeometry
+) -> str:
+    """``placement[form.kind]`` when given, else the form's default."""
+    choice = (placement or {}).get(form.kind) or default_placement(form, geom)
     if choice not in PLACEMENTS:
         raise ValueError(f"placement {choice!r} is not one of {PLACEMENTS}")
-    if choice == "mxu" and kind != gf.TOKEN_MINOR:
+    if choice == "mxu" and form.kind != gf.TOKEN_MINOR:
         raise ValueError("the mxu placement folds byte pages (token-minor) only")
+    if choice == "rows" and not _two_runs_a_row(form, geom):
+        raise ValueError(
+            f"the rows placement folds pages of two interleave runs a row; "
+            f"got {form.page_shape}"
+        )
     return choice
 
 
@@ -93,14 +121,17 @@ def _push_kernel(
     lanes: int,
     dcp_size: int,
     barrier: bool,
+    chunks: int,
 ):
-    """Pushes own[g] into recv[g * lanes + lane] on every lane of the shard."""
+    """Pushes own[g] into recv[g * lanes + lane] on every lane of the shard,
+    each page as ``chunks`` DMAs of equal row ranges."""
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     num = num_ref[0]
     lane, dcp = coords_ref[0], coords_ref[1]
+    rows = own_ref.shape[1] // chunks
 
     def peer(step: int) -> dict[str, Any]:
         return {
@@ -108,21 +139,23 @@ def _push_kernel(
             "device_id_type": pl.DeviceIdType.LOGICAL,
         }
 
-    def remote(g, step: int):
+    def src(g, c: int):
+        return own_ref.at[pl.ds(g, 1), pl.ds(c * rows, rows)]
+
+    def dst(g, c: int):
+        return recv_ref.at[pl.ds(g * lanes + lane, 1), pl.ds(c * rows, rows)]
+
+    def remote(g, step: int, c: int):
         return pltpu.make_async_remote_copy(
-            src_ref=own_ref.at[pl.ds(g, 1)],
-            dst_ref=recv_ref.at[pl.ds(g * lanes + lane, 1)],
+            src_ref=src(g, c),
+            dst_ref=dst(g, c),
             send_sem=send_sem,
             recv_sem=recv_sem,
             **peer(step),
         )
 
-    def local(g):
-        return pltpu.make_async_copy(
-            own_ref.at[pl.ds(g, 1)],
-            recv_ref.at[pl.ds(g * lanes + lane, 1)],
-            copy_sem,
-        )
+    def local(g, c: int):
+        return pltpu.make_async_copy(src(g, c), dst(g, c), copy_sem)
 
     # num is the same on every lane of the shard (one step table for all), so
     # a program without groups skips the barrier on every lane alike.
@@ -138,17 +171,19 @@ def _push_kernel(
 
         @pl.loop(0, num)
         def _start(g):
-            local(g).start()
-            for step in range(1, lanes):
-                remote(g, step).start()
+            for c in range(chunks):
+                local(g, c).start()
+                for step in range(1, lanes):
+                    remote(g, step, c).start()
 
         @pl.loop(0, num)
         def _wait(g):
-            local(g).wait()
-            for step in range(1, lanes):
-                copy = remote(g, step)
-                copy.wait_send()
-                copy.wait_recv()
+            for c in range(chunks):
+                local(g, c).wait()
+                for step in range(1, lanes):
+                    copy = remote(g, step, c)
+                    copy.wait_send()
+                    copy.wait_recv()
 
 
 def exchange_push(
@@ -159,17 +194,21 @@ def exchange_push(
     lanes: int,
     dcp_size: int,
     barrier: bool = True,
+    chunks: int = 1,
     interpret: bool = False,
 ) -> Any:
     """``[G * lanes, *page]`` from each lane's ``[G, *page]``: row
     ``g * lanes + q`` is lane q's slot of group g, on every lane of the shard.
-    Rows of groups at or past ``num_land[0]`` are left unwritten."""
+    Rows of groups at or past ``num_land[0]`` are left unwritten. A page goes
+    as ``chunks`` DMAs (a divisor of its leading dimension)."""
     import jax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
+    if own.shape[1] % chunks:
+        raise ValueError(f"{chunks} chunks do not divide a page of {own.shape[1:]}")
     kernel = functools.partial(
-        _push_kernel, lanes=lanes, dcp_size=dcp_size, barrier=barrier
+        _push_kernel, lanes=lanes, dcp_size=dcp_size, barrier=barrier, chunks=chunks
     )
     groups = own.shape[0]
     params = (
@@ -226,6 +265,34 @@ def fold_token_minor_mxu(staging: Any, geom: gf.FoldGeometry) -> Any:
     return y.astype(staging.dtype).reshape(n, *page_shape)
 
 
+def fold_two_runs_a_row(staging: Any, geom: gf.FoldGeometry) -> Any:
+    """``glm_dcp_fold.fold_pages_jax`` for token-major pages of two interleave
+    runs a row (packed rope ``[P / 8, words]`` at interleave 4), keeping every
+    row whole.
+
+    Destination page h takes run ``fold * k + q`` from slot q's run
+    ``MM * h + k``. With ``q = 2b + ct`` and ``k = 2a + cs`` that is
+    destination row ``fold * a + (fold / 2) * cs + b``, half ct, from slot q's
+    row ``(MM / 2) * h + a``, half cs: per destination row one half from each
+    of slots 2b and 2b + 1, both the same half cs of their row, moved by a
+    lane roll of half a row.
+    """
+    import jax.numpy as jnp
+
+    g = geom.fold
+    n, rows, width = staging.shape
+    groups = n // g
+    s = staging.reshape(groups, g // 2, 2, g, geom.chunk_run // 2, width)
+    a, b = s[:, :, 0], s[:, :, 1]
+    low = jnp.arange(width) < width // 2
+    half = width // 2
+    t0 = jnp.where(low, a, jnp.roll(b, half, axis=-1))
+    t1 = jnp.where(low, jnp.roll(a, -half, axis=-1), b)
+    # [G, b, h, a, cs, words] -> [G, h, a, cs, b, words]
+    t = jnp.transpose(jnp.stack([t0, t1], axis=-2), (0, 2, 3, 4, 1, 5))
+    return t.reshape(n, rows, width)
+
+
 def push_fold_pool_jax(
     pool: Any,
     num_land: Any,
@@ -241,6 +308,7 @@ def push_fold_pool_jax(
     dcp_size: int,
     placement: str = "xla",
     barrier: bool = True,
+    chunks: int = 1,
     interpret: bool = False,
 ) -> Any:
     """Folds one pool in place on one rank, inside shard_map over the lane
@@ -253,10 +321,13 @@ def push_fold_pool_jax(
         lanes=geom.fold,
         dcp_size=dcp_size,
         barrier=barrier,
+        chunks=chunks,
         interpret=interpret,
     )
     if placement == "mxu":
         folded = fold_token_minor_mxu(recv, geom)
+    elif placement == "rows":
+        folded = fold_two_runs_a_row(recv, geom)
     else:
         folded = gf.fold_pages_jax(recv, kind, geom)
     return gf.scatter_rows_into(folded, pool, num_writes, src, dst, interpret=interpret)
@@ -275,6 +346,7 @@ def _push_pool_fold_op(
     placement: str,
     chained: bool,
     barrier: bool,
+    chunks: int,
 ):
     """The donating remote-DMA fold op of one pool form.
 
@@ -314,6 +386,7 @@ def _push_pool_fold_op(
             dcp_size=dcp_size,
             placement=placement,
             barrier=barrier,
+            chunks=chunks,
         )
         if chained:
             new_pool, num_land = jax.lax.optimization_barrier((new_pool, num_land))
@@ -350,7 +423,8 @@ def _push_pool_fold_op(
     name = (
         f"pallas::glm_dcp_fold_push_{form.kind}_{shape}_{form.dtype}_g{geom.fold}"
         f"_{placement}{'_chained' if chained else ''}"
-        f"{'' if barrier else '_nobarrier'}_{digest}"
+        f"{'' if barrier else '_nobarrier'}{f'_c{chunks}' if chunks > 1 else ''}"
+        f"_{digest}"
     )
     return sharded_jax_op(
         name,
@@ -371,6 +445,7 @@ def _push_fold_step_program(
     placements: tuple[str, ...],
     chained: bool,
     barrier: bool,
+    chunks: int,
 ):
     """One compiled program folding every pool of a rank with the push
     exchange, its operands cut from a step table inside the graph. Each pool
@@ -380,7 +455,15 @@ def _push_fold_step_program(
     import torch
 
     ops = [
-        _push_pool_fold_op(form, geom, mesh, placement, chained, barrier)
+        _push_pool_fold_op(
+            form,
+            geom,
+            mesh,
+            placement,
+            chained,
+            barrier,
+            chunks if form.page_shape[0] % chunks == 0 else 1,
+        )
         for form, placement in zip(forms, placements, strict=True)
     ]
     gf._raise_recompile_limit()
@@ -431,12 +514,14 @@ def push_fold_step_program(
     placement: Mapping[str, str] | None = None,
     chained: bool = True,
     barrier: bool = True,
+    chunks: int = 1,
 ) -> PushFoldProgram:
     """The compiled push fold program over pools of these forms, for the
-    global rank ``rank`` of the DCP mesh."""
-    placements = tuple(placement_of(placement, form.kind) for form in forms)
+    global rank ``rank`` of the DCP mesh. A page whose leading dimension
+    ``chunks`` divides goes as that many DMAs."""
+    placements = tuple(placement_of(placement, form, geom) for form in forms)
     run = _push_fold_step_program(
-        tuple(forms), geom, mesh, placements, chained, barrier
+        tuple(forms), geom, mesh, placements, chained, barrier, chunks
     )
     dcp_size = int(mesh.shape[DCP_AXIS])
     return PushFoldProgram(run=run, coords=push_coords(rank, dcp_size, device))
