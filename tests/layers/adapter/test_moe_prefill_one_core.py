@@ -655,6 +655,131 @@ def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
     assert not any(n.startswith(absent) for n in names), names
 
 
+def _served_cpu_operands(tokens: int):
+    """The op's operands at GLM-5.2's TP1 shapes as CPU tensors. Each 256-expert
+    weight and scale is one expert broadcast over the expert dim (stride 0), so
+    nothing that large is allocated: the pallas call reads shapes, dtypes and
+    the last dim's stride, and the kernel call below is recorded, not run."""
+    experts = 256
+    return (
+        torch.zeros((tokens, H), dtype=torch.bfloat16),
+        torch.empty((1, H, INTER), dtype=FP4_X2).expand(experts, -1, -1),
+        torch.empty((1, INTER, H // 2), dtype=FP4_X2).expand(experts, -1, -1),
+        torch.zeros((1, H // 512, 1, 2 * INTER), dtype=torch.float32).expand(
+            experts, -1, -1, -1
+        ),
+        torch.zeros((1, INTER // 512, 1, H), dtype=torch.float32).expand(
+            experts, -1, -1, -1
+        ),
+        torch.zeros((tokens, TOPK), dtype=torch.bfloat16),
+        torch.zeros((tokens, TOPK), dtype=torch.int32),
+        torch.zeros((), dtype=torch.int32),
+    )
+
+
+@needs_fp4
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
+def test_the_armed_op_runs_torch_tpus_pallas_call_on_cpu(monkeypatch, tokens):
+    """On a TPU, the compiled graph calls the op through torch's dispatcher into
+    torch_tpu's pallas call. For a new bucket it exports the body, registers the
+    module in torch_tpu's kernel registry under the op's name and the module's
+    fingerprint, makes the output placeholders and calls the kernel; the next
+    MoE layer with the same shapes finds the kernel registered and only calls
+    it. This calls the op that arming builds twice per bucket on CPU tensors,
+    through all of that and the real registry. Only the TPU parts are replaced:
+    the output placeholders are made on CPU and the kernel call is recorded."""
+    from torch_tpu._internal.pallas import pallas as tt
+
+    for name, value in (
+        ("USE_MOE_SPARSE_CORE", "1"),
+        ("TPU_MOE_SKIP_PADDED_TOKENS", "1"),
+        ("TPU_MOE_ONEHOT_SORTFREE", "1"),
+        ("ONEHOT_MOE_PERMUTE_THRESHOLD", "2048"),
+    ):
+        monkeypatch.setenv(name, value)
+    edge = envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS)
+    op = mod._get_op(edge, mod._gmm_statics(topk=TOPK, activation="silu"))
+    call = op._init_fn
+    export = call.exported
+    exports = []
+
+    def counted_export(*args, **kwargs):
+        exports.append(1)
+        return export(*args, **kwargs)
+
+    kernel_calls = []
+
+    def record_kernel_call(
+        name, fingerprint, inputs, output_shapes, donate_argnums, device_assignment
+    ):
+        kernel_calls.append(
+            {
+                "kernel": (name, fingerprint),
+                "inputs": [(t.dtype, tuple(t.shape)) for t in inputs],
+                "outputs": [(o.dtype, tuple(o.shape)) for o in output_shapes],
+                "donate": list(donate_argnums),
+                "devices": list(device_assignment),
+            }
+        )
+        return [torch.empty(o.shape, dtype=o.dtype) for o in output_shapes]
+
+    registry = tt.tpu_torch_pallas
+    monkeypatch.setattr(call, "exported", counted_export)
+    monkeypatch.setattr(
+        tt,
+        "tpu_torch_pallas",
+        SimpleNamespace(
+            register_custom_kernel=registry.register_custom_kernel,
+            lookup_custom_kernel=registry.lookup_custom_kernel,
+            call_custom_kernel=record_kernel_call,
+        ),
+    )
+    monkeypatch.setattr(
+        tt, "torch_placeholder", functools.partial(tt.torch_placeholder, device="cpu")
+    )
+    operands = _served_cpu_operands(tokens)
+    chip = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=chip)
+    with jax.sharding.use_abstract_mesh(mesh):
+        outs = [op(*operands), op(*operands)]
+
+    assert [(o.dtype, tuple(o.shape)) for o in outs] == [
+        (torch.bfloat16, (tokens, H))
+    ] * 2
+    assert len(exports) == 1  # the second call found the kernel registered
+    name, fingerprint = kernel_calls[0]["kernel"]
+    assert name == call.name
+    assert name.startswith("pallas::fused_moe_prefill_one_core_")
+    assert re.fullmatch(r"[0-9a-f]{32}", fingerprint)
+    assert registry.lookup_custom_kernel(name, fingerprint)
+    # Both calls pass the 8 operands in schema order (the 0-d experts_start
+    # last), donate nothing and name no devices.
+    assert kernel_calls == 2 * [
+        {
+            "kernel": (name, fingerprint),
+            "inputs": [(t.dtype, tuple(t.shape)) for t in operands],
+            "outputs": [(torch.bfloat16, (tokens, H))],
+            "donate": [],
+            "devices": [],
+        }
+    ]
+
+    # The registered module keeps all 8 parameters, so the 8 tensors match it,
+    # although neither branch reads experts_start; a second export gives the
+    # same fingerprint.
+    norm_args, norm_kwargs = call._normalize_invocation_args(operands, {})
+    jax_args, jax_kwargs = call._get_jax_placeholders(norm_args, norm_kwargs)
+    with (
+        jax.sharding.use_abstract_mesh(mesh),
+        jax._src.config.export_ignore_forward_compatibility(True),
+    ):
+        exported = export(*jax_args, **jax_kwargs)
+    assert exported.module_kept_var_idx == tuple(range(8))
+    assert len(exported.in_avals) == 8
+    normalized = tt._normalize_mlir_module(exported.mlir_module())
+    assert tt._fingerprint_normalized_mlir(normalized) == fingerprint
+
+
 # ==============================================================================
 # Arming keeps nothing of the layer: the released MTP MLP is still freed
 # ==============================================================================
