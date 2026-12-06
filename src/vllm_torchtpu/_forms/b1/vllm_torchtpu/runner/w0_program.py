@@ -10,6 +10,14 @@ does), ``rev`` (its commit; a ``REV`` file in the root must agree),
 config is built as Compare's ``serve_config`` lays it, at the engine's
 request slots and pool pages.
 
+Paths are named relative to the workspace root, ``TPU_MK_PROGRAM_ROOT``
+(the workspace on the VM, the share's mount in a pod): the program file's
+``root``, ``plan`` and ``module`` resolve against it (the store's files
+sit beside ``module``), and the plan's own inputs stay as the plan names
+them, with the root handed to Compare's ``serve_config`` and
+``StepServe`` where they take one and set in the process's environment. A
+plan that names an absolute path is refused by name.
+
 The spec follows ``StepServe.jax_fn``'s call form one argument for one
 operand: ``rows`` -> streams; ``pool`` -> the engine's one pool tensor
 (Compare's entry lays it at gdn_pool, qsa_pool and qsai_cpool); the static
@@ -170,21 +178,65 @@ class ProgramFile:
     walk_order: tuple[int, ...] | None = None
 
     @classmethod
-    def read(cls, path: str) -> ProgramFile:
+    def read(cls, path: str, root: str | None = None) -> ProgramFile:
+        """The program file, its ``root``, ``plan`` and ``module`` resolved
+        against the workspace root ``root`` when given (an absolute path
+        stays as it is)."""
         with open(path) as fh:
             d = json.load(fh)
         missing = [k for k in ("root", "rev", "plan", "step") if not d.get(k)]
         if missing:
             raise W0ProgramError(f"VLLM_TPU_W0_PROGRAM {path}: missing {missing}")
+
+        def at(p: str | None) -> str | None:
+            return p if p is None or root is None else os.path.join(root, p)
+
         return cls(
-            str(d["root"]),
+            str(at(str(d["root"]))),
             str(d["rev"]),
-            str(d["plan"]),
+            str(at(str(d["plan"]))),
             str(d["step"]),
             d.get("walk_snap"),
-            d.get("module"),
+            at(d.get("module")),
             tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
         )
+
+
+ROOT_ENV = "TPU_MK_PROGRAM_ROOT"
+
+
+def program_root() -> str:
+    """The workspace root the program's paths are named relative to."""
+    from vllm_torchtpu import envs
+
+    root = envs.TPU_MK_PROGRAM_ROOT
+    if not root:
+        raise W0ProgramError(
+            f"{ROOT_ENV} is not set: the program's paths are named relative to the "
+            "workspace root (the workspace on the VM, the share's mount in a pod)"
+        )
+    root = os.path.abspath(os.path.expanduser(root))
+    if not os.path.isdir(root):
+        raise W0ProgramError(f"{ROOT_ENV} {root!r} is not a directory")
+    return root
+
+
+def absolute_paths(value: Any, name: str = "") -> list[str]:
+    """The names (dotted keys, list indices) of every string in ``value``
+    that is an absolute or home-relative path."""
+    if isinstance(value, str):
+        return [name] if value.startswith(("/", "~")) else []
+    if isinstance(value, dict):
+        return [
+            p
+            for k, v in value.items()
+            for p in absolute_paths(v, f"{name}.{k}" if name else str(k))
+        ]
+    if isinstance(value, (list, tuple)):
+        return [
+            p for i, v in enumerate(value) for p in absolute_paths(v, f"{name}[{i}]")
+        ]
+    return []
 
 
 def import_snapshot(root: str, rev: str):
@@ -205,12 +257,27 @@ def import_snapshot(root: str, rev: str):
 
 
 def plan_config(plan: str, step: str) -> dict:
+    """The plan step's config; a config naming an absolute path is refused,
+    each such entry by name (its inputs are named relative to the workspace
+    root)."""
     with open(plan) as fh:
         d = json.load(fh)
     for s in d.get("steps", []):
         if s.get("name") == step:
+            bad = absolute_paths(s["config"])
+            if bad:
+                raise W0ProgramError(
+                    f"plan {plan} step {step!r} names absolute paths at {bad}: its "
+                    f"inputs are named relative to the workspace root ({ROOT_ENV})"
+                )
             return dict(s["config"])
     raise W0ProgramError(f"plan {plan}: no step {step!r}")
+
+
+def _with_root(fn: Any, root: str) -> dict:
+    import inspect
+
+    return {"root": root} if "root" in inspect.signature(fn).parameters else {}
 
 
 def dtype_name(dtype: Any) -> str:
@@ -262,7 +329,9 @@ class StepServeProgram:
         """The program file's plan step built as ``serve_config`` lays it at the
         engine's request slots, pool pages and EP mesh order (the rank at each
         mesh index, an input of the build from v2-cmp-w0serve 8b33b0570)."""
-        conf = ProgramFile.read(path)
+        root = program_root()
+        os.environ[ROOT_ENV] = root
+        conf = ProgramFile.read(path, root)
         ss = import_snapshot(conf.root, conf.rev)
         emit = importlib.import_module("bottomup.core.emit")
         words = {}
@@ -282,6 +351,7 @@ class StepServeProgram:
             start_layer=1,
             pool_pages=binding.pool_pages,
             **words,
+            **_with_root(ss.serve_config, root),
         )
         # A stored module's step is declared only (no kernel traced, L293),
         # with the built kernels' tables and the call form's inputs from the
@@ -292,9 +362,16 @@ class StepServeProgram:
             stored = {}
             if "stored" in inspect.signature(ss.StepServe.declared).parameters:
                 stored["stored"] = conf.module
-            serve = ss.StepServe.declared(cfg, ranks=binding.tp, **stored)
+            serve = ss.StepServe.declared(
+                cfg,
+                ranks=binding.tp,
+                **stored,
+                **_with_root(ss.StepServe.declared, root),
+            )
         else:
-            serve = ss.StepServe(cfg, ranks=binding.tp)
+            serve = ss.StepServe(
+                cfg, ranks=binding.tp, **_with_root(ss.StepServe, root)
+            )
         settings = None
         if hasattr(ss, "compare_settings"):
             settings = (ss.process_settings, ss.compare_settings)

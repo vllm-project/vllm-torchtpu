@@ -555,6 +555,74 @@ def test_program_file_and_snapshot_checks(tmp_path):
         wp.plan_config(str(plan), "t")
 
 
+def test_plan_naming_an_absolute_path_is_refused_by_name(tmp_path):
+    """The plan's inputs are named relative to the workspace root; the load
+    refuses a step config naming an absolute path, each entry by name."""
+    plan = tmp_path / "plan.json"
+    cfg = {
+        "rows": 256,
+        "l3_spec": "/home/u/workspace/tmp/v2-compare/n64th/spec.json.pack",
+        "parts": [{"dir": "tmp/v2-compare/plants/p3/n64"}, {"dir": "~/w/x"}],
+    }
+    plan.write_text(json.dumps({"steps": [{"name": "s", "config": cfg}]}))
+    with pytest.raises(wp.W0ProgramError, match=r"\['l3_spec', 'parts\[1\].dir'\]"):
+        wp.plan_config(str(plan), "s")
+    cfg["l3_spec"] = "tmp/v2-compare/n64th/spec.json.pack"
+    cfg["parts"][1]["dir"] = "tmp/w/x"
+    plan.write_text(json.dumps({"steps": [{"name": "s", "config": cfg}]}))
+    assert wp.plan_config(str(plan), "s") == cfg
+
+
+def test_program_root_is_required(monkeypatch, tmp_path):
+    monkeypatch.delenv("TPU_MK_PROGRAM_ROOT", raising=False)
+    with pytest.raises(wp.W0ProgramError, match="TPU_MK_PROGRAM_ROOT is not set"):
+        wp.program_root()
+    monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", str(tmp_path / "none"))
+    with pytest.raises(wp.W0ProgramError, match="not a directory"):
+        wp.program_root()
+    monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", str(tmp_path))
+    assert wp.program_root() == str(tmp_path)
+
+
+def test_one_store_resolved_under_two_roots(tmp_path, monkeypatch):
+    """One program file and one store, named relative to the workspace root,
+    resolve under the VM's root and under a pod's mount of the same tree
+    (another path), and bind the same module."""
+    import shutil
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    vm = tmp_path / "vm" / "workspace"
+    store = vm / "tmp" / "v2-compare" / "cmp-w0serve" / "data" / "store"
+    store.mkdir(parents=True)
+    side, key = _store(store, _program(), flags=FLAGS)
+    prog = vm / "tmp" / "w0.json"
+    prog.write_text(
+        json.dumps(
+            {
+                "root": "tmp/v2-compare/cmp-w0serve/snap/630806cc1",
+                "rev": "630806cc1",
+                "plan": "tmp/v2-compare/cmp-w0serve/plans/w0s.json",
+                "step": "w0s-eng",
+                "module": f"tmp/v2-compare/cmp-w0serve/data/store/{key}.json",
+            }
+        )
+    )
+    pod = tmp_path / "mnt" / "workspace"
+    shutil.copytree(vm, pod)
+    bound = []
+    for root in (vm, pod):
+        conf = wp.ProgramFile.read(str(root / "tmp" / "w0.json"), str(root))
+        assert conf.module == str(
+            root / "tmp/v2-compare/cmp-w0serve/data/store" / f"{key}.json"
+        )
+        assert conf.plan.startswith(str(root)) and conf.root.startswith(str(root))
+        p = _program(module=conf.module)
+        bound.append((p.module, p.side["key"], [o.name for o in p.spec.operands]))
+    assert bound[0][1] == bound[1][1] == key
+    assert bound[0][2] == bound[1][2]
+    assert bound[0][0].startswith(str(vm)) and bound[1][0].startswith(str(pod))
+
+
 def test_write_set_kv_class_as_paired_planes():
     serve = FakeServe()
     base = serve.write_set()
@@ -1022,8 +1090,12 @@ def test_fills_follow_the_fill_spec_and_a_new_lane_operand_is_host_filled():
 def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch):
     """A laid snapshot whose serve_config takes mesh_order gets the engine's
     order; one before the rank-order rule is refused for a non-identity
-    engine order. (A stand-in bottomup package, not Compare's.)"""
+    engine order. The program file names its paths relative to the
+    workspace root (TPU_MK_PROGRAM_ROOT), and a serve_config that takes the
+    root gets it. (A stand-in bottomup package, not Compare's.)"""
     import sys
+
+    monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", str(tmp_path))
 
     def lay(root, takes_order):
         pkg = root / "bottomup"
@@ -1034,8 +1106,12 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
         (pkg / "core" / "emit.py").write_text(
             "def table_len(n):\n    return max(int(n), 2)\n"
         )
-        arg = ", mesh_order=None" if takes_order else ""
-        set_ = "    c['mesh_order'] = mesh_order\n" if takes_order else ""
+        arg = ", mesh_order=None, root=None" if takes_order else ""
+        set_ = (
+            "    c['mesh_order'] = mesh_order\n    SEEN['root'] = root\n"
+            if takes_order
+            else ""
+        )
         (pkg / "compose" / "step_serve.py").write_text(
             "STATIC_PACK = 'serve:static'\n"
             "SEEN = {}\n"
@@ -1057,8 +1133,16 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
         plan = root / "plan.json"
         plan.write_text(json.dumps({"steps": [{"name": "s", "config": {"rows": 256}}]}))
         f = root / "w0.json"
+        rel = root.relative_to(tmp_path)
         f.write_text(
-            json.dumps({"root": str(root), "rev": "x", "plan": str(plan), "step": "s"})
+            json.dumps(
+                {
+                    "root": str(rel),
+                    "rev": "x",
+                    "plan": str(rel / "plan.json"),
+                    "step": "s",
+                }
+            )
         )
         return str(f)
 
@@ -1076,12 +1160,14 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
                 wp.StepServeProgram.load(
                     f, _binding(), mesh=None, axis="ep", mesh_order=order
                 )
-            seen = sys.modules["bottomup.compose.step_serve"].SEEN["cfg"]
-            assert seen["mesh_order"] == list(order)
+            ss = sys.modules["bottomup.compose.step_serve"]
+            assert ss.SEEN["cfg"]["mesh_order"] == list(order)
+            assert ss.SEEN["root"] == str(tmp_path)
+            assert os.environ["TPU_MK_PROGRAM_ROOT"] == str(tmp_path)
             # A program file naming a stored module declares the step only.
             with open(f) as fh:
                 d = json.load(fh)
-            d["module"] = str(root / "k.json")
+            d["module"] = str(root.relative_to(tmp_path) / "k.json")
             g = root / "w0m.json"
             g.write_text(json.dumps(d))
             with pytest.raises(RuntimeError, match="declared stand-in"):

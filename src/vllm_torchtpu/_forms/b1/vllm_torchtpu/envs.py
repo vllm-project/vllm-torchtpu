@@ -511,6 +511,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_STANDIN: float = 0.0
     VLLM_TPU_W0: str = ""
     VLLM_TPU_W0_PROGRAM: str = ""
+    TPU_MK_PROGRAM_ROOT: str = ""
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3364,6 +3365,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # q38 W0: a JSON file naming the program to bind (runner/w0_program.py:
     # snapshot root, REV, plan, step, walked snap); unset binds the test double.
     "VLLM_TPU_W0_PROGRAM": lambda: os.getenv("VLLM_TPU_W0_PROGRAM", "").strip(),
+    # q38 W0: the workspace root the program file's paths and its plan's inputs
+    # are named relative to (the workspace on the VM, the share's mount in a
+    # pod).
+    "TPU_MK_PROGRAM_ROOT": lambda: os.getenv("TPU_MK_PROGRAM_ROOT", "").strip(),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).
