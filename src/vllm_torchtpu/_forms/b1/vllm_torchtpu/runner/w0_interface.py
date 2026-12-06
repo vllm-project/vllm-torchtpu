@@ -201,14 +201,36 @@ class OutputSlot:
 
 @dataclasses.dataclass(frozen=True)
 class SpanClass:
-    """Pool rows the program writes, by class: each written page's rows
-    ``[0, span_rows)`` (GDN pages), ``regions`` the named row ranges the
-    shadow compare reports apart. A class without row spans (``span_rows``
-    None: Compare's QSA classes so far) cannot be saved."""
+    """Pool rows the program writes, by class: spans of ``span_rows`` rows
+    (GDN: each written page's rows from row 0; the paired QSA KV class: one
+    token row each). ``unit`` "rows": ``regions`` are named row ranges
+    compared as f32 words; "planes": ``regions`` are named byte planes
+    ``[lo, hi)`` of every word, compared as e4m3fn codes. A class without
+    row spans (``span_rows`` None) cannot be saved."""
 
     name: str
     span_rows: int | None
     regions: tuple[tuple[str, int, int], ...]
+    unit: str = "rows"
+
+
+def paired_planes(ordinal: int) -> tuple[int, int]:
+    """The byte planes (K, V) a QSA layer of ``ordinal`` writes in a paired KV
+    row ``[K_a, V_a, K_b, V_b]``: ``2 (o % 2)`` and ``2 (o % 2) + 1``; its
+    partner (served's pairs 3+7, 11+15, ...) keeps the other half
+    (Compare's ``qsa_math.paired_keep``, ``QSACfg.pair_off`` -1)."""
+    lo = 2 * (ordinal % 2)
+    return lo, lo + 1
+
+
+def kv_span_class() -> SpanClass:
+    """The paired QSA KV class: one token row a span, its four byte planes
+    reported apart by the parity of the ordinal that writes them."""
+    regions = []
+    for parity in ("even", "odd"):
+        k, v = paired_planes(0 if parity == "even" else 1)
+        regions += [(f"{parity}.K", k, k + 1), (f"{parity}.V", v, v + 1)]
+    return SpanClass("qsa_kv", 1, tuple(regions), unit="planes")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -276,6 +298,12 @@ class Program(Protocol):
     packer_uploads: int
     # Whether ``host_step`` can fill the program's host-filled operands.
     host_ready: bool
+    # Where the paired KV class's rows per layer pair come from
+    # (runner/w0_step.py ``KvSource``); None while there is no such source.
+    kv_source: Any
+    # The TP rank the program's statics take at each EP mesh index (Ruling
+    # 130 L608); None for a program that depends on no rank order.
+    rank_order: tuple[int, ...] | None
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]: ...
 
@@ -493,6 +521,8 @@ class TestDoubleProgram:
     __test__ = False  # not a pytest class
     packer_uploads = 0  # the norm is computed on the device
     host_ready = True
+    kv_source = None
+    rank_order = None
 
     def __init__(
         self, binding: Binding, *, page_rows: int, ssm_rows: int, conv_rows: int

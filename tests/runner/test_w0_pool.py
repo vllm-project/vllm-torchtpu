@@ -243,3 +243,57 @@ def test_compare_regions_need_no_tile_alignment():
         assert np.isclose(out[0, 4 * r], want[0]) and np.isclose(
             out[0, 4 * r + 1], want[1]
         )
+
+
+def _bytes_pool(seed=0, pages=PAGES, rows=ROWS):
+    """A pool of e4m3fn codes without NaN (low seven bits below 0x7F)."""
+    rng = np.random.default_rng(seed)
+    b = rng.integers(0, 256, size=(pages, rows, WIDTH, 4), dtype=np.int64)
+    b = np.where((b & 0x7F) == 0x7F, b - 1, b)
+    words = b[..., 0] | b[..., 1] << 8 | b[..., 2] << 16 | b[..., 3] << 24
+    return ((words + 2**31) % 2**32 - 2**31).astype(np.int32)
+
+
+def _set_byte(words, idx, plane, value):
+    w = int(words[idx]) & 0xFFFFFFFF
+    w = (w & ~(0xFF << (8 * plane))) | (value << (8 * plane))
+    words[idx] = np.int32(w - 2**32 if w >= 2**31 else w)
+
+
+def test_compare_planes_counts_code_steps_per_byte_plane():
+    """One-row spans of paired KV rows: a byte three codes off in plane 2
+    (the odd ordinal's K), a byte of opposite sign in plane 1, a NaN byte in
+    plane 3; plane 0 untouched. Each counts in its own plane only."""
+    a = _bytes_pool(5)
+    pages, rows = np.array([2, 9, -1]), np.array([3, 15, 0])
+    buf = np.stack([a[2, 3:4], a[9, 15:16], a[0, 0:1]]).copy()
+    b = buf.copy()
+    old = (int(b[0, 0, 7]) >> 16) & 0xFF
+    new = (old & 0x80) | (
+        ((old & 0x7F) + 3) % 0x7F if (old & 0x7F) < 0x7C else (old & 0x7F) - 3
+    )
+    _set_byte(b, (0, 0, 7), 2, new)
+    _set_byte(a, (9, 15, 1), 1, 0x05)
+    _set_byte(b, (1, 0, 1), 1, 0x83)
+    _set_byte(b, (1, 0, 9), 3, 0x7F)
+    out = np.asarray(
+        kp.compare_planes_local(
+            jnp.asarray(a),
+            jnp.asarray(b),
+            _i32(pages),
+            _i32(rows),
+            span_rows=1,
+            planes=(0, 1, 2, 3),
+            interpret=True,
+        )
+    )
+    assert out.shape == (8, kp.STAT_LANES)
+    assert out[0, 8:11].tolist() == [3.0, 1.0, 0.0]
+    assert out[0, 0:3].tolist() == [0.0, 0.0, 0.0] and out[0, 4:7].tolist() == [0, 0, 0]
+    assert out[1, 4:7].tolist() == [8.0, 1.0, 0.0]  # 0x05 against 0x83: 5 + 3
+    assert out[1, 12:15].tolist() == [kp.NAN_STEPS, 1.0, 1.0]
+    assert not out[2:].any()
+    for i, (pg, r) in enumerate(((2, 3), (9, 15))):
+        for k in range(4):
+            want = kp.plane_stats_np(a[pg, r : r + 1], b[i], k)
+            assert tuple(out[i, 4 * k : 4 * k + 3].astype(int)) == want

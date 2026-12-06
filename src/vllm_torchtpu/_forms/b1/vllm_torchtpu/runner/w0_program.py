@@ -26,8 +26,20 @@ allocated once. The call returns ``rows_io.OUTPUTS`` (the build's
 ``host_ready`` is False: Compare's QSA tables and step operands come from its
 host builder over its own recorded requests (``qsa.rank_operands`` over
 ``qsa_step.build``), which takes no engine step yet, so the bind refuses
-the program until that entry or a device fill exists. ``serve_ok`` is False:
-no stored module and no walked snap are bound yet.
+the program until that entry or a device fill exists (Ruling 128: the
+program's QSA tables become per owner, a page table per main-KV pair, one
+per compressed-key owner and the ring pages per layer; they ride the one
+packed upload until the device fill gathers them from the forward
+context's block tables). ``kv_source`` is None until those per-pair KV
+tables exist. ``serve_ok`` is False: no walked snap is bound yet.
+
+The stored module (L293): the program file's ``module`` names the sidecar
+``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. At load its
+key must be ``export_key`` of its own inputs, and every input the engine can
+derive must equal the engine's: the REV, the config, the call order and
+each argument's shape and dtype, the operand avals, the tables, the static
+layout, the libtpu flags the engine runs under, the jax, jaxlib and libtpu
+versions, and the parts' signatures where this process built the parts.
 """
 
 from __future__ import annotations
@@ -61,6 +73,17 @@ TORCH_DTYPES = {
 # Compare's dtypes the engine holds as another of the same width; the entry
 # bitcasts them back.
 BITCAST_AS = {"uint32": torch.int32}
+TORCH_NP = {t: n for n, t in TORCH_DTYPES.items()}
+
+
+def libtpu_flags() -> list[str]:
+    """The libtpu flags this process runs under."""
+    return os.environ.get("LIBTPU_INIT_ARGS", "").split()
+
+
+def _norm(x: Any) -> Any:
+    """``x`` as JSON keeps it (tuples as lists, keys sorted)."""
+    return json.loads(json.dumps(x, sort_keys=True, default=str))
 
 
 class W0ProgramError(RuntimeError):
@@ -74,6 +97,7 @@ class ProgramFile:
     plan: str
     step: str
     walk_snap: str | None = None
+    module: str | None = None
 
     @classmethod
     def read(cls, path: str) -> ProgramFile:
@@ -88,6 +112,7 @@ class ProgramFile:
             str(d["plan"]),
             str(d["step"]),
             d.get("walk_snap"),
+            d.get("module"),
         )
 
 
@@ -152,6 +177,8 @@ class StepServeProgram:
 
     packer_uploads = 0
     host_ready = False
+    kv_source = None
+    rank_order: tuple[int, ...] | None = None
 
     @classmethod
     def load(cls, path: str, binding: wi.Binding, *, mesh: Any, axis: str):
@@ -173,6 +200,7 @@ class StepServeProgram:
             table_len=emit.table_len,
             mesh=mesh,
             axis=axis,
+            export_key=ss.export_key,
         )
 
     def __init__(
@@ -185,10 +213,12 @@ class StepServeProgram:
         table_len: Any,
         mesh: Any,
         axis: str,
+        export_key: Any = None,
     ) -> None:
         self.serve = serve
         self.conf = conf
         self.members_checked = 0
+        self.win_checked = 0
         self.static_pack = static_pack
         self._table_len = table_len
         self.ranks = list(serve.db.ranks)
@@ -228,6 +258,16 @@ class StepServeProgram:
                 period=int(g["period"]),
                 layers=tuple(int(x) for x in g["layers"]),
             )
+        self.module = None
+        key = None
+        # The rank at each mesh index the build laid its rank statics for
+        # (Ruling 130 L608): the stored module's, else the config's, else the
+        # identity a build before that rule assumes.
+        self.rank_order = tuple(
+            int(r) for r in (serve.cfg.get("rank_order") or range(len(self.ranks)))
+        )
+        if conf.module:
+            key = self.check_export(conf.module, export_key, operands)
         self.spec = wi.ProgramSpec(
             binding=binding,
             write_form=wi.WRITE_FORM_PLAIN_REF,
@@ -238,11 +278,80 @@ class StepServeProgram:
             gdn_m=int(serve.cfg.get("gdn", {}).get("m", 1)),
             package=conf.root,
             rev=conf.rev,
-            export_key=None,
+            export_key=key,
             walk_snap=conf.walk_snap,
             serve_ok=False,
             gdn_fill=gdn_fill,
         )
+
+    # The stored module ---------------------------------------------------------------
+
+    def check_export(self, sidecar: str, export_key: Any, operands) -> str:
+        """The stored module's key, checked against its own inputs and against
+        everything the engine derives (module docstring); raises with every
+        field that differs."""
+        with open(sidecar) as fh:
+            side = json.load(fh)
+        key, stored = side["key"], side["inputs"]
+        if export_key(stored) != key:
+            raise W0ProgramError(
+                f"{sidecar}: key {key} is not export_key of its inputs"
+            )
+        order = [arg for arg, _, _ in self.form]
+        mine = self.serve.export_key_inputs(
+            self.conf.rev, flags=libtpu_flags(), order=order
+        )
+        mine["call_form"] = []
+        for o in operands:
+            shape, dtype = self.kernel_shape(o)
+            mine["call_form"].append(
+                {"arg": o.name, "shape": list(shape), "dtype": dtype}
+            )
+        mine["static_layout"] = {n: list(v) for n, v in self.layout.items()}
+        fields = [
+            "rev",
+            "config",
+            "order",
+            "avals",
+            "tables",
+            "jax",
+            "jaxlib",
+            "libtpu",
+        ]
+        fields += ["static_layout"] + (["parts"] if self.serve.builts else [])
+        if "rank_order" in stored:
+            fields.append("rank_order")
+            mine.setdefault("rank_order", list(self.rank_order))
+        bad = [f for f in fields if _norm(mine.get(f)) != _norm(stored.get(f))]
+        if sorted(mine["flags"]) != sorted(stored.get("flags") or []):
+            bad.append("flags")
+        form = [
+            {"arg": c["arg"], "shape": list(c["shape"]), "dtype": str(c["dtype"])}
+            for c in stored.get("call_form") or []
+        ]
+        if _norm(form) != _norm(mine["call_form"]):
+            bad.append("call_form")
+        if bad:
+            raise W0ProgramError(
+                f"the stored module {key} ({sidecar}) was not made from this program: "
+                f"{bad} differ"
+            )
+        module = os.path.join(os.path.dirname(sidecar), f"{key}.mlirbc")
+        if not os.path.exists(module):
+            raise W0ProgramError(f"the stored module {module} is missing")
+        self.module = module
+        if "rank_order" in stored:
+            self.rank_order = tuple(int(r) for r in stored["rank_order"])
+        return key
+
+    def kernel_shape(self, o: wi.OperandSlot) -> tuple[tuple[int, ...], str]:
+        """The per-rank shape and dtype the program's module takes for operand
+        ``o`` (Compare's form: an expert's array, a uint32 word as declared)."""
+        if o.role == "expert":
+            return self.kernel_shapes[o.name]
+        if o.name in self.bitcasts:
+            return tuple(o.shape), self.bitcasts[o.name]
+        return tuple(o.shape), TORCH_NP[o.dtype]
 
     # The spec ---------------------------------------------------------------------
 
@@ -277,7 +386,12 @@ class StepServeProgram:
         if role in ("weight", "scratch", "plant", "zero"):
             return wi.OperandSlot(arg, role, *self._declared(arg))
         if role == "expert":
-            self.kernel_shapes[arg] = self.inputs[arg]
+            shape, dtype = self.inputs[arg]
+            # StepServe from 219804042 takes a routed expert's w13 as the engine
+            # holds it and views it at the kernel's split inside jax_fn.
+            if hasattr(self.serve, "engine_shape"):
+                shape = tuple(int(d) for d in self.serve.engine_shape(arg))
+            self.kernel_shapes[arg] = (shape, dtype)
             return wi.OperandSlot(arg, "expert", (), None)
         raise W0ProgramError(
             f"call argument {arg!r} of role {role!r} has no engine binding"
@@ -331,7 +445,32 @@ class StepServeProgram:
             layers = model.model.layers
             attn = {li: layers[li].self_attn for li in self.spec.binding.qsa_layers}
             self.members_checked = check_members(tensors, attn, max(folds.values()))
+            self.win_checked = self.check_win(got, attn, tensors, folds)
         return {n: to_torch(a, device) for n, a in got.items()}
+
+    def check_win(self, got: dict, attn: dict, tensors: Any, folds: dict) -> int:
+        """Each folding QSA kind's packed in-projection, layer by layer,
+        against the engine's rows at Compare's ``qsa_win_columns`` (the
+        other members' gates where the fold reads them). Returns the blocks
+        checked."""
+        from vllm_torchtpu.runner import w0_weights as ww
+
+        db = self.serve.db
+        hidden = self.spec.binding.hidden
+        checked = 0
+        for c, world in folds.items():
+            cfg = db.qcfgs[c]
+            p, group = tensors.members(world)
+            blocks = self.win_columns(c, p)
+            win = np.asarray(got[f"win:{c}"])
+            for o, li in enumerate(self.serve.layers_by_kind[c]):
+                rows = ww.win_sources(tensors, attn[li], li, group, cfg.heads, cfg.hd)
+                checked += ww.check_win_columns(win[o], blocks, rows, hidden, li)
+        return checked
+
+    def win_columns(self, c: str, p: int) -> list:
+        sw = importlib.import_module("bottomup.compose.step_weights")
+        return sw.qsa_win_columns(self.serve.db.qcfgs[c], p, True)
 
     def fold_kinds(self) -> dict[str, int]:
         """{QSA kind: its DCP group size} of the kinds whose input projection
@@ -410,10 +549,14 @@ class StepServeProgram:
 
 
 def span_class(w: dict) -> wi.SpanClass:
-    """A ``StepServe.write_set`` entry as a span class (a class without row
-    spans keeps ``span_rows`` None)."""
+    """A ``StepServe.write_set`` entry as a span class: the paired KV class
+    (one token row a span) as its byte planes by the writing ordinal's
+    parity; any other as its named row regions (a class without row spans
+    keeps ``span_rows`` None)."""
+    rows = w.get("span_rows")
+    if w["class"] == "qsa_kv" and rows == 1:
+        return wi.kv_span_class()
     regions = tuple(
         (str(n), int(lo), int(hi)) for n, lo, hi in (w.get("regions") or ())
     )
-    rows = w.get("span_rows")
     return wi.SpanClass(str(w["class"]), None if rows is None else int(rows), regions)

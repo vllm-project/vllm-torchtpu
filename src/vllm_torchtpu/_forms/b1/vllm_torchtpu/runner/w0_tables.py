@@ -191,6 +191,24 @@ class HostPack:
         return out
 
 
+def kv_spans(
+    kvrow: np.ndarray, kvn: np.ndarray, page_rows: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The paired KV class's write set from the host's KV tables (Compare's
+    ``qsa_core.host_kv_tables``): for each layer pair ``p``, its first
+    ``kvn[p]`` rows ``kvrow[p, i]`` (pool row ids) as one-row spans, page
+    ``row // page_rows`` and row ``row % page_rows``, in request order;
+    (pages, rows) flattened pair-major, page -1 past each pair's count."""
+    kvrow = np.atleast_2d(np.asarray(kvrow, np.int64))
+    kvn = np.asarray(kvn, np.int64).reshape(-1)
+    if kvn.shape[0] != kvrow.shape[0]:
+        raise ValueError(f"W0 KV counts {kvn.shape} for {kvrow.shape[0]} pairs")
+    keep = np.arange(kvrow.shape[1])[None, :] < kvn[:, None]
+    pages = np.where(keep, kvrow // page_rows, -1).astype(np.int32)
+    rows = np.where(keep, kvrow % page_rows, 0).astype(np.int32)
+    return pages.reshape(-1), rows.reshape(-1)
+
+
 def ordered(
     tables: dict[str, torch.Tensor], names: Sequence[str]
 ) -> list[torch.Tensor]:

@@ -170,6 +170,8 @@ def _w0(f: Fixture, schedule):
     w.gdn_prefixes = list(LAYERS)
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
     w.host_pack = None
+    w.kv = None
+    w._runner = SimpleNamespace(device=torch.device("cpu"))
     w.gdn_class = SimpleNamespace(
         regions=tuple((f"r{i}", lo, hi) for i, (lo, hi) in enumerate(REGIONS))
     )
@@ -305,5 +307,132 @@ def test_a_shadow_step_after_the_plants_passes_again(monkeypatch, cpu):
 def test_shadow_step_refuses_duplicate_pages(monkeypatch, cpu):
     f = Fixture([[3, 5, 3, 30], [9, 11, 13, 31]])
     w = _w0(f, Schedule())
+    assert _run(f, w, monkeypatch, cpu) is None
+    assert torch.equal(f.pool, f.pool0)
+
+
+# The paired KV class --------------------------------------------------------------
+
+KV_ROWS = [33 * ROWS + 2, 33 * ROWS + 3, 35 * ROWS + 9, 0]  # three live, one pad
+
+
+def _kv_word(i):
+    """A paired KV row's word: four small positive e4m3fn codes."""
+    b = [(i * 7 + k) & 0x3F for k in range(4)]
+    return b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24
+
+
+class KvFixture(Fixture):
+    """The fixture with the program and stock also writing paired KV rows
+    (``KV_ROWS``, the first ``n``); ``kv_off`` moves the program's odd-ordinal
+    K byte by that many codes."""
+
+    def __init__(self, pages, n=3, kv_off=0):
+        super().__init__(pages)
+        self.n, self.kv_off = n, kv_off
+
+    def write_kv(self, off):
+        for i, row in enumerate(KV_ROWS[: self.n]):
+            page, r = divmod(row, ROWS)
+            w = _kv_word(i) + (off << 16)
+            self.pool[page, r, :] = int(np.int64(w).astype(np.int32))
+
+    def step(self, input_ids, positions, kw, plant, sink, host_pack=None):
+        out = super().step(input_ids, positions, kw, plant, sink, host_pack)
+        self.write_kv(self.kv_off)
+        return out
+
+    def stock(self, x, input_ids, positions, **kw):
+        out = super().stock(x, input_ids, positions, **kw)
+        self.write_kv(0)
+        return out
+
+
+def _kv(w, f):
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    def save(pool, buf, pages, rows):
+        buf.copy_(
+            _t(
+                kp.gather_spans_local(
+                    _j(pool), _j(buf), _j(pages), _j(rows), span_rows=1, interpret=True
+                )
+            )
+        )
+
+    def swap(pool, buf, pages, rows):
+        p, b = kp.swap_spans_local(
+            _j(pool), _j(buf), _j(pages), _j(rows), span_rows=1, interpret=True
+        )
+        pool.copy_(_t(p))
+        buf.copy_(_t(b))
+
+    def compare(pool, buf, pages, rows):
+        return _t(
+            kp.compare_planes_local(
+                _j(pool),
+                _j(buf),
+                _j(pages),
+                _j(rows),
+                span_rows=1,
+                planes=(0, 1, 2, 3),
+                interpret=True,
+            )
+        )
+
+    w.kv = w0_step.KvSave(
+        wi.kv_span_class(),
+        w0_step.KvSource(("qsa_kvrow",), ("qsa_kvn",), page_rows=ROWS),
+        torch.zeros((len(KV_ROWS), 1, WIDTH), dtype=torch.int32),
+        save=save,
+        swap=swap,
+        compare=compare,
+    )
+    w._host_arrays = lambda d: {
+        "qsa_kvrow": np.asarray(KV_ROWS, np.int32),
+        "qsa_kvn": np.asarray([f.n], np.int32),
+    }
+    w._upload = lambda arrays: None
+    return w
+
+
+def test_kv_rows_saved_swapped_compared_by_plane_and_left_as_stock(monkeypatch, cpu):
+    f = KvFixture(PAGES_OK)
+    w = _kv(_w0(f, Schedule()), f)
+    _run(f, w, monkeypatch, cpu)
+    assert w.verdicts == [(1, True, None)]
+    assert torch.equal(f.pool, f.stock_only())
+    # The pad entry's row (page 0) and every row past the live ones untouched.
+    assert torch.equal(f.pool[0], f.pool0[0])
+
+
+def test_kv_byte_off_by_two_codes_fails_its_plane(monkeypatch, cpu):
+    f = KvFixture(PAGES_OK, kv_off=2)
+    w = _kv(_w0(f, Schedule()), f)
+    seen = {}
+    verdict = w0_step.w0_check.shadow_verdict
+
+    def spy(**kw):
+        out = verdict(**kw)
+        seen["v"] = out
+        return out
+
+    monkeypatch.setattr(w0_step.w0_check, "shadow_verdict", spy)
+    _run(f, w, monkeypatch, cpu)
+    v = seen["v"]
+    assert not v.passed and any("odd.K: 2 code steps" in r for r in v.reasons)
+    planes = {e["plane"]: e for e in v.metrics["written_qsa_kv"]}
+    assert planes["odd.K"]["unequal_bytes"] == 3 * WIDTH
+    assert planes["even.K"]["unequal_bytes"] == 0
+    assert torch.equal(f.pool, f.stock_only())
+
+
+def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
+    f = KvFixture(PAGES_OK)
+    w = _kv(_w0(f, Schedule()), f)
+    w._host_arrays = lambda d: {
+        "qsa_kvrow": np.asarray([5 * ROWS + 1, 0, 0, 0], np.int32),
+        "qsa_kvn": np.asarray([1], np.int32),
+    }
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)

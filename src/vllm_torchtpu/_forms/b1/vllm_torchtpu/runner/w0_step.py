@@ -104,13 +104,14 @@ SAVE_ROWS = 512
 LOG_EVERY = 4096
 
 
-def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str):
+def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str, kv_source=None):
     """The bound program's spec against what this build binds; returns its
-    GDN write class. Refused: another write form or GDN m, a write class
-    without row spans or other than GDN (the shadow save cannot restore
-    it), GDN regions off served's page geometry, a GDN fill whose layers or
-    request slots are not the engine's, and serving a program that is not a
-    walked package allowed to serve."""
+    GDN write class. Refused: another write form or GDN m, a write class the
+    shadow save cannot restore (the paired KV class without a ``kv_source``
+    for its rows per layer pair; any other class but GDN), GDN regions off
+    served's page geometry, a GDN fill whose layers or request slots are not
+    the engine's, and serving a program that is not a walked package allowed
+    to serve."""
     from vllm_torchtpu.runner import w0_interface
 
     if spec.write_form != w0_interface.WRITE_FORM_PLAIN_REF:
@@ -119,14 +120,21 @@ def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str):
         )
     if spec.gdn_m != 1:
         raise RuntimeError(f"{ENV}: GDN at m {spec.gdn_m}; this build binds m 1")
+    kv_ok = kv_source is not None
     other = [
-        c.name for c in spec.span_classes if c.name != "gdn" or c.span_rows is None
+        c.name
+        for c in spec.span_classes
+        if c.span_rows is None
+        or not (
+            c.name == "gdn" or (c.name == "qsa_kv" and c.unit == "planes" and kv_ok)
+        )
     ]
     if other:
         raise RuntimeError(
             f"{ENV}: the program writes classes {other} that the shadow steps cannot "
             "save and restore: each needs its written rows as spans of the step "
-            "(page, first row, rows), from tables the step model has"
+            "(page, first row, rows) from tables the engine fills (qsa_kv: per "
+            "layer pair, from the per-owner tables; qsa_keys: no row rule yet)"
         )
     gdn = [c for c in spec.span_classes if c.name == "gdn"]
     if len(gdn) != 1:
@@ -164,6 +172,24 @@ def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str):
             f"{spec.serve_ok}) is not a walked package allowed to serve"
         )
     return cls
+
+
+def check_mesh_order(engine_order, program_order) -> None:
+    """The program lays each mesh index's rank statics (experts, DCP member,
+    row shard, level peers) from the TP rank its build was given at that
+    index (Ruling 130 L608); armed only when that order is the engine's EP
+    mesh order (``ep_mesh.ep_rank_order``: ascending device id on a tpu7x
+    host unless PCP, vLLM's DCP or MOE_FUSED_EP_SORTED_GATHER). A program
+    that names no order (the test double) takes any."""
+    if program_order is None:
+        return
+    if tuple(engine_order) != tuple(program_order):
+        raise RuntimeError(
+            f"{ENV}: the EP mesh holds TP ranks {tuple(engine_order)} at mesh "
+            f"indices 0..{len(tuple(engine_order)) - 1}; the program was built for "
+            f"{tuple(program_order)} (a host with another order needs its own "
+            "module)"
+        )
 
 
 def mode_and_schedule() -> tuple[str, Schedule]:
@@ -684,6 +710,53 @@ def swap_body(swap, pool, buf, pages):
     return pages[:1]
 
 
+@dataclasses.dataclass(frozen=True)
+class KvSource:
+    """Where a step's paired KV write set comes from: per layer pair, the
+    host operand holding its pool row ids and the one whose first entry is
+    their count (Compare's ``qsa_kvrow`` / ``qsa_kvn``)."""
+
+    kvrow: tuple[str, ...]
+    kvn: tuple[str, ...]
+    page_rows: int = SAVE_ROWS
+
+    def spans(self, host: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        rows = np.stack([np.asarray(host[n]).reshape(-1) for n in self.kvrow])
+        counts = np.asarray([int(np.asarray(host[n]).reshape(-1)[0]) for n in self.kvn])
+        return w0_tables.kv_spans(rows, counts, self.page_rows)
+
+
+@dataclasses.dataclass
+class KvSave:
+    """The shadow steps' save set of the paired KV class: its source, its
+    save buffer (one token row a span) and its gather, swap and byte-plane
+    compare programs."""
+
+    cls: Any
+    source: KvSource
+    buf: Any
+    save: Any = None
+    swap: Any = None
+    compare: Any = None
+
+
+def disjoint_spans(
+    gdn_pages: np.ndarray, kv_pages: np.ndarray, kv_rows: np.ndarray
+) -> str:
+    """Why a shadow step's spans cannot be saved and restored, or "": a GDN
+    page twice, a KV row twice, or a KV row on a GDN page."""
+    g = gdn_pages[gdn_pages >= 0]
+    if len(np.unique(g)) != len(g):
+        return f"{len(g)} GDN spans hold duplicate pages"
+    used = kv_pages >= 0
+    kv = kv_pages[used].astype(np.int64) * SAVE_ROWS + kv_rows[used]
+    if len(np.unique(kv)) != len(kv):
+        return f"{len(kv)} KV spans hold duplicate rows"
+    if np.intersect1d(g, kv_pages[used]).size:
+        return "a KV row lies on a GDN page"
+    return ""
+
+
 @dataclasses.dataclass
 class Pending:
     kind: str
@@ -731,6 +804,8 @@ class W0:
         self.verdicts: list[tuple[int, bool, bool]] = []
         self.hash_state = "unchecked"
         self.tp: Any = None
+        self.kv: KvSave | None = None
+        self.mesh_order: tuple[int, ...] = ()
         atexit.register(self.log_counts, "exit")
 
     # Arming -------------------------------------------------------------------
@@ -782,6 +857,9 @@ class W0:
             raise RuntimeError(
                 f"{ENV}: EP mesh {None if mesh is None else dict(mesh.shape)}"
             )
+        from vllm_torchtpu.distributed.ep_mesh import ep_rank_order
+
+        self.mesh_order = tuple(int(r) for r in ep_rank_order())
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
         backbone = runner.model.model
@@ -839,7 +917,10 @@ class W0:
             program_file=envs.VLLM_TPU_W0_PROGRAM,
         )
         pspec = program.spec
-        gdn_class = check_spec(pspec, binding, ssm_rows, conv_rows, self.mode)
+        check_mesh_order(self.mesh_order, program.rank_order)
+        gdn_class = check_spec(
+            pspec, binding, ssm_rows, conv_rows, self.mode, program.kv_source
+        )
         self.program = program
         device = runner.device
         from vllm_torchtpu.runner.w0_weights import EngineTensors
@@ -888,6 +969,16 @@ class W0:
         self.save_buf = torch.empty(
             (n_spans, SAVE_ROWS, 256), dtype=torch.int32, device=device
         )
+        kv_cls = [c for c in pspec.span_classes if c.name == "qsa_kv"]
+        if kv_cls:
+            src = program.kv_source
+            shapes = {o.name: o.shape for o in pspec.operands}
+            n_kv = sum(int(np.prod(shapes[n])) for n in src.kvrow)
+            self.kv = KvSave(
+                kv_cls[0],
+                src,
+                torch.empty((n_kv, 1, 256), dtype=torch.int32, device=device),
+            )
         self._build_programs(runner)
         logger.info(
             "q38 W0 armed: mode %s, schedule %s; program %s (package %s, REV %s, "
@@ -1068,6 +1159,8 @@ class W0:
         def checksum_program(pool, pages):
             return checksum(pool, pages, torch.zeros_like(pages))
 
+        if self.kv is not None:
+            self._build_kv_programs(op)
         self.save_program = _compile(save_program, "q38_w0_save")
         self.stale_program = _compile(stale_program, "q38_w0_stale")
         self.swap_program = _compile(swap_program, "q38_w0_swap")
@@ -1075,6 +1168,62 @@ class W0:
         self.top1_program = _compile(top1_program, "q38_w0_top1")
         self.sample_program = _compile(sample_program, "q38_w0_sample")
         self.checksum_program = _compile(checksum_program, "q38_w0_checksum")
+
+    def _build_kv_programs(self, op) -> None:
+        """The paired KV class's gather, swap and byte-plane compare over
+        one-row spans."""
+        from vllm_torchtpu.kernels import q38_w0_pool as kp
+
+        kv = self.kv
+        n = int(kv.buf.shape[0])
+        planes = tuple(lo for _, lo, _ in kv.cls.regions)
+        gather = op(
+            "kv_gather",
+            kp.gather_spans_local,
+            4,
+            1,
+            lambda pool, buf, pages, rows: torch.empty_like(buf),
+            span_rows=1,
+        )
+        swap = op(
+            "kv_swap",
+            kp.swap_spans_local,
+            4,
+            2,
+            lambda pool, buf, pages, rows: (
+                torch.empty_like(pool),
+                torch.empty_like(buf),
+            ),
+            span_rows=1,
+        )
+        compare = op(
+            "kv_planes",
+            kp.compare_planes_local,
+            4,
+            1,
+            lambda pool, buf, pages, rows: buf.new_empty(
+                (-(-n // 8) * 8, kp.STAT_LANES), dtype=torch.float32
+            ),
+            span_rows=1,
+            planes=planes,
+        )
+
+        def kv_save(pool, buf, pages, rows):
+            buf.copy_(gather(pool, buf, pages, rows))
+            return pages[:1]
+
+        def kv_swap(pool, buf, pages, rows):
+            new_pool, new_buf = swap(pool, buf, pages, rows)
+            pool.copy_(new_pool)
+            buf.copy_(new_buf)
+            return pages[:1]
+
+        def kv_compare(pool, buf, pages, rows):
+            return compare(pool, buf, pages, rows)
+
+        kv.save = _compile(kv_save, "q38_w0_kv_save")
+        kv.swap = _compile(kv_swap, "q38_w0_kv_swap")
+        kv.compare = _compile(kv_compare, "q38_w0_kv_compare")
 
     def _contexts(self, runner: Any, tag: str):
         """The contexts the runner builds its main model under (model tag,
@@ -1227,16 +1376,23 @@ class W0:
                 **kw,
             )
 
-    def _host(self, d: Pending):
-        """The step's host-filled operands from the program's host builder,
-        packed and uploaded as one int32 operand (None without any)."""
+    def _host_arrays(self, d: Pending):
+        """The step's host-filled operands from the program's host builder
+        (None without any)."""
         if self.host_pack is None:
             return None
         from vllm_torchtpu.runner.w0_interface import HostStep
 
-        arrays = self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx)))
-        flat = self.host_pack.pack(arrays)
-        return torch.from_numpy(flat).to(self._runner.device)
+        return self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx)))
+
+    def _upload(self, arrays):
+        """The host operands packed and uploaded as one int32 operand."""
+        if arrays is None:
+            return None
+        return torch.from_numpy(self.host_pack.pack(arrays)).to(self._runner.device)
+
+    def _host(self, d: Pending):
+        return self._upload(self._host_arrays(d))
 
     def _shadow_step(self, runner, input_ids, positions, kw, d: Pending):
         """Save, the step model (its sink rows into the private buffer),
@@ -1265,14 +1421,25 @@ class W0:
         )
         pages_h = pages.cpu().numpy()
         used = pages_h[pages_h >= 0]
-        if len(np.unique(used)) != len(used):
+        arrays = self._host_arrays(d)
+        kv = self.kv
+        kv_pages = kv_rows = np.zeros(0, np.int32)
+        kv_pages_d = kv_rows_d = None
+        if kv is not None:
+            kv_pages, kv_rows = kv.source.spans(arrays)
+        why = disjoint_spans(pages_h, kv_pages, kv_rows)
+        if why:
             logger.warning(
-                "q38 W0 shadow (%s): %d spans hold duplicate pages; stock serves "
-                "the step without the program",
+                "q38 W0 shadow (%s): %s; stock serves the step without the program",
                 d.phase,
-                len(used),
+                why,
             )
             return None
+        if kv is not None:
+            dev = self._runner.device
+            kv_pages_d = torch.from_numpy(kv_pages).to(dev)
+            kv_rows_d = torch.from_numpy(kv_rows).to(dev)
+            kv.save(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         if planted == "stale":
             self.stale_program(self.pool, pages)
         mixed_w, streams_w, x, sink_w = self._step(
@@ -1281,9 +1448,11 @@ class W0:
             kw,
             self.plants[planted],
             self.shadow_sink,
-            self._host(d),
+            self._upload(arrays),
         )[:4]
         self.swap_program(self.pool, self.save_buf, pages)
+        if kv is not None:
+            kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         with (
             self._contexts(runner, STOCK_TAG),
             _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
@@ -1292,10 +1461,22 @@ class W0:
                 x=x, input_ids=input_ids, positions=positions, **kw
             )
         stats = self.compare_program(self.pool, self.save_buf, pages)
+        planes = []
+        if kv is not None:
+            kv_stats = kv.compare(self.pool, kv.buf, kv_pages_d, kv_rows_d)
+            planes.append(
+                (
+                    kv.cls.name,
+                    kv_stats,
+                    int((kv_pages >= 0).sum()),
+                    [name for name, _, _ in kv.cls.regions],
+                )
+            )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
         sink_s = self.sink
         synchronize_tensors(
             [mixed_w, streams_w, sink_w, mixed_s, streams_s, stats, t_w, t_s, sink_s]
+            + [p[1] for p in planes]
         )
         live_rows = d.num_reqs * (self.k + 1)
         verdict = w0_check.shadow_verdict(
@@ -1313,6 +1494,7 @@ class W0:
             ],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
+            planes=[(n, st.cpu().numpy(), u, names) for n, st, u, names in planes],
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
@@ -1403,8 +1585,8 @@ class W0:
         if rank == 0:
             logger.info(
                 "q38 W0 EXECUTABLE HASH %s: %s; snap REV %s, walked snap %s (%s), "
-                "package %s, export key %s (per rank %s; %d artifact files on "
-                "rank 0)",
+                "package %s, export key %s, EP mesh order %s (program's %s) (per "
+                "rank %s; %d artifact files on rank 0)",
                 state.upper(),
                 value,
                 spec.rev,
@@ -1412,6 +1594,8 @@ class W0:
                 "walked" if spec.walked() else "NOT WALKED",
                 spec.package,
                 spec.export_key,
+                self.mesh_order,
+                self.program.rank_order,
                 hashes,
                 files,
             )

@@ -23,7 +23,10 @@ names in the same order, so the gathers line up.
 ``check_members`` is the engine side of the QSA fold's member order: the DCP
 group's q rows gathered rank by rank, in member order, against the engine's
 own ``q_proj_group_weight`` (the group's rows its loader took from the
-checkpoint), bitwise.
+checkpoint), bitwise. ``check_win_columns`` checks where the packed
+in-projection holds each source (Compare's ``qsa_win_columns``: the rank's
+queries, gates, k, v and index columns, then each other member's gates at
+the column the fold reads them from) against the engine's own rows.
 """
 
 from __future__ import annotations
@@ -211,3 +214,66 @@ def check_members(tensors: EngineTensors, attention: dict[int, Any], dcp: int) -
             )
         checked += 1
     return checked
+
+
+def untile(t: np.ndarray, k: int) -> np.ndarray:
+    """A dense operand's slabs ``[T, tk, tn]`` (N-block outer, K-block inner,
+    Compare's ``rowstream.tile_operand``) back to the raw ``[K, N]``."""
+    tiles, tk, tn = t.shape
+    kb = k // tk
+    nb = tiles // kb
+    return t.reshape(nb, kb, tk, tn).transpose(1, 2, 0, 3).reshape(kb * tk, nb * tn)
+
+
+def win_sources(
+    tensors: EngineTensors, attn: Any, layer: int, group: list[int], heads: int, hd: int
+):
+    """``source -> rows [width, H]`` of a QSA layer's in-projection columns
+    from the engine's own tensors, for Compare's ``qsa_win_columns``
+    sources: the rank's q_proj queries and gates, k_proj, v_proj,
+    index_qk_proj, and member ``s``'s gates from the engine's
+    ``q_proj_group_weight`` (the group's rows in member order), else from
+    member ``s``'s rank."""
+    base = f"model.layers.{layer}.self_attn."
+    hw = heads * hd
+    group_rows = getattr(attn, "q_proj_group_weight", None)
+
+    def heads_part(q: np.ndarray, part: int) -> np.ndarray:
+        return q.reshape(heads, 2, hd, -1)[:, part].reshape(hw, -1)
+
+    def rows(source) -> np.ndarray:
+        tensor, who, part = source
+        if who == "own":
+            w = tensors.local(base + tensor + ".weight")
+            if tensor == "q_proj":
+                return heads_part(w, 0 if part == "query" else 1)
+            return w
+        s = int(who)
+        if group_rows is not None:
+            g = group_rows.detach().to("cpu", torch.float32).numpy()
+            span = 2 * hw
+            return heads_part(g[s * span : (s + 1) * span], 1)
+        return heads_part(tensors.get(base + "q_proj.weight", group[s]), 1)
+
+    return rows
+
+
+def check_win_columns(win: np.ndarray, blocks, rows_of, hidden: int, layer: int) -> int:
+    """One QSA layer's packed in-projection (``win`` slabs, bf16) against the
+    engine's rows of each column block (Compare's ``qsa_win_columns``:
+    (block, first column, width, source)), bitwise as bf16; the gate blocks
+    are where the fold reads each DCP member's gates. Returns the blocks
+    checked; raises on a mismatch."""
+    import ml_dtypes
+
+    raw = untile(np.asarray(win), hidden).astype(np.float32)
+    for name, col, width, source in blocks:
+        want = rows_of(source)
+        want = want[:width].T.astype(ml_dtypes.bfloat16).astype(np.float32)
+        got = raw[:, col : col + width]
+        if got.shape != want.shape or not np.array_equal(got, want):
+            raise W0WeightError(
+                f"layer {layer}: win columns [{col}, {col + width}) ({name}, from "
+                f"{source}) differ from the engine's rows"
+            )
+    return len(blocks)

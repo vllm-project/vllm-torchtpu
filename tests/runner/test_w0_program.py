@@ -145,6 +145,20 @@ class FakeServe:
             },
         ]
 
+    def export_key_inputs(self, rev, flags=None, order=None):
+        return {
+            "rev": rev,
+            "config": self.cfg,
+            "order": list(order),
+            "avals": {n: [list(s), d] for n, s, d in self.inputs},
+            "tables": list(self.step_names),
+            "parts": [],
+            "flags": list(flags or ()),
+            "jax": jax.__version__,
+            "jaxlib": "x",
+            "libtpu": None,
+        }
+
     def weights(self, rank, get):
         """Each weight a small array of its dtype holding the rank (the
         real ones are 2.3 GiB a rank)."""
@@ -156,15 +170,23 @@ class FakeServe:
         return out
 
 
-def _program(serve=None, binding=None):
+def _export_key(inputs):
+    import hashlib
+
+    blob = json.dumps(inputs, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def _program(serve=None, binding=None, module=None):
     return wp.StepServeProgram(
         serve or FakeServe(),
         binding or _binding(),
-        conf=wp.ProgramFile("/snap", "630806cc1", "plan.json", "w0s-eng"),
+        conf=wp.ProgramFile("/snap", "630806cc1", "plan.json", "w0s-eng", None, module),
         static_pack="serve:static",
         table_len=lambda n: max(int(n), 2),
         mesh=None,
         axis="ep",
+        export_key=_export_key,
     )
 
 
@@ -339,6 +361,31 @@ def test_experts_read_in_place_and_split_inside_the_entry():
     assert seen[names.index("s2:t0#3")][0] == (512, 1, 1, 2560)
 
 
+def test_experts_taken_as_the_engine_holds_them_when_the_entry_views_them():
+    """Compare's StepServe.engine_shape (219804042): w13 declared as the
+    engine's [64, 2560, 1280], viewed at the kernel's split inside its own
+    entry, so the engine passes it as it is."""
+    serve = FakeServe()
+
+    def engine_shape(name):
+        shape = tuple(serve.shapes[name][0])
+        if name.startswith("w13:") and len(shape) == 4:
+            return (shape[0], shape[1] * shape[2], shape[3])
+        return shape
+
+    serve.engine_shape = engine_shape
+    p = _program(serve)
+    p.expert_tensors(_expert_model(ENGINE_EXPERTS))
+    assert "w13:t0#0" not in p.reshapes
+    assert p.kernel_shape(next(o for o in p.spec.operands if o.name == "w13:t0#0"))[
+        0
+    ] == (
+        64,
+        2560,
+        1280,
+    )
+
+
 def test_experts_not_readable_in_place_are_refused():
     p = _program()
     bad = dict(ENGINE_EXPERTS)
@@ -370,7 +417,10 @@ def test_packed_weights_laid_on_the_device_and_members_checked():
     serve = FakeServe(folds=True)
     p = _program(serve)
     p.members = lambda c, rank: (rank % 4, [rank // 4 * 4 + s for s in range(4)])
+    seen = []
+    p.check_win = lambda got, attn, tensors, folds: seen.append(sorted(folds)) or 12
     got = p.pack_weights(_cpu_model(), _tensors(6))
+    assert seen == [["t3"]] and p.win_checked == 12
     assert len(got) == 28
     w = got["win:t3"]
     assert w.dtype == torch.bfloat16 and float(w.reshape(-1)[0]) == 6.0
@@ -402,3 +452,142 @@ def test_program_file_and_snapshot_checks(tmp_path):
     assert wp.plan_config(str(plan), "s") == {"rows": 256}
     with pytest.raises(wp.W0ProgramError, match="no step"):
         wp.plan_config(str(plan), "t")
+
+
+def test_write_set_kv_class_as_paired_planes():
+    serve = FakeServe()
+    base = serve.write_set()
+    base[1] = {
+        "class": "qsa_kv",
+        "operand": "qsa_pool",
+        "span_rows": 1,
+        "regions": None,
+    }
+    serve.write_set = lambda: base
+    p = _program(serve)
+    assert p.spec.span_classes[1] == wi.kv_span_class()
+    assert p.kv_source is None
+    # Without per-pair KV tables the arm refuses the class; the keys class
+    # has no row rule at all.
+    with pytest.raises(RuntimeError, match=r"\['qsa_kv', 'qsa_keys'\]"):
+        w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow")
+
+
+def _store(tmp_path, p, *, flags, change=None, key=None):
+    """A sidecar as Compare's store writes it, from the program's own view."""
+    order = [arg for arg, _, _ in p.form]
+    inputs = p.serve.export_key_inputs("630806cc1", flags=flags, order=order)
+    inputs["call_form"] = []
+    for o in p.spec.operands:
+        shape, dtype = p.kernel_shape(o)
+        inputs["call_form"].append(
+            {"arg": o.name, "role": o.role, "shape": list(shape), "dtype": dtype}
+        )
+    inputs["static_layout"] = {n: list(v) for n, v in p.layout.items()}
+    if change:
+        change(inputs)
+    key = key or _export_key(inputs)
+    (tmp_path / f"{key}.json").write_text(json.dumps({"key": key, "inputs": inputs}))
+    (tmp_path / f"{key}.mlirbc").write_bytes(b"module")
+    return str(tmp_path / f"{key}.json"), key
+
+
+FLAGS = ["--xla_tpu_a=1", "--xla_tpu_b=2"]
+
+
+def test_stored_module_key_checked_against_the_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(reversed(FLAGS)))
+    side, key = _store(tmp_path, _program(), flags=FLAGS)
+    p = _program(module=side)
+    assert p.spec.export_key == key and p.module == str(tmp_path / f"{key}.mlirbc")
+    # (the zero word and the experts at the module's form: the call form
+    # carries Compare's shapes and dtypes)
+    with open(side) as fh:
+        form = json.load(fh)["inputs"]["call_form"]
+    assert any(c["arg"] == "w13:t0#0" for c in form)
+
+
+@pytest.mark.parametrize(
+    "change, field",
+    [
+        (lambda i: i.update(rev="25aa2657a"), "rev"),
+        (lambda i: i["config"].update(pool_pages=1024), "config"),
+        (lambda i: i["call_form"][1].update(shape=[1024, 512, 1, 4, 256]), "call_form"),
+        (lambda i: i["static_layout"].update(rank=[0, 1]), "static_layout"),
+        (lambda i: i.update(flags=["--xla_tpu_a=1"]), "flags"),
+        (lambda i: i.update(jax="0.0.1"), "jax"),
+    ],
+)
+def test_stored_module_from_another_program_is_refused(
+    tmp_path, monkeypatch, change, field
+):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    side, _ = _store(tmp_path, _program(), flags=FLAGS, change=change)
+    with pytest.raises(wp.W0ProgramError, match=f"'{field}'"):
+        _program(module=side)
+
+
+def test_rank_order_from_the_stored_module_and_checked(tmp_path, monkeypatch):
+    """The order the build laid its rank statics for (Ruling 130 L608):
+    identity for a build before the rule, the config's, and the stored
+    module's, which must equal what the engine's own build says."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    assert _program().rank_order == tuple(range(8))
+    tpu7x = [0, 1, 6, 7, 2, 3, 4, 5]
+    serve = FakeServe()
+    serve.cfg = dict(serve.cfg, rank_order=tpu7x)
+    assert _program(serve).rank_order == tuple(tpu7x)
+
+    def order(i):
+        i["rank_order"] = tpu7x
+
+    side, _ = _store(tmp_path, _program(serve), flags=FLAGS, change=order)
+    assert _program(serve, module=side).rank_order == tuple(tpu7x)
+    # A module stored for identity is refused by an engine build for tpu7x.
+    side, _ = _store(
+        tmp_path,
+        _program(serve),
+        flags=FLAGS,
+        change=lambda i: i.update(rank_order=list(range(8))),
+    )
+    with pytest.raises(wp.W0ProgramError, match="'rank_order'"):
+        _program(serve, module=side)
+
+
+def test_stored_module_key_and_file_checked(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    side, _ = _store(tmp_path, _program(), flags=FLAGS, key="0" * 24)
+    with pytest.raises(wp.W0ProgramError, match="not export_key of its inputs"):
+        _program(module=side)
+    side, key = _store(tmp_path, _program(), flags=FLAGS)
+    os.rename(tmp_path / f"{key}.mlirbc", tmp_path / "moved.mlirbc")
+    with pytest.raises(wp.W0ProgramError, match="missing"):
+        _program(module=side)
+
+
+def test_check_win_reads_each_layers_packed_columns(monkeypatch):
+    """The adapter's win check walks each folding kind's layers in ordinal
+    order with the rank's DCP place and group, Compare's column blocks and
+    the engine's rows."""
+    from vllm_torchtpu.runner import w0_weights as ww
+
+    serve = FakeServe(folds=True)
+    serve.db.qcfgs["t3"] = SimpleNamespace(world=4, heads=2, hd=4)
+    serve.layers_by_kind = {"t3": [3, 7]}
+    p = _program(serve)
+    p.win_columns = lambda c, place: [
+        ("gate", 0, 8, ("q_proj", (place + 1) % 4, "gate"))
+    ]
+    calls = []
+
+    def check(win, blocks, rows, hidden, layer):
+        calls.append((win.shape, blocks[0][3][1], hidden, layer))
+        return len(blocks)
+
+    monkeypatch.setattr(ww, "check_win_columns", check)
+    monkeypatch.setattr(ww, "win_sources", lambda *a: None)
+    got = {"win:t3": np.zeros((2, 3, 2560, 16), np.float32)}
+    tensors = _tensors(6)
+    attn = {3: None, 7: None}
+    assert p.check_win(got, attn, tensors, {"t3": 4}) == 2
+    assert calls == [((3, 2560, 16), 3, 2560, 3), ((3, 2560, 16), 3, 2560, 7)]

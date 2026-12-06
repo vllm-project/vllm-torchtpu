@@ -24,6 +24,10 @@ whole pages, row 0); ``W0WriteSet`` in runner/w0_check.py builds them.
   words against the buffer's read as f32: max |a - b|, max |b|, and the count
   of unequal words; a NaN or inf in either side counts as unequal and makes
   the difference inf;
+- ``compare_planes``: per span and byte plane (byte ``s`` of every word, a
+  paired QSA KV row's K and V of one layer each: ``[K_a, V_a, K_b, V_b]``),
+  the pool's bytes against the buffer's read as e4m3fn codes: the largest
+  distance in code steps, the unequal bytes and the NaN bytes;
 - ``checksum_spans``: per span two wrapping int32 sums, plain and weighted
   by ``2 * index + 1`` (page 0 and untouched pages before and after a step,
   and written spans against the program's digest).
@@ -353,6 +357,117 @@ def compare_spans_local(
     )(pages, rows, words, buf)
 
 
+# Byte planes ------------------------------------------------------------------
+
+# Code steps reported for a NaN byte (e4m3fn S.1111.111) on either side.
+NAN_STEPS = 1024
+
+
+def _plane_stats(aw, bw, plane: int, keep):
+    """(largest code-step distance, unequal bytes, NaN bytes) of byte plane
+    ``plane`` of two int32 tiles over the words where ``keep`` holds; e4m3fn
+    codes of one sign are ordered by their low seven bits, codes of opposite
+    signs are their two distances from zero apart."""
+    a = lax.shift_right_logical(aw, jnp.int32(8 * plane)) & 0xFF
+    b = lax.shift_right_logical(bw, jnp.int32(8 * plane)) & 0xFF
+    ma, mb = a & 0x7F, b & 0x7F
+    nan = (ma == 0x7F) | (mb == 0x7F)
+    steps = jnp.where((a & 0x80) == (b & 0x80), jnp.abs(ma - mb), ma + mb)
+    steps = jnp.where(nan, NAN_STEPS, steps)
+    big = jnp.max(jnp.where(keep, steps, 0)).astype(_F32)
+    neq = jnp.sum(jnp.where(keep & (a != b), 1.0, 0.0))
+    nans = jnp.sum(jnp.where(keep & nan, 1.0, 0.0))
+    return big, neq, nans
+
+
+def _planes_kernel(
+    pages_ref,
+    rows_ref,
+    pool_ref,
+    buf_ref,
+    out_ref,
+    a,
+    b,
+    sem,
+    *,
+    n,
+    span_rows,
+    planes,
+    f8_pool,
+):
+    words = _view(pool_ref, f8_pool)
+    lane = lax.broadcasted_iota(_I32, (1, STAT_LANES), 1)
+    out_ref[...] = jnp.zeros(out_ref.shape, _F32)
+
+    def body(i, carry):
+        page = pages_ref[i]
+
+        @pl.when(page >= 0)
+        def _():
+            for src, dst in (
+                (words.at[page, pl.ds(rows_ref[i], span_rows)], a),
+                (buf_ref.at[i], b),
+            ):
+                cp = pltpu.make_async_copy(src, dst, sem)
+                cp.start()
+                cp.wait()
+            row = jnp.zeros((1, STAT_LANES), _F32)
+            aw, bw = a[...], b[...]
+            keep = jnp.ones(aw.shape, jnp.bool_)
+            for k, plane in enumerate(planes):
+                for j, v in enumerate(_plane_stats(aw, bw, plane, keep)):
+                    row = jnp.where(lane == STATS_PER_REGION * k + j, v, row)
+            out_ref[pl.ds(i, 1), :] = row
+
+        return carry
+
+    lax.fori_loop(0, n, body, 0)
+
+
+def compare_planes_local(
+    words,
+    buf,
+    pages,
+    rows,
+    *,
+    span_rows: int,
+    planes: tuple[int, ...],
+    f8_pool=False,
+    interpret=False,
+):
+    """Per used span ``i`` and listed byte plane ``k`` (``planes[k]`` in
+    0..3), lanes ``4k .. 4k + 2`` of ``out[i]``: the largest e4m3fn
+    code-step distance between the pool's and the buffer's bytes, the
+    unequal bytes, the NaN bytes. Unused entries are rows of zeros. Returns
+    f32 [pad8(N), 128]."""
+    n = int(pages.shape[0])
+    width = int(buf.shape[-1])
+    if STATS_PER_REGION * len(planes) > STAT_LANES or any(
+        not 0 <= p < 4 for p in planes
+    ):
+        raise ValueError(f"byte planes {planes}")
+    kernel = functools.partial(
+        _planes_kernel,
+        n=n,
+        span_rows=span_rows,
+        planes=tuple(planes),
+        f8_pool=f8_pool,
+    )
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((_pad8(n), STAT_LANES), _F32),
+        in_specs=[_smem(), _smem(), _any(), _any()],
+        out_specs=_vmem(),
+        scratch_shapes=[
+            pltpu.VMEM((span_rows, width), _I32),
+            pltpu.VMEM((span_rows, width), _I32),
+            pltpu.SemaphoreType.DMA(()),
+        ],
+        interpret=interpret,
+        name="q38_w0_compare_planes",
+    )(pages, rows, words, buf)
+
+
 # Checksums --------------------------------------------------------------------
 
 
@@ -447,6 +562,19 @@ def region_stats_np(
         )
         ref = np.where(np.isfinite(b), np.abs(b), np.inf)
     return float(diff.max()), float(ref.max()), int((a_words != b_words).sum())
+
+
+def plane_stats_np(
+    a_words: np.ndarray, b_words: np.ndarray, plane: int
+) -> tuple[int, int, int]:
+    """Host reference of one byte plane's compare stats."""
+    a = (a_words.astype(np.int64) >> (8 * plane)) & 0xFF
+    b = (b_words.astype(np.int64) >> (8 * plane)) & 0xFF
+    ma, mb = a & 0x7F, b & 0x7F
+    nan = (ma == 0x7F) | (mb == 0x7F)
+    steps = np.where((a & 0x80) == (b & 0x80), np.abs(ma - mb), ma + mb)
+    steps = np.where(nan, NAN_STEPS, steps)
+    return int(steps.max()), int((a != b).sum()), int(nan.sum())
 
 
 # Over the EP mesh -------------------------------------------------------------------

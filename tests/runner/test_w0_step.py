@@ -313,6 +313,16 @@ def test_check_spec_takes_the_double_and_refuses_what_it_cannot_bind():
     assert w0_step.check_spec(walked, b, 384, 16, "serve").name == "gdn"
 
 
+def test_mesh_order_must_be_the_programs():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)  # a tpu7x host's ranks by device id
+    w0_step.check_mesh_order(tpu7x, tpu7x)
+    w0_step.check_mesh_order(tpu7x, None)  # the double takes any order
+    with pytest.raises(RuntimeError, match="built for"):
+        w0_step.check_mesh_order(tpu7x, tuple(range(8)))
+    with pytest.raises(RuntimeError, match="built for"):
+        w0_step.check_mesh_order(tuple(range(8)), tpu7x)
+
+
 def test_region_bounds_by_name():
     regions = (("state", 0, 384), ("conv", 384, 400), ("log", 400, 414))
     assert w0_check.region_bounds(regions) == (
@@ -320,6 +330,93 @@ def test_region_bounds_by_name():
         w0_check.GDN_ROWS_BOUND,
         w0_check.GDN_ROWS_BOUND,
     )
+
+
+# The paired KV class --------------------------------------------------------------
+
+
+def test_paired_planes_and_the_kv_class():
+    assert w0_interface.paired_planes(0) == (0, 1)
+    assert w0_interface.paired_planes(1) == (2, 3)
+    assert w0_interface.paired_planes(10) == (0, 1)
+    cls = w0_interface.kv_span_class()
+    assert (cls.name, cls.span_rows, cls.unit) == ("qsa_kv", 1, "planes")
+    assert cls.regions == (
+        ("even.K", 0, 1),
+        ("even.V", 1, 2),
+        ("odd.K", 2, 3),
+        ("odd.V", 3, 4),
+    )
+
+
+def test_kv_spans_per_pair_in_request_order():
+    kvrow = np.array([[5 * 512 + 3, 5 * 512 + 4, 9 * 512 + 0, 77], [1030, 2050, 0, 0]])
+    pages, rows = w0_tables.kv_spans(kvrow, np.array([3, 2]), 512)
+    assert pages.tolist() == [5, 5, 9, -1, 2, 4, -1, -1]
+    assert rows.tolist() == [3, 4, 0, 0, 6, 2, 0, 0]
+    with pytest.raises(ValueError, match="counts"):
+        w0_tables.kv_spans(kvrow, np.array([3]), 512)
+    src = w0_step.KvSource(("kvrow_a", "kvrow_b"), ("kvn_a", "kvn_b"))
+    host = {
+        "kvrow_a": kvrow[0],
+        "kvrow_b": kvrow[1],
+        "kvn_a": np.array([3, 0]),
+        "kvn_b": np.array([2, 9]),
+    }
+    p2, r2 = src.spans(host)
+    assert p2.tolist() == pages.tolist() and r2.tolist() == rows.tolist()
+
+
+def test_disjoint_spans():
+    gdn = np.array([3, 7, -1, 9])
+    assert (
+        w0_step.disjoint_spans(gdn, np.array([20, 20, -1]), np.array([0, 1, 0])) == ""
+    )
+    assert "GDN" in w0_step.disjoint_spans(
+        np.array([3, 3]), np.zeros(0, np.int32), np.zeros(0, np.int32)
+    )
+    assert "duplicate rows" in w0_step.disjoint_spans(
+        gdn, np.array([20, 20]), np.array([4, 4])
+    )
+    assert "GDN page" in w0_step.disjoint_spans(gdn, np.array([7]), np.array([0]))
+
+
+def test_check_spec_takes_the_kv_class_only_with_a_source():
+    spec, b = _double_spec()
+    kv = w0_interface.kv_span_class()
+    with_kv, _ = _double_spec(span_classes=spec.span_classes + (kv,))
+    with pytest.raises(RuntimeError, match="qsa_kv"):
+        w0_step.check_spec(with_kv, b, 384, 16, "shadow")
+    src = w0_step.KvSource(("qsa_kvrow",), ("qsa_kvn",))
+    assert w0_step.check_spec(with_kv, b, 384, 16, "shadow", src).name == "gdn"
+    keys = w0_interface.SpanClass("qsa_keys", None, ())
+    with_keys, _ = _double_spec(span_classes=spec.span_classes + (kv, keys))
+    with pytest.raises(RuntimeError, match="qsa_keys"):
+        w0_step.check_spec(with_keys, b, 384, 16, "shadow", src)
+
+
+def test_plane_verdict_bounds_code_steps_and_nan():
+    stats = np.zeros((8, 128), np.float32)
+    stats[0, 0:3] = [1, 3, 0]  # even.K: one code step, within the bound
+    names = ["even.K", "even.V", "odd.K", "odd.V"]
+    base = dict(
+        mixed=(np.ones((4, 2)), np.ones((4, 2))),
+        streams=(np.ones((4, 2)), np.ones((4, 2))),
+        top1=(np.zeros(4), np.zeros(4)),
+        sink=(np.zeros((4, 3)), np.zeros((4, 3))),
+        written=[],
+        live_rows=4,
+        ctx=[10] * 4,
+    )
+    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
+    assert v.passed and v.metrics["written_qsa_kv"][0]["unequal_bytes"] == 3
+    stats[1, 8:11] = [2, 1, 0]  # odd.K two steps off
+    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
+    assert not v.passed and "odd.K: 2 code steps" in v.reasons[0]
+    stats[1, 8:11] = [0, 0, 0]
+    stats[1, 12:15] = [0, 0, 1]  # a NaN byte
+    v = w0_check.shadow_verdict(**base, planes=[("qsa_kv", stats, 2, names)])
+    assert not v.passed and "1 NaN" in v.reasons[0]
 
 
 # Operands and outputs by role ---------------------------------------------------

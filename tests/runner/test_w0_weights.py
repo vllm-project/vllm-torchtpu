@@ -185,3 +185,99 @@ def test_member_order_catches_two_members_swapped():
     t = ww.EngineTensors(models[2], tp, gather=gather)
     with pytest.raises(ww.W0WeightError, match="member order"):
         ww.check_members(t, {3: models[2].model.layers[3].self_attn}, dcp)
+
+
+def _tile(w, tk, tn):
+    """Compare's rowstream.tile_operand on numpy (its rule, for the test)."""
+    k, n = w.shape
+    kb, nb = k // tk, n // tn
+    return w.reshape(kb, tk, nb, tn).transpose(2, 0, 1, 3).reshape(nb * kb, tk, tn)
+
+
+def test_untile_inverts_the_tile_order():
+    w = np.arange(8 * 12, dtype=np.float32).reshape(8, 12)
+    for tk, tn in ((8, 4), (4, 3), (2, 6)):
+        assert np.array_equal(ww.untile(_tile(w, tk, tn), 8), w)
+
+
+HEADS, HD, HW = 2, 4, 8
+
+
+def _win_columns(p, world=4):
+    """Compare's qsa_win_columns layout for a kind without index heads (its
+    rule, for the test): q, g, k, v, then member s's gates for s != p."""
+    out = [
+        ("q", 0, HW, ("q_proj", "own", "query")),
+        ("g", HW, HW, ("q_proj", "own", "gate")),
+        ("k", 2 * HW, HD, ("k_proj", "own", "kv head")),
+        ("v", 2 * HW + HD, HD, ("v_proj", "own", "kv head")),
+    ]
+    go0 = 2 * HW + 2 * HD
+    for s in range(world):
+        if s != p:
+            out.append(
+                (f"gate{s}", go0 + (s - (s > p)) * HW, HW, ("q_proj", s, "gate"))
+            )
+    return out
+
+
+def _qsa_engine(rank, world=4, dcp=4):
+    """One QSA layer per rank: q_proj [2 heads hd, H] (a head's query then
+    gate), k_proj, v_proj, and q_proj_group_weight (the group's q rows)."""
+    g = torch.Generator().manual_seed(3)
+    q_all = torch.randn(world * 2 * HW, H, generator=g).to(torch.bfloat16).float()
+    k = torch.randn(HD, H, generator=g).to(torch.bfloat16).float()
+    v = torch.randn(HD, H, generator=g).to(torch.bfloat16).float()
+    m = nn.Module()
+    m.model = nn.Module()
+    m.model.layers = nn.ModuleList([nn.Module() for _ in range(4)])
+    attn = nn.Module()
+    span = 2 * HW
+    attn.q_proj = _Linear(q_all[rank * span : (rank + 1) * span], flip=True)
+    attn.k_proj = _Linear(k, flip=True)
+    attn.v_proj = _Linear(v, flip=True)
+    first = rank // dcp * dcp * span
+    attn.q_proj_group_weight = q_all[first : first + dcp * span].clone()
+    m.model.layers[3].self_attn = attn
+    return m, q_all, k, v
+
+
+def _packed_win(rank, q_all, k, v, swap=None):
+    """The raw win of the rank as the fold lays it, tiled: own q, g, k, v,
+    then each other member's gates in member order (two members' gate blocks
+    exchanged with ``swap``)."""
+    span = 2 * HW
+    gates = [
+        q_all[s * span : (s + 1) * span].reshape(HEADS, 2, HD, H)[:, 1].reshape(HW, H)
+        for s in range(4)
+    ]
+    own = q_all[rank * span : (rank + 1) * span].reshape(HEADS, 2, HD, H)
+    members = [s for s in range(4) if s != rank]
+    if swap:
+        i, j = (members.index(x) for x in swap)
+        members[i], members[j] = members[j], members[i]
+    cols = [own[:, 0].reshape(HW, H), own[:, 1].reshape(HW, H), k, v]
+    cols += [gates[s] for s in members]
+    raw = torch.cat(cols, 0).T.numpy()  # [H, N]
+    return _tile(raw, H, 8)
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_win_gate_columns_match_the_engines_rows(rank):
+    m, q_all, k, v = _qsa_engine(rank)
+    tp = SimpleNamespace(rank_in_group=rank, world_size=4, cpu_group=None)
+    t = ww.EngineTensors(m, tp, gather=lambda a: None)
+    attn = m.model.layers[3].self_attn
+    rows = ww.win_sources(t, attn, 3, [0, 1, 2, 3], HEADS, HD)
+    win = _packed_win(rank, q_all, k, v)
+    assert ww.check_win_columns(win, _win_columns(rank), rows, H, 3) == 7
+
+
+def test_win_gate_columns_catch_two_members_swapped():
+    m, q_all, k, v = _qsa_engine(0)
+    tp = SimpleNamespace(rank_in_group=0, world_size=4, cpu_group=None)
+    t = ww.EngineTensors(m, tp, gather=lambda a: None)
+    rows = ww.win_sources(t, m.model.layers[3].self_attn, 3, [0, 1, 2, 3], HEADS, HD)
+    win = _packed_win(0, q_all, k, v, swap=(1, 3))
+    with pytest.raises(ww.W0WeightError, match=r"gate1, from \('q_proj', 1, 'gate'\)"):
+        ww.check_win_columns(win, _win_columns(0), rows, H, 3)

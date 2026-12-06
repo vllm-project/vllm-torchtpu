@@ -44,6 +44,10 @@ TOP1_MIN = 0.98
 ROW_MAX_REL = 0.375
 GDN_STATE_BOUND = 1.85e-4
 GDN_ROWS_BOUND = 3.13e-3
+# Written paired KV bytes: the largest e4m3fn code-step distance a shadow
+# compare allows (the end-state bound of one fp8 code, Ruling 125 L578's
+# description of the step compare); for the lead to set.
+KV_CODE_STEPS = 1
 CTX_MARKS = (32_768, 100_000)
 # Gate 3's planted binding faults (Ruling 125 L578), one control each that
 # must fail: a wrong operand, a wrong table entry, a wrong address, a stale
@@ -196,6 +200,24 @@ def region_errors(
     return out
 
 
+def plane_errors(stats: np.ndarray, used: int, names: Sequence[str]) -> list[dict]:
+    """Per named byte plane over the first ``used`` spans of
+    ``compare_planes`` stats: the largest code-step distance, the unequal
+    bytes, the NaN bytes."""
+    s = np.asarray(stats[:used], np.float64)
+    out = []
+    for k, name in enumerate(names):
+        out.append(
+            {
+                "plane": name,
+                "max_steps": int(s[:, 4 * k].max()) if used else 0,
+                "unequal_bytes": int(s[:, 4 * k + 1].sum()),
+                "nan_bytes": int(s[:, 4 * k + 2].sum()),
+            }
+        )
+    return out
+
+
 @dataclasses.dataclass
 class ShadowVerdict:
     passed: bool
@@ -212,9 +234,12 @@ def shadow_verdict(
     written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
     live_rows: int,
     ctx: Sequence[int],
+    planes: Sequence[tuple[str, np.ndarray, int, Sequence[str]]] = (),
 ) -> ShadowVerdict:
-    """The verdict of one shadow step: (W0, stock) pairs of each output, and
-    per span class ``(name, compare stats, used spans, region bounds)``."""
+    """The verdict of one shadow step: (W0, stock) pairs of each output, per
+    row class ``(name, compare stats, used spans, region bounds)`` and per
+    byte-plane class ``(name, compare_planes stats, used spans, plane
+    names)``: a plane fails past ``KV_CODE_STEPS`` or with a NaN byte."""
     reasons: list[str] = []
     m = {
         "mixed_row_max_rel": row_max_rel(*mixed, live_rows),
@@ -241,6 +266,15 @@ def shadow_verdict(
             if not e["max_rel"] <= bound:
                 reasons.append(
                     f"written {name} region {r} max_rel {e['max_rel']:.4g} > {bound}"
+                )
+    for name, stats, used, plane_names in planes:
+        errs = plane_errors(stats, used, plane_names)
+        m[f"written_{name}"] = errs
+        for e in errs:
+            if e["max_steps"] > KV_CODE_STEPS or e["nan_bytes"]:
+                reasons.append(
+                    f"written {name} {e['plane']}: {e['max_steps']} code steps "
+                    f"> {KV_CODE_STEPS} or {e['nan_bytes']} NaN bytes"
                 )
     return ShadowVerdict(not reasons, reasons, m)
 
