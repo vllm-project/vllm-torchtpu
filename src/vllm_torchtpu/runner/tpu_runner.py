@@ -6695,6 +6695,7 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
+        self._arm_small_all_reduce()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -6707,6 +6708,19 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.distributed.tpu_communicator import install_model_all_reduce
 
         install_model_all_reduce(self.model, self.vllm_config, self.device)
+
+    def _arm_small_all_reduce(self) -> None:
+        """Arms TPU_SMALL_ALL_REDUCE_MAX_BYTES once, outside Dynamo: it runs
+        collectives and a self-test."""
+        if envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES <= 0:
+            return
+        from vllm_torchtpu.distributed.small_all_reduce import (
+            prebuild_small_all_reduce,
+        )
+
+        prebuild_small_all_reduce(
+            self.device, (int(self.model_config.get_hidden_size()),)
+        )
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
