@@ -397,6 +397,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_MK_CTX_CHECK: int = 0
     VLLM_TPU_L6_MK_THIN_TT: str = ""
     VLLM_TPU_L6_MK_THIN_TT_CHECK: int = 0
+    VLLM_TPU_L6_AOT_SKIP: str = ""
+    VLLM_TPU_L6_AOT_SKIP_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
     VLLM_TPU_L6_AB_STEPS: int = 0
@@ -2388,6 +2390,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_MK_THIN_TT": env_str("VLLM_TPU_L6_MK_THIN_TT", ""),
     "VLLM_TPU_L6_MK_THIN_TT_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_MK_THIN_TT_CHECK", 0
+    ),
+    # Lever aotskip (compilation/l6_aotskip.py): toggle AOT artifact per-call
+    # guard checks per l6_ab window (0 / 1 / ab:<classes>; host-only).
+    "VLLM_TPU_L6_AOT_SKIP": env_str("VLLM_TPU_L6_AOT_SKIP", ""),
+    "VLLM_TPU_L6_AOT_SKIP_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_AOT_SKIP_CHECK", 0
     ),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /
