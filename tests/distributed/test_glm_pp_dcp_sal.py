@@ -46,6 +46,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     TPUConnectorMetadata,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
+    _glm_indexer_seq_along_lane,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     KVLayout,
@@ -58,6 +59,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.metadata import (
 )
 
 from .raiden_test_utils import FakeTensor
+from .test_glm_dcp_identity import _raiden_glm_env
 from .test_glm_dcp_spans import _decode_tag_skips, _replay
 from .test_raiden_layout_fingerprint import _glm_layout_getter, _glm_versions
 from .test_tpu_connector import (
@@ -559,6 +561,32 @@ def test_scheduler_checks_the_launch_interleave_of_a_sal_dcp_decode(
             ):
                 TPURaidenConnectorScheduler(cfg)
         else:
+            TPURaidenConnectorScheduler(cfg)
+
+
+def test_explicit_sal_without_identity_keeps_seq_along_lane_unpatched(monkeypatch):
+    # The admission tests above patch _glm_indexer_seq_along_lane; this one
+    # runs it on the environment it reads. Without DCP identity, an explicit
+    # sal keeps the indexer SEQ_ALONG_LANE under Raiden GLM admission, so a
+    # DCP decode launched below a whole-page interleave is refused at startup.
+    _raiden_glm_env(monkeypatch, identity=False)
+    monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+    cfg = _make_vllm_config(
+        is_producer=False, block_size=PAGE, tp_size=DCP, interleave_size=PAGE
+    )
+    cfg.parallel_config.decode_context_parallel_size = DCP
+    assert _glm_indexer_seq_along_lane(cfg) is True
+    with (
+        patch(f"{_MOD}.dist_utils.get_kv_ips", return_value="127.0.0.1"),
+        patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=9100),
+    ):
+        TPURaidenConnectorScheduler(cfg)
+        cfg.parallel_config.cp_kv_cache_interleave_size = 4
+        with pytest.raises(
+            ValueError,
+            match="--cp-kv-cache-interleave-size equal to the block size 256, got 4",
+        ):
             TPURaidenConnectorScheduler(cfg)
 
 
