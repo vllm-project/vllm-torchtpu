@@ -1045,3 +1045,226 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
     assert programs() == before, (
         f"{builder} builder compiled a program per request count"
     )
+
+
+def _bare_connector(cls, **attrs):
+    """Instantiate a KV connector class without running __init__."""
+    obj = cls.__new__(cls)
+    for k, v in attrs.items():
+        setattr(obj, k, v)
+    return obj
+
+
+def test_without_layerwise_kv_connector_hides_noop_and_multi_connectors(monkeypatch):
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnector,
+    )
+    from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+        TPUMultiConnector,
+    )
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    offload = _bare_connector(OffloadingConnector)
+    raiden_offload = _bare_connector(TPURaidenOffloadingConnector)
+    tpu_conn = _bare_connector(TPUConnector)
+    raiden_conn = _bare_connector(TPURaidenConnector)
+    pd_multi = _bare_connector(
+        TPUMultiConnector, _connectors=[raiden_conn, raiden_offload]
+    )
+    nested_multi = _bare_connector(MultiConnector, _connectors=[pd_multi, offload])
+    diamond_multi = _bare_connector(
+        MultiConnector, _connectors=[raiden_conn, raiden_conn]
+    )
+
+    for agent in (
+        offload,
+        raiden_offload,
+        tpu_conn,
+        raiden_conn,
+        pd_multi,
+        nested_multi,
+        diamond_multi,
+    ):
+        monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", agent)
+        with dflash_module._without_layerwise_kv_connector():
+            assert kv_transfer_state._KV_CONNECTOR_AGENT is None
+        assert kv_transfer_state._KV_CONNECTOR_AGENT is agent
+
+    # Restores agent on exception.
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", pd_multi)
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        dflash_module._without_layerwise_kv_connector(),
+    ):
+        assert kv_transfer_state._KV_CONNECTOR_AGENT is None
+        raise RuntimeError("boom")
+    assert kv_transfer_state._KV_CONNECTOR_AGENT is pd_multi
+
+    # None stays None.
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", None)
+    with dflash_module._without_layerwise_kv_connector():
+        assert kv_transfer_state._KV_CONNECTOR_AGENT is None
+    assert kv_transfer_state._KV_CONNECTOR_AGENT is None
+
+
+def test_without_layerwise_kv_connector_preserves_active_and_overridden_connectors(
+    monkeypatch,
+):
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnector,
+    )
+    from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+        TPUMultiConnector,
+    )
+
+    class _ActiveConnector:
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            pass
+
+        def save_kv_layer(self, *args, **kwargs) -> None:
+            pass
+
+    class _TPUWithLoad(TPUConnector):
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            pass
+
+    class _TPUWithSave(TPUConnector):
+        def save_kv_layer(self, *args, **kwargs) -> None:
+            pass
+
+    class _OffloadWithLoad(OffloadingConnector):
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            pass
+
+    class _OffloadWithSave(OffloadingConnector):
+        def save_kv_layer(self, *args, **kwargs) -> None:
+            pass
+
+    class _MultiWithLoad(MultiConnector):
+        def wait_for_layer_load(self, layer_name: str) -> None:
+            pass
+
+    class _MultiWithSave(MultiConnector):
+        def save_kv_layer(self, *args, **kwargs) -> None:
+            pass
+
+    raiden_conn = _bare_connector(TPURaidenConnector)
+    active = _ActiveConnector()
+    cyclic = _bare_connector(MultiConnector, _connectors=[])
+    cyclic._connectors = [cyclic]
+    bad_children = _bare_connector(MultiConnector, _connectors=None)
+
+    for agent in (
+        active,
+        _bare_connector(_TPUWithLoad),
+        _bare_connector(_TPUWithSave),
+        _bare_connector(_OffloadWithLoad),
+        _bare_connector(_OffloadWithSave),
+        _bare_connector(_MultiWithLoad, _connectors=[raiden_conn]),
+        _bare_connector(_MultiWithSave, _connectors=[raiden_conn]),
+        _bare_connector(TPUMultiConnector, _connectors=[raiden_conn, active]),
+        cyclic,
+        bad_children,
+    ):
+        monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", agent)
+        with dflash_module._without_layerwise_kv_connector():
+            assert kv_transfer_state._KV_CONNECTOR_AGENT is agent
+        assert kv_transfer_state._KV_CONNECTOR_AGENT is agent
+
+
+def test_without_layerwise_kv_connector_avoids_dynamo_recompiles_for_pd_multi(
+    monkeypatch,
+):
+    """Precompile (metadata=None), warmup (agent=None), normal serving
+    (MultiKVConnectorMetadata), and composed-load serving
+    (TPUMultiKVConnectorMetadata) must share one compiled Dynamo entry."""
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+    )
+    from vllm.model_executor.layers.attention import attention as attn_mod
+    from vllm.model_executor.layers.attention.kv_transfer_utils import (
+        maybe_transfer_kv_layer,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPURaidenConnector
+    from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+        TPUMultiConnector,
+        TPUMultiKVConnectorMetadata,
+    )
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    agent = _bare_connector(
+        TPUMultiConnector,
+        _connectors=[
+            _bare_connector(TPURaidenConnector),
+            _bare_connector(TPURaidenOffloadingConnector),
+        ],
+    )
+    sentinel_md = SimpleNamespace()
+    monkeypatch.setattr(
+        attn_mod,
+        "get_attention_context",
+        lambda layer_name: (sentinel_md, None, None, None),
+    )
+
+    @maybe_transfer_kv_layer
+    def fake_attn(x: torch.Tensor, layer_name: str) -> torch.Tensor:
+        return x + 1
+
+    def _run_four_phases(*, hide: bool) -> int:
+        compiles = 0
+
+        def count_backend(gm, example_inputs):
+            nonlocal compiles
+            compiles += 1
+            return gm
+
+        @torch.compile(backend=count_backend, fullgraph=True, dynamic=False)
+        def step(x: torch.Tensor) -> torch.Tensor:
+            return fake_attn(x, "draft.0")
+
+        x = torch.ones(4)
+        phases = [
+            (agent, None),
+            (None, None),
+            (agent, MultiKVConnectorMetadata(metadata=[])),
+            (
+                agent,
+                TPUMultiKVConnectorMetadata(metadata=[], extra_async_recvs={"r": 1}),
+            ),
+        ]
+        for cur_agent, meta in phases:
+            monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", cur_agent)
+            if cur_agent is not None:
+                cur_agent._connector_metadata = meta
+            ctx = (
+                dflash_module._without_layerwise_kv_connector()
+                if hide
+                else dflash_module.contextlib.nullcontext()
+            )
+            with ctx:
+                step(x)
+        return compiles
+
+    assert _run_four_phases(hide=True) == 1
+    # Fault control: without hiding, all four connector/metadata states recompile.
+    assert _run_four_phases(hide=False) == 4

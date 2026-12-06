@@ -51,6 +51,11 @@ from vllm_torchtpu.spec_decode.utils import (
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
@@ -59,29 +64,91 @@ logger = init_logger(__name__)
 _FINE_DRAFT_BUCKETS_FROM = 64
 
 
+_LAYERWISE_KV_HOOKS = ("wait_for_layer_load", "save_kv_layer")
+
+
+def _has_noop_layerwise_hooks(
+    connector: KVConnectorBase_V1,
+    noop_hook_owners: tuple[type, ...],
+    multi_cls: type[MultiConnector],
+    ancestors: frozenset[int] = frozenset(),
+) -> bool:
+    """Whether ``connector``'s per-layer KV-transfer hooks are known no-ops.
+
+    Whole-step connectors (``OffloadingConnector``, ``TPUConnector``) transfer
+    outside the forward pass and leave ``wait_for_layer_load`` and
+    ``save_kv_layer`` as ``pass``. A ``MultiConnector`` (such as
+    ``TPUMultiConnector`` combining ``TPURaidenConnector`` and
+    ``TPURaidenOffloadingConnector``) only delegates those two hooks to its
+    children, so it is a no-op when it inherits ``MultiConnector``'s
+    delegation methods and every child is itself a no-op.
+    """
+    obj_id = id(connector)
+    if obj_id in ancestors:
+        return False
+
+    cls = type(connector)
+    if all(
+        any(
+            getattr(cls, hook, None) is getattr(owner, hook)
+            for owner in noop_hook_owners
+        )
+        for hook in _LAYERWISE_KV_HOOKS
+    ):
+        return True
+
+    if isinstance(connector, multi_cls) and all(
+        getattr(cls, hook, None) is getattr(multi_cls, hook)
+        for hook in _LAYERWISE_KV_HOOKS
+    ):
+        children = connector._connectors
+        if not isinstance(children, (list, tuple)):
+            return False
+        next_ancestors = ancestors | {obj_id}
+        return all(
+            _has_noop_layerwise_hooks(
+                child, noop_hook_owners, multi_cls, next_ancestors
+            )
+            for child in children
+        )
+    return False
+
+
 @contextlib.contextmanager
 def _without_layerwise_kv_connector():
     """Hide the KV connector from a draft forward when its per-layer hooks do
-    nothing (whole-step offloading, `OffloadingConnector`).
+    nothing (whole-step offloading, whole-step TPU/Raiden P/D, or a
+    ``MultiConnector`` composed solely of such connectors).
 
     The draft's attention layers go through vLLM's KV-transfer wrapper, which
-    branches on whether a connector exists and has metadata bound; the
-    compiled draft forward guards on both, so serving (connector bound) built
-    a second program per draft bucket mid-run (~3.7 s each, 12-16 per c48/c64
-    run). With no-op hooks both branches compute the same thing; the check
-    relies on OffloadingConnector's hooks staying no-ops in the pinned vLLM.
+    guards on ``_KV_CONNECTOR_AGENT`` and the runtime type of
+    ``_connector_metadata`` (``None`` in precompile, connector hidden during
+    spec-decode warmup, and per-step metadata classes such as
+    ``MultiKVConnectorMetadata`` vs ``TPUMultiKVConnectorMetadata`` during
+    serving). Hiding a no-op connector keeps all phases on one compiled
+    program per bucket without changing semantics; the check relies on the
+    pinned ``OffloadingConnector``/``TPUConnector`` hooks staying no-ops and
+    ``MultiConnector`` hooks only delegating to ``_connectors``.
     """
     from vllm.distributed.kv_transfer import kv_transfer_state
+
+    agent = kv_transfer_state._KV_CONNECTOR_AGENT
+    if agent is None:
+        yield
+        return
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
     )
 
-    agent = kv_transfer_state._KV_CONNECTOR_AGENT
-    hooks_noop = agent is not None and all(
-        getattr(type(agent), hook) is getattr(OffloadingConnector, hook)
-        for hook in ("wait_for_layer_load", "save_kv_layer")
-    )
-    if not hooks_noop:
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
+    if not _has_noop_layerwise_hooks(
+        agent, (OffloadingConnector, TPUConnector), MultiConnector
+    ):
         yield
         return
     kv_transfer_state._KV_CONNECTOR_AGENT = None
