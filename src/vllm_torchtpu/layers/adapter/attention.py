@@ -52,8 +52,11 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.distributed.dcp import (
+    dcp_group_spans_kv_heads,
+    get_or_create_dcp_mesh,
+)
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
-from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -1594,6 +1597,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             dcp_group = _get_dcp_group()
             if dcp_group is not None:
+                assert vllm_config is not None
+                if dcp_group_spans_kv_heads(vllm_config):
+                    # The stock DCP kernels keep one KV head per rank.
+                    raise NotImplementedError(
+                        "The DCP group spans KV heads for "
+                        f"{vllm_config.model_config.architectures}; a stock "
+                        "attention layer would read another KV head's keys. "
+                        "The model must run this layer with its own kernel."
+                    )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
