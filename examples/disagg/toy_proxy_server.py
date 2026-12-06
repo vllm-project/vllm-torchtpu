@@ -27,12 +27,15 @@ from starlette.background import BackgroundTask
 # _q38_proxy_forms/toy_proxy_server_<name>.py next to this file, runs in its
 # place as __main__ with this process's argv, and this file stops there.
 # Names: w3 (q38 w3 2bc75911f5), k (q38 K line 9f0c924d16), opener (q38
-# 139d15a14e, PROXY_AFFINITY_KEY=opener). Table: q38_bands/merge_1124/README.md.
+# 139d15a14e, PROXY_AFFINITY_KEY=opener), exosimg (the toy_proxy_server.py
+# baked into Exos image f1161cd65, blob bc1e86d1b9, which Exos served pods
+# run instead of this file; J-PXIMG j-31c71ed7). Table:
+# q38_bands/merge_1124/README.md.
 _q38_proxy_form = os.environ.get("Q38_PROXY_FORM", "").strip()
 if _q38_proxy_form:
-    if _q38_proxy_form not in ("w3", "k", "opener"):
+    if _q38_proxy_form not in ("w3", "k", "opener", "exosimg"):
         raise RuntimeError(
-            "Q38_PROXY_FORM must be unset or one of w3, k, opener "
+            "Q38_PROXY_FORM must be unset or one of w3, k, opener, exosimg "
             f"(got {_q38_proxy_form!r})"
         )
     if __name__ != "__main__":
