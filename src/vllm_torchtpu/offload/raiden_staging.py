@@ -255,6 +255,9 @@ class StagingLayout:
     num_blocks: int
     rows: int
     pools: tuple[PoolGeometry, ...]
+    # TPU_RAIDEN_STAGING_DMA: rows of `[units, 4, 512]` int8 filled by page
+    # DMAs (`dma_plan`); False: `(row_bytes // 128, 128)` by XLA programs.
+    dma: bool = False
 
     def __post_init__(self) -> None:
         if self.rows <= 0:
@@ -290,15 +293,276 @@ class StagingLayout:
         return padded_row_bytes(self.payload_bytes)
 
     @property
-    def staging_shape(self) -> tuple[int, int, int]:
+    def staging_shape(self) -> tuple[int, ...]:
+        if self.dma:
+            return (self.rows, self.row_bytes // _DMA_UNIT_BYTES, 4, _DMA_LANES)
         return (self.rows, self.row_bytes // _LANES, _LANES)
 
     def signature(self) -> str:
         """Short stable digest of the geometry (op names, logs)."""
-        material = repr(
-            (self.num_blocks, self.rows, [(p.shape, p.dtype) for p in self.pools])
-        )
+        fields = (self.num_blocks, self.rows, [(p.shape, p.dtype) for p in self.pools])
+        if self.dma:
+            fields += ("dma",)
+        material = repr(fields)
         return hashlib.sha256(material.encode()).hexdigest()[:12]
+
+    @functools.cached_property
+    def dma_plan(self) -> tuple[DmaCopy, ...] | None:
+        """Where each array's page goes in a row of `[units, 4, 512]` int8
+        (`plan_dma_copies`); None when some array has no placement or the
+        placed pages overflow the row."""
+        return plan_dma_copies(self.pools, self.num_blocks, self.row_bytes)
+
+
+# -- DMA staging (TPU_RAIDEN_STAGING_DMA) ---------------------------------------
+#
+# A row is `[units, 4, 512]` int8: a unit (4 x 512 bytes) is one sublane tile
+# row of the 1-byte KV pages (`[A, 4, 512]` -> A units, `[A, 4, 128]` -> A
+# units over a quarter of the lanes) and one 512-lane row of the row's f32
+# view (`[S, 128]` 32-bit pages -> S units over a quarter of the lanes). Each
+# page then moves by DMAs between equal-shaped windows of the KV array and of
+# a VMEM image of the row, and the image by one DMA to/from the staging row
+# (no gather, scatter or byte relayout); the row holds the pages' physical
+# bytes in its own order, which only the unpack reads back.
+
+_DMA_LANES = 512
+_DMA_UNIT_BYTES = 4 * _DMA_LANES
+_DMA_QUARTER = 128
+
+
+@dataclass(frozen=True)
+class DmaCopy:
+    """One DMA of a page window: rows `[src_row, src_row + units)` of array
+    `pool`'s page (`view` "b1": its `[A, 4, w]` 1-byte form; "w4": its
+    `[S, 128]` 32-bit form) <-> units `[unit, unit + units)`, lanes
+    `[lane, lane + width)` of a staging row (int8, or its f32 view)."""
+
+    pool: int
+    view: str
+    src_row: int
+    units: int
+    unit: int
+    lane: int
+    width: int
+
+
+def _dma_page_form(geom: PoolGeometry, num_blocks: int) -> tuple[str, int, int] | None:
+    """(view, units, width) of one array's page, None without a DMA form."""
+    if geom.split(num_blocks) != 1:
+        return None
+    rest = tuple(geom.shape[1:])
+    if geom.itemsize == 1 and len(rest) >= 3 and rest[-2] == 4:
+        width = rest[-1]
+        if width in (_DMA_LANES, _DMA_QUARTER):
+            return "b1", math.prod(rest[:-2]), width
+    if geom.itemsize == 4 and len(rest) == 2 and rest[1] == _DMA_QUARTER:
+        return "w4", rest[0], _DMA_QUARTER
+    return None
+
+
+def plan_dma_copies(
+    pools: Sequence[PoolGeometry], num_blocks: int, row_bytes: int
+) -> tuple[DmaCopy, ...] | None:
+    """Places every array's page in a row: full-lane pages first, then the
+    quarter-lane pages four to a region (same view and height), then the
+    leftovers of each kind (fewer than four) as one-unit rows, four to a
+    unit."""
+    forms = [_dma_page_form(g, num_blocks) for g in pools]
+    if any(f is None for f in forms):
+        return None
+    copies: list[DmaCopy] = []
+    unit = 0
+    quarters: dict[tuple[str, int], list[int]] = {}
+    for i, (view, units, width) in enumerate(forms):
+        if width == _DMA_LANES:
+            copies.append(DmaCopy(i, view, 0, units, unit, 0, width))
+            unit += units
+        else:
+            quarters.setdefault((view, units), []).append(i)
+    # Leftovers (fewer than four of a kind): one-unit rows, four to a unit.
+    chunks = [
+        (i, view, r)
+        for (view, units), members in quarters.items()
+        for i in members[len(members) - len(members) % 4 :]
+        for r in range(units)
+    ]
+    for (view, units), members in quarters.items():
+        full = len(members) - len(members) % 4
+        for g in range(0, full, 4):
+            for lane, i in enumerate(members[g : g + 4]):
+                copies.append(
+                    DmaCopy(i, view, 0, units, unit, lane * _DMA_QUARTER, _DMA_QUARTER)
+                )
+            unit += units
+    for g in range(0, len(chunks), 4):
+        for lane, (i, view, r) in enumerate(chunks[g : g + 4]):
+            lane *= _DMA_QUARTER
+            copies.append(DmaCopy(i, view, r, 1, unit, lane, _DMA_QUARTER))
+        unit += 1
+    if unit * _DMA_UNIT_BYTES > row_bytes or row_bytes % _DMA_UNIT_BYTES:
+        return None
+    return tuple(copies)
+
+
+def _dma_windows(plan, pool_refs, staging_ref, block, row):
+    """(page window, row window) ref pairs of one block / row; `row` None:
+    `staging_ref` is one row image `[units, 4, 512]`."""
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    out = []
+    stg_f32 = None
+    for c in plan:
+        pool = pool_refs[c.pool]
+        if c.view == "b1":
+            if pool.dtype != jnp.int8:
+                pool = pool.bitcast(jnp.int8)
+            if pool.ndim != 3:
+                pool = pool.reshape(-1, 4, pool.shape[-1])
+            page_rows = math.prod(pool_refs[c.pool].shape[1:-2])
+            src = pool.at[pl.ds(block * page_rows + c.src_row, c.units)]
+            idx = (pl.ds(c.unit, c.units), slice(None), pl.ds(c.lane, c.width))
+            dst = staging_ref.at[idx if row is None else (row, *idx)]
+        else:
+            if pool.dtype != jnp.float32:
+                pool = pool.bitcast(jnp.float32)
+            if stg_f32 is None:
+                stg_f32 = staging_ref.bitcast(jnp.float32)
+            src = pool.at[block, pl.ds(c.src_row, c.units)]
+            idx = (pl.ds(c.unit, c.units), 0, pl.ds(c.lane, c.width))
+            dst = stg_f32.at[idx if row is None else (row, *idx)]
+        out.append((src, dst))
+    return out
+
+
+def make_dma_programs(layout: StagingLayout, interpret: bool = False):
+    """`(pack, unpack)` with the signatures of `make_pack_fn` /
+    `make_unpack_fn`, as one Pallas kernel each. Pages go through a VMEM image
+    of the row: HBM->HBM DMAs of these small-tiled pages run at ~30 GB/s (c64
+    b128 pack 10.1 ms), HBM<->VMEM ones near the HBM rate (0.37 ms)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    plan = layout.dma_plan
+    assert plan is not None, "no DMA placement for this staging layout"
+    num_pools = len(layout.pools)
+
+    units = layout.row_bytes // _DMA_UNIT_BYTES
+
+    def body(pack: bool):
+        """Pages <-> a VMEM row image (page DMAs), image <-> the staging row
+        (one DMA). Step i: free slot i % 2 (pair i - 2's row/page DMAs), fill
+        it for pair i, and finish pair i - 1 from the other slot."""
+
+        def kernel(blocks_ref, rows_ref, *refs):
+            if pack:
+                pools, staging = refs[:num_pools], refs[num_pools + 1]
+            else:
+                staging, pools = refs[0], refs[num_pools + 1 : 2 * num_pools + 1]
+            image, sem_a, sem_b = refs[-3], refs[-2], refs[-1]
+            i = pl.program_id(0)
+            n = pl.num_programs(0)
+
+            def pages(j):  # page <-> image DMAs of pair j (slot j % 2)
+                slot = j % 2
+                pairs = _dma_windows(plan, pools, image.at[slot], blocks_ref[j], None)
+                sem = sem_a.at[slot] if pack else sem_b.at[slot]
+                return [
+                    pltpu.make_async_copy(*((s, d) if pack else (d, s)), sem)
+                    for s, d in pairs
+                ]
+
+            def whole(j):  # image <-> staging row DMA of pair j
+                slot = j % 2
+                img, stg = image.at[slot], staging.at[rows_ref[j]]
+                sem = sem_b.at[slot] if pack else sem_a.at[slot]
+                return pltpu.make_async_copy(*((img, stg) if pack else (stg, img)), sem)
+
+            first = pages if pack else (lambda j: [whole(j)])
+            second = (lambda j: [whole(j)]) if pack else pages
+
+            @pl.when(i >= 2)
+            def _():
+                for c in second(i - 2):
+                    c.wait()
+
+            for c in first(i):
+                c.start()
+
+            @pl.when(i >= 1)
+            def _():
+                for c in first(i - 1):
+                    c.wait()
+                for c in second(i - 1):
+                    c.start()
+
+            @pl.when(i == n - 1)
+            def _():
+                for c in first(i):
+                    c.wait()
+                for c in second(i):
+                    c.start()
+
+                @pl.when(i >= 1)
+                def _():
+                    for c in second(i - 1):
+                        c.wait()
+
+                for c in second(i):
+                    c.wait()
+
+        return kernel
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=2 * layout.row_bytes + (16 << 20),
+    )
+    scratch = [
+        pltpu.VMEM((2, units, 4, _DMA_LANES), jnp.int8),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+
+    def pack(staging, pools, blocks, rows):
+        n = blocks.shape[0]
+        return pl.pallas_call(
+            body(True),
+            out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(n,),
+                in_specs=[any_spec] * (num_pools + 1),
+                out_specs=any_spec,
+                scratch_shapes=scratch,
+            ),
+            input_output_aliases={2 + num_pools: 0},
+            compiler_params=params,
+            interpret=interpret,
+        )(blocks, rows, *pools, staging)
+
+    def unpack(pools, staging, rows, blocks):
+        n = rows.shape[0]
+        return list(
+            pl.pallas_call(
+                body(False),
+                out_shape=[jax.ShapeDtypeStruct(p.shape, p.dtype) for p in pools],
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=2,
+                    grid=(n,),
+                    in_specs=[any_spec] * (num_pools + 1),
+                    out_specs=[any_spec] * num_pools,
+                    scratch_shapes=scratch,
+                ),
+                input_output_aliases={3 + k: k for k in range(num_pools)},
+                compiler_params=params,
+                interpret=interpret,
+            )(blocks, rows, staging, *pools)
+        )
+
+    return pack, unpack
 
 
 # -- device programs (pure JAX, CPU-testable) ----------------------------------
@@ -385,20 +649,35 @@ def _torch_dtype_name(dtype: torch.dtype) -> str:
 
 
 def layout_from_tensors(
-    pools: Sequence[torch.Tensor], num_blocks: int, rows: int
+    pools: Sequence[torch.Tensor],
+    num_blocks: int,
+    rows: int,
+    dma: bool | None = None,
 ) -> StagingLayout:
-    return StagingLayout(
-        num_blocks=num_blocks,
-        rows=rows,
-        pools=tuple(
-            PoolGeometry(
-                shape=tuple(int(d) for d in pool.shape),
-                dtype=_torch_dtype_name(pool.dtype),
-                itemsize=pool.element_size(),
-            )
-            for pool in pools
-        ),
+    """The staging layout of `pools`; `dma` (default TPU_RAIDEN_STAGING_DMA)
+    falls back to the XLA layout when the arrays have no DMA placement."""
+    geoms = tuple(
+        PoolGeometry(
+            shape=tuple(int(d) for d in pool.shape),
+            dtype=_torch_dtype_name(pool.dtype),
+            itemsize=pool.element_size(),
+        )
+        for pool in pools
     )
+    if dma is None:
+        from vllm_torchtpu import envs
+
+        dma = envs.TPU_RAIDEN_STAGING_DMA
+    if dma:
+        layout = StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms, dma=True)
+        if layout.dma_plan is not None:
+            return layout
+        logger.warning(
+            "TPU_RAIDEN_STAGING_DMA: no DMA placement for KV arrays %s; "
+            "XLA staging programs",
+            sorted({(g.shape[1:], g.dtype) for g in geoms}),
+        )
+    return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
 
 
 @functools.cache
@@ -407,8 +686,11 @@ def _device_programs(layout: StagingLayout):
     import torch
     from torch_tpu._internal import pallas
 
-    pack_fn = make_pack_fn(layout)
-    unpack_fn = make_unpack_fn(layout)
+    if layout.dma:
+        pack_fn, unpack_fn = make_dma_programs(layout)
+    else:
+        pack_fn = make_pack_fn(layout)
+        unpack_fn = make_unpack_fn(layout)
     tag = layout.signature()
 
     def _pack(

@@ -339,6 +339,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGED_RESCUE: bool = False
     TPU_RAIDEN_STAGING_STORE_RESERVE: int = 0
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
+    TPU_RAIDEN_STAGING_DMA: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
@@ -2474,6 +2475,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGED_RESCUE_SPLIT": env_bool(
         "TPU_RAIDEN_STAGED_RESCUE_SPLIT", default=False
     ),
+    # Staged offload (`raiden_staging`): pack and unpack the staging rows with
+    # one Pallas kernel of page DMAs instead of XLA gathers/scatters and byte
+    # relayouts (~5 ms per 128-block call at c64). The rows hold the pages'
+    # physical bytes (another byte order than the XLA path, so the offload
+    # namespace is salted); the KV pages round-trip unchanged. Falls back to
+    # the XLA programs when a KV array's shape has no DMA placement.
+    "TPU_RAIDEN_STAGING_DMA": env_bool("TPU_RAIDEN_STAGING_DMA", default=False),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
