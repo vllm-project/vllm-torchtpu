@@ -393,6 +393,10 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
     VLLM_TPU_L6_ENGINE_ALLOC_FAST: str = ""
     VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK: int = 0
+    VLLM_TPU_L6_MK_CTX: str = ""
+    VLLM_TPU_L6_MK_CTX_CHECK: int = 0
+    VLLM_TPU_L6_MK_THIN_TT: str = ""
+    VLLM_TPU_L6_MK_THIN_TT_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
     VLLM_TPU_L6_AB_STEPS: int = 0
@@ -2375,6 +2379,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_ENGINE_ALLOC_FAST": env_str("VLLM_TPU_L6_ENGINE_ALLOC_FAST", ""),
     "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK", 0
+    ),
+    # Levers mkctx / mkthin (runner/l6_mk.py): host trims for MK whole-step
+    # driver contexts and single-partition torch_tpu split-executable dispatch
+    # (0 / 1 / ab:<classes>).
+    "VLLM_TPU_L6_MK_CTX": env_str("VLLM_TPU_L6_MK_CTX", ""),
+    "VLLM_TPU_L6_MK_CTX_CHECK": env_nonnegative_int("VLLM_TPU_L6_MK_CTX_CHECK", 0),
+    "VLLM_TPU_L6_MK_THIN_TT": env_str("VLLM_TPU_L6_MK_THIN_TT", ""),
+    "VLLM_TPU_L6_MK_THIN_TT_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_MK_THIN_TT_CHECK", 0
     ),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /
