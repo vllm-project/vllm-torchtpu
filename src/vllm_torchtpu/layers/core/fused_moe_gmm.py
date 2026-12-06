@@ -197,6 +197,21 @@ def quantize_to_native_fp4_kmajor(
     return packed, scale
 
 
+def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
+    """Inverse of the packing in ``quantize_to_native_fp4_kmajor(pack=True)``.
+
+    uint8 ``[..., K/2, N]`` (two e2m1 values per byte along K) -> native
+    ``float4_e2m1fn`` ``[..., K, N]``. Lets a caller join packed chunks with a
+    uint8 concatenation, which torch supports on TPU where a
+    ``float4_e2m1fn_x2`` one is not, and unpack once.
+    """
+    pairs = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
+    pairs = jnp.swapaxes(pairs, -1, -2)  # [..., K/2, 2, N]
+    return pairs.reshape(
+        *w_packed.shape[:-2], w_packed.shape[-2] * 2, w_packed.shape[-1]
+    )
+
+
 def gmm_wrapper(
     lhs,
     rhs,
