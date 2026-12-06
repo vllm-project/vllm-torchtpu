@@ -70,6 +70,7 @@ def _make_scheduler(
     s.kv_holding_waiting = FCFSRequestQueue()
     s.policy = SchedulingPolicy.FCFS
     s.WINDOW = window
+    s.current_step = 0
     s._paw_n = 0
     s._paw_cold_tokens = 0
     s._paw_prompt_tokens = 0
@@ -289,8 +290,27 @@ def test_connector_probe_is_cached_and_clamped():
     assert s._prefix_warmth(r2) == 999
     s._prefix_warmth(r2)
     assert len(probe.calls) == 1
-    s._paw_step += 100  # refresh window passed
+    s.current_step += 100  # refresh window passed
     s._prefix_warmth(r2)
+    assert len(probe.calls) == 2
+
+
+def test_connector_probe_ages_with_scheduler_steps_not_ranking_passes():
+    now = time.time()
+    r1 = _make_request("r1", num_tokens=1_000, arrival_time=now - 10)
+    s = _make_scheduler([r1], {"r1": 100})
+    probe = _Probe({"r1": 300})
+    s._paw_probe = probe
+    assert s._prefix_warmth(r1) == 400
+    # One waiting request: no ranking pass, but the scheduler steps still
+    # count, so the cached probe expires after the refresh window.
+    for _ in range(7):
+        s.current_step += 1
+        s._promote_warmest(s.waiting)
+        s._prefix_warmth(r1)
+    assert len(probe.calls) == 1
+    s.current_step += 1
+    s._prefix_warmth(r1)
     assert len(probe.calls) == 2
 
 
