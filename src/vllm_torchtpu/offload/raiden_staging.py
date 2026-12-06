@@ -41,6 +41,7 @@ per-array one, so the offload namespace is salted when staging is on.
 
 from __future__ import annotations
 
+import collections
 import functools
 import hashlib
 import math
@@ -650,6 +651,22 @@ def _torch_dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
+def _geometry_kind_list(geoms, num_blocks: int) -> list[str]:
+    """Per array: its page shape/dtype and DMA form (or 'no DMA form')."""
+    out = []
+    for g in geoms:
+        form = _dma_page_form(g, num_blocks)
+        tag = f"{form[0]}/w{form[2]}" if form else "no DMA form"
+        out.append(f"{tuple(g.shape[1:])} {g.dtype} {tag}")
+    return out
+
+
+def _geometry_kinds(geoms, num_blocks: int) -> str:
+    """'count x kind' per distinct array geometry, for the init log line."""
+    c = collections.Counter(_geometry_kind_list(geoms, num_blocks))
+    return ", ".join(f"{n} x {k}" for k, n in c.items())
+
+
 def layout_from_tensors(
     pools: Sequence[torch.Tensor],
     num_blocks: int,
@@ -670,14 +687,32 @@ def layout_from_tensors(
         from vllm_torchtpu import envs
 
         dma = envs.TPU_RAIDEN_STAGING_DMA
-    if dma:
+    kinds = _geometry_kinds(geoms, num_blocks)
+    if not dma:
+        logger.info(
+            "Raiden staging path: XLA (TPU_RAIDEN_STAGING_DMA off); %d KV arrays: %s",
+            len(geoms), kinds,
+        )
+    else:
         layout = StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms, dma=True)
-        if layout.dma_plan is not None:
+        plan = layout.dma_plan
+        if plan is not None:
+            units = max(c.unit + c.units for c in plan)
+            logger.info(
+                "Raiden staging path: DMA (TPU_RAIDEN_STAGING_DMA=1), %d page DMAs "
+                "per block, %d of %d row units; %d KV arrays: %s",
+                len(plan), units, layout.row_bytes // _DMA_UNIT_BYTES, len(geoms), kinds,
+            )
             return layout
+        bad = sorted({k for g, k in zip(geoms, _geometry_kind_list(geoms, num_blocks)) if "no DMA form" in k})
+        reason = (
+            f"no DMA form for {bad}" if bad
+            else f"pages overflow the {layout.row_bytes}-byte row"
+        )
         logger.warning(
-            "TPU_RAIDEN_STAGING_DMA: no DMA placement for KV arrays %s; "
-            "XLA staging programs",
-            sorted({(g.shape[1:], g.dtype) for g in geoms}),
+            "Raiden staging path: XLA FALLBACK although TPU_RAIDEN_STAGING_DMA=1 "
+            "(%s); %d KV arrays: %s",
+            reason, len(geoms), kinds,
         )
     return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
 

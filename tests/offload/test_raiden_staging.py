@@ -1437,3 +1437,31 @@ class TestStagingDmaHalfLane(unittest.TestCase):
         got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
         for g, w in zip(got, want):
             self.assertEqual(g.tobytes(), w.tobytes())
+
+
+class TestStagingPathLog(unittest.TestCase):
+    """layout_from_tensors logs the chosen path once (DMA / XLA / loud fallback)."""
+
+    def _pools(self, kv):
+        import torch
+
+        out = []
+        for layer in range(4):
+            out.append(torch.zeros(NUM_BLOCKS, 16, 4, kv, dtype=torch.uint8))
+            out.append(torch.zeros(NUM_BLOCKS, 17, 4, 128, dtype=torch.uint8))
+            if layer % 4 == 0:
+                out.append(torch.zeros(NUM_BLOCKS, 8, 128))
+        return out
+
+    def test_path_lines(self):
+        cases = ((512, True, "info", "DMA (TPU_RAIDEN_STAGING_DMA=1)"),
+                 (256, True, "info", "DMA (TPU_RAIDEN_STAGING_DMA=1)"),
+                 (192, True, "warning", "XLA FALLBACK"),
+                 (256, False, "info", "XLA (TPU_RAIDEN_STAGING_DMA off)"))
+        for kv, dma, level, text in cases:
+            with patch.object(rs, "logger") as log:
+                lay = rs.layout_from_tensors(self._pools(kv), NUM_BLOCKS, 8, dma=dma)
+            calls = getattr(log, level).call_args_list
+            self.assertEqual(len(calls), 1, (kv, dma))
+            self.assertIn(text, calls[0].args[0] % calls[0].args[1:])
+            self.assertEqual(lay.dma, dma and kv != 192)
