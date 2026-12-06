@@ -195,6 +195,9 @@ class WriteBackScheduler:
         self.block_pool: Any = None
         self.blocks: OrderedDict[str, set[int]] = OrderedDict()
         self.owners: dict[int, set[str]] = {}
+        # ``late_store``: each held block's pool `block_hash` when it was
+        # registered (see `_reallocated`).
+        self.registered_hashes: dict[int, Any] = {}
         self.counters: Counter[str] = Counter()
         # Per-block, from `scheduler_output` to `build` of the same step.
         self.allowed: dict[str, set] = {}
@@ -209,19 +212,14 @@ class WriteBackScheduler:
         self.block_pool = block_pool
 
     def scheduler_output(
-        self,
-        scheduler_output: SchedulerOutput,
-        alloc_block_ids: Set[int],
-        fresh_block_ids: Set[int] = frozenset(),
+        self, scheduler_output: SchedulerOutput, alloc_block_ids: Set[int]
     ) -> SchedulerOutput:
         """The scheduler output the base build sees. `alloc_block_ids` are
         the blocks `update_state_after_alloc` saw this step, which include
-        requests that wait for a load and are not in `scheduler_output`;
-        `fresh_block_ids` (``late_store``) the blocks the pool handed out
-        since the last step."""
+        requests that wait for a load and are not in `scheduler_output`."""
         allocated = allocated_block_ids(scheduler_output) | alloc_block_ids
         if self.policy.per_block:
-            return self._output_blocks(scheduler_output, allocated, fresh_block_ids)
+            return self._output_blocks(scheduler_output, allocated)
         return self._output_requests(scheduler_output, allocated)
 
     def build(
@@ -274,6 +272,7 @@ class WriteBackScheduler:
                 owners.discard(req_id)
                 if not owners:
                     del self.owners[bid]
+                    self.registered_hashes.pop(bid, None)
 
     def _finish(self, req_id: str, counter: str) -> None:
         """Finish a held request without storing it, without the base
@@ -325,12 +324,40 @@ class WriteBackScheduler:
         self.blocks[req_id] = blocks
         for bid in blocks:
             self.owners.setdefault(bid, set()).add(req_id)
+        if self.policy.late_store and self.block_pool is not None:
+            pool_blocks = self.block_pool.blocks
+            for bid in blocks:
+                self.registered_hashes[bid] = pool_blocks[bid].block_hash
         return True
+
+    def _reallocated(self, bids: Set[int]) -> set[int]:
+        """The held blocks among `bids` (blocks that left the free queue this
+        step) that the pool handed out as new blocks, not as prefix hits.
+
+        vLLM's `BlockPool.get_new_blocks` resets a block's `block_hash`, and
+        `touch` (prefix hit) keeps it, so a block whose hash differs from the
+        one recorded at `_register` was reallocated. That covers a new hash
+        set by `cache_blocks` in the same step: a block with the old hash
+        would have been a hit. A block registered without a hash (a keyed
+        chunk the prefix cache never committed) cannot be a prefix hit, so
+        leaving the free queue means it was reallocated."""
+        if self.block_pool is None:
+            return set()
+        pool_blocks = self.block_pool.blocks
+        late: set[int] = set()
+        for bid in bids:
+            if bid not in self.registered_hashes:
+                continue
+            registered = self.registered_hashes[bid]
+            if registered is None or pool_blocks[bid].block_hash != registered:
+                late.add(bid)
+        return late
 
     def _forget_blocks(self, bids: Set[int]) -> set[str]:
         """Stop tracking `bids` for their holders; the holders left empty."""
         emptied: set[str] = set()
         for bid in bids:
+            self.registered_hashes.pop(bid, None)
             for req_id in self.owners.pop(bid, ()):
                 blocks = self.blocks.get(req_id)
                 if blocks is None:
@@ -398,10 +425,7 @@ class WriteBackScheduler:
         return picked
 
     def _output_blocks(
-        self,
-        scheduler_output: SchedulerOutput,
-        allocated: set[int],
-        fresh: Set[int],
+        self, scheduler_output: SchedulerOutput, allocated: set[int]
     ) -> SchedulerOutput:
         """For each holder with blocks near the free-queue head, store only
         the chunks of those blocks (`build` limits `prepare_store` to them),
@@ -419,14 +443,14 @@ class WriteBackScheduler:
         bpc = self._blocks_per_chunk
         picked = self._window_blocks()
         urgent: set[str] = set()
-        if self.policy.late_store and fresh:
+        if self.policy.late_store and reused:
             # Reallocated this step before the window reached them: store now.
             # Holders registered this step are skipped (their last forward may
             # not have been fenced yet), and so are copy destinations: the
             # runner writes the copied bytes into them before the late store
             # reads them.
             new_holders = finished - passed
-            late = (reused & fresh) - copy_destinations(scheduler_output)
+            late = self._reallocated(reused) - copy_destinations(scheduler_output)
             for bid in late:
                 for req_id in self.owners.get(bid, ()):
                     if req_id in new_holders:
