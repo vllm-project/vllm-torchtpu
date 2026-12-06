@@ -115,3 +115,64 @@ def test_supported():
     assert not sar.supported(8, tr + 1, 4096, jnp.bfloat16)
     assert not sar.supported(8, tr, 1000, jnp.bfloat16)
     assert not sar.supported(1, tr, 4096, jnp.bfloat16)
+
+
+def _hypercube_mesh():
+    """The host's 8 devices in ascending device id, or skip."""
+    devices = sorted(jax.devices(), key=lambda d: d.id)
+    if len(devices) != 8 or "7x" not in devices[0].device_kind.lower():
+        pytest.skip("needs the 8 TensorCores of one tpu7x 2x2x1 host")
+    return jax.sharding.Mesh(np.asarray(devices), ("d",))
+
+
+def _run_hypercube(mesh, xs):
+    n, m, h = xs.shape
+    body = functools.partial(
+        sar.all_reduce, axis_name="d", n=n, max_bytes=0, hypercube_max_bytes=1 << 30
+    )
+    fn = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(P("d"), P("d")),
+            out_specs=P("d"),
+            check_vma=False,
+        )
+    )
+    sharding = jax.sharding.NamedSharding(mesh, P("d"))
+    x = jax.device_put(jnp.asarray(xs.reshape(n * m, h)), sharding)
+    rank = jax.device_put(jnp.arange(n, dtype=jnp.int32), sharding)
+    return fn, x, rank
+
+
+@pytest.mark.parametrize("m", [16, 24, 128, 512])
+def test_hypercube_exact_on_integer_sums(m):
+    mesh = _hypercube_mesh()
+    h = 4096
+    d = np.arange(8)[:, None, None]
+    r = np.arange(m)[None, :, None]
+    c = np.arange(h)[None, None, :] // 128
+    xs = (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(jnp.bfloat16)
+    fn, x, rank = _run_hypercube(mesh, xs)
+    assert "hypercube_all_reduce" in fn.lower(x, rank).as_text()
+    out = np.asarray(fn(x, rank).astype(jnp.float32)).reshape(8, m, h)
+    want = np.asarray(xs, np.float32).sum(0)
+    for k in range(8):
+        np.testing.assert_array_equal(out[k], want)
+
+
+def test_hypercube_random_ranks_equal_and_accurate():
+    mesh = _hypercube_mesh()
+    m, h = 256, 4096
+    xs = np.random.default_rng(0).standard_normal((8, m, h), np.float32)
+    xs = xs.astype(jnp.bfloat16)
+    fn, x, rank = _run_hypercube(mesh, xs)
+    out = np.asarray(fn(x, rank).astype(jnp.float32)).reshape(8, m, h)
+    for k in range(1, 8):
+        np.testing.assert_array_equal(out[k], out[0])
+    # Three bf16 roundings of partial sums: within a few bf16 ulps of the sum.
+    want = _reference(xs)
+    assert np.max(np.abs(out[0] - want)) <= 0.125
+    for _ in range(10):
+        again = np.asarray(fn(x, rank).astype(jnp.float32)).reshape(8, m, h)
+        np.testing.assert_array_equal(again, out)

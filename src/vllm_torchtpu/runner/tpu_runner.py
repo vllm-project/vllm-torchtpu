@@ -6636,6 +6636,10 @@ class TPUModelRunner(GPUModelRunner):
         # have had its router renumbered with its experts.
         expert_placement.check_routers_permuted()
 
+        # Before the fused MoE decode op: its GMM-path all-reduce takes the
+        # hypercube kernel only once this has armed it (self-test passed).
+        self._arm_small_all_reduce()
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models
@@ -6695,7 +6699,6 @@ class TPUModelRunner(GPUModelRunner):
             arm(self.model, draft)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
-        self._arm_small_all_reduce()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -6710,9 +6713,15 @@ class TPUModelRunner(GPUModelRunner):
         install_model_all_reduce(self.model, self.vllm_config, self.device)
 
     def _arm_small_all_reduce(self) -> None:
-        """Arms TPU_SMALL_ALL_REDUCE_MAX_BYTES once, outside Dynamo: it runs
-        collectives and a self-test."""
-        if envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES <= 0:
+        """Arms TPU_SMALL_ALL_REDUCE_MAX_BYTES / TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES
+        once, outside Dynamo: it runs collectives and a self-test."""
+        if (
+            max(
+                envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES,
+                envs.TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES,
+            )
+            <= 0
+        ):
             return
         from vllm_torchtpu.distributed.small_all_reduce import (
             prebuild_small_all_reduce,

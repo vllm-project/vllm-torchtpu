@@ -148,6 +148,7 @@ def test_prebuild_off_by_default(monkeypatch):
     monkeypatch.setattr(sar, "_ARMED", None)
     monkeypatch.setattr(sar, "_REFUSED", None)
     monkeypatch.setattr(sar.envs, "TPU_SMALL_ALL_REDUCE_MAX_BYTES", 0)
+    monkeypatch.setattr(sar.envs, "TPU_HYPERCUBE_ALL_REDUCE_MAX_BYTES", 0)
     assert sar.prebuild_small_all_reduce(torch.device("cpu"), (HIDDEN,)) is False
     assert sar._ARMED is None and sar._REFUSED is None
 
@@ -190,4 +191,59 @@ def test_world_reason_accepts_tp_equal_ep_equal_world(monkeypatch):
 def test_world_reason_refuses(monkeypatch, kwargs, reason):
     _set_world(monkeypatch, **kwargs)
     got = sar._unsupported_world_reason()
+    assert got is not None and reason in got
+
+
+def test_selftest_rows_cover_every_path(monkeypatch):
+    from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
+
+    monkeypatch.setattr(kernel, "tile_rows", lambda: 16)
+    # 64 rows of 4096 for the kernel, up to 1024 for the hypercube kernel.
+    rows = sar.selftest_rows(64 * HIDDEN * 2, HIDDEN, 1024 * HIDDEN * 2)
+    assert {16, 8, 64, 65, 80, 1024, 1025} <= set(rows)
+    assert sar.selftest_rows(64 * HIDDEN * 2, HIDDEN) == [8, 16, 64, 65]
+
+
+def _hc_world(monkeypatch, chip="7x", topology=(4, 2)):
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.distributed import chip_topology
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(chip_version=pltpu.ChipVersion(chip)),
+    )
+    monkeypatch.setattr(
+        chip_topology,
+        "get_chip_topology",
+        lambda: None
+        if topology is None
+        else SimpleNamespace(num_chips=topology[0], cores_per_chip=topology[1]),
+    )
+
+
+def _mesh(ids):
+    return SimpleNamespace(
+        devices=np.asarray([SimpleNamespace(id=i) for i in ids], dtype=object)
+    )
+
+
+def test_hypercube_reason_accepts_tpu7x_host(monkeypatch):
+    _hc_world(monkeypatch)
+    assert sar._hypercube_reason(_mesh(range(8))) is None
+
+
+@pytest.mark.parametrize(
+    "kwargs, ids, reason",
+    [
+        pytest.param(dict(chip="v6e"), range(8), "not a tpu7x", id="chip"),
+        pytest.param(dict(topology=(8, 1)), range(8), "4 chips", id="topology"),
+        pytest.param(dict(topology=None), range(8), "4 chips", id="no_topology"),
+        pytest.param({}, (0, 1, 6, 7, 2, 3, 4, 5), "ascending", id="order"),
+    ],
+)
+def test_hypercube_reason_refuses(monkeypatch, kwargs, ids, reason):
+    _hc_world(monkeypatch, **kwargs)
+    got = sar._hypercube_reason(_mesh(ids))
     assert got is not None and reason in got

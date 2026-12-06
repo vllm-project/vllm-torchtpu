@@ -202,18 +202,30 @@ def small_all_reduce_call(n: int, m: int, h: int):
     )
 
 
-def all_reduce(x, rank, *, axis_name: str, n: int, max_bytes: int):
+def all_reduce(
+    x, rank, *, axis_name: str, n: int, max_bytes: int, hypercube_max_bytes: int = 0
+):
     """Per-rank body (inside shard_map): the sum of x over the mesh axis.
 
-    The kernel serves operands of at most max_bytes whose row count rounds up
-    to whole bf16 row tiles (rows are zero-padded, then sliced off); every
-    other operand takes lax.psum. The choice depends on static shapes only, so
-    every rank makes it alike."""
+    Rows are zero-padded to whole bf16 row tiles (and sliced off after). An
+    operand of at most max_bytes takes this kernel; one of at most
+    hypercube_max_bytes takes the hypercube kernel
+    (kernels/collectives/hypercube_all_reduce.py, which needs the 8 cores of
+    a tpu7x 2x2x1 host in ascending device id: the caller checks); every
+    other operand takes lax.psum. The choice depends on static shapes only,
+    so every rank makes it alike."""
+    from vllm_torchtpu.kernels.collectives import hypercube_all_reduce as hc
+
     m, h = x.shape
     tr = tile_rows()
     mp = -(-m // tr) * tr
-    if mp * h * x.dtype.itemsize > max_bytes or not supported(n, mp, h, x.dtype):
+    nbytes = mp * h * x.dtype.itemsize
+    if nbytes <= max_bytes and supported(n, mp, h, x.dtype):
+        call = small_all_reduce_call(n, mp, h)
+    elif nbytes <= hypercube_max_bytes and hc.supported(n, mp, h, x.dtype):
+        call = hc.hypercube_all_reduce_call(mp, h)
+    else:
         return lax.psum(x, axis_name)
     xp = x if mp == m else jnp.pad(x, ((0, mp - m), (0, 0)))
-    out = small_all_reduce_call(n, mp, h)(rank.reshape((1,)).astype(jnp.int32), xp)
+    out = call(rank.reshape((1,)).astype(jnp.int32), xp)
     return out if mp == m else out[:m]
