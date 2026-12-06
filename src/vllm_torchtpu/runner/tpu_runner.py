@@ -277,6 +277,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
+    l6_main_rows,
     substitute_placeholder_tokens,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
@@ -3506,7 +3507,18 @@ class TPUModelRunner(GPUModelRunner):
         pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
         max_gen_len = pre_next_tokens_cpu.shape[-1]
 
-        if max_gen_len == 1:
+        pre_copy_state = getattr(self._pre_async_results, "copy_state", None)
+        if (
+            isinstance(pre_copy_state, AsyncTPUCopyState)
+            and pre_copy_state.l6_lists
+            and pre_next_tokens_cpu.dim() == 2
+        ):
+            # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the copy's Python
+            # rows, converted once and shared with get_output on the output thread.
+            valid_sampled_token_ids = l6_main_rows(
+                pre_copy_state, len(pre_req_ids), max_gen_len, pre_next_tokens_cpu
+            )
+        elif max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         elif (
             pre_next_tokens_cpu.device.type == "cpu"

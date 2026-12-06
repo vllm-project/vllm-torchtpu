@@ -80,6 +80,8 @@ LEVERS: dict[str, str] = {
     "pshort": "VLLM_TPU_L6_PREP_SHORT",
     # runner/l6_fskip.py: no input-staging fence on a carried chunk without uploads.
     "fskip": "VLLM_TPU_L6_FENCE_SKIP",
+    # runner/tpu_runner_async_output.py: convert token rows to lists once.
+    "toklists": "VLLM_TPU_L6_TOKEN_LISTS",
     # runner/adapt_carry.py: merged post-forward/carry + adapter step inputs.
     "adcarry": "VLLM_TPU_L6_ADAPT_CARRY",
 }
