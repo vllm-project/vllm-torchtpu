@@ -123,6 +123,8 @@ def _armed():
         patch.object(envs, "MOE_FUSED_EP_ENABLE_W4A8", True),
         patch.object(envs, "MOE_FUSED_EP_KERNEL_MIN_TOKENS", 1024),
         patch.object(envs, "MOE_FUSED_EP_V2_SHARDED_PLAN", False),
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_KERNEL", False),
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS", False),
     ):
         yield
 
@@ -254,9 +256,11 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
         dict(w1_scales_expert_second_minor=True),
         dict(w2_scales_expert_second_minor=True),
         dict(agq_min_local_tokens=2048),
+        dict(route_kernel=True),
+        dict(route_kernel=True, route_gathers_rows=True),
     ):
         assert bridge._build_op(*args, **(options | changed)) is not replicated
-    assert len(closures) == 8
+    assert len(closures) == 10
     x = jnp.ones((8, 8), dtype=jnp.bfloat16)
     bias = jnp.arange(4, dtype=jnp.bfloat16)
     operands = (
@@ -278,6 +282,13 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
     assert forwarded["sharded_plan"] is sharded_plan
     assert forwarded["w1_scales_expert_second_minor"] is False
     assert forwarded["w2_scales_expert_second_minor"] is False
+    assert forwarded["use_route_kernel"] is False
+    assert forwarded["route_kernel_gathers_rows"] is False
+    # The route-plan switches reach the kernel call of the op they built.
+    assert closures[-1](*operands) is x
+    forwarded = kernel.call_args.kwargs
+    assert forwarded["use_route_kernel"] is True
+    assert forwarded["route_kernel_gathers_rows"] is True
     if has_bias:
         np.testing.assert_array_equal(forwarded["score_bias"], bias)
         assert forwarded["score_bias"].dtype == jnp.float32
@@ -295,6 +306,39 @@ def test_sharded_plan_flag_reaches_the_built_op():
             == "op"
         )
     assert seen and seen[0][_SHARDED_PLAN_ARG] is True
+
+
+@pytest.mark.parametrize("gathers_rows", [False, True])
+def test_route_flags_reach_the_built_op(gathers_rows):
+    seen = []
+    with (
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_KERNEL", True),
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS", gathers_rows),
+    ):
+        assert (
+            _prebuild(
+                _layer(), build_op=lambda *args, **kwargs: seen.append(kwargs) or "op"
+            )
+            == "op"
+        )
+    assert seen[0]["route_kernel"] is True
+    assert seen[0]["route_gathers_rows"] is gathers_rows
+
+
+def test_route_row_gather_without_the_route_kernel_raises():
+    with (
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_KERNEL", False),
+        patch.object(envs, "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS", True),
+        pytest.raises(ValueError, match="MOE_FUSED_EP_V2_ROUTE_KERNEL"),
+    ):
+        _prebuild(_layer())
+
+
+def test_route_flags_are_forwarded_to_workers():
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert "MOE_FUSED_EP_V2_ROUTE_KERNEL" in TpuPlatform.additional_env_vars
+    assert "MOE_FUSED_EP_V2_ROUTE_GATHERS_ROWS" in TpuPlatform.additional_env_vars
 
 
 def test_mesh_expert_order_is_closed_into_the_built_op():

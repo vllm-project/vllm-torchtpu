@@ -32,6 +32,14 @@ layer.xla_route_plan's default path, bit for bit.
    writes each pair's token number and row scale into SMEM, and copies out
    only the live rows. The aliased, zero-filled outputs keep zeros past them,
    as the scatter does.
+
+With `rows` the kernel also gathers the token rows the fused kernel reads
+(the layer's q_l, [t_local, lane blocks, 128]): each shard DMAs its rows into
+block `me` of every peer's [ep * t_local, ...] output right after the payload,
+under the same barrier, and waits for them only at the end, so the transfer
+runs under steps 2-6. That replaces the layer's separate XLA all-gather of
+q_l, which XLA cannot overlap with this kernel: a second all-device ICI round
+trip per MoE layer, latency-bound at decode sizes.
 """
 
 import threading
@@ -74,7 +82,10 @@ WORD_BITS = 32
 
 # DMA semaphore slots.
 _SEM_SEND, _SEM_RECV, _SEM_OWN, _SEM_ZERO, _SEM_PAIRS, _SEM_STAGE, _SEM_OUT = range(7)
-_N_SEMS = 7
+# The token rows' exchange (rows=...), on slots of its own: its copies are a
+# different size from the payload's, and a wait counts bytes.
+_SEM_ROWS_SEND, _SEM_ROWS_RECV, _SEM_ROWS_OWN = range(7, 10)
+_N_SEMS = 10
 
 
 class RoutePlan(NamedTuple):
@@ -186,8 +197,19 @@ def _exact_dot_nt(lhs, rhs):
 
 
 def _build_route_plan(
-    *, ep, e_total, t_local, topk, block, tile_m, shard_stride, layout, quantized
+    *,
+    ep,
+    e_total,
+    t_local,
+    topk,
+    block,
+    tile_m,
+    shard_stride,
+    layout,
+    quantized,
+    rows=None,
 ):
+    """`rows` is (trailing shape, dtype) of the token rows to gather, or None."""
     G = e_total // ep
     TK = t_local * topk
     TKp = align_up(TK, LANES)
@@ -221,35 +243,31 @@ def _build_route_plan(
     def align_rows(x):
         return (x + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
 
-    def kernel(
-        rank_ref,
-        tokp_ref,
-        payload_ref,
-        tg_zero_hbm,
-        sc_zero_hbm,
-        rs_ref,
-        al_ref,
-        co_ref,
-        pd_ref,
-        tr_ref,
-        er_ref,
-        sb_ref,
-        visit_ref,
-        counts_ref,
-        pos_ref,
-        mir_ref,
-        tg_hbm,
-        sc_hbm,
-        gbuf,
-        stage,
-        zbuf,
-        pairs_sm,
-        stage_sm,
-        tg_sm,
-        sc_sm,
-        cnt_sm,
-        sems,
-    ):
+    def kernel(*refs):
+        # Inputs, outputs, scratch; the token rows' input and output only with
+        # `rows`.
+        refs = list(refs)
+        rank_ref, tokp_ref, payload_ref, tg_zero_hbm, sc_zero_hbm = refs[:5]
+        del refs[:5]
+        rows_ref = refs.pop(0) if rows is not None else None
+        (
+            rs_ref,
+            al_ref,
+            co_ref,
+            pd_ref,
+            tr_ref,
+            er_ref,
+            sb_ref,
+            visit_ref,
+            counts_ref,
+            pos_ref,
+            mir_ref,
+            tg_hbm,
+            sc_hbm,
+        ) = refs[:13]
+        del refs[:13]
+        rows_out = refs.pop(0) if rows is not None else None
+        gbuf, stage, zbuf, pairs_sm, stage_sm, tg_sm, sc_sm, cnt_sm, sems = refs
         del tg_zero_hbm, sc_zero_hbm  # aliased by tg_hbm, sc_hbm
         me = rank_ref[0]
         first = me * G
@@ -286,6 +304,26 @@ def _build_route_plan(
             )
             c.start()
             sends.append(c)
+        # The token rows: block `me` of every shard's output, behind the
+        # payload on the wire; waited for at the end.
+        row_sends = []
+        own_rows = None
+        if rows is not None:
+            assert rows_ref is not None and rows_out is not None
+            row_dst = rows_out.at[pl.ds(me * t_local, t_local)]
+            own_rows = pltpu.make_async_copy(rows_ref, row_dst, sems.at[_SEM_ROWS_OWN])
+            own_rows.start()
+            for d in peers:
+                c = pltpu.make_async_remote_copy(
+                    rows_ref,
+                    row_dst,
+                    sems.at[_SEM_ROWS_SEND],
+                    sems.at[_SEM_ROWS_RECV],
+                    device_id=(d,),
+                    device_id_type=mesh_id,
+                )
+                c.start()
+                row_sends.append(c)
         for c in sends:
             c.wait_recv()
         for c in sends:
@@ -474,16 +512,16 @@ def _build_route_plan(
         n_chunks = jnp.right_shift(stage_sm[st_misc, 0] + (LANES - 1), 7)
 
         def chunk_copies(j):
-            rows = pl.ds(j, 1)
+            chunk = pl.ds(j, 1)
             cps = [
                 pltpu.make_async_copy(
-                    tg_sm.at[rows], tg_hbm.at[rows], sems.at[_SEM_OUT]
+                    tg_sm.at[chunk], tg_hbm.at[chunk], sems.at[_SEM_OUT]
                 )
             ]
             if quantized:
                 cps.append(
                     pltpu.make_async_copy(
-                        sc_sm.at[rows], sc_hbm.at[rows], sems.at[_SEM_OUT]
+                        sc_sm.at[chunk], sc_hbm.at[chunk], sems.at[_SEM_OUT]
                     )
                 )
             return cps
@@ -501,6 +539,16 @@ def _build_route_plan(
         lax.fori_loop(0, n_chunks, start, jnp.int32(0))
         lax.fori_loop(0, n_chunks, wait, jnp.int32(0))
 
+        # -- 7. The token rows: every peer's block in, ours out. -------------
+        # Every incoming copy is one block, the size of ours, so ep - 1 waits
+        # of our own descriptors' size count them all in.
+        for c in row_sends:
+            c.wait_recv()
+        for c in row_sends:
+            c.wait_send()
+        if own_rows is not None:
+            own_rows.wait()
+
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     i32 = jnp.int32
@@ -515,12 +563,23 @@ def _build_route_plan(
         jax.ShapeDtypeStruct((tg_out_rows, LANES), i32),
         jax.ShapeDtypeStruct((sc_rows, LANES), i32),
     )
+    in_specs = [vmem, hbm, hbm]
+    out_specs = [vmem] * 11 + [hbm, hbm]
+    if rows is not None:
+        row_shape, row_dtype = rows
+        # The token rows come in and go out in HBM; the kernel only DMAs them.
+        in_specs.append(hbm)
+        out_specs.append(hbm)
+        out_shape = (
+            *out_shape,
+            jax.ShapeDtypeStruct((ep * t_local, *row_shape), jnp.dtype(row_dtype)),
+        )
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[vmem, hbm, hbm],
-            out_specs=[vmem] * 11 + [hbm, hbm],
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=(
                 pltpu.VMEM((ep, width_g), i32),
                 pltpu.VMEM((st_rows, LANES), i32),
@@ -536,7 +595,7 @@ def _build_route_plan(
         ),
         out_shape=out_shape,
         # Operands count the two scalar prefetches: (rank, tokp, payload,
-        # tg_zero, sc_zero).
+        # tg_zero, sc_zero[, rows]).
         input_output_aliases={3: 11, 4: 12},
         compiler_params=pltpu.CompilerParams(
             # No has_side_effects: every output is consumed, and torch_tpu's
@@ -544,28 +603,49 @@ def _build_route_plan(
             # ("Side-effect HLO must have sharding").
             collective_id=ROUTE_PLAN_COLLECTIVE_ID,
         ),
-        name=f"fused_ep_moe_v2_route_plan_ep{ep}_g{G}_t{t_local}",
+        name=f"fused_ep_moe_v2_route_plan_ep{ep}_g{G}_t{t_local}"
+        + ("_rows" if rows is not None else ""),
     )
     tokp = np.zeros((TKp,), np.int32)
     tokp[:TK] = np.arange(TK) // topk
 
-    def fn(payload, rank):
-        """payload [width] i32 (this shard's), rank [1, 1] i32 -> RoutePlan."""
+    def fn(payload, rank, token_rows=None):
+        """payload [width] i32 (this shard's), rank [1, 1] i32 -> RoutePlan.
+
+        Built with `rows`, it also takes this shard's token rows [t_local,
+        *shape] and returns (RoutePlan, every shard's rows [ep * t_local,
+        *shape] in shard order), what lax.all_gather(tiled=True) returns.
+        """
+        if (token_rows is None) != (rows is None):
+            raise ValueError("token_rows must be given exactly when built with rows")
+        if rows is not None:
+            assert token_rows is not None
+            if tuple(token_rows.shape) != (
+                t_local,
+                *rows[0],
+            ) or token_rows.dtype != jnp.dtype(rows[1]):
+                raise ValueError(
+                    f"token_rows must be {jnp.dtype(rows[1])}{[t_local, *rows[0]]}, "
+                    f"got {token_rows.dtype}{list(token_rows.shape)}"
+                )
         if payload.dtype != jnp.int32 or tuple(payload.shape) != (width,):
             raise ValueError(
                 f"payload must be int32[{width}], "
                 f"got {payload.dtype}{list(payload.shape)}"
             )
         payload = jnp.pad(payload, (0, width_p - width)).reshape(1, width_p)
-        outs = call(
+        operands = [
             rank.astype(i32).reshape(1),
             jnp.asarray(tokp),
             payload,
             jnp.zeros((tg_out_rows, LANES), i32),
             jnp.zeros((sc_rows, LANES), i32),
-        )
-        rs, al, co, pd, tr, er, sb, visit, counts, pos, mir, tg, sc = outs
-        return RoutePlan(
+        ]
+        if rows is not None:
+            operands.append(token_rows)
+        outs = call(*operands)
+        rs, al, co, pd, tr, er, sb, visit, counts, pos, mir, tg, sc = outs[:13]
+        plan = RoutePlan(
             kernel_tables=(rs, al, co, pd, tr),
             token_gather=tg.reshape(-1),
             expert_rows=er.reshape(G),
@@ -576,6 +656,7 @@ def _build_route_plan(
             pos=pos.reshape(t_local, topk),
             mirror_pos=mir.reshape(t_local, topk),
         )
+        return plan if rows is None else (plan, outs[13])
 
     return fn
 
