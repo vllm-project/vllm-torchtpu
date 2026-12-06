@@ -260,8 +260,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # without __init__).
     _staged: StagedTransferScheduler | None = None
     _write_back: WriteBackScheduler | None = None
-    # late_store only: blocks the pool hands out between two connector metas.
-    _fresh_block_ids: set[int] | None = None
 
     def __init__(
         self,
@@ -348,27 +346,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def bind_gpu_block_pool(self, gpu_block_pool) -> None:
         """The scheduler's block pool (vLLM binds it on every connector):
-        write-back reads its free queue. With ``late_store`` the pool's fresh
-        blocks are watched, so a held chunk reallocated before the window
-        reached it is stored in that step."""
+        write-back reads its free queue, and with ``late_store`` the block
+        hashes that tell a reallocated held block from a prefix hit."""
         if self._write_back is None:
             return
         self._write_back.bind_block_pool(gpu_block_pool)
-        if not self._write_back.policy.late_store:
-            return
-        from vllm_torchtpu.offload.block_pool_watch import watch_new_blocks
-
-        fresh: set[int] = set()
-        watch_new_blocks(
-            gpu_block_pool, lambda blocks: fresh.update(b.block_id for b in blocks)
-        )
-        self._fresh_block_ids = fresh
-
-    def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
-        super()._update_req_states(scheduler_output)
-        # The fresh blocks of this step were consumed by write-back.
-        if self._fresh_block_ids is not None:
-            self._fresh_block_ids.clear()
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -425,9 +407,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             meta = super().build_connector_meta(scheduler_output)
         else:
             scheduler_output = write_back.scheduler_output(
-                scheduler_output,
-                self._current_batch_allocated_block_ids,
-                self._fresh_block_ids or frozenset(),
+                scheduler_output, self._current_batch_allocated_block_ids
             )
             meta = write_back.build(scheduler_output, super().build_connector_meta)
             urgent_reqs = write_back.take_urgent()

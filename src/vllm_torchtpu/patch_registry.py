@@ -118,14 +118,6 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_hybrid_kv_load_failure_recovery", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
-    # Raiden write-back late_store: report the scheduler BlockPool's new
-    # blocks to the connector watching that pool (no-op for other pools).
-    # TODO(https://github.com/vllm-project/vllm/issues/71729): Remove once the
-    # pinned vLLM lets a KV connector observe block allocation.
-    Patch(
-        "vllm_torchtpu.offload.block_pool_watch:patch_block_pool_new_blocks",
-        _ENGINE,
-    ),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
