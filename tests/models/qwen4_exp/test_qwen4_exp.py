@@ -448,6 +448,12 @@ def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
             {"data_parallel_size": 2, "enable_expert_parallel": True},
             "expert parallelism",
         ),
+        (
+            {},
+            {"draft_tp": 2},
+            {"tensor_parallel_size": 2, "enable_hc_sp": True},
+            "enable-hc-sp",
+        ),
         ({}, {}, {"kv_transfer_config": object()}, "KV transfer"),
     ],
     ids=[
@@ -464,6 +470,7 @@ def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
         "draft_quantization",
         "index_share",
         "dp_ep_lockstep",
+        "hc_sp",
         "kv_transfer",
     ],
 )

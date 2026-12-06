@@ -182,6 +182,12 @@ def _verify_mtp_runtime(
             "Qwen4Exp MTP on TPU does not support data-parallel engines "
             "coupled by expert parallelism yet."
         )
+    if parallel_config.enable_hc_sp and parallel_config.tensor_parallel_size > 1:
+        # Target aux hidden_states are sequence-sharded across TP ranks before
+        # sp_all_gather; Qwen4ExpMTP expects unsharded [num_tokens, hc_count*H].
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU does not support --enable-hc-sp yet."
+        )
     if vllm_config.kv_transfer_config is not None:
         raise NotImplementedError(
             "Qwen4Exp MTP on TPU does not support KV transfer yet."
