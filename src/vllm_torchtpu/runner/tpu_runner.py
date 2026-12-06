@@ -273,6 +273,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     LogprobsChunk,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
+    l6_main_rows,
     subtract_substitute_extract,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
@@ -4649,7 +4650,18 @@ class TPUModelRunner(GPUModelRunner):
         hd_rows: list[int] = []
         hd_cols: list[int] = []
         hd_vals: list[int] = []
-        if hd_commit:
+        pre_copy_state = getattr(self._pre_async_results, "copy_state", None)
+        if (
+            isinstance(pre_copy_state, AsyncTPUCopyState)
+            and pre_copy_state.l6_lists
+            and pre_next_tokens_cpu.dim() == 2
+        ):
+            # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the copy's Python
+            # rows, converted once and shared with get_output on the output thread.
+            valid_sampled_token_ids = l6_main_rows(
+                pre_copy_state, len(pre_req_ids), max_gen_len, pre_next_tokens_cpu
+            )
+        elif hd_commit:
             hostdiet.count("reqvec_commit")
             arr = pre_next_tokens_cpu.numpy()
             valid_np = arr != INVALID_TOKEN_ID

@@ -387,6 +387,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_CARRY_LEAN_CHECK: int = 0
     VLLM_TPU_L6_PREP_SHORT: str = ""
     VLLM_TPU_L6_PREP_SHORT_CHECK: int = 0
+    VLLM_TPU_L6_TOKEN_LISTS: str = ""
+    VLLM_TPU_L6_TOKEN_LISTS_CHECK: int = 0
     VLLM_TPU_L6_ADAPT_CARRY: str = ""
     VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
@@ -2349,6 +2351,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_PREP_SHORT": env_str("VLLM_TPU_L6_PREP_SHORT", ""),
     "VLLM_TPU_L6_PREP_SHORT_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_PREP_SHORT_CHECK", 0
+    ),
+    # Convert async-copied token rows to Python lists once and share between
+    # get_output and _modify_prev_results (runner/tpu_runner_async_output.py).
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_TOKEN_LISTS": env_str("VLLM_TPU_L6_TOKEN_LISTS", ""),
+    "VLLM_TPU_L6_TOKEN_LISTS_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_TOKEN_LISTS_CHECK", 0
     ),
     # Merged post-forward/carry + Qwen4 adapter step-inputs program
     # (runner/adapt_carry.py): runs subtract/substitute/extract and
