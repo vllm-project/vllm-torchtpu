@@ -1117,6 +1117,27 @@ def test_plant_tables_changes_one_entry_per_kind():
     )
 
 
+def test_plant_tables_traces_in_one_graph():
+    """The step model is captured fullgraph (resource gate B j-9059f5db:
+    indexing the page table by the 0-d plant[3] read its value on the host,
+    "Could not extract specialized integer from data-dependent expression");
+    every plant kind traces and gives the eager result."""
+    t = _tables()
+    fn = torch.compile(
+        lambda page, read, plant: w0_tables.plant_tables(
+            {"gdn_page": page, "gdn_read": read}, plant, 4
+        ),
+        fullgraph=True,
+        backend="eager",
+    )
+    for kind in (w0_tables.PLANT_NONE, w0_tables.PLANT_ADDRESS, w0_tables.PLANT_TABLE):
+        plant = _plant(kind, req=0, layer=1, other=2)
+        got = fn(t["gdn_page"], t["gdn_read"], plant)
+        want = w0_tables.plant_tables(t, plant, 4)
+        for k in ("gdn_page", "gdn_read", "gdn_unf"):
+            assert torch.equal(got[k], want[k]), (kind, k)
+
+
 def test_gdn_spans_and_untouched_sample():
     pages = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
     assert w0_step.gdn_spans(pages, torch.tensor([2])).tolist() == [5, 6, -1, 8, 9, -1]

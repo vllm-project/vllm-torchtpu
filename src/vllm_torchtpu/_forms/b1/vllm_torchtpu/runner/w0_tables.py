@@ -122,7 +122,9 @@ def plant_tables(
     req = torch.arange(reqs, dtype=torch.int32, device=page.device)[None, :]
     at_req = req == plant[1]
     off = torch.where((plant[0] == PLANT_TABLE) & at_req, (read + 1) % window, read)
-    other = page[:, plant[3].long().clamp(0, reqs - 1)][:, None]
+    # A one-element index tensor: indexing by the 0-d plant[3] reads its value
+    # on the host, which the step model's fullgraph capture refuses.
+    other = page.index_select(1, plant[3:4].long().clamp(0, reqs - 1))
     hit = (plant[0] == PLANT_ADDRESS) & at_req & (layer == plant[2])
     out = dict(tables)
     out["gdn_read"] = off
