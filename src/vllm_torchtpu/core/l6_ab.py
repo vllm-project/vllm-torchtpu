@@ -74,6 +74,8 @@ LEVERS: dict[str, str] = {
     "steady": "VLLM_TPU_L6_STEADY_STEP",
     # runner/decode_carry.py: steady-state decode carry for async spec decode.
     "carry": "VLLM_TPU_L6_DECODE_CARRY",
+    # runner/l6_carry_lean.py: CARRY's host check / record from STEADY's verdict.
+    "clean": "VLLM_TPU_L6_CARRY_LEAN",
     # runner/l6_fskip.py: no input-staging fence on a carried chunk without uploads.
     "fskip": "VLLM_TPU_L6_FENCE_SKIP",
     # runner/adapt_carry.py: merged post-forward/carry + adapter step inputs.
