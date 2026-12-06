@@ -25,8 +25,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 # TPU HBM flushes subnormal bf16 and canonicalizes fp8 NaN bit patterns, so
-# raw bytes are stored as 4-bit nibbles (0..15) rather than bit-cast directly.
-_NIBBLES_PER_BYTE = 2
+# raw values are split into planar 4-bit nibbles (0..15) rather than bit-cast
+# directly.
+_NIBBLE_BITS = 4
+_MATRIX_NDIM = 2
 _WINDOW_NDIM = 3
 _POOL_NDIM = 5
 
@@ -57,26 +59,24 @@ def read_states(
     block_ids: jax.Array,
     pages_per_block: int,
     window_shape: tuple[int, int],
-    window_dtype: jnp.dtype,
+    window_dtype: jax.typing.DTypeLike,
     context_len: int,
 ) -> tuple[jax.Array, jax.Array]:
     """Each request's (conv_window, ngram_context), bit-exact as last written."""
+    window_dtype = jnp.dtype(window_dtype)
     w_elems, state_elems = _state_elems(
         pool.dtype, window_shape, window_dtype, context_len
     )
-    blocks = _blocks(pool, pages_per_block, state_elems)
-    flat = blocks[block_ids, : _num_rows(blocks, state_elems)].reshape(
-        block_ids.shape[0], -1
-    )
+    pages_needed = _state_pages(pool, pages_per_block, state_elems)
+    offsets = jnp.arange(pages_needed, dtype=block_ids.dtype)
+    page_ids = (block_ids[:, None] * pages_per_block + offsets[None, :]).reshape(-1)
+    # Gather axis 0 directly before reshaping so XLA does not relayout the full pool.
+    flat = pool[page_ids].reshape(block_ids.shape[0], -1)
     if _store_window_directly(pool.dtype, window_dtype):
         window = flat[:, :w_elems].reshape(block_ids.shape[0], *window_shape)
     else:
-        window = _from_bytes(
-            _decode_bytes(flat[:, :w_elems]), window_dtype, window_shape
-        )
-    context = _from_bytes(
-        _decode_bytes(flat[:, w_elems:state_elems]), jnp.int32, (context_len,)
-    )
+        window = _decode_nibbles(flat[:, :w_elems], window_dtype, window_shape)
+    context = _decode_nibbles(flat[:, w_elems:state_elems], jnp.int32, (context_len,))
     return window, context
 
 
@@ -84,100 +84,201 @@ def write_states(
     *,
     pool: jax.Array,
     block_ids: jax.Array,
-    window: jax.Array,
-    context: jax.Array,
+    ends: jax.Array,
+    conv_input: jax.Array,
+    prev_windows: jax.Array,
+    token_ids: jax.Array,
+    prev_context: jax.Array,
+    query_start_loc: jax.Array,
     pages_per_block: int,
 ) -> jax.Array:
-    """The pool with each request's state written to its block; other blocks unchanged.
+    """Writes valid PLE checkpoint entries into ``pool`` in place without padding.
 
-    Rows that own no block point at block 0, the pool's null block.
+    ``block_ids`` and ``ends`` have shape ``[slots, num_reqs]`` where column
+    ``r`` belongs to request ``r``. Entries outside ``(0, num_blocks)`` (such as
+    null block 0) are skipped without materializing a ``[slots * num_reqs, ...]``
+    window or encoded-state buffer. Remaining entries are written in row-major
+    ``(slot, req)`` order so later slots win on duplicate block IDs.
     """
-    num_reqs = block_ids.shape[0]
-    if window.ndim != _WINDOW_NDIM or window.shape[0] != num_reqs:
+    if block_ids.ndim != _MATRIX_NDIM or ends.shape != block_ids.shape:
         raise ValueError(
-            f"conv_window must be [{num_reqs}, rows, channels], got {window.shape}."
+            f"block_ids and ends must both be 2-D [slots, num_reqs], got "
+            f"{block_ids.shape} and {ends.shape}."
         )
-    if context.shape[0] != num_reqs or context.dtype != jnp.int32:
+    slots, num_reqs = block_ids.shape
+    if prev_windows.ndim != _WINDOW_NDIM or prev_windows.shape[0] != num_reqs:
         raise ValueError(
-            f"ngram_context must be int32 [{num_reqs}, n], got "
-            f"{context.dtype} {context.shape}."
+            f"prev_windows must be [{num_reqs}, rows, channels], got "
+            f"{prev_windows.shape}."
         )
-    ctx_encoded = _encode_bytes(_to_bytes(context), pool.dtype)
-    if _store_window_directly(pool.dtype, window.dtype):
-        win_encoded = window.reshape(num_reqs, -1)
-    else:
-        win_encoded = _encode_bytes(_to_bytes(window), pool.dtype)
-    data = jnp.concatenate([win_encoded, ctx_encoded], axis=-1)
-    blocks = _blocks(pool, pages_per_block, data.shape[1])
-    num_rows = _num_rows(blocks, data.shape[1])
-    row_shape = blocks.shape[2:]
-    padded = num_rows * math.prod(row_shape)
-    data = jnp.pad(data, ((0, 0), (0, padded - data.shape[1])))
-    rows = data.reshape(num_reqs, num_rows, *row_shape)
-    blocks = blocks.at[block_ids, :num_rows].set(rows)
-    return blocks.reshape(pool.shape)
+    if (
+        prev_context.ndim != _MATRIX_NDIM
+        or prev_context.shape[0] != num_reqs
+        or prev_context.dtype != jnp.int32
+    ):
+        raise ValueError(
+            f"prev_context must be int32 [{num_reqs}, n], got "
+            f"{prev_context.dtype} {prev_context.shape}."
+        )
+    if (
+        conv_input.ndim != _MATRIX_NDIM
+        or conv_input.shape[0] == 0
+        or conv_input.shape[1] != prev_windows.shape[2]
+    ):
+        raise ValueError(
+            f"conv_input must be [num_tokens > 0, {prev_windows.shape[2]}], "
+            f"got {conv_input.shape}."
+        )
+    if (
+        token_ids.ndim != 1
+        or token_ids.shape[0] != conv_input.shape[0]
+        or token_ids.dtype != jnp.int32
+    ):
+        raise ValueError(
+            f"token_ids must be int32 [{conv_input.shape[0]}], got "
+            f"{token_ids.dtype} {token_ids.shape}."
+        )
+    if query_start_loc.shape != (num_reqs + 1,):
+        raise ValueError(
+            f"query_start_loc must be [{num_reqs + 1}], got {query_start_loc.shape}."
+        )
 
-
-def _store_window_directly(pool_dtype: jnp.dtype, window_dtype: jnp.dtype) -> bool:
-    """Store window natively when pool matches window_dtype and is not fp8."""
-    return pool_dtype == window_dtype and pool_dtype != jnp.float8_e4m3fn
-
-
-def _blocks(pool: jax.Array, pages_per_block: int, state_elems: int) -> jax.Array:
-    """[num_blocks, rows, pack, D] view of the pool, in its own dtype."""
+    window_shape = (prev_windows.shape[1], prev_windows.shape[2])
+    context_len = prev_context.shape[1]
+    _, state_elems = _state_elems(
+        pool.dtype, window_shape, prev_windows.dtype, context_len
+    )
+    pages_needed = _state_pages(pool, pages_per_block, state_elems)
+    padded_elems = pages_needed * math.prod(pool.shape[1:])
+    page_out_shape = (pages_needed, *pool.shape[1:])
     num_blocks = pool.shape[0] // pages_per_block
-    blocks = pool.reshape(num_blocks, -1, *pool.shape[-2:])
-    if state_elems > blocks[0].size:
+    store_directly = _store_window_directly(pool.dtype, prev_windows.dtype)
+
+    total_entries = slots * num_reqs
+    flat_blocks = block_ids.reshape(total_entries)
+    flat_ends = ends.reshape(total_entries)
+    # Bound upper range too because dynamic_update_slice clamps out-of-range starts.
+    valid = (flat_blocks > 0) & (flat_blocks < num_blocks)
+    order = jnp.argsort(~valid, stable=True)
+    num_valid = jnp.sum(valid, dtype=jnp.int32)
+    trailing_zeros = (0,) * (pool.ndim - 1)
+
+    def _update_valid(step: jax.Array, carry: jax.Array) -> jax.Array:
+        idx = order[step]
+        block_id = flat_blocks[idx]
+        req = idx % num_reqs
+        end = flat_ends[idx]
+        start = query_start_loc[req]
+        win_row = _tail_row(conv_input, prev_windows[req], start, end)
+        ctx_row = _tail_row(token_ids, prev_context[req], start, end)
+        if store_directly:
+            win_encoded = win_row.reshape(-1)
+        else:
+            win_encoded = _encode_nibbles_row(win_row, pool.dtype)
+        ctx_encoded = _encode_nibbles_row(ctx_row, pool.dtype)
+        data = jnp.concatenate([win_encoded, ctx_encoded], axis=0)
+        data = jnp.pad(data, (0, padded_elems - data.shape[0]))
+        block_pages = data.reshape(page_out_shape)
+        start_indices = (block_id * pages_per_block, *trailing_zeros)
+        return jax.lax.dynamic_update_slice(carry, block_pages, start_indices)
+
+    return jax.lax.fori_loop(0, num_valid, _update_valid, pool)
+
+
+def _tail_row(
+    rows: jax.Array,
+    history_row: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+) -> jax.Array:
+    """Last len(history_row) rows of history_row followed by rows[start:start+end]."""
+    length = history_row.shape[0]
+    num_tokens = rows.shape[0]
+    span = min(length, num_tokens)
+    # Slice one contiguous [span, ...] tile so XLA keeps conv_input out of loop copies.
+    lo = jnp.clip(start + end - span, 0, num_tokens - span)
+    chunk = jax.lax.dynamic_slice_in_dim(rows, lo, span, axis=0)
+    source = end - length + jnp.arange(length, dtype=jnp.int32)
+    chunk_idx = jnp.clip(start + source - lo, 0, max(span - 1, 0))
+    hist_idx = jnp.clip(length + source, 0, length - 1)
+    from_step = chunk[chunk_idx].astype(history_row.dtype)
+    from_history = history_row[hist_idx]
+    valid = (source >= 0).reshape((length,) + (1,) * (history_row.ndim - 1))
+    return jnp.where(valid, from_step, from_history)
+
+
+def _store_window_directly(
+    pool_dtype: jax.typing.DTypeLike, window_dtype: jax.typing.DTypeLike
+) -> bool:
+    """Store window natively when pool matches window_dtype and is not fp8."""
+    resolved_pool = jnp.dtype(pool_dtype)
+    return resolved_pool == jnp.dtype(window_dtype) and resolved_pool != jnp.dtype(
+        jnp.float8_e4m3fn
+    )
+
+
+def _state_pages(pool: jax.Array, pages_per_block: int, state_elems: int) -> int:
+    """Leading pages per block required to store ``state_elems``."""
+    page_elems = math.prod(pool.shape[1:])
+    block_elems = pages_per_block * page_elems
+    if state_elems > block_elems:
         raise ValueError(
             f"PLE state needs {state_elems} elements but a state block has "
-            f"{blocks[0].size}."
+            f"{block_elems}."
         )
-    return blocks
+    return math.ceil(state_elems / page_elems)
 
 
-def _num_rows(blocks: jax.Array, state_elems: int) -> int:
-    return math.ceil(state_elems / (blocks.shape[2] * blocks.shape[3]))
+def _uint_dtype(dtype: jax.typing.DTypeLike) -> jnp.dtype:
+    return jnp.dtype(f"uint{jax.dtypes.itemsize_bits(dtype)}")
 
 
-def _to_bytes(values: jax.Array) -> jax.Array:
-    return jax.lax.bitcast_convert_type(values, jnp.uint8).reshape(values.shape[0], -1)
+def _nibbles_per_elem(dtype: jax.typing.DTypeLike) -> int:
+    return jax.dtypes.itemsize_bits(dtype) // _NIBBLE_BITS
 
 
-def _from_bytes(
-    data: jax.Array, dtype: jax.typing.DTypeLike, item_shape: tuple[int, ...]
-) -> jax.Array:
-    shaped = data.reshape(data.shape[0], *item_shape, jnp.dtype(dtype).itemsize)
-    return jax.lax.bitcast_convert_type(shaped, dtype)
+def _encode_nibbles_row(values: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
+    """Split one state row into planar 4-bit nibbles (0..15), exact in fp8 and bf16.
 
-
-def _encode_bytes(data: jax.Array, dtype: jnp.dtype) -> jax.Array:
-    """Split each uint8 into two 4-bit nibbles (0..15), exact in fp8 and bf16."""
-    hi = (data >> 4).astype(dtype)
-    lo = (data & 0xF).astype(dtype)
-    return jnp.stack([hi, lo], axis=-1).reshape(data.shape[0], -1)
-
-
-def _decode_bytes(encoded: jax.Array) -> jax.Array:
-    pairs = (
-        jnp.round(encoded.astype(jnp.float32))
-        .astype(jnp.uint8)
-        .reshape(encoded.shape[0], -1, _NIBBLES_PER_BYTE)
+    Stacking nibble planes along axis 0 keeps the trailing channel dimension
+    lane-aligned on TPU and flattens to the exact planar layout decoded by
+    ``_decode_nibbles``.
+    """
+    bits = jax.lax.bitcast_convert_type(values, _uint_dtype(values.dtype))
+    planes = jnp.stack(
+        [
+            ((bits >> (_NIBBLE_BITS * k)) & 0xF).astype(dtype)
+            for k in range(_nibbles_per_elem(values.dtype))
+        ],
+        axis=0,
     )
-    return (pairs[..., 0] << 4) | pairs[..., 1]
+    return planes.reshape(-1)
+
+
+def _decode_nibbles(
+    encoded: jax.Array, dtype: jax.typing.DTypeLike, item_shape: tuple[int, ...]
+) -> jax.Array:
+    uint_dtype = _uint_dtype(dtype)
+    parts = jnp.split(encoded, _nibbles_per_elem(dtype), axis=-1)
+    acc = jnp.zeros(parts[0].shape, dtype=uint_dtype)
+    for k, part in enumerate(parts):
+        nibble = jnp.round(part.astype(jnp.float32)).astype(uint_dtype)
+        acc = acc | (nibble << (_NIBBLE_BITS * k))
+    return jax.lax.bitcast_convert_type(
+        acc.reshape(encoded.shape[0], *item_shape), dtype
+    )
 
 
 def _state_elems(
-    pool_dtype: jnp.dtype,
+    pool_dtype: jax.typing.DTypeLike,
     window_shape: tuple[int, int],
-    window_dtype: jnp.dtype,
+    window_dtype: jax.typing.DTypeLike,
     context_len: int,
 ) -> tuple[int, int]:
     window_count = math.prod(window_shape)
-    context_elems = context_len * jnp.dtype(jnp.int32).itemsize * _NIBBLES_PER_BYTE
+    context_elems = context_len * _nibbles_per_elem(jnp.int32)
     if _store_window_directly(pool_dtype, window_dtype):
         window_elems = window_count
     else:
-        window_elems = (
-            window_count * jnp.dtype(window_dtype).itemsize * _NIBBLES_PER_BYTE
-        )
+        window_elems = window_count * _nibbles_per_elem(window_dtype)
     return window_elems, window_elems + context_elems

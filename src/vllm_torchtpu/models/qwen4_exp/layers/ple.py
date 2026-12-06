@@ -56,7 +56,6 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     ngram_ids,
     ple_checkpoint_plan,
     ple_spec_read_blocks,
-    ragged_tail,
     token_requests,
 )
 
@@ -565,33 +564,15 @@ class PLEStateCache(nn.Module, MambaBase):
         token_ids = inputs.input_ids.to(torch.int32)
         checkpoint_blocks = metadata.mamba_ckpt_indices
         if checkpoint_blocks is None:
-            blocks_out = metadata.mamba_state_indices[:num_reqs]
-            windows_out = ple_out.conv_window
-            context_out = ragged_tail(
-                token_ids, inputs.ngram_context, query_start_loc, query_lens
-            )
+            blocks_out = torch.where(
+                query_lens > 0, metadata.mamba_state_indices[:num_reqs], 0
+            ).unsqueeze(0)
+            ends_out = query_lens.unsqueeze(0)
         else:
             request_distribution = metadata.mamba_request_distribution
             assert request_distribution is not None
-            blocks, ends = ple_checkpoint_plan(
+            blocks_out, ends_out = ple_checkpoint_plan(
                 checkpoint_blocks, query_lens, request_distribution[0]
-            )
-            blocks_out = blocks.flatten()
-            windows_out = torch.cat(
-                [
-                    ragged_tail(
-                        ple_out.conv_input, prev_windows, query_start_loc, slot_ends
-                    )
-                    for slot_ends in ends.unbind(0)
-                ]
-            )
-            context_out = torch.cat(
-                [
-                    ragged_tail(
-                        token_ids, inputs.ngram_context, query_start_loc, slot_ends
-                    )
-                    for slot_ends in ends.unbind(0)
-                ]
             )
         checkpoint_offsets = metadata.mamba_prefill_ckpt_offsets
         if checkpoint_offsets is not None:
@@ -600,29 +581,21 @@ class PLEStateCache(nn.Module, MambaBase):
             offsets = checkpoint_offsets[:num_reqs]
             prefill_blocks = prefill_ckpt_indices[:num_reqs]
             valid = (offsets > 0) & (offsets < query_lens) & (prefill_blocks >= 0)
-            valid_offsets = torch.where(valid, offsets, 0)
-            blocks_out = torch.cat([torch.where(valid, prefill_blocks, 0), blocks_out])
-            windows_out = torch.cat(
-                [
-                    ragged_tail(
-                        ple_out.conv_input, prev_windows, query_start_loc, valid_offsets
-                    ),
-                    windows_out,
-                ]
+            blocks_out = torch.cat(
+                [torch.where(valid, prefill_blocks, 0).unsqueeze(0), blocks_out], dim=0
             )
-            context_out = torch.cat(
-                [
-                    ragged_tail(
-                        token_ids, inputs.ngram_context, query_start_loc, valid_offsets
-                    ),
-                    context_out,
-                ]
+            ends_out = torch.cat(
+                [torch.where(valid, offsets, 0).unsqueeze(0), ends_out], dim=0
             )
         write_ple_state(
             pool=pool,
             block_ids=blocks_out,
-            conv_window=windows_out,
-            ngram_context=context_out,
+            ends=ends_out,
+            conv_input=ple_out.conv_input,
+            prev_windows=prev_windows,
+            token_ids=token_ids,
+            prev_context=inputs.ngram_context,
+            query_start_loc=query_start_loc,
             block_size=self._cache_config.block_size,
             is_lbhnc=self._is_lbhnc(),
         )

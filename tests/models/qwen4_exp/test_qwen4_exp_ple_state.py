@@ -62,18 +62,21 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.mamba.abstract import MambaBase
 
-# Two 16-token pages per block of a [pages, 16, 1, 4, 128] fp8 pool: 16 KiB
-# per block, enough for a 9 x 512 bf16 window and two token ids.
+# Three 16-token pages per block of a [pages, 16, 1, 4, 128] fp8 pool: 24 KiB
+# per block, enough for a 9 x 512 bf16 window (18 KiB in planar nibbles) and
+# two int32 token ids.
 _POOL_SHAPE = (18, 16, 1, 4, 128)
 _PAGES_PER_BLOCK = 3
 _WINDOW = (9, 512)
 
 
-def _random_pool(dtype: jnp.dtype) -> jnp.ndarray:
-    """A pool of _POOL_SHAPE in ``dtype`` with random bytes."""
+def _random_pool(
+    dtype: jax.typing.DTypeLike, shape: tuple[int, ...] = _POOL_SHAPE
+) -> jnp.ndarray:
+    """A pool of ``shape`` in ``dtype`` with random bytes."""
     itemsize = jnp.dtype(dtype).itemsize
-    shape = (*_POOL_SHAPE[:-1], _POOL_SHAPE[-1] * itemsize)
-    raw = np.random.default_rng(0).integers(0, 255, size=shape, dtype=np.uint8)
+    raw_shape = (*shape[:-1], shape[-1] * itemsize)
+    raw = np.random.default_rng(0).integers(0, 255, size=raw_shape, dtype=np.uint8)
     return jnp.asarray(raw).view(dtype)
 
 
@@ -85,19 +88,28 @@ _POOL_DTYPES = pytest.mark.parametrize(
 def _write_three_states(
     pool: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Writes 3 states to blocks [3, 5, 0]; row 2 owns no block (null block 0)."""
+    """Writes 3 states to blocks [3, 5, 0] with ends=0; row 2 targets null block 0."""
     rng = np.random.default_rng(1)
     window = jnp.asarray(rng.standard_normal((3, *_WINDOW)), jnp.bfloat16)
-    context = jnp.asarray([[7, 8], [9, 10], [11, 12]], jnp.int32)
-    blocks = jnp.asarray([3, 5, 0], jnp.int32)
+    # Cover all 8 int32 nibble planes (realistic token id, 0x12345678, -1).
+    context = jnp.asarray(
+        [[248044, 0x12345678], [-1, 0], [11, 12]],
+        jnp.int32,
+    )
+    blocks = jnp.asarray([[3, 5, 0]], jnp.int32)
+    ends = jnp.zeros((1, 3), jnp.int32)
     new_pool = write_states(
         pool=pool,
         block_ids=blocks,
-        window=window,
-        context=context,
+        ends=ends,
+        conv_input=jnp.zeros((4, _WINDOW[1]), jnp.bfloat16),
+        prev_windows=window,
+        token_ids=jnp.zeros((4,), jnp.int32),
+        prev_context=context,
+        query_start_loc=jnp.asarray([0, 1, 2, 2], jnp.int32),
         pages_per_block=_PAGES_PER_BLOCK,
     )
-    return new_pool, blocks, window, context
+    return new_pool, blocks[0], window, context
 
 
 def _read(pool: jax.Array, blocks: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -112,17 +124,20 @@ def _read(pool: jax.Array, blocks: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 @_POOL_DTYPES
-def test_round_trip_is_bit_exact(pool_dtype: jnp.dtype) -> None:
+def test_round_trip_is_bit_exact(pool_dtype: jax.typing.DTypeLike) -> None:
     new_pool, blocks, window, context = _write_three_states(_random_pool(pool_dtype))
     got_window, got_context = _read(new_pool, blocks[:2])
     np.testing.assert_array_equal(
-        np.asarray(got_window, np.float32), np.asarray(window[:2], np.float32)
+        np.asarray(got_window.view(jnp.uint16)),
+        np.asarray(window[:2].view(jnp.uint16)),
     )
     np.testing.assert_array_equal(np.asarray(got_context), np.asarray(context[:2]))
 
 
 @_POOL_DTYPES
-def test_write_touches_only_the_given_blocks(pool_dtype: jnp.dtype) -> None:
+def test_write_touches_only_the_given_valid_blocks(
+    pool_dtype: jax.typing.DTypeLike,
+) -> None:
     pool = _random_pool(pool_dtype)
     new_pool, *_ = _write_three_states(pool)
     assert new_pool.shape == pool.shape
@@ -130,28 +145,219 @@ def test_write_touches_only_the_given_blocks(pool_dtype: jnp.dtype) -> None:
     num_blocks = _POOL_SHAPE[0] // _PAGES_PER_BLOCK
     before = np.asarray(pool.view(jnp.uint8)).reshape(num_blocks, -1)
     after = np.asarray(new_pool.view(jnp.uint8)).reshape(num_blocks, -1)
-    for block in (1, 2, 4):
+    # Null block 0 and every unlisted block remain bit-identical to input pool.
+    for block in (0, 1, 2, 4):
         np.testing.assert_array_equal(after[block], before[block])
+
+
+@_POOL_DTYPES
+@pytest.mark.parametrize("num_tokens", [1, 3, 8, 24], ids=["T1", "T3", "T8", "T24"])
+def test_ragged_write_matches_torch_ragged_tail(
+    pool_dtype: jax.typing.DTypeLike, num_tokens: int
+) -> None:
+    """Read-after-write matches PyTorch ragged_tail across slots, T<W, and T>=W."""
+    rng = np.random.default_rng(10 + num_tokens)
+    pool = _random_pool(pool_dtype)
+    num_reqs = 3
+    if num_tokens == 1:
+        qsl_list = [0, 1, 1, 1]
+    elif num_tokens == 3:
+        qsl_list = [0, 2, 3, 3]
+    elif num_tokens == 8:
+        qsl_list = [0, 5, 7, 8]
+    else:
+        qsl_list = [0, 11, 15, 19]
+    qsl = torch.tensor(qsl_list, dtype=torch.int32)
+    lens = qsl[1:] - qsl[:-1]
+
+    conv_in_t = torch.from_numpy(
+        rng.standard_normal((num_tokens, _WINDOW[1])).astype(np.float32)
+    ).to(torch.bfloat16)
+    prev_w_t = torch.from_numpy(
+        rng.standard_normal((num_reqs, *_WINDOW)).astype(np.float32)
+    ).to(torch.bfloat16)
+    tok_ids_t = torch.from_numpy(
+        rng.integers(-10, 260_000, size=(num_tokens,), dtype=np.int32)
+    )
+    prev_c_t = torch.from_numpy(
+        rng.integers(-10, 260_000, size=(num_reqs, 2), dtype=np.int32)
+    )
+
+    # 3 slots: prefill ckpt, slot 0, slot 1; include null block 0 entries.
+    blocks_t = torch.tensor(
+        [
+            [1, 0, 0],
+            [2, 3, 0],
+            [4, 0, 5],
+        ],
+        dtype=torch.int32,
+    )
+    ends_t = torch.stack(
+        [
+            torch.clamp(lens // 2, min=0),
+            torch.clamp(lens, max=1),
+            lens,
+        ]
+    ).to(torch.int32)
+
+    new_pool = write_states(
+        pool=pool,
+        block_ids=jnp.asarray(blocks_t.numpy()),
+        ends=jnp.asarray(ends_t.numpy()),
+        conv_input=jnp.asarray(conv_in_t.view(torch.uint16).numpy()).view(jnp.bfloat16),
+        prev_windows=jnp.asarray(prev_w_t.view(torch.uint16).numpy()).view(
+            jnp.bfloat16
+        ),
+        token_ids=jnp.asarray(tok_ids_t.numpy()),
+        prev_context=jnp.asarray(prev_c_t.numpy()),
+        query_start_loc=jnp.asarray(qsl.numpy()),
+        pages_per_block=_PAGES_PER_BLOCK,
+    )
+
+    # Check every written block against PyTorch ragged_tail bit-for-bit.
+    written_blocks: set[int] = set()
+    for slot in range(blocks_t.shape[0]):
+        exp_w = ragged_tail(conv_in_t, prev_w_t, qsl, ends_t[slot])
+        exp_c = ragged_tail(tok_ids_t, prev_c_t, qsl, ends_t[slot])
+        for req in range(num_reqs):
+            blk = int(blocks_t[slot, req])
+            if blk == 0:
+                continue
+            written_blocks.add(blk)
+            got_w, got_c = _read(new_pool, jnp.asarray([blk], jnp.int32))
+            np.testing.assert_array_equal(
+                np.asarray(got_w[0].view(jnp.uint16)),
+                exp_w[req].view(torch.uint16).numpy(),
+            )
+            np.testing.assert_array_equal(np.asarray(got_c[0]), exp_c[req].numpy())
+
+    # Null block 0 and untouched blocks must remain bit-identical.
+    num_blocks = _POOL_SHAPE[0] // _PAGES_PER_BLOCK
+    before = np.asarray(pool.view(jnp.uint8)).reshape(num_blocks, -1)
+    after = np.asarray(new_pool.view(jnp.uint8)).reshape(num_blocks, -1)
+    for blk in range(num_blocks):
+        if blk not in written_blocks:
+            np.testing.assert_array_equal(after[blk], before[blk])
+
+
+@_POOL_DTYPES
+def test_write_skips_empty_and_out_of_range_and_keeps_last_duplicate(
+    pool_dtype: jax.typing.DTypeLike,
+) -> None:
+    """Zero valid writes, invalid block IDs, and duplicate last-writer-wins."""
+    pool = _random_pool(pool_dtype)
+    num_blocks = _POOL_SHAPE[0] // _PAGES_PER_BLOCK
+    rng = np.random.default_rng(7)
+    conv_in = jnp.asarray(rng.standard_normal((6, _WINDOW[1])), jnp.bfloat16)
+    prev_w = jnp.asarray(rng.standard_normal((2, *_WINDOW)), jnp.bfloat16)
+    tok_ids = jnp.asarray([100, 200, 300, 400, 500, 600], jnp.int32)
+    prev_c = jnp.asarray([[10, 20], [30, 40]], jnp.int32)
+    qsl = jnp.asarray([0, 4, 6], jnp.int32)
+
+    # All entries invalid (0, negative, >= num_blocks): pool stays bit-identical
+    # and dynamic_update_slice must NOT clamp out-of-range IDs onto last block.
+    bad_blocks = jnp.asarray([[0, -1], [num_blocks, num_blocks + 5]], jnp.int32)
+    untouched = write_states(
+        pool=pool,
+        block_ids=bad_blocks,
+        ends=jnp.asarray([[1, 1], [4, 2]], jnp.int32),
+        conv_input=conv_in,
+        prev_windows=prev_w,
+        token_ids=tok_ids,
+        prev_context=prev_c,
+        query_start_loc=qsl,
+        pages_per_block=_PAGES_PER_BLOCK,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(untouched.view(jnp.uint8)), np.asarray(pool.view(jnp.uint8))
+    )
+
+    # Duplicate block ID 2 across slot 0 (end=1) and slot 1 (end=4): slot 1 wins.
+    dup_blocks = jnp.asarray([[2, 0], [2, num_blocks]], jnp.int32)
+    dup_ends = jnp.asarray([[1, 0], [4, 2]], jnp.int32)
+    updated = write_states(
+        pool=pool,
+        block_ids=dup_blocks,
+        ends=dup_ends,
+        conv_input=conv_in,
+        prev_windows=prev_w,
+        token_ids=tok_ids,
+        prev_context=prev_c,
+        query_start_loc=qsl,
+        pages_per_block=_PAGES_PER_BLOCK,
+    )
+    got_w, got_c = _read(updated, jnp.asarray([2], jnp.int32))
+    np.testing.assert_array_equal(
+        np.asarray(got_c[0]), np.asarray([300, 400], np.int32)
+    )
+    # Last 4 rows of window come from conv_in[0:4].
+    np.testing.assert_array_equal(
+        np.asarray(got_w[0, -4:].view(jnp.uint16)),
+        np.asarray(conv_in[:4].view(jnp.uint16)),
+    )
+    # Last block (num_blocks - 1) was NOT clobbered by out-of-range num_blocks.
+    before = np.asarray(pool.view(jnp.uint8)).reshape(num_blocks, -1)
+    after = np.asarray(updated.view(jnp.uint8)).reshape(num_blocks, -1)
+    for blk in range(num_blocks):
+        if blk != 2:
+            np.testing.assert_array_equal(after[blk], before[blk])
 
 
 def test_mismatched_state_shapes_are_rejected() -> None:
     pool = _random_pool(jnp.bfloat16)
-    blocks = jnp.asarray([3, 5], jnp.int32)
+    blocks = jnp.asarray([[3, 5]], jnp.int32)
+    ends = jnp.asarray([[1, 1]], jnp.int32)
+    conv_in = jnp.zeros((4, _WINDOW[1]), jnp.bfloat16)
     window = jnp.zeros((2, *_WINDOW), jnp.bfloat16)
-    with pytest.raises(ValueError, match="ngram_context"):
+    tok_ids = jnp.zeros((4,), jnp.int32)
+    ctx = jnp.zeros((2, 2), jnp.int32)
+    qsl = jnp.asarray([0, 2, 4], jnp.int32)
+    with pytest.raises(ValueError, match="block_ids and ends"):
         write_states(
             pool=pool,
-            block_ids=blocks,
-            window=window,
-            context=jnp.zeros((2, 2), jnp.float32),
+            block_ids=blocks[0],
+            ends=ends[0],
+            conv_input=conv_in,
+            prev_windows=window,
+            token_ids=tok_ids,
+            prev_context=ctx,
+            query_start_loc=qsl,
             pages_per_block=_PAGES_PER_BLOCK,
         )
-    with pytest.raises(ValueError, match="conv_window"):
+    with pytest.raises(ValueError, match="prev_context"):
         write_states(
             pool=pool,
             block_ids=blocks,
-            window=window[:1],
-            context=jnp.zeros((2, 2), jnp.int32),
+            ends=ends,
+            conv_input=conv_in,
+            prev_windows=window,
+            token_ids=tok_ids,
+            prev_context=jnp.zeros((2, 2), jnp.float32),
+            query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="prev_windows"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=conv_in,
+            prev_windows=window[:1],
+            token_ids=tok_ids,
+            prev_context=ctx,
+            query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="conv_input"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=jnp.zeros((0, _WINDOW[1]), jnp.bfloat16),
+            prev_windows=window,
+            token_ids=jnp.zeros((0,), jnp.int32),
+            prev_context=ctx,
+            query_start_loc=qsl,
             pages_per_block=_PAGES_PER_BLOCK,
         )
 
@@ -218,11 +424,13 @@ def test_ple_state_ops_trace_with_symbolic_fake_tensors() -> None:
     shape_env = ShapeEnv()
     with FakeTensorMode(shape_env=shape_env):
         num_reqs = shape_env.create_unbacked_symint()
+        num_slots = shape_env.create_unbacked_symint()
+        num_tokens = shape_env.create_unbacked_symint()
         pool = torch.empty(_POOL_SHAPE, dtype=torch.bfloat16)
-        block_ids = torch.empty((num_reqs,), dtype=torch.int32)
+        read_ids = torch.empty((num_reqs,), dtype=torch.int32)
         window, context = read_ple_state(
             pool=pool,
-            block_ids=block_ids,
+            block_ids=read_ids,
             block_size=48,
             is_lbhnc=False,
             window_shape=_WINDOW,
@@ -235,9 +443,13 @@ def test_ple_state_ops_trace_with_symbolic_fake_tensors() -> None:
         assert context.dtype == torch.int32
         write_ple_state(
             pool=pool,
-            block_ids=block_ids,
-            conv_window=window,
-            ngram_context=context,
+            block_ids=torch.empty((num_slots, num_reqs), dtype=torch.int32),
+            ends=torch.empty((num_slots, num_reqs), dtype=torch.int32),
+            conv_input=torch.empty((num_tokens, _WINDOW[1]), dtype=torch.bfloat16),
+            prev_windows=window,
+            token_ids=torch.empty((num_tokens,), dtype=torch.int32),
+            prev_context=context,
+            query_start_loc=torch.empty((num_reqs + 1,), dtype=torch.int32),
             block_size=48,
             is_lbhnc=False,
         )
@@ -247,10 +459,25 @@ def test_ple_state_ops_trace_with_symbolic_fake_tensors() -> None:
 
 _PLE_PREFIX = "model.layers.1.ple"
 _NUM_BLOCKS = 32
+_HARNESS_PAGES_PER_BLOCK = 2
+_HARNESS_BLOCK_SIZE = 32
+_HARNESS_POOL_SHAPE = (_NUM_BLOCKS * _HARNESS_PAGES_PER_BLOCK, 16, 1, 4, 16)
 _SEQ_LEN = 40
 _WRONG_TOKEN = 250
 _WRONG_HIDDEN = -7.0
 _STALE_SEQ_LEN = 9
+
+
+def _torch_bf16_to_jax(tensor: torch.Tensor) -> jax.Array:
+    return jnp.asarray(tensor.contiguous().view(torch.uint16).numpy()).view(
+        jnp.bfloat16
+    )
+
+
+def _jax_bf16_to_torch(array: jax.Array) -> torch.Tensor:
+    return torch.from_numpy(np.asarray(array.view(jnp.uint16)).copy()).view(
+        torch.bfloat16
+    )
 
 
 @dataclass
@@ -274,10 +501,11 @@ class _Request:
 
 
 class _StateCacheHarness:
-    """A real Qwen4ExpPLELayer and PLEStateCache over a dict of state blocks.
+    """A real Qwen4ExpPLELayer and PLEStateCache backed by the real JAX kernel.
 
     ``step`` builds the attention metadata the runner would build for the
-    batch, runs read, the layer and write, and records the blocks written.
+    batch, runs read, the layer and write against an FP8 5-D JAX pool on CPU,
+    and records the blocks written.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, num_spec: int) -> None:
@@ -320,7 +548,7 @@ class _StateCacheHarness:
                 "VllmConfig",
                 SimpleNamespace(
                     cache_config=SimpleNamespace(
-                        block_size=32,
+                        block_size=_HARNESS_BLOCK_SIZE,
                         get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
                     ),
                     compilation_config=SimpleNamespace(static_forward_context={}),
@@ -332,10 +560,14 @@ class _StateCacheHarness:
             context_len=self.context_len,
             eos_token_id=self.eos_token_id,
         )
-        # read() and write() only check that a pool is bound. The state lives
-        # in self.blocks, behind the stand-ins for the pool ops below.
+        # Keep a real FP8 5-D JAX pool initialized with poisoned sentinel bytes
+        # (NaN bf16 windows + _WRONG_TOKEN context) in every unwritten block so
+        # any erroneous read of an unwritten block or block 0 fails immediately.
         self.cache.kv_cache = (torch.ones(1),)
-        self.blocks: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.pool = self._init_poisoned_pool()
+        self.block0_snapshot = (
+            np.asarray(self.pool.view(jnp.uint8)).reshape(_NUM_BLOCKS, -1)[0].copy()
+        )
         # Blocks the current step wrote, without null block 0.
         self.written: set[int] = set()
         monkeypatch.setattr(qwen4_ple, "read_ple_state", self._read_blocks)
@@ -349,9 +581,30 @@ class _StateCacheHarness:
         # Slot each state block's request resumes from: accepted tokens - 1.
         self.accepted_slot = torch.zeros(_NUM_BLOCKS, dtype=torch.int32)
 
+    def _init_poisoned_pool(self) -> jax.Array:
+        pool = _random_pool(jnp.float8_e4m3fn, _HARNESS_POOL_SHAPE)
+        all_blocks = jnp.arange(1, _NUM_BLOCKS, dtype=jnp.int32)[None, :]
+        poison_w = jnp.full(
+            (_NUM_BLOCKS - 1, *self.window_shape), jnp.nan, dtype=jnp.bfloat16
+        )
+        poison_c = jnp.full(
+            (_NUM_BLOCKS - 1, self.context_len), _WRONG_TOKEN, dtype=jnp.int32
+        )
+        return write_states(
+            pool=pool,
+            block_ids=all_blocks,
+            ends=jnp.zeros_like(all_blocks),
+            conv_input=jnp.zeros((1, self.window_shape[1]), jnp.bfloat16),
+            prev_windows=poison_w,
+            token_ids=jnp.zeros((1,), jnp.int32),
+            prev_context=poison_c,
+            query_start_loc=jnp.zeros((_NUM_BLOCKS,), jnp.int32),
+            pages_per_block=_HARNESS_PAGES_PER_BLOCK,
+        )
+
     @staticmethod
     def _block_list(block_ids: torch.Tensor) -> list[int]:
-        blocks = block_ids.tolist()
+        blocks = block_ids.reshape(-1).tolist()
         assert all(0 <= block < _NUM_BLOCKS for block in blocks), blocks
         return blocks
 
@@ -361,40 +614,52 @@ class _StateCacheHarness:
         block_ids: torch.Tensor,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Stand-in for read_ple_state where unwritten blocks hold NaN."""
+        """Bridges read_ple_state to the real JAX read_states kernel on CPU."""
         del pool, kwargs
-        unwritten = (
-            torch.full(self.window_shape, torch.nan, dtype=torch.bfloat16),
-            torch.full((self.context_len,), _WRONG_TOKEN, dtype=torch.int32),
+        self._block_list(block_ids)
+        windows, contexts = read_states(
+            pool=self.pool,
+            block_ids=jnp.asarray(block_ids.to(torch.int32).numpy()),
+            pages_per_block=_HARNESS_PAGES_PER_BLOCK,
+            window_shape=self.window_shape,
+            window_dtype=jnp.bfloat16,
+            context_len=self.context_len,
         )
-        windows, contexts = zip(
-            *(
-                self.blocks.get(block, unwritten)
-                for block in self._block_list(block_ids)
-            ),
-            strict=True,
+        return _jax_bf16_to_torch(windows), torch.from_numpy(
+            np.asarray(contexts).copy()
         )
-        return torch.stack(windows), torch.stack(contexts)
 
     def _write_blocks(
         self,
         pool: torch.Tensor,
         block_ids: torch.Tensor,
-        conv_window: torch.Tensor,
-        ngram_context: torch.Tensor,
+        ends: torch.Tensor,
+        conv_input: torch.Tensor,
+        prev_windows: torch.Tensor,
+        token_ids: torch.Tensor,
+        prev_context: torch.Tensor,
+        query_start_loc: torch.Tensor,
         **kwargs: object,
     ) -> None:
-        """Stand-in for write_ple_state, a scatter with no defined order."""
+        """Bridges write_ple_state to the real JAX write_states kernel on CPU."""
         del pool, kwargs
         blocks = self._block_list(block_ids)
-        assert conv_window.shape == (len(blocks), *self.window_shape)
-        assert ngram_context.shape == (len(blocks), self.context_len)
-        assert ngram_context.dtype == torch.int32
         real = [block for block in blocks if block]
         assert len(real) == len(set(real)), f"a block is written twice: {real}"
-        self.blocks.update(
-            zip(blocks, zip(conv_window, ngram_context, strict=True), strict=True)
+        self.pool = write_states(
+            pool=self.pool,
+            block_ids=jnp.asarray(block_ids.to(torch.int32).numpy()),
+            ends=jnp.asarray(ends.to(torch.int32).numpy()),
+            conv_input=_torch_bf16_to_jax(conv_input),
+            prev_windows=_torch_bf16_to_jax(prev_windows),
+            token_ids=jnp.asarray(token_ids.to(torch.int32).numpy()),
+            prev_context=jnp.asarray(prev_context.to(torch.int32).numpy()),
+            query_start_loc=jnp.asarray(query_start_loc.to(torch.int32).numpy()),
+            pages_per_block=_HARNESS_PAGES_PER_BLOCK,
         )
+        # Null block 0 is never modified by write_states.
+        block0_after = np.asarray(self.pool.view(jnp.uint8)).reshape(_NUM_BLOCKS, -1)[0]
+        np.testing.assert_array_equal(block0_after, self.block0_snapshot)
         self.written.update(real)
 
     def new_request(self, blocks: tuple[int, ...], seed: int) -> _Request:
@@ -635,6 +900,27 @@ def test_padded_row_with_stale_seq_len_does_not_read_null_block(
     )
     assert torch.isfinite(output.output).all()
     torch.testing.assert_close(output.output[:3], req.expected[:3], rtol=0, atol=0)
+
+
+def test_k0_zero_token_row_with_stale_block_id_is_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At K=0, a padded zero-token row with a stale non-zero block ID is not written."""
+    harness = _StateCacheHarness(monkeypatch, num_spec=0)
+    req = harness.new_request((5,), seed=8)
+    _, ids_req, hidden_req = req.chunk(3)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 3, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([3, _STALE_SEQ_LEN], dtype=torch.int32),
+        mamba_state_indices=torch.tensor([5, 19], dtype=torch.int32),
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+        mamba_request_distribution=None,
+        mamba_prefill_ckpt_offsets=None,
+        mamba_prefill_ckpt_indices=None,
+    )
+    harness.run_with_metadata(metadata, hidden_req, ids_req, write=True)
+    assert harness.written == {5}
 
 
 def test_ple_spec_ops_clamp_offsets_and_mask_empty_rows(
