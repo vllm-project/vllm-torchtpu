@@ -327,9 +327,12 @@ def _staged_walk_products_compiled(
 # compact Mamba slot indices in `_build_mamba_state_indices`). With MTP /
 # speculative decoding (`num_speculative_tokens` up to ~5), one decode step runs
 # 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
-# walks (16 buffers). Because draft walks run after the step's input-staging
-# fence is recorded, two consecutive decode steps can hold buffers in flight or
-# in the free list at once (~32 buffers); 64 gives a 2x generous upper bound.
+# walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
+# `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
+# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
+# per step. Because draft walks run after the step's input-staging fence is
+# recorded, two consecutive decode steps can hold buffers in flight or in the
+# free list at once (~38 buffers); 64 still provides comfortable headroom.
 #
 # TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
 # tracking, and recycling pool into a dedicated standalone class/module in a
