@@ -301,6 +301,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_L6_MK_CTX_CHECK",
     "VLLM_TPU_L6_MK_THIN_TT",
     "VLLM_TPU_L6_MK_THIN_TT_CHECK",
+    "VLLM_TPU_L6_AOT_SKIP",
+    "VLLM_TPU_L6_AOT_SKIP_CHECK",
     # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
     # bound, read per step, never at trace time.
     "VLLM_TPU_L6_AB_PERIOD_MS",
