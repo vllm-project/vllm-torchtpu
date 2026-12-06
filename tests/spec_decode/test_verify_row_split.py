@@ -340,3 +340,56 @@ def test_min_rows_keeps_placeholders(monkeypatch):
             fn, make_args, flag="TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS",
             monkeypatch=monkeypatch, num_tokens=(40, 48), values=(0, 32),
         )
+
+
+def _emulated_row_block_op(calls):
+    """CPU stand-in for the dynamic-slice jax op of
+    TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: rows ``start`` onward."""
+
+    def op(x, start, *, per_rank):
+        calls.append((tuple(x.shape), per_rank))
+        s = int(start.view(-1)[0])
+        return x[s : s + per_rank].clone()
+
+    return op
+
+
+@pytest.mark.parametrize("rows,tp", [(96, 8), (128, 8), (24, 4)])
+def test_row_block_slice_matches_reshape(monkeypatch, rows, tp):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: every rank's block of the logits and
+    the recovery uniforms, and so its (argmax, recovered, probability) rows,
+    equal the reshape block slice bit for bit."""
+    gen = torch.Generator().manual_seed(rows)
+    vocab = 300
+    logits = torch.randn(rows, vocab, generator=gen).to(torch.bfloat16)
+    draft = torch.randint(0, vocab, (rows,), generator=gen)
+    temps = torch.ones(rows, 1)
+    top_k = torch.zeros(rows, 1, dtype=torch.int32)
+    top_p = torch.full((rows, 1), 0.95)
+    recover_u = torch.rand(rows, vocab, generator=gen)
+    per_rank = rows // tp
+    for r in range(tp):
+        rank = torch.tensor([r], dtype=torch.int32)
+        monkeypatch.setattr(rs, "_ROW_BLOCK_OP", None)
+        want = rs._verify_rows_block(
+            logits, draft, temps, top_k, top_p, recover_u, rank, tp, 0, True, False
+        )
+        calls = []
+        monkeypatch.setattr(rs, "_ROW_BLOCK_OP", _emulated_row_block_op(calls))
+        got = rs._verify_rows_block(
+            logits, draft, temps, top_k, top_p, recover_u, rank, tp, 0, True, False
+        )
+        assert torch.equal(got, want)
+        # Only the two [rows, vocab] tensors take the slice op.
+        assert calls == [((rows, vocab), per_rank), ((rows, vocab), per_rank)]
+        assert torch.equal(
+            rs._rank_vocab_rows(recover_u, rank, per_rank),
+            recover_u[r * per_rank : (r + 1) * per_rank],
+        )
+
+
+def test_row_block_slice_unarmed_is_reshape(monkeypatch):
+    monkeypatch.setattr(rs, "_ROW_BLOCK_OP", None)
+    x = torch.arange(96 * 5, dtype=torch.float32).view(96, 5)
+    rank = torch.tensor([5], dtype=torch.int32)
+    assert torch.equal(rs._rank_vocab_rows(x, rank, 12), rs._rank_rows(x, rank, 12))
