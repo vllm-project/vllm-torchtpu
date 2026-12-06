@@ -205,8 +205,9 @@ def test_rotated_sweeps_hold_no_collective():
     """Rotation lets ranks reach each shape at different times, so a
     collective in any of these graphs would deadlock them. Trace the real
     functions the sweeps warm, with the variants they warm (greedy, sampling
-    with and without top-k/top-p, and top-k candidate sampling), using the
-    check whose positive controls are in test_rejection_sampler_sweep.py."""
+    with and without top-k/top-p, top-p only, and top-k candidate sampling),
+    using the check whose positive controls are in
+    test_rejection_sampler_sweep.py."""
     vocab, n = 2 * CANDIDATE_BLOCK, 8
     logits = torch.randn(n, vocab)
     runner = SimpleNamespace(model_config=SimpleNamespace(max_logprobs=5))
@@ -214,11 +215,13 @@ def test_rotated_sweeps_hold_no_collective():
         runner, lg, t
     )
     graphs = []
-    for all_greedy, topk_candidates, apply_topk_topp in [
-        (False, 0, True),
-        (False, 0, False),
-        (True, 0, True),
-        (False, 2, True),
+    for all_greedy, topk_candidates, apply_topk_topp, apply_top_k in [
+        (False, 0, True, True),
+        (False, 0, False, True),
+        (True, 0, True, True),
+        (False, 2, True, True),
+        # The top-p-only graph (SharedFeatures.sampler_top_p_only).
+        (False, 0, True, False),
     ]:
         graphs += _trace(
             TPUModelRunner.sample_from_logits,
@@ -231,6 +234,7 @@ def test_rotated_sweeps_hold_no_collective():
             all_greedy=all_greedy,
             topk_candidates=topk_candidates,
             apply_topk_topp=apply_topk_topp,
+            apply_top_k=apply_top_k,
         )
     graphs += _trace(
         TPUModelRunner.gather_logprobs,

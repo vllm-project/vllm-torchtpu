@@ -87,7 +87,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -153,6 +153,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     gumbel_noise_from_uniform,
     random_sampler_variants,
     select_topk_candidates,
+    should_apply_top_k,
     should_apply_top_k_top_p,
     topk_candidate_blocks,
 )
@@ -5733,6 +5734,7 @@ class TPUModelRunner(GPUModelRunner):
             all_greedy=False,
             topk_candidates=params.topk_candidates,
             apply_topk_topp=self._sampler_applies_topk_topp(),
+            apply_top_k=self._sampler_applies_top_k(),
         )
         return token_ids, params
 
@@ -8064,18 +8066,27 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
                     self.device
                 )
-                # (all_greedy, topk_candidates, apply_topk_topp): each graph the
-                # random path picks from (random_sampler_variants; per step,
-                # _sampler_topk_candidates and _sampler_applies_topk_topp
-                # choose), then the all-greedy one (_greedy_sample).
+                # (all_greedy, topk_candidates, apply_topk_topp, apply_top_k):
+                # each graph the random path picks from
+                # (random_sampler_variants; per step, _sampler_topk_candidates
+                # and _sampler_applies_topk_topp choose), the top-p-only one
+                # (_sampler_applies_top_k), then the all-greedy one
+                # (_greedy_sample).
                 variants = [
-                    (False, *variant)
+                    (False, *variant, True)
                     for variant in random_sampler_variants(
                         self._topk_candidate_blocks()
                     )
                 ]
-                variants.append((True, 0, True))
-                for all_greedy, topk_candidates, apply_topk_topp in variants:
+                if model_features.current().sampler_top_p_only:
+                    variants.append((False, 0, True, False))
+                variants.append((True, 0, True, True))
+                for (
+                    all_greedy,
+                    topk_candidates,
+                    apply_topk_topp,
+                    apply_top_k,
+                ) in variants:
                     out = self.sample_from_logits_func(
                         dummy_logits,
                         dummy_temperatures,
@@ -8085,6 +8096,7 @@ class TPUModelRunner(GPUModelRunner):
                         all_greedy=all_greedy,
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
+                        apply_top_k=apply_top_k,
                     )
                     synchronize_tensors(out)
                 logger.info("  -- num_seqs: %d", num_reqs)
@@ -10433,6 +10445,13 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.no_top_k, self.input_batch.no_top_p
         )
 
+    def _sampler_applies_top_k(self) -> bool:
+        """`should_apply_top_k` for the running requests; True when the
+        top-k/top-p step is skipped altogether, so that graph is unchanged."""
+        return not self._sampler_applies_topk_topp() or should_apply_top_k(
+            model_features.current().sampler_top_p_only, self.input_batch.no_top_k
+        )
+
     def _sampler_topk_candidates(
         self,
         cur_start_idx: int,
@@ -10723,10 +10742,12 @@ class TPUModelRunner(GPUModelRunner):
         all_greedy: bool = False,
         topk_candidates: int = 0,
         apply_topk_topp: bool = True,
+        apply_top_k: bool = True,
     ) -> torch.Tensor:
         """
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
+        `apply_top_k=False` is the top-p-only graph (`_sampler_applies_top_k`).
         """
         if all_greedy:
             return torch.argmax(logits, dim=-1, keepdim=True)
@@ -10734,7 +10755,7 @@ class TPUModelRunner(GPUModelRunner):
         scaled_logits = self._apply_temperature(logits, temperatures)
         if apply_topk_topp:
             masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
+                scaled_logits, top_k, top_p, topk_candidates, apply_top_k
             )
         else:
             # No request sets top-k/top-p: skip the two 32-step vocabulary
