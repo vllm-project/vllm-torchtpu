@@ -86,6 +86,9 @@ LEVERS: dict[str, str] = {
     "adcarry": "VLLM_TPU_L6_ADAPT_CARRY",
     # core/l6_engine_alloc.py: quiet decode calls skip the engine core's KV walk.
     "engalloc": "VLLM_TPU_L6_ENGINE_ALLOC_FAST",
+    # runner/l6_mk.py: whole-step driver context/eligibility trim and thin dispatch.
+    "mkctx": "VLLM_TPU_L6_MK_CTX",
+    "mkthin": "VLLM_TPU_L6_MK_THIN_TT",
 }
 
 _UNIFORM_LOG_MS = 20000
