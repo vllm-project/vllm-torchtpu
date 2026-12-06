@@ -24,11 +24,13 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 from typing import Any
 
@@ -292,19 +294,41 @@ class _Flow:
         """Replaces ``<name>.py`` with a stub; ``argv(name)`` reads its calls."""
         (self._bench_dir / f"{name}.py").write_text(_PYTHON_RECORD_ARGV)
 
-    def write_perf_baseline(self, config: str = _FIXTURE_CONFIG) -> str:
-        """Writes an empty v7x perf baseline; returns the path the flow passes on."""
+    def write_perf_baseline(
+        self,
+        config: str = _FIXTURE_CONFIG,
+        payload: dict[str, Any] | None = None,
+        chip: str = "v7x",
+    ) -> str:
+        """Writes a per-chip perf baseline; returns the path the flow passes on."""
         relative = (
-            f"scripts/vllm/benchmarking/baselines/perf/v7x/{config}.baseline.json"
+            f"scripts/vllm/benchmarking/baselines/perf/{chip}/{config}.baseline.json"
         )
-        (self._repo / relative).parent.mkdir()
-        (self._repo / relative).write_text("{}")
+        (self._repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (self._repo / relative).write_text(json.dumps(payload or {}))
         return relative
 
+    def write_roofline_targets(self, payload: dict[str, Any], chip: str = "v7x") -> str:
+        """Writes a per-chip roofline_targets.json; returns its repo-relative path."""
+        relative = (
+            f"scripts/vllm/benchmarking/baselines/perf/{chip}/roofline_targets.json"
+        )
+        (self._repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (self._repo / relative).write_text(json.dumps(payload))
+        return relative
+
+    def write_perf_result(self, cell_key: str, payload: dict[str, Any]) -> pathlib.Path:
+        """Writes a bench_serve cell JSON inside ``self.results_dir``."""
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        path = self.results_dir / f"{cell_key}.json"
+        path.write_text(json.dumps(payload))
+        return path
+
     def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        py_bin = pathlib.Path(sys.executable).parent
         return {
-            "PYTHONPATH": str(self._site),
-            "PATH": f"{self._bin}:/usr/bin:/bin",
+            "PYTHONPATH": f"{self._site}{os.pathsep}{_REPO_ROOT / 'src'}",
+            "PATH": f"{self._bin}{os.pathsep}{py_bin}{os.pathsep}/usr/bin:/bin",
             "STUB_LOG_DIR": str(self._stub_logs),
             "LM_EVAL_REQUEST_CACHE_ROOT": str(self._tmp_path / "cache"),
             **(extra or {}),
@@ -1770,3 +1794,211 @@ def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):
         '"chat_template_kwargs": {"enable_thinking": false}}',
     ]
     assert flow.values("lm_eval", "--fewshot_as_multiturn") == ["true"]
+
+
+# --- Advisory roofline wiring in run_eval_flow.sh ---
+
+_ROOFLINE_CELL = "isl128_osl64_c1"
+
+
+def _sample_roofline_targets(config_name: str = _FIXTURE_CONFIG) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "targets": {
+            config_name: {
+                "num_chips": 4,
+                "cells": {
+                    _ROOFLINE_CELL: {
+                        "output_token_throughput_per_chip": 1000.0,
+                        "status": "ok",
+                    }
+                },
+            }
+        },
+        "not_modeled": {
+            "fixture-not-modeled": {
+                "reason": "speculative_decoding_not_modeled",
+                "detail": "Fixture speculative decoding config.",
+            }
+        },
+    }
+
+
+def _sample_perf_baseline(output_throughput: float = 400.0) -> dict[str, Any]:
+    return {
+        _ROOFLINE_CELL: {
+            "output_throughput": output_throughput,
+        }
+    }
+
+
+def test_advisory_roofline_emits_table_with_baseline_and_never_gates_ratio(flow):
+    """Modeled config prints advisory roofline table at low ratio and exits 0."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    expected_header = (
+        f"## Roofline speed check (`{_FIXTURE_CONFIG}`, 4 physical chips, advisory)"
+    )
+    expected_row = (
+        f"| `{_ROOFLINE_CELL}` | output_token_throughput_per_chip "
+        "| 100.00 | 1000.00 | 10.00% | ADVISORY |"
+    )
+    assert expected_header in proc.stdout
+    assert expected_row in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert expected_header in perf_log
+    assert expected_row in perf_log
+
+
+def test_advisory_roofline_runs_without_perf_baseline(flow):
+    """Chip with roofline_targets.json emits advisory table even without a baseline."""
+    flow.stub_python_script("upload_results")
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::warning::No perf baseline for v7x" in proc.stdout
+    assert "=== Checking Advisory Roofline ===" in proc.stdout
+    assert (
+        f"## Roofline speed check (`{_FIXTURE_CONFIG}`, 4 physical chips, advisory)"
+        in proc.stdout
+    )
+    assert "10.00% | ADVISORY |" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("config_name", "with_baseline", "expected_reason"),
+    [
+        pytest.param(
+            "fixture-not-modeled",
+            True,
+            "speculative_decoding_not_modeled",
+            id="not_modeled_with_baseline",
+        ),
+        pytest.param(
+            "fixture-not-modeled",
+            False,
+            "speculative_decoding_not_modeled",
+            id="not_modeled_without_baseline",
+        ),
+        pytest.param(
+            "fixture-unlisted",
+            True,
+            "not_listed",
+            id="unlisted_with_baseline",
+        ),
+        pytest.param(
+            "fixture-unlisted",
+            False,
+            "not_listed",
+            id="unlisted_without_baseline",
+        ),
+    ],
+)
+def test_unmodeled_config_with_roofline_targets_does_not_fail(
+    flow, config_name, with_baseline, expected_reason
+):
+    """not_modeled and unlisted configs print a note and exit 0."""
+    flow.stub_python_script("upload_results")
+    flow.write_config(config_name, _FIXTURE_CONFIG_BODY)
+    flow.write_roofline_targets(_sample_roofline_targets())
+    if with_baseline:
+        flow.write_perf_baseline(
+            config=config_name, payload=_sample_perf_baseline(output_throughput=400.0)
+        )
+        flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        config=config_name,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert f"## Roofline speed check (`{config_name}`: not modeled)" in proc.stdout
+    assert expected_reason in proc.stdout
+
+
+def test_roofline_flags_use_config_name_and_stay_advisory(flow):
+    """Passes --roofline-targets and --config-name, never --min-roofline-ratio."""
+    flow.write_config("fixture-variant", _FIXTURE_CONFIG_BODY)
+    baseline = flow.write_perf_baseline(config=_FIXTURE_CONFIG)
+    targets = flow.write_roofline_targets(_sample_roofline_targets())
+
+    proc = _run_with_perf_check(
+        flow,
+        "tpu7x",
+        *flow.host_args,
+        "--baseline-config",
+        _FIXTURE_CONFIG,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert flow.argv("check_regression") == [
+        "--mode",
+        "perf",
+        "--tolerance",
+        "0.05",
+        "--results-dir",
+        str(flow.results_dir),
+        "--baseline",
+        baseline,
+        "--roofline-targets",
+        targets,
+        "--config-name",
+        _FIXTURE_CONFIG,
+    ]
+    assert "--min-roofline-ratio" not in flow.argv("check_regression")
+
+    # Verify --config-name follows --config rather than --baseline-config.
+    (flow._stub_logs / "check_regression.args").unlink()
+    proc2 = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        "--baseline-config",
+        _FIXTURE_CONFIG,
+        config="fixture-variant",
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert flow.values("check_regression", "--config-name") == ["fixture-variant"]
+    assert flow.values("check_regression", "--baseline") == [baseline]
+
+
+def test_perf_baseline_regression_still_fails_with_advisory_roofline(flow):
+    """Baseline regressions exit 1 while still printing the advisory roofline table."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 200.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 1, proc.stdout
+    assert "::error::Perf regression check failed!" in proc.stdout
+    assert "5.00% | ADVISORY |" in proc.stdout
