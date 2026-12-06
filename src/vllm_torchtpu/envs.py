@@ -407,6 +407,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
+    TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3228,6 +3229,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same keys and query: bitwise. 0 (default) = off.
     "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q": env_nonnegative_int(
         "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q", 0
+    ),
+    # --- MiniMax M3 prefill candidates (slot lists) ---
+    # N > 0: a prefill step's transposed tile classes pick their top-k by
+    # `msa_dcp.prefill_slot_candidates` with slot lists N deep (the decode
+    # TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS scheme on the [columns, rows]
+    # scores the indexer already wrote: about one pass instead of `topk`).
+    # Same candidates bit for bit. 0 (default): `local_candidates`.
+    "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS", 0
     ),
 }
 
