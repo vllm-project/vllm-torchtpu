@@ -764,6 +764,7 @@ class TpuPlatform(Platform):
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
+        "TPU_RAIDEN_DATA_NICS",
     ]
 
     @classmethod

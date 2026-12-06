@@ -39,6 +39,12 @@ from vllm_torchtpu.runner.utils import (
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+)
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
@@ -214,9 +220,23 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig(
+            {
+                RAIDEN_RL_AUTO_H2D_KEY: False,
+                RAIDEN_RL_PARALLELISM_KEY: 8,
+                RAIDEN_RL_BIND_IP_KEY: "10.0.0.1",
+                RAIDEN_RL_VERIFY_WEIGHTS_KEY: True,
+            }
+        )
     )
 
 
