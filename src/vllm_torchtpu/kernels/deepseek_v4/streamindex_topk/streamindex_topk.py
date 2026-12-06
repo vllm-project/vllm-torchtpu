@@ -1323,8 +1323,7 @@ def indexer_kv_layout(
                     "(pipeline prefill -> DCP decode at interleave == block "
                     "size); falling back to HEAD_ALONG_SUBLANE layout with "
                     "'has' writer. Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has to "
-                    "silence this warning, or =sal on both legs of such a "
-                    "transfer.",
+                    "silence this warning.",
                 )
             return KVLayout.HEAD_ALONG_SUBLANE
         if block_size < 128 or block_size % 128 != 0:

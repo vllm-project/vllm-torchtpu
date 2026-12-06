@@ -29,6 +29,7 @@ producer side's test is to assert as well. The MLA caches use the SparseCore
 word-row layouts. No TPU runtime or transport is involved.
 """
 
+import importlib
 import math
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -588,6 +589,23 @@ def test_explicit_sal_without_identity_keeps_seq_along_lane_unpatched(monkeypatc
             match="--cp-kv-cache-interleave-size equal to the block size 256, got 4",
         ):
             TPURaidenConnectorScheduler(cfg)
+
+
+def test_default_sal_fallback_warning_advises_has_only(monkeypatch):
+    # The default mode falls back to packed rows under Raiden GLM admission;
+    # the warning advises only has, which works whatever the peer can ship.
+    st_mod = importlib.import_module(
+        "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    )
+    monkeypatch.setattr(st_mod, "_INDEXER_KV_LAYOUT_FALLBACK_LOGGED", set())
+    _raiden_glm_env(monkeypatch, identity=False)
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
+    with patch.object(st_mod.logger, "warning") as warning:
+        assert st_mod.indexer_kv_layout(PAGE) == KVLayout.HEAD_ALONG_SUBLANE
+    (message,) = warning.call_args.args
+    assert message.endswith(
+        "Set VLLM_TPU_INDEXER_KV_CACHE_MODE=has to silence this warning."
+    )
 
 
 # ---------------------------------------------------------------------------
