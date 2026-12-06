@@ -151,7 +151,12 @@ def _swap_kernel(
         @pl.when(page >= 0)
         def _():
             span = words.at[page, pl.ds(rows_ref[i], span_rows)]
-            for src, dst in ((span, a), (buf_ref.at[i], b), (a, buf_ref.at[i]), (b, span)):
+            for src, dst in (
+                (span, a),
+                (buf_ref.at[i], b),
+                (a, buf_ref.at[i]),
+                (b, span),
+            ):
                 cp = pltpu.make_async_copy(src, dst, sem)
                 cp.start()
                 cp.wait()
@@ -203,7 +208,19 @@ def _region_stats(aw, bw):
 
 
 def _compare_kernel(
-    pages_ref, rows_ref, pool_ref, buf_ref, out_ref, a, b, sem, *, n, span_rows, regions, f8_pool
+    pages_ref,
+    rows_ref,
+    pool_ref,
+    buf_ref,
+    out_ref,
+    a,
+    b,
+    sem,
+    *,
+    n,
+    span_rows,
+    regions,
+    f8_pool,
 ):
     words = _view(pool_ref, f8_pool)
     lane = lax.broadcasted_iota(_I32, (1, STAT_LANES), 1)
@@ -314,7 +331,14 @@ def _checksum_kernel(
 
 
 def checksum_spans_local(
-    words, pages, rows, *, span_rows: int, width: int = LANES, f8_pool=False, interpret=False
+    words,
+    pages,
+    rows,
+    *,
+    span_rows: int,
+    width: int = LANES,
+    f8_pool=False,
+    interpret=False,
 ):
     """Per used span, lanes 0 and 1 of ``out[i]``: the wrapping int32 sum of
     its words and of ``word * (2 * index + 1)``, ``index = row * width +
@@ -351,13 +375,17 @@ def _wrap32(x: int) -> int:
     return ((x + 2**31) % 2**32) - 2**31
 
 
-def region_stats_np(a_words: np.ndarray, b_words: np.ndarray) -> tuple[float, float, int]:
+def region_stats_np(
+    a_words: np.ndarray, b_words: np.ndarray
+) -> tuple[float, float, int]:
     """Host reference of one region's compare stats."""
     a = a_words.astype(np.int32).view(np.float32)
     b = b_words.astype(np.int32).view(np.float32)
     with np.errstate(invalid="ignore", over="ignore"):
         bad = ~(np.isfinite(a) & np.isfinite(b))
-        diff = np.where(bad, np.inf, np.abs(a.astype(np.float64) - b)).astype(np.float32)
+        diff = np.where(bad, np.inf, np.abs(a.astype(np.float64) - b)).astype(
+            np.float32
+        )
         ref = np.where(np.isfinite(b), np.abs(b), np.inf)
     return float(diff.max()), float(ref.max()), int((a_words != b_words).sum())
 

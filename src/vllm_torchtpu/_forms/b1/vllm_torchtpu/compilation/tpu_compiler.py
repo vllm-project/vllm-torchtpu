@@ -386,6 +386,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # stock forward) and its trip count, an operand; no program compiles
     # differently.
     "VLLM_TPU_W0_STANDIN",
+    # q38 W0 (runner/w0_step.py): which program serves an eligible step's
+    # forward (the W0 step model, keyed by its own graphs and model tags, or
+    # the stock forward) and the shadow and read-back schedule; no existing
+    # program compiles differently.
+    "VLLM_TPU_W0",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

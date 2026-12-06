@@ -509,6 +509,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
     VLLM_TPU_GLUE_FOLD: bool = False
     VLLM_TPU_W0_STANDIN: float = 0.0
+    VLLM_TPU_W0: str = ""
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3350,6 +3351,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # time (32 requests or fewer, in their own bucket); its text is garbage.
     # 0 or unset: off.
     "VLLM_TPU_W0_STANDIN": env_float("VLLM_TPU_W0_STANDIN", 0.0),
+    # q38 W0 (runner/w0_step.py): the whole-step program's step model on
+    # uniform verify steps of 33 to 64 requests. "shadow": the program runs
+    # only on shadow steps (the first 64 eligible steps, then every 512th),
+    # dry, and the stock program serves every step; "serve": the program
+    # serves eligible steps (refused while the bound program may not serve).
+    # Options after a comma: shadow_first=, shadow_every=, readback_every=,
+    # plant= (the n-th shadow step feeds the program a wrong operand and must
+    # fail). Unset, empty or 0: off.
+    "VLLM_TPU_W0": lambda: os.getenv("VLLM_TPU_W0", "").strip(),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

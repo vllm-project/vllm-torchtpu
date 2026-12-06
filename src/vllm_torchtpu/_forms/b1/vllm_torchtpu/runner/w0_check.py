@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0: the engine checks of the whole-step program (design section 8,
+gates 3 to 5), host side.
+
+- Gate 3, shadow steps: which eligible steps are shadow steps (the first 64,
+  then every 512th), which one carries the planted wrong operand, and the
+  verdict of a shadow step from the program's and the stock program's
+  outputs: mixed rows and streams (largest row relative error over the live
+  rows), logits top-1 agreement on the live rows (at least 98%), the sink
+  (rows equal, mean overlap), and the written bytes per span class and region
+  (``compare_spans`` stats: largest |W0 - stock| / largest |stock|, unequal
+  words). The context lengths of the compared rows are logged, with counts
+  above 32k and 100k tokens.
+- Gate 4, read-back: which served steps read back (every 512th), and the
+  verdict from checksums of page 0 and a sample of pages the step does not
+  write, before and after the step, and of the written spans against the
+  program's digest when it returns one.
+- Gate 5: one executable across ranks, from the step model's compiled
+  artifacts in vLLM's compile cache, all-gathered over the TP group.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import glob
+import hashlib
+import os
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import numpy as np
+
+SHADOW_FIRST = 64
+SHADOW_EVERY = 512
+READBACK_EVERY = 512
+# Gate 3's numbers. Top-1: design 8 gate 3. Row error: v2 section 7's
+# row_max_rel bound (L206 item 8, carried by L242). Written GDN state and the
+# other GDN rows: gate 1's bounds (cmp-gdnserved: state 1.85e-4, rows 3.13e-3).
+TOP1_MIN = 0.98
+ROW_MAX_REL = 0.375
+GDN_REGION_BOUNDS = (1.85e-4, 3.13e-3, 3.13e-3)
+CTX_MARKS = (32_768, 100_000)
+
+
+# Schedules ------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Schedule:
+    """Shadow steps among eligible steps (0-based count ``k``): the first
+    ``first``, then every ``every``-th (k = every, 2 * every, ...); the
+    ``plant``-th shadow step (1-based; 0 = none) carries the planted wrong
+    operand; read-back on every ``readback``-th served step (1-based)."""
+
+    first: int = SHADOW_FIRST
+    every: int = SHADOW_EVERY
+    readback: int = READBACK_EVERY
+    plant: int = 0
+
+    def shadow(self, k: int) -> bool:
+        return k < self.first or (self.every > 0 and k % self.every == 0)
+
+    def planted(self, shadow_index: int) -> bool:
+        return self.plant > 0 and shadow_index == self.plant
+
+    def readback_due(self, served: int) -> bool:
+        return self.readback > 0 and served > 0 and served % self.readback == 0
+
+
+def parse_options(raw: str) -> tuple[str, Schedule]:
+    """``VLLM_TPU_W0``: ``mode[,key=value...]``; mode ``shadow`` or
+    ``serve``, keys ``shadow_first``, ``shadow_every``, ``readback_every``,
+    ``plant``. An empty or ``0`` value is ``off``."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts or parts[0].lower() in ("0", "off", "false", "no", "none"):
+        return "off", Schedule()
+    mode = parts[0].lower()
+    if mode not in ("shadow", "serve"):
+        raise ValueError(f"VLLM_TPU_W0 mode {parts[0]!r}: expected shadow or serve")
+    keys = {
+        "shadow_first": "first",
+        "shadow_every": "every",
+        "readback_every": "readback",
+        "plant": "plant",
+    }
+    kw: dict[str, int] = {}
+    for p in parts[1:]:
+        k, sep, v = p.partition("=")
+        if not sep or k not in keys:
+            raise ValueError(
+                f"VLLM_TPU_W0 option {p!r}: expected one of {sorted(keys)}=<int>"
+            )
+        n = int(v)
+        if n < 0:
+            raise ValueError(f"VLLM_TPU_W0 option {p!r}: negative")
+        kw[keys[k]] = n
+    return mode, Schedule(**kw)
+
+
+# Gate 3 -------------------------------------------------------------------------------
+
+
+def row_max_rel(a: np.ndarray, b: np.ndarray, rows: int) -> float:
+    """Largest over rows ``< rows`` of max |a - b| / max |b| (row-wise); a
+    non-finite value in either gives inf."""
+    if rows <= 0:
+        return 0.0
+    x = np.asarray(a[:rows], np.float64)
+    y = np.asarray(b[:rows], np.float64)
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        return float("inf")
+    diff = np.abs(x - y).max(axis=1)
+    ref = np.maximum(np.abs(y).max(axis=1), 1e-30)
+    return float((diff / ref).max())
+
+
+def top1_agree(ta: np.ndarray, tb: np.ndarray, rows: int) -> float:
+    if rows <= 0:
+        return 1.0
+    return float(np.mean(np.asarray(ta[:rows]) == np.asarray(tb[:rows])))
+
+
+def sink_overlap(sa: np.ndarray, sb: np.ndarray, rows: int) -> dict[str, float]:
+    """Rows of two sinks as sets of selected token ids (-1 ignored): the
+    share of equal rows and the mean |A & B| / max(|A|, |B|)."""
+    if rows <= 0:
+        return {"rows_equal": 1.0, "mean_overlap": 1.0, "rows_differ": 0}
+    equal, overlap = 0, 0.0
+    for r in range(rows):
+        a = set(int(v) for v in sa[r] if v >= 0)
+        b = set(int(v) for v in sb[r] if v >= 0)
+        equal += a == b
+        denom = max(len(a), len(b))
+        overlap += 1.0 if denom == 0 else len(a & b) / denom
+    return {
+        "rows_equal": equal / rows,
+        "mean_overlap": overlap / rows,
+        "rows_differ": rows - equal,
+    }
+
+
+def ctx_census(ctx: Sequence[int]) -> dict[str, int]:
+    c = np.asarray(ctx, np.int64)
+    out = {
+        "rows": int(c.size),
+        "min": int(c.min()) if c.size else 0,
+        "max": int(c.max()) if c.size else 0,
+    }
+    for mark in CTX_MARKS:
+        out[f"above_{mark}"] = int((c > mark).sum())
+    return out
+
+
+def region_errors(
+    stats: np.ndarray, used: int, n_regions: int
+) -> list[dict[str, float]]:
+    """Per region over the first ``used`` spans of ``compare_spans`` stats:
+    the largest max-diff / max-ref ratio of a span and the unequal words."""
+    s = np.asarray(stats[:used], np.float64)
+    out = []
+    for r in range(n_regions):
+        diff, ref, neq = s[:, 4 * r], s[:, 4 * r + 1], s[:, 4 * r + 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rel = np.where(ref > 0, diff / ref, np.where(diff > 0, np.inf, 0.0))
+        out.append(
+            {
+                "max_rel": float(rel.max()) if used else 0.0,
+                "max_abs": float(diff.max()) if used else 0.0,
+                "unequal_words": int(neq.sum()),
+            }
+        )
+    return out
+
+
+@dataclasses.dataclass
+class ShadowVerdict:
+    passed: bool
+    reasons: list[str]
+    metrics: dict[str, Any]
+
+
+def shadow_verdict(
+    *,
+    mixed: tuple[np.ndarray, np.ndarray],
+    streams: tuple[np.ndarray, np.ndarray],
+    top1: tuple[np.ndarray, np.ndarray],
+    sink: tuple[np.ndarray, np.ndarray],
+    written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
+    live_rows: int,
+    ctx: Sequence[int],
+) -> ShadowVerdict:
+    """The verdict of one shadow step: (W0, stock) pairs of each output, and
+    per span class ``(name, compare stats, used spans, region bounds)``."""
+    reasons: list[str] = []
+    m = {
+        "mixed_row_max_rel": row_max_rel(*mixed, live_rows),
+        "streams_row_max_rel": row_max_rel(*streams, live_rows),
+        "top1_agree": top1_agree(*top1, live_rows),
+        "sink": sink_overlap(*sink, live_rows),
+        "ctx": ctx_census(ctx),
+        "live_rows": live_rows,
+    }
+    if not m["mixed_row_max_rel"] <= ROW_MAX_REL:
+        reasons.append(
+            f"mixed row_max_rel {m['mixed_row_max_rel']:.4g} > {ROW_MAX_REL}"
+        )
+    if not m["streams_row_max_rel"] <= ROW_MAX_REL:
+        reasons.append(
+            f"streams row_max_rel {m['streams_row_max_rel']:.4g} > {ROW_MAX_REL}"
+        )
+    if not m["top1_agree"] >= TOP1_MIN:
+        reasons.append(f"top-1 agreement {m['top1_agree']:.4f} < {TOP1_MIN}")
+    for name, stats, used, bounds in written:
+        errs = region_errors(stats, used, len(bounds))
+        m[f"written_{name}"] = errs
+        for r, (e, bound) in enumerate(zip(errs, bounds)):
+            if not e["max_rel"] <= bound:
+                reasons.append(
+                    f"written {name} region {r} max_rel {e['max_rel']:.4g} > {bound}"
+                )
+    return ShadowVerdict(not reasons, reasons, m)
+
+
+# Gate 4 -------------------------------------------------------------------------------
+
+
+def readback_verdict(
+    before: np.ndarray,
+    after: np.ndarray,
+    pages: Sequence[int],
+    *,
+    written: np.ndarray | None = None,
+    digest: np.ndarray | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Checksums (lanes 0 and 1) of the sampled untouched pages before and
+    after the step must be equal; written spans' checksums must equal the
+    program's digest when it returns one."""
+    used = [i for i, p in enumerate(pages) if p >= 0]
+    changed = [
+        int(pages[i]) for i in used if tuple(before[i, :2]) != tuple(after[i, :2])
+    ]
+    m: dict[str, Any] = {"untouched_pages": len(used), "changed_pages": changed}
+    ok = not changed
+    if written is not None and digest is not None:
+        n = min(len(written), len(digest))
+        bad = int(
+            np.sum(
+                np.any(
+                    np.asarray(written[:n, :2]) != np.asarray(digest[:n, :2]), axis=1
+                )
+            )
+        )
+        m["written_spans"] = n
+        m["written_mismatch"] = bad
+        ok = ok and bad == 0
+    return ok, m
+
+
+# Gate 5 -------------------------------------------------------------------------------
+
+
+def artifact_hash(root: str, rank: int, tag: str) -> tuple[str, int]:
+    """sha256 over the bytes of the compiled artifacts of model tag ``tag``
+    under vLLM's compile cache ``root`` for TP rank ``rank`` (relative paths
+    below the tag directory, sorted, then each file's bytes), and the file
+    count; ``("none", 0)`` without artifacts."""
+    dirs = sorted(glob.glob(os.path.join(root, "*", f"rank_{rank}_*", tag)))
+    files: list[tuple[str, str]] = []
+    for d in dirs:
+        for base, _, names in os.walk(d):
+            for n in names:
+                full = os.path.join(base, n)
+                files.append((os.path.relpath(full, d), full))
+    if not files:
+        return "none", 0
+    h = hashlib.sha256()
+    for rel, full in sorted(files):
+        h.update(rel.encode())
+        with open(full, "rb") as fh:
+            h.update(fh.read())
+    return h.hexdigest()[:16], len(files)
+
+
+def hash_verdict(hashes: Sequence[str]) -> tuple[str, str]:
+    """``("one", hash)`` when every rank holds the same artifact hash,
+    ``("unverified", "none")`` when no rank has an artifact, else
+    ``("differ", ...)``."""
+    distinct = sorted(set(hashes))
+    if distinct == ["none"]:
+        return "unverified", "none"
+    if len(distinct) == 1:
+        return "one", distinct[0]
+    return "differ", ",".join(distinct)
+
+
+def gather_strings(value: str, group: Any, world: int) -> list[str]:
+    """``value`` from every rank of a torch.distributed CPU group."""
+    import torch.distributed as dist
+
+    out: list[Any] = [None] * world
+    dist.all_gather_object(out, value, group=group)
+    return [str(v) for v in out]
+
+
+def executable_hash(
+    root: str, rank: int, tag: str, gather: Callable[[str], list[str]]
+) -> tuple[str, str, list[str], int]:
+    """(state, hash, per-rank hashes, this rank's file count) of the step
+    model's artifacts over the TP group."""
+    local, files = artifact_hash(root, rank, tag)
+    hashes = gather(local)
+    state, value = hash_verdict(hashes)
+    return state, value, hashes, files

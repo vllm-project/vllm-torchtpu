@@ -389,6 +389,7 @@ class StandIn:
     """The object in the runner's megakernel slot."""
 
     takes_model_kwargs = False
+    decides_steps = True
 
     def __init__(self, runner: Any) -> None:
         spec = runner.speculative_config

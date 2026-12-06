@@ -2,10 +2,9 @@
 """q38 W0: the pool kernels of the shadow steps and the read-back
 (kernels/q38_w0_pool.py), in interpret mode on a small int32 pool."""
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
-
-import jax.numpy as jnp
 
 from vllm_torchtpu.kernels import q38_w0_pool as kp
 
@@ -14,7 +13,9 @@ PAGES, ROWS, WIDTH = 12, 16, 128
 
 def _pool(seed=0):
     rng = np.random.default_rng(seed)
-    return rng.integers(-(2**31), 2**31, size=(PAGES, ROWS, WIDTH), dtype=np.int64).astype(np.int32)
+    return rng.integers(
+        -(2**31), 2**31, size=(PAGES, ROWS, WIDTH), dtype=np.int64
+    ).astype(np.int32)
 
 
 def _f32_pool(seed=0):
@@ -32,7 +33,12 @@ def test_gather_copies_used_spans_and_keeps_the_rest():
     buf0 = np.full((4, 8, WIDTH), 77, np.int32)
     out = np.asarray(
         kp.gather_spans_local(
-            jnp.asarray(pool), jnp.asarray(buf0), _i32(pages), _i32(rows), span_rows=8, interpret=True
+            jnp.asarray(pool),
+            jnp.asarray(buf0),
+            _i32(pages),
+            _i32(rows),
+            span_rows=8,
+            interpret=True,
         )
     )
     assert np.array_equal(out[0], pool[3, 0:8])
@@ -47,14 +53,24 @@ def test_swap_restores_the_pool_and_keeps_the_program_bytes():
     buf = np.zeros((4, ROWS, WIDTH), np.int32)
     buf = np.asarray(
         kp.gather_spans_local(
-            jnp.asarray(saved), jnp.asarray(buf), _i32(pages), _i32(rows), span_rows=ROWS, interpret=True
+            jnp.asarray(saved),
+            jnp.asarray(buf),
+            _i32(pages),
+            _i32(rows),
+            span_rows=ROWS,
+            interpret=True,
         )
     )
     written = saved.copy()
     for p in (2, 5, 9):
         written[p] = _pool(10 + p)[p]
     pool2, buf2 = kp.swap_spans_local(
-        jnp.asarray(written), jnp.asarray(buf), _i32(pages), _i32(rows), span_rows=ROWS, interpret=True
+        jnp.asarray(written),
+        jnp.asarray(buf),
+        _i32(pages),
+        _i32(rows),
+        span_rows=ROWS,
+        interpret=True,
     )
     assert np.array_equal(np.asarray(pool2), saved)
     for i, p in enumerate(pages):
@@ -69,8 +85,13 @@ def test_compare_counts_regions_and_catches_a_planted_word():
     regions = ((0, 8), (8, 12), (12, 16))
     clean = np.asarray(
         kp.compare_spans_local(
-            jnp.asarray(a), jnp.asarray(buf), _i32(pages), _i32(rows),
-            span_rows=ROWS, regions=regions, interpret=True,
+            jnp.asarray(a),
+            jnp.asarray(buf),
+            _i32(pages),
+            _i32(rows),
+            span_rows=ROWS,
+            regions=regions,
+            interpret=True,
         )
     )
     assert clean.shape == (8, kp.STAT_LANES)
@@ -83,15 +104,24 @@ def test_compare_counts_regions_and_catches_a_planted_word():
     bad[1, 9, 5] = np.float32(bad[1, 9, 5].view(np.float32) + 1.0).view(np.int32)
     out = np.asarray(
         kp.compare_spans_local(
-            jnp.asarray(a), jnp.asarray(bad), _i32(pages), _i32(rows),
-            span_rows=ROWS, regions=regions, interpret=True,
+            jnp.asarray(a),
+            jnp.asarray(bad),
+            _i32(pages),
+            _i32(rows),
+            span_rows=ROWS,
+            regions=regions,
+            interpret=True,
         )
     )
     assert out[1, 4 * 1 + 2] == 1.0 and out[1, 4 * 1] == pytest.approx(1.0, rel=1e-5)
     assert out[1, 2] == 0.0 and out[1, 10] == 0.0 and out[0, 6] == 0.0
     want = kp.region_stats_np(a[4, 8:12], bad[1, 8:12])
     got = (out[1, 4], out[1, 5], out[1, 6])
-    assert np.isclose(want[0], got[0]) and np.isclose(want[1], got[1]) and want[2] == got[2]
+    assert (
+        np.isclose(want[0], got[0])
+        and np.isclose(want[1], got[1])
+        and want[2] == got[2]
+    )
 
 
 def test_compare_nan_is_unequal_and_infinite():
@@ -100,8 +130,13 @@ def test_compare_nan_is_unequal_and_infinite():
     buf[0, 0, 0] = np.float32(np.nan).view(np.int32)
     out = np.asarray(
         kp.compare_spans_local(
-            jnp.asarray(a), jnp.asarray(buf), _i32([2]), _i32([0]),
-            span_rows=ROWS, regions=((0, ROWS),), interpret=True,
+            jnp.asarray(a),
+            jnp.asarray(buf),
+            _i32([2]),
+            _i32([0]),
+            span_rows=ROWS,
+            regions=((0, ROWS),),
+            interpret=True,
         )
     )
     assert np.isinf(out[0, 0]) and np.isinf(out[0, 1]) and out[0, 2] == 1.0
@@ -112,7 +147,12 @@ def test_checksums_match_the_host_reference_and_see_one_bit():
     pages, rows = np.array([0, 6, -1]), np.array([0, 4, 0])
     out = np.asarray(
         kp.checksum_spans_local(
-            jnp.asarray(pool), _i32(pages), _i32(rows), span_rows=8, width=WIDTH, interpret=True
+            jnp.asarray(pool),
+            _i32(pages),
+            _i32(rows),
+            span_rows=8,
+            width=WIDTH,
+            interpret=True,
         )
     )
     assert tuple(out[0, :2]) == kp.checksum_np(pool[0, 0:8])
@@ -122,7 +162,12 @@ def test_checksums_match_the_host_reference_and_see_one_bit():
     flipped[6, 5, 3] ^= 1
     out2 = np.asarray(
         kp.checksum_spans_local(
-            jnp.asarray(flipped), _i32(pages), _i32(rows), span_rows=8, width=WIDTH, interpret=True
+            jnp.asarray(flipped),
+            _i32(pages),
+            _i32(rows),
+            span_rows=8,
+            width=WIDTH,
+            interpret=True,
         )
     )
     assert tuple(out2[0, :2]) == tuple(out[0, :2])
@@ -142,6 +187,11 @@ def test_checksum_sees_two_words_swapped():
 def test_compare_refuses_a_region_outside_the_span():
     with pytest.raises(ValueError):
         kp.compare_spans_local(
-            jnp.zeros((2, 8, WIDTH), jnp.int32), jnp.zeros((1, 8, WIDTH), jnp.int32),
-            _i32([0]), _i32([0]), span_rows=8, regions=((4, 9),), interpret=True,
+            jnp.zeros((2, 8, WIDTH), jnp.int32),
+            jnp.zeros((1, 8, WIDTH), jnp.int32),
+            _i32([0]),
+            _i32([0]),
+            span_rows=8,
+            regions=((4, 9),),
+            interpret=True,
         )
