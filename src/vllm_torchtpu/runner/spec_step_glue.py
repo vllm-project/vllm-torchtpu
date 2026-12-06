@@ -270,17 +270,21 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
         for num_tokens in runner.num_tokens_paddings:
             if num_tokens > span:
                 break
-            idx = torch.zeros(num_tokens, dtype=torch.int32, device=runner.device)
+            # Steady verify: both index vectors are the padded logits length,
+            # = num_tokens here. Two separate tensors, as a served step passes
+            # (`final_logits_indices`, `target_logits_indices`): one tensor
+            # passed twice makes Dynamo guard on the two arguments being the
+            # same object, which no served step matches.
+            logits_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+            target_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
             for src_dtype in (torch.int32, torch.int64):
                 src = torch.zeros(span, dtype=src_dtype).to(runner.device)
                 synchronize_tensors(subst_prefix_compiled(src, num_tokens, torch.int32))
                 if extract:
-                    # Steady verify: both index vectors are the padded logits
-                    # length, = num_tokens here.
                     synchronize_tensors(
                         list(
                             subst_prefix_extract_compiled(
-                                src, num_tokens, torch.int32, idx, idx
+                                src, num_tokens, torch.int32, logits_idx, target_idx
                             )
                         )
                     )
