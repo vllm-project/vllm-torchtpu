@@ -589,13 +589,38 @@ def test_dspark_rejects_checkpoint_stage_count_mismatch(
 def test_dspark_post_load_hook_skips_stage_check_without_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Dummy / random-init loads never call load_weights with mtp.* weights."""
+    """vLLM's DummyModelLoader (random-init) never calls load_weights."""
     _patch_stub_dspark_submodules(monkeypatch)
     cfg = _make_stub_dspark_vllm_config()
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
     dspark.process_weights_after_loading()
     layer0 = cast(DeepseekV41DecoderLayer, dspark.model.layers[0])
     assert layer0.hc_attn_fn_broadcast is not None
+
+
+def test_dspark_rejects_load_without_mtp_decoder_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real load whose checkpoint ships no mtp decoder stage must raise.
+
+    E.g. a target-only checkpoint or a wrong path: every draft layer would stay
+    ``torch.empty``, and FP8 loads skip vLLM's weights-not-loaded check.
+    """
+    _patch_stub_dspark_submodules(monkeypatch)
+    cfg = _make_stub_dspark_vllm_config()
+    for ckpt in (
+        [],
+        [
+            ("layers.0.attn.wq_a.weight", torch.zeros(4)),
+            ("embed.weight", torch.zeros(4)),
+        ],
+        [("mtp.2.norm.weight", torch.ones(16))],  # head-stack only
+    ):
+        dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+        dspark.load_weights(ckpt)
+        assert dspark._loaded_mtp_stages == set()
+        with pytest.raises(ValueError, match=r"stage\(s\) \[\].*must match"):
+            dspark.process_weights_after_loading()
 
 
 def test_dspark_target_layers_match_proposer_normalization(
@@ -1173,6 +1198,15 @@ def test_dspark_load_weights_populates_broadcast_and_forwards_exact(
         ("mtp.2.norm.weight", dspark.model.norm.weight.detach().clone()),
         ("mtp.0.ffn.gate.bias_vl", torch.ones(4)),
         ("layers.0.norm.weight", torch.ones(16)),
+    ]
+    # One decoder weight per stage so the post-load stage check sees a full
+    # checkpoint; values are the current ones, keeping the forward unchanged.
+    ckpt += [
+        (
+            f"mtp.{stage}.attn.attn_sink",
+            cast(DeepseekV41DecoderLayer, layer).attn.attn_sink.detach().clone(),
+        )
+        for stage, layer in enumerate(dspark.model.layers)
     ]
     if include_confidence:
         assert dspark.model.confidence_head is not None

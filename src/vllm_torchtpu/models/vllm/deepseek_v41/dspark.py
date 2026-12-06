@@ -329,7 +329,10 @@ class DSparkDeepseekV41ForCausalLM(
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         # Checkpoint ``mtp.{i}`` stages seen across (possibly chunked)
         # load_weights calls; validated once in process_weights_after_loading.
+        # ``_load_weights_called`` tells a real load that found no draft stage
+        # apart from a dummy / random-init load, which never calls it.
         self._loaded_mtp_stages: set[int] = set()
+        self._load_weights_called = False
         self.set_moe_parameters()
 
     def set_moe_parameters(self) -> None:
@@ -376,8 +379,10 @@ class DSparkDeepseekV41ForCausalLM(
         self.model.finalize_mhc_broadcast_weights()
 
     def _validate_loaded_mtp_stages(self) -> None:
-        if not self._loaded_mtp_stages:
-            # Dummy / random-init loads never call load_weights with mtp.*.
+        if not self._load_weights_called:
+            # vLLM's DummyModelLoader (random-init) never calls load_weights.
+            # Any real load reaches load_weights, even one whose checkpoint has
+            # no mtp.* decoder weights; that case falls through and raises.
             return
         expected_stages = set(range(len(self.model.layers)))
         if self._loaded_mtp_stages != expected_stages:
@@ -415,5 +420,6 @@ class DSparkDeepseekV41ForCausalLM(
                     self._loaded_mtp_stages.add(int(stage))
                 yield name, weight
 
+        self._load_weights_called = True
         with torch.no_grad():
             return super().load_weights(_record_stages(weights))
