@@ -947,14 +947,10 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
 
         Returns the entries that start a transfer, in their scheduler order,
         for submit_held_loads (TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH), or
-        None when nothing is held: no such entry this step, a producer, or a
-        backend that runs its loads here in full.
+        None when nothing is held: no such entry this step, or a producer.
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
-        if not self.use_raiden:
-            self.start_load_kv(None)
-            return None
         worker = cast(TPURaidenConnectorWorker, self.connector_worker)
         return worker.process_send_load(
             self._connector_metadata, hold_stage3_loads=True

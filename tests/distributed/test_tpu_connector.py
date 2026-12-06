@@ -383,6 +383,19 @@ def test_pd_decode_failure_uses_transfer_results_failed_recving(
         assert connector.get_block_ids_with_load_errors() == {99}
 
 
+def test_held_loads_start_on_the_raiden_worker():
+    """TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: the runner asks the connector
+    to start its step's loads but hold the Stage-3 consumer submits."""
+    worker = MagicMock(spec=TPURaidenConnectorWorker)
+    worker.process_send_load.return_value = held = TPUConnectorMetadata()
+    connector = TPURaidenConnector.__new__(TPURaidenConnector)
+    connector.connector_worker = worker
+    connector._connector_metadata = meta = TPUConnectorMetadata()
+
+    assert connector.start_load_kv_holding_loads() is held
+    worker.process_send_load.assert_called_once_with(meta, hold_stage3_loads=True)
+
+
 @pytest.mark.parametrize("send_completion", [False, True])
 def test_pd_send_results_preserve_outcomes_without_changing_cleanup(
     send_completion, monkeypatch
