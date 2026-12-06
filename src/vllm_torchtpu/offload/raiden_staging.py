@@ -74,6 +74,13 @@ STAGING_ROW_ALIGN_BYTES = 32 * STAGING_LANES
 _BUCKET_MIN = 8
 _BUCKET_GROWTH = 4
 
+# Cap per-call pack/unpack pair counts so precompile builds bounded buckets
+# (at most [8, 32, 128]) and the gathered/concatenated int8 intermediate stays
+# bounded in unreserved HBM and strictly within int32 byte/element limits.
+STAGING_MAX_CHUNK_PAIRS = 128
+STAGING_MAX_INTERMEDIATE_BYTES = 1 << 30
+_INT32_MAX_BYTES = (1 << 31) - 1
+
 # Internal ids of the staged parts handed to the manager; above any base job
 # id (vLLM counts those from 0).
 _PART_ID_BASE = 1 << 48
@@ -239,6 +246,39 @@ def pad_pairs(src: Sequence[int], dst: Sequence[int]) -> tuple[list[int], list[i
     n = bucket_len(len(src))
     pad = n - len(src)
     return list(src) + [src[0]] * pad, list(dst) + [dst[0]] * pad
+
+
+def _require_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def max_staging_chunk_pairs(row_bytes: int) -> int:
+    """Max pairs per compiled pack/unpack call for a row of `row_bytes`.
+
+    Bounds each call at `STAGING_MAX_CHUNK_PAIRS` and at the largest compiled
+    bucket whose `int8` intermediate (`bucket * row_bytes`) fits within
+    `STAGING_MAX_INTERMEDIATE_BYTES` (floored at `_BUCKET_MIN`, and never
+    exceeding `INT32_MAX` bytes). Keeping each chunk at or below this bound
+    ensures `bucket_len(len(chunk)) * row_bytes` never exceeds `INT32_MAX`, and
+    stays within `STAGING_MAX_INTERMEDIATE_BYTES` whenever the minimum bucket
+    fits.
+    """
+    row_bytes = _require_positive_int("row_bytes", row_bytes)
+    if _BUCKET_MIN * row_bytes > _INT32_MAX_BYTES:
+        raise ValueError(
+            f"staging row_bytes={row_bytes} exceeds int32 intermediate tensor "
+            f"limit ({_INT32_MAX_BYTES} bytes) even at minimum bucket size "
+            f"{_BUCKET_MIN}"
+        )
+    max_rows_by_bytes = (
+        min(STAGING_MAX_INTERMEDIATE_BYTES, _INT32_MAX_BYTES) // row_bytes
+    )
+    byte_bucket_cap = _BUCKET_MIN
+    while byte_bucket_cap * _BUCKET_GROWTH <= max_rows_by_bytes:
+        byte_bucket_cap *= _BUCKET_GROWTH
+    return min(STAGING_MAX_CHUNK_PAIRS, byte_bucket_cap)
 
 
 @dataclass(frozen=True)
@@ -475,6 +515,7 @@ class StagingBuffer:
         import torch
 
         self.layout = layout_from_tensors(pools, num_blocks, rows)
+        self.max_chunk_pairs = max_staging_chunk_pairs(self.layout.row_bytes)
         self.pools = list(pools)
         self.device = device
         self.tensor = torch.zeros(
@@ -495,24 +536,45 @@ class StagingBuffer:
 
     def pack(self, blocks: Sequence[int], rows: Sequence[int]) -> None:
         """Staging row `rows[i]` <- every page of block `blocks[i]`."""
+        if len(blocks) != len(rows):
+            raise ValueError(
+                f"blocks and rows length mismatch: {len(blocks)} vs {len(rows)}"
+            )
         if not blocks:
             return
-        assert len(set(rows)) == len(rows), "a pack writes each row once"
+        if len(set(rows)) != len(rows):
+            raise ValueError("a pack writes each row once")
         import torch
 
-        blocks_p, rows_p = pad_pairs(blocks, rows)
         run_pack, _ = self._programs(self.layout)
+        chunk = self.max_chunk_pairs
         with torch.no_grad():
-            run_pack(
-                self.tensor, self.pools, self._indices(blocks_p), self._indices(rows_p)
-            )
+            for start in range(0, len(blocks), chunk):
+                blocks_p, rows_p = pad_pairs(
+                    blocks[start : start + chunk], rows[start : start + chunk]
+                )
+                run_pack(
+                    self.tensor,
+                    self.pools,
+                    self._indices(blocks_p),
+                    self._indices(rows_p),
+                )
 
     def unpack(self, rows: Sequence[int], blocks: Sequence[int]) -> None:
         """Every page of block `blocks[i]` <- staging row `rows[i]`."""
+        if len(rows) != len(blocks):
+            raise ValueError(
+                f"rows and blocks length mismatch: {len(rows)} vs {len(blocks)}"
+            )
         if not rows:
             return
-        assert len(set(blocks)) == len(blocks), "an unpack writes each block once"
-        self._run_unpack(*pad_pairs(rows, blocks))
+        if len(set(blocks)) != len(blocks):
+            raise ValueError("an unpack writes each block once")
+        chunk = self.max_chunk_pairs
+        for start in range(0, len(rows), chunk):
+            self._run_unpack(
+                *pad_pairs(rows[start : start + chunk], blocks[start : start + chunk])
+            )
 
     def _run_unpack(self, rows: list[int], blocks: list[int]) -> None:
         import torch
@@ -528,16 +590,13 @@ class StagingBuffer:
 
         Packs block 0 into rows `0..k-1`, then unpacks those rows into block
         0: the unpack writes back the bytes the pack just read, so no cache
-        content changes. When `max_pairs` is given, caps the compiled buckets
-        at `min(max_pairs, self.layout.rows)` (for chunked pack/unpack).
+        content changes. Caps compiled buckets at
+        `min(self.layout.rows, self.max_chunk_pairs)` (and `max_pairs` when
+        given) so precompile matches the chunked `pack`/`unpack` bucket set.
         """
-        cap = (
-            self.layout.rows
-            if max_pairs is None
-            else min(int(max_pairs), self.layout.rows)
-        )
-        if cap <= 0:
-            raise ValueError(f"max_pairs must be positive, got {max_pairs}")
+        cap = min(self.layout.rows, self.max_chunk_pairs)
+        if max_pairs is not None:
+            cap = min(cap, _require_positive_int("max_pairs", max_pairs))
         for n in bucket_lengths(cap):
             k = min(n, cap)
             self.pack([0] * k, list(range(k)))

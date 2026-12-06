@@ -297,6 +297,35 @@ class TestStagingHelpers(unittest.TestCase):
             rs.pad_pairs([4, 5], [1, 2]), ([4, 5] + [4] * 6, [1, 2] + [1] * 6)
         )
 
+    def test_max_staging_chunk_pairs(self):
+        # Typical multi-pool row (~5.11 MiB): 128 rows = ~654 MiB <= 1 GiB.
+        self.assertEqual(rs.max_staging_chunk_pairs(5_357_568), 128)
+        # Exact 1 GiB / 128 boundary stays at 128; one align step above drops to 32.
+        self.assertEqual(rs.max_staging_chunk_pairs(8 << 20), 128)
+        self.assertEqual(rs.max_staging_chunk_pairs((8 << 20) + 4096), 32)
+        # Even if STAGING_MAX_CHUNK_PAIRS is raised above 128, ~5.11 MiB rows
+        # are still bounded by the 1 GiB / int32 bucket ceiling (never 512).
+        with patch.object(rs, "STAGING_MAX_CHUNK_PAIRS", 256):
+            self.assertEqual(rs.max_staging_chunk_pairs(5_357_568), 128)
+        # Even if both soft budgets are raised above INT32_MAX, the hard int32
+        # clamp still caps ~5.11 MiB rows at bucket 128 (never 512).
+        with (
+            patch.object(rs, "STAGING_MAX_CHUNK_PAIRS", 512),
+            patch.object(rs, "STAGING_MAX_INTERMEDIATE_BYTES", 4 << 30),
+        ):
+            self.assertEqual(rs.max_staging_chunk_pairs(5_357_568), 128)
+        # Larger rows step down to the largest power-of-4 bucket within budget.
+        self.assertEqual(rs.max_staging_chunk_pairs(10 << 20), 32)
+        self.assertEqual(rs.max_staging_chunk_pairs(50 << 20), 8)
+        # Between 1 GiB / 8 and INT32_MAX / 8 floors at minimum bucket (8).
+        self.assertEqual(rs.max_staging_chunk_pairs(150 << 20), 8)
+        # Even minimum bucket exceeding INT32_MAX fails fast.
+        with self.assertRaises(ValueError):
+            rs.max_staging_chunk_pairs(300 << 20)
+        for bad in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                rs.max_staging_chunk_pairs(bad)
+
     def test_rows_never_double_allocated(self):
         rows = rs.StagingRows(4)
         a = rows.take(3)
@@ -442,6 +471,190 @@ class TestStagingBuffer(unittest.TestCase):
         )
         for p, b in zip(pools, before):
             self.assertTrue(torch.equal(p.view(torch.uint8), b.view(torch.uint8)))
+
+    def _small_pools(self, num_blocks: int, seed: int):
+        g = torch.Generator().manual_seed(seed)
+        shapes = [
+            ((num_blocks, 4, 128), torch.uint8),
+            ((num_blocks, 2, 128), torch.bfloat16),
+        ]
+        out = []
+        for shape, dtype in shapes:
+            n = int(np.prod(shape)) * torch.empty(0, dtype=dtype).element_size()
+            raw = torch.randint(0, 256, (n,), dtype=torch.uint8, generator=g)
+            out.append(raw.view(dtype).reshape(shape))
+        return out
+
+    def test_rows_256_precompile_and_chunked_pack_unpack_never_exceed_128(self):
+        num_blocks = 260
+        src = self._small_pools(num_blocks, seed=10)
+        dst = self._small_pools(num_blocks, seed=11)
+        before_dst = [p.clone() for p in dst]
+        pack_calls: list[int] = []
+        unpack_calls: list[int] = []
+
+        def tracking_programs(layout):
+            run_pack, run_unpack = _torch_programs(layout)
+
+            def pack(staging, p, blocks, rows):
+                pack_calls.append(blocks.numel())
+                run_pack(staging, p, blocks, rows)
+
+            def unpack(p, staging, rows, blocks):
+                unpack_calls.append(rows.numel())
+                run_unpack(p, staging, rows, blocks)
+
+            return pack, unpack
+
+        buf = rs.StagingBuffer(
+            src,
+            num_blocks=num_blocks,
+            rows=256,
+            device=torch.device("cpu"),
+            programs=tracking_programs,
+        )
+        # Precompile with rows=256 must cap at bucket 128 (never compile 512).
+        buf.precompile()
+        self.assertEqual(pack_calls, [8, 32, 128])
+        self.assertEqual(unpack_calls, [8, 32, 128])
+
+        # Explicit max_pairs=256 is also capped at max_chunk_pairs (128).
+        pack_calls.clear()
+        unpack_calls.clear()
+        buf.precompile(max_pairs=256)
+        self.assertEqual(pack_calls, [8, 32, 128])
+        self.assertEqual(unpack_calls, [8, 32, 128])
+
+        # Packing and unpacking 192 pairs (> 128) chunks into <= 128-pair calls
+        # and transfers every block bit-identically.
+        pack_calls.clear()
+        unpack_calls.clear()
+        src_blocks = list(range(10, 202))
+        staging_rows = list(reversed(range(30, 222)))
+        dst_blocks = list(range(50, 242))
+        buf.pack(src_blocks, staging_rows)
+        self.assertEqual(pack_calls, [128, 128])
+
+        other = rs.StagingBuffer(
+            dst,
+            num_blocks=num_blocks,
+            rows=256,
+            device=torch.device("cpu"),
+            programs=tracking_programs,
+        )
+        other.tensor.copy_(buf.tensor)
+        other.unpack(staging_rows, dst_blocks)
+        self.assertEqual(unpack_calls, [128, 128])
+
+        for s, d, b in zip(src, dst, before_dst):
+            for sb, db in zip(src_blocks, dst_blocks):
+                self.assertTrue(
+                    torch.equal(d[db].view(torch.uint8), s[sb].view(torch.uint8))
+                )
+            for blk in set(range(num_blocks)) - set(dst_blocks):
+                self.assertTrue(
+                    torch.equal(d[blk].view(torch.uint8), b[blk].view(torch.uint8))
+                )
+
+    def test_byte_budget_caps_precompile_and_runtime_chunks(self):
+        num_blocks = 24
+        src = self._small_pools(num_blocks, seed=20)
+        dst = self._small_pools(num_blocks, seed=21)
+        calls: list[tuple[str, int]] = []
+
+        def tracking_programs(layout):
+            run_pack, run_unpack = _torch_programs(layout)
+
+            def pack(staging, p, blocks, rows):
+                calls.append(("pack", blocks.numel()))
+                run_pack(staging, p, blocks, rows)
+
+            def unpack(p, staging, rows, blocks):
+                calls.append(("unpack", rows.numel()))
+                run_unpack(p, staging, rows, blocks)
+
+            return pack, unpack
+
+        # Set byte budget so 8 rows fit but 32 rows exceed budget.
+        layout = rs.layout_from_tensors(src, num_blocks, rows=20)
+        budget = layout.row_bytes * 16
+        with patch.object(rs, "STAGING_MAX_INTERMEDIATE_BYTES", budget):
+            buf = rs.StagingBuffer(
+                src,
+                num_blocks=num_blocks,
+                rows=20,
+                device=torch.device("cpu"),
+                programs=tracking_programs,
+            )
+            other = rs.StagingBuffer(
+                dst,
+                num_blocks=num_blocks,
+                rows=20,
+                device=torch.device("cpu"),
+                programs=tracking_programs,
+            )
+        self.assertEqual(buf.max_chunk_pairs, 8)
+        buf.precompile()
+        self.assertEqual(calls, [("pack", 8), ("unpack", 8)])
+
+        calls.clear()
+        src_blocks = list(range(14))
+        staging_rows = list(range(2, 16))
+        dst_blocks = list(range(6, 20))
+        buf.pack(src_blocks, staging_rows)
+        other.tensor.copy_(buf.tensor)
+        other.unpack(staging_rows, dst_blocks)
+        self.assertEqual(
+            calls, [("pack", 8), ("pack", 8), ("unpack", 8), ("unpack", 8)]
+        )
+        for s, d in zip(src, dst):
+            for sb, db in zip(src_blocks, dst_blocks):
+                self.assertTrue(
+                    torch.equal(d[db].view(torch.uint8), s[sb].view(torch.uint8))
+                )
+
+    def test_pack_unpack_validation_and_cross_chunk_duplicates(self):
+        num_blocks = 160
+        pools = self._small_pools(num_blocks, seed=30)
+        invoked = []
+
+        def spy_programs(layout):
+            def pack(*args):
+                invoked.append("pack")
+
+            def unpack(*args):
+                invoked.append("unpack")
+
+            return pack, unpack
+
+        buf = rs.StagingBuffer(
+            pools,
+            num_blocks=num_blocks,
+            rows=160,
+            device=torch.device("cpu"),
+            programs=spy_programs,
+        )
+        with self.assertRaises(ValueError):
+            buf.pack([], [0])
+        with self.assertRaises(ValueError):
+            buf.pack([0, 1], [0])
+        with self.assertRaises(ValueError):
+            buf.unpack([0], [])
+        with self.assertRaises(ValueError):
+            buf.unpack([0, 1], [0])
+        # Duplicate target across chunk boundary (index 0 and index 130).
+        dup_rows = list(range(131))
+        dup_rows[130] = 0
+        with self.assertRaises(ValueError):
+            buf.pack(list(range(131)), dup_rows)
+        dup_blocks = list(range(131))
+        dup_blocks[130] = 0
+        with self.assertRaises(ValueError):
+            buf.unpack(list(range(131)), dup_blocks)
+        for bad in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                buf.precompile(max_pairs=bad)
+        self.assertEqual(invoked, [])
 
 
 # -- scheduler side ------------------------------------------------------------
@@ -1277,3 +1490,109 @@ def test_periodic_stats_log():
         now[0] = 130.0
         _step(staged)
         assert len(log.info.call_args_list) == 1
+
+
+def test_connector_staged_256_init_and_multipart_steps_stay_within_128():
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    from vllm_torchtpu.offload.raiden_connector import (
+        RaidenOffloadingConnectorMetadata,
+        TPURaidenOffloadingConnector,
+    )
+
+    num_blocks = 260
+    specs = dict(_SPECS)
+    pools = [
+        torch.zeros((num_blocks, s.page_size_bytes), dtype=torch.int8)
+        for s in specs.values()
+    ]
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn._staging_blocks = 256
+    group = SimpleNamespace(
+        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs),
+        layer_names=list(specs),
+    )
+    conn.connector_worker = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
+        start_kv_transfers=lambda meta: None,
+    )
+    conn._vllm_config = _offload_config({"staging_blocks": 256})
+    conn._pool_sync_tensors = list(pools)
+    conn._pending_unpacks = []
+    conn._pending_fences = []
+    conn._fenced_jobs = {}
+    conn._unpacked_jobs = {}
+
+    seen_calls: list[tuple[str, int]] = []
+    real_buffer = rs.StagingBuffer
+
+    def tracking_programs(layout):
+        def pack(staging, p, blocks, rows):
+            seen_calls.append(("pack", int(blocks.numel())))
+
+        def unpack(p, staging, rows, blocks):
+            seen_calls.append(("unpack", int(rows.numel())))
+
+        return pack, unpack
+
+    def cpu_buffer(*args, **kwargs):
+        return real_buffer(*args, programs=tracking_programs, **kwargs)
+
+    def record_fence():
+        seen_calls.append(("fence", 0))
+        return object()
+
+    with (
+        patch("vllm_torchtpu.offload.raiden_connector.StagingBuffer", cpu_buffer),
+        patch("vllm_torchtpu.utils.synchronize_tensors"),
+        patch("vllm_torchtpu.offload.raiden_connector._enqueue_pool_writes"),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector._record_fence_event",
+            side_effect=record_fence,
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector._event_is_retired",
+            return_value=True,
+        ),
+    ):
+        conn._init_staging(pools, num_blocks)
+        assert [n for op, n in seen_calls if op == "pack"] == [8, 32, 128]
+        assert [n for op, n in seen_calls if op == "unpack"] == [8, 32, 128]
+
+        # Multi-part step landing 192 rows (> 128) across unpack, urgent pack,
+        # and regular pack must chunk within bucket 128 (never reach 512), with
+        # each fence recorded only after every chunk completes.
+        seen_calls.clear()
+        meta = RaidenOffloadingConnectorMetadata(
+            load_jobs={},
+            store_jobs={},
+            staging_urgent_packs={
+                1: (list(range(0, 128)), list(range(0, 128))),
+                2: (list(range(128, 192)), list(range(128, 192))),
+            },
+            staging_unpacks={
+                3: (list(range(0, 128)), list(range(0, 128))),
+                4: (list(range(128, 192)), list(range(128, 192))),
+            },
+            staging_packs={
+                5: (list(range(0, 128)), list(range(0, 128))),
+                6: (list(range(128, 192)), list(range(128, 192))),
+            },
+            fence_job_ids={1, 2, 5, 6},
+        )
+        conn._connector_metadata = meta
+        conn.start_load_kv(forward_context=None)
+        conn.get_transfer_results(set())
+
+    assert seen_calls == [
+        ("pack", 128),
+        ("pack", 128),
+        ("unpack", 128),
+        ("unpack", 128),
+        ("fence", 0),
+        ("pack", 128),
+        ("pack", 128),
+        ("fence", 0),
+    ]
+    assert conn._fenced_jobs == {1: 1, 2: 1, 5: 1, 6: 1}
+    assert conn._unpacked_jobs == {3: 1, 4: 1}
