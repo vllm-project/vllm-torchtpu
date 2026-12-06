@@ -132,6 +132,8 @@ _COLLECTIVE_ID = 0
 # while a step has at most three padding tiles (96-row steps serve 9-12
 # requests); one more padding tile only leaves that tile's copy exposed.
 _LATE_TILES = 4
+# Candidates `_merge_parts` compares per loop step (code size vs loop overhead).
+_MERGE_UNROLL = 8
 _TABLE_ROW = msa_attention_lse._TABLE_ROW
 # The longest table rows the per-call page lookup copies (VMEM: a row per
 # tile; code: a lane gather per 128 entries): 1M tokens at DCP 2.
@@ -227,6 +229,39 @@ def _wait(ref, sem):
     pltpu.make_async_copy(ref, ref, sem).wait()
 
 
+def _merge_parts(c_ref, topk, merge_ref):
+    """`msa_dcp.merge_packed_candidates` of the packed lists ``c_ref [parts,
+    T, 2 * topk]`` in VMEM: lists on sublanes, tokens on lanes, every place
+    ranked at once (`msa_dcp._merge_kernel_rank_t`), the candidates read back
+    a row at a time from `merge_ref` ``[2, parts * topk, >= T]``. The same
+    packed ``[T, 2 * topk]`` (a real candidate's place is the number of real
+    ones ahead of it: a higher score, or the same score and a lower block)."""
+    lists = [c_ref[p].T for p in range(c_ref.shape[0])]  # [2 * topk, T] each
+    s = jnp.concatenate([c[:topk] for c in lists], axis=0)
+    b = jnp.concatenate([c[topk:] for c in lists], axis=0)
+    num_tokens = s.shape[1]
+    merge_ref[0, :, :num_tokens] = s
+    merge_ref[1, :, :num_tokens] = b
+    real = s > msa_dcp._NEG_INF
+
+    def count(j, place):
+        s_j = merge_ref[0, pl.ds(j, 1), :num_tokens]
+        b_j = merge_ref[1, pl.ds(j, 1), :num_tokens]
+        ahead = (s_j > msa_dcp._NEG_INF) & ((s_j > s) | ((s_j == s) & (b_j < b)))
+        return place + ahead.astype(jnp.int32)
+
+    place = jax.lax.fori_loop(
+        0, s.shape[0], count, jnp.zeros(s.shape, jnp.int32), unroll=_MERGE_UNROLL
+    )
+    place = jnp.where(real, place, topk)
+    picks = [
+        jnp.max(jnp.where(place == k, x, empty), axis=0, keepdims=True)
+        for x, empty in ((s, msa_dcp._NEG_INF), (b, -1.0))
+        for k in range(topk)
+    ]
+    return jnp.concatenate(picks, axis=0).T
+
+
 def _device(axis, device, interpret):
     # The CPU interpreter's discharge of a remote DMA takes a bare index on a
     # 1-D mesh (its dict form gathers a tuple); TPU takes the named axis.
@@ -243,6 +278,8 @@ def _kernel(
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
     are the table-row ring (rows, semaphores, windows)."""
     given = selection == "given"
+    if kwargs.pop("parts_build", False):  # the last scratch: `_merge_parts`'
+        kwargs["merge_ref"], refs = refs[-1], refs[:-1]
     if kwargs.get("ids_build"):  # the last scratch: table windows, tile keys
         kwargs["windows_ref"], kwargs["tile_base_refs"] = refs[-3], refs[-2:]
         refs = refs[:-3]
@@ -287,7 +324,8 @@ def _body(
     scale_row_ref,  # [1] 4-bit: this layer's first K/V scale row (`SharedScales`)
     # in
     q_ref,  # [Hl, T, D] this rank's query heads (rotated for a 4-bit cache)
-    cand_ref,  # [T, 2 * topk] f32 this rank's packed candidates
+    cand_ref,  # [T, 2 * topk] f32 this rank's packed candidates, or [parts, T,
+    # 2 * topk] packed lists over disjoint blocks (`msa_dcp.split_merge`'s)
     local_page_ref,  # [T, 1] page key of each token's own block on this rank, -1 none
     local_limit_ref,  # [T, 1] visible slots of that page
     base_ref,  # [T, 1] seq_id * pages_per_seq, -1 for padding tokens
@@ -332,6 +370,7 @@ def _body(
     ids_layout=None,  # (ids_at, ok_at): the work list's page ids (`table_rows`)
     windows_ref=None,  # [tiles_p, pages_per_seq] i32 each tile's table row
     tile_base_refs=None,  # VMEM, SMEM [1, 128] i32 each tile's first row's base
+    merge_ref=None,  # VMEM [2, parts * topk, >= T] f32 (`_merge_parts`)
     pair: bool = False,
     merge_t: bool = False,
     levers: frozenset = frozenset(),
@@ -465,6 +504,12 @@ def _body(
             first_copies="" if pair else first_copies,
         )
 
+    # This rank's packed candidates, merged here from its parts' lists.
+    cand_own = cand_ref
+    if not given and len(cand_ref.shape) == 3:
+        cand_all[me] = _merge_parts(cand_ref, topk, merge_ref)
+        cand_own = cand_all.at[me]
+
     # Given: the "return" call's work list (HBM) to SMEM, under the barrier.
     to_smem = pltpu.make_async_copy(
         work_in_ref if given else work_v, work_s, local_sem.at[0]
@@ -487,7 +532,7 @@ def _body(
     theirs = pl.ds(pl.multiple_of(other * num_heads, num_heads), num_heads)
     if not given:  # first: the merge waits for them, the attention for the queries
         _remote(
-            cand_ref,
+            cand_own,
             cand_all.at[me],
             send_sem.at[1],
             recv_sem.at[1],
@@ -508,7 +553,7 @@ def _body(
     if given:  # the first groups' pages copy under the query exchange
         to_smem.wait()
         attend("start")
-    if not given:
+    if not given and cand_own is cand_ref:
         cand_all[me] = cand_ref[...]
     if ids_build:
         # Each tile's row of the page table (its first row's request), for
@@ -662,7 +707,7 @@ def _body(
         work_out.wait()
     _wait(q_ref, send_sem.at[0])
     if not given:
-        _wait(cand_ref, send_sem.at[1])
+        _wait(cand_own, send_sem.at[1])
     if pair:
         _wait(recv_o, send_sem.at[2])
         _wait(part_lse, send_sem.at[3])
@@ -700,7 +745,9 @@ def fused_attend_and_merge(
     and `work`) in one Pallas call: the same arguments inside a ``shard_map`` over
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
-    [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
+    [T, 2 * topk]`` (or ``[parts, T, 2 * topk]``: packed lists over disjoint
+    blocks, merged in the call as `msa_dcp.split_merge` merges them) -> its
+    heads' merged (unrotated) output ``[T, Hl * D]``,
     bitwise equal to the unfused program's (`fused_opt` "pv1" / "g32": f32
     rounding apart)."""
     if dcp != 2:
@@ -782,6 +829,21 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
+    parts_build = candidates.ndim == 3 and not given
+    parts_scratch = (
+        [
+            pltpu.VMEM(
+                (
+                    2,
+                    candidates.shape[0] * topk,
+                    msa_attention_lse._round_up(num_tokens, 128),
+                ),
+                jnp.float32,
+            )
+        ]
+        if parts_build
+        else []
+    )
     windows_scratch = (
         [
             pltpu.VMEM((-(-tiles // 8) * 8, pages_per_seq), jnp.int32),
@@ -830,6 +892,7 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((3,)),
             *rows_scratch,
             *windows_scratch,
+            *parts_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -855,6 +918,7 @@ def fused_attend_and_merge(
             pages_per_step=pages_per_step,
             step_widths=step_widths,
             ids_build=ids_build,
+            parts_build=parts_build,
             ids_layout=(
                 _ids_layout(num_tokens, topk, pages_per_step)[:2] if ids_on else None
             ),

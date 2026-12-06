@@ -112,6 +112,15 @@ def test_fused_matches_unfused_bitwise_index_reuse(kind, ctx):
     _run(kind, ctx, "8", "0", "reuse,maxfree")
 
 
+def test_fused_takes_index_split_parts():
+    """The index-split path's per-lane candidate lists (`msa_dcp.split_merge`'s
+    parts) merged in the fused "return" call: the same output, selection and
+    work list as the call over the merged candidates, bit for bit (11
+    requests and a padding tile: the 96-row step the split serves)."""
+    ctx = ",".join(str(1500 + 300 * i) for i in range(11))
+    _run("fp4", ctx, "8", "0", "reuse,maxfree,pps128,opt=rows+mt+rls+one,parts")
+
+
 def test_eligible():
     e = msa_dcp_fused.eligible
     assert e(8, 32, dcp=2, kv_heads=1)

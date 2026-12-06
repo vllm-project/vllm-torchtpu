@@ -187,6 +187,24 @@ def main():
         )
         assert np.array_equal(want_sel, got_sel), "selection differs"
         assert int((want != got).sum()) == 0, "return: output differs"
+        if "parts" in modes:
+            # Each rank's candidates as 4 packed lists over disjoint blocks
+            # (`msa_dcp.split_merge`'s parts): merged in the fused call.
+            c = np.asarray(cand).reshape(DCP, num_tokens, 2 * TOPK)
+            parts = np.empty((DCP, 4, num_tokens, 2 * TOPK), np.float32)
+            parts[..., :TOPK], parts[..., TOPK:] = -np.inf, -1
+            for p in range(4):
+                n = len(range(p, TOPK, 4))
+                parts[:, p, :, :n] = c[:, :, p:TOPK:4]
+                parts[:, p, :, TOPK : TOPK + n] = c[:, :, TOPK + p :: 4]
+            got_p, sel_p, work_p = run(
+                msa_dcp_fused.fused_attend_and_merge,
+                jnp.asarray(parts.reshape(DCP * 4, num_tokens, 2 * TOPK)),
+                selection="return",
+            )
+            assert np.array_equal(sel_p, got_sel), "parts: selection differs"
+            assert np.array_equal(np.asarray(work_p), np.asarray(work)), "parts: work"
+            assert int((got_p != got).sum()) == 0, "parts: output differs"
         assert np.isfinite(want).all() and np.abs(want).max() > 0
         sel = jnp.asarray(want_sel)
         # A Shared layer of the next step: other queries over the same selection.
