@@ -172,6 +172,7 @@ def _w0(f: Fixture, schedule):
     w.host_pack = None
     w.kv = None
     w.watch = w0_step.w0_check.StepWatch()
+    w.times = w0_step.w0_check.ProgramTimes()
     w.other_roles = ["word"]
     w.program_steps = 0
     w._runner = SimpleNamespace(device=torch.device("cpu"))
@@ -461,3 +462,23 @@ def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
     }
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
+
+
+def test_shadow_step_times_both_programs_each_step(monkeypatch, cpu):
+    """One timing line a shadow step (Ruling 132 L620): the dry run and the
+    stock program, each from enqueue to outputs ready, the running medians
+    past the first calls."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    seen = []
+    log_times = w._log_times
+    w._log_times = lambda d, dry, stock: seen.append((dry, stock)) or log_times(
+        d, dry, stock
+    )
+    for _ in range(5):
+        f.pool.copy_(f.pool0)
+        _run(f, w, monkeypatch, cpu)
+    assert len(seen) == 5
+    assert all(a[0] <= a[1] <= b[0] <= b[1] for a, b in seen)
+    med, n = w.times.median("dry")
+    assert n == 5 - w0_step.w0_check.TIMES_SKIP and med is not None

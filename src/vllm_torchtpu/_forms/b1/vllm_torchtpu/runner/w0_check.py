@@ -370,6 +370,32 @@ class StepWatch:
         return lines
 
 
+# Shadow-step program times (Ruling 132 L620) -----------------------------------------
+
+# Calls of each program left out of the running median (compile and first-touch).
+TIMES_SKIP = 3
+
+
+@dataclasses.dataclass
+class ProgramTimes:
+    """Each program's time from enqueue to outputs ready on this rank, per
+    shadow step in serving: a running median over every call after the first
+    ``TIMES_SKIP``."""
+
+    samples: dict[str, list[float]] = dataclasses.field(default_factory=dict)
+    seen: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def add(self, name: str, ms: float) -> None:
+        n = self.seen.get(name, 0) + 1
+        self.seen[name] = n
+        if n > TIMES_SKIP:
+            self.samples.setdefault(name, []).append(ms)
+
+    def median(self, name: str) -> tuple[float | None, int]:
+        v = self.samples.get(name, [])
+        return (float(np.median(v)) if v else None), len(v)
+
+
 # Gate 4 -------------------------------------------------------------------------------
 
 

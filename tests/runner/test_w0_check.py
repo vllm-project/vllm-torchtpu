@@ -266,3 +266,11 @@ def test_one_executable_holds_the_program(tmp_path):
         ["q38_w0_double_rows", "cmp_decode_step_p0"],
     )
     assert not ok and len(hits) == 2
+
+
+def test_program_times_skip_the_first_calls():
+    t = wc.ProgramTimes()
+    for ms in (90.0, 50.0, 40.0, 10.0, 12.0, 11.0):
+        t.add("dry", ms)
+    assert t.median("dry") == (11.0, 3)
+    assert t.median("stock") == (None, 0)

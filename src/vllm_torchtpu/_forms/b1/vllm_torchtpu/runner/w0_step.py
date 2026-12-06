@@ -69,6 +69,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import time
 from typing import Any
 
 import numpy as np
@@ -838,6 +839,7 @@ class W0:
         self.kv: KvSave | None = None
         self.mesh_order: tuple[int, ...] = ()
         self.watch = w0_check.StepWatch()
+        self.times = w0_check.ProgramTimes()
         # Roles of the step model's outputs past the rows and the sink.
         self.other_roles: list[str] = []
         self.program_steps = 0
@@ -1535,19 +1537,28 @@ class W0:
             kv.save(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         if planted == "stale":
             self.stale_program(self.pool, pages)
+        host_pack = self._upload(arrays)
+        # Each program timed from its enqueue to its outputs ready (Ruling 132
+        # L620), with the device queue drained before each.
+        synchronize_tensors([self.save_buf, self.pool, *([kv.buf] if kv else [])])
+        t0 = time.perf_counter_ns()
         outs = self._step(
             input_ids,
             positions,
             kw,
             self.plants[planted],
             self.shadow_sink,
-            self._upload(arrays),
+            host_pack,
         )
         mixed_w, streams_w, x, sink_w = outs[:4]
+        synchronize_tensors([mixed_w, streams_w, sink_w, x])
+        t1 = time.perf_counter_ns()
         self._watch_push(d, outs)
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
+        synchronize_tensors([self.save_buf, self.pool])
+        t2 = time.perf_counter_ns()
         with (
             self._contexts(runner, STOCK_TAG),
             _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
@@ -1555,6 +1566,9 @@ class W0:
             mixed_s, streams_s = self.stock_model(
                 x=x, input_ids=input_ids, positions=positions, **kw
             )
+        synchronize_tensors([mixed_s, streams_s])
+        t3 = time.perf_counter_ns()
+        self._log_times(d, (t0, t1), (t2, t3))
         stats = self.compare_program(self.pool, self.save_buf, pages)
         planes = []
         if kv is not None:
@@ -1595,6 +1609,44 @@ class W0:
         )
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
+
+    def _log_times(self, d: Pending, dry, stock) -> None:
+        """One line a shadow step on every rank: the W0 step model's dry run
+        (stock front, table fill and the program, its pool writes restored
+        after; not a serving step's time) and the stock program of layers
+        1-47 and the mixer on the same streams, each from enqueue to outputs
+        ready, with the step's live count and mean context; running medians
+        of the serving shadow steps past the first ``TIMES_SKIP`` calls."""
+        from vllm_torchtpu.runner import host_phases
+
+        host_phases.span("w0_dry_run", *dry)
+        host_phases.span("w0_stock_1_47", *stock)
+        dry_ms = (dry[1] - dry[0]) / 1e6
+        stock_ms = (stock[1] - stock[0]) / 1e6
+        if d.phase == "serving":
+            self.times.add("dry", dry_ms)
+            self.times.add("stock", stock_ms)
+        med_d, n_d = self.times.median("dry")
+        med_s, n_s = self.times.median("stock")
+        ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        logger.info(
+            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f; "
+            "W0 dry run (stock front + fill + program, writes restored) %.3f ms "
+            "(median %s over %d); stock layers 1-47 + mixer %.3f ms (median %s "
+            "over %d)",
+            d.phase,
+            self.shadows,
+            rank,
+            d.num_reqs,
+            ctx,
+            dry_ms,
+            "-" if med_d is None else f"{med_d:.3f}",
+            n_d,
+            stock_ms,
+            "-" if med_s is None else f"{med_s:.3f}",
+            n_s,
+        )
 
     def _log_shadow(self, d: Pending, verdict, planted: str | None) -> None:
         if d.phase == "serving":
