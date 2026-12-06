@@ -30,6 +30,7 @@ import collections
 import functools
 from typing import Any
 
+import jax
 import torch
 from torch_tpu._internal import pallas
 
@@ -110,18 +111,20 @@ def _note_trace(tokens: int, gate_edge: int) -> None:
 
 
 def _op_body(
-    x,
-    w1,
-    w2,
-    w1_scale,
-    w2_scale,
-    topk_weights,
-    topk_ids,
-    experts_start,
+    x: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
     *,
     gate_edge: int,
     gmm_statics: dict[str, Any],
-):
+) -> jax.Array:
+    # pallas.jax_op builds a torch custom op from this signature, and refuses
+    # an operand without a type annotation.
     tokens = x.shape[0]
     _note_trace(tokens, gate_edge)
     if tokens > gate_edge:
@@ -204,7 +207,6 @@ def admission_refusal(quant_method: Any, layer: Any, *, activation: str) -> str 
     if s13.dim() != 4 or s2.dim() != 4:
         return f"block scales are {s13.dim()}D / {s2.dim()}D, not 4D"
 
-    import jax
     import jax.numpy as jnp
 
     topk = layer.moe_config.experts_per_token
