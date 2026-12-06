@@ -65,6 +65,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm_torchtpu import (  # experimental-env-read: shared runner flags
     envs as shared_envs,
 )
+from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
@@ -141,7 +142,9 @@ from vllm_torchtpu.runner import (
     step_buckets,
 )
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+from vllm_torchtpu.runner import l6_prep_short as _l6_pshort
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import seedfix as _seedfix
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
@@ -165,10 +168,12 @@ from vllm_torchtpu.runner.tpu_runner import (
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
+    AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
+    l6_main_rows,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -2618,6 +2623,24 @@ class Qwen38Runner(TPUModelRunner):
         assert num_reqs > 0
         assert start_index < num_reqs
         self._wait_input_staging_fence()
+        # q38 L6 lever pshort (runner/l6_prep_short.py): a carried steady step's
+        # short path returns here; None runs the full path below.
+        if (
+            _l6_ab.ACTIVE
+            and (
+                short := _l6_pshort.run(
+                    self,
+                    scheduler_output,
+                    start_index,
+                    num_decode_reqs,
+                    num_windowed_reqs,
+                    rpa_num_decode_reqs,
+                    collect_seed_copies=not envs.VLLM_TPU_SEED_COPIES_LATE,
+                )
+            )
+            is not None
+        ):
+            return short
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -3179,11 +3202,20 @@ class Qwen38Runner(TPUModelRunner):
         # built for hybrid models (slot pool initialized in
         # initialize_kv_cache); None otherwise so non-mamba models are
         # unaffected.
-        mamba_state_indices = (
-            self._build_mamba_state_indices(start_index, num_reqs, target_num_reqs)
-            if self._has_mamba_state
-            else None
-        )
+        if not self._has_mamba_state:
+            mamba_state_indices = None
+        elif l6 is None:
+            mamba_state_indices = self._build_mamba_state_indices(
+                start_index, num_reqs, target_num_reqs
+            )
+        else:
+            # q38 L6 lever carry: reuse the previous upload while unchanged.
+            mamba_state_indices = self._build_mamba_state_indices(
+                start_index,
+                num_reqs,
+                target_num_reqs,
+                reuse_slot="l6_mamba_state_indices",
+            )
 
         # Spec decode with mamba layers: the GDN kernel's windowed segment
         # covers 1-token decodes AND speculative verify windows (the batch is
@@ -3222,6 +3254,13 @@ class Qwen38Runner(TPUModelRunner):
                 request_distribution, mamba_request_distribution = (
                     self._cached_comb_views
                 )
+            elif l6 is not None:
+                # q38 L6 lever carry: reuse the previous upload while unchanged.
+                combined_device = _decode_carry.reuse_upload(
+                    self, "l6_comb_request_distribution", combined, "comb"
+                )
+                request_distribution = combined_device[0:3]
+                mamba_request_distribution = combined_device[3:6]
             else:
                 _l6_fskip.S.n += 1
                 combined_device = combined.to(self.device, non_blocking=True)
@@ -3264,6 +3303,17 @@ class Qwen38Runner(TPUModelRunner):
                 self._prefill_ckpt_offsets_cpu[:target_num_reqs],
             )
 
+        steady_hi, steady_k = None, 0
+        if (
+            _l6_ab.ACTIVE
+            and start_index == 0
+            and num_reqs == self.input_batch.num_reqs
+            and _l6_steady.on(self)
+        ):
+            # q38 L6-STEADY: a single-chunk step may reuse the last full walk.
+            steady_hi, steady_k = _l6_steady.seq_lens_bound(
+                self, start_index, num_reqs, num_scheduled_tokens_per_req
+            )
         self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=meta_num_reqs,
             start_index=start_index,
@@ -3285,6 +3335,8 @@ class Qwen38Runner(TPUModelRunner):
                 else None
             ),
             sequence_layout_descriptor=layout_descriptor,
+            steady_seq_lens_hi=steady_hi,
+            steady_max_rejected=steady_k,
         )
         # VLLM_TPU_STEADY_DECODE_METADATA (runner/metadata.py reads these).
         ctx = self._attn_metadata_builder_ctx
@@ -3373,6 +3425,10 @@ class Qwen38Runner(TPUModelRunner):
             )
         if _l6_ab.ACTIVE:
             self._l6_begin_step(scheduler_output)
+            if not _l6_steady.on(self):
+                _l6_steady.drop(self)
+            if _l6_aot._handles:
+                _l6_aot.on_step()
         _vfy = self.__dict__.get("_vfy")
         if _vfy is not None:
             _vfy.begin_step(self)
@@ -3441,12 +3497,21 @@ class Qwen38Runner(TPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
-        num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
-            scheduler_output
-        )
-        local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
-            scheduler_output
-        )
+        if _l6_ab.ACTIVE and _l6_steady.on(self):
+            # q38 L6-STEADY: the last full step's results on an unchanged batch.
+            (
+                num_decode_reqs,
+                num_windowed_reqs,
+                local_num_chunks,
+                local_max_chunk_reqs,
+            ) = _l6_steady.reorder_and_count(self, scheduler_output)
+        else:
+            num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
+                scheduler_output
+            )
+            local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
+                scheduler_output
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
             local_num_chunks,
@@ -4269,7 +4334,18 @@ class Qwen38Runner(TPUModelRunner):
         hd_rows: list[int] = []
         hd_cols: list[int] = []
         hd_vals: list[int] = []
-        if hd_commit:
+        pre_copy_state = getattr(self._pre_async_results, "copy_state", None)
+        if (
+            isinstance(pre_copy_state, AsyncTPUCopyState)
+            and pre_copy_state.l6_lists
+            and pre_next_tokens_cpu.dim() == 2
+        ):
+            # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the copy's Python
+            # rows, converted once and shared with get_output on the output thread.
+            valid_sampled_token_ids = l6_main_rows(
+                pre_copy_state, len(pre_req_ids), max_gen_len, pre_next_tokens_cpu
+            )
+        elif hd_commit:
             hostdiet.count("reqvec_commit")
             arr = pre_next_tokens_cpu.numpy()
             valid_np = arr != INVALID_TOKEN_ID

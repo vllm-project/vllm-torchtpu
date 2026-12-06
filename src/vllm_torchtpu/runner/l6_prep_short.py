@@ -462,6 +462,8 @@ def run(
     num_decode_reqs: int,
     num_windowed_reqs: int,
     rpa_num_decode_reqs: int,
+    *,
+    collect_seed_copies: bool = True,
 ):
     """``_prepare_inputs``'s return tuple from the short path, or None (the full
     path runs)."""
@@ -482,10 +484,17 @@ def run(
     st = _carry_check(runner, p)
     if st is None:
         return _no("carry")
-    return _short(runner, so, p, st)
+    return _short(runner, so, p, st, collect_seed_copies=collect_seed_copies)
 
 
-def _short(runner: Any, so: Any, p: _Plan, st: Any):
+def _short(
+    runner: Any,
+    so: Any,
+    p: _Plan,
+    st: Any,
+    *,
+    collect_seed_copies: bool = True,
+):
     tr = _tr()
     n, target, layout_plan = p.n, p.target, p.layout_plan
     ctx = _dc.StepCtx(st, layout_plan.token_slice, target, p.nsched)
@@ -584,7 +593,8 @@ def _short(runner: Any, so: Any, p: _Plan, st: Any):
         cur_input_indices, pre_next_tokens_indices = (
             runner._prepare_async_token_substitution_indices(0, n, p.nsched)
         )
-    runner._collect_mamba_state_seed_copies(so, 0, n)
+    if collect_seed_copies:
+        runner._collect_mamba_state_seed_copies(so, 0, n)
     _dc.end(runner, ctx)
     _l6_ab.note(LEVER, "short")
     return (
