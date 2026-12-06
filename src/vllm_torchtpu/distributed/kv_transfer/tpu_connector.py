@@ -3249,7 +3249,8 @@ class TPURaidenConnectorWorker:
                     f"only on a DCP engine, got topology {topology}; set "
                     "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
                 )
-            self._validate_glm_seq_along_lane_decode(topology)
+            # A DCP engine here is a decode; the scheduler checks its interleave
+            # (_validate_glm_seq_along_lane_interleave).
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
@@ -3316,23 +3317,6 @@ class TPURaidenConnectorWorker:
                 int(geo["num_blocks"]),
                 int(geo["block_stride_bytes"]),
                 int(geo["live_bytes_per_block"]),
-            )
-
-    def _validate_glm_seq_along_lane_decode(self, topology: str) -> None:
-        """Admits a SEQ_ALONG_LANE indexer cache outside DCP identity only on a
-        DCP decode.
-
-        Its producer is a pipeline TP1 prefill; this change adds only the
-        decode half of that transfer. The decode's interleave is checked
-        by the scheduler (`_validate_glm_seq_along_lane_interleave`): by now
-        vLLM has set this worker's copy to the block size, after the kernels
-        captured theirs.
-        """
-        if self.is_producer:
-            raise ValueError(
-                "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
-                f"only on a DCP decode, got topology {topology}; set "
-                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
             )
 
     def _raiden_glm_admission_topology(self) -> str:

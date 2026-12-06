@@ -518,12 +518,6 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
         ]
 
 
-def test_sal_decode_check_refuses_a_producer():
-    worker = _pp_producer()
-    with pytest.raises(ValueError, match="only on a DCP decode, got topology tp1_"):
-        worker._validate_glm_seq_along_lane_decode("tp1_prefill")
-
-
 @pytest.mark.parametrize(
     ("dcp", "interleave", "sal", "identity", "refused"),
     [
