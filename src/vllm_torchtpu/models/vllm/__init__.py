@@ -76,7 +76,11 @@ def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
+    from vllm_torchtpu.models.qwen4_exp.config import (
+        QWEN4_MOE_ARCHITECTURES,
+        TPUQwen4ExpConfig,
+        register_qwen4_moe_hf_config,
+    )
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -93,13 +97,19 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["KimiK3ForConditionalGeneration"] = _TPUKimiK3Config
     MODELS_CONFIG_MAP["Qwen4ExpForCausalLM"] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen4ExpForConditionalGeneration"] = TPUQwen4ExpConfig
+    # Qwen4-MoE checkpoints have the Qwen4Exp architecture under new names.
+    register_qwen4_moe_hf_config()
+    for architecture in QWEN4_MOE_ARCHITECTURES:
+        ModelRegistry.register_model(architecture, _QWEN4_EXP_MODEL)
+        MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
 
-    # The released checkpoints declare MuseSparkForConditionalGeneration; TPU
-    # serves their text model.
-    for architecture in ("MuseSparkForCausalLM", "MuseSparkForConditionalGeneration"):
+    for architecture, module in (
+        ("MuseSparkForCausalLM", "model"),
+        ("MuseSparkForConditionalGeneration", "multimodal"),
+    ):
         ModelRegistry.register_model(
             architecture,
-            "vllm_torchtpu.models.vllm.muse_spark.model:MuseSparkForCausalLM",
+            f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
         )
