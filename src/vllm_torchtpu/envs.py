@@ -389,6 +389,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
     VLLM_TPU_L6_CARRY_LEAN: str = ""
     VLLM_TPU_L6_CARRY_LEAN_CHECK: int = 0
+    VLLM_TPU_L6_PREP_SHORT: str = ""
+    VLLM_TPU_L6_PREP_SHORT_CHECK: int = 0
     VLLM_TPU_L6_ADAPT_CARRY: str = ""
     VLLM_TPU_L6_ADAPT_CARRY_CHECK: int = 0
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
@@ -2381,6 +2383,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_CARRY_LEAN": env_str("VLLM_TPU_L6_CARRY_LEAN", ""),
     "VLLM_TPU_L6_CARRY_LEAN_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_CARRY_LEAN_CHECK", 0
+    ),
+    # Short _prepare_inputs path for carried steady steps (runner/l6_prep_short.py).
+    # An L6 lever: 0 / 1 / ab:<classes> (core/l6_ab.py).
+    "VLLM_TPU_L6_PREP_SHORT": env_str("VLLM_TPU_L6_PREP_SHORT", ""),
+    "VLLM_TPU_L6_PREP_SHORT_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_PREP_SHORT_CHECK", 0
     ),
     # Merged post-forward/carry + Qwen4 adapter step-inputs program
     # (runner/adapt_carry.py): runs subtract/substitute/extract and
