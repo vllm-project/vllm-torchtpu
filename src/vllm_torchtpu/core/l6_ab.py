@@ -84,6 +84,8 @@ LEVERS: dict[str, str] = {
     "toklists": "VLLM_TPU_L6_TOKEN_LISTS",
     # runner/adapt_carry.py: merged post-forward/carry + adapter step inputs.
     "adcarry": "VLLM_TPU_L6_ADAPT_CARRY",
+    # core/l6_engine_alloc.py: quiet decode calls skip the engine core's KV walk.
+    "engalloc": "VLLM_TPU_L6_ENGINE_ALLOC_FAST",
 }
 
 _UNIFORM_LOG_MS = 20000
