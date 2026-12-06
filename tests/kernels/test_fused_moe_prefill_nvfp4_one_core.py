@@ -25,6 +25,8 @@ What it covers (logic, on the same quantization):
   - padded / zero-weight / NaN-poisoned rows come out exactly 0 and finite;
   - uniform, hot-expert (multi-tile visits re-stream their chunks) and Zipf routings
     at T in {128, 512, 1000, 1024}, 128- and 256-row tiles;
+  - the served buckets, and the warm-up's routing (every token on the same top-k
+    experts) at T 2048 / 4096 through the served op body;
   - error against float64 truth next to the shipped W4A8 (TP-slice) kernel's and the
     GMM W4A16 path's (report lines ``ONECORE_NUMERICS``).
 Plus admission / validation, and TPU Mosaic lowering at abstract GLM-5.2 TP1 shapes
@@ -482,6 +484,11 @@ def _routing(tokens: int, cfg: dict[str, int], mode: str, seed: int = 1):
             for _ in range(tokens)
         ]
         ids = np.concatenate([np.full((tokens, 1), 3), np.stack(rest)], axis=1)
+    elif mode == "same":
+        # Every token routes to the same k experts, as on vLLM's warm-up dummy
+        # runs (zero hidden states give every token the same router scores): k
+        # visits of T rows each, every other expert empty.
+        ids = np.tile(rng.choice(e, k, replace=False), (tokens, 1))
     elif mode == "zipf":
         p = 1.0 / np.arange(1, e + 1) ** 1.0
         p = p[rng.permutation(e)]
@@ -491,6 +498,8 @@ def _routing(tokens: int, cfg: dict[str, int], mode: str, seed: int = 1):
         raise ValueError(mode)
     tw = rng.uniform(0.1, 1.0, (tokens, k)).astype(np.float32)
     tw /= tw.sum(axis=1, keepdims=True)
+    if mode == "same":
+        tw[:] = 1.0 / k  # equal scores, renormalized
     if mode == "zero_weights":
         tw[:] = 0.0
     if mode == "nan_padding":
@@ -1245,6 +1254,52 @@ def test_served_bucket_cases(replay: _Replay, case):
         nc=mod.ONE_CORE_NVFP4["w2_n_chunk"],
         routed_scale=1.0,
         n_pad=n_pad,
+    )
+
+
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_served_warmup_routing_at_the_one_core_buckets(replay: _Replay, tokens: int):
+    """vLLM's warm-up runs each bucket on zero hidden states, so every token gets
+    the same router scores and the same top-k experts. The one-core buckets on
+    that routing, through the op's body as served, against the same references
+    and bars as test_served_bucket_cases. x is random here, so the numbers are
+    checked too; no padding rows, as on the dummy run."""
+    cfg = SHAPE_B8
+    w1, w2, s1, s2 = _weights(cfg, seed=11)
+    x, tw, ids = _routing(tokens, cfg, "same", seed=tokens + 1)
+    assert (ids == ids[0]).all() and len(set(ids[0].tolist())) == cfg["topk"]
+    tw = np.array(jnp.asarray(tw, BF16).astype(F32))  # 1/8 is exact in BF16
+    edge, body = _served_op_body()
+    assert tokens > edge
+
+    def run(x_in):
+        ops = (
+            jnp.asarray(x_in, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, BF16),
+            jnp.asarray(ids, jnp.int32),
+        )
+        return np.asarray(body(*ops, jnp.zeros((), jnp.int32)).astype(F32))
+
+    _check_against_references(
+        replay,
+        f"B8-w4a8-{tokens}-same-x1.0",
+        cfg,
+        "w4a8",
+        (w1, w2, s1, s2),
+        x,
+        x,
+        tw,
+        ids,
+        run=run,
+        ic=mod.ONE_CORE_NVFP4["i_chunk"],
+        tile_min=mod.ONE_CORE_NVFP4["tile_min"],
+        nc=mod.ONE_CORE_NVFP4["w2_n_chunk"],
+        routed_scale=1.0,
+        n_pad=0,
     )
 
 
