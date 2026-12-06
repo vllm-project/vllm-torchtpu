@@ -902,9 +902,10 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
 
 DERIVED_WRITE_SET = "derived_write_set"
 # The sidecar's statement of how ex.meta shows rows dropped at a cap (Flash
-# Ruling 147 L702): {"form": "pre_clamp"} (lanes 0 and 1 are counts before
-# the clamp over every experts item, against "slots_cap" and "sorted_cap"),
-# or {"form": "dropped_lane", "lane": n}.
+# Ruling 147 L702): {"form": "dropped_lane"[, "lane": n]} (a lane holding
+# the rows dropped, w0_check.META_DROPPED by default: Compare's form from the
+# cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
+# before the clamp, against "slots_cap" and "sorted_cap").
 META_CAPS_KEY = "meta_caps"
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
@@ -914,7 +915,12 @@ LAYOUT_KEY = "layout"
 def cap_refusal_of(spec: dict | None):
     """The engine's cap test from the sidecar's ``META_CAPS_KEY``, None
     without one (the lanes are then logged only); another form refuses."""
-    from vllm_torchtpu.runner.w0_check import SLOTS_CAP, SORTED_CAP, CapRefusal
+    from vllm_torchtpu.runner.w0_check import (
+        META_DROPPED,
+        SLOTS_CAP,
+        SORTED_CAP,
+        CapRefusal,
+    )
 
     if not spec:
         return None
@@ -925,7 +931,7 @@ def cap_refusal_of(spec: dict | None):
             int(spec.get("sorted_cap", SORTED_CAP)),
         )
     if form == "dropped_lane":
-        return CapRefusal(dropped_lane=int(spec["lane"]))
+        return CapRefusal(dropped_lane=int(spec.get("lane", META_DROPPED)))
     raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
 
 

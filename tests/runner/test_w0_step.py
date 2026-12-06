@@ -388,6 +388,14 @@ def test_cap_form_from_the_sidecar():
     assert wp_cap(None) is None
     assert wp_cap({"form": "pre_clamp"}) == w0_check.CapRefusal(142, 3840)
     assert wp_cap({"form": "dropped_lane", "lane": 3}).dropped_lane == 3
+    # Compare's form from the next cut: lane 3, the rows dropped.
+    lane3 = wp_cap({"form": "dropped_lane"})
+    assert lane3 == w0_check.CapRefusal(dropped_lane=w0_check.META_DROPPED)
+    words = np.zeros(8, np.int32)
+    words[w0_check.META_OVERCAP] = 1  # the tile overflow OR: never refuses
+    assert lane3.dropped(words) is None
+    words[w0_check.META_DROPPED] = 2
+    assert lane3.dropped(words) == "2 rows dropped (meta[3])"
     with pytest.raises(RuntimeError, match="not known"):
         wp_cap({"form": "other"})
 

@@ -368,6 +368,10 @@ def row_norm_errors(
 META_ENTRIES = 0
 META_SORTED = 1
 META_OVERCAP = 2
+# Rows dropped at a cap: local picks minus the rows of the final list's
+# entries, summed over layers, main and draft kinds (Compare, from the cut
+# after d298d153; Flash Ruling 147 L702). The engine refuses on a non-zero.
+META_DROPPED = 3
 # The experts item's caps (Flash Ruling 147 L702): touched-list entries a
 # rank's layer holds (the worst case of 2,560 picks over 64 experts in tiles
 # of 32 rows: (2560 + 64 x 31) / 32) and sorted rows it takes.
