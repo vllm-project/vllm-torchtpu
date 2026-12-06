@@ -21,7 +21,6 @@ from vllm.distributed import parallel_state
 from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-from vllm_torchtpu import utils
 from vllm_torchtpu.runner import mm_encoder_manager as mm
 
 
@@ -402,9 +401,7 @@ def coordinated_manager(manager, monkeypatch):
     manager.path_token_budgets = {"default": [4, 8]}
     manager.budget_templates = {"default": manager.budget_templates["global"]}
     manager.config.out_hidden_size = 2
-    synchronize = Mock()
-    monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
-    monkeypatch.setattr(utils, "synchronize_tensors", synchronize)
+    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
     manager.model.get_encoder_cudagraph_item_specs.side_effect = lambda kwargs: [
         EncoderItemSpec(input_size=4 * count, output_tokens=count)
         for count in kwargs["tokens"]
@@ -594,13 +591,23 @@ def test_precompile_gathers_every_budget_under_data_parallelism(
     assert sizes == (expected if use_dp else [])
 
 
+class _AudioWarmupModel:
+    def __init__(self):
+        self.precompile_audio_encoder = Mock()
+
+
 @pytest.mark.parametrize(("mm_budget_tokens", "expected"), [(24, 24), (None, 16)])
+@pytest.mark.parametrize("audio_warmup", [True, False], ids=["audio", "no_audio"])
+@pytest.mark.parametrize("replay", [True, False], ids=["replay", "no_replay"])
 def test_capture_model_passes_encoder_step_budget_to_precompile(
-    monkeypatch, mm_budget_tokens, expected
+    monkeypatch, mm_budget_tokens, expected, audio_warmup, replay
 ):
+    """The vision manager and, for a model with the audio warmup capability,
+    its audio warmup get the same budget. The audio warmup also runs without a
+    manager (the default, cudagraph_mm_encoder=False); other models skip it."""
     from vllm_torchtpu.runner import tpu_runner
 
-    encoder_mgr = Mock()
+    encoder_mgr = Mock() if replay else None
     monkeypatch.setattr(
         tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: encoder_mgr
     )
@@ -608,7 +615,8 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
     runner.enforce_eager = False
     runner.lora_config = None
-    runner.vllm_config = runner.device = runner.model = None
+    runner.vllm_config = runner.device = None
+    runner.model = _AudioWarmupModel() if audio_warmup else SimpleNamespace()
     runner.mm_budget = (
         SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
         if mm_budget_tokens is not None
@@ -618,30 +626,43 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
     tpu_runner.TPUModelRunner.capture_model(runner)
-    encoder_mgr.precompile_vision_encoder.assert_called_once_with(
-        max_step_tokens=expected
-    )
+    if replay:
+        encoder_mgr.precompile_vision_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
+    assert isinstance(runner.model, mm.SupportsAudioEncoderWarmup) == audio_warmup
+    if audio_warmup:
+        runner.model.precompile_audio_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
 
 
+@pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])
 @pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])
 @pytest.mark.parametrize(
     "enabled, supported", [(False, True), (True, False), (True, True)]
 )
 def test_factory_requires_enabled_and_supported(
-    monkeypatch, enabled, supported, capture_axes
+    monkeypatch, enabled, supported, capture_axes, image_limit
 ):
+    """A manager is built only for an enabled, supported model without capture
+    axes and with one of its replayed modalities enabled."""
+    limits = {"image": image_limit, "video": 0}
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits[m])
     config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled)
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled),
+        model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
     )
     model = Mock()
     model.get_encoder_cudagraph_config.return_value.capture_axes = capture_axes
+    model.get_encoder_cudagraph_config.return_value.modalities = ["image"]
     device = torch.device("cpu")
     supports = Mock(return_value=supported)
     constructor = Mock()
     monkeypatch.setattr(mm, "supports_encoder_cudagraph", supports)
     monkeypatch.setattr(mm, "MMEncoderManager", constructor)
     result = mm.maybe_create_mm_encoder_manager(config, device, model)
-    if enabled and supported and not capture_axes:
+    if enabled and supported and not capture_axes and image_limit:
         assert result is constructor.return_value
         constructor.assert_called_once_with(config, device, model)
     else:
