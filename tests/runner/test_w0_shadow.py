@@ -173,6 +173,19 @@ def _w0(f: Fixture, schedule):
     w.kv = None
     w.watch = w0_step.w0_check.StepWatch()
     w.times = w0_step.w0_check.ProgramTimes()
+
+    def fill_program(indices, read, context_lens, positions, valid):
+        t = w0_tables.fill_tables(
+            gdn_state_indices=indices,
+            read_offsets=read,
+            context_lens=context_lens,
+            positions=positions,
+            valid_tokens=valid,
+            **kw,
+        )
+        return tuple(t[n] for n in w0_tables.FILL_ORDER)
+
+    w.fill_program = fill_program
     w.other_roles = ["word"]
     w.program_steps = 0
     w._runner = SimpleNamespace(device=torch.device("cpu"))
@@ -464,21 +477,56 @@ def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
     assert torch.equal(f.pool, f.pool0)
 
 
-def test_shadow_step_times_both_programs_each_step(monkeypatch, cpu):
-    """One timing line a shadow step (Ruling 132 L620): the dry run and the
-    stock program, each from enqueue to outputs ready, the running medians
-    past the first calls."""
-    f = Fixture(PAGES_OK)
-    w = _w0(f, Schedule())
+def _times_spy(w):
     seen = []
     log_times = w._log_times
-    w._log_times = lambda d, dry, stock: seen.append((dry, stock)) or log_times(
-        d, dry, stock
-    )
+    w._log_times = lambda d, times: seen.append(dict(times)) or log_times(d, times)
+    return seen
+
+
+def test_shadow_step_times_the_dry_run_the_fill_and_stock(monkeypatch, cpu):
+    """One timing line a shadow step (Ruling 132 L620): the fill alone, the
+    step model's dry run and the stock program, each from enqueue to outputs
+    ready, in that order; the running medians past the first calls."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    seen = _times_spy(w)
     for _ in range(5):
         f.pool.copy_(f.pool0)
         _run(f, w, monkeypatch, cpu)
-    assert len(seen) == 5
-    assert all(a[0] <= a[1] <= b[0] <= b[1] for a, b in seen)
+    assert len(seen) == 5 and all(set(t) == {"fill", "dry", "stock"} for t in seen)
+    for t in seen:
+        assert t["fill"][0] <= t["fill"][1] <= t["dry"][0] <= t["dry"][1]
+        assert t["dry"][1] <= t["stock"][0] <= t["stock"][1]
     med, n = w.times.median("dry")
     assert n == 5 - w0_step.w0_check.TIMES_SKIP and med is not None
+    assert w.times.median("front") == (None, 0)
+
+
+def test_pieces_time_the_front_fill_and_program_call_apart(monkeypatch, cpu):
+    """With pieces=1 a shadow step runs the front, the fill and the program
+    call as programs of their own, each timed, the front once and shared
+    with stock; the verdict and the restore are as before."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule(pieces=1))
+    calls = []
+
+    def front_model(input_ids, positions, **kw):
+        calls.append("front")
+        return f.x.clone()
+
+    def call_model(x, plant, sink, host_pack, **tables):
+        calls.append(("call", sorted(tables) == sorted(w0_tables.FILL_ORDER)))
+        mixed, streams, _, sel, word = f.step(None, None, None, plant, sink)
+        return mixed, streams, sel, word
+
+    w.front_model, w.call_model = front_model, call_model
+    seen = _times_spy(w)
+    mixed_s, _ = _run(f, w, monkeypatch, cpu)
+    assert calls == ["front", ("call", True)]
+    (t,) = seen
+    assert set(t) == {"fill", "front", "call", "stock"}
+    assert t["fill"][1] <= t["front"][0] <= t["front"][1] <= t["call"][0]
+    assert t["call"][1] <= t["stock"][0]
+    assert w.verdicts == [(1, True, None)]
+    assert torch.equal(f.pool, f.stock_only())

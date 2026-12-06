@@ -130,6 +130,21 @@ def plant_tables(
     return out
 
 
+# The engine fill's tables in a fixed order, for a program that returns them
+# apart from the step model (the shadow steps' pieces).
+FILL_ORDER = (
+    "live",
+    "ctx",
+    "positions",
+    "gdn_page",
+    "gdn_read",
+    "gdn_unf",
+    "gdn_nreq",
+    "gdn_req0",
+    "gdn_ntiles",
+)
+
+
 def fit(table: torch.Tensor, length: int) -> torch.Tensor:
     """``table`` flattened and padded with zeros to ``length`` entries (a
     table operand's length, Compare's ``emit.table_len``)."""

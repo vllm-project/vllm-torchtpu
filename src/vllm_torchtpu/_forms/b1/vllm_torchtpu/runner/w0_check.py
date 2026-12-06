@@ -73,6 +73,10 @@ class Schedule:
     every: int = SHADOW_EVERY
     readback: int = READBACK_EVERY
     plant: int = 0
+    # 1: shadow steps run the step model's pieces as programs of their own
+    # (front, table fill, program call) so each is timed apart (Ruling 132
+    # L620); a second executable then holds the program.
+    pieces: int = 0
 
     def shadow(self, k: int) -> bool:
         return k < self.first or (self.every > 0 and k % self.every == 0)
@@ -92,7 +96,7 @@ class Schedule:
 def parse_options(raw: str) -> tuple[str, Schedule]:
     """``VLLM_TPU_W0``: ``mode[,key=value...]``; mode ``shadow`` or
     ``serve``, keys ``shadow_first``, ``shadow_every``, ``readback_every``,
-    ``plant``. An empty or ``0`` value is ``off``."""
+    ``plant``, ``pieces``. An empty or ``0`` value is ``off``."""
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts or parts[0].lower() in ("0", "off", "false", "no", "none"):
         return "off", Schedule()
@@ -104,6 +108,7 @@ def parse_options(raw: str) -> tuple[str, Schedule]:
         "shadow_every": "every",
         "readback_every": "readback",
         "plant": "plant",
+        "pieces": "pieces",
     }
     kw: dict[str, int] = {}
     for p in parts[1:]:

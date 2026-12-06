@@ -39,7 +39,8 @@ def test_switch_modes_and_options():
         "serve,shadow_first=8,shadow_every=128,readback_every=64,plant=3"
     )
     assert mode == "serve"
-    assert (s.first, s.every, s.readback, s.plant) == (8, 128, 64, 3)
+    assert (s.first, s.every, s.readback, s.plant, s.pieces) == (8, 128, 64, 3, 0)
+    assert w0_check.parse_options("shadow,pieces=1")[1].pieces == 1
 
 
 @pytest.mark.parametrize(

@@ -86,6 +86,8 @@ logger = init_logger(__name__)
 ENV = "VLLM_TPU_W0"
 TAG = "model_w0"
 STOCK_TAG = "model_w0_stock"
+FRONT_TAG = "model_w0_front"
+CALL_TAG = "model_w0_call"
 _K = 3
 _MAX_REQS = 64
 _MAX_TOKENS = 256
@@ -402,6 +404,34 @@ def _ple_held_off(layer):
         layer.ple = saved
 
 
+def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
+    """The step past the front and the fill: the planted tables, the entry
+    rows, the program call over the operands by role, the sink's rows into
+    ``sink``. Returns (mixed, streams, sink rows, *other outputs)."""
+    tables = w0_tables.plant_tables(tables, plant, w0.k + 1)
+    args = program_args(
+        w0.program.spec,
+        streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
+        tables=tables,
+        host={} if host_pack is None else w0.host_pack.unpack(host_pack),
+        weights={n: getattr(module, a) for n, a in module.w0_names.items()},
+        ops=w0.ops,
+    )
+    got = outputs_by_role(w0.program.spec, w0.program_op(args))
+    rows = got["sink"][: x.shape[0]]
+    update_rows_(sink, rows)
+    return (got["out_mixed"], got["out_streams"], rows, *got["others"])
+
+
+def _hold_weights(module, w0) -> None:
+    """The program's packed weights as the module's parameters (the same
+    tensors, no copy)."""
+    module.w0_names = {}
+    for i, (name, t) in enumerate(w0.ops.weights.items()):
+        setattr(module, f"w0_w{i}", nn.Parameter(t, requires_grad=False))
+        module.w0_names[name] = f"w0_w{i}"
+
+
 def _step_model_cls():
     from vllm.compilation.decorators import support_torch_compile
 
@@ -428,10 +458,7 @@ def _step_model_cls():
             self.prefix = prefix
             self.backbone = backbone
             object.__setattr__(self, "_w0", w0)
-            self.w0_names = {}
-            for i, (name, t) in enumerate(w0.ops.weights.items()):
-                setattr(self, f"w0_w{i}", nn.Parameter(t, requires_grad=False))
-                self.w0_names[name] = f"w0_w{i}"
+            _hold_weights(self, w0)
 
         def forward(
             self,
@@ -463,23 +490,114 @@ def _step_model_cls():
                 main_block_table=main_block_table,
                 compressed_block_table=compressed_block_table,
             )
-            tables = w0_tables.plant_tables(
-                w0.fill(positions, context_lens, valid_tokens), plant, w0.k + 1
+            tables = w0.fill(positions, context_lens, valid_tokens)
+            mixed, streams, rows, *others = program_part(
+                self, w0, x, tables, plant, sink, host_pack, update_rows_
             )
-            args = program_args(
-                w0.program.spec,
-                streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
-                tables=tables,
-                host={} if host_pack is None else w0.host_pack.unpack(host_pack),
-                weights={n: getattr(self, a) for n, a in self.w0_names.items()},
-                ops=w0.ops,
-            )
-            got = outputs_by_role(w0.program.spec, w0.program_op(args))
-            rows = got["sink"][: x.shape[0]]
-            update_rows_(sink, rows)
-            return (got["out_mixed"], got["out_streams"], x, rows, *got["others"])
+            return (mixed, streams, x, rows, *others)
 
     return W0StepModel
+
+
+def _front_model_cls():
+    from vllm.compilation.decorators import support_torch_compile
+
+    @support_torch_compile(
+        dynamic_arg_dims={
+            "input_ids": 0,
+            "positions": 0,
+            "inputs_embeds": 0,
+            "valid_tokens": 0,
+        }
+    )
+    class W0FrontModel(nn.Module):
+        """Shadow steps' pieces: the stock front alone (embedding, layer 0,
+        layer 1's PLE), run once a step and shared by both sides."""
+
+        def __init__(self, *, vllm_config, prefix: str = "", backbone) -> None:
+            super().__init__()
+            self.prefix = prefix
+            self.backbone = backbone
+
+        def forward(
+            self,
+            input_ids,
+            positions,
+            inputs_embeds=None,
+            *,
+            query_start_loc,
+            ngram_context,
+            state_slots,
+            context_lens,
+            valid_tokens,
+            main_block_table,
+            compressed_block_table,
+        ):
+            return front(
+                self.backbone,
+                input_ids,
+                positions,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+                state_slots=state_slots,
+                context_lens=context_lens,
+                valid_tokens=valid_tokens,
+                main_block_table=main_block_table,
+                compressed_block_table=compressed_block_table,
+            )
+
+    return W0FrontModel
+
+
+def _call_model_cls():
+    from vllm.compilation.decorators import support_torch_compile
+
+    from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
+
+    @support_torch_compile(dynamic_arg_dims={"x": 0})
+    class W0CallModel(nn.Module):
+        """Shadow steps' pieces: the program call alone on the front's
+        streams and the fill's tables (``w0_tables.FILL_ORDER``)."""
+
+        def __init__(self, *, vllm_config, prefix: str = "", w0) -> None:
+            super().__init__()
+            self.prefix = prefix
+            object.__setattr__(self, "_w0", w0)
+            _hold_weights(self, w0)
+
+        def forward(
+            self,
+            x,
+            *,
+            live,
+            ctx,
+            positions,
+            gdn_page,
+            gdn_read,
+            gdn_unf,
+            gdn_nreq,
+            gdn_req0,
+            gdn_ntiles,
+            plant,
+            sink,
+            host_pack=None,
+        ):
+            tables = {
+                "live": live,
+                "ctx": ctx,
+                "positions": positions,
+                "gdn_page": gdn_page,
+                "gdn_read": gdn_read,
+                "gdn_unf": gdn_unf,
+                "gdn_nreq": gdn_nreq,
+                "gdn_req0": gdn_req0,
+                "gdn_ntiles": gdn_ntiles,
+            }
+            return program_part(
+                self, self._w0, x, tables, plant, sink, host_pack, update_rows_
+            )
+
+    return W0CallModel
 
 
 def _stock_model_cls():
@@ -1032,6 +1150,14 @@ class W0:
                 torch.empty((n_kv, 1, 256), dtype=torch.int32, device=device),
             )
         self._build_programs(runner)
+        if self.schedule.pieces and int(tp.rank_in_group) == 0:
+            logger.warning(
+                "q38 W0 pieces=1: shadow steps run the front, the fill and the "
+                "program call as programs of their own, timed apart; a second "
+                "executable (%s) holds the program, so the one-executable check "
+                "of resource gate B is for a run without this option",
+                CALL_TAG,
+            )
         logger.info(
             "q38 W0 armed: mode %s, schedule %s; program %s (package %s, REV %s, "
             "export key %s, serve_ok %s, write form %s, GDN m %d); op %s over the "
@@ -1083,6 +1209,15 @@ class W0:
             self.stock_model = _stock_model_cls()(
                 vllm_config=cfg, prefix=STOCK_TAG, backbone=runner.model.model
             )
+        if self.schedule.pieces:
+            with self._contexts(runner, FRONT_TAG):
+                self.front_model = _front_model_cls()(
+                    vllm_config=cfg, prefix=FRONT_TAG, backbone=runner.model.model
+                )
+            with self._contexts(runner, CALL_TAG):
+                self.call_model = _call_model_cls()(
+                    vllm_config=cfg, prefix=CALL_TAG, w0=self
+                )
         from vllm_torchtpu.kernels import q38_w0_pool as kp
 
         span_rows = SAVE_ROWS
@@ -1211,6 +1346,21 @@ class W0:
         def checksum_program(pool, pages):
             return checksum(pool, pages, torch.zeros_like(pages))
 
+        g = self.program.spec.gdn_fill
+
+        def fill_program(indices, read_offsets, context_lens, positions, valid):
+            t = w0_tables.fill_tables(
+                gdn_state_indices=indices,
+                read_offsets=read_offsets,
+                context_lens=context_lens,
+                positions=positions,
+                valid_tokens=valid,
+                rpt=g.rpt,
+                period=g.period,
+                **kw,
+            )
+            return tuple(t[n] for n in w0_tables.FILL_ORDER)
+
         if self.kv is not None:
             self._build_kv_programs(op)
         self.save_program = _compile(save_program, "q38_w0_save")
@@ -1220,6 +1370,7 @@ class W0:
         self.top1_program = _compile(top1_program, "q38_w0_top1")
         self.sample_program = _compile(sample_program, "q38_w0_sample")
         self.checksum_program = _compile(checksum_program, "q38_w0_checksum")
+        self.fill_program = _compile(fill_program, "q38_w0_fill")
 
     def _build_kv_programs(self, op) -> None:
         """The paired KV class's gather, swap and byte-plane compare over
@@ -1541,24 +1692,32 @@ class W0:
         # Each program timed from its enqueue to its outputs ready (Ruling 132
         # L620), with the device queue drained before each.
         synchronize_tensors([self.save_buf, self.pool, *([kv.buf] if kv else [])])
-        t0 = time.perf_counter_ns()
-        outs = self._step(
-            input_ids,
-            positions,
-            kw,
-            self.plants[planted],
-            self.shadow_sink,
-            host_pack,
+        times: dict[str, tuple[int, int]] = {}
+        t = time.perf_counter_ns()
+        tables = self.fill_program(
+            indices, read, kw["context_lens"], positions, kw["valid_tokens"]
         )
+        synchronize_tensors(list(tables))
+        times["fill"] = (t, time.perf_counter_ns())
+        plant = self.plants[planted]
+        if self.schedule.pieces:
+            outs = self._pieces(
+                input_ids, positions, kw, tables, plant, host_pack, times
+            )
+        else:
+            t = time.perf_counter_ns()
+            outs = self._step(
+                input_ids, positions, kw, plant, self.shadow_sink, host_pack
+            )
+            synchronize_tensors(list(outs[:4]))
+            times["dry"] = (t, time.perf_counter_ns())
         mixed_w, streams_w, x, sink_w = outs[:4]
-        synchronize_tensors([mixed_w, streams_w, sink_w, x])
-        t1 = time.perf_counter_ns()
         self._watch_push(d, outs)
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         synchronize_tensors([self.save_buf, self.pool])
-        t2 = time.perf_counter_ns()
+        t = time.perf_counter_ns()
         with (
             self._contexts(runner, STOCK_TAG),
             _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
@@ -1567,8 +1726,8 @@ class W0:
                 x=x, input_ids=input_ids, positions=positions, **kw
             )
         synchronize_tensors([mixed_s, streams_s])
-        t3 = time.perf_counter_ns()
-        self._log_times(d, (t0, t1), (t2, t3))
+        times["stock"] = (t, time.perf_counter_ns())
+        self._log_times(d, times)
         stats = self.compare_program(self.pool, self.save_buf, pages)
         planes = []
         if kv is not None:
@@ -1610,42 +1769,77 @@ class W0:
         self._log_shadow(d, verdict, planted)
         return mixed_s, streams_s
 
-    def _log_times(self, d: Pending, dry, stock) -> None:
-        """One line a shadow step on every rank: the W0 step model's dry run
-        (stock front, table fill and the program, its pool writes restored
-        after; not a serving step's time) and the stock program of layers
-        1-47 and the mixer on the same streams, each from enqueue to outputs
-        ready, with the step's live count and mean context; running medians
-        of the serving shadow steps past the first ``TIMES_SKIP`` calls."""
+    def _pieces(self, input_ids, positions, kw, tables, plant, host_pack, times):
+        """The step model's work as programs of their own, each timed: the
+        stock front, then the program call on its streams and the fill's
+        tables. Returns the step model's outputs."""
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        t = time.perf_counter_ns()
+        with self._contexts(self._runner, FRONT_TAG):
+            x = self.front_model(input_ids=input_ids, positions=positions, **kw)
+        synchronize_tensors([x])
+        times["front"] = (t, time.perf_counter_ns())
+        t = time.perf_counter_ns()
+        with self._contexts(self._runner, CALL_TAG):
+            mixed, streams, rows, *others = self.call_model(
+                x=x,
+                plant=plant,
+                sink=self.shadow_sink,
+                host_pack=host_pack,
+                **dict(zip(w0_tables.FILL_ORDER, tables)),
+            )
+        synchronize_tensors([mixed, streams, rows])
+        times["call"] = (t, time.perf_counter_ns())
+        return (mixed, streams, x, rows, *others)
+
+    # The pieces of a shadow step's line (Ruling 132 L620): key, label.
+    TIME_PIECES = (
+        ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
+        ("fill", "W0 table fill (alone, no writes)"),
+        ("call", "W0 program call alone (dry run, writes restored)"),
+        ("dry", "W0 step model dry run (front + fill + program, writes restored)"),
+        (
+            "stock",
+            "stock layers 1-47 + mixer (their in-layer table work included; the "
+            "runner's step metadata, built before the forward and read by both "
+            "sides, in neither)",
+        ),
+    )
+
+    def _log_times(self, d: Pending, times: dict) -> None:
+        """One line a shadow step on every rank: each piece's time from
+        enqueue to outputs ready (the queue drained before it), raw and as a
+        running median over the serving shadow steps past the first
+        ``TIMES_SKIP`` calls, with the step's live count and mean context.
+        With ``pieces`` the front, fill and program call are apart; without,
+        the step model's dry run and the fill alone."""
         from vllm_torchtpu.runner import host_phases
 
-        host_phases.span("w0_dry_run", *dry)
-        host_phases.span("w0_stock_1_47", *stock)
-        dry_ms = (dry[1] - dry[0]) / 1e6
-        stock_ms = (stock[1] - stock[0]) / 1e6
-        if d.phase == "serving":
-            self.times.add("dry", dry_ms)
-            self.times.add("stock", stock_ms)
-        med_d, n_d = self.times.median("dry")
-        med_s, n_s = self.times.median("stock")
+        parts = []
+        for key, label in self.TIME_PIECES:
+            if key not in times:
+                continue
+            start, end = times[key]
+            host_phases.span(f"w0_{key}", start, end)
+            ms = (end - start) / 1e6
+            if d.phase == "serving":
+                self.times.add(key, ms)
+            med, n = self.times.median(key)
+            parts.append(
+                f"{label} {ms:.3f} ms (median "
+                f"{'-' if med is None else f'{med:.3f}'} over {n})"
+            )
         ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
         logger.info(
-            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f; "
-            "W0 dry run (stock front + fill + program, writes restored) %.3f ms "
-            "(median %s over %d); stock layers 1-47 + mixer %.3f ms (median %s "
-            "over %d)",
+            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f; %s",
             d.phase,
             self.shadows,
             rank,
             d.num_reqs,
             ctx,
-            dry_ms,
-            "-" if med_d is None else f"{med_d:.3f}",
-            n_d,
-            stock_ms,
-            "-" if med_s is None else f"{med_s:.3f}",
-            n_s,
+            "; ".join(parts),
         )
 
     def _log_shadow(self, d: Pending, verdict, planted: str | None) -> None:
