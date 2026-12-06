@@ -3198,6 +3198,26 @@ class CutOp(ProgramOp):
         cal.kernel_key_to_mlir_fingerprint[key] = fp
         self.info["registered"] = fp
 
+    def _mixsites_lines(self, name, rec):
+        """Rank 0 logs the export's manifest of row-mixing and swallow sites
+        (the builder's ``bottomup.core.mixsites`` lines; ``MIXSITES <key>
+        UNRECORDED`` where the step was not traced here and its sidecar holds
+        none); a builder without the module logs nothing, one without swallow
+        sites no swallow line."""
+        if self.rank != 0:
+            return
+        try:
+            mx = importlib.import_module("bottomup.core.mixsites")
+        except ImportError:
+            return
+        logger.info("%s", mx.line(name, rec))
+        if rec is not None:
+            logger.info("%s", mx.why_line(name, rec))
+            swallow_line = getattr(mx, "swallow_line", None)
+            if swallow_line is not None:
+                logger.info("%s", swallow_line(name, rec))
+            logger.info("%s", mx.served_gate(rec, name)[1])
+
     def _lowered_step(self, sv, jit_fn, avals, donate):
         """The step traced and lowered once, or loaded from the map's export
         folder when an earlier bind of the same step wrote it there."""
@@ -3296,6 +3316,7 @@ class CutOp(ProgramOp):
                     f"prologue form {side_form}, the builder {form}"
                 )
             stored = got[0]
+            self._mixsites_lines(name, got[1].get("mixsites"))
             self.info["export"] = "loaded"
             self.info["export_load_s"] = round(time.monotonic() - t, 1)
             if side_off:
@@ -3330,6 +3351,12 @@ class CutOp(ProgramOp):
             self.export_side["scale_stacks"] = sv.scale_stacks()
         if written is not None:
             self.export_side["operand_writes"] = written
+        rec = sv.mixsites() if hasattr(sv, "mixsites") else None
+        if rec is not None:
+            # (the row-mixing sites the step's trace emitted, the builder's manifest:
+            # GLM Ruling 438.3)
+            self.export_side["mixsites"] = rec
+        self._mixsites_lines(name, rec)
         if folder and self.rank == 0:
             try:
                 kept = not mk_export.save(folder, name, stored, self.export_side)
