@@ -174,7 +174,7 @@ class HostPack:
             if o.dtype not in (torch.int32, torch.float32):
                 raise ValueError(f"W0 host operand {o.name}: dtype {o.dtype}")
             n = int(np.prod(o.shape, dtype=np.int64))
-            self.entries.append((o.name, offset, tuple(o.shape), o.dtype))
+            self.entries.append((o.name, offset, n, tuple(o.shape), o.dtype))
             offset += -(-n // 128) * 128
         self.words = max(offset, 128)
 
@@ -186,7 +186,7 @@ class HostPack:
                 f"{sorted(want)}"
             )
         out = np.zeros(self.words, np.int32)
-        for name, offset, shape, dtype in self.entries:
+        for name, offset, _, shape, dtype in self.entries:
             np_dtype = np.int32 if dtype == torch.int32 else np.float32
             a = np.ascontiguousarray(arrays[name])
             if a.shape != shape or a.dtype != np_dtype:
@@ -199,9 +199,11 @@ class HostPack:
         return out
 
     def unpack(self, flat: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Each operand's slice of ``flat``. Traced inside the step model, so it
+        reads only the sizes computed at construction (a numpy product here
+        breaks the fullgraph capture)."""
         out = {}
-        for name, offset, shape, dtype in self.entries:
-            n = int(np.prod(shape, dtype=np.int64))
+        for name, offset, n, shape, dtype in self.entries:
             words = flat[offset : offset + n]
             if dtype == torch.float32:
                 words = words.view(torch.float32)

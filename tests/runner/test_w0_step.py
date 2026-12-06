@@ -1064,6 +1064,12 @@ def test_host_pack_round_trips_and_refuses_off_shape_arrays():
         hp.pack({"qsa_req": req, "qsa_trq": trq.astype(np.float64)})
     with pytest.raises(ValueError, match="gave"):
         hp.pack({"qsa_req": req})
+    # unpack is traced inside the step model, captured fullgraph (resource gate
+    # B j-d6edca01: a numpy product in it broke the capture).
+    traced = torch.compile(hp.unpack, fullgraph=True, backend="eager")
+    got = traced(torch.from_numpy(flat))
+    assert got["qsa_req"].tolist() == req.tolist()
+    assert np.array_equal(got["qsa_trq"].numpy(), trq)
 
 
 def _plant(kind, req=0, layer=0, other=0):
