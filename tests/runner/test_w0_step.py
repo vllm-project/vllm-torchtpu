@@ -541,6 +541,19 @@ def test_disjoint_spans():
         gdn, np.array([20, 20]), np.array([4, 4])
     )
     assert "GDN page" in w0_step.disjoint_spans(gdn, np.array([7]), np.array([0]))
+    # The key blocks (8 rows) and rings (3 rows) of the compressed-key class.
+    none = np.zeros(0, np.int32)
+    keys = ("keys", np.array([20, 21]), np.array([0, 8]), 8)
+    assert w0_step.disjoint_spans(gdn, none, none, [keys]) == ""
+    assert "duplicate rows" in w0_step.disjoint_spans(
+        gdn, none, none, [("keys", np.array([20, 20]), np.array([0, 4]), 8)]
+    )
+    assert "share rows" in w0_step.disjoint_spans(
+        gdn, np.array([20]), np.array([7]), [keys]
+    )
+    assert "a rings row lies on a GDN page" in w0_step.disjoint_spans(
+        gdn, none, none, [("rings", np.array([9]), np.array([0]), 3)]
+    )
 
 
 def test_check_spec_takes_the_kv_class_only_with_a_source():
@@ -555,6 +568,66 @@ def test_check_spec_takes_the_kv_class_only_with_a_source():
     with_keys, _ = _double_spec(span_classes=spec.span_classes + (kv, keys))
     with pytest.raises(RuntimeError, match="qsa_keys"):
         w0_step.check_spec(with_keys, b, 384, 16, "shadow", src)
+    ksrc = w0_tables.KeySource((), 12, 4)
+    assert w0_step.check_spec(with_keys, b, 384, 16, "shadow", src, ksrc).name == "gdn"
+
+
+def test_key_source_spans_from_both_table_sets():
+    """Compare's rule (qsa_index ``_completed`` / ``ckey_page``, qsa_dcpwrites
+    ``owner_unit`` / ``ring_src``): each request's rings, every layer; and a
+    completed group the member owns, each layer's key block in its owner
+    group's page."""
+    R = w0_tables.REQ_WORDS
+    layers, cap = 12, 2
+
+    def tables(member, reqs, ctab0, ctab1, ring0):
+        scal = np.zeros(8, np.int32)
+        scal[w0_tables.S_RANK], scal[w0_tables.S_NREQ] = member, len(reqs)
+        req = np.zeros(cap * R, np.int32)
+        for q, (ctx, new, base) in enumerate(reqs):
+            req[R * q + w0_tables.R_CTX] = ctx
+            req[R * q + w0_tables.R_NEW] = new
+            req[R * q + w0_tables.R_CTAB] = base
+        ctab = np.concatenate([ctab0, ctab1]).astype(np.int32)
+        rtab = (ring0 + np.arange(layers * cap)).astype(np.int32)
+        return scal, req, ctab, rtab
+
+    # Own set, member 1 of 4: request 0 at context 1533 completes group
+    # 1535 // 4 = 383, unit 2, member 2: not owned; request 1 at context 516
+    # completes group 129 (positions 516-519), unit 1, member 1: owned index 1,
+    # page entry 2 + 0, rows 64 s + 0.
+    own = tables(1, [(1533, 4, 0), (516, 4, 2)], [7, 8, 70, 80], [9, 10, 90, 99], 200)
+    # Other shards' set, member 1: request 0 at context 4608 completes group
+    # 1152 (positions 4608-4611): unit 9, member 1, owned index 2 * 128 = 256:
+    # entry 2 past R_CTAB 1, row (256 % 128) // 16 * 8 = 0.
+    other = tables(1, [(4608, 4, 1)], [5, 6, 7, 8], [15, 16, 17, 18], 300)
+    host = {}
+    for p, t in (("", own), ("w", other)):
+        for n, a in zip(("scal", "req", "ctab", "rtab"), t):
+            host[f"qsai_{p}{n}"] = a
+    sets = tuple(
+        w0_tables.KeyTables(
+            f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab"
+        )
+        for p in ("", "w")
+    )
+    src = w0_tables.KeySource(sets, layers, 4)
+    (kp_, kr), (rp, rr) = src.spans(host)
+    assert src.capacity({n: a.shape for n, a in host.items()}) == 2 * cap * layers
+    assert kp_.shape == rp.shape == (2 * cap * layers,)
+    used = kp_ >= 0
+    # Own request 1 (entry 2 + 1 // 128 = 2): group 0 page ctab0[2] = 70 for
+    # layers 0-7, group 1 page ctab1[2] = 90 for layers 8-11; the other set's
+    # request: entry 1 + 2 = 3, pages 8 and 18.
+    assert kp_[used].tolist() == [70] * 8 + [90] * 4 + [8] * 8 + [18] * 4
+    assert kr[used].tolist() == 2 * (
+        [64 * s for s in range(8)] + [64 * s for s in range(4)]
+    )
+    # Rings: own requests 0 and 1, then the other set's request 0, every layer:
+    # layer o's page of request q at word cap o + q of the set's rtab.
+    want = [200 + cap * o + q for q in range(2) for o in range(layers)]
+    want += [300 + cap * o for o in range(layers)]
+    assert rp[rp >= 0].tolist() == want and not rr.any()
 
 
 def test_plane_verdict_bounds_code_steps_and_nan():

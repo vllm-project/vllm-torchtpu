@@ -515,6 +515,33 @@ def test_write_set_kv_class_as_paired_planes():
         w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow", p.kv_source)
 
 
+def test_key_source_where_the_per_owner_key_and_ring_tables_are_laid():
+    """qsa_keys binds a source only where both table sets carry their
+    per-layer ring tables (the per-owner layout: qsai_ctab a block an owner
+    group), with the DCP world of the paired KV class."""
+    serve = FakeServe()
+    base = serve.write_set()
+    base[1] = dict(base[1], span_rows=1, dcp_world=4, page_tokens=512)
+    serve.write_set = lambda: base
+    p = _program(serve)
+    assert p.key_source is None  # this operand list has no qsai_rtab / qsai_wrtab
+    for name, words in (("qsai_rtab", 12 * 32), ("qsai_wrtab", 12 * 32)):
+        serve.step_names.append(name)
+        serve.table_lens[name] = words
+        at = next(i for i, f in enumerate(serve.form) if f[0] == "qsai_ctab")
+        serve.form.insert(at + 1, (name, "table", [name]))
+    serve.table_lens["qsai_ctab"] = 2 * 1952
+    serve.table_lens["qsai_wctab"] = 2 * 1936
+    serve.table_lens["qsa_kvrow"] = 6 * 257
+    p = _program(serve)
+    src = p.key_source
+    assert src.layers == 12 and src.world == 4
+    assert [t.ctab for t in src.sets] == ["qsai_ctab", "qsai_wctab"]
+    assert [t.rtab for t in src.sets] == ["qsai_rtab", "qsai_wrtab"]
+    assert src.capacity({o.name: o.shape for o in p.spec.operands}) > 0
+    w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow", p.kv_source, src)
+
+
 def _store(tmp_path, p, *, flags, change=None, key=None):
     """A sidecar as Compare's store (tools/store.py) writes it, from the
     program's own view."""

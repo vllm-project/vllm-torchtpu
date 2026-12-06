@@ -70,6 +70,7 @@ import copy
 import dataclasses
 import functools
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -107,11 +108,20 @@ SAVE_ROWS = 512
 LOG_EVERY = 4096
 
 
-def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str, kv_source=None):
+def check_spec(
+    spec,
+    binding,
+    ssm_rows: int,
+    conv_rows: int,
+    mode: str,
+    kv_source=None,
+    key_source=None,
+):
     """The bound program's spec against what this build binds; returns its
     GDN write class. Refused: another write form or GDN m, a write class the
     shadow save cannot restore (the paired KV class without a ``kv_source``
-    for its rows per layer pair; any other class but GDN), GDN regions off
+    for its rows per layer pair, the compressed-key class without a
+    ``key_source``; any other class but GDN), GDN regions off
     served's page geometry, a GDN fill whose layers or request slots are not
     the engine's, and serving a program that is not a walked package allowed
     to serve."""
@@ -123,21 +133,23 @@ def check_spec(spec, binding, ssm_rows: int, conv_rows: int, mode: str, kv_sourc
         )
     if spec.gdn_m != 1:
         raise RuntimeError(f"{ENV}: GDN at m {spec.gdn_m}; this build binds m 1")
-    kv_ok = kv_source is not None
-    other = [
-        c.name
-        for c in spec.span_classes
-        if c.span_rows is None
-        or not (
-            c.name == "gdn" or (c.name == "qsa_kv" and c.unit == "planes" and kv_ok)
-        )
-    ]
+
+    def saved(c) -> bool:
+        if c.name == "qsa_keys":
+            return key_source is not None
+        if c.span_rows is None:
+            return False
+        if c.name == "qsa_kv":
+            return c.unit == "planes" and kv_source is not None
+        return c.name == "gdn"
+
+    other = [c.name for c in spec.span_classes if not saved(c)]
     if other:
         raise RuntimeError(
             f"{ENV}: the program writes classes {other} that the shadow steps cannot "
             "save and restore: each needs its written rows as spans of the step "
-            "(page, first row, rows) from tables the engine fills (qsa_kv: per "
-            "layer pair, from the per-owner tables; qsa_keys: no row rule yet)"
+            "(page, first row, rows) from the tables it takes (qsa_kv: the stacked "
+            "qsa_kvrow; qsa_keys: the per-owner key and ring tables of both sets)"
         )
     gdn = [c for c in spec.span_classes if c.name == "gdn"]
     if len(gdn) != 1:
@@ -873,20 +885,71 @@ class KvSave:
     compare: Any = None
 
 
+# The compressed-key class's spans (runner/w0_tables.py ``KeySource``) and
+# their compared regions (name, first row, end row, kind): a key block, its
+# pair rows' words as bf16 halves; a raw ring, rows 0-1 the bf16 raw keys and
+# row 2 the tags (int32, exact).
+KEY_PARTS = (
+    (
+        "keys",
+        w0_tables.KEY_BLOCK_ROWS,
+        (("keys", 0, w0_tables.KEY_BLOCK_ROWS, "bf16"),),
+    ),
+    ("rings", w0_tables.RING_ROWS, (("ring", 0, 2, "bf16"), ("tags", 2, 3, "int"))),
+)
+
+
+@dataclasses.dataclass
+class SpanSave:
+    """One part of a class's save set: rows a span, its compared regions,
+    its save buffer and its gather, swap and compare programs."""
+
+    name: str
+    span_rows: int
+    regions: tuple
+    buf: Any
+    save: Any = None
+    swap: Any = None
+    compare: Any = None
+
+
+@dataclasses.dataclass
+class KeySave:
+    """The shadow steps' save set of the compressed-key class: its source
+    and its parts (key blocks, raw rings) in ``KEY_PARTS`` order."""
+
+    cls: Any
+    source: w0_tables.KeySource
+    parts: tuple[SpanSave, ...]
+
+
 def disjoint_spans(
-    gdn_pages: np.ndarray, kv_pages: np.ndarray, kv_rows: np.ndarray
+    gdn_pages: np.ndarray,
+    kv_pages: np.ndarray,
+    kv_rows: np.ndarray,
+    more: Sequence[tuple[str, np.ndarray, np.ndarray, int]] = (),
 ) -> str:
     """Why a shadow step's spans cannot be saved and restored, or "": a GDN
-    page twice, a KV row twice, or a KV row on a GDN page."""
+    page twice, a row of the KV spans or of ``more`` ((name, pages, first
+    rows, rows a span) of the other classes) saved twice, or such a row on a
+    GDN page."""
     g = gdn_pages[gdn_pages >= 0]
     if len(np.unique(g)) != len(g):
         return f"{len(g)} GDN spans hold duplicate pages"
-    used = kv_pages >= 0
-    kv = kv_pages[used].astype(np.int64) * SAVE_ROWS + kv_rows[used]
-    if len(np.unique(kv)) != len(kv):
-        return f"{len(kv)} KV spans hold duplicate rows"
-    if np.intersect1d(g, kv_pages[used]).size:
-        return "a KV row lies on a GDN page"
+    sets = [("KV", kv_pages, kv_rows, 1), *more]
+    rows, names = [], []
+    for name, pages, first, n in sets:
+        used = pages >= 0
+        r = pages[used].astype(np.int64)[:, None] * SAVE_ROWS + first[used][:, None]
+        rows.append((r + np.arange(n)[None, :]).reshape(-1))
+        names.append(name)
+        if np.intersect1d(g, pages[used]).size:
+            return f"a {name} row lies on a GDN page"
+        if len(np.unique(rows[-1])) != rows[-1].size:
+            return f"{int(used.sum())} {name} spans hold duplicate rows"
+    every = np.concatenate(rows) if rows else np.zeros(0, np.int64)
+    if len(np.unique(every)) != every.size:
+        return f"spans of {names} share rows"
     return ""
 
 
@@ -939,6 +1002,7 @@ class W0:
         self.hash_state = "unchecked"
         self.tp: Any = None
         self.kv: KvSave | None = None
+        self.keys: KeySave | None = None
         self.mesh_order: tuple[int, ...] = ()
         self.watch = w0_check.StepWatch()
         self.times = w0_check.ProgramTimes()
@@ -1061,7 +1125,13 @@ class W0:
         check_mesh_order(self.mesh_order, program.rank_order)
         check_walk_order(self.mode, pspec.walk_order, self.mesh_order)
         gdn_class = check_spec(
-            pspec, binding, ssm_rows, conv_rows, self.mode, program.kv_source
+            pspec,
+            binding,
+            ssm_rows,
+            conv_rows,
+            self.mode,
+            program.kv_source,
+            program.key_source,
         )
         self.program = program
         device = runner.device
@@ -1126,10 +1196,27 @@ class W0:
         self.save_buf = torch.empty(
             (n_spans, SAVE_ROWS, 256), dtype=torch.int32, device=device
         )
+        shapes = {o.name: o.shape for o in pspec.operands}
+        key_cls = [c for c in pspec.span_classes if c.name == "qsa_keys"]
+        if key_cls:
+            src = program.key_source
+            cap = src.capacity(shapes)
+            self.keys = KeySave(
+                key_cls[0],
+                src,
+                tuple(
+                    SpanSave(
+                        name,
+                        rows,
+                        regions,
+                        torch.empty((cap, rows, 256), dtype=torch.int32, device=device),
+                    )
+                    for name, rows, regions in KEY_PARTS
+                ),
+            )
         kv_cls = [c for c in pspec.span_classes if c.name == "qsa_kv"]
         if kv_cls:
             src = program.kv_source
-            shapes = {o.name: o.shape for o in pspec.operands}
             n_kv = int(np.prod(shapes[src.kvrow]))
             self.kv = KvSave(
                 kv_cls[0],
@@ -1350,6 +1437,8 @@ class W0:
 
         if self.kv is not None:
             self._build_kv_programs(op)
+        if self.keys is not None:
+            self._build_key_programs(op)
         self.save_program = _compile(save_program, "q38_w0_save")
         self.stale_program = _compile(stale_program, "q38_w0_stale")
         self.swap_program = _compile(swap_program, "q38_w0_swap")
@@ -1414,6 +1503,65 @@ class W0:
         kv.save = _compile(kv_save, "q38_w0_kv_save")
         kv.swap = _compile(kv_swap, "q38_w0_kv_swap")
         kv.compare = _compile(kv_compare, "q38_w0_kv_compare")
+
+    def _build_key_programs(self, op) -> None:
+        """Each compressed-key part's gather, swap and region compare over its
+        spans (``KEY_PARTS``)."""
+        from vllm_torchtpu.kernels import q38_w0_pool as kp
+
+        for part in self.keys.parts:
+            n = int(part.buf.shape[0])
+            rows = part.span_rows
+            regions = tuple((lo, hi) for _, lo, hi, _ in part.regions)
+            kinds = tuple(k for _, _, _, k in part.regions)
+            gather = op(
+                f"key_gather_{rows}",
+                kp.gather_spans_local,
+                4,
+                1,
+                lambda pool, buf, pages, rows_: torch.empty_like(buf),
+                span_rows=rows,
+            )
+            swap = op(
+                f"key_swap_{rows}",
+                kp.swap_spans_local,
+                4,
+                2,
+                lambda pool, buf, pages, rows_: (
+                    torch.empty_like(pool),
+                    torch.empty_like(buf),
+                ),
+                span_rows=rows,
+            )
+            compare = op(
+                f"key_compare_{rows}",
+                kp.compare_spans_local,
+                4,
+                1,
+                lambda pool, buf, pages, rows_, n=n: buf.new_empty(
+                    (-(-n // 8) * 8, kp.STAT_LANES), dtype=torch.float32
+                ),
+                span_rows=rows,
+                regions=regions,
+                kinds=kinds,
+            )
+
+            def key_save(pool, buf, pages, rows_, gather=gather):
+                buf.copy_(gather(pool, buf, pages, rows_))
+                return pages[:1]
+
+            def key_swap(pool, buf, pages, rows_, swap=swap):
+                new_pool, new_buf = swap(pool, buf, pages, rows_)
+                pool.copy_(new_pool)
+                buf.copy_(new_buf)
+                return pages[:1]
+
+            def key_compare(pool, buf, pages, rows_, compare=compare):
+                return compare(pool, buf, pages, rows_)
+
+            part.save = _compile(key_save, f"q38_w0_{part.name}_save")
+            part.swap = _compile(key_swap, f"q38_w0_{part.name}_swap")
+            part.compare = _compile(key_compare, f"q38_w0_{part.name}_compare")
 
     def _contexts(self, runner: Any, tag: str):
         """The contexts the runner builds its main model under (model tag,
@@ -1666,7 +1814,16 @@ class W0:
         kv_pages_d = kv_rows_d = None
         if kv is not None:
             kv_pages, kv_rows = kv.source.spans(arrays)
-        why = disjoint_spans(pages_h, kv_pages, kv_rows)
+        keys = self.keys
+        key_spans = []
+        if keys is not None:
+            key_spans = list(zip(keys.parts, keys.source.spans(arrays)))
+        why = disjoint_spans(
+            pages_h,
+            kv_pages,
+            kv_rows,
+            [(part.name, p, r, part.span_rows) for part, (p, r) in key_spans],
+        )
         if why:
             logger.warning(
                 "q38 W0 shadow (%s): %s; stock serves the step without the program",
@@ -1679,12 +1836,25 @@ class W0:
             kv_pages_d = torch.from_numpy(kv_pages).to(dev)
             kv_rows_d = torch.from_numpy(kv_rows).to(dev)
             kv.save(self.pool, kv.buf, kv_pages_d, kv_rows_d)
+        key_dev = []
+        for part, (p, r) in key_spans:
+            dev = self._runner.device
+            pd, rd = torch.from_numpy(p).to(dev), torch.from_numpy(r).to(dev)
+            part.save(self.pool, part.buf, pd, rd)
+            key_dev.append((part, pd, rd, int((p >= 0).sum())))
         if planted == "stale":
             self.stale_program(self.pool, pages)
         host_pack = self._upload(arrays)
         # Each program timed from its enqueue to its outputs ready (Ruling 132
         # L620), with the device queue drained before each.
-        synchronize_tensors([self.save_buf, self.pool, *([kv.buf] if kv else [])])
+        synchronize_tensors(
+            [
+                self.save_buf,
+                self.pool,
+                *([kv.buf] if kv else []),
+                *(part.buf for part, *_ in key_dev),
+            ]
+        )
         times: dict[str, tuple[int, int]] = {}
         t = time.perf_counter_ns()
         tables = self.fill_program(
@@ -1709,6 +1879,8 @@ class W0:
         self.swap_program(self.pool, self.save_buf, pages)
         if kv is not None:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
+        for part, pd, rd, _ in key_dev:
+            part.swap(self.pool, part.buf, pd, rd)
         synchronize_tensors([self.save_buf, self.pool])
         t = time.perf_counter_ns()
         with (
@@ -1734,11 +1906,22 @@ class W0:
                     int(kv.buf.shape[1] * kv.buf.shape[2]),
                 )
             )
+        key_written = []
+        for part, pd, rd, used_k in key_dev:
+            key_written.append(
+                (
+                    f"{keys.cls.name}.{part.name}",
+                    part.compare(self.pool, part.buf, pd, rd),
+                    used_k,
+                    tuple(w0_check.KEY_BOUNDS[name] for name, *_ in part.regions),
+                )
+            )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
         sink_s = self.sink
         synchronize_tensors(
             [mixed_w, streams_w, sink_w, mixed_s, streams_s, stats, t_w, t_s, sink_s]
             + [p[1] for p in planes]
+            + [k[1] for k in key_written]
         )
         self._drain()
         live_rows = d.num_reqs * (self.k + 1)
@@ -1754,7 +1937,8 @@ class W0:
                     int(used.size),
                     w0_check.region_bounds(self.gdn_class.regions),
                 )
-            ],
+            ]
+            + [(n, st.cpu().numpy(), u, b) for n, st, u, b in key_written],
             live_rows=live_rows,
             ctx=[c for c in d.ctx for _ in range(self.k + 1)],
             planes=[(n, st.cpu().numpy(), u, nm, b) for n, st, u, nm, b in planes],

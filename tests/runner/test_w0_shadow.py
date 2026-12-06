@@ -171,6 +171,7 @@ def _w0(f: Fixture, schedule):
     w.shadow_sink = torch.zeros(T + 1, 5, dtype=torch.int32)
     w.host_pack = None
     w.kv = None
+    w.keys = None
     w.watch = w0_step.w0_check.StepWatch()
     w.times = w0_step.w0_check.ProgramTimes()
 
@@ -473,6 +474,189 @@ def test_kv_row_on_a_gdn_page_is_refused(monkeypatch, cpu):
         "qsa_kvrow": np.asarray([5 * ROWS + 1, 0, 0, 0], np.int32),
         "qsa_kvn": np.asarray([1], np.int32),
     }
+    assert _run(f, w, monkeypatch, cpu) is None
+    assert torch.equal(f.pool, f.pool0)
+
+
+KEY_PAGE, RING_PAGES = 36, (37, 38)
+
+
+def _key_word(r):
+    """A pair row's word: bf16 1 + r / 8 in the low half, -(2 + r / 8) in
+    the high (both exact in bf16)."""
+    halves = np.array([1 + r / 8, -(2 + r / 8)], np.float32).view(np.uint32) >> 16
+    return int(np.uint32(halves[0] | (halves[1] << 16)).view(np.int32))
+
+
+class KeyFixture(Fixture):
+    """The fixture with the program and stock also writing a key block (rows
+    0-7 of ``KEY_PAGE``) and two raw rings (rows 0-2 of ``RING_PAGES``: two
+    rows of bf16 keys, then the tags); ``tag_off`` moves the program's first
+    ring tag, ``key_nan`` makes its first key half a NaN, ``key_ulp`` moves
+    its first key half by that many bf16 steps."""
+
+    def __init__(self, pages, tag_off=0, key_nan=False, key_ulp=0):
+        super().__init__(pages)
+        self.tag_off, self.key_nan, self.key_ulp = tag_off, key_nan, key_ulp
+
+    def write_keys(self, program):
+        for r in range(w0_tables.KEY_BLOCK_ROWS):
+            self.pool[KEY_PAGE, r, :] = _key_word(r)
+        for i, page in enumerate(RING_PAGES):
+            for r in range(2):
+                self.pool[page, r, :] = _key_word(r + 4 * i)
+            self.pool[page, 2, :] = 0
+            self.pool[page, 2, :16] = torch.arange(16, dtype=torch.int32) + 100 * i
+        if not program:
+            return
+        if self.tag_off:
+            self.pool[RING_PAGES[0], 2, 0] += self.tag_off
+        word = np.uint32(np.int32(_key_word(0)).view(np.uint32))
+        if self.key_nan:
+            word = (word & 0xFFFF0000) | 0x7FC0
+        word = word + self.key_ulp
+        self.pool[KEY_PAGE, 0, 0] = int(np.uint32(word).view(np.int32))
+
+    def step(self, input_ids, positions, kw, plant, sink, host_pack=None):
+        out = super().step(input_ids, positions, kw, plant, sink, host_pack)
+        self.write_keys(True)
+        return out
+
+    def stock(self, x, input_ids, positions, **kw):
+        out = super().stock(x, input_ids, positions, **kw)
+        self.write_keys(False)
+        return out
+
+
+class _KeySpans:
+    """A key source over the fixture's pages: one key block, two rings."""
+
+    def spans(self, host):
+        keys = np.array([KEY_PAGE, -1], np.int32), np.zeros(2, np.int32)
+        rings = np.array(RING_PAGES, np.int32), np.zeros(2, np.int32)
+        return keys, rings
+
+
+def _keys(w, f):
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    def programs(span_rows, regions):
+        lohi = tuple((lo, hi) for _, lo, hi, _ in regions)
+        kinds = tuple(k for *_, k in regions)
+
+        def save(pool, buf, pages, rows):
+            buf.copy_(
+                _t(
+                    kp.gather_spans_local(
+                        _j(pool),
+                        _j(buf),
+                        _j(pages),
+                        _j(rows),
+                        span_rows=span_rows,
+                        interpret=True,
+                    )
+                )
+            )
+
+        def swap(pool, buf, pages, rows):
+            p, b = kp.swap_spans_local(
+                _j(pool),
+                _j(buf),
+                _j(pages),
+                _j(rows),
+                span_rows=span_rows,
+                interpret=True,
+            )
+            pool.copy_(_t(p))
+            buf.copy_(_t(b))
+
+        def compare(pool, buf, pages, rows):
+            return _t(
+                kp.compare_spans_local(
+                    _j(pool),
+                    _j(buf),
+                    _j(pages),
+                    _j(rows),
+                    span_rows=span_rows,
+                    regions=lohi,
+                    kinds=kinds,
+                    interpret=True,
+                )
+            )
+
+        return save, swap, compare
+
+    parts = []
+    for name, rows, regions in w0_step.KEY_PARTS:
+        buf = torch.zeros((2, rows, WIDTH), dtype=torch.int32)
+        parts.append(
+            w0_step.SpanSave(name, rows, regions, buf, *programs(rows, regions))
+        )
+    w.keys = w0_step.KeySave(
+        wi.SpanClass("qsa_keys", None, ()), _KeySpans(), tuple(parts)
+    )
+    w._host_arrays = lambda d: {}
+    w._upload = lambda arrays: None
+    return w
+
+
+def _verdict_spy(monkeypatch):
+    seen = {}
+    verdict = w0_step.w0_check.shadow_verdict
+
+    def spy(**kw):
+        seen["v"] = verdict(**kw)
+        return seen["v"]
+
+    monkeypatch.setattr(w0_step.w0_check, "shadow_verdict", spy)
+    return seen
+
+
+def test_key_blocks_and_rings_saved_swapped_compared_and_left_as_stock(
+    monkeypatch, cpu
+):
+    f = KeyFixture(PAGES_OK)
+    w = _keys(_w0(f, Schedule()), f)
+    seen = _verdict_spy(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    assert w.verdicts == [(1, True, None)]
+    m = seen["v"].metrics
+    assert [e["unequal_words"] for e in m["written_qsa_keys.rings"]] == [0, 0]
+    assert m["written_qsa_keys.keys"][0]["unequal_words"] == 0
+    assert torch.equal(f.pool, f.stock_only())
+
+
+def test_a_ring_tag_off_fails_and_a_key_nan_fails(monkeypatch, cpu):
+    """The tags are exact; a bf16 key one step off is reported and passes
+    (no bound is ruled yet); a NaN key fails."""
+    for fixture, reason in (
+        (KeyFixture(PAGES_OK, tag_off=1), "qsa_keys.rings region 1: 1 unequal words"),
+        (KeyFixture(PAGES_OK, key_nan=True), "qsa_keys.keys region 0: NaN or inf"),
+    ):
+        w = _keys(_w0(fixture, Schedule()), fixture)
+        seen = _verdict_spy(monkeypatch)
+        _run(fixture, w, monkeypatch, cpu)
+        v = seen["v"]
+        assert not v.passed and any(reason in r for r in v.reasons), v.reasons
+        assert torch.equal(fixture.pool, fixture.stock_only())
+    f = KeyFixture(PAGES_OK, key_ulp=1)
+    w = _keys(_w0(f, Schedule()), f)
+    seen = _verdict_spy(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    keys = seen["v"].metrics["written_qsa_keys.keys"][0]
+    assert seen["v"].passed and keys["unequal_words"] == 1 and keys["max_rel"] > 0
+
+
+def test_a_key_span_on_a_gdn_page_is_refused(monkeypatch, cpu):
+    f = KeyFixture(PAGES_OK)
+    w = _keys(_w0(f, Schedule()), f)
+
+    class OnGdn(_KeySpans):
+        def spans(self, host):
+            keys, rings = super().spans(host)
+            return (np.array([PAGES_OK[0][1], -1], np.int32), keys[1]), rings
+
+    w.keys.source = OnGdn()
     assert _run(f, w, monkeypatch, cpu) is None
     assert torch.equal(f.pool, f.pool0)
 
