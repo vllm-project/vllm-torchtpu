@@ -223,7 +223,7 @@ def _refusal_cases():
 @pytest.mark.parametrize("case", _refusal_cases(), ids=lambda c: c[0])
 def test_each_condition_alone_refuses_by_name(kernel, captured_jax_op, case):
     _, layer_over, qm_over, reason = case
-    qm = SimpleNamespace(_use_adaptive_fused_moe=False, **qm_over)
+    qm = SimpleNamespace(**{"_use_adaptive_fused_moe": False, **qm_over})
     assert not mod.arm_moe_prefill_one_core(qm, _layer(**layer_over), activation="silu")
     assert not mod.moe_prefill_one_core_supported(qm)
     (got,) = mod._admission["refused"]
@@ -318,7 +318,7 @@ def test_body_branches_on_the_bucket(
 def test_gmm_branch_uses_fused_moe_gmms_own_statics(captured_jax_op, monkeypatch):
     """Buckets at or below the gate run what fused_moe_gmm runs: the same
     function with the same statics, for the settings J6p serves and others."""
-    for skip, sortfree, sparse in ((True, "auto", False), (False, "0", True)):
+    for skip, sortfree, sparse in ((True, "1", False), (False, "0", True)):
         monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1" if skip else "0")
         monkeypatch.setenv("TPU_MOE_ONEHOT_SORTFREE", sortfree)
         monkeypatch.setenv("USE_MOE_SPARSE_CORE", "1" if sparse else "0")
