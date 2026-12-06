@@ -141,6 +141,7 @@ def install(split_cls: type, wrapper_cls: type) -> None:
         return torch.nn.Module.__call__(self, *args, **kwargs)
 
     call._tpu_direct = True  # pyrefly: ignore[missing-attribute]
+    call.__wrapped__ = split_call  # pyrefly: ignore[missing-attribute]
     split_cls.__call__ = call
     wrapper_cls.__call__ = wrapper_call
 
