@@ -510,21 +510,41 @@ def test_write_set_kv_class_as_paired_planes():
 
 
 def _store(tmp_path, p, *, flags, change=None, key=None):
-    """A sidecar as Compare's store writes it, from the program's own view."""
+    """A sidecar as Compare's store (tools/store.py) writes it, from the
+    program's own view."""
     order = [arg for arg, _, _ in p.form]
     inputs = p.serve.export_key_inputs("630806cc1", flags=flags, order=order)
     inputs["call_form"] = []
-    for o in p.spec.operands:
+    for (arg, role, names), o in zip(p.form, p.spec.operands):
         shape, dtype = p.kernel_shape(o)
         inputs["call_form"].append(
-            {"arg": o.name, "role": o.role, "shape": list(shape), "dtype": dtype}
+            {
+                "arg": arg,
+                "role": role,
+                "operands": names,
+                "shape": list(shape),
+                "dtype": dtype,
+            }
         )
     inputs["static_layout"] = {n: list(v) for n, v in p.layout.items()}
     if change:
         change(inputs)
     key = key or _export_key(inputs)
-    (tmp_path / f"{key}.json").write_text(json.dumps({"key": key, "inputs": inputs}))
+    side = {
+        "key": key,
+        "inputs": inputs,
+        "outputs": [o.name for o in p.spec.outputs],
+        "out_avals": [
+            [[8 * o.shape[0], *o.shape[1:]], wp.TORCH_NP[o.dtype]]
+            for o in p.spec.outputs
+        ],
+        "fill_spec": p.fill,
+        "write_set": p.serve.write_set(),
+    }
+    (tmp_path / f"{key}.json").write_text(json.dumps(side))
     (tmp_path / f"{key}.mlirbc").write_bytes(b"module")
+    packs = np.stack([p.serve.pack_static(r)[0] for r in p.ranks])
+    np.save(tmp_path / f"{key}.static.npy", packs)
     return str(tmp_path / f"{key}.json"), key
 
 
@@ -549,7 +569,6 @@ def test_stored_module_key_checked_against_the_engine(tmp_path, monkeypatch):
         (lambda i: i.update(rev="25aa2657a"), "rev"),
         (lambda i: i["config"].update(pool_pages=1024), "config"),
         (lambda i: i["call_form"][1].update(shape=[1024, 512, 1, 4, 256]), "call_form"),
-        (lambda i: i["static_layout"].update(rank=[0, 1]), "static_layout"),
         (lambda i: i.update(flags=["--xla_tpu_a=1"]), "flags"),
         (lambda i: i.update(jax="0.0.1"), "jax"),
     ],
@@ -561,6 +580,120 @@ def test_stored_module_from_another_program_is_refused(
     side, _ = _store(tmp_path, _program(), flags=FLAGS, change=change)
     with pytest.raises(wp.W0ProgramError, match=f"'{field}'"):
         _program(module=side)
+
+
+def test_flags_compared_as_libtpu_takes_them(tmp_path, monkeypatch):
+    """A later value of a flag replaces an earlier one, on both sides."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_b=1 --xla_tpu_a=1 --xla_tpu_b=2")
+    side, _ = _store(tmp_path, _program(), flags=FLAGS)
+    assert _program(module=side).module
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_a=1 --xla_tpu_b=2 --xla_tpu_b=3")
+    with pytest.raises(
+        wp.W0ProgramError,
+        match=r"only the engine runs: \['--xla_tpu_b=3'\], only the module's: "
+        r"\['--xla_tpu_b=2'\]",
+    ):
+        _program(module=side)
+
+
+def test_stored_module_bound_without_a_build(tmp_path, monkeypatch):
+    """With a stored module the call form, outputs, fill spec, write set,
+    static layout and static packs are the store's (the step declared only,
+    no host tables built); the call runs the stored module."""
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(FLAGS))
+    side, key = _store(tmp_path, _program(), flags=FLAGS)
+    serve = FakeServe()
+
+    def built(*a):
+        raise AssertionError("a stored module's step is not built")
+
+    for name in ("jax_fn", "fill_spec", "write_set", "pack_static", "engine_shape"):
+        setattr(serve, name, built)
+    p = _program(serve, module=side)
+    q = _program()
+    assert p.form == q.form and p.spec.operands == q.spec.operands
+    assert p.spec.outputs == q.spec.outputs
+    assert p.spec.span_classes == q.spec.span_classes
+    assert p.spec.gdn_fill == q.spec.gdn_fill
+    seen = {}
+
+    def stored(module, got, axis, ranks):
+        seen.update(module=module, key=got["key"], axis=axis, ranks=ranks)
+        return lambda *args: tuple(str(a.dtype) for a in args)
+
+    monkeypatch.setattr(wp, "stored_call", stored)
+    names = [arg for arg, _, _ in p.form]
+    args = [jnp.zeros((8,), jnp.int32) for _ in names]
+    dtypes = p.jax_fn(None, "d")(*args)
+    assert seen == dict(
+        module=str(tmp_path / f"{key}.mlirbc"), key=key, axis="d", ranks=8
+    )
+    assert len(dtypes) == len(names)
+    assert p.static_tables(torch.device("cpu"), 3)["serve:static"][128].item() == 3
+    # A store holding rank 0's pack alone (tools/store.py) serves rank 0 only.
+    packs = tmp_path / f"{key}.static.npy"
+    np.save(packs, np.load(packs)[0])
+    assert p.static_tables(torch.device("cpu"), 0)["serve:static"][128].item() == 0
+    with pytest.raises(wp.W0ProgramError, match="rank 0's static pack alone"):
+        p.static_tables(torch.device("cpu"), 3)
+    np.save(packs, np.zeros((8, 128), np.int32))
+    with pytest.raises(wp.W0ProgramError, match="lay out unlike"):
+        p.static_tables(torch.device("cpu"), 3)
+
+
+def _exported(fn, avals):
+    from jax import export
+
+    return export.export(jax.jit(fn), platforms=("cpu",))(*avals)
+
+
+def test_stored_call_runs_the_stored_module_at_the_call_form(tmp_path):
+    """The lowered module alone (Exported.mlir_module_serialized) called in
+    the call form: an argument the module dropped is passed over, and a
+    module whose signature differs from the call form is refused."""
+    from jax.sharding import AbstractMesh, Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    sh = NamedSharding(AbstractMesh((1,), ("d",)), P("d"))
+
+    def step(*args):
+        a, _unread, b = args
+        return a * 2 + b.astype(jnp.int32), jnp.sum(a, axis=1, keepdims=True)
+
+    form = [((4, 8), "int32"), ((2,), "uint32"), ((4, 8), "bfloat16")]
+    avals = [jax.ShapeDtypeStruct(s, jnp.dtype(d), sharding=sh) for s, d in form]
+    exp = _exported(step, avals)
+    assert exp.module_kept_var_idx == (0, 2)
+    module = tmp_path / "k.mlirbc"
+    module.write_bytes(exp.mlir_module_serialized)
+    side = {
+        "inputs": {
+            "call_form": [
+                {"arg": f"a{i}", "shape": list(s), "dtype": d}
+                for i, (s, d) in enumerate(form)
+            ]
+        },
+        "out_avals": [[list(a.shape), str(a.dtype)] for a in exp.out_avals],
+    }
+    call = wp.stored_call(str(module), side, "d", 1, platforms=("cpu",))
+    a = jnp.arange(32, dtype=jnp.int32).reshape(4, 8)
+    z = jnp.zeros((2,), jnp.uint32)
+    b = jnp.ones((4, 8), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:1]), ("d",))
+    s = NamedSharding(mesh, P("d"))
+    got = jax.jit(call, in_shardings=(s,) * 3, out_shardings=(s, s))(a, z, b)
+    for g, w in zip(got, step(a, z, b)):
+        assert np.array_equal(np.asarray(g), np.asarray(w))
+    wrong = dict(side, out_avals=[[[4, 9], "int32"], side["out_avals"][1]])
+    with pytest.raises(wp.W0ProgramError, match="results"):
+        wp.stored_call(str(module), wrong, "d", 1, platforms=("cpu",))
+    calls = side["inputs"]["call_form"]
+    wrong = dict(
+        side,
+        inputs={"call_form": [*calls[:2], dict(calls[2], dtype="float32")]},
+    )
+    with pytest.raises(wp.W0ProgramError, match="argument 2"):
+        wp.stored_call(str(module), wrong, "d", 1, platforms=("cpu",))
 
 
 def test_rank_order_from_the_stored_module_and_checked(tmp_path, monkeypatch):
@@ -689,6 +822,10 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
             "    def __init__(self, cfg, ranks=8):\n"
             "        SEEN['cfg'] = cfg\n"
             "        raise RuntimeError('stand-in stops here')\n"
+            "    @classmethod\n"
+            "    def declared(cls, cfg, ranks=8):\n"
+            "        SEEN['declared'] = cfg\n"
+            "        raise RuntimeError('declared stand-in stops here')\n"
         )
         plan = root / "plan.json"
         plan.write_text(json.dumps({"steps": [{"name": "s", "config": {"rows": 256}}]}))
@@ -714,6 +851,16 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
                 )
             seen = sys.modules["bottomup.compose.step_serve"].SEEN["cfg"]
             assert seen["mesh_order"] == list(order)
+            # A program file naming a stored module declares the step only.
+            with open(f) as fh:
+                d = json.load(fh)
+            d["module"] = str(root / "k.json")
+            g = root / "w0m.json"
+            g.write_text(json.dumps(d))
+            with pytest.raises(RuntimeError, match="declared stand-in"):
+                wp.StepServeProgram.load(
+                    str(g), _binding(), mesh=None, axis="ep", mesh_order=order
+                )
         else:
             with pytest.raises(wp.W0ProgramError, match="no mesh_order"):
                 wp.StepServeProgram.load(

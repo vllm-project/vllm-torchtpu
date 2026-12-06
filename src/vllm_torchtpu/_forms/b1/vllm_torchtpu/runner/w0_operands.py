@@ -242,8 +242,8 @@ def check_fills(program: Any) -> None:
     if host and not program.host_ready:
         raise W0BindError(
             f"W0 program has {len(host)} host-filled operands "
-            f"({', '.join(o.name for o in host[:6])}, ...) and no host builder the "
-            "engine can call"
+            f"({', '.join(o.name for o in host)}) and no host builder the engine "
+            "can call"
         )
 
 

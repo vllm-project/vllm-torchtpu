@@ -34,12 +34,17 @@ context's block tables). ``kv_source`` is None until those per-pair KV
 tables exist. ``serve_ok`` is False: no walked snap is bound yet.
 
 The stored module (L293): the program file's ``module`` names the sidecar
-``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. At load its
-key must be ``export_key`` of its own inputs, and every input the engine can
-derive must equal the engine's: the REV, the config, the call order and
-each argument's shape and dtype, the operand avals, the tables, the static
-layout, the libtpu flags the engine runs under, the jax, jaxlib and libtpu
-versions, and the parts' signatures where this process built the parts.
+``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. The step is
+then declared only (``StepServe.declared``, no kernel traced), and the call
+form, outputs, static layout, fill spec and write set are the sidecar's. At
+load its key must be ``export_key`` of its own inputs, and every input the
+engine can derive must equal the engine's: the REV, the config, the rank at
+each mesh index, the call order and each argument's shape and dtype, the
+operand avals, the tables, the libtpu flags the engine runs under, and the
+jax, jaxlib and libtpu versions (the parts' signatures only where this
+process built the parts). Each rank's static pack is checked against the
+stored layout when it is laid. The call runs the stored module
+(``stored_call``), never a build of this process.
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ import dataclasses
 import importlib
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -82,9 +88,18 @@ BITCAST_AS = {"uint32": torch.int32}
 TORCH_NP = {t: n for n, t in TORCH_DTYPES.items()}
 
 
+def effective_flags(flags) -> list[str]:
+    """``flags`` as libtpu takes them (a later value of a flag replaces an
+    earlier one), sorted."""
+    last = {}
+    for f in flags:
+        last[f.split("=", 1)[0]] = f
+    return sorted(last.values())
+
+
 def libtpu_flags() -> list[str]:
     """The libtpu flags this process runs under."""
-    return os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    return effective_flags(os.environ.get("LIBTPU_INIT_ARGS", "").split())
 
 
 def _norm(x: Any) -> Any:
@@ -222,7 +237,11 @@ class StepServeProgram:
             pool_pages=binding.pool_pages,
             **words,
         )
-        serve = ss.StepServe(cfg, ranks=binding.tp)
+        # A stored module's step is declared only (no kernel traced, L293).
+        if conf.module:
+            serve = ss.StepServe.declared(cfg, ranks=binding.tp)
+        else:
+            serve = ss.StepServe(cfg, ranks=binding.tp)
         return cls(
             serve,
             binding,
@@ -259,10 +278,33 @@ class StepServeProgram:
             n: (tuple(int(d) for d in shape), dtype_name(dtype))
             for n, shape, dtype in serve.inputs
         }
-        self._call, form, want = serve.jax_fn(mesh, axis)
+        self.side = None
+        if conf.module:
+            with open(conf.module) as fh:
+                self.side = json.load(fh)
+        if self.side is not None:
+            # The stored module's call form, outputs, static layout, fill spec
+            # and write set as its sidecar records them (Compare's
+            # tools/store.py); jax_fn calls the module itself.
+            self._call = None
+            calls = self.side["inputs"]["call_form"]
+            form = [(c["arg"], c["role"], c["operands"]) for c in calls]
+            want = list(self.side["outputs"])
+            self.layout = {
+                n: (int(v[0]), int(v[1]))
+                for n, v in self.side["inputs"]["static_layout"].items()
+            }
+            (pack,) = (c for c in calls if c["arg"] == static_pack)
+            self._pack_words = int(pack["shape"][0])
+            fill = self.fill = self.side["fill_spec"]
+            writes = self.side["write_set"]
+        else:
+            self._call, form, want = serve.jax_fn(mesh, axis)
+            pack0, self.layout = serve.pack_static(self.ranks[0])
+            self._pack_words = int(pack0.size)
+            fill = self.fill = serve.fill_spec(self.ranks[0])
+            writes = serve.write_set()
         self.form = [(arg, role, list(names)) for arg, role, names in form]
-        self._pack0, self.layout = serve.pack_static(self.ranks[0])
-        fill = self.fill = serve.fill_spec(self.ranks[0])
         self.fill_rules: dict[str, Any] = {}
         self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
         self.bitcasts: dict[str, str] = {}
@@ -318,7 +360,7 @@ class StepServeProgram:
             operands=tuple(operands),
             outputs=outputs,
             pad_contracts=wi.PAD_CONTRACTS,
-            span_classes=tuple(span_class(w) for w in serve.write_set()),
+            span_classes=tuple(span_class(w) for w in writes),
             gdn_m=int(serve.cfg.get("gdn", {}).get("m", 1)),
             package=conf.root,
             rev=conf.rev,
@@ -368,8 +410,15 @@ class StepServeProgram:
             fields.append("rank_order")
             mine.setdefault("rank_order", list(self.rank_order))
         bad = [f for f in fields if _norm(mine.get(f)) != _norm(stored.get(f))]
-        if sorted(mine["flags"]) != sorted(stored.get("flags") or []):
+        flags = effective_flags(stored.get("flags") or [])
+        detail = ""
+        if mine["flags"] != flags:
             bad.append("flags")
+            engine, module = set(mine["flags"]), set(flags)
+            detail = (
+                f"; flags only the engine runs: {sorted(engine - module)}, only "
+                f"the module's: {sorted(module - engine)}"
+            )
         form = [
             {"arg": c["arg"], "shape": list(c["shape"]), "dtype": str(c["dtype"])}
             for c in stored.get("call_form") or []
@@ -379,7 +428,7 @@ class StepServeProgram:
         if bad:
             raise W0ProgramError(
                 f"the stored module {key} ({sidecar}) was not made from this program: "
-                f"{bad} differ"
+                f"{bad} differ{detail}"
             )
         module = os.path.join(os.path.dirname(sidecar), f"{key}.mlirbc")
         if not os.path.exists(module):
@@ -420,7 +469,7 @@ class StepServeProgram:
                 )
             return wi.OperandSlot(arg, "pool", b.pool_shape, wi.POOL_DTYPE)
         if role == "table" and arg == self.static_pack:
-            return wi.OperandSlot(arg, "static", (int(self._pack0.size),), torch.int32)
+            return wi.OperandSlot(arg, "static", (self._pack_words,), torch.int32)
         if role == "table":
             return wi.OperandSlot(
                 arg,
@@ -436,8 +485,14 @@ class StepServeProgram:
         if role == "expert":
             shape, dtype = self.inputs[arg]
             # StepServe from 219804042 takes a routed expert's w13 as the engine
-            # holds it and views it at the kernel's split inside jax_fn.
-            if hasattr(self.serve, "engine_shape"):
+            # holds it and views it at the kernel's split inside jax_fn. A
+            # stored module's call form records that shape (engine_shape on a
+            # declared step builds the host tables).
+            if self.side is not None:
+                calls = self.side["inputs"]["call_form"]
+                (c,) = (c for c in calls if c["arg"] == arg)
+                shape = tuple(int(d) for d in c["shape"])
+            elif hasattr(self.serve, "engine_shape"):
                 shape = tuple(int(d) for d in self.serve.engine_shape(arg))
             self.kernel_shapes[arg] = (shape, dtype)
             return wi.OperandSlot(arg, "expert", (), None)
@@ -461,9 +516,13 @@ class StepServeProgram:
         return wi.FILL_HOST
 
     def step_table_len(self, name: str) -> int:
-        """A step table's operand length, as Compare lays its tables: the
-        larger of its entries at rank 0 and its cap, at least the table
-        minimum (``emit.table_len``)."""
+        """A step table's operand length: the stored module's, else as
+        Compare lays its tables, the larger of its entries at rank 0 and its
+        cap, at least the table minimum (``emit.table_len``)."""
+        if self.side is not None:
+            calls = self.side["inputs"]["call_form"]
+            (c,) = (c for c in calls if c["arg"] == name)
+            return int(c["shape"][0])
         t = self.serve.db.tables(0)
         size = int(np.asarray(t[name]).size) if name in t else 0
         cap = max(int(b.table_caps.get(name) or 0) for b in self.serve.builts)
@@ -472,15 +531,43 @@ class StepServeProgram:
     # Binding ----------------------------------------------------------------------
 
     def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]:
-        pack, layout = self.serve.pack_static(self.ranks[rank])
-        if layout != self.layout:
+        """Rank ``rank``'s static pack as the static operand, at the program's
+        layout and words, which the entry slices every rank by: the stored
+        module's (``stored_static``), else ``pack_static`` at rank 0's
+        layout."""
+        if self.side is not None:
+            pack, layout = self.stored_static(rank), self.layout
+        else:
+            pack, layout = self.serve.pack_static(self.ranks[rank])
+        layout = {n: (int(v[0]), int(v[1])) for n, v in layout.items()}
+        if layout != self.layout or int(np.asarray(pack).size) != self._pack_words:
             raise W0ProgramError(
-                f"rank {rank}'s static tables lay out unlike rank 0's, which the "
-                "entry slices every rank by"
+                f"rank {rank}'s static tables lay out unlike the program's "
+                f"({int(np.asarray(pack).size)} words at {layout}, the program "
+                f"{self._pack_words} at {self.layout})"
             )
         return {
             self.static_pack: torch.from_numpy(np.asarray(pack, np.int32)).to(device)
         }
+
+    def stored_static(self, rank: int) -> np.ndarray:
+        """TP rank ``rank``'s static pack as the store wrote it beside the
+        module (``<key>.static.npy``: one row a TP rank, or rank 0's alone).
+        The builder's host tables are not run at load: on the VM rank 0's ran
+        27 min and grew past 93 GB without finishing."""
+        if self.module is None:
+            raise W0ProgramError("no stored module is bound")
+        path = os.path.splitext(self.module)[0] + ".static.npy"
+        if not os.path.exists(path):
+            raise W0ProgramError(f"the stored module's static pack {path} is missing")
+        packs = np.load(path)
+        if packs.ndim == 1:
+            if rank != 0:
+                raise W0ProgramError(
+                    f"{path} holds rank 0's static pack alone, not rank {rank}'s"
+                )
+            return packs
+        return packs[rank]
 
     def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]:
         """Compare's packer over the engine's tensors (``tensors.get``) at
@@ -598,6 +685,11 @@ class StepServeProgram:
         }
         ranks = len(self.ranks)
         call = self._call
+        if call is None:
+            module, side = self.module, self.side
+            if module is None or side is None:
+                raise W0ProgramError("no stored module is bound")
+            call = stored_call(module, side, axis, ranks)
 
         def fn(*args):
             args = list(args)
@@ -608,6 +700,119 @@ class StepServeProgram:
             return tuple(call(*args))
 
         return fn
+
+
+# MLIR element types of the stored module's signature, as numpy names.
+MLIR_DTYPES = {
+    "i1": "bool",
+    "i8": "int8",
+    "ui8": "uint8",
+    "i16": "int16",
+    "i32": "int32",
+    "ui32": "uint32",
+    "bf16": "bfloat16",
+    "f16": "float16",
+    "f32": "float32",
+    "f8E4M3FN": "float8_e4m3fn",
+}
+
+
+def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
+    out = []
+    for t in re.findall(r"tensor<([^>]*)>", text):
+        *dims, elem = t.split("x")
+        out.append((tuple(int(d) for d in dims), MLIR_DTYPES.get(elem, elem)))
+    return out
+
+
+def main_signature(text: str, n_args: int):
+    """([(call argument index, global shape, dtype)] of the arguments the
+    module's ``main`` takes, [(global shape, dtype)] of its results), from
+    the printed module: an argument's index from its ``loc("args[i]")`` (a
+    call of ``*args`` names each so), else its position where ``main``
+    takes all ``n_args``; raises otherwise."""
+    head = next(ln for ln in text.splitlines() if "func.func public @main(" in ln)
+    args_text, _, results_text = head.partition(") -> ")
+    found = []
+    for seg in args_text.split("%arg")[1:]:
+        m = re.search(r'loc\("args\[(\d+)\]"\)', seg)
+        found.append((m.group(1) if m else "", *_tensor_types(seg)[0]))
+    if all(i for i, _, _ in found):
+        args = [(int(i), s, d) for i, s, d in found]
+    elif len(found) == n_args:
+        args = [(pos, s, d) for pos, (_, s, d) in enumerate(found)]
+    else:
+        raise W0ProgramError(
+            f"the stored module's main takes {len(found)} arguments without "
+            f"naming which of the call form's {n_args}"
+        )
+    return args, _tensor_types(results_text)
+
+
+def stored_call(
+    module: str, side: dict, axis: str, ranks: int, platforms=("tpu",)
+) -> Any:
+    """The stored module as a function of the call form (L293). The module
+    (``<key>.mlirbc``, ``Exported.mlir_module_serialized``) is called through
+    an Exported laid out for the call form: each argument the call form's
+    (the ranks' blocks on the leading axis, sharded on ``axis``), each
+    result the sidecar's ``out_avals`` sharded the same way, the arguments
+    the module's ``main`` keeps. Raises where ``main``'s arguments or results
+    differ from the call form's or the sidecar's."""
+    import jax
+    import jax.numpy as jnp
+    from jax import export
+    from jax.sharding import AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    sh = NamedSharding(AbstractMesh((ranks,), (axis,)), P(axis))
+    ins = [
+        jax.ShapeDtypeStruct(
+            (ranks * int(c["shape"][0]), *(int(d) for d in c["shape"][1:])),
+            jnp.dtype(c["dtype"]),
+            sharding=sh,
+        )
+        for c in side["inputs"]["call_form"]
+    ]
+    outs = [(tuple(int(d) for d in s), jnp.dtype(t)) for s, t in side["out_avals"]]
+
+    def layout(*args):
+        # Every argument read (so the layout keeps them all), the results
+        # zeros of the stored shapes.
+        s = jnp.zeros((), jnp.float32)
+        for a in args:
+            s = s + jnp.sum(a.astype(jnp.float32) * 0)
+        return tuple(jnp.zeros(shape, t) + s.astype(t) for shape, t in outs)
+
+    laid = export.export(
+        jax.jit(layout, in_shardings=(sh,) * len(ins), out_shardings=(sh,) * len(outs)),
+        platforms=platforms,
+    )(*ins)
+    with open(module, "rb") as fh:
+        blob = fh.read()
+    exp = dataclasses.replace(
+        laid,
+        fun_name="w0_" + os.path.splitext(os.path.basename(module))[0],
+        mlir_module_serialized=blob,
+    )
+    args, results = main_signature(exp.mlir_module(), len(ins))
+    kept = tuple(i for i, _, _ in args)
+    form = [(tuple(a.shape), str(a.dtype)) for a in ins]
+    bad = [
+        f"argument {i}: module {s} {d}, call form "
+        + (f"{form[i][0]} {form[i][1]}" if i < len(form) else "none")
+        for i, s, d in args
+        if i >= len(form) or (s, d) != form[i]
+    ]
+    want = [(s, str(t)) for s, t in outs]
+    if results != want:
+        bad.append(f"results: module {results}, sidecar {want}")
+    if bad or list(kept) != sorted(set(kept)):
+        raise W0ProgramError(
+            f"the stored module {module} does not take the call form: "
+            + ("; ".join(bad[:6]) or f"arguments {kept}")
+        )
+    return dataclasses.replace(exp, module_kept_var_idx=kept).call
 
 
 def span_class(w: dict) -> wi.SpanClass:
