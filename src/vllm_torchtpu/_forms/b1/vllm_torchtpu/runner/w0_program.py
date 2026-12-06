@@ -397,6 +397,7 @@ class StepServeProgram:
                 period=int(g["period"]),
                 layers=tuple(int(x) for x in g["layers"]),
             )
+        self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.kv_source = kv_source_of(operands, writes, binding)
         self.key_source = key_source_of(operands, writes, binding)
         self.module = None
@@ -899,6 +900,9 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
 
 
 DERIVED_WRITE_SET = "derived_write_set"
+# The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
+# "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
+LAYOUT_KEY = "layout"
 
 
 def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:

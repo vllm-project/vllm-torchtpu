@@ -1039,3 +1039,50 @@ def test_gdn_spans_and_untouched_sample():
     # Only request 0's entries 0-2 are wholly past (request 1 has none, 2 is a pad).
     assert sorted(p for p in got[1:] if p >= 0) == [100, 101, 102]
     assert got[1:].count(-1) == 2
+
+
+def test_mesh_layout_from_the_device_objects():
+    """Flash Ruling 144 L687: the layout line read from the mesh's devices
+    (each mesh index's rank, device id, coordinates and core); a stored
+    bench layout's rank-to-device difference is reported, not refused."""
+    coords = [(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0)]
+    coords += [(0, 1, 0), (0, 1, 0), (1, 1, 0), (1, 1, 0)]
+    devices = [
+        SimpleNamespace(id=d, coords=coords[d], core_on_chip=d % 2) for d in range(8)
+    ]
+    mesh = SimpleNamespace(devices=np.array(devices, dtype=object))
+    order = (0, 1, 6, 7, 2, 3, 4, 5)
+    rows = w0_step.mesh_layout(mesh, order)
+    assert rows[2] == {
+        "mesh_index": 2,
+        "rank": 6,
+        "device_id": 2,
+        "coords": [1, 0, 0],
+        "core": 0,
+    }
+    # The engine's placement: rank r on device [0, 1, 4, 5, 6, 7, 2, 3][r],
+    # the mesh in ascending device id.
+    on = {r["rank"]: r["device_id"] for r in rows}
+    assert [on[r] for r in range(8)] == [0, 1, 4, 5, 6, 7, 2, 3]
+    assert [r["device_id"] for r in rows] == list(range(8))
+    line = w0_step.layout_line(rows)
+    assert line.startswith("m0 rank 0 device 0 coords (0, 0, 0) core 0; m1 rank 1")
+    assert "m6 rank 4 device 6 coords (1, 1, 0) core 0" in line
+    assert w0_step.layout_differences(rows, [dict(r) for r in rows]) == []
+    assert w0_step.layout_differences(rows, None) == [
+        "the stored module records no layout"
+    ]
+    # A bench that put rank r at mesh index r on device r.
+    bench = [dict(r, rank=r["mesh_index"]) for r in rows]
+    diff = w0_step.layout_differences(rows, bench)
+    assert diff[0].startswith(
+        "rank-to-device differs: rank 2 on device 4 live, 2 stored"
+    )
+    assert diff[1] == (
+        "rank at each mesh index [0, 1, 6, 7, 2, 3, 4, 5] live, "
+        "[0, 1, 2, 3, 4, 5, 6, 7] stored"
+    )
+    bare = SimpleNamespace(devices=np.array([SimpleNamespace(id=0)], dtype=object))
+    assert w0_step.layout_line(w0_step.mesh_layout(bare, (0,))) == (
+        "m0 rank 0 device 0 coords unavailable core unavailable"
+    )

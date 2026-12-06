@@ -330,6 +330,9 @@ class Program(Protocol):
     # Where the compressed-key class's key blocks and rings come from
     # (runner/w0_tables.py ``KeySource``); None while there is no such source.
     key_source: Any
+    # The stored module's bench layout (mesh index, rank, device id, coords,
+    # core; Flash Ruling 144 L687); None when it records none.
+    stored_layout: Any
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -554,6 +557,7 @@ class TestDoubleProgram:
     host_ready = True
     kv_source = None
     key_source = None
+    stored_layout = None
     rank_order = None
 
     def __init__(

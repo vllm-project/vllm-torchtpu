@@ -265,6 +265,61 @@ def check_placement(order, rank: int, mesh_index) -> None:
         )
 
 
+def mesh_layout(mesh, order) -> list[dict]:
+    """The EP mesh as the live process holds it (Flash Ruling 144 L687): for
+    each mesh index, the rank there (``order``) and its device's id, chip
+    coordinates and core, read from the mesh's device objects
+    (``mesh_utils.device_chip_coords``; "unavailable" where a device does
+    not expose one)."""
+    from vllm_torchtpu.distributed.mesh_utils import device_chip_coords
+
+    rows = []
+    for m, (dev, coords, core) in enumerate(device_chip_coords(mesh.devices.flat)):
+        rows.append(
+            {
+                "mesh_index": m,
+                "rank": int(tuple(order)[m]),
+                "device_id": int(dev),
+                "coords": list(coords) if isinstance(coords, tuple) else None,
+                "core": core if isinstance(core, int) else None,
+            }
+        )
+    return rows
+
+
+def layout_line(rows) -> str:
+    """One line of a layout: mesh index, rank, device id, coordinates, core."""
+    return "; ".join(
+        f"m{r['mesh_index']} rank {r['rank']} device {r['device_id']} coords "
+        f"{tuple(r['coords']) if r.get('coords') is not None else 'unavailable'} "
+        f"core {r['core'] if r.get('core') is not None else 'unavailable'}"
+        for r in rows
+    )
+
+
+def layout_differences(live, stored) -> list[str]:
+    """Where the stored module's bench layout differs from the live one: the
+    device of each rank, then the rank at each mesh index. Logged, never
+    refused (L687: a difference voids timing comparisons, not values)."""
+    if stored is None:
+        return ["the stored module records no layout"]
+    out = []
+    dev_live = {int(r["rank"]): int(r["device_id"]) for r in live}
+    dev_stored = {int(r["rank"]): int(r["device_id"]) for r in stored}
+    moved = [
+        f"rank {k} on device {dev_live.get(k)} live, {dev_stored.get(k)} stored"
+        for k in sorted(set(dev_live) | set(dev_stored))
+        if dev_live.get(k) != dev_stored.get(k)
+    ]
+    if moved:
+        out.append("rank-to-device differs: " + ", ".join(moved))
+    at_live = [int(r["rank"]) for r in sorted(live, key=lambda r: r["mesh_index"])]
+    at_stored = [int(r["rank"]) for r in sorted(stored, key=lambda r: r["mesh_index"])]
+    if at_live != at_stored:
+        out.append(f"rank at each mesh index {at_live} live, {at_stored} stored")
+    return out
+
+
 def mode_and_schedule() -> tuple[str, Schedule]:
     return w0_check.parse_options(envs.VLLM_TPU_W0)
 
@@ -1093,6 +1148,7 @@ class W0:
 
         self.mesh_order = tuple(int(r) for r in ep_rank_order())
         check_placement(self.mesh_order, int(tp.rank_in_group), ep_mesh_index())
+        self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
         backbone = runner.model.model
@@ -1152,6 +1208,19 @@ class W0:
         )
         pspec = program.spec
         check_mesh_order(self.mesh_order, program.rank_order)
+        if int(tp.rank_in_group) == 0:
+            stored = program.stored_layout
+            diff = layout_differences(self.layout, stored)
+            logger.info(
+                "q38 W0 layout (live process): %s; the stored module's bench layout: "
+                "%s; %s",
+                layout_line(self.layout),
+                layout_line(stored) if stored is not None else "not recorded",
+                "; ".join(diff) + " (timing comparisons with the bench void, values "
+                "stand)"
+                if diff
+                else "rank-to-device and mesh order equal",
+            )
         check_walk_order(self.mode, pspec.walk_order, self.mesh_order)
         gdn_class = check_spec(
             pspec,
