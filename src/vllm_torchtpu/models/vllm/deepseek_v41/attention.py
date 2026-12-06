@@ -44,6 +44,9 @@ class DeepseekV41Attention(nn.Module):
     ``[T, D] -> [T, head_dim]``) and ``rotate`` is the identity, so DSpark can
     run end to end on CPU and TPU. No SWA/MLA math, RoPE, or KV-cache access
     happens here; those belong to the real DeepSeek-V4.1 attention PR.
+    The projections are random-init (no checkpoint key loads them), so outputs
+    are placeholders, not fail-fast errors: this stub must never be registered
+    or served.
     """
 
     def __init__(

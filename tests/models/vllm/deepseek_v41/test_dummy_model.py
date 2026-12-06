@@ -89,7 +89,11 @@ def test_dummy_model_and_sublayer_guards(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_dummy_sublayers_load_sink_and_mhc_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In-tree dummy attention keeps the TP-sliced ``attn_sink`` loader."""
+    """In-tree dummy attention wires ``load_attention_sink`` for ``attn_sink``.
+
+    Runs at TP=1, so no slicing happens here; the TP=2 sink slice is covered by
+    ``test_dspark_pad_shared_expert_and_routed_expert_weight_loading``.
+    """
     _patch_stub_dspark_submodules(monkeypatch, patch_decoder_sublayers=False)
     cfg = _make_stub_dspark_vllm_config()
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")

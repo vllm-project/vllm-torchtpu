@@ -22,7 +22,7 @@ once its sibling modules (attention, cache, metadata, MoE, CED, Engram) merge.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -35,6 +35,7 @@ from vllm.model_executor.kernels.mhc.torch import (
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import load_attention_sink
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v41.nvidia import model as upstream
 
 from .attention import DeepseekV41Attention
@@ -46,44 +47,6 @@ _MHC_SCALE_DIM: int = 3
 
 def _param(shape: int | tuple[int, ...]) -> nn.Parameter:
     return nn.Parameter(torch.empty(shape, dtype=torch.float32), requires_grad=False)
-
-
-def _extract_target_layer_ids(config: object) -> Sequence[int] | None:
-    if isinstance(config, dict):
-        return config.get("target_layer_ids")
-    return getattr(config, "target_layer_ids", None)
-
-
-def resolve_draft_target_layers(
-    hf_config: object,
-) -> tuple[tuple[int, ...], bool]:
-    """Return ``(target_layer_ids, uses_one_based_aux_ids)`` from ``hf_config``.
-
-    Same priority as ``spec_decode.utils.normalize_draft_config`` (which the
-    DFlash/DSpark proposer uses to tag and concatenate the target aux states):
-    an existing ``dflash_config.target_layer_ids`` wins, then 1-based
-    ``eagle_aux_hidden_state_layer_ids``, then ``dspark_target_layer_ids`` /
-    ``target_layer_ids``. Diverging here would feed ``main_proj`` the wrong
-    aux layers without any shape error.
-    """
-    dflash_ids = _extract_target_layer_ids(getattr(hf_config, "dflash_config", None))
-    if dflash_ids:
-        return tuple(int(idx) for idx in dflash_ids), False
-    eagle_aux_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
-    if eagle_aux_ids:
-        resolved = tuple(int(idx) - 1 for idx in eagle_aux_ids)
-        if any(idx < 0 for idx in resolved):
-            raise ValueError(
-                "eagle_aux_hidden_state_layer_ids must be 1-based layer indices "
-                f"(>= 1), got {tuple(eagle_aux_ids)}."
-            )
-        return resolved, True
-    raw_ids = getattr(hf_config, "dspark_target_layer_ids", None) or getattr(
-        hf_config, "target_layer_ids", None
-    )
-    if raw_ids:
-        return tuple(int(idx) for idx in raw_ids), False
-    return (), False
 
 
 def validate_draft_tp(vllm_config: VllmConfig) -> None:
@@ -108,7 +71,11 @@ def collapse(hidden_states: Tensor, pre_mix: Tensor) -> Tensor:
 
 
 def get_mhc_post_op() -> Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]:
-    """Return the mHC post-recombination op (CPU torch fallback in dummy model)."""
+    """Return the mHC post-recombination op (``mhc_post_torch`` on every device).
+
+    ``mhc_post_torch`` is the only implementation in this dummy model; the full
+    ``model.py`` returns the mesh-registered Pallas op on TPU.
+    """
     return mhc_post_torch
 
 
@@ -163,7 +130,9 @@ class _DummyMoE(nn.Module):
     Keeps the routing metadata ``populate_moe_parameters`` reads
     (``n_routed_experts``, ``experts.top_k``, ``use_native_mega_moe``) while
     ``forward`` is a single dense ``[T, D] -> [T, D]`` projection with no
-    routing, so DSpark can run end to end on CPU and TPU.
+    routing, so DSpark can run end to end on CPU and TPU. ``dummy_proj`` is
+    random-init (no checkpoint key loads it), so outputs are placeholders, not
+    fail-fast errors: this dummy must never be registered or served.
     """
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "layers.0.ffn") -> None:
@@ -173,7 +142,7 @@ class _DummyMoE(nn.Module):
         self.use_native_mega_moe: bool = False
         n_routed_experts = int(hf_config.n_routed_experts)
         n_activated_experts = int(hf_config.num_experts_per_tok)
-        if upstream.extract_layer_index(prefix) >= int(hf_config.num_hidden_layers):
+        if extract_layer_index(prefix) >= int(hf_config.num_hidden_layers):
             n_routed_experts = int(
                 getattr(hf_config, "dspark_n_routed_experts", 0) or n_routed_experts
             )
@@ -455,6 +424,5 @@ __all__ = [
     "get_mhc_post_op",
     "mhc_post",
     "populate_moe_parameters",
-    "resolve_draft_target_layers",
     "validate_draft_tp",
 ]

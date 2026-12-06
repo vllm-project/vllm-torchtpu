@@ -444,7 +444,7 @@ def _seed_model_params(module: nn.Module, seed: int, dev: torch.device) -> None:
 def test_barrel_exports_match_public_symbols() -> None:
     exports = dsv41_pkg.__all__
     assert len(exports) == len(set(exports))
-    assert set(_EXPECTED_BARREL_EXPORTS).issubset(exports)
+    assert set(exports) == set(_EXPECTED_BARREL_EXPORTS)
     for symbol in _EXPECTED_BARREL_EXPORTS:
         assert getattr(dsv41_pkg, symbol) is not None
 
@@ -552,6 +552,28 @@ def test_dspark_rejects_checkpoint_stage_count_mismatch(
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
     for stage in range(2):
         dspark.load_weights([(f"mtp.{stage}.attn.attn_sink", sink.clone())])
+    with pytest.raises(ValueError, match="must match"):
+        dspark.process_weights_after_loading()
+
+    # A stage missing from the middle ({0, 2} for 3 layers): crash too, even
+    # though max(stage) + 1 == num_layers.
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    for stage in (0, 2):
+        dspark.load_weights([(f"mtp.{stage}.attn.attn_sink", sink.clone())])
+    with pytest.raises(ValueError, match=r"stage\(s\) \[0, 2\].*must match"):
+        dspark.process_weights_after_loading()
+
+    # A stage that only ships head-stack weights (mtp.1.norm) does not count
+    # as a loaded decoder layer.
+    dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    dspark.load_weights(
+        [
+            ("mtp.0.attn.attn_sink", sink.clone()),
+            ("mtp.1.norm.weight", torch.ones(16)),
+            ("mtp.2.attn.attn_sink", sink.clone()),
+        ]
+    )
+    assert dspark._loaded_mtp_stages == {0, 2}
     with pytest.raises(ValueError, match="must match"):
         dspark.process_weights_after_loading()
 
@@ -697,11 +719,22 @@ def test_dspark_construction_head_options_and_expert_isolation(
     dspark_ep = DSparkDeepseekV41ForCausalLM(vllm_config=ep_cfg, prefix="draft_ep")
     assert dspark_ep.num_local_physical_experts == 2
 
-    bad_cfg = _make_stub_dspark_vllm_config(
-        sliding_window=2, num_spec=2, lookahead_tokens=3
+    # Each side of the window check trips on its own, and the boundary
+    # (block == window) is accepted.
+    for window, num_spec, lookahead in (
+        (3, 2, 4),  # only query_block_size > window (num_spec + 1 == window)
+        (3, 3, 3),  # only num_spec + 1 > window (query_block_size == window)
+        (2, 2, 3),  # both sides exceed the window
+    ):
+        bad_cfg = _make_stub_dspark_vllm_config(
+            sliding_window=window, num_spec=num_spec, lookahead_tokens=lookahead
+        )
+        with pytest.raises(ValueError, match="exceeds sliding window"):
+            DSparkDeepseekV41ForCausalLM(vllm_config=bad_cfg, prefix="draft")
+    edge_cfg = _make_stub_dspark_vllm_config(
+        sliding_window=3, num_spec=2, lookahead_tokens=3
     )
-    with pytest.raises(ValueError, match="exceeds sliding window"):
-        DSparkDeepseekV41ForCausalLM(vllm_config=bad_cfg, prefix="draft")
+    DSparkDeepseekV41ForCausalLM(vllm_config=edge_cfg, prefix="draft")
 
     bad_tp_cfg = _make_stub_dspark_vllm_config(tp_size=2, draft_tp_size=1)
     with pytest.raises(
@@ -830,9 +863,15 @@ def test_dspark_rejects_non_positive_eagle_aux_layer_ids(
     delattr(cfg.model_config.hf_config, "dspark_target_layer_ids")
     cfg.model_config.hf_config.eagle_aux_hidden_state_layer_ids = bad_eagle_ids
     with pytest.raises(ValueError, match="1-based layer indices"):
-        model_mod.resolve_draft_target_layers(cfg.model_config.hf_config)
+        dspark_mod._resolve_draft_target_layers(cfg.model_config.hf_config)
     with pytest.raises(ValueError, match="1-based layer indices"):
         DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    # The proposer shares the resolver, so it rejects the same config.
+    hf_config = cfg.model_config.hf_config
+    hf_config.dspark_noise_token_id = 31
+    hf_config.to_dict = lambda: dict(vars(hf_config))
+    with pytest.raises(ValueError, match="1-based layer indices"):
+        normalize_draft_config(hf_config)
 
 
 def test_dspark_single_target_layer_precompute_applies_main_proj_and_norm(

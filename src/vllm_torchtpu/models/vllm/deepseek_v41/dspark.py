@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
 from typing import cast
@@ -39,6 +38,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.spec_decode.utils import resolve_target_layer_ids
 
 from .attention import DeepseekV41Attention
 from .model import (
@@ -48,7 +48,6 @@ from .model import (
     get_mhc_post_op,
     mhc_post,
     populate_moe_parameters,
-    resolve_draft_target_layers,
     validate_draft_tp,
 )
 
@@ -56,7 +55,27 @@ logger = init_logger(__name__)
 
 type ContextSlotMeta = Tensor | AttentionMetadata | None
 _DEFAULT_DSPARK_LAYERS: int = 3
-_MTP_STAGE_RE = re.compile(r"mtp\.(\d+)\.")
+_LAYER_PARAM_PREFIX = "model.layers."
+
+
+_TARGET_LAYER_ID_KEYS: tuple[str, ...] = (
+    "dflash_config",
+    "eagle_aux_hidden_state_layer_ids",
+    "dspark_target_layer_ids",
+    "target_layer_ids",
+)
+
+
+def _resolve_draft_target_layers(hf_config: object) -> tuple[int, ...]:
+    """Return the draft's target layer IDs (``()`` if none are configured).
+
+    Delegates to ``spec_decode.utils.resolve_target_layer_ids``, the resolver
+    the DFlash/DSpark proposer uses to tag and concatenate the target aux
+    states, so ``main_proj`` is always sized for the layer set it is fed.
+    """
+    hf_dict = {key: getattr(hf_config, key, None) for key in _TARGET_LAYER_ID_KEYS}
+    resolved = resolve_target_layer_ids(hf_dict)
+    return () if resolved is None else tuple(resolved)
 
 
 def _insert_context_kv(
@@ -120,7 +139,7 @@ class DSparkDeepseekV41Model(nn.Module):
         self.num_hidden_layers = num_backbone_layers
         self.start_layer = 0
         self.end_layer = num_mtp_layers
-        target_layer_ids, _ = resolve_draft_target_layers(hf_config)
+        target_layer_ids = _resolve_draft_target_layers(hf_config)
         if not target_layer_ids:
             raise ValueError(
                 "DSpark draft config requires non-empty target layer IDs "
@@ -360,22 +379,26 @@ class DSparkDeepseekV41ForCausalLM(
         if not self._loaded_mtp_stages:
             # Dummy / random-init loads never call load_weights with mtp.*.
             return
-        num_ckpt_stages = max(self._loaded_mtp_stages) + 1
-        num_layers = len(self.model.layers)
-        if num_ckpt_stages != num_layers:
+        expected_stages = set(range(len(self.model.layers)))
+        if self._loaded_mtp_stages != expected_stages:
             # With FP8 checkpoints the model loader skips its own
-            # weights-not-loaded check, so missing stages would otherwise leave
-            # draft layers uninitialized without any error.
+            # weights-not-loaded check, so a missing stage (at the end or in
+            # the middle) would otherwise leave a draft layer uninitialized
+            # without any error.
             raise ValueError(
-                f"DSpark checkpoint has {num_ckpt_stages} mtp stage(s) but the "
-                f"config builds {num_layers} draft layer(s) (n_mtp_layers / "
+                "DSpark checkpoint provides decoder weights for mtp stage(s) "
+                f"{sorted(self._loaded_mtp_stages)} but the config builds "
+                f"draft layers {sorted(expected_stages)} (n_mtp_layers / "
                 "num_nextn_predict_layers); they must match."
             )
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        """Record ``mtp.{i}`` stages, then defer to the upstream DSpark loader.
+        """Record ``mtp.{i}`` decoder stages, then defer to the upstream loader.
 
-        Stages accumulate across calls and are validated once in
+        Only names that map to ``model.layers.{i}`` count as stage ``i``, so a
+        stage that only contributes head-stack weights (``norm``,
+        ``markov_head``, ``confidence_head``) is not mistaken for a loaded
+        decoder layer. Stages accumulate across calls and are validated once in
         ``process_weights_after_loading``. Note: vllm v0.33.0 upstream drops
         ``confidence_head`` if a single call sees no confidence weights, so it
         assumes one ``load_weights`` call per load (true for the current
@@ -386,9 +409,10 @@ class DSparkDeepseekV41ForCausalLM(
             named_weights: Iterable[tuple[str, Tensor]],
         ) -> Iterator[tuple[str, Tensor]]:
             for name, weight in named_weights:
-                stage_match = _MTP_STAGE_RE.match(name)
-                if stage_match is not None:
-                    self._loaded_mtp_stages.add(int(stage_match.group(1)))
+                mapped = self._remap_dspark_name(name)
+                if mapped is not None and mapped.startswith(_LAYER_PARAM_PREFIX):
+                    stage = mapped.removeprefix(_LAYER_PARAM_PREFIX).split(".", 1)[0]
+                    self._loaded_mtp_stages.add(int(stage))
                 yield name, weight
 
         with torch.no_grad():
