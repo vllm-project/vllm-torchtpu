@@ -309,14 +309,34 @@ def _sampled_request(req_id: str, temperature: float, top_k: int, top_p: float):
     )
 
 
-@pytest.mark.tpu_test
-def test_warmed_sampling_copies_serve_refresh_without_compiling(monkeypatch, device):
-    """With `sampling_copies_whole`, `_precompile_sampling_copies` warms the
-    whole-buffer copies; served `refresh_metadata` calls then issue the
-    temperature, top_p and top_k copies in sequence, for 1 to 3 live requests,
-    and compile no new program."""
+@pytest.fixture
+def defer_and_fuse(device):
+    """torch_tpu's DEFER_AND_FUSE eager mode for one test, put back afterwards.
+
+    Serving sets DEFER_AND_FUSE (`_configure_torchtpu_eager_mode`), and the
+    eager mode decides which ops torch_tpu fuses into which programs. Same
+    pattern as the `eager_mode` fixture in
+    tests/layers/adapter/test_indexer_topk_rows_update.py.
+    """
     if device.type != "tpu":
         pytest.skip("needs the TPU compile cache")
+    previous = torch.tpu.eager_mode
+    try:
+        torch.tpu.eager_mode = torch.tpu.EagerMode.DEFER_AND_FUSE
+        yield
+    finally:
+        torch.tpu.eager_mode = previous
+
+
+@pytest.mark.tpu_test
+def test_warmed_sampling_copies_serve_refresh_without_compiling(
+    monkeypatch, device, defer_and_fuse
+):
+    """With `sampling_copies_whole` and the serving eager mode
+    (DEFER_AND_FUSE), `_precompile_sampling_copies` warms the whole-buffer
+    copies; served `refresh_metadata` calls then issue the temperature, top_p
+    and top_k copies in sequence, for 1 to 3 live requests, and compile no new
+    program."""
     _features(monkeypatch, sampling_copies_whole=True)
     ib = gpu_input_batch.InputBatch(
         max_num_reqs=8,
