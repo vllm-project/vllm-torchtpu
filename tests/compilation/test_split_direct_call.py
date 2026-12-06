@@ -197,6 +197,7 @@ def test_installs_on_torch_tpu():
     try:
         split_direct_call.install(split_cls, wrapper_cls)
         assert split_cls.__call__._tpu_direct
+        assert split_cls.__call__.__wrapped__ is split_call
     finally:  # leave the classes as the rest of the session expects them
         split_cls.__call__ = split_call
         if "__call__" in vars(wrapper_cls):
