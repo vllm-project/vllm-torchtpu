@@ -22,20 +22,11 @@ import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_torchtpu.offload import block_pool_watch
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
 )
-
-
-@pytest.fixture(autouse=True)
-def _block_pool_watch(monkeypatch):
-    """The engine-core patch `late_store` relies on, undone after the test."""
-    monkeypatch.setattr(BlockPool, "get_new_blocks", BlockPool.get_new_blocks)
-    monkeypatch.setattr(block_pool_watch, "_installed", False)
-    block_pool_watch.patch_block_pool_new_blocks()
 
 
 def test_policy_granularity_parsing():
@@ -84,8 +75,17 @@ def _track(wb, req_id, block_ids, next_stored=0):
     return keys, gs
 
 
-def _held(wb, req_id, block_ids):
+def _commit(pool, block_ids):
+    """Give `block_ids` a prefix-cache hash, as `cache_blocks` does."""
+    for bid in block_ids:
+        if bid and pool.blocks[bid].block_hash is None:
+            pool.blocks[bid].block_hash = f"h{bid}".encode()
+
+
+def _held(wb, req_id, block_ids, committed=True):
     keys, gs = _track(wb, req_id, block_ids)
+    if committed and wb.block_pool is not None:
+        _commit(wb.block_pool, block_ids)
     assert wb._register(req_id)
     return keys, gs
 
@@ -101,8 +101,12 @@ def _output(finished=(), copies=()):
 
 def _step(wb, allocated=(), finished=(), copies=(), fresh=()):
     """One step; `allocated` reaches write-back as the blocks
-    `update_state_after_alloc` saw, `fresh` as the pool's fresh blocks."""
-    return wb.scheduler_output(_output(finished, copies), set(allocated), set(fresh))
+    `update_state_after_alloc` saw. `fresh` blocks were handed out again by
+    the pool (`get_new_blocks` resets their hash); the others in `allocated`
+    are prefix hits (`touch` keeps it)."""
+    for bid in fresh:
+        wb.block_pool.blocks[bid].reset_hash()
+    return wb.scheduler_output(_output(finished, copies), set(allocated))
 
 
 def test_window_stores_only_chunks_near_the_head():
@@ -216,19 +220,71 @@ def _write_back_scheduler(**policy):
     return TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
 
 
-def test_late_store_watch_sees_pool_allocations_and_clears_each_step():
-    s = _write_back_scheduler(granularity="block", late_store=True)
+def test_late_store_tells_pool_reallocation_from_prefix_hit_by_hash():
+    # On the pool's own methods: get_new_blocks resets the hash of the block
+    # it hands out again, touch (prefix hit) keeps it.
+    s = _write_back_scheduler(granularity="block", late_store=True, window_blocks=1)
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
     s.bind_gpu_block_pool(pool)
-    assert s._write_back.block_pool is pool
-    # Allocations through the pool's own get_new_blocks reach the watch.
-    assert [b.block_id for b in pool.get_new_blocks(2)] == [1, 2]
-    assert s._fresh_block_ids == {1, 2}
-    # The connector's _update_req_states (on the real base) starts a new step.
-    s._update_req_states(SchedulerOutput.make_empty())
-    assert s._fresh_block_ids == set()
-    assert [b.block_id for b in pool.get_new_blocks(1)] == [3]
-    assert s._fresh_block_ids == {3}
+    wb = s._write_back
+    assert wb.block_pool is pool
+    wb._maybe_log = lambda: None
+    # Free queue 1, 2, ...: hold 2 and 3, and move 1 (the window) out of the
+    # way first so that only late stores can pick 2 or 3.
+    pool.get_new_blocks(1)
+    keys, _ = _held(wb, "r", [2, 3])
+    assert wb.registered_hashes == {2: b"h2", 3: b"h3"}
+    (realloc,) = pool.get_new_blocks(1)
+    assert realloc.block_id == 2 and realloc.block_hash is None
+    pool.touch([pool.blocks[3]])
+    _step(wb, allocated={2, 3})
+    assert wb.allowed == {"r": {keys[0]}}
+    assert wb.urgent == {"r"}
+    assert not wb.blocks.get("r") and wb.registered_hashes == {}
+
+
+def test_late_store_counts_a_new_hash_set_in_the_same_step_as_reallocated():
+    # cache_blocks may hash the reallocated block for its new request before
+    # write-back looks: a different hash is still a reallocation.
+    wb, pool = _late_wb(window_blocks=1)
+    keys, _ = _held(wb, "r", [5, 6])
+    pool.blocks[6].reset_hash()
+    pool.blocks[6].block_hash = b"other"
+    _step(wb, allocated={6})
+    assert wb.allowed == {"r": {keys[1]}}
+    assert wb.take_urgent() == {"r"}
+
+
+def test_late_store_counts_a_block_held_without_hash_as_reallocated():
+    # A keyed chunk the prefix cache never committed (no pool hash at
+    # register) cannot be a prefix hit: leaving the free queue means the
+    # pool handed it out again, although its hash is still None.
+    wb, pool = _late_wb(window_blocks=1)
+    keys, _ = _held(wb, "r", [5, 6], committed=False)
+    assert wb.registered_hashes == {5: None, 6: None}
+    _step(wb)
+    assert wb.allowed == {}
+    _step(wb, allocated={6})
+    assert pool.blocks[6].block_hash is None
+    assert wb.allowed == {"r": {keys[1]}}
+    assert wb.take_urgent() == {"r"}
+    assert wb.registered_hashes == {5: None}
+
+
+def test_late_store_forgets_registered_hashes_with_the_holder():
+    wb, pool = _late_wb(window_blocks=1)
+    _held(wb, "r", [5, 6])
+    _held(wb, "q", [6, 7])
+    wb._unregister("r")
+    assert wb.registered_hashes == {6: b"h6", 7: b"h7"}
+    wb._finish("q", "dropped_requests")
+    assert wb.registered_hashes == {}
+
+
+def test_without_late_store_no_hash_is_recorded():
+    wb, pool = _wb(window_blocks=1)
+    _held(wb, "r", [5, 6])
+    assert wb.registered_hashes == {}
 
 
 def test_late_store_stores_reallocated_held_chunk_now():
@@ -299,7 +355,7 @@ def test_late_store_job_skips_the_fence():
     s, wb = _late_scheduler(window_blocks=1)
     keys, _ = _held(wb, "r", [5, 6])
     _step(wb)
-    s._fresh_block_ids.update({6})
+    wb.block_pool.blocks[6].reset_hash()  # handed out again
     mgr = MagicMock()
     mgr.poll_finished_jobs.return_value = []
     mgr.drain_jobs.return_value = []
@@ -347,7 +403,7 @@ def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
     s, wb = _late_scheduler(window_blocks=1)
     keys, _ = _held(wb, "r", [5, 6, 7])
     _step(wb)
-    s._fresh_block_ids.update({6})
+    wb.block_pool.blocks[6].reset_hash()  # handed out again
     mgr = MagicMock()
     mgr.poll_finished_jobs.return_value = []
     _with_manager(s, wb, mgr)
@@ -492,33 +548,13 @@ def test_hold_all_partial_store_offers_chunks_below_next_stored():
     assert gs.next_stored_chunk_idx == 3  # restored
 
 
-def test_without_late_store_the_pool_is_not_wrapped():
-    s = _write_back_scheduler(granularity="block")
-    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
-    s.bind_gpu_block_pool(pool)
-    assert s._fresh_block_ids is None
-    assert "get_new_blocks" not in vars(pool)
-    assert pool not in block_pool_watch._observers
-
-
-def test_late_store_without_the_registered_patch_raises(monkeypatch):
-    """Fail loud: without the class patch the watch would see no block."""
-    monkeypatch.setattr(block_pool_watch, "_installed", False)
+def test_late_store_leaves_block_pool_methods_unpatched():
+    get_new_blocks = BlockPool.get_new_blocks
     s = _write_back_scheduler(granularity="block", late_store=True)
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
-    with pytest.raises(RuntimeError, match="patch_block_pool_new_blocks"):
-        s.bind_gpu_block_pool(pool)
-
-
-def test_block_pool_watch_is_registered_for_the_engine_core_stages():
-    from vllm_torchtpu import patch_registry
-
-    (entry,) = [
-        p
-        for p in patch_registry.PATCHES
-        if p.target.endswith(":patch_block_pool_new_blocks")
-    ]
-    assert entry.stages == patch_registry._ENGINE
+    s.bind_gpu_block_pool(pool)
+    assert BlockPool.get_new_blocks is get_new_blocks
+    assert "get_new_blocks" not in vars(pool)
 
 
 def test_connector_forwards_the_block_pool_to_its_scheduler():
