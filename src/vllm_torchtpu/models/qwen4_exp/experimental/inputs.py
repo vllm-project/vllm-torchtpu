@@ -518,7 +518,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
             and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
-            and top_envs.VLLM_TPU_L6_ADAPT_CARRY.strip() in ("", "0")
+            and top_envs.VLLM_TPU_L6_ADAPT_CARRY.strip().lower() in ("", "0", "off")
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
