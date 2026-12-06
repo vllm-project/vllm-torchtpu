@@ -23,10 +23,6 @@ import numpy as np
 import torch
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    SequenceLayoutPlan,
-)
 from vllm_torchtpu.runner import min_tokens, repetition_penalty
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
@@ -244,15 +240,6 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         chunk = chunks[chunk_starts.index(start_index)]
         counts = [n for _, n in chunk]
         runner.query_start_loc_np[: len(chunk) + 1] = np.cumsum([0, *counts])
-        runner._last_sequence_layout_plan = SequenceLayoutPlan(
-            descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-            token_slice=slice(0, bucket),
-            global_num_tokens=sum(counts),
-            global_padded_num_tokens=bucket,
-            local_num_tokens=sum(counts),
-            local_padded_num_tokens=bucket,
-            _packed_to_request_major_token_indices=None,
-        )
         empty = torch.empty(0, dtype=torch.int32)
         logits_indices = torch.tensor(np.cumsum(counts) - 1)
         end_index = start_index + len(chunk)
@@ -274,6 +261,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _mtp_prefill_only=False,
         _reorder_batch_for_rpa=lambda _so: (0, 0),
         _count_input_chunks=lambda _so: (len(chunks), max(map(len, chunks))),
+        _dp_lockstep_enabled=lambda: False,
         _dp_coordinated_step=lambda *_args, **_kwargs: (bucket, len(chunks)),
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
@@ -315,7 +303,6 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         query_start_loc_np=np.zeros(num_reqs + 1, dtype=np.int32),
-        _last_sequence_layout_plan=None,
         position_ids=torch.zeros(bucket, dtype=torch.int32),
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_args: None,
@@ -329,9 +316,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _stage_timing=MagicMock(),
         is_pooling_model=False,
         pcp_manager=None,
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=lambda hs, _plan, idx: hs[idx]
-        ),
+        _logits_at_dp_vocab_rows=lambda hs, idx: torch.zeros(idx.shape[0], 8),
         compute_logits_from_hidden_states=lambda hs: torch.zeros(hs.shape[0], 8),
         _attn_metadata_builder_ctx=SimpleNamespace(
             mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
@@ -365,6 +350,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
+        "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

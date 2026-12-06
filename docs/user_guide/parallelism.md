@@ -111,8 +111,12 @@ A pipeline stage may also span a prefill context-parallel group (`--prefill-cont
 
 For long-context workloads (32K–256K+ tokens) or Prefill/Decode disaggregated serving:
 
-- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency. Pooled Qwen GDN hybrid models require `--cp-kv-cache-interleave-size` to be a multiple of `16` (for example, `128` or `256`; vLLM defaults to `1`).
+- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks through `PcpManager`, which automatically selects `InterleavedPcpShardingPlan` for non-MLA models and `HeadTailPcpShardingPlan` for sparse MLA models. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency.
 - **Decode Context Parallelism (`--decode-context-parallel-size`)**: Distributes KV cache pages across `DCP` ranks during decode.
+
+### Interleaved PCP (Non-MLA Models)
+
+On non-MLA models (GQA/MHA and hybrid GDN models), `--prefill-context-parallel-size > 1` selects `InterleavedPcpShardingPlan`, which deals each step's request-major tokens round-robin across PCP ranks in chunks of `--cp-kv-cache-interleave-size` tokens for streamed PCP attention and GDN.
 
 ```bash
 vllm serve Qwen/Qwen3.5-397B-A17B-FP8 \
@@ -120,16 +124,31 @@ vllm serve Qwen/Qwen3.5-397B-A17B-FP8 \
   --prefill-context-parallel-size 4 \
   --cp-kv-cache-interleave-size 128 \
   --enable-expert-parallel \
+  --language-model-only \
   --kv-cache-dtype fp8 \
   --max-model-len 65536
 ```
 
-### PCP with PCP manager
+Requirements and limitations:
 
-Set `USE_TPU_PCP_MANAGER=1` to combine `PCP` and `DCP` on sparse MLA models. Each prefill in a step is split over the `PCP` ranks: rank `r` holds chunks `r` and `2P-1-r` of the prompt to balance causal attention. For attention, every rank gathers those prefills' KV from the `DCP`-sharded cache into a workspace. Decode requests are replicated on every `PCP` rank and run the regular `DCP` decode path.
+- `--decode-context-parallel-size` must be `1` (interleaved PCP shards KV across PCP ranks without DCP).
+- `--cp-kv-cache-interleave-size` must be positive, divide `512` (the streamed attention rank-local compile token multiple), and divide the KV page size (`--block-size`). Pooled Qwen GDN hybrid models require a multiple of `16` (for example, `128` or `256`; vLLM defaults to `1`). `VLLM_KV_CACHE_LAYOUT=HND` requires a multiple of `128`, `--attention-backend CUSTOM`, and FP8 KV cache (`--kv-cache-dtype fp8`).
+- Custom `--compilation-config compile_sizes` must include at least one multiple of `512` covering the maximum rank-0 local token count for the step budget (default compile sizes automatically include `512`).
+- MoE models require `--enable-expert-parallel`.
+- Supports data parallelism (`--data-parallel-size > 1`), KV connectors (`--kv-transfer-config`, including `TPURaidenConnector`), prefill-only MTP speculative decoding (`method="mtp"`, `num_speculative_tokens=1`), and pipeline parallelism (`--pipeline-parallel-size > 1`; requires a `torch_tpu` build that constructs per-stage Pallas meshes, as startup validation rejects `PP > 1` with `PCP > 1` on pinned `torch_tpu==0.2.0`).
+- Multimodal models require `--language-model-only` (multimodal encoder inputs are not supported).
+- Does not support LoRA, pooling models, non-MTP or multi-token (`num_speculative_tokens > 1`) speculative decoding, or attention layers using `head_size == 64`, `sliding_window`, attention sinks, logit soft-capping, or shared KV cache layers.
+
+Memory sizing:
+
+- Leave headroom in `--gpu-memory-utilization` for streamed attention and GDN scratch buffers: startup memory profiling runs with an empty KV cache and does not execute the streamed attention or GDN kernels, so KV cache sizing does not automatically reserve those buffers.
+
+### Sparse MLA (`PCP` and `DCP`)
+
+On sparse MLA models, `--prefill-context-parallel-size > 1` selects `HeadTailPcpShardingPlan` to combine `PCP` and `DCP`. Each prefill in a step is split over the `PCP` ranks: rank `r` holds chunks `r` and `2P-1-r` of the prompt to balance causal attention. For attention, every rank gathers those prefills' KV from the `DCP`-sharded cache into a workspace. Decode requests are replicated on every `PCP` rank and run the regular `DCP` decode path.
 
 ```bash
-USE_TPU_PCP_MANAGER=1 vllm serve zai-org/GLM-5.2-FP8 \
+vllm serve zai-org/GLM-5.2-FP8 \
   --tensor-parallel-size 2 \
   --prefill-context-parallel-size 4 \
   --decode-context-parallel-size 8 \

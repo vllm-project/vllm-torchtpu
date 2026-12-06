@@ -25,7 +25,6 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod,
 )
-from vllm_torchtpu.runner import tpu_runner as runner_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -34,14 +33,13 @@ def _runner():
     runner = object.__new__(TPUModelRunner)
     runner._token_padding_state = None
     runner._bf16_moe_skip_policy = msp.Bf16MoeSkipPolicy(enabled=False)
-    runner._last_sequence_layout_plan = None
+    runner.pcp_manager = None
+    runner._last_non_pcp_local_num_tokens = None
     return runner
 
 
 def _step(runner, valid: int, padded: int) -> None:
-    runner._last_sequence_layout_plan = SimpleNamespace(
-        kind=runner_module.SequenceLayoutKind.ALL, local_num_tokens=valid
-    )
+    runner._last_non_pcp_local_num_tokens = valid
     runner._token_padding_update(padded)
 
 
