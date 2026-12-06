@@ -859,22 +859,6 @@ def swap_body(swap, pool, buf, pages):
     return pages[:1]
 
 
-@dataclasses.dataclass(frozen=True)
-class KvSource:
-    """Where a step's paired KV write set comes from: per layer pair, the
-    host operand holding its pool row ids and the one whose first entry is
-    their count (Compare's ``qsa_kvrow`` / ``qsa_kvn``)."""
-
-    kvrow: tuple[str, ...]
-    kvn: tuple[str, ...]
-    page_rows: int = SAVE_ROWS
-
-    def spans(self, host: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-        rows = np.stack([np.asarray(host[n]).reshape(-1) for n in self.kvrow])
-        counts = np.asarray([int(np.asarray(host[n]).reshape(-1)[0]) for n in self.kvn])
-        return w0_tables.kv_spans(rows, counts, self.page_rows)
-
-
 @dataclasses.dataclass
 class KvSave:
     """The shadow steps' save set of the paired KV class: its source, its
@@ -882,7 +866,7 @@ class KvSave:
     compare programs."""
 
     cls: Any
-    source: KvSource
+    source: w0_tables.KvSource
     buf: Any
     save: Any = None
     swap: Any = None
@@ -1111,6 +1095,9 @@ class W0:
         self.gdn_prefixes = [layers[i].linear_attn.prefix for i in binding.gdn_layers]
         qsa0 = layers[binding.qsa_layers[0]].self_attn
         self.main_cache_name = qsa0.main_cache_name
+        self.owners = w0_tables.owner_tables(
+            [layers[i].self_attn for i in binding.qsa_layers]
+        )
         self.entry_tokens = max(1, main_kv_dcp()) * 512
         self.binding = binding
         self.program_op, self.op_name = build_program_op(program, mesh, self.axis)
@@ -1143,7 +1130,7 @@ class W0:
         if kv_cls:
             src = program.kv_source
             shapes = {o.name: o.shape for o in pspec.operands}
-            n_kv = sum(int(np.prod(shapes[n])) for n in src.kvrow)
+            n_kv = int(np.prod(shapes[src.kvrow]))
             self.kv = KvSave(
                 kv_cls[0],
                 src,
@@ -1630,9 +1617,12 @@ class W0:
         (None without any)."""
         if self.host_pack is None:
             return None
+        from vllm.forward_context import get_forward_context
+
         from vllm_torchtpu.runner.w0_interface import HostStep
 
-        return self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx)))
+        tables = self.owners.read(get_forward_context().attn_metadata)
+        return self.program.host_step(HostStep(d.num_reqs, tuple(d.ctx), **tables))
 
     def _upload(self, arrays):
         """The host operands packed and uploaded as one int32 operand."""

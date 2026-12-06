@@ -481,15 +481,52 @@ def test_kv_spans_per_pair_in_request_order():
     assert rows.tolist() == [3, 4, 0, 0, 6, 2, 0, 0]
     with pytest.raises(ValueError, match="counts"):
         w0_tables.kv_spans(kvrow, np.array([3]), 512)
-    src = w0_step.KvSource(("kvrow_a", "kvrow_b"), ("kvn_a", "kvn_b"))
-    host = {
-        "kvrow_a": kvrow[0],
-        "kvrow_b": kvrow[1],
-        "kvn_a": np.array([3, 0]),
-        "kvn_b": np.array([2, 9]),
-    }
+    # Compare's per-owner tables: every pair's rows stacked in one operand in
+    # pair order, one count for every pair (the rank's new positions).
+    src = w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 2)
+    host = {"qsa_kvrow": kvrow.reshape(-1), "qsa_kvn": np.array([2, 9])}
     p2, r2 = src.spans(host)
-    assert p2.tolist() == pages.tolist() and r2.tolist() == rows.tolist()
+    assert p2.tolist() == [5, 5, -1, -1, 2, 4, -1, -1]
+    assert r2.tolist() == [3, 4, 0, 0, 6, 2, 0, 0]
+
+
+def test_owner_tables_in_the_programs_block_order():
+    """Pair m is QSA ordinals 2m and 2m + 1, owner group g ordinals 8g on,
+    the ring each layer's; the step's tables are read by kind in that order,
+    padded to the kind's widest."""
+
+    def attn(o, main=None, comp=None):
+        return SimpleNamespace(
+            prefix=f"model.layers.{3 + 4 * o}.self_attn",
+            main_cache_name=main or f"pair{o // 2}",
+            compressed_cache_name=comp or f"group{o // 8}",
+        )
+
+    attns = [attn(o) for o in range(12)]
+    own = w0_tables.owner_tables(attns)
+    assert own.pairs == tuple(f"pair{m}" for m in range(6))
+    assert own.groups == ("group0", "group1")
+    assert own.rings[11] == "model.layers.47.self_attn.raw_ring"
+    md = {
+        n: SimpleNamespace(block_tables=torch.full((4, 3 + i % 2), i))
+        for i, n in enumerate(own.pairs + own.groups + own.rings)
+    }
+    got = own.read(md)
+    assert (
+        got["pair_tables"].shape == (6, 4, 4) and got["pair_tables"].dtype == np.int32
+    )
+    assert got["pair_tables"][1, 0].tolist() == [1, 1, 1, 1]
+    assert got["pair_tables"][0, 0].tolist() == [0, 0, 0, 0]
+    assert got["key_tables"].shape == (2, 4, 4) and got["ring_tables"].shape[0] == 12
+    assert got["ring_tables"][11, 2].tolist()[:3] == [19, 19, 19]
+    bad = list(attns)
+    bad[3] = attn(3, main="pair9")
+    with pytest.raises(ValueError, match="pair 1: main owners"):
+        w0_tables.owner_tables(bad)
+    bad = list(attns)
+    bad[9] = attn(9, comp="group0")
+    with pytest.raises(ValueError, match="owner group 1"):
+        w0_tables.owner_tables(bad)
 
 
 def test_disjoint_spans():
@@ -512,7 +549,7 @@ def test_check_spec_takes_the_kv_class_only_with_a_source():
     with_kv, _ = _double_spec(span_classes=spec.span_classes + (kv,))
     with pytest.raises(RuntimeError, match="qsa_kv"):
         w0_step.check_spec(with_kv, b, 384, 16, "shadow")
-    src = w0_step.KvSource(("qsa_kvrow",), ("qsa_kvn",))
+    src = w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 6)
     assert w0_step.check_spec(with_kv, b, 384, 16, "shadow", src).name == "gdn"
     keys = w0_interface.SpanClass("qsa_keys", None, ())
     with_keys, _ = _double_spec(span_classes=spec.span_classes + (kv, keys))

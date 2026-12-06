@@ -399,7 +399,7 @@ def _kv(w, f):
 
     w.kv = w0_step.KvSave(
         wi.kv_span_class(),
-        w0_step.KvSource(("qsa_kvrow",), ("qsa_kvn",), page_rows=ROWS),
+        w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 1, page_rows=ROWS),
         torch.zeros((len(KV_ROWS), 1, WIDTH), dtype=torch.int32),
         save=save,
         swap=swap,

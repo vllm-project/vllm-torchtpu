@@ -26,12 +26,14 @@ allocated once. The call returns ``rows_io.OUTPUTS`` (the build's
 ``host_ready`` is False: Compare's QSA tables and step operands come from its
 host builder over its own recorded requests (``qsa.rank_operands`` over
 ``qsa_step.build``), which takes no engine step yet, so the bind refuses
-the program until that entry or a device fill exists (Ruling 128: the
-program's QSA tables become per owner, a page table per main-KV pair, one
-per compressed-key owner and the ring pages per layer; they ride the one
-packed upload until the device fill gathers them from the forward
-context's block tables). ``kv_source`` is None until those per-pair KV
-tables exist. ``serve_ok`` is False: no walked snap is bound yet.
+the program until a builder over the engine's step exists. Its tables are
+per owner, stacked under one name each in block order (a page table per
+main-KV pair, one per compressed-key owner group, the ring pages per
+layer); the engine hands the builder its block tables in that order
+(``HostStep``, runner/w0_tables.py ``OwnerTables``), and they ride the one
+packed upload. ``kv_source`` reads the paired KV write set from the stacked
+``qsa_kvrow`` (``kv_source_of``). ``serve_ok`` is False: no walked snap is
+bound yet.
 
 The stored module (L293): the program file's ``module`` names the sidecar
 ``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. The step is
@@ -200,7 +202,6 @@ class StepServeProgram:
 
     packer_uploads = 0
     host_ready = False
-    kv_source = None
     rank_order: tuple[int, ...] | None = None
 
     @classmethod
@@ -342,6 +343,7 @@ class StepServeProgram:
                 period=int(g["period"]),
                 layers=tuple(int(x) for x in g["layers"]),
             )
+        self.kv_source = kv_source_of(operands, writes, binding)
         self.module = None
         key = None
         # The rank at each mesh index the build laid its rank statics for
@@ -744,6 +746,25 @@ def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
         *dims, elem = t.split("x")
         out.append((tuple(int(d) for d in dims), MLIR_DTYPES.get(elem, elem)))
     return out
+
+
+def kv_source_of(operands, writes, binding: wi.Binding):
+    """The paired KV class's write set source where the program lays
+    Compare's per-owner KV tables: a qsa_kv class, ``qsa_kvrow`` stacked one
+    block a main-KV pair (at least a word a row each) and ``qsa_kvn``; None
+    otherwise (a single kvrow table is one pair's, not every pair's)."""
+    from vllm_torchtpu.runner.w0_tables import KvSource
+
+    ops = {o.name: o for o in operands}
+    pairs = len(binding.qsa_layers) // 2
+    if not any(w["class"] == "qsa_kv" for w in writes):
+        return None
+    if "qsa_kvrow" not in ops or "qsa_kvn" not in ops or not pairs:
+        return None
+    words = int(np.prod(ops["qsa_kvrow"].shape))
+    if words % pairs or words // pairs < binding.rows:
+        return None
+    return KvSource("qsa_kvrow", "qsa_kvn", pairs, wi.POOL_PAGE[0])
 
 
 def _field_detail(field: str, mine: Any, stored: Any) -> str:

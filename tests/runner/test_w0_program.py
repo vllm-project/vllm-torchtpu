@@ -20,7 +20,7 @@ from torch import nn
 from vllm_torchtpu.runner import w0_interface as wi
 from vllm_torchtpu.runner import w0_operands as wo
 from vllm_torchtpu.runner import w0_program as wp
-from vllm_torchtpu.runner import w0_step
+from vllm_torchtpu.runner import w0_step, w0_tables
 
 DATA = "/home/benliangw_google_com/workspace/tmp/v2-compare/cmp-w0serve/data"
 OPS = os.path.join(DATA, "w0-operands.json")
@@ -502,11 +502,17 @@ def test_write_set_kv_class_as_paired_planes():
     serve.write_set = lambda: base
     p = _program(serve)
     assert p.spec.span_classes[1] == wi.kv_span_class()
+    # A single qsa_kvrow table (one pair's) is no source: the arm refuses the
+    # class; the keys class has no row rule at all.
     assert p.kv_source is None
-    # Without per-pair KV tables the arm refuses the class; the keys class
-    # has no row rule at all.
     with pytest.raises(RuntimeError, match=r"\['qsa_kv', 'qsa_keys'\]"):
         w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow")
+    # Compare's per-owner KV tables: qsa_kvrow stacked a block a pair.
+    serve.table_lens["qsa_kvrow"] = 6 * 257
+    p = _program(serve)
+    assert p.kv_source == w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 6, 512)
+    with pytest.raises(RuntimeError, match=r"\['qsa_keys'\]"):
+        w0_step.check_spec(p.spec, _binding(), 384, 16, "shadow", p.kv_source)
 
 
 def _store(tmp_path, p, *, flags, change=None, key=None):

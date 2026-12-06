@@ -255,11 +255,17 @@ class GdnFill:
 @dataclasses.dataclass(frozen=True)
 class HostStep:
     """What a program's host builder reads for one step: the live requests,
-    their context lengths, and the main KV block table rows on the host."""
+    their context lengths, and the engine's block tables of the QSA owners
+    on the host in the program's block order (runner/w0_tables.py
+    ``OwnerTables``): ``pair_tables`` int32 [6, R, E] the main-KV pair
+    owners, ``key_tables`` [2, R, E] the compressed-key owner groups,
+    ``ring_tables`` [12, R, E] each QSA layer's raw ring."""
 
     num_reqs: int
     ctx: tuple[int, ...]
-    block_table: np.ndarray | None = None
+    pair_tables: np.ndarray | None = None
+    key_tables: np.ndarray | None = None
+    ring_tables: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)

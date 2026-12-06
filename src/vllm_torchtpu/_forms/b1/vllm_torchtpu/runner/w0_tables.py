@@ -38,6 +38,7 @@ packed in one uploaded int32 operand a step, sliced inside the step model.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 
 import numpy as np
@@ -204,6 +205,100 @@ class HostPack:
                 words = words.view(torch.float32)
             out[name] = words.reshape(shape)
         return out
+
+
+# Layer slots of a compressed-key page: the QSA layers in model order fill
+# owner group 0's slots 0-7, then group 1's (Compare's qsa_math.ckey_place;
+# the engine's packed compressed keys, pool_layout.py packed_slots).
+CK_SLOTS = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerTables:
+    """The engine's block tables of a step's QSA owners in the program's block
+    order (Compare's per-owner tables, stacked under one name each): ``pairs``
+    the main-KV pair owners (pair m: QSA ordinals 2m and 2m + 1, qsa_ptab /
+    qsa_ptabv block m), ``groups`` the compressed-key owner groups (group g:
+    ordinals ``CK_SLOTS`` g on, qsai_ctab / qsai_wctab block g), ``rings``
+    each QSA layer's raw ring (qsai_rtab / qsai_wrtab block o); each a
+    forward-context metadata name."""
+
+    pairs: tuple[str, ...]
+    groups: tuple[str, ...]
+    rings: tuple[str, ...]
+
+    def read(self, md: dict) -> dict[str, np.ndarray]:
+        """One step's tables on the host by kind, int32 [owners, requests,
+        entries], each owner's rows padded with zeros to the kind's widest."""
+
+        def stack(names):
+            tabs = [md[n].block_tables for n in names]
+            width = max(int(t.shape[-1]) for t in tabs)
+            tabs = [
+                torch.nn.functional.pad(t, (0, width - int(t.shape[-1]))) for t in tabs
+            ]
+            return torch.stack(tabs).to(torch.int32).cpu().numpy()
+
+        return {
+            "pair_tables": stack(self.pairs),
+            "key_tables": stack(self.groups),
+            "ring_tables": stack(self.rings),
+        }
+
+
+def owner_tables(attns: Sequence) -> OwnerTables:
+    """The owners of the QSA layers ``attns`` (their attention modules in
+    model order: ``main_cache_name``, ``compressed_cache_name``, ``prefix``),
+    checked to be the program's blocks: one main owner a pair and a new one
+    each pair, one compressed owner a group of ``CK_SLOTS`` and a new one each
+    group, the raw ring each layer's own."""
+    attns = list(attns)
+    bad = []
+    if len(attns) % 2:
+        bad.append(f"{len(attns)} QSA layers do not pair")
+    pairs = []
+    for m in range(len(attns) // 2):
+        a, b = attns[2 * m].main_cache_name, attns[2 * m + 1].main_cache_name
+        if a != b:
+            bad.append(f"pair {m}: main owners {a!r} and {b!r}")
+        pairs.append(a)
+    groups = []
+    for g in range(-(-len(attns) // CK_SLOTS)):
+        names = sorted(
+            {x.compressed_cache_name for x in attns[CK_SLOTS * g : CK_SLOTS * (g + 1)]}
+        )
+        if len(names) != 1:
+            bad.append(f"owner group {g}: compressed owners {names}")
+        groups.append(names[0])
+    for kind, names in (("pair", pairs), ("group", groups)):
+        if len(set(names)) != len(names):
+            bad.append(f"{kind} owners {names} repeat")
+    if bad:
+        raise ValueError(
+            "W0: the engine's QSA owners are not the program's blocks: "
+            + "; ".join(bad)
+        )
+    rings = tuple(x.prefix + ".raw_ring" for x in attns)
+    return OwnerTables(tuple(pairs), tuple(groups), rings)
+
+
+@dataclasses.dataclass(frozen=True)
+class KvSource:
+    """Where a step's paired KV write set comes from: the host operand
+    holding every layer pair's pool row ids, one block a pair in pair order
+    (Compare's ``qsa_kvrow`` [pairs x rows]), and the one whose first entry
+    is their count, the same in every pair (``qsa_kvn``: the rank's new
+    positions, not pages)."""
+
+    kvrow: str
+    kvn: str
+    pairs: int
+    page_rows: int = 512
+
+    def spans(self, host: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        rows = np.asarray(host[self.kvrow]).reshape(self.pairs, -1)
+        n = int(np.asarray(host[self.kvn]).reshape(-1)[0])
+        return kv_spans(rows, np.full(self.pairs, n), self.page_rows)
 
 
 def kv_spans(
