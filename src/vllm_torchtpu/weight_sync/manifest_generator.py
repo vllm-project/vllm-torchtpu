@@ -53,6 +53,8 @@ _ALLOWED_QUANT_METHODS = frozenset(
         "UnquantizedEmbeddingMethod",
         "UnquantizedFusedMoEMethod",
         "VllmUnquantizedFusedMoEMethod",
+        # TpuGateLinear's fp32 router method: same weight, bf16x3 GEMM tier.
+        "_TpuGateLinearMethod",
     }
 )
 _UNQUANTIZED_NAMES = frozenset({"", "none", "unquantized", "tpu-unquantized"})
@@ -74,7 +76,9 @@ _QUANTIZED_EXPERT_SCALES = ("w13_weight_scale_inv", "w2_weight_scale_inv")
 # Exact-class whitelists (by class name so CPU tests work without torch_tpu).
 _VOCAB_CLASSES = frozenset({"VocabParallelEmbedding", "ParallelLMHead"})
 _ROW_LINEAR_CLASSES = frozenset({"RowParallelLinear", "TpuRowParallelLinear"})
-_REPLICATED_LINEAR_CLASSES = frozenset({"ReplicatedLinear", "GateLinear"})
+_REPLICATED_LINEAR_CLASSES = frozenset(
+    {"ReplicatedLinear", "GateLinear", "TpuGateLinear"}
+)
 _COL_LINEAR_CLASSES = frozenset({"ColumnParallelLinear"})
 _MERGED_COL_CLASSES = frozenset({"MergedColumnParallelLinear"})
 _QKV_CLASSES = frozenset({"QKVParallelLinear"})

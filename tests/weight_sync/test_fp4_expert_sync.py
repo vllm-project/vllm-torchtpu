@@ -231,3 +231,22 @@ def test_manifest_still_rejects_fp4_outside_requantized_experts() -> None:
     assert not has_quantized_experts(model)
     with pytest.raises(NotImplementedError, match="Unsupported dtype"):
         generate_manifest_dict(model, tp_size=2, dp_size=1, ep_size=2)
+
+
+def test_manifest_admits_tpu_gate_linear() -> None:
+    """vllm-torchtpu swaps the MoE router to `TpuGateLinear` (a replicated
+    `GateLinear` subclass), which the real Qwen3.5 model carries."""
+    from tests.weight_sync._fakes import GateLinear
+
+    tpu_gate_linear = type("TpuGateLinear", (GateLinear,), {})
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    gates = [m for m in model.modules() if type(m) is GateLinear]
+    assert gates
+    for m in gates:
+        m.__class__ = tpu_gate_linear
+    _quantize_experts(model)
+
+    manifest = generate_manifest_dict(model, tp_size=2, dp_size=1, ep_size=2)
+
+    rules = _rules_by_target(manifest)
+    assert rules["model.layers.0.mlp.gate.weight"]["sharding"] == [None, None]
