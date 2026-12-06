@@ -39,6 +39,7 @@ import jax.numpy as jnp
 # Lane width of a vector register: the unit of a lane-merge access.
 _LANES = 128
 
+
 def _typed_view(block_ref, view_dtype, lane_split: int):
     """Raw block ref as a ``(rows, lanes // lane_split)`` view_dtype ref."""
     if jnp.dtype(block_ref.dtype) != jnp.dtype(view_dtype):
