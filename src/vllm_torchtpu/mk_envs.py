@@ -106,6 +106,19 @@ if TYPE_CHECKING:
     # "<operand>:<row>" lays that row off the engine's by one at bind, so the
     # bind must refuse it; empty for none.
     TPU_MK_SCALE_PLANT: str = ""
+    # A non-finite value planted on the served path for the row quarantine's
+    # rehearsals (runner/mk_plant.py): "step=<n>,req=<i>,form=entry|pool"
+    # with, for entry, "value=nan|+inf|-inf|big" and, for pool,
+    # "pools=latent|index|latent+index", "block=full|<j>", "layers=<a>[-<b>]"
+    # and "members=<m>[+<m>...]"; empty for none. Host-side writes around the
+    # step's forward: no compiled graph reads it.
+    TPU_MK_PLANT: str = ""
+    # The row quarantine's bind asserts the checkpoint's activation bound on
+    # the weights as loaded (spec-rowquar I11); 0 skips the assert, for a
+    # rehearsal whose engine holds no checkpoint (logged at bind). A served
+    # key of record runs with it on. Host-side at bind: no compiled graph
+    # reads it.
+    TPU_MK_QUAR_BOUND: bool = True
     # The cut op's call goes straight to the kernel torch_tpu registered for
     # the bound module (its fingerprint, output shapes and devices taken at
     # the first call), without hashing and validating every operand a call.
@@ -331,6 +344,8 @@ environment_variables: dict[str, Any] = {
     "TPU_MK_CUT_ROTARY_BF16": env_bool("TPU_MK_CUT_ROTARY_BF16", default=False),
     "TPU_MK_ENGINE_CHECK": env_bool("TPU_MK_ENGINE_CHECK", default=True),
     "TPU_MK_SCALE_PLANT": env_str("TPU_MK_SCALE_PLANT", ""),
+    "TPU_MK_PLANT": env_str("TPU_MK_PLANT", ""),
+    "TPU_MK_QUAR_BOUND": env_bool("TPU_MK_QUAR_BOUND", default=True),
     "TPU_MK_CUT_FAST_CALL": env_bool("TPU_MK_CUT_FAST_CALL", default=True),
     "TPU_MK_CUT_FLAGS_AT_RELEASE": env_bool(
         "TPU_MK_CUT_FLAGS_AT_RELEASE", default=True

@@ -743,7 +743,7 @@ def _front_run(cap, rank, form, trace, seqs=None, width=None, **geo):
         op.rank_words, op.cos_sin = rank_words, cos_sin
         step = types.SimpleNamespace(rows=64, geometry=g, backbone=_FrontBackbone(),
                                      op=op, cols=cols, check_acc=check_acc,
-                                     member=member)  # fmt: skip
+                                     member=member, entry_test=False)  # fmt: skip
         md = types.SimpleNamespace(seq_lens=seq, query_start_loc=qsl, block_tables=bt)
         out = mk_engine.run_step(step, md, ids, pos, [])
         return [out, check_acc] + op.seen
@@ -2995,6 +2995,7 @@ def test_output_rows_come_back_in_batch_order(cap):
             cols=(0, 8),
             check_acc=torch.zeros(8, dtype=torch.int32),
             member=MT.member_operand(geometry(cap, 1), torch.device("cpu")),
+            entry_test=False,
         )
 
     plain, ordered = step(), step()
@@ -3239,6 +3240,7 @@ def test_units_table_reads_the_share_order(live):
             cols=(0, 8),
             check_acc=torch.zeros(8, dtype=torch.int32),
             member=MT.member_operand(g, torch.device("cpu")),
+            entry_test=False,
         )
         md, pos = step_of(lens)
         ids = torch.arange(rows, dtype=torch.int32)
@@ -3502,6 +3504,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
         _prefix=lambda rows: f"glm_mk_cut_b{rows}",
         geometry=MT.TableGeometry(5120, 256, 4, 1, 1, 128),
         _ordered=lambda rows: rows == 64,
+        _quar=lambda rows: False,
     )
     eng._front_settings = functools.partial(mk_engine.MkEngine._front_settings, eng)
     runner = types.SimpleNamespace(
@@ -3540,6 +3543,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
                 "rows_per_req": MT.ROWS_PER_REQ,
             },
             "share_order": True,
+            "entry_test": False,
             "table_check": True,
             "split_op": "cut",
             "tp": 16,

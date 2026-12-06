@@ -870,6 +870,9 @@ class TPUModelRunner(GPUModelRunner):
     # The decode megakernel adapter (runner/mk_engine.py), set at load_model
     # under TPU_MK_ENGINE.
     _mk_engine: Any = None
+    # The served plant of the row quarantine's rehearsals (runner/mk_plant.py),
+    # set at load_model under TPU_MK_PLANT, megakernel or not.
+    _mk_plant: Any = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -5128,6 +5131,8 @@ class TPUModelRunner(GPUModelRunner):
             self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
         if self._mk_engine is not None:
             self._mk_engine.begin_step(self, scheduler_output, target_num_chunks)
+        if self._mk_plant is not None:
+            self._mk_plant.begin_step(self, scheduler_output, target_num_chunks)
         host_phases.mark("reorder_count")
 
         # Run the multimodal (vision) encoder. vLLM's base
@@ -7562,9 +7567,10 @@ class TPUModelRunner(GPUModelRunner):
 
         mk_capture.install(self)
 
-        from vllm_torchtpu.runner import mk_engine
+        from vllm_torchtpu.runner import mk_engine, mk_plant
 
         self._mk_engine = mk_engine.maybe_create(self)
+        self._mk_plant = mk_plant.maybe_create()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -9640,6 +9646,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._pp_handoff.warmup()
         if self.enforce_eager:
+            if self._mk_plant is not None:
+                self._mk_plant.bind(self)
             return
         if self.lora_config is not None:
             lora_manager = self.lora_manager
@@ -9720,6 +9728,9 @@ class TPUModelRunner(GPUModelRunner):
             if self._mk_engine is not None:
                 with self._precompile_timed("decode megakernel step programs"):
                     self._mk_engine.warmup(self)
+        # After every warmup step: the plant counts served steps from here.
+        if self._mk_plant is not None:
+            self._mk_plant.bind(self)
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
@@ -11112,6 +11123,23 @@ class TPUModelRunner(GPUModelRunner):
         padding_state.update(num_valid_tokens, num_tokens_padded)
 
     def forward_model(
+        self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
+    ):
+        plant = self._mk_plant
+        if plant is not None and plant.entry_due() and input_ids is not None:
+            # (the served plant's entry form: this forward only)
+            input_ids, put_back = plant.entry(self, input_ids)
+            try:
+                return self._forward_model(
+                    input_ids, positions, inputs_embeds, intermediate_tensors
+                )
+            finally:
+                put_back()
+        return self._forward_model(
+            input_ids, positions, inputs_embeds, intermediate_tensors
+        )
+
+    def _forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
     ):
         if self._mk_engine is not None:

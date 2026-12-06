@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """The composed decode program as the decode megakernel adapter's op
 (TPU_MK_ENGINE_OP=program).
 
@@ -596,6 +608,23 @@ def fill(
     for name in spec["gscal"]:
         words = [torch.zeros((), dtype=i32, device=dev)] * 8
         words[spec["gscal_nreq"]] = n_live.reshape(())
+        out[name] = pad(name, torch.stack(words).to(i32))
+    # The row quarantine's live rows (word 0): the step's live row count over
+    # every rank, the same on each, by which the kernel masks its flag bits
+    # (bit i of a rank's row counts only while shard_row0 + i < it); word 1:
+    # the call's stamp (mk_tables.stamp, the step program's operand
+    # tables["stamp"]), which the kernel writes into the flag row it raises.
+    # The build names the table only when it lays the quarantine.
+    if spec.get("sum_live"):
+        name = spec["sum_live"]
+        if "stamp" not in tables:
+            raise ValueError(
+                f"step table {name!r}: the row quarantine's table takes the "
+                "call's stamp (tables['stamp']), and this step has none"
+            )
+        words = [torch.zeros((), dtype=i32, device=dev)] * 8
+        words[0] = tables["live"][0:1].to(i32).reshape(())
+        words[1] = tables["stamp"][0:1].to(i32).reshape(())
         out[name] = pad(name, torch.stack(words).to(i32))
 
     # Rotary trig of the step's rows: C = cos, cos, 1; S = -sin, sin, 0.
@@ -1368,6 +1397,7 @@ def _flag_row_count(rows: dict[str, Any]) -> int:
         + len(rows["guard"])
         + len(rows.get("counter", ()))
         + sum(int(r) for _n, r in rows.get("digest", ()))
+        + len(rows.get("quar", ()))
     )
 
 
@@ -1454,6 +1484,12 @@ class CutOp(ProgramOp):
     counter_flag_rows: tuple[str, ...] = ()
     counter_pos: tuple[int, ...] = ()
     digest_flag_rows: tuple[tuple[str, int], ...] = ()
+    # The row quarantine's operands the step returns as rows of its flags
+    # output after the digest rows (CutServe.quar_flag_rows, spec-rowquar r2
+    # part 4) and their operand positions (written only where a norm zeroed a
+    # live row, so the wrapper clears them).
+    quar_flag_rows: tuple[str, ...] = ()
+    quar_pos: tuple[int, ...] = ()
     # The MLA cores' overflow flags ("mla_<kind>_flag"): operands of the step
     # that no row of its flags output carries, so each one's first row is
     # read after the call and the engine's rows take it after the digest
@@ -1880,6 +1916,10 @@ class CutOp(ProgramOp):
             self.info["counter_rows"] = list(self.counter_flag_rows)
         if self.digest_flag_rows:
             self.info["digest_rows"] = [list(d) for d in self.digest_flag_rows]
+        # (a builder line before the row quarantine has no quarantine rows)
+        self.quar_flag_rows = tuple(getattr(sv, "quar_flag_rows", ()) or ())
+        if self.quar_flag_rows:
+            self.info["quar_rows"] = list(self.quar_flag_rows)
         self._core_flags(sv)
 
     def _core_flags(self, sv) -> None:
@@ -2061,6 +2101,8 @@ class CutOp(ProgramOp):
             rows["counter"] = list(self.counter_flag_rows)
         if self.digest_flag_rows:
             rows["digest"] = [[n, r] for n, r in self.digest_flag_rows]
+        if self.quar_flag_rows:
+            rows["quar"] = list(self.quar_flag_rows)
         return rows
 
     def _flags_bind(self) -> None:
@@ -2164,6 +2206,33 @@ class CutOp(ProgramOp):
                 ordinals=self.core_ordinals,
             )
             self.core_pos = tuple(pos[n] for n in k_names)
+        quar = None
+        q_names = list(self.quar_flag_rows)
+        if q_names:
+            # (the quarantine rows follow the digest rows in the step's flags
+            # output, which the reader takes whole only with the union's and
+            # the own-token rows in it)
+            if self.union is None or (names and not self.own_out):
+                after = "no union rows" if self.union is None else "its own-token rows"
+                raise ValueError(
+                    f"quarantine rows {q_names}: the step returns them after "
+                    f"{after}, which this reader does not take from the flags "
+                    "output"
+                )
+            pos = {r[0]: i for i, r in enumerate(self.roles)}
+            missing = [n for n in q_names if n not in pos]
+            if missing:
+                # (a quarantine row the wrapper cannot clear after the warm-up
+                # stays raised from a warm-up row)
+                raise ValueError(f"quarantine rows {missing}: no operand of the step")
+            quar = MT.QuarFlags(q_names, int(spec["rows"]), 16)
+            if self.share0 != self.rank * quar.per_rank:
+                # (the reader maps rank r's bit i to row r x rows/16 + i)
+                raise ValueError(
+                    f"quarantine rows: rank {self.rank}'s row share starts at "
+                    f"{self.share0}, not {self.rank * quar.per_rank}"
+                )
+            self.quar_pos = tuple(pos[n] for n in q_names)
         if self.union is None and own is None and core is None:
             self.flags = None
             self.info["step_flags"] = None
@@ -2174,7 +2243,7 @@ class CutOp(ProgramOp):
                 f"reader takes rank % {spec['world']}"
             )
         self.flags = MT.StepFlags(
-            self.union, own, self.flag_width, guard, counters, n_digest, core
+            self.union, own, self.flag_width, guard, counters, n_digest, core, quar
         )
         self.info["step_flags"] = {"union": self.flags.n_union, "own": len(names)}
         if g_names:
@@ -2185,6 +2254,8 @@ class CutOp(ProgramOp):
             self.info["step_flags"]["digest"] = n_digest
         if k_names:
             self.info["step_flags"]["core"] = len(k_names)
+        if q_names:
+            self.info["step_flags"]["quar"] = len(q_names)
 
     def take_flags(self) -> torch.Tensor:
         """This rank's flag rows of the step (MT.StepFlags): the last call's
@@ -2250,13 +2321,20 @@ class CutOp(ProgramOp):
         return views
 
     def clear_own_flags(self) -> None:
-        """Zeroes the own-token flags, the guards, the counters and the MLA
-        cores' overflow flags: the patch and the index set one on a miss or a
-        hit and nothing else clears it, so a raised one stays raised (and a
-        count stays counted). Each core writes its flag at every layer, so a
-        served step overwrites a warm-up's raised core flag before its read
-        either way."""
-        for i in self.own_pos + self.guard_pos + self.counter_pos + self.core_pos:
+        """Zeroes the own-token flags, the guards, the counters, the MLA
+        cores' overflow flags and the quarantine rows: the patch, the index
+        and the quarantine set one on a miss, a hit or a zeroed row and
+        nothing else clears it, so a raised one stays raised (and a count
+        stays counted). Each core writes its flag at every layer, so a served
+        step overwrites a warm-up's raised core flag before its read either
+        way."""
+        for i in (
+            self.own_pos
+            + self.guard_pos
+            + self.counter_pos
+            + self.core_pos
+            + self.quar_pos
+        ):
             self.args[i].zero_()
 
     def clear_counters(self) -> None:
