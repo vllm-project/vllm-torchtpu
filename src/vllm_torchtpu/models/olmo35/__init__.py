@@ -11,34 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RL weight conversion protocol package."""
+from .config import Olmo35Config, register_olmo35_config
 
-from __future__ import annotations
-
-from vllm_torchtpu.rl.weight_conversion import (
-    SCHEMA_VERSION,
-    TMP_KEY_PREFIX,
-    OpSpec,
-    RuleSpec,
-    execute_manifest,
-    from_hf,
-    from_hf_impl,
-    invert_manifest,
-    to_hf,
-    to_hf_impl,
-    validate_manifest,
-)
-
-__all__ = [
-    "OpSpec",
-    "RuleSpec",
-    "SCHEMA_VERSION",
-    "TMP_KEY_PREFIX",
-    "execute_manifest",
-    "from_hf",
-    "from_hf_impl",
-    "invert_manifest",
-    "to_hf",
-    "to_hf_impl",
-    "validate_manifest",
-]
+__all__ = ["Olmo35Config", "register_olmo35_config"]

@@ -440,7 +440,9 @@ def _ragged_paged_attention_kernel(
             + lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
         )
         k_span = bkv_idx * bkv_sz + lax.broadcasted_iota(jnp.int32, s.shape, 1)
-        mask = k_span <= q_span if use_causal_mask else True
+        # Non-causal: every query sees all of its sequence's KV, but not the
+        # unused tail of the last KV block.
+        mask = k_span <= q_span if use_causal_mask else k_span < kv_len
 
         if sliding_window is not None and strict_sliding_window:
             mask = jnp.logical_and(mask, q_span - sliding_window < k_span)
