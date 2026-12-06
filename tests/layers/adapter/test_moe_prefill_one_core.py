@@ -20,6 +20,8 @@ stubbed, which is enough to pin what the bridge decides:
 
 import collections
 import functools
+import gc
+import weakref
 from types import SimpleNamespace
 
 import jax
@@ -27,6 +29,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from torch import nn
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import fused_moe as fused_moe_mod
@@ -567,3 +570,77 @@ def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
     out = targets[used][0].meta["example_value"]
     assert isinstance(out.shape[0], torch.SymInt)
     assert tuple(out.shape[1:]) == (H,) and out.dtype == torch.bfloat16
+
+
+# ==============================================================================
+# Arming keeps nothing of the layer: the released MTP MLP is still freed
+# ==============================================================================
+
+
+def _armed_mtp(qm, leak: bool):
+    """A one-layer MTP draft shaped as the release expects (the decoder layer
+    at ``model.layers[78].mtp_block``, its MLP's MoE runner registered in the
+    static forward context), whose routed experts are armed here with the real
+    ``pallas.jax_op``. Returns the draft, the compilation configs and weak
+    references to the routed experts' tensors, and nothing that holds them."""
+    routed = nn.Module()
+    for name, shape, dtype in (
+        ("w13_weight", (E, H, INTER), FP4_X2),
+        ("w2_weight", (E, INTER, H // 2), FP4_X2),
+        ("w13_weight_scale_inv", (E, H // 512, 1, 2 * INTER), torch.float32),
+        ("w2_weight_scale_inv", (E, INTER // 512, 1, H), torch.float32),
+    ):
+        routed.register_buffer(name, torch.empty(shape, dtype=dtype))
+    routed.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(
+            use_ep=False, tp_size=1, pcp_size=1, sp_size=1
+        ),
+        experts_per_token=TOPK,
+    )
+    routed._experts_start = None
+    routed.quant_method = qm
+    if leak:
+        qm.leaked = routed.w13_weight  # the positive control
+    assert mod.arm_moe_prefill_one_core(qm, routed, activation="silu")
+    refs = [weakref.ref(t) for t in routed.buffers()]
+
+    runner = nn.Module()
+    runner.layer_name = "model.layers.78.mlp.experts"
+    runner.routed_experts = routed
+    mlp = nn.Module()
+    mlp.experts = runner
+    block = nn.Module()
+    block.mlp = mlp
+    layer = nn.Module()
+    layer.mtp_block = block
+    predictor = nn.Module()
+    predictor.layers = nn.ModuleDict({"78": layer})
+    predictor.mtp_start_layer_idx = 78
+    mtp = nn.Module()
+    mtp.model = predictor
+    mtp.moe_layers = [runner]
+    config = SimpleNamespace(
+        static_forward_context={runner.layer_name: runner},
+        static_all_moe_layers=[runner.layer_name],
+    )
+    return mtp, [config], refs
+
+
+@needs_fp4
+@pytest.mark.parametrize("leak", [False, True])
+def test_arming_keeps_no_reference_to_a_released_layers_tensors(kernel, leak):
+    """On a pipeline's last stage the drafter's MoE layer is armed at load and
+    its MLP is then released (``release_pass1_only_mtp_mlp``, the last step of
+    load). The release frees the MLP only if nothing else holds its tensors, so
+    arming must keep none: the quant method keeps the op, and the op, its
+    cache and the admission record hold no tensor. The leak case is the
+    control: a quant method that keeps one weight leaves one survivor."""
+    from vllm_torchtpu.spec_decode import mtp_mlp_release as release
+
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    mtp, configs, refs = _armed_mtp(qm, leak)
+    survivors = release.release_mtp_mlp(mtp, configs)
+    gc.collect()
+    alive = sum(ref() is not None for ref in refs)
+    assert (survivors, alive) == ((1, 1) if leak else (0, 0))
+    assert getattr(qm, mod._OP_ATTR) is not None and mod._OPS
