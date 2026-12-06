@@ -29,11 +29,16 @@ ON_TPU = os.environ.get("DCP2_HARNESS_DEVICE", "cpu").lower() == "tpu"
 
 
 @pytest.fixture(autouse=True)
-def cpu_device():
+def cpu_device(request):
     """CPU mode runs on the CPU backend even on a TPU host (the pod pytest
     recipe sets JAX_PLATFORMS=tpu,cpu): default-precision TPU matmuls round
-    through bf16, far outside the 2-ulp bar the CPU oracles are held to."""
-    if ON_TPU:
+    through bf16, far outside the 2-ulp bar the CPU oracles are held to.
+
+    The TPU lane test only starts a child pytest, and must leave the TPU
+    closed in this process: jax.devices("cpu") brings up every platform in
+    JAX_PLATFORMS, TPU included, so the child (and every later test in the
+    session that opens the TPU) would find the device busy."""
+    if ON_TPU or request.node.get_closest_marker("spawns_tpu_workers"):
         yield
         return
     import jax

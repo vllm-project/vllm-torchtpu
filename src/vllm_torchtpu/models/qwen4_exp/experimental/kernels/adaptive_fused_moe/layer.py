@@ -443,6 +443,13 @@ def adaptive_fused_moe(
         )
     has_w1_bias = w1_bias is not None
     has_w2_bias = w2_bias is not None
+    # The tail-tile height rungs are a build argument the shared kernel takes
+    # only once it has them; with them off, the build is the kernel's default
+    # and the argument is left out, so the off setting builds on a kernel that
+    # predates them.
+    rung_args = (
+        {"prefill_rungs": True} if _OPTIONS["MOE_ADAPTIVE_PREFILL_RUNGS"] else {}
+    )
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -455,7 +462,7 @@ def adaptive_fused_moe(
         act_fn=act_fn,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
-        prefill_rungs=_OPTIONS["MOE_ADAPTIVE_PREFILL_RUNGS"],
+        **rung_args,
     )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
