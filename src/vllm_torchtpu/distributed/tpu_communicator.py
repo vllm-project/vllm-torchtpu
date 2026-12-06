@@ -35,6 +35,7 @@ from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
 )
+from vllm_torchtpu.distributed.small_all_reduce import maybe_small_all_reduce
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -154,6 +155,10 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
+        if out is None:
+            # TPU_SMALL_ALL_REDUCE_MAX_BYTES; None when not armed for this
+            # group or not eligible.
+            out = maybe_small_all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
 
     def destroy(self) -> None:
