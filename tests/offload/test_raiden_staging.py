@@ -28,6 +28,7 @@
 """
 
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1277,3 +1278,105 @@ def test_periodic_stats_log():
         now[0] = 130.0
         _step(staged)
         assert len(log.info.call_args_list) == 1
+
+
+def _c64_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
+    """Per-rank arrays of the served c64 MiniMax-M3 staging (one block per
+    page): MSA K/V int4 G=4, index keys, shared scales on every other layer;
+    5 layers so that every placement kind (full lanes, 4-to-a-region quarter
+    lanes, leftover one-unit rows of both views) occurs."""
+    out = []
+    for layer in range(5):
+        out.append(((NUM_BLOCKS, 16, 4, 512), "uint8"))
+        out.append(((NUM_BLOCKS, 17, 4, 128), "uint8"))
+        if layer % 2 == 0:
+            out.append(((NUM_BLOCKS, 8, 128), "float32"))
+    return out
+
+
+class _DmaStagedPath(_StagedPath):
+    """`_StagedPath` through the TPU_RAIDEN_STAGING_DMA kernels (interpret)."""
+
+    def __init__(self, pools: list[np.ndarray], rows: int):
+        geoms = tuple(
+            rs.PoolGeometry(shape=p.shape, dtype=str(p.dtype), itemsize=p.itemsize)
+            for p in pools
+        )
+        self.layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS, rows=rows, pools=geoms, dma=True
+        )
+        assert self.layout.dma_plan is not None
+        pack, unpack = rs.make_dma_programs(self.layout, interpret=True)
+        self.pack = jax.jit(pack)
+        self.unpack = jax.jit(unpack)
+        self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
+        self.host = {}
+
+
+class TestStagingDma(unittest.TestCase):
+    def _pools(self, seed):
+        rng = np.random.default_rng(seed)
+        return [_random_pool(s, d, rng) for s, d in _c64_dma_geometries()]
+
+    def test_plan_fits_served_c64_row(self):
+        geoms = []
+        for layer in range(60):
+            geoms.append(rs.PoolGeometry((20998, 16, 4, 512), "uint8", 1))
+            geoms.append(rs.PoolGeometry((20998, 17, 4, 128), "uint8", 1))
+            if layer % 2 == 0:
+                geoms.append(rs.PoolGeometry((20998, 8, 128), "float32", 4))
+        dma = rs.StagingLayout(num_blocks=20998, rows=128, pools=tuple(geoms), dma=True)
+        xla = rs.StagingLayout(num_blocks=20998, rows=128, pools=tuple(geoms))
+        plan = dma.dma_plan
+        self.assertIsNotNone(plan)
+        # Same row bytes as the XLA layout, so the same HBM reserve and host pool.
+        self.assertEqual(dma.row_bytes, xla.row_bytes)
+        self.assertEqual(dma.staging_shape, (128, xla.row_bytes // 2048, 4, 512))
+        self.assertNotEqual(dma.signature(), xla.signature())
+        # Every page's bytes are placed exactly once, without overlap.
+        cells = set()
+        placed = Counter()
+        for c in plan:
+            q = 4 if c.width == 512 else 1
+            for u in range(c.unit, c.unit + c.units):
+                for lane in range(c.lane // 128, c.lane // 128 + q):
+                    self.assertNotIn((u, lane), cells)
+                    cells.add((u, lane))
+            placed[c.pool] += c.units * (c.width // 128) * 512
+        for i, g in enumerate(geoms):
+            self.assertEqual(placed[i], g.page_bytes(20998))
+
+    def test_round_trip_equals_legacy(self):
+        pools, dst = self._pools(0), self._pools(1)
+        src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [4, 3, 2, 1, 0])
+        got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
+
+    def test_fault_corrupted_host_row_is_caught(self):
+        pools, dst = self._pools(0), self._pools(1)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, [3], [100], [0])
+        row = bytearray(staged.host[100])
+        row[len(row) // 2] ^= 0xFF
+        staged.host[100] = bytes(row)
+        got = staged.load(dst, [100], [9], [1])
+        self.assertTrue(
+            any(_block_bytes(g, 9) != _block_bytes(p, 3) for g, p in zip(got, pools))
+        )
+
+    def test_no_placement_falls_back_to_xla(self):
+        tensors = [
+            torch.zeros(s, dtype=getattr(torch, d))
+            for s, d in _multi_shape_geometries(128)
+            if d != "float8_e4m3fn"
+        ]
+        layout = rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True)
+        self.assertFalse(layout.dma)
+        self.assertEqual(len(layout.staging_shape), 3)

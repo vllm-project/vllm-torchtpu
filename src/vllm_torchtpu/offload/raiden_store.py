@@ -2251,6 +2251,9 @@ def derive_offload_namespace(
         # Staged multi-shape offload (`raiden_staging`): a host block is one
         # row of every page back to back, not one slot per array.
         material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
+        if envs.TPU_RAIDEN_STAGING_DMA:
+            # DMA-packed rows hold the pages' physical bytes in another order.
+            material_fields += ("tpu-raiden-offload-ns6-staged-dma",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
