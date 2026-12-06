@@ -538,10 +538,13 @@ def _kernel_rows(n: int, pad_rows: bool) -> int:
     return n
 
 
-def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
+def _op_body(statics: _OpStatics, n_ranks: int, axis: str, ep_ar=None):
     """The op's per-rank body under shard_map over `axis`: the fused kernel at
     the token counts it admits, else this rank's partial from the usual path
-    and a psum."""
+    and a psum. `ep_ar` (TPU_MOE_EP_PREFILL_ROTATED_AR): the rotated
+    collectives' (all-gather, reduce-scatter) peer tables; the psum of a step
+    of at least TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS rows then runs as their
+    reduce-scatter and all-gather."""
 
     def body(
         x,
@@ -643,9 +646,42 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 x, scores, bias, is_pad, *weights, statics, axis, *prequant
             ).astype(x.dtype)
         partial = _tp_chain(x, scores, bias, is_pad, *weights, statics, e0.reshape(()))
+        if _ep_ar_takes(ep_ar, n, partial):
+            assert ep_ar is not None
+            r = rank.reshape(1)
+            block = rotated_collectives.reduce_scatter(
+                partial, r, jnp.asarray(ep_ar[1]), axis=axis
+            )
+            return rotated_collectives.all_gather(
+                block, r, jnp.asarray(ep_ar[0]), axis=axis
+            )
         return lax.psum(partial, axis)
 
     return body
+
+
+def _ep_ar_takes(ep_ar, n: int, partial) -> bool:
+    """TPU_MOE_EP_PREFILL_ROTATED_AR: whether an n-row step's psum runs as the
+    rotated reduce-scatter + all-gather (static: decided per traced shape)."""
+    if ep_ar is None or n < envs.TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS:
+        return False
+    hidden = int(partial.shape[1])
+    return (
+        partial.dtype == jnp.bfloat16
+        and rotated_collectives.reduce_scatter_supports(n, hidden)
+        and rotated_collectives.all_gather_supports(
+            n // rotated_collectives.CORES, hidden
+        )
+    )
+
+
+def _ep_ar_tables(mesh, statics: _OpStatics) -> tuple | None:
+    """(all-gather, reduce-scatter) peer tables for an EP layer's psum under
+    TPU_MOE_EP_PREFILL_ROTATED_AR, else None."""
+    if not (envs.TPU_MOE_EP_PREFILL_ROTATED_AR and statics.use_ep):
+        return None
+    tables = _rotated_tables(mesh)
+    return None if tables is None else (tables[0], tables[1])
 
 
 def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
@@ -753,7 +789,7 @@ def _get_op(mesh, statics: _OpStatics, prequant: bool = False, split: bool = Fal
     if split:
         body = _split_body(statics, int(mesh.size), axis, _rotated_tables(mesh))
     else:
-        body = _op_body(statics, int(mesh.size), axis)
+        body = _op_body(statics, int(mesh.size), axis, _ep_ar_tables(mesh, statics))
 
     sharded = jax.shard_map(
         body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
@@ -938,7 +974,7 @@ def _rotated_places(topo: _Topology) -> list | None:
     index of the op's mesh when it is a 2x2x2 slice of 2-core chips, else None
     with the reason logged (XLA's collectives). Collective: every rank gathers
     every rank's device, and all get the same answer."""
-    if not envs.TPU_MOE_PREFILL_GATHER_ONCE:
+    if envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES and not envs.TPU_MOE_PREFILL_GATHER_ONCE:
         raise ValueError(
             "TPU_MOE_PREFILL_ROTATED_COLLECTIVES needs TPU_MOE_PREFILL_GATHER_ONCE=1"
         )
@@ -1063,7 +1099,9 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
                 for i in range(0, len(ids), 2)
             ),
         )
-    if plan and envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES:
+    if plan and (
+        envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES or envs.TPU_MOE_EP_PREFILL_ROTATED_AR
+    ):
         assert not isinstance(topo, str)
         if topo.mesh not in _ROTATED_PLACES:
             _ROTATED_PLACES[topo.mesh] = _rotated_places(topo)

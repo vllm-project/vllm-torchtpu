@@ -2576,6 +2576,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_PREFILL_ROTATED_COLLECTIVES": env_bool(
         "TPU_MOE_PREFILL_ROTATED_COLLECTIVES"
     ),
+    # Expert-parallel MoE layers armed by moe_tp_decode (--enable-expert-parallel,
+    # e.g. TP16 x DCP16 with flat EP16 on a 2x2x2 slice of 2-core chips): in
+    # steps of at least TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS tokens that the
+    # kernels take, the psum that sums the ranks' partials (one bf16
+    # [tokens, hidden] all-reduce per layer, e.g. 48 MB at 4096 tokens) runs as
+    # the rotated halving-doubling reduce-scatter followed by its all-gather
+    # (kernels/experimental/rotated_collectives.py) instead of XLA's
+    # all-reduce. The all-gather is bitwise; the reduce-scatter adds the same
+    # bf16 terms in another order. Another mesh or shape keeps the psum.
+    "TPU_MOE_EP_PREFILL_ROTATED_AR": env_bool("TPU_MOE_EP_PREFILL_ROTATED_AR"),
+    "TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS": env_int(
+        "TPU_MOE_EP_PREFILL_ROTATED_AR_MIN_ROWS", 1024
+    ),
     # With TPU_MOE_PREFILL_ROTATED_COLLECTIVES: every combine chunk of the split
     # MoE op runs its combine and its reduce-scatter in one kernel
     # (fused_moe_prefill/combine_scatter.py): each row block enters the rotated
