@@ -664,6 +664,13 @@ class StreamIndexDecodeRing:
     bq_sz: int
     num_sublanes: int
     chunk_idx: int
+    # step -> whether it scores its whole block. A step that does not scores
+    # only the block's first half (it holds every local key of the step's
+    # request): only that half's pages are copied in, and its scores come from
+    # `scores_half_ring`, [score_slots, bq_sz, num_sublanes / 2, 128]. None:
+    # every step is whole.
+    whole_block: Any = None
+    scores_half_ring: Any = None
 
     def copy_kv_in(
         self,
@@ -675,7 +682,9 @@ class StreamIndexDecodeRing:
         """Starts the page copies of step `p_id` into `slot`; empty unless `enabled`."""
         cache_kv_hbm, page_indices_ref, meta_ref = src_ref
         num_steps = meta_ref.num_steps[self.chunk_idx]
-        p_id = jnp.minimum(p_id, num_steps - 1) + _step_offset(meta_ref, self.chunk_idx)
+        p_id = jnp.minimum(p_id, num_steps - 1)
+        whole = True if self.whole_block is None else self.whole_block(p_id)
+        p_id = p_id + _step_offset(meta_ref, self.chunk_idx)
         page_indices_offset = (
             meta_ref.batch_tile_idx[p_id] * self.pages_per_seq
             + meta_ref.bkv_idx[p_id] * self.bkv_p
@@ -685,9 +694,12 @@ class StreamIndexDecodeRing:
         cache_rows = cache_kv_hbm.reshape(
             max_hbm_pages * self.groups, *cache_kv_hbm.shape[2:]
         )
-        groups = jnp.where(enabled, self.groups, 0)
         sem = self.kv_sems.at[slot]
         for i in range(self.bkv_p):
+            on = enabled
+            if self.whole_block is not None and i >= self.bkv_p // 2:
+                on = on & whole
+            groups = jnp.where(on, self.groups, 0)
             page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
             safe_page = jnp.minimum(page_indices_ref[page_idx], max_hbm_pages - 1)
             pltpu.make_async_copy(
@@ -696,9 +708,19 @@ class StreamIndexDecodeRing:
                 sem,
             ).start()
 
-    def wait_kv_in(self, slot: int | jax.Array):
+    def wait_kv_in(self, slot: int | jax.Array, p_id: jax.Array | None = None):
+        """Waits for step `p_id`'s page copies into `slot`."""
         block = self.kv_ring.at[slot]
-        pltpu.make_async_copy(block, block, self.kv_sems.at[slot]).wait()
+        sem = self.kv_sems.at[slot]
+        if self.whole_block is None:
+            pltpu.make_async_copy(block, block, sem).wait()
+            return
+        half = block.at[:, pl.ds(0, self.bkv_p // 2 * self.groups)]
+        whole = self.whole_block(p_id)
+        pl.when(whole)(lambda: pltpu.make_async_copy(block, block, sem).wait())
+        pl.when(jnp.logical_not(whole))(
+            lambda: pltpu.make_async_copy(half, half, sem).wait()
+        )
 
     def _scores_block(
         self,
@@ -706,8 +728,10 @@ class StreamIndexDecodeRing:
         p_id: jax.Array,
         slot: int | jax.Array,
         enabled: bool | jax.Array | None = None,
+        half: bool = False,
     ):
-        """(VMEM source, HBM destination) of step `p_id`'s scores.
+        """(VMEM source, HBM destination) of step `p_id`'s scores: the whole
+        block's, or with `half` its first half's from `scores_half_ring`.
 
         Both are empty when `enabled` is false.
         """
@@ -723,12 +747,23 @@ class StreamIndexDecodeRing:
         if enabled is not None:
             total_sz = jnp.where(enabled, total_sz, 0)
         bkv_idx = meta_ref.bkv_idx[p_id + _step_offset(meta_ref, self.chunk_idx)]
-        src = self.scores_ring.at[slot, pl.ds(0, total_sz), pl.ds(0, self.num_sublanes)]
+        rows = self.num_sublanes // 2 if half else self.num_sublanes
+        ring = self.scores_half_ring if half else self.scores_ring
+        src = ring.at[slot, pl.ds(0, total_sz), pl.ds(0, rows)]
         dst = scores_hbm.at[
             pl.ds(token_start - start_end_seq_idx_ref[2], total_sz),
-            pl.ds(bkv_idx * self.num_sublanes, self.num_sublanes),
+            pl.ds(bkv_idx * self.num_sublanes, rows),
         ]
         return src, dst
+
+    def _by_width(self, p_id: jax.Array, fn):
+        """Runs fn(half) for step `p_id`'s width (fn(False) when all are whole)."""
+        if self.whole_block is None:
+            fn(False)
+            return
+        whole = self.whole_block(p_id)
+        pl.when(whole)(lambda: fn(False))
+        pl.when(jnp.logical_not(whole))(lambda: fn(True))
 
     def copy_scores_out(
         self,
@@ -738,11 +773,19 @@ class StreamIndexDecodeRing:
         enabled: bool | jax.Array,
     ):
         """Starts the score copy of step `p_id` from `slot`; empty unless `enabled`."""
-        src, dst = self._scores_block(dst_ref, jnp.maximum(p_id, 0), slot, enabled)
-        pltpu.make_async_copy(src, dst, self.scores_sems.at[slot]).start()
+        p_id = jnp.maximum(p_id, 0)
+
+        def start(half):
+            src, dst = self._scores_block(dst_ref, p_id, slot, enabled, half)
+            pltpu.make_async_copy(src, dst, self.scores_sems.at[slot]).start()
+
+        self._by_width(p_id, start)
 
     def wait_scores_out(
         self, dst_ref: tuple[Any, ...], p_id: jax.Array, slot: int | jax.Array
     ):
-        src, _ = self._scores_block(dst_ref, p_id, slot)
-        pltpu.make_async_copy(src, src, self.scores_sems.at[slot]).wait()
+        def wait(half):
+            src, _ = self._scores_block(dst_ref, p_id, slot, half=half)
+            pltpu.make_async_copy(src, src, self.scores_sems.at[slot]).wait()
+
+        self._by_width(p_id, wait)

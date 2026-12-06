@@ -14,6 +14,7 @@
 """Tests for Deepseek V4 StreamIndex Top-K kernel."""
 
 import functools
+import importlib
 from typing import NamedTuple
 
 import jax
@@ -1684,6 +1685,65 @@ def test_decode_ring_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk,
     np.testing.assert_array_equal(
         np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
         err_msg="decode_ring changed scores")
+
+
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank",
+    [
+        # Last blocks at 1, 2431 (half), 4102 (whole) and 829 local keys of a
+        # 32-page block, plus a request shorter than one block.
+        pytest.param(
+            (4, 4, 4, 4, 4), (8 * 8193, 8 * 27007, 8 * 20486, 8 * 25404, 8 * 3000),
+            8, 3, id="dcp8_rank3",
+        ),
+        pytest.param((4, 4, 4), (9001, 12289, 260), 1, 0, id="b3"),
+    ],
+)
+# fmt: on
+def test_decode_tail_prefix_is_bitwise(
+    monkeypatch, request, T_list, S_list, cp_size, cp_rank
+):
+    """A request's last block whose keys fit its first half: the packed ring
+    scores (and copies in) only that half, at half the score pitch. Indices and
+    scores are bit-identical to scoring every block whole. Positive control:
+    the half step must be in the kernel the comparison runs."""
+    mod = importlib.import_module(
+        "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    )
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    pages_per_seq = 128
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, 4, 32, _SAL, None, return_scores=True
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array([0, 0, B], jnp.int32)
+    kwargs.update(skip_empty_decode=True, decode_pack=True, decode_ring=6)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    assert mod._DECODE_PACK_OPTS["tail_min_keys"] == 4096
+    on_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_idx, on_scores = streamindex_topk(**kwargs)
+    monkeypatch.setitem(mod._DECODE_PACK_OPTS, "tail_min_keys", 0)
+    jax.clear_caches()
+    # The jit cache does not key on _DECODE_PACK_OPTS: drop the prefix-off kernel.
+    request.addfinalizer(jax.clear_caches)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    assert on_hlo != off_hlo, "half step not built"
+    n_tok = sum(T_list)
+    assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        np.array(on_idx)[:n_tok], np.array(off_idx)[:n_tok],
+        err_msg="half step changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores)[:n_tok].view(np.int32),
+        np.array(off_scores)[:n_tok].view(np.int32),
+        err_msg="half step changed scores")
 
 
 # fmt: off
