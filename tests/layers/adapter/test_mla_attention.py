@@ -1966,8 +1966,10 @@ def test_indexer_kv_layout_and_op_resolution_raiden_glm_admission(monkeypatch, c
             if "incompatible with Raiden GLM admission" in r.message
         ]
 
-    # 5. Explicit 'sal' (env or mode arg) + Raiden GLM admission -> SAL; Raiden
-    #    admission accepts it only on a DCP engine.
+    # 5. Explicit 'sal' (env or mode arg) + Raiden GLM admission -> SAL. Outside
+    #    DCP identity, Raiden admission then accepts it only on a DCP decode at
+    #    interleave == block size and on the pipeline TP1 producer (no DCP)
+    #    feeding that decode whole pages.
     monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
     monkeypatch.setattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
     assert envs.is_indexer_kv_cache_mode_explicit()
