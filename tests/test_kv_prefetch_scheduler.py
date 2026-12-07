@@ -102,16 +102,19 @@ def _scheduler(
 _hash_ready = False
 
 
-def _request(rid: int, remote: bool = True, num_tokens: int = 40) -> Request:
+def _request(
+    rid: int, remote: bool = True, num_tokens: int = 40, max_tokens: int = 64
+) -> Request:
     global _hash_ready
     if not _hash_ready:
         init_none_hash(sha256)
         _hash_ready = True
-    params = SamplingParams(max_tokens=64)
+    params = SamplingParams(max_tokens=max_tokens)
     params.update_from_generation_config({}, EOS)
+    tokens = [rid * 1000 + i for i in range(num_tokens)]
     req = Request(
         request_id=f"r{rid}",
-        prompt_token_ids=[rid * 1000 + i for i in range(num_tokens)],
+        prompt_token_ids=tokens,
         sampling_params=params,
         pooling_params=None,
         mm_features=None,
@@ -247,3 +250,112 @@ def test_prefetch_is_off_on_a_producer(monkeypatch, async_scheduling):
     )
     assert consumer._kv_prefetch_n == 2
     assert producer._kv_prefetch_n == 0
+
+
+def test_sub_cap_running_parallelizes_loads_up_to_max_active(
+    monkeypatch, async_scheduling
+):
+    scheduler = _scheduler(monkeypatch, prefetch=2, async_scheduling=async_scheduling)
+    # With 1 decode request running (< CAP=2), default max_active = CAP + prefetch = 4,
+    # so up to 3 concurrent Stage-3 loads start in parallel while r5 remains WAITING.
+    r1 = _request(1, max_tokens=64)
+    scheduler.add_request(r1)
+    _step(scheduler)
+    _step(scheduler, received=[r1])
+    _step(scheduler)
+    assert [r.status for r in scheduler.running] == [RequestStatus.RUNNING]
+
+    burst = [_request(2), _request(3), _request(4), _request(5)]
+    for req in burst:
+        scheduler.add_request(req)
+    _step(scheduler)
+    assert [r.status for r in burst] == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+    assert scheduler.kv_cache_manager.get_blocks("r5").blocks == ((),)
+
+    # All 3 held loads complete: r2 promotes to fill CAP=2, r3 and r4 stay held KV-ready,
+    # and r5 remains WAITING (2 running + 2 held == 4 == max_active).
+    _step(scheduler, received=burst[:3])
+    _step(scheduler)
+    assert len(scheduler.running) == CAP
+    assert burst[0].status == RequestStatus.RUNNING
+    assert burst[1].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert burst[2].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert burst[3].status == RequestStatus.WAITING
+
+
+def test_warmup_single_token_running_parallelizes_loads_up_to_max_active(
+    monkeypatch, async_scheduling
+):
+    monkeypatch.setenv("XCLIMB_SCHED_MAX_DECODE_ACTIVE", "4")
+    scheduler = _scheduler(monkeypatch, prefetch=2, async_scheduling=async_scheduling)
+    w1 = _request(1, max_tokens=1)
+    scheduler.add_request(w1)
+    _step(scheduler)
+    _step(scheduler, received=[w1])
+
+    burst = [_request(i, max_tokens=1) for i in range(2, 6)]
+    for req in burst:
+        scheduler.add_request(req)
+    output = _step(scheduler)
+    assert w1.request_id in output.num_scheduled_tokens
+    assert [r.status for r in burst] == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+
+
+def test_zero_running_warmup_burst_parallelizes_loads_up_to_max_active(
+    monkeypatch, async_scheduling
+):
+    monkeypatch.setenv("XCLIMB_SCHED_MAX_DECODE_ACTIVE", "4")
+    scheduler = _scheduler(monkeypatch, prefetch=2, async_scheduling=async_scheduling)
+    # With 0 running requests (e.g. max_tokens=1 warmup), up to max_active=4 loads
+    # start in parallel rather than serializing at prefetch=2, while promotion never
+    # exceeds CAP=2.
+    burst = [_request(i) for i in range(1, 6)]
+    for req in burst:
+        scheduler.add_request(req)
+    _step(scheduler)
+    assert [r.status for r in burst] == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+    _step(scheduler, received=burst[:4])
+    _step(scheduler)
+    assert len(scheduler.running) == CAP
+    assert [r.status for r in burst] == [
+        RequestStatus.RUNNING,
+        RequestStatus.RUNNING,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+
+
+def test_max_decode_active_override_caps_running_plus_held(
+    monkeypatch, async_scheduling
+):
+    monkeypatch.setenv("XCLIMB_SCHED_MAX_DECODE_ACTIVE", "3")
+    scheduler = _scheduler(monkeypatch, prefetch=2, async_scheduling=async_scheduling)
+    running = _fill(scheduler)
+    extra = [_request(3), _request(4)]
+    for req in extra:
+        scheduler.add_request(req)
+    _step(scheduler)
+    # CAP=2 running + 1 held == max_active=3; r4 stays WAITING despite prefetch=2.
+    assert [r.status for r in extra] == [
+        RequestStatus.WAITING_FOR_REMOTE_KVS,
+        RequestStatus.WAITING,
+    ]
+    assert scheduler.running == running
+
