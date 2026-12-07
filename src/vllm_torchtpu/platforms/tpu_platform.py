@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
@@ -1144,6 +1145,9 @@ class TpuPlatform(Platform):
         )
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
