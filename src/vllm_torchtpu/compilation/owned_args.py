@@ -21,10 +21,18 @@ launch fails with ``RuntimeProgramInputMismatch ... expected s32[n] got
 s32[N]``. An explicit argument that is a view costs an ``execute_as_strided``
 program instead.
 
-`static_shape_args_owned` strips dynamo's ``mark_dynamic`` stamp without the
-``a[:]`` view `eagle3._static_shape_args` uses: a ``detach()`` alias shares
-the whole storage (no offset, no larger base), and a mutated argument is
-returned as the caller's own object.
+`static_shape_args_owned` strips dynamo's ``mark_dynamic`` stamp from the
+arguments of a ``dynamic=False`` compiled region. vLLM's
+``@support_torch_compile`` marks a model's ``input_ids``/``positions`` dynamic
+on every forward by stamping the tensor object; the stamp outlives the
+forward and outranks ``dynamic=False``, so the same object passed on to a
+static region makes dynamo trace a SymInt, which torch_tpu rejects. The draft
+regions in `spec_decode/eagle3.py` get their inputs straight from the draft
+forward (e.g. ``positions`` into ``_draft_gather_rows``). Instead of an
+``a[:]`` view (a view argument costs an ``execute_as_strided`` program), the
+wrapper passes a ``detach()`` alias, which shares the whole storage (no
+offset, no larger base), and returns a mutated argument as the caller's own
+object.
 """
 
 import functools
