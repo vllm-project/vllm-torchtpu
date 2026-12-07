@@ -1577,6 +1577,102 @@ def test_timeout_lane_from_the_sidecar_and_the_watch():
     assert watch.disarmed.startswith("timed-out polls")
 
 
+def _meta(timeouts: int, lane: int = 4) -> torch.Tensor:
+    """A live ex.meta write ([64, 128], lanes on row 0) with ``timeouts`` in
+    the timeout lane."""
+    meta = torch.zeros(64, 128, dtype=torch.int32)
+    meta[0, :2] = torch.tensor([10, 100])
+    meta[0, lane] = timeouts
+    return meta
+
+
+def test_planted_timeout_count_disarms_on_the_first_armed_step(monkeypatch):
+    """Flash Ruling 190 L887: the timeout lane is sticky from W0's bind; a
+    planted non-zero words[timeout_lane] on the first armed step disarms W0,
+    the next step runs stock, and the TIMEOUT line says the count is since
+    bind."""
+    w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.watch.timeout_lane = 4
+    w.sink = "sink"
+    w.plant_off = "off"
+    w.other_roles = ["meta"]
+    warn = []
+    monkeypatch.setattr(
+        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
+    )
+    monkeypatch.setattr(
+        w,
+        "_step",
+        lambda *a: ("m", "s", "x", "sel", _meta(3)),
+        raising=False,
+    )
+    assert _route(w)[0] is True
+    assert _route(w)[0] is False
+    assert w.counts["serving"] == {"served": 1, "stock:disarmed": 1}
+    assert w.watch.timeout_steps == 1 and w.watch.last_timeout == 3
+    assert w.watch.disarmed == "timed-out polls at serving step 1: 3 since bind"
+    (line,) = [x for x in warn if "TIMEOUT" in x]
+    assert "3 hand-off polls reached their trip limit since W0's bind (meta[4]" in line
+
+
+def test_warmup_refuses_to_arm_on_a_timeout_left_by_a_clean_call(monkeypatch):
+    """Flash Ruling 190 L887: the warm-up's calls are clean, so a timeout lane
+    above 0 after them is a real timeout and W0 refuses to arm (no baseline is
+    taken at arm). The last program step's words, which wait for the next
+    program step, are read at the warm-up's end. A clean warm-up logs the
+    count since bind, 0, and goes on to the hash."""
+    import contextlib
+    import sys
+
+    tr = SimpleNamespace(
+        _warmup_sampling_kwargs=lambda head: [{}],
+        _suspend_kv_transfer_group=contextlib.nullcontext,
+        _spec_warmup_steps=lambda runner: contextlib.nullcontext(),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.runner.tpu_runner", tr)
+    import vllm_torchtpu.runner as runner_pkg
+
+    monkeypatch.setattr(runner_pkg, "tpu_runner", tr, raising=False)
+    info = []
+    monkeypatch.setattr(
+        w0_step.logger, "info", lambda fmt, *a: info.append(fmt % a), raising=False
+    )
+    w = _w0("serve")
+    w.program = SimpleNamespace(reset_flags=())
+    w.other_roles = ["meta"]
+    hashed = []
+    w.log_hash = lambda: hashed.append(1)
+    planted = {}
+
+    def batch(r, small, short, **kw):
+        # A served warm-up program step: the last step's words are read now,
+        # its own at the next program step.
+        w._drain()
+        d = w0_step.Pending("E", None, r, "warmup", [100] * r)
+        w._watch_push(d, ("m", "s", "x", "sel", _meta(planted.get(r, 0))))
+        w._count("warmup", "served")
+
+    runner = SimpleNamespace(
+        _shard_head_owner=None,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        max_num_reqs=4,
+        num_tokens_paddings=[16, 256],
+        _warmup_spec_batch=batch,
+        device=torch.device("cpu"),
+    )
+    w.watch = w0_check.StepWatch(timeout_lane=4)
+    planted[4] = 2  # the warm-up's last call left two timed-out polls
+    with pytest.raises(RuntimeError, match=r"1 program steps on this rank read meta"):
+        w.warmup(runner)
+    assert w.watch.last_timeout == 2 and hashed == []
+    w.watch = w0_check.StepWatch(timeout_lane=4)
+    w.counts["warmup"] = {}
+    planted.clear()
+    w.warmup(runner)
+    assert hashed == [1] and w.watch.disarmed is None
+    assert "q38 W0 timed-out polls since bind after warm-up: meta[4] reads 0" in info
+
+
 def test_dry_run_over_its_bound_disarms_on_every_rank(monkeypatch):
     """Flash Ruling 170 L814: a serving shadow step's dry run over its
     wall-time bound is counted and disarms W0 once any rank read one; warm-up

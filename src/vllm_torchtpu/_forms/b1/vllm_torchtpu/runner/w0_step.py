@@ -2397,6 +2397,10 @@ class W0:
                 runner._warmup_spec_batch(r, small, short=True, **kw)
         counts = dict(sorted(self.counts["warmup"].items()))
         logger.info("q38 W0 warm-up steps %s", counts)
+        # A served program step's words wait for the next program step; the
+        # warm-up's last one is read here.
+        self._drain()
+        self.check_timeouts("after warm-up")
         self.check_reset_flags("after warm-up")
         # The runner's spec warm-up logs a failed batch and goes on, so a step
         # model that raises would leave W0 armed with nothing compiled.
@@ -2416,6 +2420,32 @@ class W0:
                 used / 2**30,
                 limit / 2**30,
                 (limit - used) / 2**30,
+            )
+
+    def check_timeouts(self, when: str) -> None:
+        """Refuses to arm when a warm-up program step read timed-out hand-off
+        polls (Flash Ruling 190 L887). The warm-up's calls are clean (no plant,
+        no cut lane), so a count there is a real timeout, never a baseline. The
+        lane is sticky from bind, so the last step read holds every TensorCore
+        timeout since then. Read before the reset flags, whose scan of the
+        ready buffer also meets its count word."""
+        lane = self.watch.timeout_lane
+        if lane is None:
+            return
+        steps, last = self.watch.timeout_steps, self.watch.last_timeout
+        if self._any_rank(steps > 0):
+            raise RuntimeError(
+                f"{ENV}: timed-out hand-off polls {when}: {steps} program steps on "
+                f"this rank read meta[{lane}] non-zero (last {last}, counted since "
+                "bind; 0 steps here: another rank read them). The warm-up's calls "
+                "are clean, so W0 is not armed (Flash Ruling 190 L887)"
+            )
+        if self.tp is None or int(self.tp.rank_in_group) == 0:
+            logger.info(
+                "q38 W0 timed-out polls since bind %s: meta[%d] reads %s",
+                when,
+                lane,
+                "no program step's meta" if last is None else last,
             )
 
     def check_reset_flags(self, when: str) -> None:
