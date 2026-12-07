@@ -1003,6 +1003,14 @@ def prefill_slot_candidates(
         raise NotImplementedError(
             f"prefill slot candidates: {num_cols} columns, topk {topk}, depth {depth}"
         )
+    # Path proof in served logs: once per traced shape.
+    init_logger(__name__).warning_once(
+        "[prefill-slot-cand] on: depth=%d cols=%d rows=%d dcp=%d",
+        depth,
+        num_cols,
+        num_tokens,
+        dcp,
+    )
     pair = max(1, min(pair, -(-num_tokens // _SLOT_ROWS)))
     block_rows = pair * _SLOT_ROWS
     pad = -num_tokens % block_rows
