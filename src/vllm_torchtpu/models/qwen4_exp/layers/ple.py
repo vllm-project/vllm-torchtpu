@@ -84,7 +84,7 @@ class _PLEAttnMetadata(Protocol):
     mamba_slot_read_offsets: torch.Tensor | None
     mamba_request_distribution: torch.Tensor | None
     mamba_prefill_ckpt_offsets: torch.Tensor | None
-    mamba_prefill_ckpt_indices: torch.Tensor
+    mamba_prefill_ckpt_indices: torch.Tensor | None
 
 
 @dataclass(frozen=True)

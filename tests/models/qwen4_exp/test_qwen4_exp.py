@@ -1529,7 +1529,7 @@ def test_model_sequence_parallel_matches_replicated(
 
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_mamba_state_shape_has_a_conv_row_per_speculative_token(num_spec: int) -> None:
-    """Pool sizing must match QwenGatedDeltaNetAttention.get_state_shape."""
+    """Conv state adds one row per speculative token to match GDN pool sizing."""
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=_text_config(linear_conv_kernel_dim=4)

@@ -580,6 +580,7 @@ class _StateCacheHarness:
         )
         # Slot each state block's request resumes from: accepted tokens - 1.
         self.accepted_slot = torch.zeros(_NUM_BLOCKS, dtype=torch.int32)
+        self.last_written_blocks: list[int] = []
 
     def _init_poisoned_pool(self) -> jax.Array:
         pool = _random_pool(jnp.float8_e4m3fn, _HARNESS_POOL_SHAPE)
@@ -644,6 +645,7 @@ class _StateCacheHarness:
         """Bridges write_ple_state to the real JAX write_states kernel on CPU."""
         del pool, kwargs
         blocks = self._block_list(block_ids)
+        self.last_written_blocks = blocks
         real = [block for block in blocks if block]
         assert len(real) == len(set(real)), f"a block is written twice: {real}"
         self.pool = write_states(
@@ -948,8 +950,9 @@ def test_ple_spec_ops_clamp_offsets_and_mask_empty_rows(
     # So is an unset offset (0), even with a real block ID.
     harness.step([req.chunk(4)], num_windowed=0, prefill_checkpoints={0: (0, 19)})
     assert harness.written == {5}
-    # So is a relocated block (-1), even with an in-range offset.
+    # So is a relocated block (-1), even with an in-range offset (masked to 0).
     harness.step([req.chunk(4)], num_windowed=0, prefill_checkpoints={0: (2, -1)})
+    assert harness.last_written_blocks == [0, 5]
     assert harness.written == {5}
 
 
