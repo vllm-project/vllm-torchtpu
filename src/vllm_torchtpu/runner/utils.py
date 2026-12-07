@@ -31,6 +31,7 @@ from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.frontend_options import SECTION as FRONTEND_OPTIONS_SECTION
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
+from vllm_torchtpu.worker import cpu_pinning
 
 logger = init_logger(__name__)
 
@@ -63,10 +64,10 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 # TpuCompilerAdaptor._store_path), not what is compiled.
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
-# Keys that steer profiling, caching, scheduling, telemetry, standalone sampling
-# subgraphs, or startup host-side loading and do not directly change the compiled
-# backbone graph (any downstream KV block-count shift is hashed through
-# cache_config.num_gpu_blocks), so
+# Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
+# standalone sampling subgraphs, or startup host-side loading and do not
+# directly change the compiled backbone graph (any downstream KV block-count
+# shift is hashed through cache_config.num_gpu_blocks), so
 # `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 # The host-only sections, each imported from the module that reads it, never
@@ -82,6 +83,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
+        cpu_pinning.KEY,
         FRONTEND_OPTIONS_SECTION,
     }
 )
