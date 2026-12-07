@@ -164,10 +164,10 @@ def test_each_listed_key_is_spelled_only_in_the_registry(package_modules):
 @pytest.mark.parametrize(
     "key,owned",
     [
-        ("qwen3_5", True),
+        ("qwen4_exp", True),
         ("tpu_scheduler", True),
         ("tpu_", True),
-        ("qwen3_5_host", False),
+        ("qwen4_exp_host", False),
         ("vllm", False),
         ("megakernel", False),
         ("abort_on_preemption", False),
@@ -194,8 +194,14 @@ def test_check_names_the_keys_and_the_known_sections():
 
 
 def test_owned_keys_are_the_model_directory_names(tmp_path):
+    """Only packages count: a README-only directory is not a model directory
+    (a wheel built without the repository's metadata leaves it out), and
+    neither are models/vllm and private or hidden directories."""
     for name in ("model_a", "vllm", "__pycache__", ".hidden", "not-a-name"):
         (tmp_path / name).mkdir()
+        (tmp_path / name / "__init__.py").write_text("")
+    (tmp_path / "readme_only").mkdir()
+    (tmp_path / "readme_only" / "README.md").write_text("")
     (tmp_path / "module.py").write_text("")
     assert sections.model_directory_names(tmp_path) == {"model_a"}
     assert sections.model_directory_names(PACKAGE / "models") == sections.OWNED_KEYS

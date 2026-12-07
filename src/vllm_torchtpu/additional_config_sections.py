@@ -16,7 +16,7 @@
 vLLM hands ``additional_config`` to the platform untouched, so a section whose
 reader is not in the tree is silently ignored, and a deployment that sets one
 runs without it. For the keys this package owns, every ``tpu_*`` key and the
-name of every model directory under ``models/`` (such as ``qwen3_5``), ``check``
+name of every model package under ``models/`` (such as ``qwen4_exp``), ``check``
 fails instead: each change that adds a section defines its key here, lists it
 in ``KNOWN_SECTIONS``, and imports the key where it reads the section. Other
 keys (``abort_on_preemption``, ``raiden_pd_send_completion``, ``megakernel``,
@@ -91,12 +91,15 @@ _NOT_MODEL_DIRECTORIES = frozenset({"vllm"})
 
 
 def model_directory_names(models_dir: pathlib.Path) -> frozenset[str]:
-    """The names of the model directories in `models_dir`: every directory but
-    the legacy `models/vllm` and private ones such as `__pycache__`."""
+    """The names of the model directories in `models_dir`: the packages in it
+    (directories with an `__init__.py`), but not the legacy `models/vllm` or
+    private ones. A directory that holds only a README is not counted, so a
+    source tree and a wheel built without the repository's metadata, which
+    does not ship such a directory, give the same names."""
     return frozenset(
         entry.name
         for entry in models_dir.iterdir()
-        if entry.is_dir()
+        if (entry / "__init__.py").is_file()
         and entry.name.isidentifier()
         and not entry.name.startswith("_")
         and entry.name not in _NOT_MODEL_DIRECTORIES
