@@ -407,8 +407,9 @@ def test_fused_moe_func_fold_ragged_bitwise(
 ):
     """fused_moe_func at a ragged bucket: TPU_MOE_DECODE_STREAM_FOLD_RAGGED on
     gives the unfolded path's output bit for bit. The route-plan path folds
-    (fold_plan metadata); the XLA path has no bounded one-hot kernels at
-    these shapes, so it keeps the dense one-hot permute and drops the fold."""
+    (fold_plan metadata); at T <= 256 the XLA path has no bounded one-hot
+    kernels, so it keeps the dense one-hot permute and drops the fold (above
+    256 the bounded kernels may apply and it folds too)."""
     if jax.default_backend() != "tpu":
         pytest.skip("the unfolded reference runs TPU-only kernels (one-hot permute)")
     import functools
@@ -457,9 +458,12 @@ def test_fused_moe_func_fold_ragged_bitwise(
     want = run("")
     assert not calls, "off: the ragged bucket must stay unfolded"
     got = run(str(num_tokens))
-    assert bool(calls) == route_plan, "the folded kernel runs on the route-plan path only"
     assert np.isfinite(got).all() and np.abs(got).max() > 0
     np.testing.assert_array_equal(got, want)
+    if route_plan:
+        assert calls, "the folded kernel did not run"
+    elif num_tokens <= 256:
+        assert not calls, "XLA path without bounded one-hot kernels: no fold"
 
 
 def test_fold_overlap_env(monkeypatch):
