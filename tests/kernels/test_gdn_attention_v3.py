@@ -1527,6 +1527,14 @@ class GDNAttentionTest(parameterized.TestCase):
 
     @parameterized.named_parameters(
         dict(
+            testcase_name="wide_verify_window",
+            spec_lengths=[65, 3],
+            read_offsets=[0, 2],
+            prefill_lengths=[],
+            num_spec_tokens=64,
+            n_v=6,
+        ),
+        dict(
             testcase_name="spec_windows",
             # 3 verify windows: full (5), partial drafts (3), no drafts (1).
             spec_lengths=[5, 3, 1],
@@ -1547,7 +1555,9 @@ class GDNAttentionTest(parameterized.TestCase):
             prefill_lengths=[64],
         ),
     )
-    def test_spec_mode_checkpoints(self, spec_lengths, read_offsets, prefill_lengths):
+    def test_spec_mode_checkpoints(
+        self, spec_lengths, read_offsets, prefill_lengths, num_spec_tokens=4, n_v=8
+    ):
         """SPEC mode: initial state comes from `base + read_offset` and one
         state checkpoint per window position lands at `base + t`, matching a
         token-by-token eager reference. Prefill sequences in the same batch
@@ -1555,9 +1565,7 @@ class GDNAttentionTest(parameterized.TestCase):
         kq_head_dim = 128
         v_head_dim = 128
         n_kq = 2
-        n_v = 8
         kernel_size = 4
-        num_spec_tokens = 4
         window = num_spec_tokens + 1
 
         lengths = list(spec_lengths) + list(prefill_lengths)

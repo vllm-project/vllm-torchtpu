@@ -252,13 +252,18 @@ class OutBufferedRef(BaseBufferedRef):
         for idx in range(self.cfg.seq_tile_size):
             r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
             dma_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            pltpu.make_async_copy(
+            copy = pltpu.make_async_copy(
                 vmem_ref.at[idx, pl.ds(0, dma_size)],
                 dst_ref.at[pl.ds(r_base, dma_size)],
                 sem,
-            ).start()
+            )
+            copy.start()
+            if self.out_buffer_count == 1:
+                copy.wait()
 
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        if self.out_buffer_count == 1:
+            return  # copy_out already waited before reusing its only buffer.
         assert self.sem_sends is not None
         assert self.window_ref is not None
         slot = self.current_wait_out_slot
@@ -445,13 +450,16 @@ class StateOutBufferedRef(_GranuleStateRef):
                 should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
                 dma_size = jnp.where(should_write, 1, 0)
                 state_idx = self._ckpt_state_idx(s_idx, t)
-                pltpu.make_async_copy(
+                copy = pltpu.make_async_copy(
                     vmem_ref.at[pl.ds(idx, dma_size), t],
                     dst_ref.at[
                         pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
                     ],
                     sem,
-                ).start()
+                )
+                copy.start()
+                if self.out_buffer_count == 1:
+                    copy.wait()
 
             if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
                 assert self.cfg.mode == config.GDNMode.PER_SEQ
@@ -463,15 +471,20 @@ class StateOutBufferedRef(_GranuleStateRef):
                 ckpt_idx = jnp.maximum(
                     self.metadata_ref.s_idx_to_prefill_ckpt_index[s_idx], 0
                 )
-                pltpu.make_async_copy(
+                copy = pltpu.make_async_copy(
                     vmem_ref.at[pl.ds(idx, dma_size), 0],
                     dst_ref.at[
                         pl.ds(ckpt_idx, dma_size), pl.ds(self.offset, num_granules)
                     ],
                     sem,
-                ).start()
+                )
+                copy.start()
+                if self.out_buffer_count == 1:
+                    copy.wait()
 
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        if self.out_buffer_count == 1:
+            return  # copy_out already waited before reusing its only buffer.
         assert self.sem_sends is not None
         assert self.window_ref is not None
         slot = self.current_wait_out_slot

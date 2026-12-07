@@ -59,6 +59,7 @@ class VmemTileSpec:
     window_size: int = 1
     attention_mode: config.AttentionMode = config.AttentionMode.GDN
     num_sublanes: int = _DEFAULT_NUM_SUBLANES
+    num_buffers: int = 2
 
     @classmethod
     def from_config(
@@ -70,6 +71,7 @@ class VmemTileSpec:
     ) -> "VmemTileSpec":
         """Build a VmemTileSpec directly from a GDNConfig."""
         return cls(
+            num_buffers=cfg.num_buffers,
             tile_b=cfg.seq_tile_size,
             chunk_sz=cfg.chunk_size,
             n_kq=cfg.num_kq_heads,
@@ -99,21 +101,21 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         spec.n_v * spec.d_k if is_kda else spec.n_v, spec.num_lanes
     )
 
-    # 1. Double-buffered input activation buffers (QKV, A, B), upcast to float32.
+    # 1. Pipeline input activation buffers (QKV, A, B), upcast to float32.
     inputs_bytes = (
-        2
+        spec.num_buffers
         * spec.tile_b
         * spec.chunk_sz
         * (dim_size + aligned_num_v_heads + aligned_gate_dim)
         * spec.carry_scratch_bytes
     )
 
-    # 2. Double-buffered state cache buffers (convolution and recurrent states).
+    # 2. Pipeline state cache buffers (convolution and recurrent states).
     # Input state windows hold 1 state per sequence; output state windows hold
     # `window_size` checkpoints per sequence (`1 + window_size` slots/buffer).
     state_slots_per_seq = 1 + spec.window_size
     conv_state_buffer_bytes = (
-        2
+        spec.num_buffers
         * spec.tile_b
         * state_slots_per_seq
         * max(0, spec.kernel_size - 1)
@@ -121,7 +123,7 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         * spec.carry_scratch_bytes
     )
     recurrent_state_buffer_bytes = (
-        2
+        spec.num_buffers
         * spec.tile_b
         * state_slots_per_seq
         * spec.n_v
@@ -130,8 +132,14 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         * spec.rec_state_bytes
     )
 
-    # 3. Double-buffered output activation buffer.
-    out_bytes = 2 * spec.tile_b * spec.chunk_sz * aligned_out_dim * spec.act_out_bytes
+    # 3. Pipeline output activation buffer.
+    out_bytes = (
+        spec.num_buffers
+        * spec.tile_b
+        * spec.chunk_sz
+        * aligned_out_dim
+        * spec.act_out_bytes
+    )
 
     # 4. Working carry scratch. Prefill keeps f32 copies of convolution and
     # recurrent carries for inter-tile chunking; decode mode has no carries.

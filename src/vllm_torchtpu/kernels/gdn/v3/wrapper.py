@@ -700,7 +700,19 @@ def fused_conv1d_gdn(
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
 
+        # Once a verify tile is down to one request, it cannot shrink further.
+        # Keep the existing half-budget target for double-buffered state.
+        num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
+        if window_size > 1 and tile_size == 1:
+            state_bytes = n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize
+            if (
+                num_buffers * (1 + window_size) * state_bytes
+                > decode_vmem_limit_bytes // 2
+            ):
+                num_buffers = 1
+
         cfg = config.GDNConfig(
+            num_buffers=num_buffers,
             mode=mode,
             batch_size=padded_batch_size,
             kernel_size=kernel_size,
