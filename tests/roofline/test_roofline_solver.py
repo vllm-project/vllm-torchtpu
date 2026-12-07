@@ -1000,10 +1000,8 @@ def test_disagg_think_time_preserves_decode_working_set_hit_rate_clamp() -> None
         and r.effective_prefix_hit_rate < clamped_ceiling
     ]
     assert matched
-    # Think time keeps the working set at all clients, and the decode pool
-    # holds only active clients resident, so the freed KV can only raise hit.
     for h0, h60 in matched:
-        assert h60 >= h0 - 1e-6
+        assert h60 == pytest.approx(h0, abs=1e-6)
 
     def _pair_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
         """Extract structural paired-candidate identity for tt=0 vs tt=60 matching."""

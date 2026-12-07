@@ -62,7 +62,9 @@ from .modules import (
 )
 from .serving import ServingRequest, plan
 from .solver import (
+    DISAGG_PAIRS_NOT_EVALUATED_CODE,
     EXAMPLE_SCENARIOS,
+    NO_DISAGG_PAIR_FITS_BUDGET_CODE,
     ParetoPoint,
     PoolMeshPlan,
     ScenarioOverrides,
@@ -625,7 +627,21 @@ def _format_solve_settings(serving_plan: ServingPlan) -> str:
     ]
     recommended = serving_plan.recommended
     if recommended is None:
-        lines.append("# Recommended: none (no candidate met the SLO)\n")
+        if serving_plan.candidates:
+            reason = "no candidate met the SLO"
+        elif any(
+            warning.startswith(DISAGG_PAIRS_NOT_EVALUATED_CODE)
+            for warning in serving_plan.warnings
+        ):
+            reason = "pairs not evaluated; pass --pairs"
+        elif any(
+            warning.startswith(NO_DISAGG_PAIR_FITS_BUDGET_CODE)
+            for warning in serving_plan.warnings
+        ):
+            reason = "no prefill+decode pair fits the budget"
+        else:
+            reason = "no feasible candidate"
+        lines.append(f"# Recommended: none ({reason})\n")
     else:
         lines.append(
             f"# Recommended: {recommended.mode} c={recommended.concurrency} "
@@ -866,7 +882,7 @@ def _split_mtp_roles(dtypes: Dtypes) -> Dtypes:
         return dtypes
     width, label, scope = dtypes.w_mtp, dtypes.w_mtp_dtype, dtypes.w_mtp_scope
     covers_dense = scope == "whole"
-    covers_ffn_dense = scope == "mlp"
+    covers_ffn_dense = scope in ("whole", "mlp")
     return replace(
         dtypes,
         w_mtp=None,
@@ -912,7 +928,7 @@ def _clear_mtp_role(
 
     Dense and aux flags reprice the MTP dense and aux projections outright. An
     MTP MLP part that the checkpoint keeps at a wider format (routed experts,
-    or the shared expert under an MLP ignore entry) follows a flag only when
+    or the shared expert under a whole or MLP ignore entry) follows a flag only when
     the flag is at least as wide, so widening the main experts can never make
     the draft experts cheaper.
 
@@ -987,17 +1003,28 @@ def _apply_act_override_or_infer(
     )
 
 
-def _flag_matches_role_dtype(flag_label: str, role_label: str) -> bool:
-    """Return whether a dtype flag names the format a role already uses.
+def _flag_matches_role_dtype(
+    flag_label: str,
+    flag_bytes: float,
+    role_label: str,
+    role_bytes: float,
+) -> bool:
+    """Return whether a dtype flag matches both format label and byte width.
 
     Args:
         flag_label: Dtype flag value, for example ``fp8`` or ``bf16``.
+        flag_bytes: Byte width for ``flag_label``.
         role_label: Resolved dtype label of the role, for example ``fp8_block``.
+        role_bytes: Resolved byte width of the role.
 
     Returns:
-        True when both labels name the same storage format, so the flag is a no-op.
+        True when labels normalize identically and byte widths match within
+        ``_DTYPE_BYTES_TOL``, so the flag is a no-op.
     """
-    return _normalize_dtype_label(flag_label) == _normalize_dtype_label(role_label)
+    return (
+        _normalize_dtype_label(flag_label) == _normalize_dtype_label(role_label)
+        and abs(flag_bytes - role_bytes) <= _DTYPE_BYTES_TOL
+    )
 
 
 def resolve_dtypes_from_args(
@@ -1018,7 +1045,10 @@ def resolve_dtypes_from_args(
     diffs = list(dtypes.hf_config_diffs)
     weights_changed = False
     if args.weight_dtype is not None and not _flag_matches_role_dtype(
-        args.weight_dtype, dtypes.w_dense_dtype
+        args.weight_dtype,
+        WEIGHT_DTYPE_BYTES[args.weight_dtype],
+        dtypes.w_dense_dtype,
+        dtypes.w_dense,
     ):
         weights_changed = True
         w_bytes = WEIGHT_DTYPE_BYTES[args.weight_dtype]
@@ -1040,7 +1070,10 @@ def resolve_dtypes_from_args(
         ):
             dtypes = _clear_mtp_role(dtypes, "dense", w_bytes)
     if args.expert_weight_dtype is not None and not _flag_matches_role_dtype(
-        args.expert_weight_dtype, dtypes.w_expert_dtype
+        args.expert_weight_dtype,
+        EXPERT_DTYPE_BYTES[args.expert_weight_dtype],
+        dtypes.w_expert_dtype,
+        dtypes.w_expert,
     ):
         weights_changed = True
         exp_bytes = EXPERT_DTYPE_BYTES[args.expert_weight_dtype]
@@ -1059,7 +1092,10 @@ def resolve_dtypes_from_args(
         ):
             dtypes = _clear_mtp_role(dtypes, "expert", exp_bytes)
     if args.aux_dtype is not None and not _flag_matches_role_dtype(
-        args.aux_dtype, dtypes.w_aux_dtype
+        args.aux_dtype,
+        WEIGHT_DTYPE_BYTES[args.aux_dtype],
+        dtypes.w_aux_dtype,
+        dtypes.w_aux,
     ):
         aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
         dtypes = replace(dtypes, w_aux=aux_bytes, w_aux_dtype=args.aux_dtype)

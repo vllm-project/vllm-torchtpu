@@ -55,8 +55,17 @@ _THINK_FIXED_POINT_MAX_ITERS = 6
 _MIN_MIXED_RESIDENT_BATCH = 2
 # Coarse operating-batch probes per mixed point before the local refinement.
 _OPERATING_BATCH_COARSE_PROBES = 16
-# Chunk counts searched per pipeline stage for disagg prefill with PP > 1.
-_PP_CHUNK_SEARCH_PER_STAGE = 2
+# Warning code prefixes shared with CLI recommendation formatting.
+DISAGG_PAIRS_NOT_EVALUATED_CODE = "DISAGG_PAIRS_NOT_EVALUATED"
+NO_DISAGG_PAIR_FITS_BUDGET_CODE = "NO_DISAGG_PAIR_FITS_BUDGET"
+# Leaf width and tolerances for PP > 1 chunk-count search and exact right-tail BnB.
+_PP_CHUNK_EXACT_LEAF_SPAN = 3
+_PP_CHUNK_REFINE_LEAF_SPAN = 4
+_PP_CHUNK_GEOM_SPLIT_FACTOR = 2
+_PP_CHUNK_LADDER_STOP_RATIO = 1.15
+_PP_CHUNK_CROSS_LEFT_PAD = 4
+_PP_CHUNK_BNB_PRUNE_EPS = 1e-12
+_PP_CHUNK_LB_HIT_EPS = 1e-12
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +344,7 @@ class ParetoPoint:
     decode_effective_prefix_hit_rate: float | None = None
     output_throughput_per_slice: float = 0.0
     request_rate_qps: float = 0.0
+    operating_batch: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -748,6 +758,24 @@ def _order_and_mark_pool_records(
     return tuple(ordered)
 
 
+@dataclass(slots=True)
+class _PpChunkSearchState:
+    """Cached chunk evaluations, cap-independent ladder, and solved optima."""
+
+    table: dict[int, tuple[StepFloor, float, float]] = field(default_factory=dict)
+    optima: dict[int, tuple[int, int]] = field(default_factory=dict)
+    ladder: tuple[int, ...] = ()
+    seed_t_n: int = 1
+    t_lo: int = 1
+    t_hi: int = 1
+    seed_h_n: int = 1
+    hbm_lo: int = 1
+    hbm_hi: int = 1
+    found_hbm: bool = False
+    certified_t_n: int | None = None
+    certified_h_n: int | None = None
+
+
 @dataclass(frozen=True)
 class _SolveContext:
     """Internal solver context capturing model, hardware, and scenario constants."""
@@ -778,6 +806,9 @@ class _SolveContext:
     step_cache: dict[tuple[object, ...], StepFloor] = field(
         default_factory=dict, compare=False, hash=False
     )
+    prefill_chunk_states: dict[
+        tuple[str, Parallel, float, int], _PpChunkSearchState
+    ] = field(default_factory=dict, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -1555,6 +1586,427 @@ class _PrefillTiming:
     binding: str
 
 
+def _pp_chunk_interval_lower_bound(
+    eval_context: _SolveContext,
+    topology: SliceTopology,
+    parallel: Parallel,
+    hit_rate: float,
+    interval: tuple[int, int],
+) -> tuple[float, float]:
+    """Return provable ``(ttft_s, hard_ttft_s)`` lower bounds on ``[lo, hi]``.
+
+    For every ``n`` in ``[lo, hi]``, uncached chunk tokens are at least
+    ``chunk_tokens(hi)``, cached prior tokens are at least ``avg_prior(lo)``,
+    and the pipeline step multiplier is at least ``lo + pp - 1``.
+
+    Args:
+        eval_context: Solve context holding prompt length and step cache.
+        topology: Slice topology.
+        parallel: Parallel layout with ``pp >= 2``.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+        interval: Inclusive ``(lo, hi)`` chunk-count interval.
+
+    Returns:
+        Lower bounds ``(lb_ttft_s, lb_hard_ttft_s)`` valid for all ``n`` in
+        ``[lo, hi]``.
+    """
+    lo, hi = interval
+    isl = eval_context.scenario.isl
+    min_chunk, _ = _chunk_span_for_count(isl, hi, hit_rate)
+    _, min_prior = _chunk_span_for_count(isl, lo, hit_rate)
+    lb_uncached = max(1, math.floor(min_chunk))
+    lb_cached = max(0, math.floor(min_prior))
+    lb_total = lb_uncached + lb_cached
+    lb_hit = (
+        min(1.0, (lb_cached / float(lb_total)) + _PP_CHUNK_LB_HIT_EPS)
+        if lb_cached > 0
+        else 0.0
+    )
+    floor = _eval_cached_step_floor(
+        eval_context,
+        topology,
+        parallel,
+        StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            state_writes=0,
+            prefill_tokens=lb_total,
+            prefix_hit_rate=lb_hit,
+        ),
+    )
+    scale = float(lo + parallel.pp - 1)
+    return (scale * floor.serial_estimate_s, scale * floor.hard_floor_s)
+
+
+def _chunk_metric(entry: tuple[StepFloor, float, float], *, use_hard: bool) -> float:
+    """Return the selected TTFT or hard-floor metric from a cached chunk tuple."""
+    return entry[2] if use_hard else entry[1]
+
+
+def _pp_chunk_ladder_intervals(
+    start: int, end: int, ladder: tuple[int, ...]
+) -> list[tuple[int, int]]:
+    """Partition ``[start, end]`` at already-evaluated ladder counts."""
+    intervals: list[tuple[int, int]] = []
+    cursor = start
+    for cut in ladder:
+        if start <= cut < end:
+            intervals.append((cursor, cut))
+            cursor = cut + 1
+    intervals.append((cursor, end))
+    return intervals
+
+
+def _pp_chunk_can_prune(
+    eval_lb: Callable[[int, int], tuple[float, float]],
+    state: _PpChunkSearchState,
+    interval_pp: tuple[int, int, int],
+    best_val: float,
+    *,
+    use_hard: bool,
+) -> bool:
+    """Return whether sound lower bounds prove ``[lo, hi]`` cannot beat ``best_val``."""
+    lo, hi, pp = interval_pp
+    cached_hi = state.table.get(hi)
+    if cached_hi is not None:
+        hi_step = (
+            cached_hi[0].hard_floor_s if use_hard else cached_hi[0].serial_estimate_s
+        )
+        if float(lo + pp - 1) * hi_step < best_val - _PP_CHUNK_BNB_PRUNE_EPS:
+            return False
+    lb_t, lb_h = eval_lb(lo, hi)
+    lb_val = lb_h if use_hard else lb_t
+    return lb_val >= best_val - _PP_CHUNK_BNB_PRUNE_EPS
+
+
+def _pp_chunk_exact_search_metric(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float]],
+    state: _PpChunkSearchState,
+    params: tuple[int, int, int, int],
+    *,
+    use_hard: bool,
+) -> int:
+    """Find the exact minimizing count over ``[start, end]`` for one metric.
+
+    Partitions ``[start, end]`` at already-evaluated ladder counts and skips
+    ``eval_lb`` whenever ``(lo + pp - 1) * floor(hi)`` already lies below the
+    incumbent (since the true interval lower bound can never exceed it).
+
+    Args:
+        eval_n: Cached evaluator returning ``(floor, ttft_s, hard_ttft_s)``.
+        eval_lb: Sound interval lower-bound evaluator for ``(lo, hi)``.
+        state: Shared per-layout chunk search cache holding ``table`` and ``ladder``.
+        params: ``(pp, start, end, incumbent_n)`` bounds and starting incumbent.
+        use_hard: False for TTFT (``serial_estimate_s``), True for hard floor.
+
+    Returns:
+        Exact minimizing count across ``incumbent_n`` and ``[start, end]``.
+    """
+    pp, start, end, best_n = params
+    if start > end:
+        return best_n
+    best_val = _chunk_metric(eval_n(best_n), use_hard=use_hard)
+    stack = list(reversed(_pp_chunk_ladder_intervals(start, end, state.ladder)))
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= _PP_CHUNK_EXACT_LEAF_SPAN:
+            for count in range(lo, hi + 1):
+                val = _chunk_metric(eval_n(count), use_hard=use_hard)
+                if (val, count) < (best_val, best_n):
+                    best_n, best_val = count, val
+            continue
+        if _pp_chunk_can_prune(
+            eval_lb, state, (lo, hi, pp), best_val, use_hard=use_hard
+        ):
+            continue
+        raw_mid = (
+            math.isqrt(lo * hi)
+            if hi > _PP_CHUNK_GEOM_SPLIT_FACTOR * lo
+            else (lo + hi) // 2
+        )
+        mid = max(lo + 1, raw_mid)
+        stack.append((mid + 1, hi))
+        stack.append((lo, mid))
+    return best_n
+
+
+def _pp_chunk_refine_unimodal(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    bracket: tuple[int, int],
+    best_n: int,
+    *,
+    use_hard: bool,
+) -> int:
+    """Refine a candidate bracket ``[lo, hi]`` with ternary steps and leaf scan.
+
+    Args:
+        eval_n: Cached evaluator returning ``(floor, ttft_s, hard_ttft_s)``.
+        bracket: Inclusive ``(lo, hi)`` search bracket.
+        best_n: Starting incumbent count.
+        use_hard: False for TTFT (``serial_estimate_s``), True for hard floor.
+
+    Returns:
+        Best count found across ``best_n`` and the refined bracket.
+    """
+    lo, hi = bracket
+    best_val = _chunk_metric(eval_n(best_n), use_hard=use_hard)
+    while hi - lo > _PP_CHUNK_REFINE_LEAF_SPAN:
+        m1 = lo + (hi - lo) // 3
+        m2 = hi - (hi - lo) // 3
+        v1 = _chunk_metric(eval_n(m1), use_hard=use_hard)
+        v2 = _chunk_metric(eval_n(m2), use_hard=use_hard)
+        if v1 < best_val or (v1 == best_val and m1 < best_n):
+            best_n, best_val = m1, v1
+        if v2 < best_val or (v2 == best_val and m2 < best_n):
+            best_n, best_val = m2, v2
+        if v1 <= v2:
+            hi = m2
+        else:
+            lo = m1
+    for count in range(lo, hi + 1):
+        val = _chunk_metric(eval_n(count), use_hard=use_hard)
+        if val < best_val or (val == best_val and count < best_n):
+            best_n, best_val = count, val
+    return best_n
+
+
+def _init_pp_chunk_ladder(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    state: _PpChunkSearchState,
+    eff_isl: int,
+) -> None:
+    """Populate the cap-independent power-of-two ladder and HBM-crossing bracket.
+
+    Args:
+        eval_n: Cached evaluator returning ``(floor, ttft_s, hard_ttft_s)``.
+        state: Per-layout chunk search state populated in place.
+        eff_isl: Uncached prompt tokens.
+    """
+    ladder: list[int] = []
+    probe = 1
+    best_t_n = 1
+    best_h_n = 1
+    _, best_t_v, best_h_v = eval_n(1)
+    hbm_lo = 1
+    hbm_hi = eff_isl
+    found_hbm = False
+    while True:
+        floor, ttft_v, hard_v = eval_n(probe)
+        ladder.append(probe)
+        if ttft_v < best_t_v or (ttft_v == best_t_v and probe < best_t_n):
+            best_t_n, best_t_v = probe, ttft_v
+        if hard_v < best_h_v or (hard_v == best_h_v and probe < best_h_n):
+            best_h_n, best_h_v = probe, hard_v
+        if not found_hbm:
+            if floor.hbm_bound_s >= floor.hard_floor_s - _PP_CHUNK_BNB_PRUNE_EPS:
+                hbm_hi = probe
+                found_hbm = True
+            else:
+                hbm_lo = probe
+        if probe >= eff_isl:
+            break
+        if (
+            found_hbm
+            and ttft_v > best_t_v * _PP_CHUNK_LADDER_STOP_RATIO
+            and hard_v > best_h_v * _PP_CHUNK_LADDER_STOP_RATIO
+        ):
+            break
+        probe = min(eff_isl, max(probe + 1, probe * 2))
+    t_idx = ladder.index(best_t_n)
+    state.ladder = tuple(ladder)
+    state.seed_t_n = best_t_n
+    state.t_lo = ladder[max(0, t_idx - 1)]
+    state.t_hi = ladder[min(len(ladder) - 1, t_idx + 1)]
+    state.seed_h_n = best_h_n
+    state.hbm_lo = hbm_lo
+    state.hbm_hi = hbm_hi
+    state.found_hbm = found_hbm
+
+
+def _certify_pp_chunk_unconstrained_hard(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float]],
+    state: _PpChunkSearchState,
+    pp: int,
+    eff_isl: int,
+) -> int:
+    """Locate and right-tail-certify the unconstrained hard-floor optimum.
+
+    Uses binary search on the compute-to-HBM crossing bracket ``[hbm_lo, hbm_hi]``
+    and certifies ``[n + 1, eff_isl]`` with exact branch-and-bound so cap
+    monotonicity holds for every tighter ``min_chunks`` without scanning
+    hundreds of compute-bound interior integers.
+
+    Args:
+        eval_n: Cached evaluator returning ``(floor, ttft_s, hard_ttft_s)``.
+        eval_lb: Sound interval lower-bound evaluator for ``(lo, hi)``.
+        state: Shared per-layout chunk search state.
+        pp: Pipeline parallel stage count (``>= 2``).
+        eff_isl: Uncached prompt tokens.
+
+    Returns:
+        Right-tail-certified unconstrained hard-floor chunk count.
+    """
+    if state.found_hbm and state.hbm_hi > state.hbm_lo:
+        lo_c, hi_c = state.hbm_lo, state.hbm_hi
+        while hi_c - lo_c > _PP_CHUNK_REFINE_LEAF_SPAN:
+            mid_c = (lo_c + hi_c) // 2
+            floor_m = eval_n(mid_c)[0]
+            if floor_m.hbm_bound_s >= floor_m.hard_floor_s - _PP_CHUNK_BNB_PRUNE_EPS:
+                hi_c = mid_c
+            else:
+                lo_c = mid_c
+        win_lo = max(1, lo_c - _PP_CHUNK_CROSS_LEFT_PAD)
+        win_hi = min(eff_isl, hi_c + 1)
+        cross_n = min(range(win_lo, win_hi + 1), key=lambda c: (eval_n(c)[2], c))
+        right_n = _pp_chunk_exact_search_metric(
+            eval_n, eval_lb, state, (pp, cross_n + 1, eff_isl, cross_n), use_hard=True
+        )
+        if eval_n(right_n)[2] <= eval_n(state.seed_h_n)[2]:
+            return right_n
+    h_idx = state.ladder.index(state.seed_h_n)
+    h_bracket = (
+        state.ladder[max(0, h_idx - 1)],
+        state.ladder[min(len(state.ladder) - 1, h_idx + 1)],
+    )
+    cand_h = _pp_chunk_refine_unimodal(eval_n, h_bracket, state.seed_h_n, use_hard=True)
+    return _pp_chunk_exact_search_metric(
+        eval_n, eval_lb, state, (pp, cand_h + 1, eff_isl, cand_h), use_hard=True
+    )
+
+
+def _solve_pp_chunk_ttft_n(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float]],
+    state: _PpChunkSearchState,
+    bounds_pp: tuple[int, int, int],
+) -> int:
+    """Return cap-monotone TTFT-minimizing chunk count for ``min_chunks``."""
+    min_chunks, eff_isl, pp = bounds_pp
+    if min_chunks > state.t_hi:
+        eval_n(min_chunks)
+        return _pp_chunk_exact_search_metric(
+            eval_n,
+            eval_lb,
+            state,
+            (pp, min_chunks + 1, eff_isl, min_chunks),
+            use_hard=False,
+        )
+    if state.certified_t_n is None:
+        cand_t = _pp_chunk_refine_unimodal(
+            eval_n, (state.t_lo, state.t_hi), state.seed_t_n, use_hard=False
+        )
+        state.certified_t_n = _pp_chunk_exact_search_metric(
+            eval_n, eval_lb, state, (pp, cand_t + 1, eff_isl, cand_t), use_hard=False
+        )
+    if min_chunks <= state.certified_t_n:
+        return state.certified_t_n
+    return _pp_chunk_exact_search_metric(
+        eval_n,
+        eval_lb,
+        state,
+        (pp, min_chunks + 1, eff_isl, min_chunks),
+        use_hard=False,
+    )
+
+
+def _solve_pp_chunk_hard_n(
+    eval_n: Callable[[int], tuple[StepFloor, float, float]],
+    eval_lb: Callable[[int, int], tuple[float, float]],
+    state: _PpChunkSearchState,
+    bounds_pp: tuple[int, int, int],
+) -> int:
+    """Return cap-monotone hard-floor-minimizing chunk count for ``min_chunks``."""
+    min_chunks, eff_isl, pp = bounds_pp
+    if state.found_hbm and min_chunks > state.hbm_hi:
+        eval_n(min_chunks)
+        return _pp_chunk_exact_search_metric(
+            eval_n,
+            eval_lb,
+            state,
+            (pp, min_chunks + 1, eff_isl, min_chunks),
+            use_hard=True,
+        )
+    if state.certified_h_n is None:
+        state.certified_h_n = _certify_pp_chunk_unconstrained_hard(
+            eval_n, eval_lb, state, pp, eff_isl
+        )
+    if min_chunks <= state.certified_h_n:
+        return state.certified_h_n
+    return _pp_chunk_exact_search_metric(
+        eval_n,
+        eval_lb,
+        state,
+        (pp, min_chunks + 1, eff_isl, min_chunks),
+        use_hard=True,
+    )
+
+
+def _solve_pp_chunk_optima(
+    eval_context: _SolveContext,
+    topology: SliceTopology,
+    parallel: Parallel,
+    hit_rate: float,
+    bounds: tuple[int, int],
+) -> tuple[int, StepFloor, float, float]:
+    """Solve cap-monotone PP > 1 TTFT and hard optima over ``[min_chunks, eff_isl]``.
+
+    Args:
+        eval_context: Solve context holding chunk evaluation and search caches.
+        topology: Slice topology.
+        parallel: Parallel layout with ``pp >= 2``.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+        bounds: ``(min_chunks, eff_isl)`` search range bounds.
+
+    Returns:
+        ``(best_chunks, best_floor, best_ttft_s, best_hard_ttft_s)``.
+    """
+    raw_min_chunks, eff_isl = bounds
+    min_chunks = min(raw_min_chunks, eff_isl)
+    key = (topology.name, parallel, hit_rate, eff_isl)
+    state = eval_context.prefill_chunk_states.get(key)
+    if state is None:
+        state = _PpChunkSearchState()
+        eval_context.prefill_chunk_states[key] = state
+    pp = parallel.pp
+
+    def _eval_n(n_chunks: int) -> tuple[StepFloor, float, float]:
+        """Evaluate and cache ``(floor, ttft_s, hard_ttft_s)`` for ``n_chunks``."""
+        cached = state.table.get(n_chunks)
+        if cached is not None:
+            return cached
+        floor = _eval_chunk_step_floor_for_count(
+            eval_context, topology, parallel, (hit_rate, n_chunks)
+        )
+        scale = float(n_chunks + pp - 1)
+        result = (floor, scale * floor.serial_estimate_s, scale * floor.hard_floor_s)
+        state.table[n_chunks] = result
+        return result
+
+    def _eval_lb(lo: int, hi: int) -> tuple[float, float]:
+        """Evaluate sound interval lower bounds on ``[lo, hi]``."""
+        return _pp_chunk_interval_lower_bound(
+            eval_context, topology, parallel, hit_rate, (lo, hi)
+        )
+
+    cached_opt = state.optima.get(min_chunks)
+    if cached_opt is None:
+        if not state.ladder:
+            _init_pp_chunk_ladder(_eval_n, state, eff_isl)
+        bounds_pp = (min_chunks, eff_isl, pp)
+        cached_opt = (
+            _solve_pp_chunk_ttft_n(_eval_n, _eval_lb, state, bounds_pp),
+            _solve_pp_chunk_hard_n(_eval_n, _eval_lb, state, bounds_pp),
+        )
+        state.optima[min_chunks] = cached_opt
+    best_t_n, best_h_n = cached_opt
+    best_floor, best_ttft_s, _ = _eval_n(best_t_n)
+    best_hard_ttft_s = _eval_n(best_h_n)[2]
+    return (best_t_n, best_floor, best_ttft_s, best_hard_ttft_s)
+
+
 def _prefill_chunk_timing(
     eval_context: _SolveContext,
     topology: SliceTopology,
@@ -1568,11 +2020,10 @@ def _prefill_chunk_timing(
     The n chunks enter the pipeline one step apart, so the first token leaves
     after ``n + pp - 1`` chunk steps and the pipeline finishes one request
     every ``n`` steps per DP replica. With PP 1 there is no fill to hide, so
-    the prompt runs as the fewest chunks the cap allows. With PP > 1 the chunk
-    count that gives the lowest TTFT is searched over every count up to
-    ``max(min_chunks + 2 * pp, 4 * pp)``, so smaller chunks are used only when
-    they shorten the fill more than they add per-step cost. The search does
-    not stop early: TTFT is not convex in the count.
+    the prompt runs as the fewest chunks the cap allows. With PP > 1 a
+    cap-independent ladder plus HBM-crossing refinement and exact right-tail
+    branch-and-bound minimizes TTFT and the hard floor over ``[min_chunks, eff_isl]``,
+    so tightening ``chunk_cap`` never lowers TTFT or the hard floor.
 
     Args:
         eval_context: Solve context with the scenario prompt.
@@ -1584,34 +2035,24 @@ def _prefill_chunk_timing(
 
     Returns:
         TTFT, hard-floor TTFT, request rate, and binding at the chosen count.
-        The hard-floor TTFT is the lowest over the searched counts, so it never
-        exceeds the TTFT.
+        The hard-floor TTFT never exceeds the TTFT.
     """
     eff_isl = max(1, math.ceil((1.0 - hit_rate) * eval_context.scenario.isl))
     min_chunks = (
         1 if chunk_cap is None else max(1, math.ceil(eff_isl / max(1, chunk_cap)))
     )
     pp = max(1, parallel.pp)
-    max_chunks = (
-        min_chunks
-        if pp <= 1
-        else min(eff_isl, max(min_chunks + pp * _PP_CHUNK_SEARCH_PER_STAGE, pp * 4))
-    )
-    best_chunks = min_chunks
-    best_floor = _eval_chunk_step_floor_for_count(
-        eval_context, topology, parallel, (hit_rate, min_chunks)
-    )
-    best_ttft_s = float(min_chunks + pp - 1) * best_floor.serial_estimate_s
-    best_hard_ttft_s = float(min_chunks + pp - 1) * best_floor.hard_floor_s
-    for n_chunks in range(min_chunks + 1, max_chunks + 1):
-        floor = _eval_chunk_step_floor_for_count(
-            eval_context, topology, parallel, (hit_rate, n_chunks)
+    if pp <= 1:
+        best_floor = _eval_chunk_step_floor_for_count(
+            eval_context, topology, parallel, (hit_rate, min_chunks)
         )
-        ttft_s = float(n_chunks + pp - 1) * floor.serial_estimate_s
-        hard_ttft_s = float(n_chunks + pp - 1) * floor.hard_floor_s
-        if ttft_s < best_ttft_s:
-            best_chunks, best_floor, best_ttft_s = n_chunks, floor, ttft_s
-        best_hard_ttft_s = min(best_hard_ttft_s, hard_ttft_s)
+        best_chunks = min_chunks
+        best_ttft_s = float(min_chunks) * best_floor.serial_estimate_s
+        best_hard_ttft_s = float(min_chunks) * best_floor.hard_floor_s
+    else:
+        best_chunks, best_floor, best_ttft_s, best_hard_ttft_s = _solve_pp_chunk_optima(
+            eval_context, topology, parallel, hit_rate, (min_chunks, eff_isl)
+        )
     return _PrefillTiming(
         ttft_s=best_ttft_s,
         hard_ttft_s=best_hard_ttft_s,
@@ -2137,6 +2578,7 @@ def _evaluate_mixed_point(
         decode_effective_prefix_hit_rate=eff_hit_rate,
         output_throughput_per_slice=out_slice,
         request_rate_qps=rate_req_s,
+        operating_batch=state.resident_batch,
     )
 
 
@@ -3354,13 +3796,14 @@ def _collect_warnings(
         warnings.append("SLO_UNMET: no feasible pool met the active SLO bounds")
     if ctx.disagg_pairs_skipped and ctx.has_any_pool:
         warnings.append(
-            "DISAGG_PAIRS_NOT_EVALUATED: disaggregated pool pairs were not evaluated "
-            "(pass include_pairs=True or --pairs)"
+            f"{DISAGG_PAIRS_NOT_EVALUATED_CODE}: disaggregated pool pairs were not "
+            "evaluated (pass include_pairs=True or --pairs)"
         )
     if ctx.disagg_pairs_budget_empty and ctx.has_any_pool:
         warnings.append(
-            "NO_DISAGG_PAIR_FITS_BUDGET: prefill and decode pools fit individually, "
-            "but no prefill+decode pair fits within the chip/instance budget"
+            f"{NO_DISAGG_PAIR_FITS_BUDGET_CODE}: prefill and decode pools fit "
+            "individually, but no prefill+decode pair fits within the chip/instance "
+            "budget"
         )
     if ctx.pair_instances_capped:
         warnings.append(
@@ -3511,7 +3954,7 @@ def solve_serving_plan(
             and not opts.include_pairs,
             disagg_pairs_budget_empty=opts.mode in ("auto", "disagg")
             and opts.include_pairs
-            and not any(point.mode == "disagg" for point in ordered_candidates)
+            and not disagg_candidates
             and has_feasible_pools,
             pair_instances_capped=_pair_instance_cap_binds(opts, topos),
         ),

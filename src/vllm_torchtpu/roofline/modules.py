@@ -243,6 +243,8 @@ def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
             dense_label = mtp_label
             expert_label = mtp_label
             aux_label = mtp_label
+            eff_ffn_dense = dtypes.w_mtp
+            eff_ffn_dense_dtype = mtp_label
     elif (
         dtypes.w_mtp_dense is not None
         or dtypes.w_mtp_expert is not None

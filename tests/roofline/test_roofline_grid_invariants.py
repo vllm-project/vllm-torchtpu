@@ -40,6 +40,7 @@ from vllm_torchtpu.roofline import (
     PoolMeshPlan,
     ScenarioOverrides,
     ServingPlan,
+    SliceTopology,
     SolveOptions,
     StepShape,
     build_example_scenario,
@@ -55,10 +56,24 @@ from vllm_torchtpu.roofline.constants import (
 )
 from vllm_torchtpu.roofline.geometry import from_hf_config
 from vllm_torchtpu.roofline.hf_loader import _mtp_ignore_scope, dtypes_from_hf_config
-from vllm_torchtpu.roofline.memory import _compute_w_mtp, compute_w_ffn
-from vllm_torchtpu.roofline.modules import pass_costs, resolve_mtp_dtypes
+from vllm_torchtpu.roofline.memory import (
+    KvFitInput,
+    SeqKvLayout,
+    _compute_w_mtp,
+    compute_w_ffn,
+    hbm_footprint_per_core_bytes,
+    kv_bytes_per_core_parts,
+    kv_capacity_and_hit_rate,
+)
+from vllm_torchtpu.roofline.modules import (
+    ffn_dense_weight_bytes,
+    pass_costs,
+    resolve_mtp_dtypes,
+)
 from vllm_torchtpu.roofline.solver import (
+    _candidate_prefill_parallels,
     _eval_cached_step_floor,
+    _eval_chunk_step_floor_for_count,
     _eval_decode_floor,
     _eval_mixed_step_floors,
     _eval_pp_decode_cycle,
@@ -66,6 +81,7 @@ from vllm_torchtpu.roofline.solver import (
     _eval_pp_step_serial,
     _eval_pure_chunk_step_floor,
     _find_prefill_options,
+    _prefill_chunk_timing,
     _resolve_effective_prefill,
     _solve_mixed_cycle_timings,
     _SolveContext,
@@ -79,8 +95,6 @@ _W8A16_CONFIG_NAME = "awq_w8_bf16_activations"
 _DTYPE_CONFIG_NAMES: tuple[str, ...] = (*LOCKED_FIXTURE_FILES, _W8A16_CONFIG_NAME)
 _EQUAL_FORMAT_FLAGS: dict[str, dict[str, str]] = {
     "qwen3_5_397b_fp8.json": {
-        "weight_dtype": "fp8",
-        "expert_weight_dtype": "fp8",
         "aux_dtype": "bf16",
     },
     "qwen3_5_397b_nvfp4.json": {
@@ -89,8 +103,6 @@ _EQUAL_FORMAT_FLAGS: dict[str, dict[str, str]] = {
         "aux_dtype": "bf16",
     },
     "glm_5_2_fp8.json": {
-        "weight_dtype": "fp8",
-        "expert_weight_dtype": "fp8",
         "aux_dtype": "bf16",
     },
     "glm_5_2_nvfp4.json": {
@@ -1572,3 +1584,518 @@ def test_mixed_ttft_floor_respects_chunk_cap_and_hit_rate() -> None:
     floors = [_mixed_ttft_floor_ms(2048, hit) for hit in (0.0, 0.5, 0.9)]
     for previous, current in itertools.pairwise(floors):
         assert current <= previous * (1.0 + _RELATIVE_TOLERANCE)
+
+
+@pytest.mark.parametrize(
+    ("extra_flags", "expected_fragment"),
+    [
+        (
+            ("--mode", "disagg", "--max-chips", "8"),
+            "# Recommended: none (pairs not evaluated; pass --pairs)",
+        ),
+        (
+            ("--mode", "disagg", "--pairs", "--max-chips", "4"),
+            "# Recommended: none (no prefill+decode pair fits the budget)",
+        ),
+        (
+            ("--mode", "mixed", "--max-chips", "4", "--hbm-utilization", "0.05"),
+            "# Recommended: none (no feasible candidate)",
+        ),
+        (
+            ("--mode", "mixed", "--max-chips", "4", "--ttft-slo-ms", "0.01"),
+            "# Recommended: none (no candidate met the SLO)",
+        ),
+        (
+            ("--mode", "mixed", "--max-chips", "4"),
+            "# Recommended: mixed ",
+        ),
+    ],
+)
+def test_recommended_reason_distinguishes_empty_candidates_from_slo(
+    capsys: pytest.CaptureFixture[str],
+    extra_flags: tuple[str, ...],
+    expected_fragment: str,
+) -> None:
+    """Check # Recommended distinguishes pairs skipped, empty budget, OOM, and SLO."""
+    argv = [
+        "solve",
+        "--config",
+        str(FIXTURES_DIR / "qwen3_5_397b_fp8.json"),
+        "--example-scenario",
+        "chat-8k1k",
+        "--concurrency",
+        "4",
+        "--top-k",
+        "1",
+        *extra_flags,
+    ]
+    assert cli.main(argv) == 0
+    text = capsys.readouterr().out
+    assert expected_fragment in text, text
+
+
+@pytest.mark.parametrize("fixture_name", _NVFP4_FIXTURES)
+def test_mtp_scope_monotonicity_under_weight_flags(fixture_name: str) -> None:
+    """Check MTP weight scope order whole >= mlp >= experts across all weight flags."""
+    whole_cfg = _with_mtp_ignore(fixture_name, "mtp")
+    mlp_cfg = _with_mtp_ignore(fixture_name, "mtp.layers.0.mlp")
+    experts_cfg = _with_mtp_ignore(fixture_name, "mtp.layers.0.mlp.experts")
+    base_whole = _resolve(whole_cfg)
+    assert base_whole.w_mtp is not None
+    unsplit_draft = resolve_mtp_dtypes(base_whole)
+    assert unsplit_draft.w_ffn_dense == pytest.approx(base_whole.w_mtp)
+    assert unsplit_draft.w_ffn_dense_dtype == base_whole.w_mtp_dtype
+    for w_flag, exp_flag, aux_flag in itertools.product(
+        _WEIGHT_FLAG_VALUES, _EXPERT_FLAG_VALUES, (None, "bf16", "fp8")
+    ):
+        args = argparse.Namespace(
+            weight_dtype=w_flag,
+            expert_weight_dtype=exp_flag,
+            aux_dtype=aux_flag,
+            kv_dtype=None,
+            state_dtype=None,
+            act=None,
+        )
+        dt_whole = cli.resolve_dtypes_from_args(args, whole_cfg, chip=_TPU_CHIP)
+        dt_mlp = cli.resolve_dtypes_from_args(args, mlp_cfg, chip=_TPU_CHIP)
+        dt_experts = cli.resolve_dtypes_from_args(args, experts_cfg, chip=_TPU_CHIP)
+        b_whole = _mtp_weight_bytes(whole_cfg, dt_whole)
+        b_mlp = _mtp_weight_bytes(mlp_cfg, dt_mlp)
+        b_experts = _mtp_weight_bytes(experts_cfg, dt_experts)
+        assert b_whole >= b_mlp - _WIDTH_TOLERANCE_BYTES
+        assert b_mlp >= b_experts - _WIDTH_TOLERANCE_BYTES
+        expected_ffn_dense = max(base_whole.w_mtp, dt_whole.w_dense)
+        assert ffn_dense_weight_bytes(resolve_mtp_dtypes(dt_whole)) == pytest.approx(
+            expected_ffn_dense
+        )
+
+
+@pytest.mark.parametrize("fixture_name", ["qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"])
+def test_fp8_flag_overrides_fp8_block_to_one_byte(fixture_name: str) -> None:
+    """Check --weight-dtype fp8 and --expert-weight-dtype fp8 override fp8_block."""
+    config = load_locked_config(fixture_name)
+    args = argparse.Namespace(
+        weight_dtype="fp8",
+        expert_weight_dtype="fp8",
+        aux_dtype="bf16",
+        kv_dtype=None,
+        state_dtype=None,
+        act=None,
+    )
+    flagged = cli.resolve_dtypes_from_args(args, config, chip=_TPU_CHIP)
+    assert flagged.w_dense == pytest.approx(FP8_BYTES)
+    assert flagged.w_dense_source == "flag"
+    assert flagged.w_expert == pytest.approx(FP8_BYTES)
+    assert flagged.w_expert_source == "flag"
+    diff_fields = {diff.field: diff for diff in flagged.hf_config_diffs}
+    assert "w_dense_dtype" in diff_fields
+    assert diff_fields["w_dense_dtype"].hf_config == "fp8_block"
+    assert diff_fields["w_dense_dtype"].effective == "fp8"
+    assert diff_fields["w_dense_dtype"].source == "flag"
+    assert "w_expert_dtype" in diff_fields
+    assert diff_fields["w_expert_dtype"].hf_config == "fp8_block"
+    assert diff_fields["w_expert_dtype"].effective == "fp8"
+    assert diff_fields["w_expert_dtype"].source == "flag"
+    assert "w_aux_dtype" not in diff_fields
+    if fixture_name == "glm_5_2_fp8.json":
+        bundle = load_locked_bundle(fixture_name)
+        scenario = make_scenario(
+            "grid-fp8-cap",
+            isl=65536,
+            osl=1024,
+            prefix_hit_rate=0.88,
+            accept_len=2.99,
+            concurrencies=(1,),
+        )
+        opts = SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x2"],))
+        native_plan = solve_serving_plan(
+            bundle.geometry, bundle.dtypes, _TPU_CHIP, scenario, opts
+        )
+        flagged_plan = solve_serving_plan(
+            bundle.geometry, flagged, _TPU_CHIP, scenario, opts
+        )
+
+        target_tp = 16
+        target_ep = 8
+        target_kv_split = 16
+        native_rfc_kv_tokens = 17_092_193
+        flagged_rfc_kv_tokens = 17_096_329
+
+        def _kv_cap(plan: ServingPlan) -> int | None:
+            """Return KV capacity for TP16 x DCP16 x EP8 SP layout."""
+            matches = [
+                pt.kv_cache_capacity_tokens
+                for pt in plan.candidates
+                if pt.decode_pool.tp == target_tp
+                and pt.decode_pool.ep == target_ep
+                and pt.decode_pool.kv_split == target_kv_split
+                and pt.decode_pool.residual == "sp"
+            ]
+            assert len(matches) == 1
+            return matches[0]
+
+        assert _kv_cap(native_plan) == native_rfc_kv_tokens
+        assert _kv_cap(flagged_plan) == flagged_rfc_kv_tokens
+
+
+def test_pp_chunk_search_is_monotone_in_chunk_cap_at_64k() -> None:
+    """Check PP > 1 chunk search is cap-monotone across power-of-two and odd caps."""
+    caps: tuple[int | None, ...] = (
+        512,
+        1024,
+        1075,
+        1093,
+        2048,
+        3000,
+        4096,
+        5000,
+        8192,
+        None,
+    )
+    for fixture_name in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        bundle = load_locked_bundle(fixture_name)
+        for hit_rate in (0.0, 0.5):
+            scenario = make_scenario(
+                "grid-64k",
+                isl=65536,
+                osl=64,
+                prefix_hit_rate=hit_rate,
+                concurrencies=(1,),
+            )
+            context = replace(_solve_context(fixture_name, spec_k=0), scenario=scenario)
+            for topo_name in ("2x2x1", "2x2x2"):
+                topology = TOPOLOGIES[topo_name]
+                seen_shapes: set[tuple[int, int, int]] = set()
+                sampled: list[Parallel] = []
+                for par in _candidate_prefill_parallels(bundle.geometry, topology):
+                    if par.pp <= 1:
+                        continue
+                    key = (par.pp, par.tp, par.pcp)
+                    if key not in seen_shapes:
+                        seen_shapes.add(key)
+                        sampled.append(par)
+                assert sampled
+                for par in sampled:
+                    prev_ttft = math.inf
+                    prev_hard = math.inf
+                    for cap in caps:
+                        timing = _prefill_chunk_timing(
+                            context, topology, par, hit_rate, chunk_cap=cap
+                        )
+                        assert timing.hard_ttft_s <= timing.ttft_s * (
+                            1.0 + _RELATIVE_TOLERANCE
+                        )
+                        assert timing.ttft_s <= prev_ttft * (1.0 + _RELATIVE_TOLERANCE)
+                        assert timing.hard_ttft_s <= prev_hard * (
+                            1.0 + _RELATIVE_TOLERANCE
+                        )
+                        prev_ttft = timing.ttft_s
+                        prev_hard = timing.hard_ttft_s
+
+
+def test_pp_chunk_search_matches_brute_force_and_binding_cap_at_64k() -> None:
+    """Check PP > 1 64K brute-force optimality, cap sensitivity, and SLO floor."""
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    sc_64k = make_scenario(
+        "grid-64k-bf", isl=65536, osl=64, prefix_hit_rate=0.0, concurrencies=(1,)
+    )
+    glm_ctx = replace(_solve_context("glm_5_2_fp8.json", spec_k=0), scenario=sc_64k)
+    topo_8 = TOPOLOGIES["2x2x2"]
+    target_pp = 8
+    target_tp = 2
+    pp8 = next(
+        par
+        for par in _candidate_prefill_parallels(glm_bundle.geometry, topo_8)
+        if par.pp == target_pp and par.tp == target_tp
+    )
+    searched = _prefill_chunk_timing(glm_ctx, topo_8, pp8, 0.0, chunk_cap=None)
+    bf_hard = min(
+        float(n + pp8.pp - 1)
+        * _eval_chunk_step_floor_for_count(glm_ctx, topo_8, pp8, (0.0, n)).hard_floor_s
+        for n in range(1, 257)
+    )
+    assert searched.hard_ttft_s <= bf_hard * 1.005
+    binding_cap = 256
+    constrained = _prefill_chunk_timing(
+        glm_ctx, topo_8, pp8, 0.0, chunk_cap=binding_cap
+    )
+    assert constrained.ttft_s > searched.ttft_s * 1.05
+    assert constrained.hard_ttft_s > searched.hard_ttft_s * 1.05
+
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    sc_64k_h50 = make_scenario(
+        "grid-64k-cap1000", isl=65536, osl=64, prefix_hit_rate=0.5, concurrencies=(1,)
+    )
+    qwen_ctx = replace(
+        _solve_context("qwen3_5_397b_fp8.json", spec_k=0), scenario=sc_64k_h50
+    )
+    target_pp2 = 2
+    target_pcp8 = 8
+    pp2_pcp8 = next(
+        par
+        for par in _candidate_prefill_parallels(qwen_bundle.geometry, topo_8)
+        if par.pp == target_pp2 and par.pcp == target_pcp8
+    )
+    binding_non_pow2_cap = 1000
+    cap_timing = _prefill_chunk_timing(
+        qwen_ctx, topo_8, pp2_pcp8, 0.5, chunk_cap=binding_non_pow2_cap
+    )
+    eff_32k = 32768
+    mc_cap = math.ceil(eff_32k / binding_non_pow2_cap)
+    bf_cap_floors = [
+        _eval_chunk_step_floor_for_count(qwen_ctx, topo_8, pp2_pcp8, (0.5, n))
+        for n in range(mc_cap, mc_cap + 128)
+    ]
+    bf_cap_ttft = min(
+        float(mc_cap + idx + pp2_pcp8.pp - 1) * fl.serial_estimate_s
+        for idx, fl in enumerate(bf_cap_floors)
+    )
+    bf_cap_hard = min(
+        float(mc_cap + idx + pp2_pcp8.pp - 1) * fl.hard_floor_s
+        for idx, fl in enumerate(bf_cap_floors)
+    )
+    assert cap_timing.ttft_s <= bf_cap_ttft * 1.005
+    assert cap_timing.hard_ttft_s <= bf_cap_hard * 1.005
+    # Step-eval budget guard: exact right-tail certification avoids full-range
+    # scans (283-608 evals on 64K) while preserving <= 0.5% brute-force gap.
+    pp8_state = next(iter(glm_ctx.prefill_chunk_states.values()))
+    max_64k_chunk_table_entries = 120
+    assert len(pp8_state.table) <= max_64k_chunk_table_entries
+
+    def _floor_64k(chunk_cap: int) -> float:
+        """Return 64K mixed single-request TTFT floor on GLM-5.2 2x2x2."""
+        sc = make_scenario(
+            "grid-64k-slo",
+            isl=65536,
+            osl=64,
+            prefix_hit_rate=0.0,
+            concurrencies=(1,),
+            prefill_chunk=chunk_cap,
+            ttft_slo_ms=0.001,
+        )
+        plan = solve_serving_plan(
+            glm_bundle.geometry,
+            glm_bundle.dtypes,
+            _TPU_CHIP,
+            sc,
+            SolveOptions(mode="mixed", topologies=(topo_8,)),
+        )
+        matches = [
+            _SLO_FLOOR_PATTERN.search(w)
+            for w in plan.warnings
+            if w.startswith("INFEASIBLE_SLO: ttft")
+        ]
+        floors = [float(m.group(1)) for m in matches if m is not None]
+        assert floors
+        return floors[0]
+
+    assert _floor_64k(512) >= _floor_64k(2048) >= _floor_64k(8192)
+
+
+def _assert_dense_pp_chunk_min_chunks(
+    ctx: _SolveContext,
+    topology: SliceTopology,
+    par: Parallel,
+    eff_isl: int,
+) -> None:
+    """Assert monotonicity and <= 0.5% brute-force gap across min_chunks 1..256."""
+    dense_limit = 256
+    tail_pad = 64
+    bf_t = [0.0] * (dense_limit + tail_pad + 1)
+    bf_h = [0.0] * (dense_limit + tail_pad + 1)
+    for n_cnt in range(1, dense_limit + tail_pad + 1):
+        fl = _eval_chunk_step_floor_for_count(ctx, topology, par, (0.5, n_cnt))
+        scale = float(n_cnt + par.pp - 1)
+        bf_t[n_cnt] = scale * fl.serial_estimate_s
+        bf_h[n_cnt] = scale * fl.hard_floor_s
+    suffix_t = [math.inf] * (dense_limit + tail_pad + 2)
+    suffix_h = [math.inf] * (dense_limit + tail_pad + 2)
+    for n_cnt in range(dense_limit + tail_pad, 0, -1):
+        suffix_t[n_cnt] = min(bf_t[n_cnt], suffix_t[n_cnt + 1])
+        suffix_h[n_cnt] = min(bf_h[n_cnt], suffix_h[n_cnt + 1])
+    prev_t = 0.0
+    prev_h = 0.0
+    for mc in range(1, dense_limit + 1):
+        cap = math.ceil(eff_isl / mc)
+        if math.ceil(eff_isl / cap) != mc:
+            continue
+        tm = _prefill_chunk_timing(ctx, topology, par, 0.5, chunk_cap=cap)
+        assert tm.ttft_s >= prev_t * (1.0 - _RELATIVE_TOLERANCE)
+        assert tm.hard_ttft_s >= prev_h * (1.0 - _RELATIVE_TOLERANCE)
+        assert tm.ttft_s <= suffix_t[mc] * 1.005
+        assert tm.hard_ttft_s <= suffix_h[mc] * 1.005
+        prev_t = tm.ttft_s
+        prev_h = tm.hard_ttft_s
+
+
+def _assert_tight_pp_chunk_caps(
+    ctx: _SolveContext,
+    topology: SliceTopology,
+    par: Parallel,
+    eff_isl: int,
+) -> None:
+    """Assert cap monotonicity and local BnB optimality on tight small caps."""
+    small_caps = (24, 30, 31, 32, 33, 48, 64, 96, 128, 256)
+    prev_t = math.inf
+    prev_h = math.inf
+    for cap in small_caps:
+        tm = _prefill_chunk_timing(ctx, topology, par, 0.5, chunk_cap=cap)
+        assert tm.ttft_s <= prev_t * (1.0 + _RELATIVE_TOLERANCE)
+        assert tm.hard_ttft_s <= prev_h * (1.0 + _RELATIVE_TOLERANCE)
+        mc = math.ceil(eff_isl / cap)
+        local_floors = [
+            _eval_chunk_step_floor_for_count(ctx, topology, par, (0.5, n_cnt))
+            for n_cnt in range(mc, min(eff_isl, mc + 128) + 1)
+        ]
+        bf_t = min(
+            float(mc + idx + par.pp - 1) * fl.serial_estimate_s
+            for idx, fl in enumerate(local_floors)
+        )
+        bf_h = min(
+            float(mc + idx + par.pp - 1) * fl.hard_floor_s
+            for idx, fl in enumerate(local_floors)
+        )
+        assert tm.ttft_s <= bf_t * 1.005
+        assert tm.hard_ttft_s <= bf_h * 1.005
+        prev_t = tm.ttft_s
+        prev_h = tm.hard_ttft_s
+
+
+def test_pp_chunk_bnb_handles_dense_and_tight_caps_at_64k() -> None:
+    """Check PP > 1 BnB on dense min_chunks (1..256) and tight caps (24..256)."""
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    sc_64k_h50 = make_scenario(
+        "grid-64k-bnb", isl=65536, osl=64, prefix_hit_rate=0.5, concurrencies=(1,)
+    )
+    qwen_ctx = replace(
+        _solve_context("qwen3_5_397b_fp8.json", spec_k=0), scenario=sc_64k_h50
+    )
+    topo_8 = TOPOLOGIES["2x2x2"]
+    eff_32k = 32768
+    target_pp = 2
+    for target_pcp in (4, 8):
+        par = next(
+            cand
+            for cand in _candidate_prefill_parallels(qwen_bundle.geometry, topo_8)
+            if cand.pp == target_pp and cand.pcp == target_pcp
+        )
+        _assert_dense_pp_chunk_min_chunks(qwen_ctx, topo_8, par, eff_32k)
+        _assert_tight_pp_chunk_caps(qwen_ctx, topo_8, par, eff_32k)
+
+
+def test_mixed_point_reports_operating_batch() -> None:
+    """Check mixed ParetoPoint exposes operating_batch matching its KV and hit rate."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    scenario = build_example_scenario(
+        "coding-agent", overrides=ScenarioOverrides(concurrencies=(512,))
+    )
+    topology = TOPOLOGIES["2x2x1"]
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        _TPU_CHIP,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topology,)),
+    )
+    assert plan.candidates
+    throttled_checked = 0
+    hbm_limit_b = _TPU_CHIP.hbm_bytes - plan.hbm_reserve_gb * UNIT_GIGA
+    ctx_full = scenario.isl + scenario.osl
+    for pt in plan.candidates:
+        cap = pt.decode_pool.resident_batch_cap
+        assert cap is not None
+        assert pt.operating_batch is not None
+        assert 1 <= pt.operating_batch <= cap
+        if pt.operating_batch >= cap:
+            continue
+        p = pt.decode_pool
+        par = Parallel(
+            tp=p.tp,
+            dp=p.dp,
+            ep=p.ep,
+            pp=p.pp,
+            pcp=p.pcp,
+            kv_split=p.kv_split,
+            residual=p.residual,
+            moe="ep" if p.ep > 1 else "tp_slice",
+            moe_dispatch=p.moe_dispatch,
+        )
+        w_base_b = hbm_footprint_per_core_bytes(
+            bundle.geometry, bundle.dtypes, par, SeqKvLayout(0, 0), chip=_TPU_CHIP
+        )
+        b_kv, fixed_kv = kv_bytes_per_core_parts(
+            bundle.geometry,
+            bundle.dtypes,
+            par,
+            ctx_full,
+            physical=False,
+            include_mtp_kv=plan.spec_k > 0,
+            chip=_TPU_CHIP,
+        )
+        fit = KvFitInput(
+            working_set_batch=max(
+                1, math.ceil(scenario.concurrencies[0] / max(1, p.dp))
+            ),
+            ctx_full=ctx_full,
+            hbm_limit_b=hbm_limit_b,
+            w_base_b=w_base_b,
+            b_kv_phys_core=b_kv,
+            offload_b_per_core=0.0,
+            prefix_hit_rate=scenario.prefix_hit_rate,
+            kv_working_set_turns=scenario.kv_working_set_turns,
+            fixed_kv_per_seq_bytes=fixed_kv,
+        )
+        cap_op, hit_op = kv_capacity_and_hit_rate(
+            bundle.geometry, bundle.dtypes, par, pt.operating_batch, fit, chip=_TPU_CHIP
+        )
+        cap_hbm, _ = kv_capacity_and_hit_rate(
+            bundle.geometry,
+            bundle.dtypes,
+            par,
+            cap,
+            fit,
+            chip=_TPU_CHIP,
+        )
+        assert pt.kv_cache_capacity_tokens == int(cap_op)
+        assert pt.effective_prefix_hit_rate == pytest.approx(hit_op, abs=1e-9)
+        assert int(cap_op) > int(cap_hbm)
+        throttled_checked += 1
+    assert throttled_checked > 0
+
+
+def test_auto_pairs_top_k_does_not_emit_false_budget_warning() -> None:
+    """Check auto mode with pairs and top_k checks untruncated disagg candidates."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    scenario = make_scenario("grid-auto-topk", isl=2048, osl=256, concurrencies=(4,))
+    plan_fits = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        _TPU_CHIP,
+        scenario,
+        SolveOptions(
+            mode="auto",
+            max_chips=8,
+            topologies=(TOPOLOGIES["2x2x1"],),
+            include_pairs=True,
+            top_k=1,
+        ),
+    )
+    assert len(plan_fits.candidates) == 1
+    assert plan_fits.candidates[0].mode == "mixed"
+    assert not any(
+        w.startswith("NO_DISAGG_PAIR_FITS_BUDGET") for w in plan_fits.warnings
+    )
+    plan_empty = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        _TPU_CHIP,
+        scenario,
+        SolveOptions(
+            mode="auto",
+            max_chips=4,
+            topologies=(TOPOLOGIES["2x2x1"],),
+            include_pairs=True,
+            top_k=1,
+        ),
+    )
+    assert any(w.startswith("NO_DISAGG_PAIR_FITS_BUDGET") for w in plan_empty.warnings)
