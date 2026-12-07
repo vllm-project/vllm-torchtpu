@@ -20,26 +20,27 @@ device that owns the token, which sums the token's top-k rows weighted by the
 routing weights. No device builds a full [tokens, hidden] partial sum and there
 is no reduce-scatter.
 
-Like the fused EP path (fused_moe_ep.py), the whole layer is one op over the EP
-mesh that takes this rank's own tokens and returns this rank's own tokens, built
-at weight load. Ranks of one TP group hold the same token rows; each passes the
-kernel its own share of them (TokenReplicaLayout), so every token is routed
-once, and the group all-gathers the results. The experts are picked here as
-moe_router.select_experts picks them: score, top-k, renormalize.
+TPU_ROUTING_MOE_REMOTE_SCATTER=0 selects the kernel's local mode instead of the
+remote scatter above: each device sums its experts' rows into a partial result
+for every token, and a reduce-scatter combines the partial results.
 
-TPU_ROUTING_MOE_REMOTE_SCATTER=0 selects the kernel's local mode instead of the remote
-scatter above: each device sums its experts' rows into a partial result for
-every token, and a reduce-scatter combines the partial results.
+That is for devices holding their own tokens. When every device holds the
+same tokens (DP = 1 without MoE SP), remote scatter gives each device an equal
+share of them and all-gathers the results, and local mode all-reduces the
+partial results.
+
+The experts are picked before the op by the shared router
+(moe_routing.route). The whole layer is one op over the EP mesh that takes
+this rank's tokens and returns this rank's tokens, built at weight load.
 """
 
+import functools
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import torch
-from jax import lax
-from jax.sharding import PartitionSpec
-from torch_tpu._internal.pallas import jax_op
+from torch.tpu import pallas
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import (
@@ -47,10 +48,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     build_ep_mesh,
     ep_mesh_index,
     ep_rank_order,
-    ep_token_replica_groups,
 )
-from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
-from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -58,17 +56,13 @@ logger = init_logger(__name__)
 ROUTING_MOE_OP_NAME = "pallas::routing_moe"
 
 # The attribute prebuild's op is recorded under, on the quant method that owns
-# the layer (one per MoE layer), as fused_moe_ep.FUSED_MOE_EP_OP_ATTR.
+# the layer (one per MoE layer).
 ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 
-# One op per distinct closure, shared by the layers that agree on it, as in
-# fused_moe_ep._OPS.
-_OPS: dict[tuple, Any] = {}
-
-# This rank's index in the EP mesh, as a device tensor. The kernel takes it as
-# data: `lax.axis_index` lowers to `partition-id`, which torch_tpu's jax.export
-# bridge rejects (see fused_moe_ep._RANK_BUFFER).
-_RANK_BUFFER: torch.Tensor | None = None
+# The layer buffer holding this rank's index in the EP mesh. The kernel takes
+# it as data: `lax.axis_index` lowers to `partition-id`, which torch_tpu's
+# jax.export bridge rejects.
+ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
 
 def routing_moe_supported(owner: Any) -> bool:
@@ -79,54 +73,14 @@ def routing_moe_supported(owner: Any) -> bool:
 def unsupported_reason(layer) -> str | None:
     """Why this integration can't run the layer, or None if it can.
 
-    Only what the integration itself doesn't handle; the kernel raises for what
-    it doesn't support.
+    Only what the integration itself doesn't handle; routing is the shared
+    router's, and the kernel raises for what it doesn't support.
     """
     if not layer.moe_config.moe_parallel_config.use_ep:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
         return "prefill context parallelism isn't wired up here"
-    if layer.scoring_func not in ("softmax", "sigmoid"):
-        return f"routing here doesn't score with {layer.scoring_func}"
-    if layer.e_score_correction_bias is not None:
-        return "the score correction bias isn't wired up here"
-    if float(layer.routed_scaling_factor) != 1.0:
-        return "routed_scaling_factor isn't wired up here"
-    if layer.custom_routing_function is not None:
-        return "a custom_routing_function isn't wired up here"
-    if (
-        layer.use_grouped_topk
-        and layer.num_expert_group > 1
-        and layer.topk_group < layer.num_expert_group
-    ):
-        return "grouped top-k routing isn't wired up here"
-    if getattr(layer, "hash_indices_table", None) is not None:
-        return "hash routing isn't wired up here"
-    # The op routes by itself, so a requested routing simulation would not
-    # be in effect.
-    if moe_routing._SIMULATION_STRATEGY is not None:
-        return "VLLM_MOE_ROUTING_SIMULATION_STRATEGY isn't wired up here"
-    if (
-        getattr(layer, "w13_bias", None) is not None
-        or getattr(layer, "w2_bias", None) is not None
-    ):
-        return "expert biases aren't passed to the kernel here"
     return None
-
-
-def _route(
-    gating: jax.Array, topk: int, renormalize: bool, scoring_fn: str
-) -> tuple[jax.Array, jax.Array]:
-    """moe_router.select_experts for the scoring functions admitted above."""
-    gating = gating.astype(jnp.float32)
-    if scoring_fn == "softmax":
-        scores = jax.nn.softmax(gating, axis=-1)
-    else:
-        scores = jax.nn.sigmoid(gating)
-    weights, ids = lax.top_k(scores, topk)
-    if renormalize:
-        weights = weights / jnp.sum(weights, axis=-1, keepdims=True)
-    return weights, ids.astype(jnp.int32)
 
 
 def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
@@ -142,68 +96,61 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _moe_fn(
-    mesh,
-    topk: int,
-    renormalize: bool,
-    scoring_fn: str,
-    activation: str,
-    mesh_expert_order: tuple[int, ...] | None,
-    replica_groups: tuple[tuple[int, ...], ...],
-    remote_scatter: bool,
-):
-    """The JAX function _build_op exports: global operands sharded on axis 0
-    over the EP mesh, as jax_op passes them."""
+def _moe_config(mesh, activation: str, moe_plan, use_sp: bool):
+    """tokamax's static layer config: the partition specs and kernel options."""
     # Imported here, where TPU_USE_ROUTING_MOE has asked for the kernel: this
     # module is imported for every model, and only this path needs tokamax.
-    from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
+    from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
     from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
+    return tk_config.RoutingMoEConfig.create(
+        tp_axis=None,
+        ep_axis=EP_AXIS_NAME,
+        use_sp=use_sp,
+        reduce_output=True,
+        activation=activation,
+        plan=tk_plan.ResolvedMoEPlan.create(moe_plan, x_dtype=jnp.bfloat16),
+        mesh=mesh,
+        # The FP8 MoE scales are [E, blocks, 1, N]; without TP their specs
+        # depend only on the rank.
+        w1_scale_shape=(1, 1, 1, 1),
+        w2_scale_shape=(1, 1, 1, 1),
+    )
+
+
+def _moe_fn(mesh, cfg, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+    """The JAX function _build_op exports, on global operands laid out by
+    cfg's partition specs."""
+    from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
+
     ep = mesh.shape[EP_AXIS_NAME]
-    spec = PartitionSpec(EP_AXIS_NAME)
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
     # from the signature and refuses an unannotated one.
     def moe(
         x: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
         w1: jax.Array,
         w2: jax.Array,
         w1_scale: jax.Array,
         w2_scale: jax.Array,
-        gating: jax.Array,
-        rank: jax.Array,
+        ep_shard_idx: jax.Array,
     ) -> jax.Array:
-        layout = TokenReplicaLayout.create(
-            ep=ep, input_rows=x.shape[0] // ep, groups=replica_groups
-        )
-        relabel = (
-            None
-            if mesh_expert_order is None
-            else jnp.asarray(
-                _relabel_table(mesh_expert_order, w1.shape[0] // ep), jnp.int32
+        if cfg.plan.remote_scatter and not cfg.use_sp and x.shape[0] % ep:
+            raise NotImplementedError(
+                f"routing_moe's remote scatter splits {x.shape[0]} replicated "
+                f"tokens evenly over {ep} EP ranks. Use token buckets that are "
+                "multiples of the EP size, TPU_MOE_SEQUENCE_PARALLEL=1, or "
+                "TPU_ROUTING_MOE_REMOTE_SCATTER=0."
             )
-        )
-
-        def split_and_route(x_l, gating_l, rank_l):
-            me = rank_l[0, 0]
-            weights, ids = _route(
-                layout.split(gating_l, me), topk, renormalize, scoring_fn
-            )
-            if relabel is not None:
-                ids = relabel[ids]
-            return layout.split(x_l, me), weights, ids
-
-        x, weights, ids = jax.shard_map(
-            split_and_route,
-            mesh=mesh,
-            in_specs=(spec, spec, spec),
-            out_specs=(spec, spec, spec),
-            check_vma=False,
-        )(x, gating, rank)
-        out = tk_modular.routing_moe(
+        if mesh_expert_order is not None:
+            relabel = _relabel_table(mesh_expert_order, w1.shape[0] // ep)
+            topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
+        return tk_modular.routing_moe(
             x,
-            weights,
-            ids,
+            topk_weights,
+            topk_ids,
             w1,
             w2,
             w1_scale,
@@ -211,77 +158,58 @@ def _moe_fn(
             None,
             None,
             mesh=mesh,
-            activation=activation,
-            tp_axis=None,
-            ep_axis=EP_AXIS_NAME,
-            use_sp=True,
-            moe_plan=tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter),
-            ep_shard_idx=rank.reshape(-1),
+            activation=cfg.activation,
+            tp_axis=cfg.tp_axis,
+            ep_axis=cfg.ep_axis,
+            use_sp=cfg.use_sp,
+            reduce_output=cfg.reduce_output,
+            moe_plan=moe_plan,
+            ep_shard_idx=ep_shard_idx,
         )
-        return jax.shard_map(
-            lambda out_l: layout.restore(out_l, EP_AXIS_NAME),
-            mesh=mesh,
-            in_specs=spec,
-            out_specs=spec,
-            check_vma=False,
-        )(out)
 
     return moe
 
 
+@functools.cache
 def _build_op(
     mesh,
-    topk: int,
-    renormalize: bool,
-    scoring_fn: str,
     activation: str,
     mesh_expert_order: tuple[int, ...] | None,
-    replica_groups: tuple[tuple[int, ...], ...],
     remote_scatter: bool,
+    use_sp: bool,
 ):
-    key = (
-        topk,
-        renormalize,
-        scoring_fn,
-        activation,
-        mesh_expert_order,
-        replica_groups,
-        remote_scatter,
-    )
-    cached = _OPS.get(key)
-    if cached is not None:
-        return cached
-    # A distinct torch op name per closure: two ops registered under one name
-    # would share a dispatch entry (see fused_moe_ep._build_op).
-    name = ROUTING_MOE_OP_NAME if not _OPS else f"{ROUTING_MOE_OP_NAME}_{len(_OPS)}"
-    spec = PartitionSpec(EP_AXIS_NAME)
-    moe = _moe_fn(
-        mesh,
-        topk,
-        renormalize,
-        scoring_fn,
-        activation,
-        mesh_expert_order,
-        replica_groups,
-        remote_scatter,
-    )
-    op = jax_op(
-        name,
-        moe,
+    from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+
+    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
+    cfg = _moe_config(mesh, activation, moe_plan, use_sp)
+    # A distinct name per configuration (the mesh and the expert order are the
+    # process's EP group's): ops registered under one name share a dispatch
+    # entry.
+    scatter = "remote" if remote_scatter else "local"
+    tokens = "sp" if use_sp else "replicated"
+    op = pallas.jax_op(
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
+        _moe_fn(mesh, cfg, moe_plan, mesh_expert_order),
         mesh=mesh,
-        # x, w1, w2, w1_scale, w2_scale, gating, rank; the output is sharded on
-        # axis 0 like x.
-        input_partition_specs=(spec,) * 7,
-        output_partition_specs=spec,
+        input_partition_specs=(
+            cfg.act_pspec,  # x
+            cfg.act_pspec,  # topk_weights
+            cfg.act_pspec,  # topk_ids
+            cfg.w1_pspec,
+            cfg.w2_pspec,
+            cfg.w1_scale_pspec,
+            cfg.w2_scale_pspec,
+            cfg.ep_shard_idx_pspec,
+        ),
+        output_partition_specs=cfg.out_pspec,
     )
 
     # The op returns the rows it was given, so the output shape is known
-    # without exporting (as fused_moe_ep's fake).
+    # without exporting.
     def _fake(x, *_args, **_kwargs):
         return torch.empty_like(x)
 
     op.register_fake(_fake)
-    _OPS[key] = op
     return op
 
 
@@ -292,9 +220,7 @@ def _refusal(reason: str) -> ValueError:
     )
 
 
-def prebuild_routing_moe(
-    layer, topk: int, renormalize: bool, activation: str
-) -> Any | None:
+def prebuild_routing_moe(layer, activation: str) -> Any | None:
     """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
     backend.
@@ -319,50 +245,59 @@ def prebuild_routing_moe(
             f"{ep} EP ranks of {local_experts}"
         )
 
-    global _RANK_BUFFER
-    _RANK_BUFFER = torch.tensor(
-        [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
+    layer.register_buffer(
+        ROUTING_MOE_EP_SHARD_IDX_ATTR,
+        torch.tensor(
+            [ep_mesh_index()], dtype=torch.int32, device=layer.w13_weight.device
+        ),
+        persistent=False,
     )
+    # tokamax's use_sp=False means every device holds the same tokens, which
+    # is so only at DP = 1 without MoE SP. Otherwise each device's rows count
+    # as its own: at DP > 1 a TP group's ranks pass the same rows, and each
+    # rank's copy is computed.
+    moe_config = layer.moe_config
+    replicated = moe_config.dp_size == 1 and not moe_config.is_sequence_parallel
     order = tuple(order)
-    replica_groups = ep_token_replica_groups(
-        is_sequence_parallel=layer.moe_config.moe_parallel_config.is_sequence_parallel
-    )
     logger.info_once(
-        "[MoE]: routing_moe over %d devices, %d experts each, token replica "
-        "groups %s; %s scatter.",
+        "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s scatter.",
         ep,
         local_experts,
-        replica_groups,
+        "replicated" if replicated else "per-device",
         "remote" if envs.TPU_ROUTING_MOE_REMOTE_SCATTER else "local",
     )
     return _build_op(
         mesh,
-        topk,
-        renormalize,
-        layer.scoring_func,
         activation,
         None if order == tuple(range(ep)) else order,
-        replica_groups,
         envs.TPU_ROUTING_MOE_REMOTE_SCATTER,
+        not replicated,
     )
 
 
 def routing_moe(
     owner: Any,
+    layer,
     hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    router_logits: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
 ) -> torch.Tensor:
     """Run one MoE layer through the routing MoE op prebuild recorded on
     `owner`, the layer's quant method.
 
-    hidden_states [tokens, hidden] and router_logits [tokens, experts] are this
-    rank's; w1 [E, H, 2I] (gate | up), w2 [E, I, H] and their scales
-    [E, blocks, 1, N] are this rank's experts. Returns this rank's
-    [tokens, hidden].
+    hidden_states [tokens, hidden] and the router's topk_weights and topk_ids
+    [tokens, topk] (global expert ids) are this rank's; the layer holds this
+    rank's experts, w13 [E, H, 2I] (gate | up) and w2 [E, I, H], and their
+    scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
     """
     op = getattr(owner, ROUTING_MOE_OP_ATTR)
-    return op(hidden_states, w1, w2, w1_scale, w2_scale, router_logits, _RANK_BUFFER)
+    return op(
+        hidden_states,
+        topk_weights,
+        topk_ids.to(torch.int32),
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+        getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
+    )

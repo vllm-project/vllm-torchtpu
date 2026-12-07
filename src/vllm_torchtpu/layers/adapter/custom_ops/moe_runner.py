@@ -184,15 +184,14 @@ class VllmMoERunner(MoERunner):
     @property
     def picks_experts_in_route(self) -> bool:
         """Whether `route()` picks this layer's experts, so routed-experts
-        capture sees them. A layer armed with the fused EP, adaptive,
-        TP-decode or routing MoE kernel picks them inside the kernel instead.
-        Arming is per layer, so this is asked of each layer."""
+        capture sees them. A layer armed with the fused EP, adaptive or
+        TP-decode kernel picks them inside the kernel instead. Arming is per
+        layer, so this is asked of each layer."""
         quant_method = self._quant_method
         return not (
             fused_moe_ep_supported(quant_method)
             or adaptive_fused_moe_supported(quant_method)
             or moe_tp_decode_supported(quant_method)
-            or routing_moe_supported(quant_method)
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:

@@ -1170,12 +1170,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         setattr(
             self,
             ROUTING_MOE_OP_ATTR,
-            prebuild_routing_moe(
-                layer,
-                topk=layer.moe_config.experts_per_token,
-                renormalize=layer.renormalize,
-                activation=activation_str,
-            ),
+            prebuild_routing_moe(layer, activation=activation_str),
         )
 
     def apply_monolithic(
@@ -1245,17 +1240,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
         if routing_moe_supported(self):
-            # Like the fused EP kernel: this rank's tokens in, this rank's
-            # tokens out, routing included.
-            return routing_moe(
-                self,
+            # The shared router picks the experts; the op takes this rank's
+            # tokens and returns this rank's tokens.
+            topk_weights, topk_ids = moe_routing.route(
+                layer,
                 x,
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
                 router_logits,
+                input_ids,
+                topk_weights_float32=self._tpu_topk_weights_float32,
             )
+            return routing_moe(self, layer, x, topk_weights, topk_ids)
         from vllm_torchtpu.layers.adapter.moe_tp_decode import (
             moe_tp_decode_forward,
             moe_tp_decode_supported,

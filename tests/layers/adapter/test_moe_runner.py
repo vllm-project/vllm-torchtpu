@@ -176,7 +176,8 @@ def test_fused_output_is_reduced_under_torch_compile(
         (FUSED_MOE_EP_OP_ATTR, False),
         (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
         (moe_tp_decode._OP_ATTR, False),
-        (ROUTING_MOE_OP_ATTR, False),
+        # Routing MoE takes the shared router's top-k.
+        (ROUTING_MOE_OP_ATTR, True),
     ],
 )
 def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):

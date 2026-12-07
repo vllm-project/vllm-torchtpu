@@ -2163,11 +2163,13 @@ def test_stands_down_when_fused_ep_serves_layer(
     for mod in (fused_moe_ep, adaptive_moe, routing_moe, bridge):
         monkeypatch.setattr(mod, "build_ep_mesh", lambda: mesh)
         monkeypatch.setattr(mod, "ep_mesh_index", lambda: 0)
-    for mod in (fused_moe_ep, adaptive_moe, routing_moe):
+    for mod in (fused_moe_ep, adaptive_moe):
         monkeypatch.setattr(mod, "ep_rank_order", lambda: tuple(range(n_ranks)))
         monkeypatch.setattr(mod, "ep_token_replica_groups", lambda **_k: ())
         monkeypatch.setattr(mod, "_build_op", lambda *_a, **_k: fake_ep_op)
         monkeypatch.setattr(mod, "_RANK_BUFFER", None)
+    monkeypatch.setattr(routing_moe, "ep_rank_order", lambda: tuple(range(n_ranks)))
+    monkeypatch.setattr(routing_moe, "_build_op", lambda *_a, **_k: fake_ep_op)
     monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
     monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
     monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
@@ -2193,9 +2195,7 @@ def test_stands_down_when_fused_ep_serves_layer(
     if ep_impl in ("none", "fp8_all_gather", "collection_chunks"):
         pass  # no fused EP op
     elif ep_impl == "routing":
-        routing_op = routing_moe.prebuild_routing_moe(
-            routed, topk=topk, renormalize=True, activation="silu"
-        )
+        routing_op = routing_moe.prebuild_routing_moe(routed, activation="silu")
         assert routing_op is not None
         setattr(qm, routing_moe.ROUTING_MOE_OP_ATTR, routing_op)
     elif ep_impl == "adaptive":
