@@ -277,7 +277,7 @@ class MiniMaxM3Hooks(ModelHooks):
 
         Then `apply_top_k_top_p` would still run the top-k bisection (32
         reductions over the vocabulary per row) and discard it: every row's
-        top_k is 0 (`_padded_sampling_params` maps the vLLM "unset" value,
+        top_k is 0 (`_build_padded_sampling_params` maps the vLLM "unset" value,
         vocab_size, and the padding to 0). False drops it from the graph and
         keeps top-p. Returns True whenever the top-k/top-p step is skipped
         altogether or speculative decoding is off, so those paths keep their
@@ -563,12 +563,9 @@ class MiniMaxM3Hooks(ModelHooks):
         assert rates is not None
         assert runner.speculative_config is not None
         self._log_spec_glue_once("TPU_SPEC_SYNTHETIC_HEAD_FUSION")
-        temperatures, top_k, top_p = runner._padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            md.draft_lengths.shape[0],
-            torch.float32,
-            hidden_states.device,
+        # [padded_num_reqs, 1] each, on the device (md.draft_lengths' rows).
+        temperatures, top_k, top_p = runner._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, md.draft_lengths, temp_dtype=torch.float32
         )
         topk_candidates = runner._sampler_topk_candidates(
             cur_start_idx, cur_end_idx, None
@@ -616,8 +613,8 @@ class MiniMaxM3Hooks(ModelHooks):
         assert runner.speculative_config is not None
         accepted_count, recover_draft = md.synthetic_verify
         padded_num_reqs = md.draft_lengths.shape[0]
-        temperatures, top_k, top_p = runner._padded_sampling_params(
-            cur_start_idx, cur_end_idx, padded_num_reqs, logits.dtype, logits.device
+        temperatures, top_k, top_p = runner._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, md.draft_lengths, temp_dtype=logits.dtype
         )
         topk_candidates = runner._sampler_topk_candidates(
             cur_start_idx, cur_end_idx, None
