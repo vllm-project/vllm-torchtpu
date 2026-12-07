@@ -540,6 +540,7 @@ def prepare_routed_gmm_inputs(
     )
 
     if argsort_revert_indices is not None:
+        # pyrefly: ignore[unsupported-operation]
         group_sizes_local = bucket_counts[:local_num_experts]
     else:
         if single_sort:
@@ -788,7 +789,9 @@ def moe_gmm(
         if (
             sc_info is not None
             and sc_info.num_lanes == 16
+            # pyrefly: ignore[missing-attribute]
             and gmm2_res.shape[-1] % tpu_info.num_lanes == 0
+            # pyrefly: ignore[missing-attribute]
             and gmm2_res.size * 4 >= tpu_info.vmem_capacity_bytes * 0.6
         ):
             # The kernel pads destination tokens to one 64-token block per
@@ -1067,6 +1070,7 @@ def _tc_shared_applies(
                 local_num_experts,
                 dtype,
                 shared_k,
+                # pyrefly: ignore[bad-argument-count]
                 shared_w_dtype,
             )
             if _TC_COMBINE_V2

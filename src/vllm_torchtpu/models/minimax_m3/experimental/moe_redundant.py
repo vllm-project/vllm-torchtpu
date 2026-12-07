@@ -584,6 +584,7 @@ def wrap_weight_loaders(layer: Any) -> None:
                 ok = bool(ok) or bool(done)
             return ok if return_success else None
 
+        # pyrefly: ignore[missing-attribute]
         loader._rx_wrapped = True
         param.weight_loader = loader
 

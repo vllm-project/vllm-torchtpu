@@ -230,10 +230,13 @@ def _kernel(
         def _():
             pltpu.make_async_copy(ws_hbm, ws_vmem, ws_sem.at[0]).wait()
 
+        # pyrefly: ignore[unbound-name]
         act0 = act_ref[...]
         for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
             sl0 = slice(n0, n0 + _SHARED_N_CHUNK)
+            # pyrefly: ignore[unbound-name]
             s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
+            # pyrefly: ignore[unbound-name, unsupported-operation]
             sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
 
     lax.fori_loop(0, n, wait, 0)
@@ -327,8 +330,10 @@ def _kernel(
     for n0 in range(0, hidden, _SHARED_N_CHUNK):
         sl = slice(n0, n0 + _SHARED_N_CHUNK)
         if early:
+            # pyrefly: ignore[unsupported-operation]
             s = sbuf[:, sl]
         else:
+            # pyrefly: ignore[unbound-name]
             s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
             s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
         r = acc[:, sl].astype(jnp.bfloat16)

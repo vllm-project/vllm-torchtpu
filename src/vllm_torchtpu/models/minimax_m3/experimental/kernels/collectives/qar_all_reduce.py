@@ -292,7 +292,9 @@ def _step_call(t: int, h: int, w: int, with_prev: bool):
         a_cw = x_cw[...].astype(F32) + r_cw[...].astype(F32)
         a_cc = x_cc[...].astype(F32) + r_cc[...].astype(F32)
         if with_prev:
+            # pyrefly: ignore[unbound-name]
             a_cw = a_cw + _deq_tile(pq_cw[...], ps_cw[...])
+            # pyrefly: ignore[unbound-name]
             a_cc = a_cc + _deq_tile(pq_cc[...], ps_cc[...])
         q_cw[...], s_cw[...] = _quant_tile(a_cw)
         q_cc[...], s_cc[...] = _quant_tile(a_cc)
@@ -651,7 +653,9 @@ def _rs_body(with_prev: bool, with_put: bool):
         a_cw = x_cw[...].astype(F32) + r_cw[...].astype(F32)
         a_cc = x_cc[...].astype(F32) + r_cc[...].astype(F32)
         if with_prev:
+            # pyrefly: ignore[unbound-name]
             a_cw = a_cw + _deq_tile(pq_cw[...], ps_cw[...])
+            # pyrefly: ignore[unbound-name]
             a_cc = a_cc + _deq_tile(pq_cc[...], ps_cc[...])
         qa, sa = _quant_tile(a_cw)
         qb, sb = _quant_tile(a_cc)

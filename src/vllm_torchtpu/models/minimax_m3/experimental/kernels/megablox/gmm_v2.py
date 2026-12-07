@@ -1037,7 +1037,9 @@ def inner_kernel(
 
         # Step 3: Output post-processing.
         if not is_first_k_step:
+            # pyrefly: ignore[unbound-name]
             acc += acc_ref[...]
+        # pyrefly: ignore[unbound-name]
         acc_m = acc.shape[0]
 
         if is_last_k_step:
@@ -1528,6 +1530,7 @@ def kernel_main(
     )
 
     if cfgs.zero_init:
+        # pyrefly: ignore[unbound-name]
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
@@ -1564,6 +1567,7 @@ def run_gmm_pipeline(
 
     if cfgs.fuse_act is not None:
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
+        # pyrefly: ignore[bad-assignment]
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
         rhs_spec = FusedWeightsRef(
@@ -1598,7 +1602,9 @@ def run_gmm_pipeline(
     assert cfgs.fuse_act is None
     rhs_spec = dataclasses.replace(
         rhs_spec,
+        # pyrefly: ignore[unexpected-keyword]
         weight=dataclasses.replace(
+            # pyrefly: ignore[missing-attribute]
             rhs_spec.weight,
             pipeline_mode=pl.Buffered(
                 buffer_count=rhs_weight_window.shape[0], prefetched_count=1
@@ -1799,6 +1805,7 @@ def _tile_env() -> tuple[
     if raw:
         parts = [int(x) for x in raw.split(":")]
         decode_w13 = (parts[0], *(parts[1:] + [3, 3])[:2])
+    # pyrefly: ignore[bad-return]
     return prefill, decode_w13
 
 
@@ -1878,6 +1885,7 @@ def _apply_tile_env(
     )
     if est > vmem_limit_bytes:
         return tiles
+    # pyrefly: ignore[bad-argument-type]
     _log_tile_env_once(name, dims, new)
     return new
 
@@ -2739,6 +2747,7 @@ def gmm_v2_mlp(
                 rhs1_scale,
                 rhs2_scale,
                 group_offset,
+                # pyrefly: ignore[bad-argument-type]
                 fuse_act=fuse_act,
                 out_dtype=preferred_element_type,
                 chunk_rows=chunk,

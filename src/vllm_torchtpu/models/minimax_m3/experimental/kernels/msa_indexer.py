@@ -242,8 +242,10 @@ def _kernel_v2(
         else:
             keys = [_page_keys(r) for r in group]
         keys = keys[0] if len(keys) == 1 else jnp.concatenate(keys, axis=0)
+        # pyrefly: ignore[unbound-name]
         col = _scale_rows_to_column([c for _, c in pairs]) if folded else None
         if folded and SCALE_KEYS:
+            # pyrefly: ignore[missing-attribute]
             keys = keys * col.astype(jnp.bfloat16)
         s = jax.lax.dot_general(
             keys, q, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
@@ -821,6 +823,7 @@ def _kernel_v3(
         while n <= pages_per_step:
             cond = (live & n) != 0
             if fast_issue:
+                # pyrefly: ignore[unbound-name]
                 cond = cond & jnp.logical_not(full)
             pl.when(cond)(fake_copy(n, slot).wait)
             n *= 2
@@ -1022,6 +1025,7 @@ def _kernel_v3(
             q_pair,
             page_keys,
             chunk,
+            # pyrefly: ignore[unbound-name]
             scale_cols if folded and (fp8_q or token_scores) else None,
         )
         if row_scale is not None:
@@ -1409,6 +1413,7 @@ def _class_scores(
     def scale_block(g):
         page_map = page_block(g).index_map
         return pl.BlockSpec(
+            # pyrefly: ignore[missing-attribute]
             (1, scale_cache.shape[1], msa_fp4.SCALE_LANES),
             lambda *args: page_map(*args)[:3],
         )
