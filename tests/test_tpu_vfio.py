@@ -441,6 +441,91 @@ def test_env_override_sc_offload_resolves_vfio_tpu_type(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("env_value", ["", "   "])
+def test_empty_env_var_falls_through_to_vfio_in_tpu_info_and_env_override(
+    monkeypatch, env_value: str
+):
+    monkeypatch.delenv("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", raising=False)
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", env_value)
+    monkeypatch.setattr(
+        tpu_info,
+        "get_tpu_metadata",
+        lambda key="": pytest.fail(
+            f"GCE metadata ({key!r}) should not be queried when VFIO detects type"
+        ),
+    )
+    monkeypatch.setattr(
+        env_override,
+        "_fetch_tpu_type_from_metadata",
+        lambda: pytest.fail(
+            "GCE metadata should not be queried when VFIO detects type"
+        ),
+    )
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=["0"],
+        iommu_devices_fn=lambda _: ["0000:00:04.0"],
+        open_sysfs_fn=_open_pci_ids_by_group({0: _V6E_PCI_IDS}),
+        access_fn=lambda _s, _m: False,
+    )
+    tpu_info.get_chip_version.cache_clear()
+    try:
+        assert tpu_info.get_tpu_type() == "v6e"
+        assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
+        assert (
+            env_override._resolve_sc_offload_threshold_bytes()
+            == env_override._TPU_VMEM_BYTES_PER_TENSOR_CORE["v6e"]
+        )
+    finally:
+        tpu_info.get_chip_version.cache_clear()
+
+
+def test_resolve_tpu_type_precedence_metadata_fallback_and_log_free(monkeypatch):
+    monkeypatch.setattr(tpu_vfio, "logger", _FailOnUse())
+
+    # Explicit env var wins over VFIO and GCE metadata, and is stripped.
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", " tpu7x-8\n")
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=["0"],
+        iommu_devices_fn=lambda _: pytest.fail(
+            "VFIO should not be queried when TPU_ACCELERATOR_TYPE is set"
+        ),
+        open_sysfs_fn=_open_pci_ids_by_group({0: _V6E_PCI_IDS}),
+    )
+    assert (
+        tpu_vfio.resolve_tpu_type(
+            lambda: pytest.fail(
+                "GCE metadata should not be queried when TPU_ACCELERATOR_TYPE is set"
+            )
+        )
+        == "tpu7x-8"
+    )
+
+    # Empty env var with no VFIO/IOMMU devices falls back to GCE metadata.
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "")
+    _patch_vfio_fs(
+        monkeypatch,
+        vfio_entries=None,
+        iommu_groups=None,
+        iommu_devices_fn=lambda _: [],
+        open_sysfs_fn=_open_pci_ids_by_group({}),
+    )
+    assert tpu_vfio.resolve_tpu_type(lambda: " v5litepod-8\n") == "v5litepod-8"
+    for empty_metadata in (None, "", "   "):
+        assert tpu_vfio.resolve_tpu_type(lambda val=empty_metadata: val) is None
+
+    seen_keys: list[str] = []
+
+    def _fake_metadata(key: str = "") -> str:
+        seen_keys.append(key)
+        return "v5litepod-8"
+
+    monkeypatch.setattr(tpu_info, "get_tpu_metadata", _fake_metadata)
+    assert tpu_info.get_tpu_type() == "v5litepod-8"
+    assert seen_keys == ["accelerator-type"]
+
+
 @pytest.mark.parametrize(
     ("accelerator_type", "expected_cores"),
     [

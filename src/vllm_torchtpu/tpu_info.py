@@ -24,7 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, detect_vfio_tpu_type
+from vllm_torchtpu.tpu_vfio import count_vfio_tpu_chips, resolve_tpu_type
 
 logger = init_logger(__name__)
 
@@ -56,13 +56,8 @@ def get_tpu_metadata(key: str = "") -> str:
     return None
 
 
-def get_tpu_type() -> str:
-    tpu_type = envs.TPU_ACCELERATOR_TYPE
-    if tpu_type is None:
-        tpu_type = detect_vfio_tpu_type()
-    if tpu_type is None:
-        tpu_type = get_tpu_metadata(key="accelerator-type")
-    return tpu_type
+def get_tpu_type() -> str | None:
+    return resolve_tpu_type(lambda: get_tpu_metadata(key="accelerator-type"))
 
 
 def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion:

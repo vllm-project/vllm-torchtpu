@@ -20,8 +20,10 @@ same hardware detection without claiming a TPU device.
 
 import os
 import stat
+from collections.abc import Callable
 from enum import StrEnum
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -171,6 +173,26 @@ def detect_vfio_tpu_type() -> str | None:
             if kind in _TPU_COMPUTE_KINDS and device_id is not None:
                 return TPU_PCI_DEVICE_ID_TO_TYPE.get(device_id)
     return None
+
+
+def resolve_tpu_type(
+    fetch_metadata: Callable[[], str | None],
+) -> str | None:
+    """Resolve the TPU accelerator type in canonical order.
+
+    Checks ``TPU_ACCELERATOR_TYPE``, then local VFIO/IOMMU sysfs, then
+    ``fetch_metadata`` (for GCE metadata). Empty or whitespace-only values are
+    treated as unset. Must not log: ``env_override`` calls this before
+    ``libtpu`` may load, and this package's logger imports ``vllm`` on first
+    use.
+    """
+    tpu_type = (envs.TPU_ACCELERATOR_TYPE or "").strip()
+    if tpu_type:
+        return tpu_type
+    tpu_type = detect_vfio_tpu_type()
+    if tpu_type:
+        return tpu_type
+    return (fetch_metadata() or "").strip() or None
 
 
 def count_vfio_tpu_chips() -> int:
