@@ -286,6 +286,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS",
+    # Debug check of the async draft seed region: an eager rerun and compare
+    # on the host after the region returns. No compiled program changes, so
+    # turning it on reuses the cache.
+    "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

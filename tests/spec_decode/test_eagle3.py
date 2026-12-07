@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import contextlib
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -27,10 +29,13 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
+from vllm_torchtpu.spec_decode import eagle3 as eagle3_mod
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
+    INVALID_TOKEN_ID,
     DraftChunkInputs,
     Eagle3Proposer,
+    _async_draft_seed_body,
     _force_draft_tp1,
     _maybe_pad_dim0,
     _static_shape_args,
@@ -527,7 +532,1124 @@ def test_prepare_draft_inputs_all_layout_keeps_device_seed_gathers(device, monke
     )
     assert positions is chunk.position_ids
     assert gather_indices.cpu()[:2].tolist() == [1, 4]
-    assert gather_indices.cpu()[2:].eq(0).all()
+    # Padded to the loop bucket by repeating the last request, as the sync
+    # path does.
+    assert gather_indices.cpu()[2:].eq(4).all()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("discard", [[], [1]])
+def test_prepare_draft_inputs_device_seed_pads_to_loop_bucket(device, discard):
+    """The bootstrap seed scatter runs at the loop bucket, like the
+    host-seeded path's: padded rows repeat the last request, and a request in
+    partial prefill seeds from its next prompt token, not its sample."""
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={
+            "r1": SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.arange(16, dtype=torch.int32, device=device),
+        position_ids=torch.arange(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+    )
+    seeds = []
+    seed_input_ids = proposer._draft_seed_input_ids
+
+    def recorded(input_ids, last_token_indices, next_token_ids):
+        seeds.append(next_token_ids.cpu().tolist())
+        return seed_input_ids(input_ids, last_token_indices, next_token_ids)
+
+    proposer._draft_seed_input_ids = recorded
+    draft_input_ids, _, _, _ = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        # r1's next prompt token is the one at 0 computed + 3 scheduled.
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={"r1": 3}),
+        device_seed=torch.tensor([101, 999], dtype=torch.int32, device=device),
+    )
+    r1_seed = 303 if discard else 999
+    assert seeds == [[101] + [r1_seed] * 15]
+    # [0..15] left shift, then the seeds at the last slots [1, 4].
+    expected = list(range(1, 16)) + [15]
+    expected[1], expected[4] = 101, r1_seed
+    assert draft_input_ids.cpu().tolist() == expected
+
+
+class _RecordOpShapes(TorchDispatchMode):
+    """Records every aten op dispatched while active, with the shapes and
+    dtypes of its tensor inputs and outputs."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        tensors = [
+            (tuple(t.shape), t.dtype)
+            for t in torch.utils._pytree.tree_leaves((args, kwargs, out))
+            if isinstance(t, torch.Tensor)
+        ]
+        self.ops.append((str(func.overloadpacket), tensors))
+        return out
+
+
+@pytest.mark.parametrize("seed_region", [False, True])
+@pytest.mark.parametrize("seed_source", ["device_seed", "next_tokens_device"])
+def test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+    seed_source, seed_region
+):
+    """torch-tpu compiles its deferred eager ops per op sequence and shapes,
+    so on the device-seeded paths the seed ops are the same for any request
+    count within a bucket and whether or not a request is in partial
+    prefill; the compiled scatter itself is precompiled per bucket."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(9)]
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    # With VLLM_TPU_ASYNC_DRAFT_SEED_REGION the async path's seed chain runs in
+    # one compiled region, which dynamo will not trace under the recording
+    # dispatch mode: run its eager body so the chain's ops are recorded too.
+    proposer._async_draft_seed_region = seed_region
+    proposer._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
+
+    def seed_ops(num_reqs, discard):
+        # Requests 1.. of the batch, two tokens each: start_index offsets
+        # every host lookup.
+        qsl = np.arange(0, 2 * num_reqs + 1, 2, dtype=np.int32)
+        chunk = _make_chunk(
+            input_ids=torch.arange(32, dtype=torch.int32),
+            position_ids=torch.arange(32, dtype=torch.int32),
+            query_start_loc_np=qsl,
+            start_index=1,
+            num_reqs=num_reqs,
+            device=device,
+            # Padded to the sampler width + 1 by repeating the last end, as
+            # the runner uploads it.
+            attn_ctx=SimpleNamespace(
+                query_start_loc=torch.from_numpy(np.pad(qsl, (0, 8 - num_reqs), "edge"))
+            ),
+        )
+        kwargs = (
+            {"device_seed": torch.arange(100, 109, dtype=torch.int32)}
+            if seed_source == "device_seed"
+            else {"next_tokens_device": torch.full((8, 4), 7, dtype=torch.int32)}
+        )
+        with _RecordOpShapes() as rec:
+            proposer._prepare_draft_inputs(
+                chunk,
+                sampled_token_ids=None,
+                discard_sampled_tokens_req_indices=discard,
+                num_rejected_tokens_np=None,
+                scheduler_output=SimpleNamespace(
+                    num_scheduled_tokens=dict.fromkeys(req_ids, 2),
+                    scheduled_spec_decode_tokens={},
+                ),
+                **kwargs,
+            )
+        return rec.ops
+
+    # The first call also imports modules that build tensors at import time.
+    seed_ops(5, [])
+    baseline = seed_ops(5, [])
+    assert seed_ops(6, []) == baseline
+    assert seed_ops(6, [6]) == baseline
+    # A chunk that fills the sampler width runs the same ops as a padded one.
+    assert seed_ops(8, []) == baseline
+
+
+def _eager_async_seed_reference(
+    input_ids, next_tokens, num_draft, query_start_loc, overrides, num_reqs
+):
+    """The async draft seed chain and its seed scatter as eager ops, verbatim
+    from _prepare_draft_inputs before they became one compiled region: the
+    reference _async_draft_seed_body must match bit for bit."""
+    width = next_tokens.shape[0]
+    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+    last_valid_col = num_valid - 1
+    next_token_ids = (
+        next_tokens.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
+    )
+    num_draft_dev = num_draft[:width].to(torch.int64)
+    accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
+    num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
+    qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+    if qsl_end.shape[0] < width:
+        qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
+    last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
+    next_token_ids = torch.where(
+        overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+    )
+    n_dev = torch.tensor(num_reqs, dtype=torch.int64)
+    valid = torch.arange(width) < n_dev
+    last = (n_dev - 1).view(1)
+    last_token_indices = torch.where(
+        valid, last_token_indices, last_token_indices.index_select(0, last)
+    )
+    next_token_ids = torch.where(
+        valid, next_token_ids, next_token_ids.index_select(0, last)
+    )
+    num_rejected_out = torch.where(
+        valid, num_rejected_out, torch.zeros_like(num_rejected_out)
+    )
+    shifted = input_ids
+    if input_ids.shape[0] > 1:
+        shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
+    draft_input_ids = shifted.index_put(
+        (last_token_indices,), next_token_ids.to(input_ids.dtype)
+    )
+    return draft_input_ids, last_token_indices, num_rejected_out
+
+
+def _async_seed_case(gen, width, num_reqs, k, short_qsl, override_last):
+    """One chunk's async seed inputs: per real request d drafts of which a
+    were accepted (next_tokens holds a drafts + the bonus, then
+    INVALID_TOKEN_ID); padding rows hold garbage, which the masks drop."""
+    drafts = torch.randint(0, k + 1, (num_reqs,), generator=gen)
+    accepted = (torch.rand(num_reqs, generator=gen) * (drafts + 1)).long()
+    next_tokens = torch.randint(0, 1000, (width, k + 1), generator=gen).to(torch.int32)
+    for i in range(num_reqs):
+        next_tokens[i, int(accepted[i]) + 1 :] = INVALID_TOKEN_ID
+    draft_lengths = torch.zeros(width, dtype=torch.int32)
+    draft_lengths[:num_reqs] = drafts.to(torch.int32)
+    ends = torch.cumsum(drafts + 1, 0)
+    cap = max(num_reqs, width - 3) if short_qsl else width
+    qsl = torch.zeros(cap + 1, dtype=torch.int32)
+    qsl[1 : num_reqs + 1] = ends.to(torch.int32)
+    qsl[num_reqs + 1 :] = int(ends[-1])
+    tokens = max(16, 1 << (int(ends[-1]) - 1).bit_length())
+    input_ids = torch.randint(0, 1000, (tokens,), generator=gen).to(torch.int32)
+    rows = torch.clamp(torch.arange(width), max=num_reqs - 1)
+    marked = torch.rand(num_reqs, generator=gen) < 0.2
+    if override_last:
+        marked[-1] = True
+    host = torch.where(
+        marked, torch.randint(1000, 2000, (num_reqs,), generator=gen), INVALID_TOKEN_ID
+    )
+    overrides = host[rows].to(torch.int32)
+    return input_ids, next_tokens, draft_lengths, qsl, overrides
+
+
+@pytest.mark.parametrize("short_qsl", [False, True])
+@pytest.mark.parametrize("width", [8, 16, 24])
+def test_async_draft_seed_body_matches_the_eager_chain(width, short_qsl):
+    """The one-region async seed equals the eager chain it replaces, bit for
+    bit (integer ops), at the served request buckets (8 / 16 / 24 at
+    max-num-seqs 24) for every request count, with draft counts 0..K, a
+    query_start_loc upload shorter than the width, partial-prefill overrides
+    (also on the last real request, which the padding rows repeat), and a
+    chunk without spec metadata (host draft counts: int64 before, the
+    draft_lengths dtype now)."""
+    gen = torch.Generator().manual_seed(width + short_qsl)
+    k = 3
+    for num_reqs in range(1, width + 1):
+        for override_last in (False, True):
+            ids, nt, dl, qsl, ov = _async_seed_case(
+                gen, width, num_reqs, k, short_qsl, override_last
+            )
+            for num_draft_ref, num_draft_new in ((dl, dl), (dl.to(torch.int64), dl)):
+                ref = _eager_async_seed_reference(
+                    ids, nt, num_draft_ref, qsl, ov, num_reqs
+                )
+                new = _async_draft_seed_body(
+                    ids, nt, num_draft_new, qsl, ov, torch.tensor([num_reqs])
+                )
+                for r, n in zip(ref, new):
+                    assert r.dtype == n.dtype, (width, num_reqs)
+                    assert torch.equal(r, n), (width, num_reqs, override_last)
+
+
+def _async_seed_proposer(req_ids, device, seed_region=True):
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer._async_draft_seed_region = seed_region
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    return proposer
+
+
+def _async_seed_inputs(req_ids, width, num_reqs, discard, draft_lengths, device):
+    """A chunk at the sampler's padded width plus _prepare_draft_inputs'
+    keyword arguments for its async path."""
+    qsl = np.arange(0, 4 * num_reqs + 1, 4, dtype=np.int32)
+    chunk = _make_chunk(
+        input_ids=torch.arange(128, dtype=torch.int32),
+        position_ids=torch.arange(128, dtype=torch.int32),
+        query_start_loc_np=qsl,
+        start_index=0,
+        num_reqs=num_reqs,
+        device=device,
+        draft_lengths=draft_lengths,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.from_numpy(np.pad(qsl, (0, width - num_reqs), "edge"))
+        ),
+    )
+    kwargs = dict(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens=dict.fromkeys(req_ids, 4),
+            scheduled_spec_decode_tokens=dict.fromkeys(req_ids, [1, 2, 3]),
+        ),
+        next_tokens_device=torch.full((width, 4), 7, dtype=torch.int32),
+    )
+    return chunk, kwargs
+
+
+def test_async_draft_seed_region_flag_off_and_on_give_the_same_inputs():
+    """VLLM_TPU_ASYNC_DRAFT_SEED_REGION off and on build the same draft inputs,
+    gather index and rejected counts for every request count at the served
+    widths, with and without spec metadata or a partial-prefill request.
+
+    Scope: both run eagerly on CPU. Off runs the eager chain verbatim and the
+    seed scatter's eager body; on runs the region's eager body
+    (_async_draft_seed_body) after the on path's host prep (the uploads and
+    the num_draft form). So this proves the on path's inputs, call order and
+    math equal today's; it does not run the compiled region itself
+    (torch.compile with the tpu backend), whose bits on TPU rest on a TPU
+    run."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(24)]
+    proposers = {}
+    for flag in (False, True):
+        proposers[flag] = _async_seed_proposer(req_ids, device, seed_region=flag)
+        proposers[flag]._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
+        # The seed scatter's eager body (the compiled tpu-backend region does
+        # not run on CPU tensors here), as test_mtp_kv_only runs it.
+        scatter = Eagle3Proposer._draft_seed_input_ids.__wrapped__
+        scatter = getattr(scatter, "_torchdynamo_orig_callable", scatter)
+        proposers[flag]._draft_seed_input_ids = functools.partial(
+            scatter, proposers[flag]
+        )
+    assert not _make_proposer(draft_tp=1, method="mtp")._async_draft_seed_region
+    for width, counts in ((8, range(1, 9)), (16, range(9, 17)), (24, range(17, 25))):
+        for num_reqs in counts:
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    outs = []
+                    for flag in (False, True):
+                        dl = (
+                            torch.full((width,), 3, dtype=torch.int32) if meta else None
+                        )
+                        chunk, kwargs = _async_seed_inputs(
+                            req_ids, width, num_reqs, discard, dl, device
+                        )
+                        outs.append(
+                            proposers[flag]._prepare_draft_inputs(chunk, **kwargs)
+                        )
+                    for off, on in zip(*outs):
+                        assert torch.equal(torch.as_tensor(off), torch.as_tensor(on)), (
+                            width,
+                            num_reqs,
+                            discard,
+                            meta,
+                        )
+
+
+class _RecordOpsOutsideRegion(TorchDispatchMode):
+    """Records aten op names dispatched while active, except while `paused`."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+        self.paused = False
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if not self.paused:
+            self.ops.append(str(func.overloadpacket))
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("with_metadata", [True, False])
+def test_async_draft_seed_runs_as_one_region(with_metadata):
+    """The async path runs the whole seed chain and its scatter in ONE call
+    of the compiled region: outside it, no arithmetic, mask or gather op is
+    dispatched on the way from the sampler output to the draft inputs (only
+    host-input uploads and the gather-index pad remain), so torch-tpu's
+    deferred fusion cannot split the chain into per-op programs."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(16)]
+    proposer = _async_seed_proposer(req_ids, device)
+    rec = _RecordOpsOutsideRegion()
+    calls = []
+
+    def region(*args):
+        calls.append(1)
+        rec.paused = True
+        try:
+            return _async_draft_seed_body(*args)
+        finally:
+            rec.paused = False
+
+    proposer._async_draft_seed = region
+    width = 16
+    draft_lengths = (
+        torch.full((width,), 3, dtype=torch.int32) if with_metadata else None
+    )
+    chunk, kwargs = _async_seed_inputs(req_ids, width, 11, [10], draft_lengths, device)
+    with rec:
+        proposer._prepare_draft_inputs(chunk, **kwargs)
+    assert calls == [1]
+    chain_ops = {
+        "aten.where",
+        "aten.lt",
+        "aten.sub",
+        "aten.rsub",
+        "aten.minimum",
+        "aten.clamp",
+        "aten.gather",
+        "aten.ne",
+        "aten.sum",
+        "aten.index_select",
+        "aten.index_put",
+        "aten.cat",
+        "aten.zeros_like",
+        "aten.arange",
+    }
+    assert not chain_ops & set(rec.ops), rec.ops
+
+
+def test_async_draft_seed_signature_depends_only_on_the_bucket():
+    """Every request count in a width bucket, with or without spec metadata
+    and with or without a partial-prefill request, reaches the compiled
+    region with ONE input signature per (input length, width,
+    query_start_loc length): the same bucket keys as the seed scatter's own
+    signature before the fold, which the real-dispatch warmup compiles. So
+    the fold adds no post-warmup compile."""
+    device = torch.device("cpu")
+    req_ids = [f"r{i}" for i in range(24)]
+    proposer = _async_seed_proposer(req_ids, device)
+    seen = {}
+
+    def region(*args):
+        sig = tuple((tuple(t.shape), t.dtype) for t in args)
+        key = (sig[0][0], sig[1][0][0], sig[3][0])  # input length, width, qsl length
+        seen.setdefault(key, set()).add(sig)
+        return _async_draft_seed_body(*args)
+
+    proposer._async_draft_seed = region
+    for width, counts in ((8, range(1, 9)), (16, range(9, 17)), (24, range(17, 25))):
+        for num_reqs in counts:
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+                    chunk, kwargs = _async_seed_inputs(
+                        req_ids, width, num_reqs, discard, dl, device
+                    )
+                    proposer._prepare_draft_inputs(chunk, **kwargs)
+    assert {k[1] for k in seen} == {8, 16, 24}
+    assert all(len(sigs) == 1 for sigs in seen.values()), seen
+
+
+def _recording_backend(record):
+    """A dynamo backend that records each graph input: a tensor's shape tuple,
+    or the SymInt itself, then runs the graph eagerly."""
+
+    def backend(gm, example_inputs):
+        for node in gm.graph.nodes:
+            if node.op == "placeholder":
+                v = node.meta.get("example_value")
+                record.append(tuple(v.shape) if isinstance(v, torch.Tensor) else v)
+        return gm.forward
+
+    return backend
+
+
+def _has_symint(record):
+    return any(
+        isinstance(v, torch.SymInt)
+        or (isinstance(v, tuple) and any(isinstance(d, torch.SymInt) for d in v))
+        for v in record
+    )
+
+
+@pytest.mark.parametrize("width", [8, 16, 24])
+def test_async_draft_seed_region_compiles_fullgraph_static_with_dynamic_marked_inputs(
+    width,
+):
+    """With VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1, the region compiles fullgraph
+    with static shapes even when its inputs carry dynamic-dim marks.
+
+    As served, the region is `_static_shape_args(torch.compile(backend="tpu",
+    fullgraph=True, dynamic=False)(orig))`. This test compiles the same
+    original callable with the same fullgraph / dynamic options, behind the
+    same `_static_shape_args` wrapper, on a CPU backend that records every
+    graph input. It feeds the served bucket shapes with input_ids and
+    next_tokens marked dynamic on dim 0. vLLM's support_torch_compile stamps
+    the model's input_ids that way, and the stamp outlives the forward.
+
+    Checks:
+    - every graph traces fullgraph with only concrete int shapes (no SymInt
+      input), which is the precondition the TPU backend enforces
+      (_raise_on_symint);
+    - the outputs equal the eager body.
+
+    Negative control: the same compile without the wrapper either lifts a
+    SymInt or refuses the marked dim, so the check can fail.
+
+    Not covered here: the torch-tpu backend lowering (no TPU on CPU).
+    """
+    orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    gen = torch.Generator().manual_seed(width)
+    torch._dynamo.reset()
+    seen = []
+    served = _static_shape_args(
+        torch.compile(
+            orig, backend=_recording_backend(seen), fullgraph=True, dynamic=False
+        )
+    )
+    for num_reqs in sorted({1, width // 2, width}):
+        ids, nt, dl, qsl, ov = _async_seed_case(gen, width, num_reqs, 3, False, True)
+        torch._dynamo.mark_dynamic(ids, 0)
+        torch._dynamo.mark_dynamic(nt, 0)
+        n = torch.tensor([num_reqs])
+        out = served(None, ids, nt, dl, qsl, ov, n)
+        ref = _async_draft_seed_body(ids, nt, dl, qsl, ov, n)
+        for a, b in zip(out, ref):
+            assert a.dtype == b.dtype and torch.equal(a, b), (width, num_reqs)
+    assert seen and not _has_symint(seen), seen
+
+    torch._dynamo.reset()
+    leaked = []
+    bare = torch.compile(
+        orig, backend=_recording_backend(leaked), fullgraph=True, dynamic=False
+    )
+    ids, nt, dl, qsl, ov = _async_seed_case(gen, width, width, 3, False, False)
+    torch._dynamo.mark_dynamic(ids, 0)
+    try:
+        bare(None, ids, nt, dl, qsl, ov, torch.tensor([width]))
+    except torch._dynamo.exc.UserError:
+        leaked.append("refused the marked dim")
+    assert _has_symint(leaked) or "refused the marked dim" in leaked, leaked
+    torch._dynamo.reset()
+
+
+# Served token buckets (the "Using token paddings" startup log of a GLM-5.2
+# server at max-num-seqs 24) and the max-model-len kernel request cap there.
+_SERVED_TOKEN_PADDINGS = [4, 8, 16, 32, 48, 64, 80, 96, 128, 256, 512, 1024, 2048, 4096]
+_SERVED_KNR = 24
+
+
+def _served_seed_inputs(
+    req_ids, T, width, num_reqs, discard, draft_lengths, knr=_SERVED_KNR
+):
+    """A chunk in its served form: int32 input ids at token bucket T, and the
+    device query_start_loc uploaded at the kernel request cap + 1 (the rows
+    past num_reqs hold the last end).
+
+    The sampler tokens [width, K + 1] are built as the runner builds them:
+    - with spec metadata, the rejection sampler's int32 output;
+    - without (a chunk of a step that split), the sampled tokens padded with
+      INVALID_TOKEN_ID in the sampler's dtype. The sampler is an argmax, so
+      that is int64. Its requests have no scheduled draft tokens.
+    """
+    span = max(1, min(4, T // num_reqs))
+    qsl = np.arange(0, span * num_reqs + 1, span, dtype=np.int32)
+    chunk = _make_chunk(
+        input_ids=torch.arange(T, dtype=torch.int32),
+        position_ids=torch.arange(T, dtype=torch.int32),
+        query_start_loc_np=qsl,
+        start_index=0,
+        num_reqs=num_reqs,
+        device=torch.device("cpu"),
+        draft_lengths=draft_lengths,
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.from_numpy(
+                np.pad(qsl, (0, knr + 1 - qsl.shape[0]), "edge")
+            )
+        ),
+    )
+    if draft_lengths is not None:
+        next_tokens = torch.full((width, 4), 7, dtype=torch.int32)
+        spec_tokens = dict.fromkeys(req_ids, [1, 2, 3])
+    else:
+        logits = torch.zeros(width, 16)
+        logits[:, 7] = 1.0
+        selected = torch.argmax(logits, dim=-1, keepdim=True)
+        next_tokens = torch.full(
+            (width, 4), INVALID_TOKEN_ID, dtype=selected.dtype, device=selected.device
+        )
+        next_tokens[:, 0] = selected.view(-1)
+        spec_tokens = {}
+    kwargs = dict(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens=dict.fromkeys(req_ids, span),
+            scheduled_spec_decode_tokens=spec_tokens,
+        ),
+        next_tokens_device=next_tokens,
+    )
+    return chunk, kwargs
+
+
+def _served_seed_proposer(max_num_seqs, knr):
+    """A region-on proposer with the served token buckets, the request buckets
+    of `max_num_seqs` and one kernel request cap `knr`."""
+    from vllm_torchtpu.runner.tpu_runner import MIN_NUM_SEQS, _get_req_paddings
+
+    req_ids = [f"r{i}" for i in range(max_num_seqs)]
+    proposer = _async_seed_proposer(req_ids, torch.device("cpu"))
+    runner = proposer.runner
+    runner.num_tokens_paddings = _SERVED_TOKEN_PADDINGS
+    runner.num_reqs_paddings = _get_req_paddings(MIN_NUM_SEQS, max_num_seqs)
+    runner.num_reqs_max_model_len = knr
+    runner.num_reqs_most_model_len = None
+    runner.max_num_reqs = max_num_seqs
+    runner._precompile_timed = lambda name: contextlib.nullcontext()
+    proposer.speculative_config.num_speculative_tokens = 3
+    return proposer, req_ids
+
+
+def _served_seed_ladder(req_pads, knr, chunked):
+    """(T, width, num_reqs, discard, meta) over the served ladder: every token
+    bucket, every request bucket's smallest and largest count up to the kernel
+    request cap, with and without a partial-prefill request. A chunk without
+    spec metadata reaches the async path only in a step that split, so `meta`
+    is False only when `chunked`."""
+    prev = 0
+    for width in req_pads:
+        for num_reqs in sorted({prev + 1, width}):
+            if num_reqs > knr:
+                continue
+            for T in _SERVED_TOKEN_PADDINGS:
+                if num_reqs > T:
+                    continue
+                for discard in ([], [num_reqs - 1]):
+                    for meta in (True, False) if chunked else (True,):
+                        yield T, width, num_reqs, discard, meta
+        prev = width
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs, knr, skip",
+    [
+        # Served: max-num-seqs 24 at kernel cap 24, so a step never splits.
+        (24, 24, None),
+        (24, 24, "T4096"),
+        # max-num-seqs 32 at kernel cap 24: a step can split into chunks.
+        (32, 24, None),
+        (32, 24, "T4096"),
+        (32, 24, "int64"),
+    ],
+)
+def test_async_draft_seed_precompile_covers_every_served_key(max_num_seqs, knr, skip):
+    """VLLM_TPU_ASYNC_DRAFT_SEED_REGION's startup precompile covers every input
+    signature the served call site can produce, so the region compiles nothing
+    after warm-up.
+
+    Background: before the region had a precompile of its own, a GLM-5.2
+    serving run compiled it 8 times after warm-up. Only the keys the warm-up
+    batches happened to form were compiled at startup.
+
+    This test runs `_precompile_async_draft_seed` on a proposer with the served
+    token buckets, the request buckets of `max_num_seqs` (`_get_req_paddings`)
+    and kernel request cap `knr`, recording each region call's (shape, dtype)
+    signature. It then drives `_prepare_draft_inputs`' async path over the
+    served ladder (`_served_seed_ladder`), with the inputs built as the runner
+    builds them (`_served_seed_inputs`). When a step can split, that includes
+    a chunk with no spec metadata, whose sampler tokens are int64.
+
+    Every served signature must be in the precompiled set. Negative controls:
+    a precompile that skips the largest token bucket, or the int64 keys, leaves
+    exactly those signatures missing.
+    """
+    proposer, req_ids = _served_seed_proposer(max_num_seqs, knr)
+    req_pads = proposer.runner.num_reqs_paddings
+    chunked = max_num_seqs > knr
+    assert req_pads == ([8, 16, 32] if chunked else [8, 16, 24])
+    sigs = {"pre": set(), "served": set()}
+    phase = ["pre"]
+
+    def region(*args):
+        sigs[phase[0]].add(tuple((tuple(t.shape), t.dtype) for t in args))
+        return _async_draft_seed_body(*args)
+
+    proposer._async_draft_seed = region
+    keys = proposer._async_draft_seed_keys()
+    if skip == "T4096":
+        proposer._async_draft_seed_keys = lambda: [k for k in keys if k[0] != 4096]
+    elif skip == "int64":
+        proposer._async_draft_seed_keys = lambda: [
+            k for k in keys if k[3] != torch.int64
+        ]
+    proposer._precompile_async_draft_seed()
+    n_t = len(_SERVED_TOKEN_PADDINGS) - (skip == "T4096")
+    n_dtypes = 2 if chunked and skip != "int64" else 1
+    assert len(sigs["pre"]) == n_t * len(req_pads) * n_dtypes
+    phase[0] = "served"
+    for T, width, num_reqs, discard, meta in _served_seed_ladder(
+        req_pads, knr, chunked
+    ):
+        dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+        chunk, kwargs = _served_seed_inputs(
+            req_ids, T, width, num_reqs, discard, dl, knr
+        )
+        proposer._prepare_draft_inputs(chunk, **kwargs)
+    assert sigs["served"], "the served ladder never reached the region"
+    served_dtypes = {sig[1][1] for sig in sigs["served"]}
+    assert served_dtypes == ({torch.int32, torch.int64} if chunked else {torch.int32})
+    missing = sigs["served"] - sigs["pre"]
+    if skip is None:
+        assert not missing, sorted(missing, key=str)
+    elif skip == "T4096":
+        assert missing and {sig[0][0][0] for sig in missing} == {4096}, missing
+    else:
+        assert missing and {sig[1][1] for sig in missing} == {torch.int64}, missing
+
+
+@pytest.mark.parametrize("max_num_seqs, knr", [(24, 24), (32, 24)])
+def test_async_draft_seed_precompile_compiles_fullgraph_static_and_serving_reuses_it(
+    max_num_seqs, knr
+):
+    """With VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1, the precompile compiles each
+    served key as one static fullgraph, and serving reuses those graphs.
+
+    Setup:
+    - `_precompile_async_draft_seed` runs with the region compiled as served:
+      torch.compile(fullgraph=True, dynamic=False) behind _static_shape_args.
+    - The backend is a CPU recording backend.
+    - The runner's dynamo limits apply (cache_size_limit /
+      accumulated_recompile_limit 1024).
+    - Two configs: the served one, where a step never splits (max-num-seqs 24
+      at kernel cap 24), and one where it can (32 at 24), which adds the
+      no-metadata chunk's int64 sampler tokens.
+
+    Checks:
+    - every precompiled key compiles one fullgraph with concrete int input
+      shapes;
+    - the served ladder, with input_ids and next_tokens marked dynamic on dim 0,
+      compiles NO further graph: every served call reuses a precompiled one;
+    - its outputs equal the eager body.
+
+    Not covered on CPU: the torch-tpu lowering. On TPU, the XLA graph count
+    after warm-up checks that.
+    """
+    orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    chunked = max_num_seqs > knr
+    graphs = []
+
+    def backend(gm, example_inputs):
+        shapes = []
+        for node in gm.graph.nodes:
+            if node.op == "placeholder":
+                v = node.meta.get("example_value")
+                shapes.append(tuple(v.shape) if isinstance(v, torch.Tensor) else v)
+        graphs.append(shapes)
+        return gm.forward
+
+    with torch._dynamo.config.patch(
+        cache_size_limit=1024, accumulated_recompile_limit=1024
+    ):
+        torch._dynamo.reset()
+        compiled = _static_shape_args(
+            torch.compile(orig, backend=backend, fullgraph=True, dynamic=False)
+        )
+        proposer, req_ids = _served_seed_proposer(max_num_seqs, knr)
+        req_pads = proposer.runner.num_reqs_paddings
+        proposer._async_draft_seed = functools.partial(compiled, proposer)
+        proposer._precompile_async_draft_seed()
+        n_keys = len(_SERVED_TOKEN_PADDINGS) * len(req_pads) * (2 if chunked else 1)
+        assert len(graphs) == n_keys, len(graphs)
+        assert not _has_symint([s for g in graphs for s in g])
+        for T, width, num_reqs, discard, meta in _served_seed_ladder(
+            req_pads, knr, chunked
+        ):
+            dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+            chunk, kwargs = _served_seed_inputs(
+                req_ids, T, width, num_reqs, discard, dl, knr
+            )
+            torch._dynamo.mark_dynamic(chunk.input_ids, 0)
+            torch._dynamo.mark_dynamic(kwargs["next_tokens_device"], 0)
+            ids, *_ = proposer._prepare_draft_inputs(chunk, **kwargs)
+            want = _async_draft_seed_body(
+                chunk.input_ids[:],
+                kwargs["next_tokens_device"][:],
+                dl if meta else torch.zeros(width, dtype=torch.int32),
+                chunk.attn_ctx.query_start_loc,
+                torch.full((width,), INVALID_TOKEN_ID, dtype=torch.int32),
+                torch.tensor([num_reqs]),
+            )[0]
+            if not discard:
+                assert torch.equal(ids, want), (T, width, num_reqs, meta)
+        assert len(graphs) == n_keys, (
+            f"{len(graphs) - n_keys} graph(s) compiled after the precompile"
+        )
+        torch._dynamo.reset()
+
+
+def test_async_draft_seed_precompile_is_off_without_the_region():
+    """With the region off, the precompile adds nothing."""
+    proposer = _async_seed_proposer(
+        [f"r{i}" for i in range(24)], torch.device("cpu"), seed_region=False
+    )
+    proposer._async_draft_seed = mock.Mock(side_effect=AssertionError("called"))
+    proposer._precompile_async_draft_seed()
+
+
+def _shadow_proposer(monkeypatch, every):
+    """A region-on proposer whose shadow interval comes from the env var, read
+    in __init__ as in serving."""
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", "1")
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY", str(every))
+    proposer = _async_seed_proposer([f"r{i}" for i in range(24)], torch.device("cpu"))
+    assert proposer._async_seed_shadow_every == every
+    return proposer
+
+
+def _run_seed_cases(proposer, widths=(8, 16, 24)):
+    """_prepare_draft_inputs' async path at every request count of each width,
+    with and without spec metadata and a partial-prefill request; returns the
+    number of region calls."""
+    req_ids = [f"r{i}" for i in range(24)]
+    calls = 0
+    for width in widths:
+        for num_reqs in range(max(1, width - 7), width + 1):
+            for discard in ([], [num_reqs - 1]):
+                for meta in (True, False):
+                    dl = torch.full((width,), 3, dtype=torch.int32) if meta else None
+                    chunk, kwargs = _async_seed_inputs(
+                        req_ids, width, num_reqs, discard, dl, torch.device("cpu")
+                    )
+                    proposer._prepare_draft_inputs(chunk, **kwargs)
+                    calls += 1
+    return calls
+
+
+def test_async_seed_shadow_is_off_by_default():
+    """VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY defaults to 0: no shadow check,
+    no extra eager run of the body."""
+    proposer = _async_seed_proposer([f"r{i}" for i in range(24)], torch.device("cpu"))
+    assert proposer._async_seed_shadow_every == 0
+    body_calls = []
+
+    def region(*args):
+        body_calls.append(1)
+        return _async_draft_seed_body(*args)
+
+    proposer._async_draft_seed = region
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3._async_draft_seed_body",
+        side_effect=AssertionError("the shadow must not run when off"),
+    ):
+        calls = _run_seed_cases(proposer, widths=(8,))
+    assert len(body_calls) == calls
+    assert proposer._async_seed_shadow_checks == 0
+
+
+def _logged(mock_method):
+    return [c.args[0] % c.args[1:] for c in mock_method.call_args_list]
+
+
+@pytest.mark.parametrize("every, widths", [(1, (8, 16, 24)), (3, (8,))])
+def test_async_seed_shadow_checks_every_n_with_zero_mismatches(
+    monkeypatch, every, widths
+):
+    """With the shadow on, every N-th region call is checked against the eager
+    body (calls N, 2N, ...), and a correct region reports zero mismatches. At
+    N = 3 the 32 calls of width 8 are not a multiple of 3, so a check on calls
+    1, 4, 7, ... (11 checks) would not pass for calls 3, 6, ... (10)."""
+    proposer = _shadow_proposer(monkeypatch, every)
+    proposer._async_draft_seed = lambda *args: _async_draft_seed_body(*args)
+    with (
+        mock.patch.object(eagle3_mod.logger, "info") as info,
+        mock.patch.object(eagle3_mod.logger, "warning") as warning,
+    ):
+        calls = _run_seed_cases(proposer, widths=widths)
+    assert calls % every == (0 if every == 1 else 2)
+    assert proposer._async_seed_shadow_calls == calls
+    assert proposer._async_seed_shadow_checks == calls // every
+    assert proposer._async_seed_shadow_mismatches == 0
+    assert set(proposer._async_seed_shadow_by_width) == set(widths)
+    assert sum(proposer._async_seed_shadow_by_width.values()) == calls // every
+    assert any(
+        m.startswith("async draft seed shadow: checks 1, mismatches 0")
+        for m in _logged(info)
+    ), _logged(info)
+    assert not [m for m in _logged(warning) if "MISMATCH" in m]
+
+
+@pytest.mark.parametrize(
+    "output", ["draft_input_ids", "last_token_indices", "num_rejected"]
+)
+def test_async_seed_shadow_detects_a_perturbed_region(monkeypatch, output):
+    """Positive control: a region whose output differs in one row (each of the
+    three outputs in turn) is reported as a mismatch on every check, with the
+    differing row."""
+    proposer = _shadow_proposer(monkeypatch, 1)
+    index = ("draft_input_ids", "last_token_indices", "num_rejected").index(output)
+
+    def bad_region(*args):
+        outs = [t.clone() for t in _async_draft_seed_body(*args)]
+        outs[index][5] += 1
+        return tuple(outs)
+
+    proposer._async_draft_seed = bad_region
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        calls = _run_seed_cases(proposer, widths=(16,))
+    assert proposer._async_seed_shadow_checks == calls
+    assert proposer._async_seed_shadow_mismatches == calls
+    msgs = [m for m in _logged(warning) if "async draft seed shadow MISMATCH" in m]
+    assert len(msgs) == calls
+    assert f"first differing rows of {output}: [5]" in msgs[0], msgs[0]
+
+
+def test_async_seed_shadow_warns_without_the_region(monkeypatch):
+    """Setting the shadow interval without the region flag checks nothing, so
+    the proposer says so at startup instead of letting the run look clean."""
+    monkeypatch.delenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", raising=False)
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY", "10")
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        _make_proposer(draft_tp=1, method="mtp")
+    msgs = _logged(warning)
+    assert any(
+        "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY=10 has no effect" in m
+        and "VLLM_TPU_ASYNC_DRAFT_SEED_REGION=1" in m
+        for m in msgs
+    ), msgs
+    monkeypatch.setenv("VLLM_TPU_ASYNC_DRAFT_SEED_REGION", "1")
+    with mock.patch.object(eagle3_mod.logger, "warning") as warning:
+        _make_proposer(draft_tp=1, method="mtp")
+    assert not [m for m in _logged(warning) if "has no effect" in m]
+
+
+def test_async_seed_call_site_compiles_fullgraph_static_with_shadow(monkeypatch):
+    """With the shadow on, the call site still compiles fullgraph with static
+    shapes, and the shadow adds no compiled graph.
+
+    It runs `_prepare_draft_inputs`' async path with the region compiled as
+    served: torch.compile(fullgraph=True, dynamic=False) behind
+    _static_shape_args, on a CPU recording backend. chunk.input_ids and
+    next_tokens are marked dynamic on dim 0. It runs once with the shadow off
+    and once on, checking every call.
+
+    Checks:
+    - every compiled graph has only concrete int input shapes;
+    - the shadow adds no compiled graph: it runs on the host, after the region
+      returns, and the graph count matches the off run;
+    - with the shadow on, every call is checked with zero mismatches.
+    """
+    orig = Eagle3Proposer._async_draft_seed.__wrapped__._torchdynamo_orig_callable
+    graphs = {}
+    for mode in (0, 1):
+        torch._dynamo.reset()
+        seen = []
+        compiled = _static_shape_args(
+            torch.compile(
+                orig, backend=_recording_backend(seen), fullgraph=True, dynamic=False
+            )
+        )
+        proposer = _shadow_proposer(monkeypatch, mode)
+        proposer._async_draft_seed = functools.partial(compiled, proposer)
+        req_ids = [f"r{i}" for i in range(24)]
+        n = 0
+        for width in (8, 16, 24):
+            for num_reqs in (1, width):
+                chunk, kwargs = _async_seed_inputs(
+                    req_ids, width, num_reqs, [num_reqs - 1], None, torch.device("cpu")
+                )
+                torch._dynamo.mark_dynamic(chunk.input_ids, 0)
+                torch._dynamo.mark_dynamic(kwargs["next_tokens_device"], 0)
+                proposer._prepare_draft_inputs(chunk, **kwargs)
+                n += 1
+        assert seen and not _has_symint(seen), seen
+        graphs[mode] = len(seen)
+        if mode:
+            assert proposer._async_seed_shadow_checks == n
+            assert proposer._async_seed_shadow_mismatches == 0
+    assert graphs[1] == graphs[0], graphs
+    torch._dynamo.reset()
+
+
+def test_async_seed_shadow_stays_out_of_the_compile_key():
+    """The shadow check changes no compiled program (the call-site compile test
+    shows it adds no graph), so turning it on must reuse the compile cache: its
+    env var is ignored by the compile key. The region flag does change the
+    compiled programs and stays in the key."""
+    from vllm_torchtpu.compilation.tpu_compiler import (
+        _TPU_COMPILE_ENV_IGNORED,
+        _tpu_compile_env_factors,
+    )
+
+    factors = _tpu_compile_env_factors()
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY" in _TPU_COMPILE_ENV_IGNORED
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_SHADOW_EVERY" not in factors
+    assert "VLLM_TPU_ASYNC_DRAFT_SEED_REGION" in factors
+
+
+def test_chunk_loop_inputs_slices_async_rejected_to_kernel_width():
+    """The async rejected count arrives at the sampler's request-padding
+    width, which can exceed the chunk's kernel width; the loop inputs cut it
+    to the kernel width so it matches the loop's seq_lens."""
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=4,
+    )
+    chunk = SimpleNamespace(
+        attn_ctx=SimpleNamespace(use_max_model_len=False), num_reqs=2
+    )
+    rejected = torch.tensor([1, 3, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    rejected_dev, query_start_loc, _ = proposer._chunk_loop_inputs(chunk, rejected)
+    assert rejected_dev is not None
+    assert rejected_dev.tolist() == [1, 3, 0, 0]
+    assert query_start_loc.tolist() == [0, 1, 2, 2, 2]
+
+
+@pytest.mark.parametrize("method", ["mtp", "eagle3"])
+def test_precompile_draft_gather_carries_covers_every_token_and_loop_bucket(
+    monkeypatch, method
+):
+    """Step 0's carry gather is warmed at every (token bucket, loop bucket)
+    pair with p <= T, since the real spec warmup batches only the
+    request-padding buckets. Both input forms are warmed for every draft: two
+    distinct tensors (a draft returning a 2-tuple, as vLLM's DeepSeekMTP does
+    for GLM-5.2) and one tensor passed twice (a draft returning a bare
+    tensor)."""
+    proposer = _make_proposer(draft_tp=1, method=method)
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[4, 8, 16, 32, 64],
+        max_num_reqs=24,
+        uses_mrope=False,
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.bfloat16,
+        _precompile_timed=mock.MagicMock(
+            return_value=mock.MagicMock(
+                __enter__=mock.MagicMock(return_value=None),
+                __exit__=mock.MagicMock(return_value=False),
+            )
+        ),
+    )
+    proposer._draft_hidden_size = lambda: 16
+    calls = []
+
+    def record(hidden, positions, last_hidden, indices):
+        calls.append(
+            (
+                hidden.shape[0],
+                indices.shape[0],
+                last_hidden is hidden,
+                positions.dtype,
+                indices.dtype,
+                hidden.dtype,
+            )
+        )
+        return hidden[indices], positions[indices], last_hidden[indices]
+
+    proposer._draft_gather_carries = record
+    # Only the shapes are under test; the device sync is TPU-only.
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_, **__: None
+    )
+    proposer._precompile_draft_gather_carries()
+
+    # The largest loop bucket for 24 requests is 32.
+    expected = [
+        (t, p, aliased)
+        for t in (4, 8, 16, 32, 64)
+        for p in (4, 8, 16, 32)
+        if p <= t
+        for aliased in (False, True)
+    ]
+    assert [c[:3] for c in calls] == expected
+    assert {c[3:] for c in calls} == {(torch.int32, torch.int64, torch.bfloat16)}
+
+
+@pytest.mark.parametrize(
+    "out, aliased",
+    [((torch.ones(2, 3), torch.zeros(2, 3)), False), (torch.ones(2, 3), True)],
+)
+def test_unwrap_model_out_gives_both_carry_gather_forms(out, aliased):
+    """The two input forms the carry-gather precompile warms are the two forms
+    `_unwrap_model_out` produces: a 2-tuple draft output (vLLM's DeepSeekMTP
+    returns `(hidden_states, shared_head(hidden_states))`) gives two distinct
+    tensors; a bare tensor is passed as both."""
+    last_hidden, hidden = Eagle3Proposer._unwrap_model_out(out)
+    assert (last_hidden is hidden) is aliased
+
+
+def test_prepare_draft_inputs_device_seed_padded_matches_exact():
+    """The runner may hand the drafter the sampler's padded output whole as
+    the bootstrap device seed (one chunk). The drafter reads only its
+    requests' rows, so the seeds equal those from an exact-length seed,
+    including a request in partial prefill in the middle of the chunk."""
+    device = torch.device("cpu")
+    req_ids = ["r0", "r1", "r2"]
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        device=device,
+        requests={
+            rid: SimpleNamespace(num_computed_tokens=0, get_token_id=lambda i: 300 + i)
+            for rid in req_ids
+        },
+        num_tokens_paddings=[16, 32],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    seeds = []
+
+    def record(input_ids, last_token_indices, next_token_ids):
+        seeds.append(next_token_ids.tolist())
+        return input_ids
+
+    proposer._draft_seed_input_ids = record
+
+    def run(device_seed):
+        chunk = _make_chunk(
+            input_ids=torch.arange(16, dtype=torch.int32),
+            position_ids=torch.arange(16, dtype=torch.int32),
+            query_start_loc_np=np.array([0, 2, 5, 7], dtype=np.int32),
+            start_index=0,
+            num_reqs=3,
+            device=device,
+        )
+        proposer._prepare_draft_inputs(
+            chunk,
+            sampled_token_ids=None,
+            discard_sampled_tokens_req_indices=[1],
+            num_rejected_tokens_np=None,
+            # r1's next prompt token is the one at 0 computed + 3 scheduled.
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={"r1": 3}),
+            device_seed=device_seed,
+        )
+        return seeds.pop()
+
+    exact = run(torch.tensor([101, 999, 103], dtype=torch.int32))
+    padded = run(torch.tensor([101, 999, 103, -7, -7, -7, -7, -7], dtype=torch.int32))
+    assert exact == padded
+    assert exact[:3] == [101, 303, 103]
+    assert set(exact[3:]) == {103}
 
 
 def test_propose_delegates_carry_aggregation_after_gather():
@@ -657,6 +1779,75 @@ def test_prepare_draft_inputs_async_device(device):
     # and is sliced off by propose(), so compare only [:num_reqs].
     assert torch.equal(dev_last.cpu()[:2], host_last.cpu()[:2])
     assert dev_rej.cpu().tolist() == host_rej.tolist() == [1, 3]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("discard", [[], [1]])
+def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
+    """The async path works at the sampler's padded request width: rows past
+    num_reqs repeat the last real request's seed position and token, so the
+    scatter result equals the host path's, and they report no rejections.
+    A last request still in partial prefill seeds from its known next prompt
+    token, and the padding rows repeat that token, not its sampled one."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={
+            "r1": SimpleNamespace(num_computed_tokens=0, get_token_id=lambda _i: 777)
+        },
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
+    )
+    scheduler_output = SimpleNamespace(num_scheduled_tokens={"r1": 4})
+
+    def make_chunk():
+        # Two real requests (qsl [0, 4, 8]) inside a request padding of 4:
+        # the padded qsl and draft_lengths rows repeat the last real value.
+        return _make_chunk(
+            input_ids=torch.arange(8, dtype=torch.int32, device=device),
+            position_ids=torch.arange(8, dtype=torch.int32, device=device),
+            query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+            start_index=0,
+            num_reqs=2,
+            device=device,
+            draft_lengths=torch.tensor([3, 3, 3, 3], dtype=torch.int32, device=device),
+            attn_ctx=SimpleNamespace(
+                query_start_loc=torch.tensor(
+                    [0, 4, 8, 8, 8], dtype=torch.int32, device=device
+                )
+            ),
+        )
+
+    # Padding rows carry no valid token at all; without the mask their
+    # clamp(min=1) seed would land on a real request's slot.
+    next_tokens = torch.tensor(
+        [[91, 92, 201, -1], [202, -1, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+        dtype=torch.int32,
+        device=device,
+    )
+    dev_ids, _, dev_last, dev_rej = proposer._prepare_draft_inputs(
+        make_chunk(),
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        scheduler_output=scheduler_output,
+        next_tokens_device=next_tokens,
+    )
+    host_ids, _, host_last, host_rej = proposer._prepare_draft_inputs(
+        make_chunk(),
+        sampled_token_ids=[[201], [202]],
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=np.array([1, 3], dtype=np.int32),
+        scheduler_output=scheduler_output,
+    )
+
+    assert torch.equal(dev_ids, host_ids)
+    assert torch.equal(dev_last.cpu()[:2], host_last.cpu()[:2])
+    assert dev_last.shape[0] == 16
+    assert dev_rej.shape[0] == 4
+    assert dev_rej.cpu().tolist() == [1, 3, 0, 0]
+    assert host_rej.tolist() == [1, 3]
 
 
 @pytest.mark.tpu_test
