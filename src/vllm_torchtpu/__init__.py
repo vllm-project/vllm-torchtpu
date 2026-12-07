@@ -679,10 +679,14 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
     from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+    from vllm_torchtpu.platforms.pp_validation import (
+        patch_engine_core_for_pp_mtp_prefill_kv,
+    )
 
     patch_executor_for_pp_wave(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
+    patch_engine_core_for_pp_mtp_prefill_kv(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -851,6 +855,47 @@ def _patch_vllm_offloading_config_build() -> None:
         connector_module.build_offloading_config = build_offloading_config_tpu
 
     logger.info("Applied TPU patch: CP-aware OffloadingConfig build.")
+
+
+def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
+    """Record every worker's KV bytes per block where the per-worker configs
+    pass by.
+
+    The engine core turns the per-worker KV cache configs into the scheduler's
+    config and keeps only that one; each worker is handed the whole list and
+    keeps its own entry. The Raiden offloading spec sizes the host capacity
+    from the bytes behind one block on all ranks, which under pipeline
+    parallelism differ between stages, so both places record the sum first.
+    """
+    from vllm.v1.engine import core as engine_core_module
+    from vllm.v1.worker.worker_base import WorkerWrapperBase
+
+    from vllm_torchtpu.offload.raiden_store import record_all_ranks_kv_bytes_per_block
+
+    marker = "_tpu_all_ranks_kv_bytes_patch"
+    original_generate = engine_core_module.generate_scheduler_kv_cache_config
+    if not original_generate.__dict__.get(marker, False):
+
+        def generate_scheduler_kv_cache_config_tpu(kv_cache_configs):
+            record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            return original_generate(kv_cache_configs)
+
+        generate_scheduler_kv_cache_config_tpu.__dict__[marker] = True
+        engine_core_module.generate_scheduler_kv_cache_config = (
+            generate_scheduler_kv_cache_config_tpu
+        )
+
+    original_initialize = WorkerWrapperBase.initialize_from_config
+    if not original_initialize.__dict__.get(marker, False):
+
+        def initialize_from_config_tpu(self, kv_cache_configs):
+            record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            return original_initialize(self, kv_cache_configs)
+
+        initialize_from_config_tpu.__dict__[marker] = True
+        WorkerWrapperBase.initialize_from_config = initialize_from_config_tpu
+
+    logger.info("Applied TPU patch: all-ranks KV bytes per block for offloading.")
 
 
 def _patch_vllm_kimi_kda_layer_counts() -> None:
@@ -1272,10 +1317,23 @@ def _raiden_children(kv_transfer_config) -> list[dict] | None:
     return list(children)
 
 
+def _raiden_glm_dcp_interleave_enabled() -> bool:
+    """Whether Stage-3 Raiden GLM DCP admission (identity or resharding)
+    requires keeping the user-configured ``cp_kv_cache_interleave_size``."""
+    return bool(
+        envs.use_raiden_glm_admission()
+        and (
+            envs.TPU_RAIDEN_GLM_DCP_IDENTITY
+            or int(envs.TPU_RAIDEN_DST_SHARDS or 1) > 1
+        )
+    )
+
+
 def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
-    """A TPURaidenConnector producer under TPU_RAIDEN_GLM_DCP_IDENTITY, alone or
-    as the single P/D child of a TPUMultiConnector next to Raiden offload tiers."""
-    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+    """A TPURaidenConnector producer under Stage-3 Raiden GLM DCP admission,
+    alone or as the single P/D child of a TPUMultiConnector next to Raiden
+    offload tiers."""
+    if not _raiden_glm_dcp_interleave_enabled():
         return False
     children = _raiden_children(kv_transfer_config)
     if children is None:
@@ -1306,15 +1364,15 @@ def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
 
 
 def _patch_raiden_identity_keeps_cp_interleave() -> None:
-    """Keep the configured DCP interleave under the GLM DCP identity transfer.
+    """Keep the configured DCP interleave under Stage-3 Raiden GLM DCP transfer.
 
     The pinned vLLM sets cp_kv_cache_interleave_size to the block size for any
     KV connector (#50611, for NIXL's block-level transfers); upstream later
-    scoped that to NixlConnector and an unset interleave (#54803, #55531). The
-    identity transfer ships whole pages from producer rank k to consumer rank
-    k, so it works at any interleave both legs share, which every load checks.
+    scoped that to NixlConnector and an unset interleave (#54803, #55531). Both
+    identity transfers and Stage-3 DCP resharding need the configured
+    interleave preserved across producer and consumer.
     """
-    if not (envs.use_raiden_glm_admission() and envs.TPU_RAIDEN_GLM_DCP_IDENTITY):
+    if not _raiden_glm_dcp_interleave_enabled():
         return
     from functools import wraps
 
@@ -1330,7 +1388,10 @@ def _patch_raiden_identity_keeps_cp_interleave() -> None:
         # Standalone TPURaidenOffloadingConnector stores rank-local pages under
         # GLM DCP identity, matching TPUMultiConnector on disaggregated legs.
         keep_interleave = transfer is not None and (
-            _raiden_children(transfer) is not None
+            (
+                _raiden_children(transfer) is not None
+                and _raiden_glm_dcp_interleave_enabled()
+            )
             or (
                 envs.use_raiden_glm_admission()
                 and envs.TPU_RAIDEN_GLM_DCP_IDENTITY

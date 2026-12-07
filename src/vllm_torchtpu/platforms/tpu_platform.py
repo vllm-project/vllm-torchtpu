@@ -670,6 +670,18 @@ class TpuPlatform(Platform):
         return {}
 
     @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        """Called by create_engine_config before it builds any config."""
+        super().pre_register_and_update(parser)
+        from vllm_torchtpu.platforms.pp_validation import (
+            patch_mtp_draft_verify_as_one_stage,
+        )
+
+        # The draft's SpeculativeConfig is verified before platform activation.
+        if patch_mtp_draft_verify_as_one_stage() is False:
+            raise RuntimeError("could not patch ModelConfig for MTP under PP")
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         assert "sharding" not in cast(dict, vllm_config.additional_config), (
             "Legacy additional_config['sharding'] is no longer supported. "
@@ -770,6 +782,11 @@ class TpuPlatform(Platform):
             from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
 
             patch_engine_core_for_lazy_push(vllm_config)
+            from vllm_torchtpu.platforms.pp_validation import (
+                patch_engine_core_for_pp_mtp_prefill_kv,
+            )
+
+            patch_engine_core_for_pp_mtp_prefill_kv(vllm_config)
 
         from vllm.config import CompilationMode
 
