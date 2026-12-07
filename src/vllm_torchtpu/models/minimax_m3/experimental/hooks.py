@@ -194,11 +194,18 @@ def _raiden_extra_config(vllm_config: "VllmConfig") -> dict | None:
 def _raiden_host_store_defaults(vllm_config: "VllmConfig") -> None:
     """With the Raiden KV offload connector, run its host-store tuning as the
     served reference did (`raiden_host_store_values`); keys the user set in
-    kv_connector_extra_config win."""
+    kv_connector_extra_config win. The staged-rescue keys act on staging rows
+    only and the connector rejects them without, so without staging_blocks
+    they are left out (the served r5 line runs with no staging rows and the
+    reference's staged-rescue flags on)."""
     extra = _raiden_extra_config(vllm_config)
     if extra is None:
         return
-    for key, value in raiden_host_store_values().items():
+    values = raiden_host_store_values()
+    if not int(extra.get("staging_blocks") or 0):
+        values.pop("staged_rescue")
+        values.pop("staged_rescue_split")
+    for key, value in values.items():
         extra.setdefault(key, value)
 
 
