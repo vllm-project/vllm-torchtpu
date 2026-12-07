@@ -127,6 +127,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
     _random_rejection_sample_impl,
     assemble_rejection_output,
+    assemble_rejection_output_dense,
     candidate_rejection_output,
     candidate_target_dist_pre,
 )
@@ -947,6 +948,21 @@ def _split_candidate_uniforms(
     return bonus_u, accept_u, recover_u, key
 
 
+def _rows_at(values: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """`values[index]` for a short [n, 1] table, index clamped into [0, n) as
+    the TPU gather clamps it, as a compare-and-max instead of a gather (on the
+    TPU each gather of a few values is its own HBM round trip)."""
+    n = values.shape[0]
+    rows = torch.arange(n, dtype=torch.int32, device=values.device)
+    hit = index.to(torch.int32).clamp(min=0, max=n - 1)[:, None] == rows[None, :]
+    floor = (
+        torch.finfo(values.dtype).min
+        if values.dtype.is_floating_point
+        else torch.iinfo(values.dtype).min
+    )
+    return torch.where(hit, values[:, 0][None, :], floor).amax(dim=1, keepdim=True)
+
+
 def _candidate_op_operands(
     local_logits: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -962,6 +978,7 @@ def _candidate_op_operands(
     u: torch.Tensor,
     width: int,
     select_once: bool = False,
+    dense: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """The candidate op's operands in `candidate_verify_decisions` order,
     each as this rank's [1, ...] block, built from the logits shard, the
@@ -970,7 +987,9 @@ def _candidate_op_operands(
     reproduces `sample_from_logits` in. Without a synthetic rate table the
     accept draws fill the (unread) rates slot. `select_once`
     (VLLM_TPU_CANDIDATE_SELECT_ONCE): the logits shard and the int32 bonus /
-    verified row indices replace the two index-selected row blocks."""
+    verified row indices replace the two index-selected row blocks. `dense`
+    (VLLM_TPU_CANDIDATE_DENSE_OUTPUT): the per-slot params and rates by
+    `_rows_at` instead of gathers."""
     bonus_u, accept_u, recover_u, key = _split_candidate_uniforms(
         u,
         bonus_logits_indices.shape[0],
@@ -980,9 +999,17 @@ def _candidate_op_operands(
     )
     if synthetic_conditional_rates is None:
         rates = accept_u
+    elif dense:
+        rates = _rows_at(synthetic_conditional_rates[:, None], group_indices)[:, 0]
     else:
         rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
     per_slot = segment_ids.to(torch.int64)
+    if dense:
+        slot_params = tuple(
+            _rows_at(t, segment_ids) for t in (temperatures, top_k, top_p)
+        )
+    else:
+        slot_params = (temperatures[per_slot], top_k[per_slot], top_p[per_slot])
     if select_once:
         rows: tuple[torch.Tensor, ...] = (
             local_logits,
@@ -1001,9 +1028,7 @@ def _candidate_op_operands(
         temperatures,
         top_k,
         top_p,
-        temperatures[per_slot],
-        top_k[per_slot],
-        top_p[per_slot],
+        *slot_params,
         bonus_u.to(local_logits.dtype),
         accept_u,
         recover_u,
@@ -1020,13 +1045,16 @@ def _candidate_op_tokens(
     segment_ids: torch.Tensor,
     group_indices: torch.Tensor,
     max_draft_tokens: int,
+    dense: bool = False,
 ) -> torch.Tensor:
     """The rejection sampler's [num_reqs, 1 + K] output from the candidate
-    op's [1, ...] results (bonus ids, accepted, recovered ids, ...)."""
+    op's [1, ...] results (bonus ids, accepted, recovered ids, ...). `dense`:
+    by `assemble_rejection_output_dense`."""
     bonus_token_ids = decisions[0][0]
     accepted = decisions[1][0] != 0
     recovered_token_ids = decisions[2][0]
-    return assemble_rejection_output(
+    assemble = assemble_rejection_output_dense if dense else assemble_rejection_output
+    return assemble(
         accepted,
         recovered_token_ids,
         draft_token_ids,
@@ -1038,10 +1066,13 @@ def _candidate_op_tokens(
     )
 
 
-def _candidate_verify_body(op, *args, select_once: bool = False) -> torch.Tensor:
+def _candidate_verify_body(
+    op, *args, select_once: bool = False, dense: bool = False
+) -> torch.Tensor:
     """One candidate verify chunk: `args` are the `_candidate_op_operands`
     inputs followed by draft_lengths and max_draft_tokens. `select_once`:
-    `op` is the select-once candidate op (`candidate_verify_op`)."""
+    `op` is the select-once candidate op (`candidate_verify_op`). `dense`:
+    per-slot params and the output without gathers or scatters."""
     (
         local_logits,
         bonus_logits_indices,
@@ -1075,6 +1106,7 @@ def _candidate_verify_body(op, *args, select_once: bool = False) -> torch.Tensor
             u,
             width,
             select_once,
+            dense,
         )
     )
     return _candidate_op_tokens(
@@ -1084,22 +1116,40 @@ def _candidate_verify_body(op, *args, select_once: bool = False) -> torch.Tensor
         segment_ids,
         group_indices,
         max_draft_tokens,
+        dense,
     )
 
 
 @functools.cache
 def _candidate_verify_program(
-    vocab_size: int, synthetic: bool, fold_ro: bool, select_once: bool = False
+    vocab_size: int,
+    synthetic: bool,
+    fold_ro: bool,
+    select_once: bool = False,
+    dense: bool = False,
 ):
     """The compiled candidate verify chunk for (vocab, synthetic). With
     `fold_ro` (VLLM_TPU_CANDIDATE_VERIFY_RO) it takes the read-offset
     buffer, slot groups and 0-d row count first and runs the post-verify
     `_update_read_offsets_impl` scatter in the same program. `select_once`
     (VLLM_TPU_CANDIDATE_SELECT_ONCE): the candidates are selected once per
-    logits row (`verify_local_select_once`)."""
+    logits row (`verify_local_select_once`). `dense`
+    (VLLM_TPU_CANDIDATE_DENSE_OUTPUT): the per-slot params and the output
+    without gathers or scatters."""
     op = candidate_verify_op(vocab_size, synthetic, select_once)
+    if select_once or dense:
+        # Built eagerly, once per program key, outside the traced body.
+        logger.info(
+            "Candidate verify program | select once=%s dense output=%s",
+            select_once,
+            dense,
+        )
     # Only the switches that are on: off, the body gets its original arguments.
-    flags = {"select_once": True} if select_once else {}
+    flags = {
+        name: True
+        for name, on in (("select_once", select_once), ("dense", dense))
+        if on
+    }
     if not fold_ro:
 
         def candidate_verify(*args):
@@ -1121,6 +1171,8 @@ def _candidate_flags() -> dict[str, bool]:
     flags = {}
     if envs.VLLM_TPU_CANDIDATE_SELECT_ONCE:
         flags["select_once"] = True
+    if envs.VLLM_TPU_CANDIDATE_DENSE_OUTPUT:
+        flags["dense"] = True
     return flags
 
 

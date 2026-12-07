@@ -913,6 +913,77 @@ def assemble_rejection_output(
     return selected_tokens[:batch_size]
 
 
+def assemble_rejection_output_dense(
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """``assemble_rejection_output`` as compare-and-reduce over [batch, slots]
+    and [batch, columns, slots] instead of index gathers and scatters, for
+    metadata where each (segment, group) of a declared slot is unique (the
+    spec-decode layout). On the TPU each gather or scatter of a few int32 is
+    its own HBM round trip; these fuse into a few small reductions."""
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    if total_tokens == 0:
+        return assemble_rejection_output(
+            accepted,
+            recovered_token_ids,
+            draft_token_ids,
+            num_draft_tokens,
+            bonus_token_ids,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+        )
+    device = draft_token_ids.device
+    segment_ids = segment_ids.to(torch.int32)
+    group_indices = group_indices.to(torch.int32)
+    num_draft = num_draft_tokens.to(torch.int32)
+    batch = torch.arange(batch_size, dtype=torch.int32, device=device)
+    match = segment_ids[None, :] == batch[:, None]  # [B, T]
+    declared = match & (group_indices[None, :] < num_draft[:, None])
+    valid_slot_mask = declared.any(dim=0)
+    large = torch.tensor(total_tokens, dtype=torch.int32, device=device)
+    rejection = torch.where(valid_slot_mask & ~accepted, group_indices, large)
+    first_rejection = torch.where(match, rejection[None, :], large).amin(dim=1)
+    # first_rejection[segment clamped into the batch], as the gather reads it.
+    owner = segment_ids.clamp(min=0, max=batch_size - 1)[None, :] == batch[:, None]
+    int_min = torch.iinfo(torch.int32).min
+    first_rejection_at = torch.where(owner, first_rejection[:, None], int_min).amax(0)
+    before_rejection = valid_slot_mask & (group_indices < first_rejection_at)
+    at_rejection = valid_slot_mask & (group_indices == first_rejection_at)
+    placeholder = torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device)
+    main_tokens = torch.where(
+        before_rejection,
+        draft_token_ids.to(torch.int32),
+        torch.where(at_rejection, recovered_token_ids.to(torch.int32), placeholder),
+    )
+    columns = torch.arange(max_draft_tokens + 1, dtype=torch.int32, device=device)
+    slot_at = (
+        valid_slot_mask[None, None, :]
+        & match[:, None, :]
+        & (group_indices[None, None, :] == columns[None, :, None])
+    )  # [B, K + 1, T]
+    selected = torch.where(
+        slot_at.any(dim=2),
+        torch.where(slot_at, main_tokens[None, None, :], int_min).amax(dim=2),
+        placeholder,
+    )
+    all_accepted = first_rejection == large
+    should_get_bonus = all_accepted | (num_draft == 0)
+    accepted_count = torch.where(all_accepted, num_draft, first_rejection)
+    bonus_here = should_get_bonus[:, None] & (
+        columns[None, :] == accepted_count[:, None]
+    )
+    return torch.where(bonus_here, bonus_token_ids.to(torch.int32)[:, None], selected)
+
+
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 def candidate_rejection_output(
     accepted: torch.Tensor,

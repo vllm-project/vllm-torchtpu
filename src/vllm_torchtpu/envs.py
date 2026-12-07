@@ -517,6 +517,7 @@ if TYPE_CHECKING:
     VLLM_TPU_CANDIDATE_VERIFY_PROGRAM: bool = False
     VLLM_TPU_CANDIDATE_VERIFY_RO: bool = False
     VLLM_TPU_CANDIDATE_SELECT_ONCE: bool = False
+    VLLM_TPU_CANDIDATE_DENSE_OUTPUT: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -3307,6 +3308,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidate records (in a verify window those positions share the rows).
     # Same values.
     "VLLM_TPU_CANDIDATE_SELECT_ONCE": env_bool("VLLM_TPU_CANDIDATE_SELECT_ONCE"),
+    # With VLLM_TPU_CANDIDATE_VERIFY_PROGRAM: the per-slot temperature /
+    # top_k / top_p (and synthetic acceptance rate) are a compare-and-max over
+    # a one-hot instead of gathers, and the [batch, K + 1] output is
+    # assembled by compare-and-reduce (assemble_rejection_output_dense)
+    # instead of a gather and index scatters. Same values.
+    "VLLM_TPU_CANDIDATE_DENSE_OUTPUT": env_bool("VLLM_TPU_CANDIDATE_DENSE_OUTPUT"),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

@@ -1314,6 +1314,7 @@ def test_runner_passes_select_once_to_the_program(monkeypatch, on):
 
     monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_VERIFY_PROGRAM", True, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_SELECT_ONCE", on, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_DENSE_OUTPUT", False, raising=False)
     runner, md, local, calls = _fake_runner(monkeypatch, program=True, warmed=[None])
     out = TPUModelRunner._sample_spec_verify_candidates(runner, local, md, 0, 2, None)
     assert out == "program"
@@ -1325,6 +1326,162 @@ def test_select_once_switch_default_off(monkeypatch):
     from vllm_torchtpu import envs
 
     name = "VLLM_TPU_CANDIDATE_SELECT_ONCE"
+    monkeypatch.delenv(name, raising=False)
+    assert envs.environment_variables[name]() is False
+    monkeypatch.setenv(name, "1")
+    assert envs.environment_variables[name]() is True
+
+
+# --- VLLM_TPU_CANDIDATE_DENSE_OUTPUT --------------------------------------
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", range(6))
+def test_dense_rejection_output_matches_scatter_assembly(seed):
+    """assemble_rejection_output_dense gives assemble_rejection_output's
+    tokens on spec-decode metadata: per-request draft counts 0..K, padded
+    slots with the batch size as segment, any accept / recover pattern."""
+    g = torch.Generator().manual_seed(seed)
+    k = 3
+    for batch in (1, 2, 4, 8):
+        num_draft = torch.randint(0, k + 1, (batch,), generator=g, dtype=torch.int32)
+        if seed % 2:
+            num_draft[:] = k  # steady decode: every request has K drafts
+        slots = int(num_draft.sum())
+        padded = max(1, slots + int(torch.randint(0, 5, (1,), generator=g)))
+        segment = torch.full((padded,), batch, dtype=torch.int64)
+        group = torch.zeros(padded, dtype=torch.int32)
+        segment[:slots] = torch.repeat_interleave(torch.arange(batch), num_draft.long())
+        if slots:
+            group[:slots] = torch.cat([torch.arange(int(n)) for n in num_draft])
+        draft = torch.randint(0, 1000, (padded,), generator=g, dtype=torch.int32)
+        recovered = torch.randint(0, 1000, (padded,), generator=g, dtype=torch.int32)
+        bonus = torch.randint(0, 1000, (batch,), generator=g, dtype=torch.int32)
+        accepted = torch.rand(padded, generator=g) < 0.6
+        args = (accepted, recovered, draft, num_draft, bonus, segment, group, k)
+        want = rs.assemble_rejection_output(*args)
+        got = rs.assemble_rejection_output_dense(*args)
+        assert got.dtype == want.dtype
+        assert torch.equal(got, want), (batch, num_draft, accepted)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float32, torch.int32, torch.int64]
+)
+def test_rows_at_is_the_clamped_gather(dtype):
+    """`_rows_at(values, index)` == values[index clamped into [0, n)],
+    bitwise, including negative zero and out-of-range indices."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    g = torch.Generator().manual_seed(7)
+    n = 9
+    if dtype.is_floating_point:
+        values = torch.randn(n, 1, generator=g).to(dtype)
+        values[2] = -0.0
+        values[3] = torch.finfo(dtype).min
+    else:
+        values = torch.randint(-50, 50, (n, 1), generator=g).to(dtype)
+        values[3] = torch.iinfo(dtype).min
+    index = torch.randint(-3, n + 3, (40,), generator=g)
+    got = tr._rows_at(values, index)
+    want = values[index.clamp(0, n - 1)]
+    assert got.dtype == want.dtype and got.shape == want.shape
+    if dtype.is_floating_point:
+        got, want = (
+            got.view(torch.int16 if dtype == torch.bfloat16 else torch.int32),
+            (want.view(torch.int16 if dtype == torch.bfloat16 else torch.int32)),
+        )
+    assert torch.equal(got, want)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("synthetic", [False, True])
+@pytest.mark.parametrize("select_once", [False, True])
+def test_program_dense_output_is_bitwise(seed, synthetic, select_once):
+    """The one-program body with VLLM_TPU_CANDIDATE_DENSE_OUTPUT == without,
+    bitwise, with the served op flags (digit top-k, packed gather) and with
+    and without VLLM_TPU_CANDIDATE_SELECT_ONCE; the op operands match too."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    num_reqs = 8
+    c = _chunk(seed, num_reqs, temps=DIST_TEMPS, top_k=DIST_TOP_K, top_p=DIST_TOP_P)
+    width = 64 * c.tp
+    n = tr._candidate_uniforms_count(num_reqs, c.draft.numel(), num_reqs * K, width)
+    table = torch.tensor([0.832, 0.692 / 0.832, 0.576 / 0.692]) if synthetic else None
+    for d in range(3):
+        u = torch.rand(n, generator=torch.Generator().manual_seed(100 * seed + d))
+        args = _body_args(c, u, table)[:13]
+        want_ops = tr._candidate_op_operands(*args, select_once)
+        got_ops = tr._candidate_op_operands(*args, select_once, True)
+        for a, b in zip(got_ops, want_ops):
+            assert a.dtype == b.dtype and torch.equal(a, b)
+        b0, o0 = _program_out(
+            c, u, synthetic, table, SERVED_OP_FLAGS, select_once=select_once
+        )
+        b1, o1 = _program_out(
+            c, u, synthetic, table, SERVED_OP_FLAGS, select_once=select_once, dense=True
+        )
+        assert torch.equal(b1, b0) and torch.equal(o1, o0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("select_once", [False, True])
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_dense_output_body_compiles_fullgraph(seed, select_once, synthetic):
+    """The program body with dense output (and select-once) traces as one
+    graph (torch.compile fullgraph=True, as the served program is compiled)
+    and gives the switch-off body's output."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    torch._dynamo.reset()
+    c = _chunk(seed, 4, temps=DIST_TEMPS, top_k=DIST_TOP_K, top_p=DIST_TOP_P)
+    n = tr._candidate_uniforms_count(4, c.draft.numel(), 4 * K, 64 * c.tp)
+    table = torch.tensor([0.832, 0.692 / 0.832, 0.576 / 0.692]) if synthetic else None
+    u = torch.rand(n, generator=torch.Generator().manual_seed(seed))
+    args = _body_args(c, u, table)
+    want = tr._candidate_verify_body(_torch_op(False), *args)
+    body = functools.partial(
+        tr._candidate_verify_body, select_once=select_once, dense=True
+    )
+    compiled = torch.compile(
+        lambda *a: body(_torch_op(select_once), *a), backend="eager", fullgraph=True
+    )
+    assert torch.equal(compiled(*args), want)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("select_once", [False, True])
+@pytest.mark.parametrize("dense", [False, True])
+def test_runner_passes_dense_output_to_the_program(monkeypatch, select_once, dense):
+    """VLLM_TPU_CANDIDATE_DENSE_OUTPUT reaches `_candidate_verify_program`
+    beside VLLM_TPU_CANDIDATE_SELECT_ONCE."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_VERIFY_PROGRAM", True, raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_CANDIDATE_SELECT_ONCE", select_once, raising=False
+    )
+    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_DENSE_OUTPUT", dense, raising=False)
+    runner, md, local, calls = _fake_runner(monkeypatch, program=True, warmed=[None])
+    out = TPUModelRunner._sample_spec_verify_candidates(runner, local, md, 0, 2, None)
+    assert out == "program"
+    want = {}
+    if select_once:
+        want["select_once"] = True
+    if dense:
+        want["dense"] = True
+    assert calls["flags"] == [want]
+
+
+@pytest.mark.cpu_test
+def test_dense_output_switch_default_off(monkeypatch):
+    from vllm_torchtpu import envs
+
+    name = "VLLM_TPU_CANDIDATE_DENSE_OUTPUT"
     monkeypatch.delenv(name, raising=False)
     assert envs.environment_variables[name]() is False
     monkeypatch.setenv(name, "1")
