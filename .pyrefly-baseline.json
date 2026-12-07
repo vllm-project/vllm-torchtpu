@@ -71,6 +71,41 @@
       "concise_description": "`payload` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[tuple[Unknown, Unknown, Unknown, Unknown, Unknown, Unknown], tuple[Unknown, Unknown]] | tuple[Unknown, Unknown, Unknown, Unknown, Unknown, Unknown] (of size 6) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[tuple[Unknown, Unknown, Unknown, Unknown, Unknown, Unknown], tuple[Unknown, Unknown]] | tuple[Unknown, Unknown, Unknown, Unknown, Unknown, Unknown] | Unknown (of size 2) into 6 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
       "path": "src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/host.py",
       "name": "unbound-name",
       "concise_description": "`estimate` may be uninitialized"
@@ -126,6 +161,11 @@
       "concise_description": "Object of class `NoneType` has no attribute `dtype`"
     },
     {
+      "path": "src/vllm_torchtpu/kernels/experimental/moe_tp_decode_nvfp4/kernel.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/kernel.py",
       "name": "unbound-name",
       "concise_description": "`q_row` may be uninitialized"
@@ -159,6 +199,31 @@
       "path": "src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/vllm_adapter.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `float | None` is not assignable to parameter `sm_scale` with type `float` in function `vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.wrapper.sharded_pcp_ragged_paged_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/experimental/rotated_collectives.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/experimental/rotated_collectives.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/experimental/rotated_collectives.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `start`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/experimental/rotated_collectives.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `start`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/experimental/rotated_collectives.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `wait`"
     },
     {
       "path": "src/vllm_torchtpu/kernels/gdn/v3/wrapper.py",
@@ -231,6 +296,31 @@
       "concise_description": "Object of class `NoneType` has no attribute `at`"
     },
     {
+      "path": "src/vllm_torchtpu/kernels/mla/sparse/kernel.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/mla/sparse/kernel.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/mla/sparse/kernel.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/quantized_matmul/fp8_oproj_all_reduce.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/kernels/quantized_matmul/fp8_oproj_all_reduce.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
       "path": "src/vllm_torchtpu/kernels/quantized_matmul/kernel.py",
       "name": "unbound-name",
       "concise_description": "`x_scale_tmp` may be uninitialized"
@@ -239,6 +329,21 @@
       "path": "src/vllm_torchtpu/layers/adapter/attention.py",
       "name": "bad-return",
       "concise_description": "Function declared to return `tuple[Unknown, Unknown]` but is missing an explicit `return`"
+    },
+    {
+      "path": "src/vllm_torchtpu/layers/adapter/cp_mla_attention.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[int, str, bool, bool, int, str, bool]` is not assignable to parameter `key` with type `tuple[int, str, bool, bool, int]` in function `dict.get`"
+    },
+    {
+      "path": "src/vllm_torchtpu/layers/adapter/cp_mla_attention.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `dict[tuple[int, str, bool, bool, int], Any]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
     },
     {
       "path": "src/vllm_torchtpu/layers/core/fused_moe_gmm.py",
@@ -339,6 +444,11 @@
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/vocab_parallel_target.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `dtype`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",

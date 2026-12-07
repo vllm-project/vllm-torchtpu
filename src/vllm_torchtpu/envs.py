@@ -48,10 +48,13 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_CHUNKED_MIN_TOKENS: int = 1024
     TPU_DCP_MERGE_CHUNKED_LSE_AG: bool = False
     TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS: int = 0
+    TPU_DCP_MERGE_LSE_AG_BY_PIECE: int = 0
     TPU_DCP_MERGE_RS_BF16: int = 0
     TPU_DCP_MLA_SMALL_CHUNK_TOKENS: int = 16
     TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS: str = ""
+    TPU_DCP_MLA_MIXED_GATHER_ATOMS: str = ""
     TPU_MLA_GATHER_EARLY_DMA: bool = False
+    TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS: int = 32
     TPU_DCP_MLA_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
@@ -84,6 +87,7 @@ if TYPE_CHECKING:
     TPU_MLA_FUSED_XCHG_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
+    TPU_DCP_MLA_Q_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE: str = ""
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
@@ -176,6 +180,21 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_SPLIT_META: bool = True
     TPU_MOE_TP_DECODE_SHARED_META: bool = True
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
+    TPU_MOE_TP_DECODE_AR_WIRE: str = "bf16"
+    TPU_MOE_TP_DECODE_AR_FAST_PAIRS: bool = False
+    TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_FP_PIECES: int = 1
+    TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_SMALL_FOLD: str = ""
+    TPU_MOE_TP_DECODE_AR_S1_PIECES: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_OPT: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_AUTO_BUCKET: bool = True
+    TPU_MOE_TP_DECODE_NVFP4_FUSE_SHARED_OWNER: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_TAB_ROWS: int = 0
+    TPU_MOE_TP_DECODE_NVFP4_FAST_TAIL: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_FUSED_X_QUANT: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_XQ_U32: bool = False
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_MAX_ROWS: int = 0
@@ -293,6 +312,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
+    TPU_DCP_INDEXER_BITMASK_A2A: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
     TPU_DSA_VERIFY_TOPK_SHARE: int = 0
     TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS: int = 256
@@ -329,6 +349,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
+    XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S: float = 0.05
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
@@ -418,6 +439,8 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_QUANT_MOE: bool = False
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
+    TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y: bool = False
+    TPU_FUSED_NORM_QKVA_TILE_K: int = 0
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -427,13 +450,19 @@ if TYPE_CHECKING:
     TPU_MOE_PREFILL_GATHER_ONCE: bool = False
     TPU_MOE_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_MOE_PREFILL_COMBINE_SCATTER: bool = False
+    TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE: bool = False
     TPU_PREFILL_ROTATED_COLLECTIVES: bool = False
     TPU_PREFILL_LATENT_NORMS_LOCAL: bool = False
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
+    TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
+    TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
+    TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
+    TPU_PREFILL_ROTATED_RS_FAST: bool = False
+    TPU_PREFILL_ROTATED_AG_VMEM: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
@@ -451,13 +480,28 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS: int = 48
     TPU_MOE_TP_DECODE_NVFP4_COMPACT: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 64
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: int = 32
+    TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK: int = 2048
     TPU_MOE_TP_DECODE_NVFP4_DP: bool = False
     TPU_FUSED_OPROJ_AR_ABOVE_96: bool = False
+    TPU_FUSED_OPROJ_AR_CHIP_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_WIRE: str = "bf16"
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M: int = 0
+    TPU_SMALL_ALL_GATHER_CHIP_PAIRS: bool = False
     TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS: int = 0
     TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS: int = 0
+    TPU_DCP_ONLINE_LSE_COMBINE_WIRE: str = "bf16"
+    TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS: bool = False
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
+    TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS: int = 0
+    TPU_SAMPLER_VP_SMALL_COLL: bool = False
+    TPU_SAMPLER_VP_SHARD_RNG: bool = False
+    TPU_FUSED_PROJECT_UV: bool = True
+    TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
+    TPU_FUSED_VSPACE_FAST: int = 0
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -943,6 +987,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
+    # (instead of forcing them to HBM) on single-chunk decode calls up to this
+    # many tokens so VMEM producers like `fused_qb_absorb` feed attention
+    # directly from VMEM without a VMEM->HBM->VMEM round-trip. 0 = off.
+    "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
+    ),
     # Single-kernel TensorCore online-LSE DCP combine (`small_collectives/
     # dcp_lse_combine.py`) for backbone decode/mixed buckets supported by
     # `online_lse_combine_supported`: "" / "0" = off (default),
@@ -986,6 +1037,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS": env_int(
         "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", 0
+    ),
+    # On chunked-merge buckets above TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS,
+    # group LSE all-gathers across equal contiguous subsets of merge chunks
+    # instead of issuing one synchronous all-gather per merge chunk:
+    # 0 (default) = off (one gather per merge chunk);
+    # 1 = follow TPU_DCP_MLA_MERGE_PIECES (2 equal gathers when >= 2, else 1);
+    # k >= 2 = k equal gathers across the merge chunks (when chunks % k == 0).
+    # Each chunk receives the exact same f32 LSE slice (bit-identical).
+    "TPU_DCP_MERGE_LSE_AG_BY_PIECE": env_nonnegative_int(
+        "TPU_DCP_MERGE_LSE_AG_BY_PIECE", 0
     ),
     # The chunked merge's chunk count for the buckets that gather their lse
     # once (TPU_DCP_MERGE_CHUNKED_LSE_AG, <= ..._LSE_AG_MAX_TOKENS: c1k, c2k)
@@ -1169,12 +1230,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS": lambda: os.getenv(
         "TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS", ""
     ),
-    # DCP sparse MLA, decode buckets (<= 32 tokens): the native SparseCore
-    # gather starts its live-vector DMA, its first index block and every KV
-    # write round's destination row DMA at kernel entry, so they run under the
+    # DCP sparse MLA, mixed / prefill buckets (> 32 tokens): atoms per batch of
+    # the native SparseCore gather (`sparse_ragged_paged_attention(
+    # sparsecore_atoms_per_batch=...)`), controlling the 32-subcore owner-round
+    # granularity (32 * atoms * 64 tokens/round; default 16 = 32,768 tokens).
+    # Smaller values (e.g. 4 = 8,192 tokens/round, 8 = 16,384 tokens/round)
+    # smooth the 32K owner-round step jump on mixed live-gather decode buckets
+    # (T = 64..128) while keeping the inner gather loop pipelined and shrinking
+    # SC VMEM. Accepts a single positive integer (e.g. "4"), per-bucket
+    # "T=<atoms>,..." entries (e.g. "64=4,80=4,96=4,112=4,128=4"), or a bare
+    # default with per-bucket overrides. Same rows gathered (0-ULP). "" = off
+    # (kernel default 16); decode buckets (<= 32 tokens) are unaffected.
+    "TPU_DCP_MLA_MIXED_GATHER_ATOMS": lambda: os.getenv(
+        "TPU_DCP_MLA_MIXED_GATHER_ATOMS", ""
+    ),
+    # DCP sparse MLA, buckets up to TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS
+    # (default 32 = decode buckets): the native SparseCore gather starts its
+    # live-vector DMA, its first index block and every KV write round's
+    # destination row DMA at kernel entry, so they run under the
     # TPU_MLA_KV_WRITE_IN_GATHER write phase and its fence instead of after
-    # it, one round trip each. Same rows, same writes, same fence.
+    # it, and serves owner batches with a double-buffered loop instead of an
+    # outer emit_pipeline. Same rows, same writes, same fence.
     "TPU_MLA_GATHER_EARLY_DMA": env_bool("TPU_MLA_GATHER_EARLY_DMA", default=False),
+    # Largest DCP bucket (tokens) that takes TPU_MLA_GATHER_EARLY_DMA. 32 = the
+    # fused-prep decode buckets (backward-compatible default); raise to 128 or
+    # 256 to include mixed live-gather decode buckets that run kv_write in
+    # gather. 0 disables early DMA.
+    "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS": env_int(
+        "TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS", 32
+    ),
     # DCP sparse MLA, decode buckets (<= 32 tokens): drop the per-layer
     # owns mask / dummy key / lse select glue. The kernel takes each token's
     # true kv_len (0 = this rank owns none of its top-k), attends nothing for
@@ -1837,6 +1921,79 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Kernel names gain -pairs_<rows>.
     "TPU_MOE_TP_DECODE_AG_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_AG_PAIRS", 0),
     # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
+    # exchange at least this many rows (0 = off unless TPU_MOE_TP_DECODE_AR_WIRE
+    # selects a quantized wire alongside TPU_MOE_TP_DECODE_AG_PAIRS > 0) run a
+    # 2-stage chip-paired reduce-scatter: each chip's two cores sum their column
+    # chunks in f32 on-chip before exchanging only n / 2 - 1 chip sums over
+    # inter-chip ICI, halving inter-chip RS peers. Needs mesh indices 2i and
+    # 2i + 1 on one chip (checked at arming). Kernel names gain -rspairs_<rows>.
+    "TPU_MOE_TP_DECODE_RS_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_RS_PAIRS", 0),
+    # Stage-2 inter-chip reduce-scatter wire format of moe_tp_decode /
+    # moe_tp_decode_nvfp4 when chip-paired reduce-scatter is active: "bf16"
+    # (default: uses pairs RS only when TPU_MOE_TP_DECODE_RS_PAIRS > 0), "int16"
+    # (15-bit per-column scaled int16 + f32 scale header over ICI, avoiding
+    # intermediate bf16 pair rounding), or "int8" (per-column scaled int8 + f32
+    # scale header over ICI). Setting "int16" or "int8" when
+    # TPU_MOE_TP_DECODE_RS_PAIRS is 0 and TPU_MOE_TP_DECODE_AG_PAIRS > 0
+    # activates chip-paired RS from TPU_MOE_TP_DECODE_AG_PAIRS rows up.
+    "TPU_MOE_TP_DECODE_AR_WIRE": env_with_choices(
+        "TPU_MOE_TP_DECODE_AR_WIRE",
+        "bf16",
+        ["", "bf16", "int16", "int8"],
+        case_sensitive=False,
+    ),
+    # moe_tp_decode / moe_tp_decode_nvfp4: when chip-paired RS is active
+    # (TPU_MOE_TP_DECODE_RS_PAIRS > 0), run the pipelined whole-chunk
+    # fast-pairs schedule: overlap Stage-1 mate recv + encode with Stage-2
+    # inter-chip RS sends per chip, keep own-chip sum in f32 without local
+    # quant/DMA/dequant, wait once on batched RS receive, and run chip-paired
+    # all-gather without piece fragmentation (plus chunk-overlapped combine
+    # staging in moe_tp_decode_nvfp4). Default off.
+    "TPU_MOE_TP_DECODE_AR_FAST_PAIRS": env_bool(
+        "TPU_MOE_TP_DECODE_AR_FAST_PAIRS", default=False
+    ),
+    # moe_tp_decode / moe_tp_decode_nvfp4 all-reduce schedule options, all
+    # off by default. AR_HOP_OPT: on an 8-rank 2x2 torus, order the fast-pairs
+    # and flat exchanges by diagonal chip XOR hops. AR_FP_PIECES: pipeline the
+    # fast-pairs reduce-scatter and all-gather in 2 or 3 pieces (needs
+    # TPU_MOE_TP_DECODE_AR_FAST_PAIRS and TPU_MOE_TP_DECODE_RS_PAIRS > 0).
+    # AR_FLAT_OPT: the flat exchange skips the DMA of a rank's own chunk.
+    # AR_SMALL_FOLD: "flat" or "fp" folds small row counts in place.
+    # AR_S1_PIECES: the NVFP4 kernel pipelines stage 1 of the pieced exchange.
+    "TPU_MOE_TP_DECODE_AR_HOP_OPT": env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT"),
+    "TPU_MOE_TP_DECODE_AR_FP_PIECES": env_int("TPU_MOE_TP_DECODE_AR_FP_PIECES", 1),
+    "TPU_MOE_TP_DECODE_AR_FLAT_OPT": env_bool("TPU_MOE_TP_DECODE_AR_FLAT_OPT"),
+    "TPU_MOE_TP_DECODE_AR_SMALL_FOLD": env_with_choices(
+        "TPU_MOE_TP_DECODE_AR_SMALL_FOLD", "", ["", "flat", "fp"], case_sensitive=False
+    ),
+    "TPU_MOE_TP_DECODE_AR_S1_PIECES": env_bool("TPU_MOE_TP_DECODE_AR_S1_PIECES"),
+    # moe_tp_decode_nvfp4 schedule options, all off by default. NVFP4_OPT: the
+    # local weight-table, VPU dequantization and hoisted-table schedule, with
+    # early routing prime at decode; under it NVFP4_AUTO_BUCKET (on unless
+    # set to 0) picks the w2 column chunk and the fused x quantization per row
+    # count. FUSE_SHARED_OWNER: the shared expert runs on its owning rank
+    # inside the routed pass. COMPACT_TAB_ROWS: rows of the compact
+    # schedule's weight table (0: TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS).
+    # FAST_TAIL, FUSED_X_QUANT, COMPACT_XQ_U32: the compact schedule's short
+    # tail, x quantized inside the kernel, and quantized x packed as u32.
+    "TPU_MOE_TP_DECODE_NVFP4_OPT": env_bool("TPU_MOE_TP_DECODE_NVFP4_OPT"),
+    "TPU_MOE_TP_DECODE_NVFP4_AUTO_BUCKET": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_AUTO_BUCKET", default=True
+    ),
+    "TPU_MOE_TP_DECODE_NVFP4_FUSE_SHARED_OWNER": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_FUSE_SHARED_OWNER"
+    ),
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_TAB_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_COMPACT_TAB_ROWS", 0
+    ),
+    "TPU_MOE_TP_DECODE_NVFP4_FAST_TAIL": env_bool("TPU_MOE_TP_DECODE_NVFP4_FAST_TAIL"),
+    "TPU_MOE_TP_DECODE_NVFP4_FUSED_X_QUANT": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_FUSED_X_QUANT"
+    ),
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_XQ_U32": env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_COMPACT_XQ_U32"
+    ),
+    # moe_tp_decode: the in-kernel all-reduce's trim and full paths that
     # exchange at least this many rows (0: none) exchange each column chunk
     # in lane-group pieces (3 at hidden 6144 over 16 ranks):
     # piece c is summed and its all-gather starts as soon as piece c of the
@@ -1991,6 +2148,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK": env_bool(
         "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK"
     ),
+    # Schedulers built on ShortPromptsFirstScheduler (PrefixAwareScheduler,
+    # ShortPrefillFirstScheduler): the waiting queue counts a prompt's prefix
+    # in the KV connector's tier as cached, as admission does, besides its
+    # prefix in HBM (core/short_prompts_first.py). Exact: only the admission
+    # order changes. Off ranks a prefix that left HBM for the tier as
+    # uncached. Needs an offloading KV connector.
     # Tile size for MLA transpose pipeline.
     "MLA_XPOSE_N_TILE_SIZE": lambda: int(os.getenv("MLA_XPOSE_N_TILE_SIZE", "160")),
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),
@@ -2488,6 +2651,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_INDEXER_A2A_SMALL_COLL": env_bool(
         "TPU_DCP_INDEXER_A2A_SMALL_COLL", default=False
     ),
+    # With the DCP indexer's all-to-all merge (histogram merge off): exchange
+    # each rank's top-k picks as a bitmask over its candidates where the mask
+    # fits the exchange buffer.
+    "TPU_DCP_INDEXER_BITMASK_A2A": env_bool("TPU_DCP_INDEXER_BITMASK_A2A"),
     # The indexed layer's own attention reads its rows back from the updated
     # shared table, the same `table[:num_tokens]` expression the following
     # skip_topk layers read, instead of the fresh rows. One expression lets XLA
@@ -2612,6 +2779,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # after its finish response (pipeline producers always do).
     "TPU_RAIDEN_STAGE3_REGISTER_AHEAD": env_bool(
         "TPU_RAIDEN_STAGE3_REGISTER_AHEAD", default=True
+    ),
+    # Seconds between a consumer's deferred Stage-3 load submit re-attempts
+    # while the producer's registration is pending. The re-attempts ride
+    # no-forward steps, which can cycle at kHz, so this rate-limits the
+    # controller RPCs per parked request.
+    "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S": env_nonnegative_float(
+        "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", 0.05
     ),
     # Seconds, bounded by TPU_P2P_WAIT_PULL_TIMEOUT downstream.
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(
@@ -3106,6 +3280,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the in-graph draw's bits-to-f32 convert fuses into it, so it runs on
     # the shard's columns only. Same uniforms, same output. Read at load.
     "TPU_SAMPLER_VP_UNIFORM_SLICE": env_bool("TPU_SAMPLER_VP_UNIFORM_SLICE"),
+    # Vocab-parallel verify: skip this many low bits in the top-p threshold
+    # search (0: none); route its small f32 collectives through the Pallas
+    # small collectives; with TPU_SAMPLER_GRAPH_RNG, draw a 4-word shared key
+    # and expand only the rank's own columns instead of full-vocab uniforms.
+    "TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS": env_nonnegative_int(
+        "TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS", 0
+    ),
+    "TPU_SAMPLER_VP_SMALL_COLL": env_bool("TPU_SAMPLER_VP_SMALL_COLL"),
+    "TPU_SAMPLER_VP_SHARD_RNG": env_bool("TPU_SAMPLER_VP_SHARD_RNG"),
     # With TPU_SAMPLER_FUSED_CHAIN: the fused verify chain draws its three
     # uniforms (bonus_u, accept_u, recover_u) inside the compiled program
     # instead of as six eager programs before it. Dynamo cannot take a
@@ -3216,6 +3399,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # links work beside the combine. Bitwise the combine followed by the rotated
     # reduce-scatter.
     "TPU_MOE_PREFILL_COMBINE_SCATTER": env_bool("TPU_MOE_PREFILL_COMBINE_SCATTER"),
+    # With TPU_MOE_PREFILL_COMBINE_SCATTER: pack live local routes per token so
+    # combine_scatter only DMAs and accumulates owned EP routes plus the shared
+    # expert instead of reading zero-weight dummy rows for unowned EP slots.
+    "TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE": env_bool(
+        "TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE"
+    ),
     # With TPU_PREFILL_SEQ_PARALLEL on a 2x2x2 slice of 2-core chips: o_proj's
     # reduce-scatter and the latents' all-gather run as rotated
     # halving-doubling by remote DMAs (kernels/experimental/
@@ -3239,12 +3428,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # latent so the intermediate bf16 q tensor stays in VMEM per 8-head group
     # instead of round-tripping through HBM. Bit-identical.
     "TPU_PREFILL_FUSED_QB_ABSORB": env_bool("TPU_PREFILL_FUSED_QB_ABSORB"),
+    # With TPU_PREFILL_FUSED_QB_ABSORB on sparse DCP MLA layers with query
+    # replication (FP8 and turboquant_4bit_nc KV caches): emit flat 2D absorbed
+    # q_nope ([T, H * kv_lora_rank]) and 128-lane q_pe ([T, H * 128]) directly
+    # from fused_qb_absorb (512-row tiles, no in-kernel 3D einshape) and stage
+    # them per 16-token step inside sparse_ragged_paged_attention with zero HBM
+    # 2D->3D relayout copies. Bit-identical.
+    "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q": env_bool(
+        "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", default=False
+    ),
     # With TPU_FUSED_NORM_QKVA on standalone (e.g. skip_topk) decode/mixed
     # backbone buckets > bucket_gate_edge(m) when > 0: fuse prequantized
     # q_b_proj and absorb_q_head into one Pallas kernel instead of writing q to
     # HBM and running XLA's absorb_q. Indexer-overlapped layers stay untouched.
     "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
+    ),
+    # With TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS > 0: standalone decode MLA
+    # wrappers run the fused q_b + W_UK absorb with its chip-paired exchange.
+    "TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS": env_bool(
+        "TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS"
     ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
@@ -3259,6 +3462,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep the two calls.
     "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS": env_int(
         "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS", 2048
+    ),
+    # Pipelined schedule for rotated_collectives.matmul_reduce_scatter: overlaps
+    # the entry barrier with the first mate-bound projection, interleaves
+    # Stage-0 mate transfers with Stage-1 own projections and eager inter-chip
+    # halving-doubling phases across all axes, starts HBM output drain per part
+    # as slot 0 finishes, and uses 256-col matmul tiles for >=256 rows.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_FUSED_OPROJ_RS_FAST": env_bool(
+        "TPU_PREFILL_FUSED_OPROJ_RS_FAST", default=False
+    ),
+    # VMEM-staged pipelined schedule for rotated_collectives.reduce_scatter:
+    # stages mate-bound and own row blocks into VMEM via contiguous [r, H] HBM
+    # bursts (overlapping mate loads with the entry barrier and own loads with
+    # mate ICI sends) and fires inter-chip phases eagerly in fast_order.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_ROTATED_RS_FAST": env_bool(
+        "TPU_PREFILL_ROTATED_RS_FAST", default=False
+    ),
+    # VMEM-resident mode for rotated_collectives.all_gather(_many) and
+    # row_all_gather.all_gather when the gathered chunk fits inside VMEM:
+    # overlaps local input load with the entry barrier, runs all ICI hops and
+    # mate forwards in VMEM without intermediate HBM thrashing, and drains the
+    # finished output contiguously to HBM while awaiting outbound DMAs.
+    # Bit-identical to the default schedule. Default off.
+    "TPU_PREFILL_ROTATED_AG_VMEM": env_bool(
+        "TPU_PREFILL_ROTATED_AG_VMEM", default=False
     ),
     # RMSNorm (and fused add + RMSNorm) on >= MIN_TOKENS rows of a >= MIN_HIDDEN
     # residual stream runs as one Pallas pass (layers/adapter/rmsnorm.py) instead of
@@ -3320,6 +3549,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # last bf16 ulp (the kernel's bf16 x fp8 dot accumulates in f32; XLA's fp8 x
     # fp8 dot below it).
     "TPU_FUSED_NORM_QKVA": env_bool("TPU_FUSED_NORM_QKVA"),
+    # With TPU_FUSED_NORM_QKVA: skip the kernel's normed-x output on layers
+    # whose indexer and gate do not read it.
+    "TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y": env_bool("TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y"),
+    # Optional K-slab width override for kernels/fused_norm_qkva.py (0 = default
+    # 1024 with nbuf=3; e.g. 2048 uses nbuf=2 for 2x longer contiguous HBM
+    # bursts and slices the epilogue norm/quant by NORM_ROWS to avoid VREG
+    # spills). Must divide hidden and be a multiple of 128.
+    "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int("TPU_FUSED_NORM_QKVA_TILE_K", 0),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,
@@ -3374,6 +3611,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", 64
     ),
+    # With TPU_MOE_TP_DECODE_NVFP4_COMPACT: slab height per active expert pass
+    # (16 or 32; default 32). Setting 16 halves slab f32 register pressure and
+    # VMEM, running an extra 16-row slab trip only for experts with 17..32 rows
+    # (same output bits). Kernel names gain -cp16 when 16.
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS": (
+        lambda: (
+            v
+            if (v := env_int("TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS", 32)()) in (16, 32)
+            else (_ for _ in ()).throw(
+                ValueError(
+                    f"Invalid value '{v}' for TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS: "
+                    "valid options are 16 or 32."
+                )
+            )
+        )
+    ),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: output column chunk width of the
+    # routed w2 down-projection matmul (positive multiple of 128; default 2048;
+    # 1024 cuts vector-register spills in the 16-row compact slab schedule with
+    # bit-identical output).
+    "TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK", 2048
+    ),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: admit data-parallel expert-parallel
     # MoE layers (dp_size > 1, ep_size * tp_size == dp_size * attn_tp_size),
     # fusing the cross-DP activation/router gather, 1/dp_size shared-expert
@@ -3385,6 +3645,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_FUSED_OPROJ_AR_ABOVE_96": env_bool(
         "TPU_FUSED_OPROJ_AR_ABOVE_96", default=False
     ),
+    # With TPU_FUSED_OPROJ_AR and TPU_SMALL_ALL_REDUCE_CHIP_PAIRS: run the
+    # chip-paired two-stage reduce-scatter and all-gather inside
+    # fp8_oproj_all_reduce / fp8_uv_oproj_all_reduce from _PAIR_ROWS rows up.
+    "TPU_FUSED_OPROJ_AR_CHIP_PAIRS": env_bool(
+        "TPU_FUSED_OPROJ_AR_CHIP_PAIRS", default=False
+    ),
+    # Inter-chip Stage-1 reduce-scatter payload of fp8_oproj_all_reduce /
+    # fp8_uv_oproj_all_reduce when TPU_SMALL_ALL_REDUCE_CHIP_PAIRS is armed:
+    # "bf16" (default: uses pairs RS only when TPU_FUSED_OPROJ_AR_CHIP_PAIRS is
+    # set, while always using lossless chip-paired 2-stage all-gather from
+    # _PAIR_ROWS rows up), "int16" (15-bit per-channel scaled int16 + f32 scale
+    # header over ICI, avoiding intermediate bf16 pair rounding), or "int8"
+    # (per-channel scaled int8 + f32 scale header over ICI).
+    "TPU_FUSED_OPROJ_AR_WIRE": env_with_choices(
+        "TPU_FUSED_OPROJ_AR_WIRE",
+        "bf16",
+        ["", "bf16", "int16", "int8"],
+        case_sensitive=False,
+    ),
+    # With TPU_FUSED_OPROJ_AR and chip-paired RS (TPU_FUSED_OPROJ_AR_CHIP_PAIRS
+    # or TPU_FUSED_OPROJ_AR_WIRE != "bf16"): pipeline per-chunk Stage-0 mate
+    # transfers directly into Stage-2 inter-chip RS during o_proj waves, keep
+    # the local chip's pair sum in f32 without local quant/DMA/dequant, and
+    # land AllGather directly into o_ref.
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS", default=False
+    ),
+    # With chip pairs on the fused o_proj all-reduce: row counts up to this
+    # many run the one-shot pairs exchange (0: none).
+    "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M": env_nonnegative_int(
+        "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M", 0
+    ),
+    # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
+    # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving
+    # inter-chip ICI bytes with bitwise-identical output.
+    "TPU_SMALL_ALL_GATHER_CHIP_PAIRS": env_bool(
+        "TPU_SMALL_ALL_GATHER_CHIP_PAIRS", default=False
+    ),
     # Override the 64-token cutoff up to which TPU_DCP_MLA_MIXED_BODY_SMALL
     # applies on live-group DCP sparse MLA buckets (0 keeps 64).
     "TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS": env_nonnegative_int(
@@ -3395,6 +3693,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS": env_nonnegative_int(
         "TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS", 0
     ),
+    # Inter-chip (Stage 1) payload of the TPU_DCP_ONLINE_LSE_COMBINE pairs mode:
+    # "bf16" (default, unchanged) or "int8", which sends each chip-merged block
+    # as int8 with one f32 scale per (token, head) row and halves the
+    # inter-chip bytes of the decode combine. Lossy: gate it on accuracy runs.
+    # Ignored (bf16) when the combine resolves to the flat mode.
+    "TPU_DCP_ONLINE_LSE_COMBINE_WIRE": env_with_choices(
+        "TPU_DCP_ONLINE_LSE_COMBINE_WIRE",
+        "bf16",
+        ["", "bf16", "int8"],
+        case_sensitive=False,
+    ),
+    # Pipelined pairs schedule for TPU_DCP_ONLINE_LSE_COMBINE: overlaps the
+    # entry barrier with LSE header and initial mate-block packing, staggers
+    # intra-chip mate DMAs against Stage-1 merge/inter-chip pushes, quantizes
+    # int8 wire tiles directly in VREGs (dropping the chunk_f32 VMEM buffer),
+    # batches scale-header transposes, and compacts own-chip VMEM scratch when
+    # local heads are 8-sublane aligned. Bit-identical to the default pairs
+    # schedule. Default off.
+    "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS", default=False
+    ),
+    # Use the token-major 3D Pallas fused_project_uv kernel inside
+    # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials
+    # ahead of the DCP merge. Default on.
+    "TPU_FUSED_PROJECT_UV": env_bool("TPU_FUSED_PROJECT_UV", default=True),
+    # Use the heads-major Pallas fused_vspace_weighted_hm kernel inside
+    # dcp_vspace.vspace_weighted_heads_major_jax when TPU_DCP_MERGE_VSPACE_FUSED
+    # builds chunked merge operands in V space. Default on.
+    "TPU_FUSED_VSPACE_WEIGHTED_HM": env_bool(
+        "TPU_FUSED_VSPACE_WEIGHTED_HM", default=True
+    ),
+    # Optimized lowering for fused_vspace_weighted_hm (bit-identical):
+    # 0 = baseline (stack outs); 1 = direct per-head out_ref[sub] write and
+    # scalar zero in where; 2 = 1 + 128-token sub-tiling inside block_t=256.
+    "TPU_FUSED_VSPACE_FAST": env_nonnegative_int("TPU_FUSED_VSPACE_FAST", 0),
 }
 
 

@@ -172,7 +172,7 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
     spb = r // tb
     steps = 2 * len(chip_order) * spb
     gt = COMBINE_GROUP
-    ch = COMBINE_CHUNK
+    ch = min(2, COMBINE_CHUNK) if tb % 2 == 0 else 1
     lane_blocks = hidden // LANES
     RC = 16
     CC = 512 if W % 512 == 0 else LANES
@@ -182,6 +182,22 @@ def build(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
 
     def add_into(dst, src):
         """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
+        )
+        if (r // step_r) * (W // step_c) <= 32:
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            return
 
         def rows(a, carry):
             rs = pl.ds(pl.multiple_of(a * RC, RC), RC)
@@ -420,3 +436,336 @@ def combine_scatter(slab, coeff, slab_row, rank, table, *, axis, interpret=False
         cores=cores,
         interpret=interpret,
     )(slab, coeff, slab_row, rank, table)
+
+
+@functools.cache
+def build_sparse(*, tokens, topk, hidden, axis, cores=CORES, interpret=False):
+    """Sparse variant of `build`: only DMAs and accumulates live local slots.
+
+    Expects slot-major packed tables `(count [tokens], step_rows [tokens / tb],
+    slab_row [topk * tokens], coeff [topk * tokens])` where each token has at
+    least one live slot (`count[t] >= 1`, e.g. the shared expert) packed at the
+    front in original non-zero order. Bit-for-bit identical to `build` while
+    skipping unowned EP routed slots (`44%` fewer HBM reads at EP=2, `67-78%`
+    fewer at EP=4/8).
+    """
+    planned = plan(tokens, hidden, cores=cores)
+    assert planned is not None, (tokens, hidden, cores)
+    spec = rc.spec_for(cores)
+    phases, parts, slots, base_map, phase_ks = (
+        spec.phases,
+        spec.nsub,
+        spec.slots,
+        spec.base,
+        spec.phase_ks,
+    )
+    chip_order = _chip_order(cores)
+    send_blocks = spec.chips - 1
+    mate_off = 0
+    partner_off = 1
+    block_off = partner_off + parts * phases
+    slot_off = block_off + 2 * len(chip_order)
+
+    tb, parities, lead = planned
+    r = tokens // cores
+    W = hidden // parts
+    spb = r // tb
+    steps = 2 * len(chip_order) * spb
+    gt = COMBINE_GROUP
+    lane_blocks = hidden // LANES
+    RC = 16
+    CC = 512 if W % 512 == 0 else LANES
+
+    def slot(buf, j, s):
+        return buf.at[j * slots + s]
+
+    def add_into(dst, src):
+        """dst += src over [r, W] bf16 VMEM blocks: float32 add, rounded to bf16."""
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = (
+            W
+            if W <= 2048
+            else next(s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0)
+        )
+        if (r // step_r) * (W // step_c) <= 32:
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            return
+
+        def rows(a, carry):
+            rs = pl.ds(pl.multiple_of(a * RC, RC), RC)
+
+            def cols(b, carry2):
+                cs = pl.ds(pl.multiple_of(b * CC, CC), CC)
+                dst[rs, cs] = (
+                    dst[rs, cs].astype(jnp.float32) + src[rs, cs].astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+                return carry2
+
+            return lax.fori_loop(0, W // CC, cols, carry)
+
+        lax.fori_loop(0, r // RC, rows, 0)
+
+    def kernel(
+        rank_ref,
+        t_ref,
+        count_sm,
+        step_rows_sm,
+        pos_sm,
+        coef_sm,
+        arr_hbm,
+        o_ref,
+        rows_vm,
+        tile_vm,
+        blk_vm,
+        buf,
+        row_sems,
+        msend,
+        send,
+        recv,
+        osem,
+    ):
+        base = rank_ref[0] * TABLE_WIDTH
+
+        def at(column):
+            return t_ref[base + column]
+
+        mate = at(mate_off)
+        rc._barrier([mate] + [at(partner_off + k) for k in range(phases)], axis, True)
+
+        def remote(src, dst, s, rv, p):
+            pltpu.make_async_remote_copy(
+                src, dst, s, rv, device_id={axis: p}, device_id_type=rc.MESH
+            ).start()
+
+        def step_token(g):
+            """First token in the chunk of global combine step g."""
+            position = g // spb
+            return (
+                at(block_off + position % 2 * len(chip_order) + position // 2) * r
+                + g % spb * tb
+            )
+
+        def issue_step(first_tok, parity):
+            """Start DMAs for all live rows of `tb` tokens contiguously into rows_vm."""
+
+            def tok(u, idx):
+                t = first_tok + u
+                pltpu.make_async_copy(
+                    arr_hbm.at[pos_sm[t]],
+                    rows_vm.at[parity, idx],
+                    row_sems.at[parity],
+                ).start(priority=0)
+                idx = idx + 1
+
+                def extra_slot(k, cur_idx):
+                    pltpu.make_async_copy(
+                        arr_hbm.at[pos_sm[k * tokens + t]],
+                        rows_vm.at[parity, cur_idx],
+                        row_sems.at[parity],
+                    ).start(priority=1)
+                    return cur_idx + 1
+
+                return lax.fori_loop(1, count_sm[t], extra_slot, idx)
+
+            lax.fori_loop(0, tb, tok, jnp.int32(0))
+
+        def one_step(g, parity, half, sub):
+            first = step_token(g)
+            n = step_rows_sm[first // tb]
+            pltpu.make_async_copy(
+                rows_vm.at[parity, pl.ds(0, n)],
+                rows_vm.at[parity, pl.ds(0, n)],
+                row_sems.at[parity],
+            ).wait()
+
+            @pl.when(g + lead < steps)
+            def _():
+                issue_step(step_token(g + lead), (parity + lead) % parities)
+
+            def tok(u, idx):
+                t = first + u
+                acc = rows_vm[parity, idx].astype(jnp.float32) * coef_sm[t]
+                idx = idx + 1
+
+                def extra_slot(k, state):
+                    cur_acc, cur_idx = state
+                    row = rows_vm[parity, cur_idx].astype(jnp.float32)
+                    return cur_acc + row * coef_sm[k * tokens + t], cur_idx + 1
+
+                acc, idx = lax.fori_loop(1, count_sm[t], extra_slot, (acc, idx))
+                tile_vm[u] = acc.astype(jnp.bfloat16)
+                return idx
+
+            lax.fori_loop(0, tb, tok, jnp.int32(0))
+            for grp in range(tb // gt):
+                row = pl.multiple_of(sub * tb + grp * gt, gt)
+                blk_vm[half, pl.ds(row, gt)] = tile_vm[pl.ds(grp * gt, gt)].reshape(
+                    gt, hidden
+                )
+
+        def combine_block(position, half):
+            """Combine the block at `position` into blk_vm[half]."""
+
+            def group(q, carry):
+                for p in range(parities):
+                    sub = q * parities + p
+                    one_step(position * spb + sub, p, half, sub)
+                return carry
+
+            lax.fori_loop(0, spb // parities, group, 0)
+
+        def part(ref, j):
+            return ref.at[:, pl.ds(j * W, W)]
+
+        def one_offset(t, carry):
+            @pl.when(t > 0)
+            def _():
+                rc._wait(blk_vm.at[0], msend)
+
+            combine_block(2 * t, 0)
+            for j in range(parts):
+                i = at(slot_off + t * parts + j)
+                remote(
+                    part(blk_vm.at[0], j),
+                    slot(buf, j, i),
+                    msend,
+                    recv.at[j * slots + i],
+                    mate,
+                )
+            combine_block(2 * t + 1, 1)
+            for j in range(parts):
+                i = at(slot_off + t * parts + j)
+                rc._wait(slot(buf, j, i), recv.at[j * slots + i])
+                add_into(slot(buf, j, i), part(blk_vm.at[1], j))
+                alive = jnp.int32(1)
+                for k in phase_ks:
+                    bit = (i >> k) & 1
+                    partner = at(partner_off + j * phases + k)
+
+                    @pl.when((alive == 1) & (bit == 1))
+                    def _(*, i=i, j=j, k=k, partner=partner):
+                        dst = base_map[k] + i - 2**k
+                        remote(
+                            slot(buf, j, i),
+                            slot(buf, j, dst),
+                            send,
+                            recv.at[j * slots + dst],
+                            partner,
+                        )
+
+                    @pl.when((alive == 1) & (bit == 0))
+                    def _(*, i=i, j=j, k=k):
+                        s = base_map[k] + i
+                        rc._wait(slot(buf, j, s), recv.at[j * slots + s])
+                        add_into(slot(buf, j, i), slot(buf, j, s))
+
+                    alive = alive * (1 - bit)
+            return carry
+
+        for p in range(lead):
+            issue_step(step_token(jnp.int32(p)), p)
+        lax.fori_loop(0, len(chip_order), one_offset, 0)
+        outs = [
+            pltpu.make_async_copy(slot(buf, j, 0), part(o_ref, j), osem)
+            for j in range(parts)
+        ]
+        for c in outs:
+            c.start()
+        rc._wait(blk_vm.at[0], msend)
+        rc._wait(arr_hbm.at[pl.ds(0, send_blocks * r)], send)
+        for c in outs:
+            c.wait()
+
+    need = 2 * (
+        parts * slots * r * W
+        + 2 * r * hidden
+        + parities * topk * tb * hidden
+        + tb * hidden
+    )
+    info = pltpu.get_tpu_info() if not interpret else None
+    limit = v2_host.vmem_limit(info) if not interpret else 63 << 20
+    core_tag = "" if cores == CORES else f"_c{cores}"
+    call = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=6,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=(
+                pltpu.VMEM((parities, topk * tb, lane_blocks, LANES), jnp.bfloat16),
+                pltpu.VMEM((tb, lane_blocks, LANES), jnp.bfloat16),
+                pltpu.VMEM((2, r, hidden), jnp.bfloat16),
+                pltpu.VMEM((parts * slots, r, W), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((parities,)),
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA((parts * slots,)),
+                pltpu.SemaphoreType.DMA,
+            ),
+            grid=(),
+        ),
+        out_shape=jax.ShapeDtypeStruct((r, hidden), jnp.bfloat16),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=min(limit, need + (8 << 20)),
+            disable_bounds_checks=True,
+        ),
+        name=f"moe_combine_scatter_sparse{core_tag}_t{tokens}_k{topk}_b{tb}",
+        interpret=pltpu.InterpretParams() if interpret else False,
+    )
+
+    def fn(slab, coeff, slab_row, live, rank, table):
+        assert slab_row.shape == (tokens, topk) and coeff.shape == (tokens, topk)
+        assert live.shape == (tokens, topk)
+        # Slot-major [topk, tokens] avoids padding minor dim `topk` to 128 lanes.
+        live_st = jnp.swapaxes(live.astype(jnp.bool_), 0, 1)
+        row_st = jnp.swapaxes(slab_row.astype(jnp.int32), 0, 1)
+        coeff_st = jnp.swapaxes(coeff.astype(jnp.float32), 0, 1)
+        _, packed_row, packed_coeff = lax.sort(
+            (jnp.logical_not(live_st).astype(jnp.int32), row_st, coeff_st),
+            dimension=0,
+            num_keys=1,
+            is_stable=True,
+        )
+        count = jnp.sum(live_st, axis=0).astype(jnp.int32)
+        step_rows = jnp.sum(count.reshape(tokens // tb, tb), axis=1).astype(jnp.int32)
+        return call(
+            rank.reshape(1).astype(jnp.int32),
+            table,
+            count,
+            step_rows,
+            packed_row.reshape(-1),
+            packed_coeff.reshape(-1),
+            slab,
+        )
+
+    return fn
+
+
+def combine_scatter_sparse(
+    slab, coeff, slab_row, live, rank, table, *, axis, interpret=False
+):
+    """Sparse live-only `combine_scatter` skipping unowned EP routed slots.
+
+    `live` is bool `[tokens, topk]` with at least one `True` entry per token
+    (for example the shared expert slot). Produces the exact same output bits
+    as `combine_scatter` when non-live entries have `coeff == 0.0`.
+    """
+    tokens, topk = slab_row.shape
+    hidden = slab.shape[1] * slab.shape[2]
+    cores = rc.cores_of_table(table)
+    return build_sparse(
+        tokens=tokens,
+        topk=topk,
+        hidden=hidden,
+        axis=axis,
+        cores=cores,
+        interpret=interpret,
+    )(slab, coeff, slab_row, live, rank, table)

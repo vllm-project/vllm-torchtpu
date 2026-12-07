@@ -4660,7 +4660,7 @@ class TestTPURaidenConnectorWorker:
         assert worker.get_block_ids_with_load_errors() == set()
         # Re-attempts are paced by the interval; once it has elapsed the
         # next step re-dispatches the prepared call to a submit worker.
-        with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
+        with patch.object(tpu_envs, "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", 0.0):
             assert worker.get_finished() == (set(), set())
         assert "dst-late" not in worker._stage3_pending_submits
         assert "dst-late" in worker._stage3_inflight_submits
@@ -4875,7 +4875,7 @@ class TestTPURaidenConnectorWorker:
         )
         worker._drain_stage3_submit_outcomes()
         assert "dst-late" in worker._stage3_pending_submits
-        with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
+        with patch.object(tpu_envs, "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", 0.0):
             worker._drain_stage3_pending_submits(None)
         _flush_stage3_submits(worker)
         assert worker.get_finished() == (set(), {"dst-late"})

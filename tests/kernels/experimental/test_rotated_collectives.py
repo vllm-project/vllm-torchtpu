@@ -94,7 +94,11 @@ def test_layout_rejects_cores_that_are_not_a_2x2x2_slice(places):
 def test_peers_pair_up_across_one_axis():
     """A peer on the wrong axis or core, or a one-way pairing, would deadlock or
     misroute a phase."""
-    for places in (SHUFFLED, SHUFFLED_8, [((x + 1, 0, z), c) for x in (0, 1) for z in (0, 1) for c in (0, 1)]):
+    for places in (
+        SHUFFLED,
+        SHUFFLED_8,
+        [((x + 1, 0, z), c) for x in (0, 1) for z in (0, 1) for c in (0, 1)],
+    ):
         layout = rc.Layout(places)
         for m, (coords, core) in enumerate(layout.places):
             for axis in (*layout.axes, "c"):
@@ -144,10 +148,13 @@ def test_reduce_scatter_slots_name_the_same_block_on_both_ends(places):
     for m in range(spec.cores):
         mate = t[m, spec.mate]
         for j in range(spec.nsub):
-            own = t[m, spec.rs_own + spec.chips * j : spec.rs_own + spec.chips * (j + 1)]
+            own = t[
+                m, spec.rs_own + spec.chips * j : spec.rs_own + spec.chips * (j + 1)
+            ]
             to_me = t[
                 mate,
-                spec.rs_to_mate + spec.chips * j : spec.rs_to_mate + spec.chips * (j + 1),
+                spec.rs_to_mate + spec.chips * j : spec.rs_to_mate
+                + spec.chips * (j + 1),
             ]
             assert list(to_me) == list(own) and own[0] == m
             assert len(set(own)) == spec.chips
@@ -218,12 +225,18 @@ def on_16_devices():
 
 BASE_KERNEL_CASES = [
     "reduce_scatter",
+    "reduce_scatter_fast",
     "reduce_scatter_chunks",
     "all_gather",
+    "all_gather_vmem",
     "all_gather_many_chunks",
+    "all_gather_many_chunks_vmem",
     "matmul_reduce_scatter",
+    "matmul_reduce_scatter_fast",
     "row_all_gather_fp8",
+    "row_all_gather_fp8_vmem",
     "row_all_gather_bf16",
+    "row_all_gather_bf16_vmem",
 ]
 KERNEL_CASES = [
     *BASE_KERNEL_CASES,
@@ -342,6 +355,16 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         *run(lambda r, x: rc.reduce_scatter(x, r, rs_table, axis=AXIS), x),
         _exact_scatter(x, 1, cores=cores),
     )
+    # Bit-for-bit equality on arbitrary random bf16 (non-integer rounding too!).
+    x_rand = rng.standard_normal((cores, t_one, h_small)).astype(jnp.bfloat16)
+    (rs_ref, rs_fast), rs_races = run(
+        lambda r, x: (
+            rc.reduce_scatter(x, r, rs_table, axis=AXIS),
+            rc.reduce_scatter(x, r, rs_table, axis=AXIS, fast=True),
+        ),
+        x_rand,
+    )
+    result[f"{prefix}reduce_scatter_fast"] = _checked(rs_fast, rs_races, rs_ref)
     rotated = jnp.roll(rs_table, rc.TABLE_WIDTH)
     out, _ = run(lambda r, x: rc.reduce_scatter(x, r, rotated, axis=AXIS), x)
     result[f"{prefix}rotated_rows"] = dict(
@@ -359,37 +382,68 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         _exact_scatter(x, 2, cores=cores),
     )
 
+    ag_x = rng.standard_normal((cores, 16, h_small)).astype(jnp.bfloat16)
     result[f"{prefix}all_gather"] = gather_case(
         lambda r, x: rc.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 16, h_small)).astype(jnp.bfloat16),
+        ag_x,
         chunk=16,
     )
+    result[f"{prefix}all_gather_vmem"] = gather_case(
+        lambda r, x: rc.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        ag_x,
+        chunk=16,
+    )
+    ag_many_0 = rng.standard_normal((cores, 64, 512)).astype(F8)
+    ag_many_1 = rng.standard_normal((cores, 64, h_small)).astype(jnp.bfloat16)
     result[f"{prefix}all_gather_many_chunks"] = gather_case(
         lambda r, *xs: rc.all_gather_many_chunks(xs, r, ag_table, axis=AXIS, chunk=32),
-        rng.standard_normal((cores, 64, 512)).astype(F8),
-        rng.standard_normal((cores, 64, h_small)).astype(jnp.bfloat16),
+        ag_many_0,
+        ag_many_1,
         chunk=32,
     )
+    result[f"{prefix}all_gather_many_chunks_vmem"] = gather_case(
+        lambda r, *xs: rc.all_gather_many_chunks(
+            xs, r, ag_table, axis=AXIS, chunk=32, vmem=True
+        ),
+        ag_many_0,
+        ag_many_1,
+        chunk=32,
+    )
+    rag_fp8 = rng.standard_normal((cores, 24, 3, 128)).astype(F8)
     result[f"{prefix}row_all_gather_fp8"] = gather_case(
         lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 24, 3, 128)).astype(F8),
+        rag_fp8,
         chunk=24,
     )
+    result[f"{prefix}row_all_gather_fp8_vmem"] = gather_case(
+        lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        rag_fp8,
+        chunk=24,
+    )
+    rag_bf16 = rng.standard_normal((cores, 64, 256)).astype(jnp.bfloat16)
     result[f"{prefix}row_all_gather_bf16"] = gather_case(
         lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS),
-        rng.standard_normal((cores, 64, 256)).astype(jnp.bfloat16),
+        rag_bf16,
+        chunk=64,
+    )
+    result[f"{prefix}row_all_gather_bf16_vmem"] = gather_case(
+        lambda r, x: row_all_gather.all_gather(x, r, ag_table, axis=AXIS, vmem=True),
+        rag_bf16,
         chunk=64,
     )
 
     def projection(r, x_q, x_s, w_q, w_s):
         fused = rc.matmul_reduce_scatter(x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS)
+        fused_fast = rc.matmul_reduce_scatter(
+            x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS, fast=True
+        )
         y = jnp.dot(x_q.astype(jnp.float32), w_q.astype(jnp.float32))
         partial = (y * x_s * w_s).astype(jnp.bfloat16)
-        return fused, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
+        return fused, fused_fast, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
 
     w_q = np.broadcast_to(_ints(rng, 3, (256, h_small), F8), (cores, 256, h_small))
     w_s = np.broadcast_to(2.0 ** rng.integers(-4, 1, h_small), (cores, h_small))
-    (fused, separate), races = run(
+    (fused, fused_fast, separate), races = run(
         projection,
         _ints(rng, 3, (cores, t_one, 256), F8),
         (2.0 ** rng.integers(-4, 1, (cores, t_one, 1))).astype(np.float32),
@@ -397,6 +451,7 @@ def _collective_cases(run, rng, places=SHUFFLED, prefix=""):
         w_s.astype(np.float32),
     )
     result[f"{prefix}matmul_reduce_scatter"] = _checked(fused, races, separate)
+    result[f"{prefix}matmul_reduce_scatter_fast"] = _checked(fused_fast, races, fused)
     return result
 
 
@@ -487,5 +542,271 @@ def test_8c_combine_scatter_tpu7x_export_and_axes(monkeypatch):
     assert "moe_combine_scatter_c8_t2048_k9_b32" in exp.mlir_module()
 
 
+def _wide_8c_cases():
+    run = _interpreter(cores=8)
+    rng = np.random.default_rng(3072)
+    rs_table = jnp.asarray(rc.peer_table(SHUFFLED_8, "reduce_scatter"))
+    cs_table = jnp.asarray(combine_scatter.scatter_table(SHUFFLED_8))
+    cores, t_rows, k_dim, hidden = 8, 256, 256, 6144
+    x = _ints(rng, 8, (cores, t_rows, hidden), jnp.bfloat16)
+    rs_res = _checked(
+        *run(
+            lambda r, a: rc.reduce_scatter(a, r, rs_table, axis=AXIS),
+            x,
+            detect_races=False,
+        ),
+        _exact_scatter(x, 1, cores=cores),
+    )
+
+    def proj(r, x_q, x_s, w_q, w_s):
+        fused = rc.matmul_reduce_scatter(x_q, x_s, w_q, w_s, r, rs_table, axis=AXIS)
+        y = jnp.dot(x_q.astype(jnp.float32), w_q.astype(jnp.float32))
+        partial = (y * x_s * w_s).astype(jnp.bfloat16)
+        return fused, rc.reduce_scatter(partial, r, rs_table, axis=AXIS)
+
+    w_q = np.broadcast_to(_ints(rng, 3, (k_dim, hidden), F8), (cores, k_dim, hidden))
+    w_s = np.broadcast_to(2.0 ** rng.integers(-4, 1, hidden), (cores, hidden))
+    (fused, separate), _ = run(
+        proj,
+        _ints(rng, 3, (cores, t_rows, k_dim), F8),
+        (2.0 ** rng.integers(-4, 1, (cores, t_rows, 1))).astype(np.float32),
+        w_q,
+        w_s.astype(np.float32),
+        detect_races=False,
+    )
+    mrs_res = _checked(fused, False, separate)
+
+    tokens, topk, slab_rows = 512, 2, 32
+    slab = _ints(rng, 2, (cores, slab_rows, hidden // rc.LANES, rc.LANES), jnp.bfloat16)
+    coeff = _ints(rng, 2, (cores, tokens, topk), np.float32)
+    slab_row = rng.integers(0, slab_rows, (cores, tokens, topk)).astype(np.int32)
+    picked = np.take_along_axis(
+        np.asarray(slab, np.float32).reshape(cores, slab_rows, 1, hidden),
+        slab_row[..., None],
+        axis=1,
+    )
+    combined = (picked * coeff[..., None]).sum(2)
+    out_cs, _ = run(
+        lambda r, s, c, i: combine_scatter.combine_scatter(
+            s, c, i, r, cs_table, axis=AXIS, interpret=True
+        ),
+        slab,
+        coeff,
+        slab_row,
+        detect_races=False,
+    )
+    cs_res = _checked(out_cs, False, _exact_scatter(combined, 1, cores=cores))
+    print(
+        "RESULT " + json.dumps({"rs": rs_res, "mrs": mrs_res, "cs": cs_res}),
+        flush=True,
+    )
+
+
+def test_8c_wide_w3072_bit_for_bit():
+    """8-core W=3072 (hidden=6144) exercises the >2048 divisor column-tiling path
+    bit-for-bit across reduce_scatter, matmul_reduce_scatter, and combine_scatter."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count=8"
+        " --xla_allow_excess_precision=false",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, __file__, "wide_8"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    got = _result(proc)
+    for k, v in got.items():
+        assert v["equal"], (k, v)
+
+
+def test_combine_scatter_sparse_tpu7x_export(monkeypatch):
+    """Sparse combine_scatter lowers cleanly to TPU_7X for both 8-core (2x2x1)
+    and 16-core (2x2x2) GLM-5.2 chunk shapes."""
+    from jax._src.pallas.mosaic import tpu_info
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    info_7x = tpu_info.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(tpu_info, "get_tpu_info", lambda: info_7x)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info_7x)
+
+    all_devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
+    for cores, places, expected_name in (
+        (8, SHUFFLED_8, "moe_combine_scatter_sparse_c8_t2048_k9_b32"),
+        (16, SHUFFLED, "moe_combine_scatter_sparse_t2048_k9_b32"),
+    ):
+        if len(all_devices) < cores:
+            continue
+        mesh = Mesh(np.array(all_devices[:cores]), (AXIS,))
+        table = jnp.asarray(combine_scatter.scatter_table(places))
+
+        def fn(slab, coeff, slab_row, live, rank, *, _mesh=mesh, _table=table):
+            return jax.shard_map(
+                lambda s, c, i, m, r: combine_scatter.combine_scatter_sparse(
+                    s, c, i, m, r, _table, axis=AXIS
+                ),
+                mesh=_mesh,
+                in_specs=(P(AXIS),) * 5,
+                out_specs=P(AXIS),
+                check_vma=False,
+            )(slab, coeff, slab_row, live, rank)
+
+        exp = jax.export.export(jax.jit(fn), platforms=("tpu",))(
+            jax.ShapeDtypeStruct((cores * 1024, 6144 // 128, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((cores * 2048, 9), jnp.float32),
+            jax.ShapeDtypeStruct((cores * 2048, 9), jnp.int32),
+            jax.ShapeDtypeStruct((cores * 2048, 9), jnp.bool_),
+            jax.ShapeDtypeStruct((cores,), jnp.int32),
+        )
+        assert expected_name in exp.mlir_module()
+
+
+def _sparse_cases(cores):
+    places = SHUFFLED_8 if cores == 8 else SHUFFLED
+    run = _interpreter(cores=cores)
+    rng = np.random.default_rng(700 + cores)
+    nsub = rc.spec_for(cores).nsub
+    tokens, hidden, slab_rows = 512, nsub * rc.LANES, 64
+    table = jnp.asarray(combine_scatter.scatter_table(places))
+    rs_table = jnp.asarray(rc.peer_table(places, "reduce_scatter"))
+    result = {}
+
+    # 1. Bit-for-bit parity vs exact sequential combine + reduce_scatter at
+    #    topk=9 (8 routed + 1 always-live shared expert) with non-trivial bf16
+    #    values, including tokens with 0 local routes and all 8 local routes.
+    topk = 9
+    slab = (
+        rng.standard_normal((cores, slab_rows, hidden // rc.LANES, rc.LANES)) * 0.5
+    ).astype(jnp.bfloat16)
+    route_prob = 0.5 if cores == 8 else 0.25
+    route_live = rng.random((cores, tokens, topk - 1)) < route_prob
+    route_live[:, :16, :] = False
+    route_live[:, 16:32, :] = True
+    live = np.concatenate([route_live, np.ones((cores, tokens, 1), dtype=bool)], axis=2)
+    raw_coeff = rng.uniform(0.05, 0.5, (cores, tokens, topk)).astype(np.float32)
+    coeff = np.where(live, raw_coeff, 0.0).astype(np.float32)
+    slab_row = rng.integers(0, slab_rows, (cores, tokens, topk)).astype(np.int32)
+
+    def _ref_k9(r, s, c, i, m):
+        sparse_out = combine_scatter.combine_scatter_sparse(
+            s, c, i, m, r, table, axis=AXIS, interpret=True
+        )
+        flat_s = s.reshape(slab_rows, hidden)
+        acc = flat_s[i[:, 0]].astype(jnp.float32) * c[:, 0:1]
+        for k in range(1, topk):
+            acc = acc + flat_s[i[:, k]].astype(jnp.float32) * c[:, k : k + 1]
+        ref_out = rc.reduce_scatter(acc.astype(jnp.bfloat16), r, rs_table, axis=AXIS)
+        return sparse_out, ref_out
+
+    (got_sparse, got_ref), _ = run(
+        _ref_k9, slab, coeff, slab_row, live, detect_races=False
+    )
+    result[f"c{cores}_k9_vs_ref"] = dict(equal=_same(got_sparse, got_ref))
+
+    # 2. Direct bit-for-bit parity vs dense combine_scatter at topk=3.
+    topk_d = 3
+    live_d = np.concatenate(
+        [
+            rng.random((cores, tokens, topk_d - 1)) < 0.45,
+            np.ones((cores, tokens, 1), dtype=bool),
+        ],
+        axis=2,
+    )
+    live_d[:, :8, : topk_d - 1] = False
+    live_d[:, 8:16, : topk_d - 1] = True
+    coeff_d = np.where(
+        live_d, rng.uniform(0.05, 0.5, (cores, tokens, topk_d)), 0.0
+    ).astype(np.float32)
+    slab_row_d = rng.integers(0, slab_rows, (cores, tokens, topk_d)).astype(np.int32)
+    (got_sd, got_dense), _ = run(
+        lambda r, s, c, i, m: (
+            combine_scatter.combine_scatter_sparse(
+                s, c, i, m, r, table, axis=AXIS, interpret=True
+            ),
+            combine_scatter.combine_scatter(
+                s, c, i, r, table, axis=AXIS, interpret=True
+            ),
+        ),
+        slab,
+        coeff_d,
+        slab_row_d,
+        live_d,
+        detect_races=False,
+    )
+    result[f"c{cores}_k3_vs_dense"] = dict(equal=_same(got_sd, got_dense))
+
+    # 3. Race-detector check on sparse topk=2 (exercising count=1 and count=2).
+    topk_r = 2
+    slab_r = _ints(
+        rng, 2, (cores, slab_rows, hidden // rc.LANES, rc.LANES), jnp.bfloat16
+    )
+    live_r = np.concatenate(
+        [
+            rng.random((cores, tokens, 1)) < 0.08,
+            np.ones((cores, tokens, 1), dtype=bool),
+        ],
+        axis=2,
+    )
+    live_r[:, :4, 0] = True
+    coeff_r = np.where(
+        live_r, _ints(rng, 2, (cores, tokens, topk_r), np.float32), 0.0
+    ).astype(np.float32)
+    slab_row_r = rng.integers(0, slab_rows, (cores, tokens, topk_r)).astype(np.int32)
+    picked = np.take_along_axis(
+        np.asarray(slab_r, np.float32).reshape(cores, slab_rows, 1, hidden),
+        slab_row_r[..., None],
+        axis=1,
+    )
+    combined = (picked * coeff_r[..., None]).sum(2)
+    out_r, races_r = run(
+        lambda r, s, c, i, m: combine_scatter.combine_scatter_sparse(
+            s, c, i, m, r, table, axis=AXIS, interpret=True
+        ),
+        slab_r,
+        coeff_r,
+        slab_row_r,
+        live_r,
+        detect_races=(cores == 8),
+    )
+    result[f"c{cores}_k2_races"] = _checked(
+        out_r, races_r, _exact_scatter(combined, 1, cores=cores)
+    )
+    print("RESULT " + json.dumps(result), flush=True)
+
+
+@pytest.mark.parametrize("cores", [8, 16], ids=["8c", "16c"])
+def test_combine_scatter_sparse_bit_for_bit(cores):
+    """Sparse combine_scatter matches dense combine_scatter bit-for-bit on 8c
+    and 16c meshes and passes the Pallas TPU interpreter race detector."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={cores}"
+        " --xla_allow_excess_precision=false",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, __file__, f"sparse_{cores}"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    got = _result(proc)
+    for k, v in got.items():
+        assert v["equal"], (k, v)
+        assert not v.get("races", False), (k, v)
+
+
 if __name__ == "__main__":
-    _worker(sys.argv[1])
+    if sys.argv[1] == "wide_8":
+        _wide_8c_cases()
+    elif sys.argv[1].startswith("sparse_"):
+        _sparse_cases(int(sys.argv[1].split("_")[1]))
+    else:
+        _worker(sys.argv[1])

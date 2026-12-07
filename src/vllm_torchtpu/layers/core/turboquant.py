@@ -906,7 +906,24 @@ def quantize_mla_latent(
     """
     x = latent.astype(jnp.float32)
     norm = jnp.sqrt(jnp.sum(x * x, axis=-1, keepdims=True))
-    rot = rotate(x / (norm + _KEY_NORM_EPS), jnp.asarray(tables.hadamard))
+    scale = math.sqrt(MLA_TQ_LATENT_DIM)
+    h_np = np.asarray(tables.hadamard, dtype=np.float32)
+    if latent.dtype == jnp.bfloat16 and np.allclose(
+        np.abs(h_np), 1.0 / scale, atol=1e-6
+    ):
+        # `sqrt(D) * H` has exact `{+1.0, -1.0}` entries in bf16, so a single-pass
+        # bf16 MXU matmul with f32 accumulation matches f32 Precision.HIGHEST to
+        # ~1 ULP while avoiding 6-pass f32 emulation and halving HBM reads of H.
+        h_sign_bf16 = jnp.asarray(np.rint(h_np * scale), dtype=jnp.bfloat16)
+        rot_unnorm = jnp.einsum(
+            "...d,de->...e",
+            latent,
+            h_sign_bf16,
+            preferred_element_type=jnp.float32,
+        )
+        rot = rot_unnorm * (jnp.float32(1.0 / scale) / (norm + _KEY_NORM_EPS))
+    else:
+        rot = rotate(x / (norm + _KEY_NORM_EPS), jnp.asarray(tables.hadamard))
     if is_mla_cubic_codebook(tables.centroids):
         mids = jnp.asarray(tables.midpoints, dtype=jnp.float32)
         codes = jnp.sum(rot[..., None] >= mids, axis=-1).astype(jnp.uint8)
@@ -948,16 +965,24 @@ def quantize_mla_latent(
     return packed, jnp.concatenate([kn_lo, kn_hi], axis=-1)
 
 
+# SWAR shift+add (`(mag << 1) + mag`) vs 32-bit integer multiply (`mag * 3`).
+MLA_TQ_SWAR_SHIFT_ADD = True
+
+
 def unpack_mla_fp8_nibbles_u32(
     codes_u32: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """SWAR unpacks `uint32` words of 4-bit MLA codes into `(lo, hi)` `fp8` bytes."""
     sign_lo = (codes_u32 & jnp.uint32(0x08080808)) << jnp.uint32(4)
     mag_lo = codes_u32 & jnp.uint32(0x07070707)
-    fp8_lo = sign_lo | (mag_lo * jnp.uint32(3) + jnp.uint32(0x02020202))
     sign_hi = codes_u32 & jnp.uint32(0x80808080)
     mag_hi = (codes_u32 >> jnp.uint32(4)) & jnp.uint32(0x07070707)
-    fp8_hi = sign_hi | (mag_hi * jnp.uint32(3) + jnp.uint32(0x02020202))
+    if MLA_TQ_SWAR_SHIFT_ADD:
+        fp8_lo = sign_lo | ((mag_lo << jnp.uint32(1)) + mag_lo + jnp.uint32(0x02020202))
+        fp8_hi = sign_hi | ((mag_hi << jnp.uint32(1)) + mag_hi + jnp.uint32(0x02020202))
+    else:
+        fp8_lo = sign_lo | (mag_lo * jnp.uint32(3) + jnp.uint32(0x02020202))
+        fp8_hi = sign_hi | (mag_hi * jnp.uint32(3) + jnp.uint32(0x02020202))
     return fp8_lo, fp8_hi
 
 
@@ -969,7 +994,12 @@ def _fp8_levels_vreg(code: jax.Array, dtype: Any = jnp.float32) -> jax.Array:
     c = code.astype(jnp.uint32)
     sign = (c & jnp.uint32(0x8)) << jnp.uint32(4)
     mag = c & jnp.uint32(0x7)
-    fp8_u8 = (sign | (mag * jnp.uint32(3) + jnp.uint32(2))).astype(jnp.uint8)
+    scaled = (
+        (mag << jnp.uint32(1)) + mag + jnp.uint32(2)
+        if MLA_TQ_SWAR_SHIFT_ADD
+        else mag * jnp.uint32(3) + jnp.uint32(2)
+    )
+    fp8_u8 = (sign | scaled).astype(jnp.uint8)
     return jax.lax.bitcast_convert_type(fp8_u8, jnp.float8_e4m3fn).astype(dtype)
 
 

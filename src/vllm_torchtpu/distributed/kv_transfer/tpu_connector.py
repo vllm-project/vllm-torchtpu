@@ -116,9 +116,6 @@ _STAGE3_D5_REGISTRATION_WAIT_S = 5.0
 # reshard client's get_request_block_status probe.
 _STAGE3_REGISTRY_STATUS_UNKNOWN = 1
 _STAGE3_REGISTRY_STATUS_CANCELLED = 4
-# Deferred-submit re-attempts ride cheap no-forward steps, which can cycle at
-# kHz while a load waits; rate-limit the controller RPCs per parked request.
-_STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
 _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled"
 # The producer scheduler's register-ahead counters (raiden_stage3_register_ahead
 # events). "preempted_seen" and "aborted_seen" are the scheduler's own counts:
@@ -7384,12 +7381,10 @@ class TPURaidenConnectorWorker:
                     pending.uuid,
                 )
         now = time.time()
+        reattempt_interval_s = tpu_envs.XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S
         for destination_req_id in list(self._stage3_pending_submits):
             pending = self._stage3_pending_submits[destination_req_id]
-            if (
-                now - pending.last_attempt_s
-                < _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
-            ):
+            if now - pending.last_attempt_s < reattempt_interval_s:
                 continue
             del self._stage3_pending_submits[destination_req_id]
             self._dispatch_stage3_load_submit(pending)

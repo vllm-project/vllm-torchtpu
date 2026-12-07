@@ -42,17 +42,19 @@ def dsa_gather_cpu_interpret(
     live_multiple=1,
     live_vec=None,
     live_vec_offset=None,
+    kv_write=None,
+    packed_rope=False,
+    packed_out=False,
     nope_words=128,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
 
     Gathers NoPE rows and banded RoPE quads for `indices`, and poisons rows
-    past the gathered live bound with `0x7F7F7F7F`. It re-derives the live
-    bound and occupancy math of the SparseCore gather. It only needs to be
-    self-consistent: tests compare two kernel paths that both read through
-    this stand-in, so drift in its live-bound math cannot hide a word-layout
-    or merge bug.
+    past the gathered live bound with `0x7F7F7F7F`. Supports `kv_write`,
+    `packed_rope`, `packed_out`, and narrow NoPE (`nope_words == 64`,
+    delta-swapped pairs). It re-derives the live bound and occupancy math of
+    the SparseCore gather.
     """
     if out_size is None:
         out_size = indices.size
@@ -82,31 +84,100 @@ def dsa_gather_cpu_interpret(
         gathered = jnp.minimum((lb if guard_tail else ob * num_owners) * occ, out_size)
     else:
         gathered = jnp.int32(out_size)
+    rope_words = (
+        native_sc_gather.PACKED_ROPE_WORDS
+        if packed_rope
+        else native_sc_gather.ROPE_WORDS
+    )
+    nope_flat = nope_cache.reshape(-1, nope_words)
+    rope_flat = rope_cache.reshape(-1, rope_words)
+    if kv_write is not None:
+        write_rows = (
+            kv_write
+            if isinstance(kv_write, jax.Array)
+            else native_sc_gather.pack_write_rows(*kv_write)
+        )
+        tp = write_rows.shape[0] // native_sc_gather.WRITE_PARTS
+        dst = write_rows[2 * tp : 3 * tp, 0].astype(jnp.int32) - 1
+        num_rows = nope_flat.shape[0]
+        nope_src = write_rows[:tp, :nope_words]
+        rope_src = write_rows[tp : 2 * tp, :rope_words]
+
+        def _write_step(i, carry):
+            nf, rf = carry
+            d = dst[i]
+            ok = (d >= 0) & (d < num_rows)
+            sd = jnp.clip(d, 0, num_rows - 1)
+            nf = nf.at[sd].set(jnp.where(ok, nope_src[i], nf[sd]))
+            rf = rf.at[sd].set(jnp.where(ok, rope_src[i], rf[sd]))
+            return nf, rf
+
+        nope_flat, rope_flat = jax.lax.fori_loop(
+            0, tp, _write_step, (nope_flat, rope_flat)
+        )
     poison = np.uint32(0x7F7F7F7F)
     flat_idx = indices.reshape(-1)[:out_size]
-    nope_flat = nope_cache.reshape(-1, nope_words)
-    rope_flat = rope_cache.reshape(-1, native_sc_gather.ROPE_WORDS)
     safe = jnp.clip(flat_idx, 0, nope_flat.shape[0] - 1)
-    nope_out = jnp.where(
-        jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
-        nope_flat[safe],
-        poison,
-    )
+    if nope_words == 64:
+        gathered_raw = nope_flat[safe]
+        x, y = native_sc_gather._delta_swap(
+            gathered_raw[0::2], gathered_raw[1::2], 16, jnp.uint32(0x0000FFFF)
+        )
+        nope_paired = jnp.concatenate([x, y], axis=-1)
+        nope_out = jnp.where(
+            jnp.arange(out_size // 2, dtype=jnp.int32)[:, None] < (gathered // 2),
+            nope_paired,
+            poison,
+        )
+    else:
+        nope_out = jnp.where(
+            jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
+            nope_flat[safe],
+            poison,
+        )
     quads = rope_flat[safe].reshape(
         out_size // native_sc_gather.ROPE_PACKING,
         native_sc_gather.ROPE_PACKING,
-        native_sc_gather.ROPE_WORDS,
+        rope_words,
     )
     bands = native_sc_gather.transpose_quad(
         [quads[:, s, :] for s in range(native_sc_gather.ROPE_PACKING)]
     )
-    rope_out = jnp.concatenate(bands, axis=-1)
-    rope_out = jnp.where(
-        jnp.arange(rope_out.shape[0], dtype=jnp.int32)[:, None]
-        < (gathered // native_sc_gather.ROPE_PACKING),
-        rope_out,
-        poison,
-    )
+    rope_quads = jnp.concatenate(bands, axis=-1)
+    if packed_out:
+        rope_atoms = rope_quads.reshape(
+            -1, native_sc_gather.QUADS_PER_ATOM, rope_quads.shape[-1]
+        )
+        half = native_sc_gather.PACKED_OUT_ROWS
+        rope_out = jnp.concatenate(
+            [
+                rope_atoms[:, :half, : native_sc_gather.QUAD_ROPE_WORDS],
+                rope_atoms[:, half:, : native_sc_gather.QUAD_ROPE_WORDS],
+            ],
+            axis=-1,
+        ).reshape(-1, 128)
+        rope_out = jnp.where(
+            jnp.arange(rope_out.shape[0], dtype=jnp.int32)[:, None]
+            < (gathered // (2 * native_sc_gather.ROPE_PACKING)),
+            rope_out,
+            poison,
+        )
+    else:
+        if rope_quads.shape[-1] < 128:
+            rope_quads = jnp.pad(rope_quads, ((0, 0), (0, 128 - rope_quads.shape[-1])))
+        rope_out = jnp.where(
+            jnp.arange(rope_quads.shape[0], dtype=jnp.int32)[:, None]
+            < (gathered // native_sc_gather.ROPE_PACKING),
+            rope_quads,
+            poison,
+        )
+    if kv_write is not None:
+        return (
+            nope_out,
+            rope_out,
+            nope_flat.reshape(nope_cache.shape),
+            rope_flat.reshape(rope_cache.shape),
+        )
     return nope_out, rope_out
 
 

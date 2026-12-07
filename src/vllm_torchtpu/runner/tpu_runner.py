@@ -164,6 +164,9 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 from vllm_torchtpu.layers.adapter.sample.vocab_parallel_verify import (
     vocab_parallel_spec_verify,
 )
+from vllm_torchtpu.layers.adapter.sample.vp_spec_verify_ops import (
+    prebuild_vp_spec_verify_ops,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -1361,6 +1364,9 @@ class TPUModelRunner(GPUModelRunner):
             if "TPU_SAMPLER_VP_UNIFORM_SLICE" in os.environ
             else True
         )
+        self._vp_topp_low_skip_bits = int(envs.TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS)
+        self._vp_small_coll = bool(envs.TPU_SAMPLER_VP_SMALL_COLL)
+        self._vp_shard_rng = bool(envs.TPU_SAMPLER_VP_SHARD_RNG)
         self._vp_head: vocab_parallel_target.VocabShardHead | None = None
         self._sampling_params_fast_cache: tuple | None = None
 
@@ -6617,6 +6623,8 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         head = self._vp_head
+        if self._vp_small_coll and logits.device.type == "tpu":
+            prebuild_vp_spec_verify_ops()
         num_reqs = md.bonus_logits_indices.shape[0]
         temperatures, _, top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, logits, padded_num_reqs=num_reqs
@@ -6688,6 +6696,9 @@ class TPUModelRunner(GPUModelRunner):
             "radix_bits": self._vp_radix_bits,
             "graph_rng": self._sampler_graph_rng,
             "uniform_slice": self._vp_uniform_slice,
+            "topp_low_skip_bits": self._vp_topp_low_skip_bits,
+            "use_small_coll": self._vp_small_coll,
+            "shard_rng": self._vp_shard_rng,
         }
 
     @torch.no_grad()
@@ -9365,6 +9376,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.device.index or 0
             ]
             default_gen_state = default_gen.get_state()
+        if self._vp_small_coll and self.device.type == "tpu":
+            prebuild_vp_spec_verify_ops()
         kwargs = self._spec_verify_on_shard_kwargs()
         with self._precompile_timed("vocab-parallel target verify"):
             token_inputs: tuple[torch.Tensor, ...] = ()
@@ -11927,6 +11940,9 @@ class TPUModelRunner(GPUModelRunner):
         graph_rng: bool = False,
         verify_rows: int = 0,
         uniform_slice: bool = False,
+        topp_low_skip_bits: int = 0,
+        use_small_coll: bool = False,
+        shard_rng: bool = False,
     ) -> torch.Tensor:
         """The non-greedy verify of one chunk from this rank's logit shard
         (TPU_SAMPLER_VOCAB_PARALLEL_TARGET); holds TP collectives, so every
@@ -11934,25 +11950,40 @@ class TPUModelRunner(GPUModelRunner):
         TPU_SAMPLER_GRAPH_RNG): draw bonus_u, accept_u and recover_u here from
         the default generator, at the shapes and in the order of the unfused
         path. ``uniform_slice`` (static, TPU_SAMPLER_VP_UNIFORM_SLICE): slice
-        the shard's uniform columns along the last dimension."""
+        the shard's uniform columns along the last dimension. ``use_small_coll``
+        (static, TPU_SAMPLER_VP_SMALL_COLL): route the verify's small f32
+        collectives through the Pallas small collectives. ``shard_rng``
+        (static, TPU_SAMPLER_VP_SHARD_RNG, with ``graph_rng``): draw a 4-word
+        shared key instead of full-vocab uniforms and expand only this rank's
+        columns from it."""
+        rng_key: torch.Tensor | None = None
         if graph_rng:
             device = shard_logits.device
-            bonus_u = torch.rand(
-                (bonus_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
-            accept_u = torch.rand(
-                draft_token_ids.shape, dtype=torch.float32, device=device
-            )
-            recover_u = torch.rand(
-                (target_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
+            if shard_rng:
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                rng_key = torch.rand((4,), dtype=torch.float32, device=device).view(
+                    torch.int32
+                )
+            else:
+                bonus_u = torch.rand(
+                    (bonus_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                recover_u = torch.rand(
+                    (target_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
         assert accept_u is not None
-        assert recover_u is not None
-        assert bonus_u is not None
+        if rng_key is None:
+            assert recover_u is not None
+            assert bonus_u is not None
         return vocab_parallel_spec_verify(
             shard_logits,
             target_logits_indices,
@@ -11976,6 +12007,9 @@ class TPUModelRunner(GPUModelRunner):
             SAMPLING_EPS,
             verify_rows,
             uniform_slice,
+            topp_low_skip_bits=topp_low_skip_bits,
+            use_small_coll=use_small_coll,
+            rng_key=rng_key,
         )
 
     @helper_compile("spec_logprob_row_tokens")

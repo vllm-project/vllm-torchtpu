@@ -764,14 +764,15 @@ def test_prebuild_builds_both_unscaled_and_scaled_uv_ops(monkeypatch):
     monkeypatch.setattr(
         op,
         "_build_uv_matmul_all_reduce",
-        lambda mesh, waves, max_m, scaled=False: (
-            built_uv.append(scaled) or ("uv_scaled" if scaled else "uv_unscaled")
+        lambda mesh, waves, max_m, scaled=False, **kw: (
+            built_uv.append((scaled, kw.get("fast_pairs", False)))
+            or ("uv_scaled" if scaled else "uv_unscaled")
         ),
     )
     monkeypatch.setattr(ps, "get_dp_group", lambda: group)
     monkeypatch.setattr(ps, "get_tp_group", lambda: group)
     op.prebuild(HIDDEN)
-    assert built_uv == [False, True]
+    assert built_uv == [(False, False), (True, False)]
     assert op._UV_MM_AR_OP == "uv_unscaled"
     assert op._UV_SCALED_MM_AR_OP == "uv_scaled"
 
@@ -928,7 +929,7 @@ def _setup_dp2_tp8_prebuild(
     monkeypatch.setattr(
         op,
         "_build_matmul_all_reduce",
-        lambda mesh, waves, max_m, lane_axis=None: (
+        lambda mesh, waves, max_m, lane_axis=None, **_kw: (
             recorded["mm"].append((mesh.shape, waves, max_m, lane_axis))
             or Mock(name="mm_ar")
         ),
@@ -936,7 +937,7 @@ def _setup_dp2_tp8_prebuild(
     monkeypatch.setattr(
         op,
         "_build_uv_matmul_all_reduce",
-        lambda mesh, waves, max_m, scaled=False, lane_axis=None: (
+        lambda mesh, waves, max_m, scaled=False, lane_axis=None, **_kw: (
             recorded["uv"].append((mesh.shape, waves, max_m, scaled, lane_axis))
             or Mock(name=f"uv_{scaled}")
         ),

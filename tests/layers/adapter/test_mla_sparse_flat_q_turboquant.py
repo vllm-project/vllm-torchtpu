@@ -129,3 +129,157 @@ def test_helper_follows_flag_for_other_caches(cache_dtype, monkeypatch):
     assert attn_mod.sparse_flat_q_enabled(layer) is True
     monkeypatch.delenv("TPU_MLA_SPARSE_FLAT_Q", raising=False)
     assert attn_mod.sparse_flat_q_enabled(layer) is False
+
+
+@pytest.mark.parametrize(
+    "cache_dtype",
+    ["turboquant_4bit_nc", "fp8", "fp8_e4m3", "fp8_ds_mla", "auto", None],
+)
+def test_fused_qb_flat_q_helper_enabled_for_mla_turboquant_and_fp8(
+    cache_dtype, monkeypatch
+):
+    """TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q is enabled on `turboquant_4bit_nc`
+    as well as FP8 / auto KV caches without emitting any warning."""
+    fake = MagicMock()
+    monkeypatch.setattr(attn_mod, "logger", fake)
+    layer = MagicMock(kv_cache_dtype=cache_dtype)
+    monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", "1")
+    assert attn_mod.fused_qb_flat_q_enabled(layer) is True
+    assert not fake.warning_once.called
+    monkeypatch.delenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", raising=False)
+    assert attn_mod.fused_qb_flat_q_enabled(layer) is False
+
+
+@pytest.mark.parametrize(
+    "cache_dtype",
+    ["turboquant_k8v4", "turboquant_k3v4_nc", "turboquant_3bit_nc"],
+)
+def test_fused_qb_flat_q_helper_off_for_non_mla_turboquant_dtypes(
+    cache_dtype, monkeypatch
+):
+    """Non-MLA TurboQuant presets warn once and fall back to 3-D."""
+    fake = MagicMock()
+    monkeypatch.setattr(attn_mod, "logger", fake)
+    layer = MagicMock(kv_cache_dtype=cache_dtype)
+    monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", "1")
+    assert attn_mod.fused_qb_flat_q_enabled(layer) is False
+    assert fake.warning_once.called
+
+
+@pytest.mark.parametrize("decode_tokens", [16, 128])
+def test_turboquant_decode_unaffected_by_prefill_fused_qb_flat_q(
+    decode_tokens, monkeypatch
+):
+    """Decode buckets (`T <= 128`) on `turboquant_4bit_nc` stay 100% 3-D and
+    bit-identical when `TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q=1`."""
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+    monkeypatch.setenv("TPU_MLA_SPARSE_SPLIT_Q", "1")
+    monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB", "1")
+    monkeypatch.setenv("TPU_MLA_ABSORB_Q_FROM_HEAD", "1")
+
+    def run_decode(flat_prefill: bool):
+        if flat_prefill:
+            monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", "1")
+        else:
+            monkeypatch.delenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", raising=False)
+        hidden, positions = _inputs(decode_tokens, seed=29)
+        w = _wrapper(heads=HEADS, group_size=GROUP, rank_in_group=0)
+        w.permute_rope_to_half_split()
+        w.decode_prologue = True
+        w.mla_attn = MagicMock(return_value=torch.zeros((decode_tokens, HEADS * V_DIM)))
+        w.mla_attn.kv_cache_dtype = TQ_DTYPE
+        w.mla_attn.W_UK_T_dcp_qrep = torch.zeros(HEADS * GROUP, 192, 512)
+        w.mla_attn.W_UK_T_dcp_qrep_scale = None
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            VllmMultiHeadLatentAttentionWrapper.forward(
+                w, positions=positions, hidden_states=hidden
+            )
+        finally:
+            torch.set_num_threads(threads)
+        kw = w.mla_attn.call_args.kwargs
+        return kw["q_dcp_replicated"], kw["ql_nope_absorbed"]
+
+    rep_on, abs_on = run_decode(True)
+    rep_off, abs_off = run_decode(False)
+    assert abs_on is None and abs_off is None
+    assert rep_on[0].dim() == 3 and rep_on[1].dim() == 3
+    for got, want in zip(rep_on, rep_off):
+        assert got.shape == want.shape
+        assert torch.equal(got, want)
+
+
+def test_turboquant_prefill_standalone_emits_flat_2d_q(monkeypatch):
+    """Prefill (`T = 512 > 128`) on `turboquant_4bit_nc` with
+    `TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q=1` routes standalone prefill through
+    `_STANDALONE_FUSED_QB_ABSORB_FLAT_OP` and hands 2-D `ql_nope_absorbed`
+    `[T, H * 512]` + 2-D `q` `[T, H * 128]` to `mla_attn` without warning."""
+    from types import SimpleNamespace
+
+    from vllm.compilation import backends as vllm_compilation_backends
+
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mao
+
+    tokens = 512
+    total_heads = HEADS * GROUP
+    fake_log = MagicMock()
+    monkeypatch.setattr(attn_mod, "logger", fake_log)
+    monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB", "1")
+    monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", "1")
+    monkeypatch.setenv("TPU_MLA_ABSORB_Q_FROM_HEAD", "1")
+    monkeypatch.setenv("TPU_MLA_SPARSE_SPLIT_Q", "1")
+    monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
+
+    hidden, positions = _inputs(tokens, seed=37)
+    w = _wrapper(heads=HEADS, group_size=GROUP, rank_in_group=0)
+    w.permute_rope_to_half_split()
+    w.decode_prologue = True
+    w.mla_attn = MagicMock(return_value=torch.zeros((tokens, HEADS * V_DIM)))
+    w.mla_attn.kv_cache_dtype = TQ_DTYPE
+    w.mla_attn.W_UK_T_dcp_qrep = torch.zeros(total_heads, 192, 512)
+    w.mla_attn.W_UK_T_dcp_qrep_scale = None
+    w.q_b_proj.weight_scale = torch.ones(total_heads * QK, dtype=torch.float32)
+
+    class _FakeTPUNorm(torch.nn.Module):
+        def forward(self, x):
+            return SimpleNamespace(
+                device=SimpleNamespace(type="tpu"),
+                dtype=torch.bfloat16,
+                dim=lambda: 2,
+                shape=(tokens, x.shape[-1]),
+            )
+
+    w.q_a_layernorm = _FakeTPUNorm()
+    monkeypatch.setattr(mao, "is_xla_fp8_projection", lambda layer: True)
+    flat_calls = []
+    monkeypatch.setattr(
+        mao,
+        "_STANDALONE_FUSED_QB_ABSORB_FLAT_OP",
+        lambda qc, wq, sq, wuk: (
+            flat_calls.append(qc.shape),
+            (
+                torch.zeros(tokens, total_heads * 512, dtype=hidden.dtype),
+                torch.zeros(tokens, total_heads * 128, dtype=hidden.dtype),
+            ),
+        )[1],
+    )
+    monkeypatch.setattr(
+        mao,
+        "_STANDALONE_FUSED_QB_ABSORB_OP",
+        lambda *a: pytest.fail("3-D standalone op should not run on TQ flat Q"),
+    )
+
+    VllmMultiHeadLatentAttentionWrapper.forward(
+        w, positions=positions, hidden_states=hidden
+    )
+    assert len(flat_calls) == 1
+    assert not fake_log.warning_once.called
+    kw = w.mla_attn.call_args.kwargs
+    assert kw["ql_nope_absorbed"].shape == (tokens, total_heads * 512)
+    q_nope_rep, q_pe_rep, tab_rep = kw["q_dcp_replicated"]
+    assert q_nope_rep.shape == (tokens, total_heads * 128)
+    assert q_pe_rep.shape == (tokens, total_heads * 128)
+    assert tab_rep.shape == (tokens, 2, 128)

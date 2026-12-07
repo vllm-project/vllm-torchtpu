@@ -189,7 +189,7 @@ def _a2a_case(b, kind, seed):
     return jnp.asarray(s), jnp.full((b,), N_A2A, jnp.int32)
 
 
-@pytest.mark.parametrize("b", [8, 16])
+@pytest.mark.parametrize("b", [6, 8, 10, 12, 14, 16])
 @pytest.mark.parametrize("kind", ["relu", "ties"])
 def test_coop_v2_a2a_stage2_is_bitwise(b, kind):
     _require_sparsecore()
@@ -217,7 +217,16 @@ def test_coop_v2_engages_through_the_a2a_dispatcher(monkeypatch):
     exactly on the allow-listed shapes."""
     _require_sparsecore()
     monkeypatch.setattr(envs, "TPU_SC_TOPK_COOP_V2", True)
-    for b, engaged in ((8, True), (16, True), (32, False), (4, False)):
+    for b, engaged in (
+        (6, True),
+        (8, True),
+        (10, True),
+        (12, True),
+        (14, True),
+        (16, True),
+        (32, False),
+        (4, False),
+    ):
         scores = jnp.zeros((b, N_A2A), jnp.float32)
         lens = jnp.full((b,), N_A2A, jnp.int32)
         txt = (

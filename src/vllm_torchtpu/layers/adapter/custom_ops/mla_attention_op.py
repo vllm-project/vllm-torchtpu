@@ -89,6 +89,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
     _retain_buffers,
+    fused_qb_flat_q_enabled,
     sparse_flat_q_enabled,
     uses_query_replication,
     uv_before_merge_runs,
@@ -145,6 +146,8 @@ def _standalone_fused_qb_absorb_jax(
     w_qb: jax.Array,
     s_qb: jax.Array,
     w_uk_t: jax.Array,
+    *,
+    flat_out: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Standalone `q_b_proj + absorb_q_head` for prefill layers without a
     token split (e.g. dense MLP layers 0..2 or when TPU_PREFILL_SEQ_PARALLEL=0)."""
@@ -162,10 +165,22 @@ def _standalone_fused_qb_absorb_jax(
 
     q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
     w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
-    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
-        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16)
+    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out):
+        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out)
     q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
-    return absorb_q_head(q_proj, w_uk_bf16)
+    ql_nope, q_pe = absorb_q_head(q_proj, w_uk_bf16)
+    if flat_out:
+        return ql_nope.reshape(ql_nope.shape[0], -1), q_pe.reshape(q_pe.shape[0], -1)
+    return ql_nope, q_pe
+
+
+def _standalone_fused_qb_absorb_flat_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _standalone_fused_qb_absorb_jax(q_c, w_qb, s_qb, w_uk_t, flat_out=True)
 
 
 def _fake_standalone_fused_qb_absorb(
@@ -183,10 +198,31 @@ def _fake_standalone_fused_qb_absorb(
     )
 
 
+def _fake_standalone_fused_qb_absorb_flat(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del w_qb, s_qb
+    t = q_c.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        q_c.new_empty((t, heads * rank_dim)),
+        q_c.new_empty((t, heads * HEAD_TAIL_LANES)),
+    )
+
+
 _STANDALONE_FUSED_QB_ABSORB_OP = pallas.jax_op(
     "pallas::mla_standalone_fused_qb_absorb", _standalone_fused_qb_absorb_jax
 )
 _STANDALONE_FUSED_QB_ABSORB_OP.register_fake(_fake_standalone_fused_qb_absorb)
+
+_STANDALONE_FUSED_QB_ABSORB_FLAT_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb_flat",
+    _standalone_fused_qb_absorb_flat_jax,
+)
+_STANDALONE_FUSED_QB_ABSORB_FLAT_OP.register_fake(_fake_standalone_fused_qb_absorb_flat)
 
 
 def _standalone_prequant_fused_qb_absorb_jax(
@@ -239,6 +275,337 @@ _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
 _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
     _fake_standalone_prequant_fused_qb_absorb
 )
+
+_DECODE_QB_PAIRS_OPS: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_decode_qb_absorb_pairs_op(
+    mesh: Any,
+    world: int,
+    lane_axis: str | None,
+    multi_lane: bool,
+    *,
+    prequant: bool,
+):
+    """Build or fetch the sharded 2-way intra-chip head-sharded `fused_qb_absorb` op."""
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_full,
+        can_use_fused_qb_absorb,
+        can_use_fused_qb_absorb_chip_pairs,
+        fused_qb_absorb,
+        fused_qb_absorb_chip_pairs,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        xla_prequantized_matmul,
+    )
+
+    key = (id(mesh), world, lane_axis, multi_lane, prequant)
+    cached = _DECODE_QB_PAIRS_OPS.get(key)
+    if cached is not None:
+        return cached
+
+    spec = P(DCP_AXIS_NAME)
+    out_specs = (spec, spec)
+    eff_lane_axis = (
+        lane_axis if (lane_axis is not None and lane_axis in mesh.axis_names) else None
+    )
+
+    if prequant:
+
+        def _body_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane=None):
+            q_s_f32 = (
+                q_scale if q_scale.dtype == jnp.float32 else q_scale.astype(jnp.float32)
+            )
+            s_qb_f32 = s_qb if s_qb.dtype == jnp.float32 else s_qb.astype(jnp.float32)
+            w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+            if can_use_fused_qb_absorb_chip_pairs(
+                q_q,
+                w_qb,
+                s_qb_f32,
+                w_uk_bf16,
+                num_cores=world,
+                prequant=True,
+                q_scale=q_s_f32,
+            ):
+                return fused_qb_absorb_chip_pairs(
+                    q_q,
+                    w_qb,
+                    s_qb_f32,
+                    w_uk_bf16,
+                    rank,
+                    num_cores=world,
+                    axis=DCP_AXIS_NAME,
+                    lane_axis=eff_lane_axis,
+                    lane=lane,
+                    q_scale=q_s_f32,
+                )
+            q_s_1d = (
+                q_s_f32[:, 0]
+                if (q_s_f32.ndim == 2 and q_s_f32.shape[1] > 1)
+                else q_s_f32.reshape(-1)
+            )
+            s_qb_1d = s_qb_f32.reshape(-1)
+            if can_use_fused_qb_absorb(
+                q_q, q_s_1d, w_qb, s_qb_1d, w_uk_bf16, min_tokens=16
+            ):
+                return fused_qb_absorb(q_q, q_s_1d, w_qb, s_qb_1d, w_uk_bf16)
+            q_proj = xla_prequantized_matmul(
+                q_q, q_s_1d.reshape(q_q.shape[0], 1), w_qb, s_qb_1d, jnp.bfloat16
+            )
+            return absorb_q_full(q_proj, w_uk_bf16)
+
+        if multi_lane:
+            in_specs = (spec,) * 7
+
+            def fn_pq(
+                q_q: jax.Array,
+                q_scale: jax.Array,
+                w_qb: jax.Array,
+                s_qb: jax.Array,
+                w_uk_t: jax.Array,
+                rank: jax.Array,
+                lane: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return jax.shard_map(
+                    _body_pq,
+                    mesh=mesh,
+                    in_specs=in_specs,
+                    out_specs=out_specs,
+                    check_vma=False,
+                )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane)
+
+            def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane):
+                del q_scale, w_qb, s_qb, rank, lane
+                t = q_q.shape[0]
+                heads, _, rank_dim = w_uk_t.shape
+                return (
+                    w_uk_t.new_empty((t, heads, rank_dim)),
+                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+                )
+
+            op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_l_{world}"
+        else:
+            in_specs = (spec,) * 6
+
+            def fn_pq(
+                q_q: jax.Array,
+                q_scale: jax.Array,
+                w_qb: jax.Array,
+                s_qb: jax.Array,
+                w_uk_t: jax.Array,
+                rank: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return jax.shard_map(
+                    lambda a, b, c, d, e, rk: _body_pq(a, b, c, d, e, rk),
+                    mesh=mesh,
+                    in_specs=in_specs,
+                    out_specs=out_specs,
+                    check_vma=False,
+                )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank)
+
+            def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank):
+                del q_scale, w_qb, s_qb, rank
+                t = q_q.shape[0]
+                heads, _, rank_dim = w_uk_t.shape
+                return (
+                    w_uk_t.new_empty((t, heads, rank_dim)),
+                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+                )
+
+            op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_{world}"
+
+        op = sharded_jax_op(
+            op_name,
+            fn_pq,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=out_specs,
+            fake=fake_pq,
+        )
+    else:
+
+        def _body_bf16(q_c, w_qb, s_qb, w_uk_t, rank, lane=None):
+            s_qb_f32 = s_qb if s_qb.dtype == jnp.float32 else s_qb.astype(jnp.float32)
+            w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+            if can_use_fused_qb_absorb_chip_pairs(
+                q_c,
+                w_qb,
+                s_qb_f32,
+                w_uk_bf16,
+                num_cores=world,
+                prequant=False,
+            ):
+                return fused_qb_absorb_chip_pairs(
+                    q_c,
+                    w_qb,
+                    s_qb_f32,
+                    w_uk_bf16,
+                    rank,
+                    num_cores=world,
+                    axis=DCP_AXIS_NAME,
+                    lane_axis=eff_lane_axis,
+                    lane=lane,
+                )
+            s_qb_1d = s_qb_f32.reshape(-1)
+            q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+            q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb_1d, jnp.bfloat16)
+            return absorb_q_full(q_proj, w_uk_bf16)
+
+        if multi_lane:
+            in_specs = (spec,) * 6
+
+            def fn_bf16(
+                q_c: jax.Array,
+                w_qb: jax.Array,
+                s_qb: jax.Array,
+                w_uk_t: jax.Array,
+                rank: jax.Array,
+                lane: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return jax.shard_map(
+                    _body_bf16,
+                    mesh=mesh,
+                    in_specs=in_specs,
+                    out_specs=out_specs,
+                    check_vma=False,
+                )(q_c, w_qb, s_qb, w_uk_t, rank, lane)
+
+            def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank, lane):
+                del w_qb, s_qb, rank, lane
+                t = q_c.shape[0]
+                heads, _, rank_dim = w_uk_t.shape
+                return (
+                    w_uk_t.new_empty((t, heads, rank_dim)),
+                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+                )
+
+            op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_l_{world}"
+        else:
+            in_specs = (spec,) * 5
+
+            def fn_bf16(
+                q_c: jax.Array,
+                w_qb: jax.Array,
+                s_qb: jax.Array,
+                w_uk_t: jax.Array,
+                rank: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return jax.shard_map(
+                    lambda a, b, c, d, rk: _body_bf16(a, b, c, d, rk),
+                    mesh=mesh,
+                    in_specs=in_specs,
+                    out_specs=out_specs,
+                    check_vma=False,
+                )(q_c, w_qb, s_qb, w_uk_t, rank)
+
+            def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank):
+                del w_qb, s_qb, rank
+                t = q_c.shape[0]
+                heads, _, rank_dim = w_uk_t.shape
+                return (
+                    w_uk_t.new_empty((t, heads, rank_dim)),
+                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+                )
+
+            op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_{world}"
+
+        op = sharded_jax_op(
+            op_name,
+            fn_bf16,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=out_specs,
+            fake=fake_bf16,
+        )
+
+    _DECODE_QB_PAIRS_OPS[key] = op
+    return op
+
+
+def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
+    """TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: arm standalone decode MLA wrappers
+    to shard `q_b_proj + absorb_q` 2-way across each physical TPU chip's two
+    cores (zero ICI traffic, 2x weight HBM reduction). Call on the target model
+    only, after post-load hooks and before warmup."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from vllm_torchtpu.distributed.dcp import DCP_LANE_AXIS_NAME
+    from vllm_torchtpu.layers.adapter.cp_mla_attention import _dcp_chip_pairs_ok
+
+    dcp_group = get_dcp_group()
+    if dcp_group is None:
+        return 0
+    world = int(dcp_group.world_size)
+    if world < 2 or world % 2 != 0:
+        return 0
+    tp_group = get_tp_group()
+    if tuple(int(r) for r in tp_group.ranks) != tuple(int(r) for r in dcp_group.ranks):
+        return 0
+    mesh = get_or_create_dcp_mesh()
+    if int(mesh.shape[DCP_AXIS_NAME]) != world or not _dcp_chip_pairs_ok(
+        mesh, dcp_group
+    ):
+        return 0
+
+    lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
+    lane_axis = lane_axes[0] if lane_axes else DCP_LANE_AXIS_NAME
+    multi_lane = lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1
+    rank_t = dcp_rank_operand(torch.device("tpu"))
+    lane_t = dcp_lane_operand(torch.device("tpu")) if multi_lane else None
+
+    op_pq = _get_decode_qb_absorb_pairs_op(
+        mesh, world, lane_axis, multi_lane, prequant=True
+    )
+    op_bf16 = _get_decode_qb_absorb_pairs_op(
+        mesh, world, lane_axis, multi_lane, prequant=False
+    )
+
+    n = 0
+    for w in model.modules():
+        if not isinstance(w, VllmTPUMultiHeadLatentAttentionWrapper):
+            continue
+        if (
+            not w.dcp_q_replicate
+            or w.q_b_proj is None
+            or not getattr(w, "decode_prologue", False)
+            or not getattr(w, "_rope_neox_permuted", False)
+            or w.qk_head_dim % 128 != 0
+            or (
+                w.qb_absorb_overlap
+                and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk)
+            )
+            or (
+                w.qb_overlap
+                and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk)
+            )
+        ):
+            continue
+        w_uk_t = _w_uk_t_for_absorb(w.mla_attn, w.dcp_q_replicate)
+        if w_uk_t is None or w_uk_t.shape[0] % 32 != 0:
+            continue
+        operands = _qb_absorb_operands(w.q_b_proj, use_prequant=True)
+        if operands is None or operands[2] != "prequant":
+            continue
+        _, qb_s, _ = operands
+        w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
+        if lane_t is not None:
+            w.register_buffer("_qb_pairs_lane", lane_t, persistent=False)
+        w.register_buffer(
+            "_qb_pairs_sqb",
+            qb_s.detach().float().reshape(1, -1).clone(),
+            persistent=False,
+        )
+        w._qb_pairs_op_pq = op_pq
+        w._qb_pairs_op_bf16 = op_bf16
+        n += 1
+    return n
+
 
 # Skip indexer scoring when every sequence in the batch is shorter than
 # `index_topk`, where the top-k is the identity and the scores decide nothing.
@@ -1242,6 +1609,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 kv_cache_mode,
                 verify_share_cfg,
                 scheduling_group_slot,
+                envs.TPU_SC_TOPK_COOP_V2,
+                envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
             ),
             build_op,
         )
@@ -3345,6 +3714,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     # prefill_token_split (TPU_PREFILL_LATENT_GATHER_FP8).
     _nq_slot: PrequantSlot | None
     _nq_qb_slot: PrequantSlot | None
+    _qb_pairs_op_pq: Any = None
+    _qb_pairs_op_bf16: Any = None
     fp8_q_latent_projections: int
 
     def __init__(
@@ -3508,6 +3879,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # are in half-split order, which is what switches `forward` to NeoX
         # rope -- the two can never disagree.
         self._rope_neox_permuted = False
+        self._qb_pairs_op_pq: Any = None
+        self._qb_pairs_op_bf16: Any = None
         # Both permutes are on by default; a rope they cannot reorder keeps
         # the interleaved layout unless the env was set explicitly.
         if envs.TPU_MLA_ROPE_NEOX_PERMUTE:
@@ -3571,6 +3944,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
+    def _want_fused_qb_flat_q(self) -> bool:
+        return (
+            bool(getattr(self, "is_sparse", False))
+            and bool(getattr(self, "dcp_q_replicate", False))
+            and bool(envs.TPU_MLA_SPARSE_SPLIT_Q)
+            and fused_qb_flat_q_enabled(self.mla_attn)
+        )
+
     def _norm_and_gather_latents(
         self, qkv_lora, hidden_states, tokens, token_split, llama_4_scaling=None
     ):
@@ -3606,11 +3987,20 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
         if count and (w_uk_t is not None or want_quant):
             projections = self._q_latent_projection_modules()
+            flat_kw = (
+                {"flat_out": True}
+                if (
+                    w_uk_t is not None
+                    and getattr(token_split, "fused_qb_absorb_flat", False)
+                    and self._want_fused_qb_flat_q()
+                )
+                else {}
+            )
             if count == 1:
                 if w_uk_t is not None:
                     ql_nope, q_pe, kv_c_normed, k_pe = (
                         token_split.gather_quantized_absorb_columns(
-                            tokens, projections, w_uk_t, *parts
+                            tokens, projections, w_uk_t, *parts, **flat_kw
                         )
                     )
                     return None, kv_c_normed, k_pe, {}, q_pe, ql_nope
@@ -3625,7 +4015,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if w_uk_t is not None:
                 ql_nope, q_pe, q_index, kv_c_normed, k_pe, kw = (
                     token_split.gather_quantized_absorb_columns(
-                        tokens, projections, w_uk_t, *parts
+                        tokens, projections, w_uk_t, *parts, **flat_kw
                     )
                 )
                 return (
@@ -3692,53 +4082,121 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
 
+    def _qb_pairs_rank_args(self) -> tuple[torch.Tensor, ...]:
+        rank = cast(torch.Tensor, self._qb_pairs_rank)
+        lane = getattr(self, "_qb_pairs_lane", None)
+        return (rank,) if lane is None else (rank, cast(torch.Tensor, lane))
+
+    def _qb_pairs_retained_buffers(self) -> tuple[torch.Tensor, ...]:
+        sqb = getattr(self, "_qb_pairs_sqb", None)
+        if sqb is None:
+            return self._qb_pairs_rank_args()
+        return (*self._qb_pairs_rank_args(), cast(torch.Tensor, sqb))
+
     def _project_standalone_prequant_q_b(
         self,
-        q_c: torch.Tensor,
+        q_c: torch.Tensor | None,
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
         llama_4_scaling: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Project ``q_c`` via decode prequant fused q_b absorb or plain q_b_proj."""
+        """Projects ``q_c`` by the decode fused q_b absorb (chip pairs or single) or
+        the plain q_b_proj."""
         assert self.q_b_proj is not None
         decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
-        w_uk_t_dec = (
-            _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+        qb_pairs_pq = getattr(self, "_qb_pairs_op_pq", None)
+        qb_pairs_bf16 = getattr(self, "_qb_pairs_op_bf16", None)
+        base_ok = (
+            decode_fused_min > 0
+            and self.dcp_q_replicate
+            and getattr(self, "decode_prologue", False)
+            and getattr(self, "_rope_neox_permuted", False)
+            and llama_4_scaling is None
+            and self.qk_head_dim % 128 == 0
+            and (
+                vllm_compilation_backends.model_tag == "backbone"
+                or qb_pairs_pq is not None
+            )
+        )
+        if base_ok and q_c_fp8 is not None:
+            w_uk_t_dec = (
+                _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                if (
+                    q_c_fp8[0].device.type == "tpu"
+                    and q_c_fp8[0].dim() == 2
+                    and q_c_fp8[0].shape[0] > envs.bucket_gate_edge(decode_fused_min)
+                )
+                else None
+            )
+            operands_dec = (
+                _qb_absorb_operands(self.q_b_proj, use_prequant=True)
+                if w_uk_t_dec is not None
+                else None
+            )
             if (
-                decode_fused_min > 0
-                and q_c_fp8 is not None
-                and self.dcp_q_replicate
-                and getattr(self, "decode_prologue", False)
-                and getattr(self, "_rope_neox_permuted", False)
-                and llama_4_scaling is None
-                and self.qk_head_dim % 128 == 0
-                and vllm_compilation_backends.model_tag == "backbone"
-                and q_c_fp8[0].device.type == "tpu"
-                and q_c_fp8[0].dim() == 2
-                and q_c_fp8[0].shape[0] > envs.bucket_gate_edge(decode_fused_min)
-            )
-            else None
-        )
-        operands_dec = (
-            _qb_absorb_operands(self.q_b_proj, use_prequant=True)
-            if w_uk_t_dec is not None
-            else None
-        )
-        if (
-            w_uk_t_dec is not None
-            and operands_dec is not None
-            and operands_dec[2] == "prequant"
+                w_uk_t_dec is not None
+                and operands_dec is not None
+                and operands_dec[2] == "prequant"
+            ):
+                qb_w, qb_s, _ = operands_dec
+                qb_xq, qb_xs = q_c_fp8
+                if qb_pairs_pq is not None and qb_xq.shape[0] <= 128:
+                    sqb_arg = cast(torch.Tensor, getattr(self, "_qb_pairs_sqb", qb_s))
+                    ql_nope, q_pe = qb_pairs_pq(
+                        qb_xq,
+                        qb_xs,
+                        qb_w,
+                        sqb_arg,
+                        w_uk_t_dec,
+                        *self._qb_pairs_rank_args(),
+                    )
+                    if sqb_arg is not qb_s:
+                        q_pe = _retain_buffers(q_pe, qb_s)
+                    return ql_nope, q_pe
+                ql_nope, q_pe = _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
+                    qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec
+                )
+                if qb_pairs_pq is not None:
+                    q_pe = _retain_buffers(q_pe, *self._qb_pairs_retained_buffers())
+                return ql_nope, q_pe
+        elif (
+            base_ok
+            and q_c is not None
+            and q_c_fp8 is None
+            and qb_pairs_bf16 is not None
+            and q_c.device.type == "tpu"
+            and q_c.dtype == torch.bfloat16
+            and q_c.dim() == 2
+            and q_c.shape[0] > envs.bucket_gate_edge(decode_fused_min)
+            and q_c.shape[0] <= 128
         ):
-            assert q_c_fp8 is not None
-            qb_w, qb_s, _ = operands_dec
-            qb_xq, qb_xs = q_c_fp8
-            return _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
-                qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec
+            w_uk_t_dec = _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+            operands_dec = (
+                _qb_absorb_operands(self.q_b_proj, use_prequant=True)
+                if w_uk_t_dec is not None
+                else None
             )
+            if (
+                w_uk_t_dec is not None
+                and operands_dec is not None
+                and operands_dec[2] == "prequant"
+            ):
+                qb_w, qb_s, _ = operands_dec
+                sqb_arg = cast(torch.Tensor, getattr(self, "_qb_pairs_sqb", qb_s))
+                ql_nope, q_pe = qb_pairs_bf16(
+                    q_c, qb_w, sqb_arg, w_uk_t_dec, *self._qb_pairs_rank_args()
+                )
+                if sqb_arg is not qb_s:
+                    q_pe = _retain_buffers(q_pe, qb_s)
+                return ql_nope, q_pe
+        assert q_c is not None
         qb_slot = getattr(self, "_nq_qb_slot", None)
         if q_c_fp8 is not None and qb_slot is not None:
             # q_b_proj's XLA matmul takes the norm's fp8 q_c.
             qb_slot.value = q_c_fp8
-        return None, self.q_b_proj(q_c)[0]
+        q_out = self.q_b_proj(q_c)[0]
+        if qb_pairs_pq is not None:
+            q_out = _retain_buffers(q_out, *self._qb_pairs_retained_buffers())
+        return None, q_out
 
     def process_weights_after_loading(self) -> None:
         if hasattr(super(), "process_weights_after_loading"):
@@ -3777,6 +4235,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_gate = None
         early_topk = None
         ql_nope_absorbed = None
+        used_standalone_prequant_qb = False
         index_kw: dict[str, torch.Tensor] = {}
         # TPU_FUSED_NORM_QKVA: at decode buckets the input norm already ran
         # fused_qkv_a_proj and the latent norms (rmsnorm.arm_norm_qkva).
@@ -3822,8 +4281,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     if len(prologue) > 3:
                         q_c_fp8 = (prologue[3], prologue[4])
                     # The other side of the rows branch reads these; lift them.
-                    q_c = _retain_buffers(
-                        q_c,
+                    assert kv_c_normed is not None
+                    kv_c_normed = _retain_buffers(
+                        kv_c_normed,
                         cast(torch.Tensor, self.fused_qkv_a_proj.weight),
                         cast(torch.Tensor, self.fused_qkv_a_proj.weight_scale),
                         cast(torch.Tensor, self.q_a_layernorm.weight),
@@ -3936,6 +4396,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             and (
                                 envs.TPU_MLA_ABSORB_Q_FROM_HEAD
                                 or envs.TPU_MLA_ABSORB_FULL_Q
+                                or envs.environment_variables[
+                                    "TPU_MLA_ABSORB_Q_FROM_HEAD"
+                                ]()
+                                or envs.environment_variables["TPU_MLA_ABSORB_FULL_Q"]()
                             )
                             and self.dcp_q_replicate
                             and getattr(self, "decode_prologue", False)
@@ -3956,13 +4420,19 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         else None
                     )
                     if w_uk_t_standalone is not None:
-                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_OP(
+                        standalone_op = (
+                            _STANDALONE_FUSED_QB_ABSORB_FLAT_OP
+                            if self._want_fused_qb_flat_q()
+                            else _STANDALONE_FUSED_QB_ABSORB_OP
+                        )
+                        ql_nope_absorbed, q = standalone_op(
                             q_c,
                             cast(torch.Tensor, self.q_b_proj.weight),
                             cast(torch.Tensor, self.q_b_proj.weight_scale),
                             w_uk_t_standalone,
                         )
                     else:
+                        used_standalone_prequant_qb = True
                         ql_nope_absorbed, q = self._project_standalone_prequant_q_b(
                             q_c, q_c_fp8, llama_4_scaling
                         )
@@ -3985,6 +4455,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
+        if (
+            getattr(self, "_qb_pairs_op_pq", None) is not None
+            and not used_standalone_prequant_qb
+        ):
+            q = _retain_buffers(q, *self._qb_pairs_retained_buffers())
         q_flat = q
         q_rope_table = None
         fold_q_rope = (
@@ -3992,7 +4467,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
         )
-        fused_qb = ql_nope_absorbed is not None and q.dim() == 3
+        fused_qb = ql_nope_absorbed is not None and (
+            q.dim() == 3 or ql_nope_absorbed.dim() == 2
+        )
         # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
         # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
         # XLA runs for whichever op reads that view; here none does: absorb_q
@@ -4014,8 +4491,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # path takes q_dcp_replicated); no per-head view of q exists.
             q_nope = q_pe = q
         elif fused_qb:
-            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the [T, H, 128]
-            # tail lanes and ql_nope_absorbed holds [T, H, kv_lora_rank].
+            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the 128 tail lanes
+            # per head ([T, H, 128] or flat [T, H * 128]) and ql_nope_absorbed
+            # holds [T, H, kv_lora_rank] or flat [T, H * kv_lora_rank].
             q_nope = q_pe = q
         else:
             q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
@@ -4081,8 +4559,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if q_rope_table is not None:
                 # The raw q head view (q_pe un-roped) + the rope table; under
                 # TPU_MLA_ABSORB_FULL_Q or TPU_MLA_SPARSE_FLAT_Q, q [T, H * 256]
-                # twice (2-D marks it). A TurboQuant KV cache layer keeps the
-                # per-head view: sparse_flat_q_enabled is False there.
+                # twice (2-D marks it), while TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q
+                # hands 2-D [T, H * 128] q and [T, H * 512] ql_nope_absorbed on
+                # both FP8 and turboquant_4bit_nc prefill. Decode prologue keeps
+                # 3-D q on TurboQuant: sparse_flat_q_enabled is False there.
                 if (
                     not absorb_full_q
                     and not fused_qb
