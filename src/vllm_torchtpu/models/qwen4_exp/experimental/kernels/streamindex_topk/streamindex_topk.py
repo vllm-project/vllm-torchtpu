@@ -29,16 +29,16 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
+from ... import envs
 from ...kernels.sparsecore_topk import (
     BITS_NEG_INF,
+    sc_topk_padded_rows,
     sparsecore_topk,
     sparsecore_topk_dcp_merge,
 )
@@ -69,6 +69,37 @@ DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
 _DEFAULT_TOPK_BACKEND = SparseCoreTopK()
+
+_PADDED_ROWS_LOGGED: set[tuple[int, int, int, int]] = set()
+
+
+def _log_padded_rows(rows: int, padded: int, cols: int, k: int) -> None:
+    """Trace-time engagement line for ``VLLM_TPU_QSA_INDEXER_PADDED_ROWS``."""
+    key = (rows, padded, cols, k)
+    if key in _PADDED_ROWS_LOGGED:
+        return
+    _PADDED_ROWS_LOGGED.add(key)
+    logger.info(
+        "StreamIndex padded score rows ENGAGED: %d score rows allocated as %d "
+        "(%d positions, k %d) (VLLM_TPU_QSA_INDEXER_PADDED_ROWS)",
+        rows,
+        padded,
+        cols,
+        k,
+    )
+
+
+def log_padded_rows_bind(layer_prefix: str) -> str | None:
+    """Bind-time engagement line for ``VLLM_TPU_QSA_INDEXER_PADDED_ROWS``."""
+    if not envs.VLLM_TPU_QSA_INDEXER_PADDED_ROWS:
+        return None
+    logger.info(
+        "StreamIndex padded score rows bound: decision=ARMED layer=%s "
+        "(VLLM_TPU_QSA_INDEXER_PADDED_ROWS=1)",
+        layer_prefix,
+    )
+    return "ARMED"
+
 
 cp_local_to_global = metadata.cp_local_to_global
 cp_local_length = metadata.cp_local_length
@@ -204,7 +235,6 @@ class _BlockedPrefillConfig:
         )
 
 
-
 _STEP_FLAGS_LOGGED = False
 
 
@@ -220,8 +250,12 @@ def _log_step_flags_once(dense_step, tail_skip, bq_sz, bkv_p):
         init_logger(__name__).warning(
             "StreamIndex decode flags active: dense_step=%s tail_skip=%d "
             "(first traced kernel: bq %d, bkv_p %d)",
-            bool(dense_step), tail_skip, bq_sz, bkv_p,
+            bool(dense_step),
+            tail_skip,
+            bq_sz,
+            bkv_p,
         )
+
 
 def kernel(
     # Prefetch
@@ -253,9 +287,16 @@ def kernel(
     interleave_c: int = 1,
     chunk_idx: int = 0,
     components: indexing.StreamIndexComponents | None = None,
+    score_rows: int | None = None,
 ):
-    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K."""
+    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
+
+    ``score_rows``: when the output holds more rows than the chunk (the
+    SparseCore top-k's padded row count), only its first ``score_rows`` rows
+    are written.
+    """
     scores_hbm_ref = score_refs[-1]
+    chunk_rows = scores_hbm_ref.shape[0] if score_rows is None else score_rows
     buffer_cnt = buffer_count
     # One-token blocks already use the decode expression.
     per_token_scores = (
@@ -308,6 +349,12 @@ def kernel(
 
     max_num_seqs = seq_lens_ref.shape[0]
     num_page_indices = page_indices_ref.shape[0]
+
+    key_lanes = 0 if components is None else components.key_lanes
+    if seq_along_lane and key_lanes:
+        raise ValueError("key_lanes needs the HEAD_ALONG_SUBLANE layout")
+    if key_lanes >= cache_kv_hbm_ref.shape[-1]:
+        key_lanes = 0
 
     table_expansion = (1, 1, 0) if components is None else components.table_expansion
     if seq_along_lane and table_expansion != (1, 1, 0):
@@ -373,7 +420,7 @@ def kernel(
                 pl.BoundedSlice(seq_batch_size),
                 bkv_sz_per_kv_packing,
                 kv_packing,
-                cache_kv_hbm_ref.shape[-1],
+                key_lanes or cache_kv_hbm_ref.shape[-1],
             ),
             lambda p_id: (seq_tile(p_id), 0, bkv_block(p_id), 0),
             pipeline_mode=pl.Buffered(buffer_count=buffer_cnt, use_lookahead=True),
@@ -391,7 +438,7 @@ def kernel(
         use_lookahead=True,
         bq_sz=bq_sz,
         seq_batch_size=seq_batch_size,
-        chunk_tokens=scores_hbm_ref.shape[0],
+        chunk_tokens=chunk_rows,
         chunk_idx=chunk_idx,
     )
     weights_alloc = bref_override.StreamIndexQBufferedRef.input(
@@ -401,7 +448,7 @@ def kernel(
         use_lookahead=True,
         bq_sz=bq_sz,
         seq_batch_size=seq_batch_size,
-        chunk_tokens=scores_hbm_ref.shape[0],
+        chunk_tokens=chunk_rows,
         chunk_idx=chunk_idx,
     )
     if seq_along_lane:
@@ -447,6 +494,7 @@ def kernel(
                 if tail_skip
                 else None
             ),
+            lanes=key_lanes,
         )
     o_alloc = bref_override.StreamIndexOBufferedRef.output(
         spec=out_spec,
@@ -502,6 +550,20 @@ def kernel(
         """[n_tok*H, D] head-minor rows -> [H*n_tok, D] head-major rows."""
         return bq_rows.transpose(1, 0, 2).reshape(num_q_heads * n_tok, head_dim)
 
+    # Tokens per head in the cached head-major q block of the per-step path.
+    # Whole 8-row sublane groups keep each head's [tokens, bkv] slice of q @ k
+    # vreg-aligned: at the 7-token verify window a head straddles two groups,
+    # and realigning every slice costs more VPU work than the reduction itself.
+    # The zero pad rows are scored and dropped.
+    hm_tok = align_to(bq_sz, 8)
+
+    def pad_tokens(bq_rows, n_tok):
+        """[n_tok, H, D] -> [hm_tok, H, D], zero rows appended."""
+        if n_tok == hm_tok:
+            return bq_rows
+        pad = jnp.zeros((hm_tok - n_tok, *bq_rows.shape[1:]), bq_rows.dtype)
+        return jnp.concatenate([bq_rows, pad], axis=0)
+
     def reduce_heads(bq_rows, bkv, bq_weights, head_major=False):
         """relu(q @ k) weighted-summed over heads.
 
@@ -535,14 +597,19 @@ def kernel(
             return st.sum(axis=1)
 
         # Prefill. Transpose to head-major if needed.
-        rows_hm = bq_rows if head_major else transpose_to_head_major(bq_rows, n_tok)
-        st = qk(rows_hm).reshape(num_q_heads, n_tok, -1)
+        if head_major:
+            # The cached block carries `hm_tok` tokens per head.
+            rows_hm, rows_tok = bq_rows, hm_tok
+            w = jnp.pad(w, ((0, rows_tok - n_tok), (0, 0)))
+        else:
+            rows_hm, rows_tok = transpose_to_head_major(bq_rows, n_tok), n_tok
+        st = qk(rows_hm).reshape(num_q_heads, rows_tok, -1)
         acc = jnp.maximum(st[0], 0.0) * w[:, 0:1]
         # Loop over heads 1..H-1, accumulating the sum of relu(st[h] * w[:, h]).
         for h in range(1, num_q_heads):
             relu_st = jnp.maximum(st[h], 0.0)  # relu
             acc = acc + relu_st * w[:, h : h + 1]  # fused multiply-add.
-        return acc
+        return acc[:n_tok]
 
     def score_tokens(bq, bkv, scale_val, bq_weights, bq_pos_compressed, k_span, kv_len):
         """Decode scores of each token of a multi-token block, one at a time.
@@ -594,9 +661,9 @@ def kernel(
         bkv_vec,
         scale_val_vec,
         bq_weights_vec,
-        bq_pos_compressed_vec,
-        bkv_idx,
-        batch_start_seq_idx,
+        batch_start_seq_idx=None,
+        bkv_idx=None,
+        bq_pos_compressed_vec=None,
         cp_rank=0,
         q_is_head_major=False,
     ):
@@ -604,7 +671,6 @@ def kernel(
         assert len(bkv_vec) == seq_batch_size
         assert len(scale_val_vec) == seq_batch_size
         assert len(bq_weights_vec) == seq_batch_size
-        assert len(bq_pos_compressed_vec) == seq_batch_size
         ret = []
 
         for batch_idx in range(seq_batch_size):
@@ -612,9 +678,13 @@ def kernel(
             bkv = bkv_vec[batch_idx]
             scale_val = scale_val_vec[batch_idx]
             bq_weights = bq_weights_vec[batch_idx]
-            bq_pos_compressed = bq_pos_compressed_vec[batch_idx]
 
             if per_token_scores:
+                assert (
+                    bkv_idx is not None
+                    and batch_start_seq_idx is not None
+                    and bq_pos_compressed_vec is not None
+                )
                 k_local = bkv_idx * bkv_sz + lax.broadcasted_iota(
                     jnp.int32, (1, bkv_sz), 1
                 )
@@ -626,7 +696,7 @@ def kernel(
                         bkv,
                         scale_val,
                         bq_weights,
-                        bq_pos_compressed,
+                        bq_pos_compressed_vec[batch_idx],
                         k_span,
                         seq_len >> shift_comp,
                     )
@@ -634,27 +704,16 @@ def kernel(
                 continue
 
             s_summed = reduce_heads(bq, bkv, bq_weights, head_major=q_is_head_major)
+            # Positions a token cannot see are left unmasked, as in
+            # `blocked_prefill_step`: the top-k reads each row only up to its
+            # `row_lengths` entry, the causal and end-of-sequence limit.
             s_summed = s_summed * scale_val
-            k_local = bkv_idx * bkv_sz + lax.broadcasted_iota(
-                jnp.int32, s_summed.shape, 1
-            )
-            k_span = cp_local_to_global(k_local, cp_rank, cp_size, interleave_c)
-            seq_len = seq_lens_ref[batch_start_seq_idx + batch_idx]
-            kv_len = seq_len >> shift_comp
-
-            valid_mask = k_span < kv_len
-            causal_mask = k_span <= bq_pos_compressed[:, None]
-            mask = jnp.logical_and(valid_mask, causal_mask)
-            s_summed = jnp.where(mask, s_summed, -jnp.inf)
             ret.append(s_summed.reshape(-1, num_sublanes_bkv, 128))
         return jnp.concatenate(ret, axis=0)
 
     def step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref=None):
         p_id = pl.program_id(0)
-        batch_start_seq_idx = seq_tile(p_id)
-        bq_idx = bq_block(p_id)
         bkv_idx = bkv_block(p_id)
-        cp_rank = cp_rank_ref[0]
 
         if q_hm_ref is not None:
             # The head-major reordering depends only on the q block, but the grid
@@ -664,7 +723,9 @@ def kernel(
             # == 0` marks exactly the first step of each new q block.
             @pl.when(bkv_idx == 0)
             def _():
-                q_hm_ref[...] = transpose_to_head_major(q_vmem[...], bq_sz)
+                q_hm_ref[...] = transpose_to_head_major(
+                    pad_tokens(q_vmem[...], bq_sz), hm_tok
+                )
 
             bq_vec = [q_hm_ref[...]]
         else:
@@ -673,20 +734,27 @@ def kernel(
         w_data = weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
         bq_weights_vec = [w_data[batch_idx] for batch_idx in range(seq_batch_size)]
 
-        # Blocks are laid out from the chunk's first token, 0 when unchunked.
-        chunk_start = start_end_seq_idx_ref[2]
-        bq_pos_compressed_vec = []
-        for batch_idx in range(seq_batch_size):
-            s_l = seq_lens_ref[batch_start_seq_idx + batch_idx]
-            q_s = cu_q_lens_ref[batch_start_seq_idx + batch_idx]
-            q_e = cu_q_lens_ref[batch_start_seq_idx + batch_idx + 1]
-            q_l = q_e - q_s
-            # Offset of this block's first token within the sequence.
-            block_start = bq_idx * bq_sz + jnp.maximum(0, chunk_start - q_s)
-            q_pos = s_l - q_l + block_start + jnp.arange(bq_sz, dtype=jnp.int32)
-            if components is not None:
-                q_pos = components.schedule.positions(q_pos)
-            bq_pos_compressed_vec.append(q_pos >> shift_comp)
+        batch_start_seq_idx = None
+        bq_pos_compressed_vec = None
+        cp_rank = 0
+        if per_token_scores:
+            batch_start_seq_idx = seq_tile(p_id)
+            bq_idx = bq_block(p_id)
+            cp_rank = cp_rank_ref[0]
+            # Blocks are laid out from the chunk's first token, 0 when unchunked.
+            chunk_start = start_end_seq_idx_ref[2]
+            bq_pos_compressed_vec = []
+            for batch_idx in range(seq_batch_size):
+                s_l = seq_lens_ref[batch_start_seq_idx + batch_idx]
+                q_s = cu_q_lens_ref[batch_start_seq_idx + batch_idx]
+                q_e = cu_q_lens_ref[batch_start_seq_idx + batch_idx + 1]
+                q_l = q_e - q_s
+                # Offset of this block's first token within the sequence.
+                block_start = bq_idx * bq_sz + jnp.maximum(0, chunk_start - q_s)
+                q_pos = s_l - q_l + block_start + jnp.arange(bq_sz, dtype=jnp.int32)
+                if components is not None:
+                    q_pos = components.schedule.positions(q_pos)
+                bq_pos_compressed_vec.append(q_pos >> shift_comp)
 
         bkvs = []
         bkv_scales = []
@@ -733,11 +801,11 @@ def kernel(
             bkvs,
             bkv_scales,
             bq_weights_vec,
-            bq_pos_compressed_vec,
-            bkv_idx,
-            batch_start_seq_idx,
-            q_is_head_major=q_hm_ref is not None,
+            batch_start_seq_idx=batch_start_seq_idx,
+            bkv_idx=bkv_idx,
+            bq_pos_compressed_vec=bq_pos_compressed_vec,
             cp_rank=cp_rank,
+            q_is_head_major=q_hm_ref is not None,
         )
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
 
@@ -745,9 +813,7 @@ def kernel(
     # repeated in both halves of one vreg.
     dense_sum_rows = 8 if bq_sz == 4 else bq_sz
 
-    def dense_step_body(
-        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, sum_ref
-    ):
+    def dense_step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, sum_ref):
         """`step_body` of a per-token block on whole vregs, same scores.
 
         Row h * bq + t of the cached head-major q block holds token t's head
@@ -780,9 +846,7 @@ def kernel(
             q_hm_ref[...] = transpose_to_head_major(q_vmem[...], bq_sz)
 
         w = weights_vmem[...].astype(jnp.float32)
-        w_col = jnp.concatenate(
-            [w[:, h : h + 1] for h in range(num_q_heads)], axis=0
-        )
+        w_col = jnp.concatenate([w[:, h : h + 1] for h in range(num_q_heads)], axis=0)
         keys = components.keys.read_block(bkv_vmem, 0, bkv_sz, head_dim)
         st = jnp.einsum(
             "nd,md->nm", q_hm_ref[...], keys, preferred_element_type=jnp.float32
@@ -818,9 +882,7 @@ def kernel(
             tok = flat[pl.ds(t, num_sublanes_bkv, stride=dense_sum_rows), :]
             tok = jnp.where(tok == 0.0, 0.0, tok)
             mask = jnp.logical_and(valid, k_span <= (q_pos >> shift_comp))
-            scores_vmem[t] = pltpu.bitcast(
-                jnp.where(mask, tok, -jnp.inf), jnp.int32
-            )
+            scores_vmem[t] = pltpu.bitcast(jnp.where(mask, tok, -jnp.inf), jnp.int32)
 
     def blocked_prefill_step(
         q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
@@ -1053,14 +1115,12 @@ def kernel(
         pl.run_scoped(
             _run_all,
             pltpu.VMEM((num_q_heads * bq_sz, head_dim), q_hbm_ref.dtype),
-            sum_ref=pltpu.VMEM(
-                (num_sublanes_bkv, dense_sum_rows, 128), jnp.float32
-            ),
+            sum_ref=pltpu.VMEM((num_sublanes_bkv, dense_sum_rows, 128), jnp.float32),
         )
     elif seq_batch_size == 1 and bq_sz > 1 and not per_token_scores:
         pl.run_scoped(
             _run_all,
-            pltpu.VMEM((num_q_heads * bq_sz, head_dim), q_hbm_ref.dtype),
+            pltpu.VMEM((num_q_heads * hm_tok, head_dim), q_hbm_ref.dtype),
         )
     else:
         _run_all()
@@ -1334,12 +1394,19 @@ def _effective_row_lengths(
         "cp_size",
         "interleave_size",
         "return_scores",
+        "uniform_q_len",
         "components",
         "topk_backend",
         "decode_passes",
         "hoist_step_metadata",
         "tile_aligned_scores",
         "scheduling_group_slot",
+        "score_scheduling_group_id",
+        "topk_scheduling_group_id",
+        "score_sublane_align",
+        "early_exit_select",
+        "scheduling_group_base",
+        "return_step_metadata",
     ),
 )
 def streamindex_topk(
@@ -1368,13 +1435,22 @@ def streamindex_topk(
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
     return_scores: bool = False,
+    uniform_q_len: int | None = None,
     components: indexing.StreamIndexComponents | None = None,
     topk_backend: TopKBackend = _DEFAULT_TOPK_BACKEND,
     decode_passes: bool = True,
     hoist_step_metadata: bool = False,
     tile_aligned_scores: bool = False,
     scheduling_group_slot: int | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    score_scheduling_group_id: int | None = None,
+    topk_scheduling_group_id: int | None = None,
+    carry: Any = None,
+    score_sublane_align: int = 1,
+    early_exit_select: bool = False,
+    scheduling_group_base: int | None = None,
+    step_metadata: Any = None,
+    return_step_metadata: bool = False,
+) -> Any:
     """StreamIndex Top-K retrieval.
 
     ``tile_aligned_scores=True`` rounds each token's score rows up to a whole
@@ -1473,6 +1549,17 @@ def streamindex_topk(
     # `cache_kv`, keeping HBM transactions fused.
 
     kv_layout = KVLayout.parse(kv_layout)
+    pinned = (
+        score_scheduling_group_id is not None
+        or topk_scheduling_group_id is not None
+        or carry is not None
+    )
+    if pinned and enable_early_exit:
+        # The top-k would sit inside the lax.cond branch, where XLA cannot
+        # schedule the caller's ops, and `carry` cannot leave the branch.
+        raise ValueError(
+            "score/topk scheduling groups and carry need enable_early_exit=False."
+        )
 
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -1490,6 +1577,20 @@ def streamindex_topk(
     if enable_early_exit and return_scores:
         raise NotImplementedError(
             "return_scores is not supported with enable_early_exit."
+        )
+    if early_exit_select and (
+        enable_early_exit or return_scores or carry is not None or cp_size > 1
+    ):
+        raise ValueError(
+            "early_exit_select replaces enable_early_exit's cond: it needs "
+            "enable_early_exit=False, no return_scores, no carry and cp_size 1."
+        )
+    if scheduling_group_base is not None and (
+        not early_exit_select or scheduling_group_base < 1
+    ):
+        raise ValueError(
+            "scheduling_group_base needs early_exit_select and a positive base, "
+            f"got {scheduling_group_base}."
         )
     interleave_c = interleave_size // compression_ratio if cp_size > 1 else 1
 
@@ -1540,6 +1641,17 @@ def streamindex_topk(
     if components is not None:
         components.keys.validate(cache_kv, head_dim, kv_layout)
         components.schedule.validate(compression_ratio)
+    key_lanes = 0 if components is None else components.key_lanes
+    if key_lanes and (
+        kv_layout != KVLayout.HEAD_ALONG_SUBLANE
+        or key_lanes % 128
+        or not head_dim <= key_lanes <= cache_kv.shape[-1]
+    ):
+        raise ValueError(
+            "key_lanes must be a multiple of 128 between the query width"
+            f" ({head_dim}) and the storage width ({cache_kv.shape[-1]}) on the"
+            f" HEAD_ALONG_SUBLANE layout, got {key_lanes} on {kv_layout}"
+        )
 
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
         total_num_pages, kv_sublane_groups, kv_packing, page_size = cache_kv.shape
@@ -1574,12 +1686,16 @@ def streamindex_topk(
                 f"bkv_sz ({page_size} * {bkv_p} = {bkv_sz}) must be a multiple of 128."
             )
 
-    num_sublanes_total = max(
-        align_to(pages_per_seq, bkv_p) * page_size // 128
-        for bkv_p in num_kv_pages_per_blocks
+    effective_align = (
+        max(score_sublane_align, 8) if tile_aligned_scores else score_sublane_align
     )
-    if tile_aligned_scores:
-        num_sublanes_total = align_to(num_sublanes_total, 8)
+    num_sublanes_total = align_to(
+        max(
+            align_to(pages_per_seq, bkv_p) * page_size // 128
+            for bkv_p in num_kv_pages_per_blocks
+        ),
+        effective_align,
+    )
 
     def _block_sizes(num_queries_per_block, bkv_p, static_q_len):
         """Query and KV block sizes a pass runs with."""
@@ -1612,6 +1728,7 @@ def streamindex_topk(
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
+        out_rows=None,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1659,6 +1776,19 @@ def streamindex_topk(
         input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
+        if components is not None and getattr(components.keys, "strided", False):
+            layout_tag += "-sk"
+        if key_lanes and key_lanes < cache_kv.shape[-1]:
+            layout_tag += f"-l{key_lanes}"
+        if components is not None:
+            if components.dense_step and components.per_token_scores and bq_sz > 1:
+                layout_tag += "-ds"
+            if (
+                components.tail_skip
+                and seq_batch_size == 1
+                and kv_layout == KVLayout.HEAD_ALONG_SUBLANE
+            ):
+                layout_tag += f"-ts{components.tail_skip}"
         scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
         if chunked:
             # The chunk count is part of the kernel's identity, so a sweep over chunk
@@ -1680,6 +1810,7 @@ def streamindex_topk(
                     interleave_c=interleave_c,
                     chunk_idx=chunk_idx,
                     components=components,
+                    **({"score_rows": chunk_tokens} if out_rows is not None else {}),
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1694,7 +1825,11 @@ def streamindex_topk(
                     disable_bounds_checks=True,
                 ),
                 out_shape=jax.ShapeDtypeStruct(
-                    shape=(chunk_tokens, num_sublanes_total, 128),
+                    shape=(
+                        chunk_tokens if out_rows is None else out_rows,
+                        num_sublanes_total,
+                        128,
+                    ),
                     dtype=out_dtype,
                 ),
                 input_output_aliases=input_output_aliases,
@@ -1747,15 +1882,32 @@ def streamindex_topk(
                 ),
             )
         )
+        uniform = (
+            ()
+            if uniform_q_len is None
+            else (
+                dict(
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[1],
+                    num_queries_per_block=num_queries_per_blocks[1],
+                    buffer_count=buffer_counts[1],
+                    start_seq_idx=distribution[0],
+                    end_seq_idx=distribution[1],
+                    static_q_len=uniform_q_len,
+                    seq_batch_size=1,
+                    case=MlaCase.PREFILL,
+                ),
+            )
+        )
         return (
             *batched_decode,
             # Handle num_decode_seqs % decode_req_batch_size != 0 case.
             dict(
                 start_seq_idx=decode_batch_end,
-                end_seq_idx=distribution[1],
+                end_seq_idx=distribution[0 if uniform else 1],
                 seq_batch_size=1,
                 **decode_cfg,
             ),
+            *uniform,
             mixed,
         )
 
@@ -1794,6 +1946,7 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        out_rows=None,
     ):
         """Scores for one window of the flat token axis, in a private buffer."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
@@ -1819,6 +1972,7 @@ def streamindex_topk(
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
                 scheduling_group_id=scheduling_group_id,
+                **({"out_rows": out_rows} if out_rows is not None else {}),
                 **spec,
             )
         assert scores is not None
@@ -1853,14 +2007,19 @@ def streamindex_topk(
         )
         return decode_batch_end, eff_row_lengths
 
-    if chunk_tokens is None or max_num_tokens % chunk_tokens:
-        num_chunks, chunk_len = 1, max_num_tokens
-    else:
-        num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
+    num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
+    chunk_len = max_num_tokens // num_chunks
 
     chunk_starts = (
         (None,) if num_chunks == 1 else tuple(m * chunk_len for m in range(num_chunks))
     )
+    if pinned and num_chunks > 1:
+        raise ValueError(
+            "score/topk scheduling groups and carry cover single-chunk calls; "
+            "chunk_tokens pairs the chunks itself."
+        )
+    # `carry` after its optimization barrier with the scores.
+    carried = []
 
     def _passes(decode_batch_end):
         return tuple(
@@ -1880,6 +2039,49 @@ def streamindex_topk(
     hoisted = (
         _passes(step_meta[0]) if step_meta is not None and num_chunks == 1 else None
     )
+    if step_metadata is not None or return_step_metadata:
+        if (
+            num_chunks != 1
+            or pinned
+            or (step_metadata is not None and return_step_metadata)
+        ):
+            raise ValueError(
+                "step_metadata / return_step_metadata cover single-chunk calls "
+                "without scheduling groups, one at a time"
+            )
+        if step_metadata is not None:
+            plan_end, plan_lengths, plan_metas = step_metadata
+            plan_specs = _pass_specs(plan_end)
+            if len(plan_metas) != len(plan_specs):
+                raise ValueError(
+                    f"step_metadata holds {len(plan_metas)} pass schedules, "
+                    f"the call runs {len(plan_specs)}"
+                )
+            step_meta = (plan_end, plan_lengths)
+            hoisted = tuple(zip(plan_specs, plan_metas))
+        else:
+            plan_end, plan_lengths = (
+                step_meta if step_meta is not None else _step_metadata()
+            )
+            plan_passes = hoisted if hoisted is not None else _passes(plan_end)
+            return plan_end, plan_lengths, tuple(meta for _, meta in plan_passes)
+
+    def _padded_score_rows(rows):
+        """``(rows, padded)`` when ``VLLM_TPU_QSA_INDEXER_PADDED_ROWS`` is on,
+        the backend is ``SparseCoreTopK``, and it would pad ``rows`` score rows
+        to a whole wave; else None."""
+        if not envs.VLLM_TPU_QSA_INDEXER_PADDED_ROWS:
+            return None
+        if not isinstance(topk_backend, SparseCoreTopK):
+            return None
+        cols = num_sublanes_total * 128
+        if cols < k:
+            return None
+        padded = sc_topk_padded_rows(rows, cols, k, topk_backend.bounded_copy)
+        if padded == rows:
+            return None
+        _log_padded_rows(rows, padded, cols, k)
+        return rows, padded
 
     def _common_path(_):
         decode_batch_end, eff_row_lengths = (
@@ -1889,16 +2091,21 @@ def streamindex_topk(
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if (
-            num_chunks > 1
-            and topk_backend.overlaps_scoring
-            and scheduling_group_slot is not None
-        ):
-            group_base = config.slot_scheduling_group_ids(
-                scheduling_group_slot, num_chunks - 1
-            )
-        elif num_chunks > 1 and topk_backend.overlaps_scoring:
-            group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
+        if num_chunks > 1 and topk_backend.overlaps_scoring:
+            if scheduling_group_base is not None:
+                if num_chunks - 1 > config.LAYER_SCHEDULING_GROUP_STRIDE:
+                    raise ValueError(
+                        f"{num_chunks} chunks need {num_chunks - 1} scheduling "
+                        "groups, more than a layer's range of "
+                        f"{config.LAYER_SCHEDULING_GROUP_STRIDE}."
+                    )
+                group_base = scheduling_group_base
+            elif scheduling_group_slot is not None:
+                group_base = config.slot_scheduling_group_ids(
+                    scheduling_group_slot, num_chunks - 1
+                )
+            else:
+                group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         topk_idxs = []
         topk_scores_list = []
@@ -1914,8 +2121,13 @@ def streamindex_topk(
                 if m < num_chunks - 1 and topk_backend.overlaps_scoring
                 else None
             )
+            if num_chunks == 1:
+                # The caller's pairing (both None unless it asked).
+                tc_group = score_scheduling_group_id
+                sc_group = topk_scheduling_group_id
 
             start = m * chunk_len
+            live = _padded_score_rows(chunk_len) if num_chunks == 1 else None
             scores = _scores_for_chunk(
                 passes,
                 m,
@@ -1923,8 +2135,22 @@ def streamindex_topk(
                 chunk_len,
                 out_dtype,
                 tc_group,
+                **({"out_rows": live[1]} if live is not None else {}),
             )
-            scores = scores.reshape(chunk_len, -1)
+            if carry is not None:
+                # Single chunk (checked above): these are the last scores, so
+                # the returned carry is ordered after every scoring kernel. The
+                # scores cross the barrier flat, the form the SparseCore reads
+                # (a bitcast of the kernel's output): in the [rows, positions]
+                # shape the barrier gives them a layout that costs two
+                # SparseCore relayouts per top-k. The top-k takes the barrier's
+                # scores output, so the barrier (and its ordering) stays live.
+                flat, carry_out = jax.lax.optimization_barrier(
+                    (scores.reshape(-1), carry)
+                )
+                scores = flat.reshape(scores.shape)
+                carried.append(carry_out)
+            scores = scores.reshape(chunk_len if live is None else live[1], -1)
             if scores.shape[1] < k:
                 scores = jnp.pad(
                     scores,
@@ -1938,6 +2164,7 @@ def streamindex_topk(
                 row_lengths=eff_row_lengths[start : start + chunk_len],
                 scheduling_group_id=sc_group,
                 return_scores=return_scores,
+                **({"live_rows": chunk_len} if live is not None else {}),
             )
             if return_scores:
                 assert isinstance(selected, tuple)
@@ -1970,27 +2197,29 @@ def streamindex_topk(
         return out, scores_out
 
     def _fast_path(_):
-        token_idx = jnp.arange(q.shape[0])
-        seq_idx = jnp.minimum(
-            sorted_search.searchsorted(cu_q_lens[1:], token_idx, side="right"),
-            seq_lens.shape[0] - 1,
+        # Every visible position wins, so a row is just its first row-length
+        # positions. Shares the scoring path's row lengths so the two agree.
+        row_lengths = _effective_row_lengths(
+            seq_lens=seq_lens,
+            cu_q_lens=cu_q_lens,
+            distribution=distribution,
+            num_tokens=q.shape[0],
+            num_positions=k,
+            compression_ratio=compression_ratio,
+            components=components,
         )
-        seq_len = seq_lens[seq_idx]
-        q_len = cu_q_lens[seq_idx + 1] - cu_q_lens[seq_idx]
-        q_start = cu_q_lens[seq_idx]
-        q_abs_pos = (seq_len - q_len) + (token_idx - q_start)
-        if components is not None:
-            q_abs_pos = components.schedule.positions(q_abs_pos)
-        max_valid_idx = jnp.minimum(
-            seq_len // compression_ratio - 1,
-            q_abs_pos // compression_ratio,
-        )
-        max_valid_idx = jnp.where(token_idx < cu_q_lens[-1], max_valid_idx, -1)
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
-        return jnp.where(s_idx <= max_valid_idx[:, None], s_idx, -1)
+        return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
 
+    if early_exit_select:
+        return jnp.where(
+            jnp.max(seq_lens) // compression_ratio <= k,
+            _fast_path(None),
+            _common_path(None),
+        )
     if not enable_early_exit:
-        return _common_path(None)
+        result = _common_path(None)
+        return result if carry is None else (result, carried[0])
     return jax.lax.cond(
         jnp.max(seq_lens) // compression_ratio <= k,
         _fast_path,

@@ -83,6 +83,8 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS: int = 0
+    VLLM_TPU_MOE_DECODE_AR_REDUCE: str = ""
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -313,6 +315,18 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_DRAFT_CHECK: int = 0
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
     VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY: bool = False
+    VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
+    VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_INDEXER_BALANCED_SHARD: bool = False
+    VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
+    VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
+    VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
+    VLLM_TPU_RPA_SCHEDULE_HBM_O1S: bool = False
+    VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
+    TPU_QWEN4_HC_DECODE_UP_T: bool = False
+    TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
+    VLLM_TPU_PLE_UNIFORM_COND: bool = False
 
 
 def env_with_choices(
@@ -867,6 +881,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    # MFC-AR: fused MoE decode buckets with at least this many rows (a multiple
+    # of 16 in [16, 256]; 0 / unset disables) emit the kernel's bf16 partial
+    # and reduce it outside the kernel via H8 or XLA psum (controlled by
+    # VLLM_TPU_MOE_DECODE_AR_REDUCE).
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", 0
+    ),
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE": env_with_choices(
+        "VLLM_TPU_MOE_DECODE_AR_REDUCE", "", ["", "h8", "xla"]
     ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
@@ -1937,6 +1961,55 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY": env_bool(
         "VLLM_TPU_PRECOMPILE_ROTATE_SPEC_VERIFY", default=False
     ),
+    # Request-sharded decode indexer selection under main-KV DCP (O1s).
+    # Qwen4-exp QSA: round to BF16 with lax.reduce_precision instead of the
+    # integer bit trick so XLA fuses the rounding into neighbouring ops.
+    "VLLM_TPU_QSA_BF16_REDUCE_PRECISION": env_bool(
+        "VLLM_TPU_QSA_BF16_REDUCE_PRECISION", default=False
+    ),
+    # Pad whole-row main KV writes to 128-row tiles (padded rows invalid, page
+    # len(pool)) so non-multiple-of-128 writes (e.g., MTP draft 32/96 rows)
+    # take the tiled writer kernels instead of the XLA scatter fallback.
+    "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
+        "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
+    ),
+    # With VLLM_TPU_QSA_INDEXER_TOKEN_SHARD (main-KV layouts, shards wider than
+    # request slots): balance shards across TP ranks by round-robining short
+    # verify requests from longest context (bitwise exact, default off).
+    "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD", default=False
+    ),
+    # QSA prefill: inside run_aligned, dispatch active prefix tiers
+    # (0, T//4, T//2, T) guarded by starts[-1] without changing the cache
+    # (bit-identical, default off).
+    "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX": env_bool(
+        "VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX", default=False
+    ),
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD": env_bool(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD", default=False
+    ),
+    # Minimum token rows for O1s request-sharded decode selection (0 = no gate).
+    "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS", 0
+    ),
+    # Union KV tile in tokens for O1s target decode RPA (0 = off).
+    "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S": env_nonnegative_int(
+        "VLLM_TPU_QSA_DECODE_RPA_UNION_O1S", 0
+    ),
+    # Type RPA schedule arrays as HBM on the O1s target attend path.
+    "VLLM_TPU_RPA_SCHEDULE_HBM_O1S": env_bool(
+        "VLLM_TPU_RPA_SCHEDULE_HBM_O1S", default=False
+    ),
+    # Batched RPA KV fetch mode with compact schedule ("" default, "fast").
+    "VLLM_TPU_QSA_DECODE_RPA_FETCH": env_str("VLLM_TPU_QSA_DECODE_RPA_FETCH", ""),
+    # Transposed up-weight operand in fused HC decode kernel.
+    "TPU_QWEN4_HC_DECODE_UP_T": env_bool("TPU_QWEN4_HC_DECODE_UP_T", default=False),
+    # Minimum token rows to engage HC wide decode kernel (0 = default MIN_TOKENS).
+    "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
+        "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
+    ),
+    # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
+    "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
 }
 
 

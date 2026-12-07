@@ -39,17 +39,33 @@ from ..kernels.streamindex_topk.metadata import (
 
 @dataclass(frozen=True)
 class BF16KeyReader:
-    """Read native BF16 or its byte-carrier view without requantizing keys."""
+    """Read native BF16 or its byte-carrier view without requantizing keys.
+
+    ``strided`` (``VLLM_TPU_QSA_INDEXER_STRIDED_KEYS``): read the 8-bit carrier
+    as 32-bit words instead of a BF16 view. Carrier word (r, lane) packs keys
+    2r and 2r + 1 at that lane in BF16's native two-rows-per-word order, so a
+    sublane-strided load of the key lanes plus a word -> BF16 vreg bitcast gives
+    the same [rows, width] keys without the sublane repack the BF16 view costs.
+    """
+
+    strided: bool = False
 
     @property
     def packing(self) -> int:
         return 2
 
+    @property
+    def unit_scales(self) -> bool:
+        """``read`` returns all-ones scales (BF16 keys are not quantized)."""
+        return True
+
     def validate(self, cache: jax.Array, width: int, layout: KVLayout) -> None:
         if layout != KVLayout.HEAD_ALONG_SUBLANE or cache.ndim != 4:
             raise ValueError("BF16 index keys require a four-dimensional HEAD cache")
         if cache.dtype == jnp.bfloat16:
-            if cache.shape[2:] != (2, width):
+            # Rows at least as wide as the query (wider: the query's lanes
+            # are scored, as on the carrier; the key-lanes copies need it).
+            if cache.shape[2] != 2 or cache.shape[-1] < width or cache.shape[-1] % 128:
                 raise ValueError(
                     "native BF16 index keys require [pages, rows, 2, width]"
                 )
@@ -62,13 +78,30 @@ class BF16KeyReader:
             raise ValueError("BF16 index keys require native BF16 or an 8-bit carrier")
 
     def read(self, ref: Any, rows: int, width: int) -> tuple[jax.Array, jax.Array]:
+        if (
+            self.strided
+            and ref.dtype != jnp.bfloat16
+            and ref.ndim == 3
+            and ref.shape[1] == 4
+            and rows == 2 * ref.shape[0]
+            and width % 128 == 0
+            and ref.shape[-1] % 128 == 0
+        ):
+            tiles = ref.shape[-1] // 128
+            words = ref.bitcast(jnp.uint32).reshape(-1, 128)
+            chunks = [words[pl.ds(t, ref.shape[0], tiles)] for t in range(width // 128)]
+            packed = chunks[0] if len(chunks) == 1 else jnp.concatenate(chunks, axis=1)
+            keys = pltpu.bitcast(packed, jnp.bfloat16)
+            return keys, jnp.ones((1, rows), jnp.float32)
         values = (
             ref[...] if ref.dtype == jnp.bfloat16 else ref.bitcast(jnp.bfloat16)[...]
         )
         keys = values.reshape(rows, ref.shape[-1])[:, :width]
         return keys, jnp.ones((1, rows), jnp.float32)
 
-    def read_block(self, block_ref: Any, batch_idx: int, rows: int, width: int) -> jax.Array:
+    def read_block(
+        self, block_ref: Any, batch_idx: int, rows: int, width: int
+    ) -> jax.Array:
         """``read`` of ``block_ref[batch_idx]`` straight into the matmul's tiles.
 
         A key pair (rows 2i and 2i + 1) shares one 32-bit word per lane, and
@@ -126,15 +159,22 @@ def qsa_indexing(
     per_token_scores: bool = False,
     table_expansion: tuple[int, int, int] = (1, 1, 0),
     coalesce_entries: bool = False,
+    strided_keys: bool | None = None,
+    key_lanes: int = 0,
     dense_step: bool = False,
     tail_skip: int = 0,
 ) -> StreamIndexComponents:
+    from .. import envs
+
+    if strided_keys is None:
+        strided_keys = bool(envs.VLLM_TPU_QSA_INDEXER_STRIDED_KEYS)
     return StreamIndexComponents(
-        BF16KeyReader(),
+        BF16KeyReader(strided=True) if strided_keys else BF16KeyReader(),
         QSAIndexSchedule(causal_position_offset),
         per_token_scores,
         table_expansion,
         coalesce_entries,
+        key_lanes,
         dense_step,
         tail_skip,
     )

@@ -79,6 +79,10 @@ _NUM_BUFFERS = 6
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
+# FP4 experts only: 0 widens each [_Q_BLOCK, 2 i] w1 slab whole before its
+# matmul; > 0 widens and multiplies it in column chunks of this many lanes.
+_FP4_W1_CHUNK = 0
+_COMPACT_LANES = 128
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -134,6 +138,7 @@ def _kernel(
     nb,
     n_ranks,
     weight_dtype,
+    act_dtype=None,
     rows=None,
     ib=None,
     folded=False,
@@ -143,6 +148,11 @@ def _kernel(
     ar2d_partial_ref=None,
     exact_width=False,
     valid_rows=False,
+    compact_r=None,
+    compact_pipe=False,
+    prime_early=False,
+    late=None,
+    partial=False,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -227,6 +237,14 @@ def _kernel(
         b // 16 (a sum of distinct powers of two below 2**16, exact in f32);
       list_ref SMEM [m / block] int32: the current expert's block ids;
       grp_ref SMEM [ngroups] int32: the current expert's flag groups.
+
+    partial (static, MFC-AR): False (default) is the program above. True writes
+    this rank's partial, bf16(acc_ref), to out_ref [m, h] and runs no
+    collective at all (no barrier, no all-to-all, no all-gather, no AR2D); the
+    caller reduces it (moe_decode.py: H8 or an XLA psum). It is the exact value
+    this rank sends to every peer in the default program (acc_bf16), so the
+    default output is bf16 of the f32 sum, in rank order, of the n ranks'
+    partials.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0, 0] if folded else rank_ref[0]
@@ -235,19 +253,26 @@ def _kernel(
         keep = lax.broadcasted_iota(jnp.int32, (m, 1), 0) < rank_ref[0, 2]
     if ar2d:
         ar2d_refs, routed_refs = routed_refs[:8], routed_refs[8:]
-    qmax = float(jnp.finfo(weight_dtype).max)
+    # FP4 experts run W4A8: act_dtype is the fp8 dtype both matmuls run in; the
+    # ring holds weight_dtype (fp4) and each slab widens to qdt at the MXU feed.
+    qdt = weight_dtype if act_dtype is None else act_dtype
+    qmax = float(jnp.finfo(qdt).max)
+
+    def _widen(w):
+        return w if w.dtype == qdt else w.astype(qdt)
     # Column chunk each rank reduces: h padded to n_ranks lanes of 128, so every
     # chunk is lane aligned (Qwen3.8-Flash: h 2560 over 8 ranks pads to 3072).
     hp = _padded_hidden(h, n_ranks)
     chunk = hp // n_ranks
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n_ranks):
-        pl.semaphore_signal(
-            barrier,
-            inc=1,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    if not partial:
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n_ranks):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
 
     shared_copies = [
         pltpu.make_async_copy(shared_w1_hbm, shared_w1_vmem, shared_sem.at[0]),
@@ -255,7 +280,7 @@ def _kernel(
     ]
     # The folded call hands a BF16 shared expert's unused scales over as
     # stored (1-D), so they are not copied.
-    if not (folded and shared_w1_vmem.dtype != weight_dtype):
+    if not (folded and shared_w1_vmem.dtype != qdt):
         shared_copies += [
             pltpu.make_async_copy(
                 shared_w1_scale_hbm, shared_w1_scale_vmem, shared_sem.at[2]
@@ -267,60 +292,12 @@ def _kernel(
     for copy in shared_copies:
         copy.start()
 
-    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
-    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
-    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
-    if routed is not None:
-        block, tile_rows, lists, store_all, pipeline = routed
-        xqf_ref, xqt_f32, xq_t, xs_t, c_t, gm_ref, list_ref, grp_ref = routed_refs[:8]
-        if lists != "scan":
-            tab_v, tab_s, tab_sem = routed_refs[8:11]
-            tab_hbm = routed_refs[11] if lists == "hbm" else None
-    for k in range(0, h, _Q_BLOCK):
-        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
-        if keep is not None:
-            x = jnp.where(keep, x, 0.0)
-        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
-        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(weight_dtype)
-        xq_ref[:, k : k + _Q_BLOCK] = xq
-        if routed is not None:
-            xqf_ref[:, k : k + _Q_BLOCK] = xq.astype(jnp.float32)
-        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
-    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
-    if routed is not None:
-        nblk = m // block
-        ngroups = -(-nblk // 16)
-        count_row = tab_v.shape[0] - 8 if lists != "scan" else 0
-        if lists == "scan":
-            for g, flags in enumerate(routed_block_flags(coeff_ref[...], block)):
-                gm_ref[g : g + 1, :] = flags
-        else:
-            # Every expert's block list at once, then one copy into SMEM:
-            # tab[s, e] is the s-th block holding a routed row of local expert
-            # e (ascending), tab[count_row, e] how many there are.
-            routed_block_table(coeff_ref[...], block, tab_v, count_row)
-            if lists == "vmem":
-                copy = pltpu.make_async_copy(tab_v, tab_s, tab_sem)
-                copy.start()
-                copy.wait()
-            else:
-                copy = pltpu.make_async_copy(tab_v, tab_hbm, tab_sem)
-                copy.start()
-                copy.wait()
-                copy = pltpu.make_async_copy(tab_hbm, tab_s, tab_sem)
-                copy.start()
-                copy.wait()
-
     def compact(e, count):
         @pl.when(active_ref[e] != 0)
         def record():
             ids_ref[count] = e
 
         return count + (active_ref[e] != 0).astype(jnp.int32)
-
-    count = lax.fori_loop(0, experts, compact, jnp.int32(0))
-    # Ring units: one per active expert, or nblk per active expert (blocked).
-    units = count if ib is None else count * nblk
 
     def transfers(step):
         if ib is not None:
@@ -371,6 +348,124 @@ def _kernel(
         )
         return copies
 
+    def start_primes():
+        @pl.when(count > 0)
+        def prime_routed():
+            for initial in range(nb):
+
+                @pl.when(units > initial)
+                def prime(*, initial=initial):
+                    for copy in transfers(jnp.int32(initial)):
+                        copy.start()
+
+    if prime_early:
+        # PRIME-EARLY: the weight stream starts here, under the prologue below.
+        assert routed is None or ib is None
+        count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+        units = count if ib is None else count * nblk
+        start_primes()
+        if late is not None:
+            late()
+
+    acc_ref[...] = jnp.zeros((m, h), jnp.float32)
+    # K blocks lead xs_ref so each block's scales are one contiguous [m, 128]
+    # plane (as in moe_dense_expert.py); K between tokens and lanes relayouts.
+    if routed is not None:
+        block, tile_rows, lists, store_all, pipeline = routed
+        xqf_ref, xqt_f32, xq_t, xs_t, c_t, gm_ref, list_ref, grp_ref = routed_refs[:8]
+        if lists != "scan":
+            tab_v, tab_s, tab_sem = routed_refs[8:11]
+            tab_hbm = routed_refs[11] if lists == "hbm" else None
+    for k in range(0, h, _Q_BLOCK):
+        x = x_ref[:, k : k + _Q_BLOCK].astype(jnp.float32)
+        if keep is not None:
+            x = jnp.where(keep, x, 0.0)
+        xsc = jnp.max(jnp.abs(x), axis=1, keepdims=True) / qmax
+        xq = (x * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(qdt)
+        xq_ref[:, k : k + _Q_BLOCK] = xq
+        if routed is not None:
+            xqf_ref[:, k : k + _Q_BLOCK] = xq.astype(jnp.float32)
+        xs_ref[k // _Q_BLOCK] = jnp.broadcast_to(xsc, (m, 128))
+    cols = lax.broadcasted_iota(jnp.int32, coeff_ref.shape, 1)
+    if routed is not None:
+        nblk = m // block
+        ngroups = -(-nblk // 16)
+        count_row = tab_v.shape[0] - 8 if lists != "scan" else 0
+        if lists == "scan":
+            for g, flags in enumerate(routed_block_flags(coeff_ref[...], block)):
+                gm_ref[g : g + 1, :] = flags
+        else:
+            # Every expert's block list at once, then one copy into SMEM:
+            # tab[s, e] is the s-th block holding a routed row of local expert
+            # e (ascending), tab[count_row, e] how many there are.
+            routed_block_table(coeff_ref[...], block, tab_v, count_row)
+            if lists == "vmem":
+                copy = pltpu.make_async_copy(tab_v, tab_s, tab_sem)
+                copy.start()
+                copy.wait()
+            else:
+                copy = pltpu.make_async_copy(tab_v, tab_hbm, tab_sem)
+                copy.start()
+                copy.wait()
+                copy = pltpu.make_async_copy(tab_hbm, tab_s, tab_sem)
+                copy.start()
+                copy.wait()
+
+    if not prime_early:
+        count = lax.fori_loop(0, experts, compact, jnp.int32(0))
+        # Ring units: one per active expert, or nblk per active expert (blocked).
+        units = count if ib is None else count * nblk
+
+    if compact_r is not None and not compact_pipe:
+        gsel_ref, xsort_ref, csort_ref, tabv_ref, tabs_ref, contrib_ref, tab_sem = (
+            routed_refs
+        )
+        R = compact_r
+        cnt_row = (experts * R) // _COMPACT_LANES
+        coeff_all = coeff_ref[...]
+        owned = coeff_all != 0
+        ti_ = lax.broadcasted_iota(jnp.int32, (m, m), 0)
+        tj_ = lax.broadcasted_iota(jnp.int32, (m, m), 1)
+        lower = (tj_ < ti_).astype(jnp.bfloat16)
+        occ = jnp.dot(
+            lower, owned.astype(jnp.bfloat16), preferred_element_type=jnp.float32
+        ).astype(jnp.int32)
+        cnt = jnp.sum(owned.astype(jnp.int32), axis=0, keepdims=True)
+        occ_t = jnp.transpose(occ)
+        own_t = jnp.transpose(owned.astype(jnp.int32))
+        coeff_t = jnp.transpose(coeff_all)
+        slot_sub = lax.broadcasted_iota(jnp.int32, (R, m), 0)
+        tok_sub = lax.broadcasted_iota(jnp.int32, (m, R), 0)
+        slot_lane = lax.broadcasted_iota(jnp.int32, (m, R), 1)
+        tabv_ref[...] = jnp.zeros(tabv_ref.shape, jnp.int32)
+        for e in range(experts):
+            sel = (own_t[e : e + 1, :] != 0) & (occ_t[e : e + 1, :] == slot_sub)
+            gsel_ref[e * R : (e + 1) * R, :] = sel.astype(jnp.bfloat16)
+            cw = jnp.sum(
+                jnp.where(sel, coeff_t[e : e + 1, :], 0.0), axis=1, keepdims=True
+            )
+            csort_ref[e * R : (e + 1) * R, :] = jnp.broadcast_to(cw, (R, 128))
+            col = (owned[:, e : e + 1]) & (occ[:, e : e + 1] == slot_lane)
+            tok = jnp.sum(jnp.where(col, tok_sub, 0), axis=0, keepdims=True)
+            p0 = e * R
+            tabv_ref[
+                p0 // _COMPACT_LANES : p0 // _COMPACT_LANES + 1,
+                p0 % _COMPACT_LANES : p0 % _COMPACT_LANES + R,
+            ] = tok
+        tabv_ref[cnt_row : cnt_row + 1, :] = cnt[:, :_COMPACT_LANES]
+        tab_copy = pltpu.make_async_copy(tabv_ref, tabs_ref, tab_sem)
+        tab_copy.start()
+        for n in range(0, h, _N_CHUNK):
+            x_chunk = x_ref[:, n : n + _N_CHUNK]
+            if keep is not None:
+                x_chunk = jnp.where(keep, x_chunk, jnp.zeros_like(x_chunk))
+            xsort_ref[:, n : n + _N_CHUNK] = jnp.dot(
+                gsel_ref[...],
+                x_chunk,
+                preferred_element_type=jnp.float32,
+            ).astype(xsort_ref.dtype)
+        tab_copy.wait()
+
     def first_matmul(w1, xq_src=None, xs_src=None):
         """xq @ w1 ([h, 2 width] ref) in f32, each _Q_BLOCK-row slab of w1
         against its column block of the hidden states, scaled by that block's
@@ -380,11 +475,24 @@ def _kernel(
         xs_src = xs_ref if xs_src is None else xs_src
         acc = None
         for k in range(0, h, _Q_BLOCK):
-            part = jnp.matmul(
-                xq_src[:, k : k + _Q_BLOCK],
-                w1[k : k + _Q_BLOCK, :],
-                preferred_element_type=jnp.float32,
-            )
+            if _FP4_W1_CHUNK and w1.dtype != qdt:
+                part = jnp.concatenate(
+                    [
+                        jnp.matmul(
+                            xq_src[:, k : k + _Q_BLOCK],
+                            _widen(w1[k : k + _Q_BLOCK, c : c + _FP4_W1_CHUNK]),
+                            preferred_element_type=jnp.float32,
+                        )
+                        for c in range(0, w1.shape[1], _FP4_W1_CHUNK)
+                    ],
+                    axis=1,
+                )
+            else:
+                part = jnp.matmul(
+                    xq_src[:, k : k + _Q_BLOCK],
+                    _widen(w1[k : k + _Q_BLOCK, :]),
+                    preferred_element_type=jnp.float32,
+                )
             xs = xs_src[k // _Q_BLOCK]
             part = part * jnp.concatenate([xs] * (part.shape[1] // 128), axis=1)
             acc = part if acc is None else acc + part
@@ -409,7 +517,7 @@ def _kernel(
             ms = jnp.max(jnp.abs(blk), axis=1, keepdims=True) / qmax
             blocks.append(
                 (
-                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(weight_dtype),
+                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(qdt),
                     ms,
                     k,
                 )
@@ -419,7 +527,7 @@ def _kernel(
             for mq, ms, k in blocks:
                 part = jnp.matmul(
                     mq,
-                    w2[k : k + mq.shape[1], n : n + _N_CHUNK],
+                    _widen(w2[k : k + mq.shape[1], n : n + _N_CHUNK]),
                     preferred_element_type=jnp.float32,
                 )
                 part = part * ms
@@ -458,20 +566,71 @@ def _kernel(
     # 0 .. nb - 1 now, so they stream from HBM while the shared expert below
     # computes. The expert loop then waits on slot step % nb and refills it
     # with unit step + nb.
-    @pl.when(count > 0)
-    def prime_routed():
-        for initial in range(nb):
+    early_prime = bool(compact_pipe)
+    if early_prime and not prime_early:
+        start_primes()
 
-            @pl.when(units > initial)
-            def prime(*, initial=initial):
-                for copy in transfers(jnp.int32(initial)):
-                    copy.start()
+    if compact_r is not None and compact_pipe:
+        (
+            gsel_ref,
+            xsort_ref,
+            ctab_ref,
+            tabv_ref,
+            tabs_ref,
+            contrib_ref,
+            acc1buf,
+            tab_sem,
+        ) = routed_refs
+        R = compact_r
+        coeff_all = coeff_ref[...]
+        owned = coeff_all != 0
+        ti_ = lax.broadcasted_iota(jnp.int32, (m, m), 0)
+        tj_ = lax.broadcasted_iota(jnp.int32, (m, m), 1)
+        lower = (tj_ < ti_).astype(jnp.bfloat16)
+        occ = jnp.dot(
+            lower, owned.astype(jnp.bfloat16), preferred_element_type=jnp.float32
+        ).astype(jnp.int32)
+        code = jnp.where(owned, occ, -1)
+        cnt = jnp.sum(owned.astype(jnp.int32), axis=0, keepdims=True)
+        tok_plane = lax.broadcasted_iota(jnp.int32, code.shape, 0)
+        tabv_ref[...] = jnp.zeros(tabv_ref.shape, jnp.int32)
+        ctab_ref[...] = jnp.zeros(ctab_ref.shape, jnp.float32)
+        for r in range(R):
+            at_r = code == r
+            tabv_ref[r : r + 1, :] = jnp.sum(
+                jnp.where(at_r, tok_plane, 0), axis=0, keepdims=True
+            )
+            ctab_ref[r : r + 1, :] = jnp.sum(
+                jnp.where(at_r, coeff_all, 0.0), axis=0, keepdims=True
+            )
+        tabv_ref[R : R + 1, :] = cnt[:, :_COMPACT_LANES]
+        tab_copy = pltpu.make_async_copy(tabv_ref, tabs_ref, tab_sem)
+        tab_copy.start()
+        code_t = jnp.transpose(code)
+        slot_sub = lax.broadcasted_iota(jnp.int32, (R, m), 0)
+        for e in range(experts):
+            gsel_ref[e * R : (e + 1) * R, :] = (
+                code_t[e : e + 1, :] == slot_sub
+            ).astype(jnp.bfloat16)
+        for n in range(0, h, _N_CHUNK):
+            x_chunk = x_ref[:, n : n + _N_CHUNK]
+            if keep is not None:
+                x_chunk = jnp.where(keep, x_chunk, jnp.zeros_like(x_chunk))
+            xsort_ref[:, n : n + _N_CHUNK] = jnp.dot(
+                gsel_ref[...],
+                x_chunk,
+                preferred_element_type=jnp.float32,
+            ).astype(xsort_ref.dtype)
+        tab_copy.wait()
+
+    if not early_prime and not prime_early:
+        start_primes()
 
     # Shared expert first; its weights were issued at entry with the routed primes.
     for copy in shared_copies:
         copy.wait()
     shared_coeff = jnp.max(shared_gate_ref[...], axis=1, keepdims=True)
-    if shared_w1_vmem.dtype == weight_dtype:
+    if shared_w1_vmem.dtype == qdt:
         accumulate(
             first_matmul(shared_w1_vmem),
             shared_coeff,
@@ -489,9 +648,9 @@ def _kernel(
             return e, tab_s[count_row, e], lambda k: tab_s[k, e]
         lane = lax.broadcasted_iota(jnp.int32, (1, gm_ref.shape[1]), 1)
         for g in range(ngroups):
-            grp_ref[g] = jnp.sum(jnp.where(lane == e, gm_ref[g : g + 1, :], 0.0)).astype(
-                jnp.int32
-            )
+            grp_ref[g] = jnp.sum(
+                jnp.where(lane == e, gm_ref[g : g + 1, :], 0.0)
+            ).astype(jnp.int32)
 
         def collect(b, n_blocks):
             hit = lax.shift_right_logical(grp_ref[b // 16], b % 16) & 1
@@ -509,7 +668,9 @@ def _kernel(
         repeat it; their coefficient is zeroed."""
         tb = tile_rows // block
         return [
-            pl.multiple_of(block_at(jnp.minimum(t * tb + j, n_blocks - 1)) * block, block)
+            pl.multiple_of(
+                block_at(jnp.minimum(t * tb + j, n_blocks - 1)) * block, block
+            )
             for j in range(tb)
         ]
 
@@ -521,7 +682,7 @@ def _kernel(
             xqt_f32[buf, rows_j, :] = xqf_ref[pl.ds(src, block), :]
             xs_t[buf, :, rows_j, :] = xs_ref[:, pl.ds(src, block), :]
             c_t[buf, rows_j, :] = coeff_ref[pl.ds(src, block), :]
-        xq_t[buf] = xqt_f32[buf].astype(weight_dtype)
+        xq_t[buf] = xqt_f32[buf].astype(qdt)
 
     def finish(acc1, slot, e, n_blocks, srcs, t, buf):
         """Accumulates tile t of expert e from its first-matmul result."""
@@ -549,7 +710,12 @@ def _kernel(
                     ]
 
         accumulate(
-            acc1, coeff, w1_scale_ring[slot], w2_ring.at[slot], w2_scale_ring[slot], store=store
+            acc1,
+            coeff,
+            w1_scale_ring[slot],
+            w2_ring.at[slot],
+            w2_scale_ring[slot],
+            store=store,
         )
 
     def tile_matmul(slot, buf):
@@ -568,7 +734,211 @@ def _kernel(
 
         lax.fori_loop(first, (n_blocks + tb - 1) // tb, tile, 0)
 
-    @pl.when(count > 0)
+    def first_matmul_rows(xq_rows, xs_rows, w1):
+        """``first_matmul`` on R gathered rows."""
+        acc = None
+        for k in range(0, h, _Q_BLOCK):
+            part = jnp.matmul(
+                xq_rows[:, k : k + _Q_BLOCK],
+                _widen(w1[k : k + _Q_BLOCK, :]),
+                preferred_element_type=jnp.float32,
+            )
+            xs = jnp.broadcast_to(xs_rows[k // _Q_BLOCK], (xq_rows.shape[0], 128))
+            part = part * jnp.concatenate([xs] * (part.shape[1] // 128), axis=1)
+            acc = part if acc is None else acc + part
+        return acc
+
+    def compact_expert(e, n_e, slot):
+        base = pl.multiple_of(e * compact_r, compact_r)
+        rows_x = xsort_ref[pl.ds(base, compact_r), :].astype(jnp.float32)
+        xq_blocks, xs_blocks = [], []
+        for k in range(0, h, _Q_BLOCK):
+            xk = rows_x[:, k : k + _Q_BLOCK]
+            xsc = jnp.max(jnp.abs(xk), axis=1, keepdims=True) / qmax
+            xq_blocks.append((xk * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(qdt))
+            xs_blocks.append(xsc)
+        xq_rows = jnp.concatenate(xq_blocks, axis=1)
+        acc1 = first_matmul_rows(xq_rows, xs_blocks, w1_ring.at[slot])
+        coeff = csort_ref[pl.ds(base, compact_r), :][:, 0:1]
+        width = acc1.shape[1] // 2
+        acc1 = acc1 * w1_scale_ring[slot]
+        mid = jnp.where(
+            coeff != 0, jax.nn.silu(acc1[:, :width]) * acc1[:, width:] * coeff, 0.0
+        )
+        blocks = []
+        for k in range(0, width, _Q_BLOCK):
+            blk = mid[:, k : k + _Q_BLOCK]
+            ms = jnp.max(jnp.abs(blk), axis=1, keepdims=True) / qmax
+            blocks.append(
+                (
+                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(qdt),
+                    ms,
+                    k,
+                )
+            )
+        w2 = w2_ring.at[slot]
+        w2_scale = w2_scale_ring[slot]
+        for n in range(0, h, _N_CHUNK):
+            acc2 = None
+            for mq, ms, k in blocks:
+                part = jnp.matmul(
+                    mq,
+                    _widen(w2[k : k + mq.shape[1], n : n + _N_CHUNK]),
+                    preferred_element_type=jnp.float32,
+                )
+                part = part * ms
+                acc2 = part if acc2 is None else acc2 + part
+            contrib_ref[:, n : n + _N_CHUNK] = acc2
+        sub8 = lax.broadcasted_iota(jnp.int32, (8, h), 0)
+        for r in range(compact_r):
+
+            @pl.when(r < n_e)
+            def add_row(*, r=r):
+                p = base + r
+                t = tabs_ref[p // _COMPACT_LANES, p % _COMPACT_LANES]
+                tb = pl.multiple_of((t // 8) * 8, 8)
+                tile = acc_ref[pl.ds(tb, 8), :]
+                upd = tile + contrib_ref[r : r + 1, :] * w2_scale
+                acc_ref[pl.ds(tb, 8), :] = jnp.where(sub8 == t - tb, upd, tile)
+
+    def dense_expert(e, slot):
+        acc1 = first_matmul(w1_ring.at[slot])
+        coeff = jnp.sum(
+            jnp.where(cols == e, coeff_ref[...], 0.0), axis=1, keepdims=True
+        )
+        accumulate(
+            acc1, coeff, w1_scale_ring[slot], w2_ring.at[slot], w2_scale_ring[slot]
+        )
+
+    def run_routed_compact():
+        def expert_body(step, carry):
+            slot = step % nb
+            for copy in transfers(step):
+                copy.wait()
+            e = ids_ref[step]
+            n_e = tabs_ref[(experts * compact_r) // _COMPACT_LANES, e]
+
+            @pl.when(n_e <= compact_r)
+            def _():
+                compact_expert(e, n_e, slot)
+
+            @pl.when(n_e > compact_r)
+            def _():
+                dense_expert(e, slot)
+
+            @pl.when(step + nb < units)
+            def refill():
+                for copy in transfers(step + nb):
+                    copy.start()
+
+            return carry
+
+        lax.fori_loop(0, units, expert_body, jnp.int32(0))
+        acc_ref[...] = acc_ref[...] + 0.0
+
+    def pipe_first(step):
+        e = ids_ref[jnp.minimum(step, units - 1)]
+        base = pl.multiple_of(e * compact_r, compact_r)
+        rows_x = xsort_ref[pl.ds(base, compact_r), :].astype(jnp.float32)
+        xq_blocks, xs_blocks = [], []
+        for k in range(0, h, _Q_BLOCK):
+            xk = rows_x[:, k : k + _Q_BLOCK]
+            xsc = jnp.max(jnp.abs(xk), axis=1, keepdims=True) / qmax
+            xq_blocks.append((xk * jnp.where(xsc == 0, 0.0, 1.0 / xsc)).astype(qdt))
+            xs_blocks.append(xsc)
+        xq_rows = jnp.concatenate(xq_blocks, axis=1)
+        return first_matmul_rows(xq_rows, xs_blocks, w1_ring.at[step % nb])
+
+    def pipe_tail(e, slot, acc1):
+        lane = lax.broadcasted_iota(jnp.int32, (compact_r, _COMPACT_LANES), 1)
+        coeff = jnp.sum(
+            jnp.where(lane == e, ctab_ref[0:compact_r, :], 0.0), axis=1, keepdims=True
+        )
+        width = acc1.shape[1] // 2
+        acc1 = acc1 * w1_scale_ring[slot]
+        mid = jnp.where(
+            coeff != 0, jax.nn.silu(acc1[:, :width]) * acc1[:, width:] * coeff, 0.0
+        )
+        blocks = []
+        for k in range(0, width, _Q_BLOCK):
+            blk = mid[:, k : k + _Q_BLOCK]
+            ms = jnp.max(jnp.abs(blk), axis=1, keepdims=True) / qmax
+            blocks.append(
+                (
+                    (blk * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(qdt),
+                    ms,
+                    k,
+                )
+            )
+        w2 = w2_ring.at[slot]
+        w2_scale = w2_scale_ring[slot]
+        for n in range(0, h, _N_CHUNK):
+            acc2 = None
+            for mq, ms, k in blocks:
+                part = jnp.matmul(
+                    mq,
+                    _widen(w2[k : k + mq.shape[1], n : n + _N_CHUNK]),
+                    preferred_element_type=jnp.float32,
+                )
+                part = part * ms
+                acc2 = part if acc2 is None else acc2 + part
+            contrib_ref[:, n : n + _N_CHUNK] = acc2
+        return w2_scale
+
+    def pipe_row_adds(e, n_e, w2_scale):
+        sub8 = lax.broadcasted_iota(jnp.int32, (8, h), 0)
+        for r in range(compact_r):
+
+            @pl.when(r < n_e)
+            def add_row(*, r=r):
+                t = tabs_ref[r, e]
+                tb = pl.multiple_of((t // 8) * 8, 8)
+                tile = acc_ref[pl.ds(tb, 8), :]
+                upd = tile + contrib_ref[r : r + 1, :] * w2_scale
+                acc_ref[pl.ds(tb, 8), :] = jnp.where(sub8 == t - tb, upd, tile)
+
+    def run_routed_compact_pipe():
+        for copy in transfers(jnp.int32(0)):
+            copy.wait()
+        acc1buf[0] = pipe_first(jnp.int32(0))
+
+        def expert_body(step, carry):
+            slot = step % nb
+            nxt = step + 1
+            e = ids_ref[step]
+            n_e = tabs_ref[compact_r, e]
+
+            @pl.when(nxt < units)
+            def wait_next():
+                for copy in transfers(nxt):
+                    copy.wait()
+
+            @pl.when(n_e <= compact_r)
+            def _():
+                w2_scale = pipe_tail(e, slot, acc1buf[step % 2])
+                acc1buf[nxt % 2] = pipe_first(nxt)
+                pipe_row_adds(e, n_e, w2_scale)
+
+            @pl.when(n_e > compact_r)
+            def _():
+                dense_expert(e, slot)
+                acc1buf[nxt % 2] = pipe_first(nxt)
+
+            @pl.when(step + nb < units)
+            def refill():
+                for copy in transfers(step + nb):
+                    copy.start()
+
+            return carry
+
+        lax.fori_loop(0, units, expert_body, jnp.int32(0))
+        acc_ref[...] = acc_ref[...] + 0.0
+
+    if compact_r is not None and not compact_pipe:
+        pl.when(count > 0)(run_routed_compact)
+    if compact_r is not None and compact_pipe:
+        pl.when(count > 0)(run_routed_compact_pipe)
+
     def run_routed():
         for copy in transfers(jnp.int32(0)):
             copy.wait()
@@ -616,7 +986,9 @@ def _kernel(
                 gather(tile_srcs(n_n, at_n, 0), nxt % 2)
                 acc1_next = tile_matmul(nxt % nb, nxt % 2)
                 e, n_blocks, block_at = expert_blocks(step)
-                finish(acc1, slot, e, n_blocks, tile_srcs(n_blocks, block_at, 0), 0, buf)
+                finish(
+                    acc1, slot, e, n_blocks, tile_srcs(n_blocks, block_at, 0), 0, buf
+                )
                 expert_tiles(step, e, n_blocks, block_at, 1, buf)
 
                 @pl.when(step + nb < units)
@@ -660,6 +1032,15 @@ def _kernel(
             expert_body,
             first_matmul(w1_ring.at[0]),
         )
+
+    if compact_r is None:
+        pl.when(count > 0)(run_routed)
+
+    if partial:
+        # MFC-AR: this rank's partial, rounded as the all-reduce source
+        # (acc_bf16 below) rounds it; no collective in this call.
+        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+        return
 
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
@@ -793,7 +1174,7 @@ def _kernel(
         acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
     all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
     col = pl.multiple_of(me * chunk, chunk)
-    gather = [
+    gather_copies = [
         pltpu.make_async_remote_copy(
             red,
             out_ref.at[:, pl.ds(col, chunk)],
@@ -804,10 +1185,10 @@ def _kernel(
         )
         for d in range(n_ranks)
     ]
-    for copy in gather:
+    for copy in gather_copies:
         copy.start()
     pltpu.make_async_copy(out_ref, out_ref, ag_recv).wait()
-    for copy in gather:
+    for copy in gather_copies:
         copy.wait_send()
 
 
@@ -816,8 +1197,8 @@ def _kernel(
 AR2D_STREAMS = ("s1", "r1x", "r1y", "r2y", "r2x", "r3y", "r3x", "r4x", "r4y", "s3")
 _AR2D_RANKS = 8
 _AR2D_HIDDEN = 2560
-# Test-only skew: pl.delay sleeps at most about 0.5 ms a call on tpu7x
-# (j-dac0e9c1), so longer delays are slept in steps.
+# Test-only skew: pl.delay sleeps at most about 0.5 ms a call on TPU v7x,
+# so longer delays are slept in steps.
 _DELAY_STEP_NS = 50_000
 
 
@@ -848,8 +1229,21 @@ def _ar2d_scratch(m, h, wire):
 
 
 def _ar2d_exchange(
-    me, barrier, n_ranks, acc_ref, a, s1_recv, af, out_ref, ssem, rsem, bufs, m, h,
-    delay_ns, partial_ref,
+    me,
+    barrier,
+    n_ranks,
+    acc_ref,
+    a,
+    s1_recv,
+    af,
+    out_ref,
+    ssem,
+    rsem,
+    bufs,
+    m,
+    h,
+    delay_ns,
+    partial_ref,
 ):
     """The TP all-reduce of acc_ref [m, h] f32 into out_ref[:, :h] over the
     chip mate (me ^ 1) and the two neighbours (me ^ 2, me ^ 4), me the mesh
@@ -966,6 +1360,7 @@ def _ar2d_exchange(
         d.start()
     for d in d_r2:
         d.wait_recv()
+
     def form_c(c0):
         # The quarter kept is at rows xb * rh + yb * rq of acc_ref (part 0) and
         # yb * rh + xb * rq (part 1).
@@ -1081,12 +1476,18 @@ def _folded_kernel(
         scratch_list = [*scratch_list, tab_hbm]
     f32 = jnp.float32
     h = x_ref.shape[1]
-    if pad:
+    prime_early = kwargs.get("prime_early", False)
+
+    def pad_x():
         for k in range(0, h, _Q_BLOCK):
             x = x_ref[:, k : k + _Q_BLOCK].astype(f32)
             xpad_ref[:, k : k + _Q_BLOCK] = jnp.concatenate(
                 [x, jnp.zeros((pad, _Q_BLOCK), f32)], axis=0
             ).astype(xpad_ref.dtype)
+
+    if pad:
+        if not prime_early:
+            pad_x()
         x_src = xpad_ref
     else:
         x_src = x_ref
@@ -1124,32 +1525,41 @@ def _folded_kernel(
             jnp.sum(jnp.where(inside, act * bit.astype(f32), 0.0)).astype(jnp.int32)
         )
 
-    if gate is None:
-        g = jnp.ones((m, 1), f32)
-    elif gate == "xla":
-        assert gate_ref is not None
-        g = gate_ref[...]
-        if pad:
-            g = jnp.concatenate([g, jnp.ones((pad, 1), f32)], axis=0)
-    else:
-        # w_g repeated over 128 rows, so the MXU returns the gate already
-        # broadcast over lanes (an N=1 dot does not lower).
-        assert gate_ref is not None
-        wg = gate_ref[...].astype(x_ref.dtype)
-        wg = wg if wg.shape[0] == 1 else wg.T
-        g = jax.nn.sigmoid(
-            lax.dot_general(
-                x_src[...],
-                jnp.broadcast_to(wg, (128, h)),
-                (((1,), (1,)), ((), ())),
-                preferred_element_type=f32,
+    def gate_store():
+        if gate is None:
+            g = jnp.ones((m, 1), f32)
+        elif gate == "xla":
+            assert gate_ref is not None
+            g = gate_ref[...]
+            if pad:
+                g = jnp.concatenate([g, jnp.ones((pad, 1), f32)], axis=0)
+        else:
+            # w_g repeated over 128 rows, so the MXU returns the gate already
+            # broadcast over lanes (an N=1 dot does not lower).
+            assert gate_ref is not None
+            wg = gate_ref[...].astype(x_ref.dtype)
+            wg = wg if wg.shape[0] == 1 else wg.T
+            g = jax.nn.sigmoid(
+                lax.dot_general(
+                    x_src[...],
+                    jnp.broadcast_to(wg, (128, h)),
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=f32,
+                )
             )
-        )
-    if keep is not None and gate is not None:
-        # sigmoid(0), the gate of a zero row. Any finite positive gate gives
-        # the same output: the row's shared expert output is a signed zero.
-        g = jnp.where(keep, g, 0.5)
-    shared_gate_ref[...] = jnp.broadcast_to(g, (m, 128))
+        if keep is not None and gate is not None:
+            # sigmoid(0), the gate of a zero row. Any finite positive gate gives
+            # the same output: the row's shared expert output is a signed zero.
+            g = jnp.where(keep, g, 0.5)
+        shared_gate_ref[...] = jnp.broadcast_to(g, (m, 128))
+
+    if not prime_early:
+        gate_store()
+
+    def late():
+        if pad:
+            pad_x()
+        gate_store()
 
     cast(Any, _kernel)(
         _ActiveBits(groups),
@@ -1164,6 +1574,7 @@ def _folded_kernel(
         experts=experts,
         folded=True,
         valid_rows=valid_rows,
+        late=late if prime_early else None,
         **kwargs,
     )
 
@@ -1207,7 +1618,9 @@ def routed_block_table(coeff, block, tab_ref, count_row):
     big = jnp.int32(nblk)
 
     def slot(s, prev):
-        nxt = jnp.min(jnp.where(hit & (b_ids > prev), b_ids, big), axis=0, keepdims=True)
+        nxt = jnp.min(
+            jnp.where(hit & (b_ids > prev), b_ids, big), axis=0, keepdims=True
+        )
         tab_ref[pl.ds(s, 1), :] = nxt
         return nxt
 
@@ -1325,7 +1738,11 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
 def _routed_bytes(m, h, tile_rows, wt, tile_buffers=1):
     """The routed mode's extra scratch (see _kernel): the f32 gather source,
     the tile buffers, and the block flags and lists."""
-    tile = tile_rows * h * (4 + wt) + (h // _Q_BLOCK) * tile_rows * 128 * 4 + tile_rows * 128 * 4
+    tile = (
+        tile_rows * h * (4 + wt)
+        + (h // _Q_BLOCK) * tile_rows * 128 * 4
+        + tile_rows * 128 * 4
+    )
     return m * h * 4 + tile_buffers * tile + 2 * (m // 8 + 16) * 128 * 4
 
 
@@ -1356,7 +1773,9 @@ def vmem_bytes(
     extra = (
         0
         if routed is None
-        else _routed_bytes(m, h, routed[1], wt, 2 if len(routed) > 4 and routed[4] else 1)
+        else _routed_bytes(
+            m, h, routed[1], wt, 2 if len(routed) > 4 and routed[4] else 1
+        )
     )
     return (
         nb * _unit_bytes(h, i if ib is None else ib, wt)
@@ -1394,6 +1813,10 @@ def fused_moe_decode(
     ar2d_partials=False,
     exact_width=False,
     valid_rows=False,
+    compact_rows=None,
+    compact_pipe=False,
+    prime_early=False,
+    partial_sum=False,
 ):
     """Per-rank body; call inside shard_map over the TP mesh.
 
@@ -1461,7 +1884,8 @@ def fused_moe_decode(
       ar2d_min_tokens: FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS. Calls that
         ar2d_applies accepts run the TP all-reduce as _ar2d_exchange instead of
         the all-to-all + all-gather; the output differs from it in rounding
-        (the reference copy's ar2d_reference.py), is identical on every rank, and the plan is the
+        (the reference copy's ar2d_reference.py), is identical on every rank,
+        and the plan is the
         same. 0: never.
       ar2d_delay_ns: test-only, 8 per-rank delays in ns before the AR2D
         exchange (skew injection); needs an AR2D call.
@@ -1479,6 +1903,23 @@ def fused_moe_decode(
         computed as zero hidden states with zero route weights, so the caller
         passes them unmasked (they may hold any bits, NaN included) and the
         output is bitwise the output for the masked inputs.
+      compact_rows: None (default) computes every active expert on all rows.
+        An int R (positive multiple of 16) compacts each expert's routed rows
+        up to R (experts with more fall back to the dense body). Whole-expert
+        mode, TP all-reduce output (no scatter_rows), at most 128 local experts,
+        and exclusive with `routed`.
+      compact_pipe: with compact_rows, schedules the same arithmetic with
+        early weight-ring priming, slot-major tables, and a software-pipelined
+        expert loop. Bitwise the compact_rows (and dense) output.
+      partial_sum: MFC-AR. False (default): the program above. True: return
+        this rank's own (shared + routed) partial, BF16 [tokens, hidden],
+        without any collective (no barrier, no all-to-all, no all-gather, no
+        AR2D, no collective_id); the caller all-reduces it (H8 or an XLA psum
+        at buckets of at least VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS rows). It is
+        bitwise the partial each rank sends in the default program, so the
+        default output equals bf16 of the f32 sum, in rank order 0..n-1, of
+        the n partials. Not with scatter_rows or the AR2D test hooks. The
+        kernel name gains "_ps".
 
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
@@ -1490,6 +1931,12 @@ def fused_moe_decode(
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
     if scatter_rows and tokens % n_ranks:
         raise ValueError(f"scatter_rows needs tokens % n_ranks == 0; got {tokens}")
+    if partial_sum and (scatter_rows or ar2d_partials or ar2d_delay_ns is not None):
+        raise ValueError(
+            "partial_sum (MFC-AR) does not support scatter_rows, "
+            "ar2d_partials or ar2d_delay_ns"
+        )
+    partial_sum = bool(partial_sum)
     rows = tokens // n_ranks if scatter_rows else None
     experts, i, _ = w2.shape
     pad = (-tokens) % 16
@@ -1500,9 +1947,8 @@ def fused_moe_decode(
     active: Any = None
     coeff: Any = None
     shared_gate: Any = None
-    if routed is not None:
-        if not fold or rows is not None or i_block is not None:
-            raise ValueError("routed needs fold, the all-reduce output and whole experts")
+    if routed is not None and (not fold or rows is not None or i_block is not None):
+        raise ValueError("routed needs fold, the all-reduce output and whole experts")
     if valid_rows and not fold:
         raise ValueError("valid_rows needs fold")
     if fold:
@@ -1520,7 +1966,7 @@ def fused_moe_decode(
             gate, gate_operands = "kernel", [shared_gate_weight]
         elif shared_gate_weight is not None:
             # The unfolded call's own dot, on the [H, 1] weight: XLA's NT form
-            # of it rounds differently [measured: j-d1daee42].
+            # of it rounds differently.
             gate = "xla"
             gate_operands = [
                 jax.nn.sigmoid(
@@ -1543,6 +1989,9 @@ def fused_moe_decode(
         )
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
+    # FP4 (e2m1) expert weights run W4A8 (fp8 activations); other dtypes unchanged.
+    fp4 = jnp.dtype(weight_dtype) == jnp.dtype(jnp.float4_e2m1fn)
+    act_dtype = jnp.dtype(jnp.float8_e4m3fn) if fp4 else weight_dtype
     ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
     if routed is not None:
         routed = tuple(routed) + ("table", True, False)[len(routed) - 2 :]
@@ -1554,11 +2003,30 @@ def fused_moe_decode(
             routed = (block, tile_rows, lists, store_all, pipeline)
         if lists not in ("scan", "vmem", "hbm") or (pipeline and lists == "scan"):
             raise ValueError(f"routed lists {lists!r} (pipeline {pipeline})")
+    if compact_pipe and compact_rows is None:
+        raise ValueError("compact_pipe needs compact_rows")
+    if compact_rows is not None:
+        if routed is not None:
+            raise ValueError("compact_rows and routed are exclusive")
+        compact_rows = int(compact_rows)
+        if compact_rows <= 0 or compact_rows % 16:
+            raise ValueError(
+                f"compact_rows must be a positive multiple of 16: {compact_rows}"
+            )
+        if ib is not None or rows is not None:
+            raise ValueError("compact_rows needs whole-expert mode and no scatter_rows")
+        if experts > _COMPACT_LANES or (experts * compact_rows) % _COMPACT_LANES:
+            raise ValueError(
+                f"compact_rows needs <= {_COMPACT_LANES} local experts and experts * R "
+                f"a multiple of {_COMPACT_LANES}: {experts} x {compact_rows}"
+            )
     w = i if ib is None else ib  # ring slot width
     hp = _padded_hidden(h, n_ranks)
     chunk = hp // n_ranks
     out_cols = h
     ar2d = ar2d_applies(m, h, n_ranks, ar2d_min_tokens, rows is not None, ib is None)
+    if partial_sum:
+        ar2d = False  # MFC-AR: no exchange runs in this call (caller reduces partial)
     if ar2d_delay_ns is not None and (not ar2d or len(ar2d_delay_ns) != n_ranks):
         raise ValueError(f"ar2d_delay_ns needs an AR2D call and {n_ranks} delays")
     if ar2d_partials and not (ar2d and fold):
@@ -1566,7 +2034,13 @@ def fused_moe_decode(
     n_sem = len(AR2D_STREAMS) if ar2d else n_ranks
     if rows is None:
         exact_width = exact_width and h // 128 >= n_ranks
-    if ar2d:
+    if partial_sum:
+        # MFC-AR: out = this rank's bf16 partial [m, h]; the all-reduce
+        # buffers are never touched (one minimal tile each).
+        out_rows, wire, out_cols = m, hidden.dtype, h
+        acc_bf16_shape = red_shape = (16, 128)
+        recv_shape = (1, 16, 128)
+    elif ar2d:
         out_rows, wire, out_cols = m, hidden.dtype, h if exact_width else hp
         acc_bf16_shape, recv_shape, red_shape = (m, h), (m, h // 2), (m, h // 2)
     elif rows is None:
@@ -1592,7 +2066,7 @@ def fused_moe_decode(
         pltpu.VMEM((1, 2 * i_s), jnp.float32),
         pltpu.VMEM((i_s, h), shared_w2.dtype),
         pltpu.VMEM((1, h), jnp.float32),
-        pltpu.VMEM((m, h), weight_dtype),
+        pltpu.VMEM((m, h), act_dtype),
         pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
         pltpu.VMEM((m, h), jnp.float32),
         pltpu.VMEM(acc_bf16_shape, wire),
@@ -1614,7 +2088,7 @@ def fused_moe_decode(
         scratch_shapes += [
             pltpu.VMEM((m, h), jnp.float32),
             pltpu.VMEM((nbt, tile_rows, h), jnp.float32),
-            pltpu.VMEM((nbt, tile_rows, h), weight_dtype),
+            pltpu.VMEM((nbt, tile_rows, h), act_dtype),
             pltpu.VMEM((nbt, h // _Q_BLOCK, tile_rows, 128), jnp.float32),
             pltpu.VMEM((nbt, tile_rows, experts + (-experts) % 128), jnp.float32),
             pltpu.VMEM((-(-ngroups // 8) * 8, experts + (-experts) % 128), jnp.float32),
@@ -1629,6 +2103,31 @@ def fused_moe_decode(
                 pltpu.SMEM((tab_rows, lanes_e), jnp.int32),
                 pltpu.SemaphoreType.DMA(()),
             ]
+    if compact_rows is not None and compact_pipe:
+        slots = experts * compact_rows
+        tab_rows = -(-(compact_rows + 1) // 8) * 8  # R token rows + the count row
+        scratch_shapes += [
+            pltpu.VMEM((slots, m), jnp.bfloat16),  # gsel
+            pltpu.VMEM((slots, h), jnp.bfloat16),  # xsort
+            pltpu.VMEM((tab_rows, _COMPACT_LANES), jnp.float32),  # ctab
+            pltpu.VMEM((tab_rows, _COMPACT_LANES), jnp.int32),  # tabv
+            pltpu.SMEM((tab_rows, _COMPACT_LANES), jnp.int32),  # tabs
+            pltpu.VMEM((compact_rows, h), jnp.float32),  # contrib
+            pltpu.VMEM((2, compact_rows, 2 * i), jnp.float32),  # acc1buf
+            pltpu.SemaphoreType.DMA(()),
+        ]
+    elif compact_rows is not None:
+        slots = experts * compact_rows
+        tab_rows = -(-(slots // _COMPACT_LANES + 1) // 8) * 8
+        scratch_shapes += [
+            pltpu.VMEM((slots, m), jnp.bfloat16),  # gsel
+            pltpu.VMEM((slots, h), jnp.bfloat16),  # xsort
+            pltpu.VMEM((slots, 128), jnp.float32),  # csort
+            pltpu.VMEM((tab_rows, _COMPACT_LANES), jnp.int32),  # tabv
+            pltpu.SMEM((tab_rows, _COMPACT_LANES), jnp.int32),  # tabs
+            pltpu.VMEM((compact_rows, h), jnp.float32),  # contrib
+            pltpu.SemaphoreType.DMA(()),
+        ]
     weights = (
         w1,
         w2,
@@ -1650,8 +2149,14 @@ def fused_moe_decode(
         rows=rows,
         ib=ib,
     )
+    if fp4:
+        kernel_kwargs["act_dtype"] = act_dtype
     if routed is not None:
         kernel_kwargs["routed"] = tuple(routed)
+    if compact_rows is not None:
+        kernel_kwargs["compact_r"] = compact_rows
+    if compact_pipe:
+        kernel_kwargs["compact_pipe"] = True
     if ar2d:
         kernel_kwargs["ar2d"] = True
         kernel_kwargs["ar2d_delay_ns"] = (
@@ -1659,6 +2164,10 @@ def fused_moe_decode(
         )
     if exact_width and rows is None:
         kernel_kwargs["exact_width"] = True
+    if prime_early:
+        kernel_kwargs["prime_early"] = True
+    if partial_sum:
+        kernel_kwargs["partial"] = True
     if fold:
         scratch_shapes += [
             pltpu.VMEM((m, experts + (-experts) % 128), jnp.float32),
@@ -1719,14 +2228,18 @@ def fused_moe_decode(
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=0,
+            collective_id=None if partial_sum else 0,
             vmem_limit_bytes=_vmem_capacity(),
         ),
         name=f"qwen38_fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
+        f"{'_ps' if partial_sum else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
-        f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == weight_dtype else '_bf16'}"
+        f"-i_{i}-is_{i_s}{'' if shared_w1.dtype == act_dtype else '_bf16'}"
         f"-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
-        f"{routed_tag}{'-ar2d' if ar2d else ''}{'-vr' if valid_rows else ''}",
+        f"{routed_tag}{f'-cr_{compact_rows}' if compact_rows else ''}"
+        f"{'p' if compact_pipe else ''}{'-ar2d' if ar2d else ''}"
+        f"{'-vr' if valid_rows else ''}{'-xw' if exact_width else ''}"
+        f"{'-pe' if prime_early else ''}{'-w4' if fp4 else ''}",
         interpret=pltpu.InterpretParams() if interpret else False,
     )(*operands)
     partials = None
@@ -1738,7 +2251,7 @@ def fused_moe_decode(
         return (out[:, :h][:tokens], partials)
     if rows is not None:
         return out[:rows].astype(hidden.dtype)
-    if hp != h and not exact_width:
+    if hp != h and not exact_width and not partial_sum:
         out = out[:, :h]
     return out[:tokens] if pad else out
 
