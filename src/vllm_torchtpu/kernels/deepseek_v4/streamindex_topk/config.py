@@ -135,6 +135,21 @@ def reset_scheduling_group_ids() -> None:
 # two layers share a group.
 INDEXER_LAYER_GROUP_BASE = 1 << 16
 
+# Chunked-pipeline ids of model layer L: [2**20 + L * 2**12, +2**12). The
+# counter cannot serve a model either: jax.jit caches one trace for every layer
+# with the same static arguments, so each layer replays the first layer's ids,
+# and libtpu >= 0.0.50 rejects a group that recurs after other work ("annotation
+# groups with gaps"). Clear of the counter and of G2, distinct per layer.
+CHUNK_GROUP_BASE = 1 << 20
+CHUNK_GROUP_STRIDE = 1 << 12
+
+
+def chunk_scheduling_group_base(layer_index: int) -> int:
+    """First chunked-pipeline scheduling group id of model layer `layer_index`."""
+    if layer_index < 0:
+        raise ValueError(f"layer_index ({layer_index}) must be non-negative.")
+    return CHUNK_GROUP_BASE + layer_index * CHUNK_GROUP_STRIDE
+
 _LAYER_INDEX = re.compile(r"(?:^|[._])layers[._](\d+)(?=[._]|$)")
 _indexer_layers: set[int] = set()
 _indexer_layers_lock = threading.Lock()
