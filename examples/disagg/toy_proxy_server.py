@@ -706,7 +706,7 @@ async def _handle_completions(api: str, request: Request):
             # a bare HTTP 500.
             print(
                 f"Backend rejected a request to the {api} endpoint: "
-                f"HTTP {e.response.status_code}",
+                f"HTTP {e.response.status_code} req_id={request_id}",
                 flush=True,
             )
             return Response(
