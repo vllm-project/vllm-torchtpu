@@ -386,6 +386,14 @@ def _fit_verify_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(t, pad)
 
 
+def _keyed_params_dtype(bonus_logits: torch.Tensor) -> torch.dtype:
+    """The temperatures' dtype in `random_rejection_sample_keyed`: the bonus
+    logits' (`_sample_real_verify_keyed`). One rule for serving and the
+    precompile, so a head whose logits dtype is not the hidden states' does
+    not leave the warmed graphs on another dtype."""
+    return bonus_logits.dtype
+
+
 class _SplitVerifyLogits(NamedTuple):
     """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's verify logits: every bonus row
     ``[padded_num_reqs, vocab]`` and this rank's block of the target rows
@@ -5446,7 +5454,9 @@ class TPUModelRunner(GPUModelRunner):
         if split_bonus:
             self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS")
         return _SplitVerifyLogits(
-            *self.compute_verify_logits_split(
+            *self._compiled_call(
+                "compute_verify_logits_split",
+                self.compute_verify_logits_split,
                 hidden_states,
                 logits_indices,
                 md.bonus_logits_indices,
@@ -6059,10 +6069,12 @@ class TPUModelRunner(GPUModelRunner):
             cur_start_idx,
             cur_end_idx,
             md.bonus_logits_indices.shape[0],
-            bonus_logits.dtype,
+            _keyed_params_dtype(bonus_logits),
             bonus_logits.device,
         )
-        out, self._synthetic_rng_counter = random_rejection_sample_keyed(
+        out, self._synthetic_rng_counter = self._compiled_call(
+            "random_rejection_sample_keyed",
+            random_rejection_sample_keyed,
             md.draft_token_ids,
             target_logits,
             bonus_logits,
@@ -6082,6 +6094,18 @@ class TPUModelRunner(GPUModelRunner):
             *self._keyed_row_split_args(target_logits, md.draft_token_ids.shape[0]),
         )
         return out
+
+    def _compiled_call(self, name: str, fn, *args):
+        """``fn(*args)``; a cache miss under the armed
+        TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS stance compiles the graph instead
+        of killing the engine (`GuardEvalSkipper.call`). For compiled calls
+        with no side effect before Dynamo's lookup: the failed lookup runs
+        nothing, so the retry gives the same values (the RNG counter
+        included)."""
+        skipper = getattr(self, "_guard_eval_skipper", None)
+        if skipper is None:
+            return fn(*args)
+        return skipper.call(name, fn, *args)
 
     def _keyed_row_split_args(
         self, target_logits: torch.Tensor, rows: int
@@ -8368,6 +8392,7 @@ class TPUModelRunner(GPUModelRunner):
                 group_indices,
                 draft_lengths,
                 bonus_rows=bonus_logits.shape[0] if split_bonus else None,
+                bonus_logits=bonus_logits,
             )
             del bonus_logits
             return
@@ -8408,18 +8433,24 @@ class TPUModelRunner(GPUModelRunner):
         group_indices: torch.Tensor,
         draft_lengths: torch.Tensor,
         bonus_rows: int | None = None,
+        bonus_logits: torch.Tensor | None = None,
     ) -> None:
         """`random_rejection_sample_keyed` (TPU_SAMPLER_KEYED_RNG's non-greedy
         real verify) at one (padded_logits_length, padded_num_reqs) pair, in
         every sampler variant it can take. ``bonus_rows``: one rank's block of
-        the bonus rows (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS), else all of them."""
+        the bonus rows (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS), else all of them.
+        ``bonus_logits``: the head's own bonus rows when the caller ran it
+        (`_precompile_split_verify`), so the program sees serving's tensor.
+        The temperatures take serving's dtype (`_keyed_params_dtype`)."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         num_reqs = draft_lengths.shape[0]
-        bonus_logits = torch.zeros(
-            (bonus_rows or num_reqs, dummy_logits.shape[-1]), dtype=dummy_logits.dtype
-        ).to(self.device)
-        temps = torch.ones((num_reqs, 1), dtype=self._hidden_states_dtype).to(
+        if bonus_logits is None:
+            bonus_logits = torch.zeros(
+                (bonus_rows or num_reqs, dummy_logits.shape[-1]),
+                dtype=dummy_logits.dtype,
+            ).to(self.device)
+        temps = torch.ones((num_reqs, 1), dtype=_keyed_params_dtype(bonus_logits)).to(
             self.device
         )
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
