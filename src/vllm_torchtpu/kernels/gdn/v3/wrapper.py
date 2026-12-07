@@ -1781,6 +1781,589 @@ def _pack_per_seq_qba_2d(
     )(qkv, b_pad, a_pad, orig_rbase, dst_rbase, dsize, ntiles_1d)
 
 
+@dataclasses.dataclass(frozen=True)
+class _UnalignedRefBox:
+    """Hashable static wrapper for pre-allocated Pallas scoped Refs."""
+
+    ref: Any
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _UnalignedIn2DBufferedRef(memory_ref.BaseBufferedRef):
+    """Buffered input ref reading unaligned 2D [T, D] slices via VMEM shift."""
+
+    raw_ref: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    row_align: int = dataclasses.field(default=16, metadata=dict(static=True))
+
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_copy_in_slot
+        sem = self.sem_recvs.at[slot]
+        p_id = grid_indices[0]
+        r_base = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        ds = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        rf = (r_base // ar) * ar
+        rem = r_base - rf
+        want = ((rem + ds + ar - 1) // ar) * ar
+        sz = jnp.minimum(want, src_ref.shape[0] - rf)
+        cols = self.window_ref.shape[-1]
+        use_col_slice = src_ref.shape[1] > cols
+        src_slice = (
+            src_ref.at[pl.ds(rf, sz), pl.ds(0, cols)]
+            if use_col_slice
+            else src_ref.at[pl.ds(rf, sz)]
+        )
+        pltpu.make_async_copy(
+            src_slice, self.raw_ref.ref.at[slot, pl.ds(0, sz)], sem
+        ).start()
+
+    def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None and self.window_ref is not None
+        slot = self.current_wait_in_slot
+        sem = self.sem_recvs.at[slot]
+        p_id = grid_indices[0]
+        r_base = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        ds = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        ar = self.row_align
+        rf = (r_base // ar) * ar
+        rem = r_base - rf
+        want = ((rem + ds + ar - 1) // ar) * ar
+        sz = jnp.minimum(want, src_ref.shape[0] - rf)
+        w = self.raw_ref.ref.at[slot, pl.ds(0, sz)]
+        pltpu.make_async_copy(w, w, sem).wait()
+
+        tile_rows = self.window_ref.shape[1]
+        in_rows = self.raw_ref.ref.shape[1]
+        win = self.window_ref.at[slot]
+        raw = self.raw_ref.ref.at[slot]
+
+        @pl.when(rem == 0)
+        def _r0():
+            win[...] = raw[0:tile_rows]
+
+        @pl.when(rem == 8)
+        def _r8():
+            win[...] = raw[8 : tile_rows + 8]
+
+        @pl.when(jnp.logical_and(rem != 0, rem != 8))
+        def _rother():
+            @pl.when((rem & 8) != 0)
+            def _s8():
+                raw[...] = pltpu.roll(raw[...], in_rows - 8, axis=0)
+
+            @pl.when((rem & 4) != 0)
+            def _s4():
+                raw[...] = pltpu.roll(raw[...], in_rows - 4, axis=0)
+
+            @pl.when((rem & 2) != 0)
+            def _s2():
+                raw[...] = pltpu.roll(raw[...], in_rows - 2, axis=0)
+
+            @pl.when((rem & 1) != 0)
+            def _s1():
+                raw[...] = pltpu.roll(raw[...], in_rows - 1, axis=0)
+
+            win[...] = raw[0:tile_rows]
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _UnalignedOut2DBufferedRef(memory_ref.BaseBufferedRef):
+    """Buffered output ref writing unaligned 2D [T, D] slices via carry DMA."""
+
+    aligned_out_ref: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    carry_ref: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    head_ref: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    carry_smem: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    rmw_sem: _UnalignedRefBox = dataclasses.field(metadata=dict(static=True))
+    row_align: int = dataclasses.field(default=16, metadata=dict(static=True))
+
+    def _rmw_flush(self, dst_ref: jax.Ref, c_rf: jax.Array, c_val: jax.Array):
+        ar = self.row_align
+        v_dim = self.window_ref.shape[-1]
+        iota_ar = jax.lax.broadcasted_iota(jnp.int32, (ar, v_dim), 0)
+        c_rf_al = (c_rf // ar) * ar
+        head_ref = self.head_ref.ref
+        carry_ref = self.carry_ref.ref
+        rmw_sem = self.rmw_sem.ref
+        cp_r = pltpu.make_async_copy(dst_ref.at[pl.ds(c_rf_al, ar)], head_ref, rmw_sem)
+        cp_r.start()
+        cp_r.wait()
+        head_ref[...] = jnp.where(iota_ar < c_val, carry_ref[...], head_ref[...])
+        cp_w = pltpu.make_async_copy(head_ref, dst_ref.at[pl.ds(c_rf_al, ar)], rmw_sem)
+        cp_w.start()
+        cp_w.wait()
+
+    def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_copy_out_slot
+        sem = self.sem_sends.at[slot]
+        p_id = grid_indices[0]
+        ar = self.row_align
+        tile_rows = self.window_ref.shape[1]
+        carry_ref = self.carry_ref.ref
+        head_ref = self.head_ref.ref
+        carry_smem = self.carry_smem.ref
+        rmw_sem = self.rmw_sem.ref
+        aligned_out_ref = self.aligned_out_ref.ref
+        work_ref = aligned_out_ref.at[slot]
+        w_rows = aligned_out_ref.shape[1]
+        v_dim = self.window_ref.shape[-1]
+        iota_ar = jax.lax.broadcasted_iota(jnp.int32, (ar, v_dim), 0)
+
+        dr = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        ds = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        rf = (dr // ar) * ar
+        rem = dr - rf
+        end_pos = dr + ds
+        ef = (end_pos // ar) * ar
+        e_rem = end_pos - ef
+        wr = ef - rf
+
+        c_rf = carry_smem[0]
+        c_val = carry_smem[1]
+        is_contig = jnp.logical_and(c_val > 0, dr == c_rf + c_val)
+
+        @pl.when(jnp.logical_and(c_val > 0, jnp.logical_not(is_contig)))
+        def _flush_prev():
+            self._rmw_flush(dst_ref, c_rf, c_val)
+
+        work_ref.at[pl.ds(0, tile_rows)][...] = self.window_ref[slot]
+
+        @pl.when(rem != 0)
+        def _shift_down():
+            @pl.when((rem & 8) != 0)
+            def _d8():
+                work_ref[...] = pltpu.roll(work_ref[...], 8, axis=0)
+
+            @pl.when((rem & 4) != 0)
+            def _d4():
+                work_ref[...] = pltpu.roll(work_ref[...], 4, axis=0)
+
+            @pl.when((rem & 2) != 0)
+            def _d2():
+                work_ref[...] = pltpu.roll(work_ref[...], 2, axis=0)
+
+            @pl.when((rem & 1) != 0)
+            def _d1():
+                work_ref[...] = pltpu.roll(work_ref[...], 1, axis=0)
+
+            @pl.when(is_contig)
+            def _from_carry():
+                work_ref.at[pl.ds(0, ar)][...] = jnp.where(
+                    iota_ar < rem, carry_ref[...], work_ref[0:ar]
+                )
+
+            @pl.when(jnp.logical_not(is_contig))
+            def _from_hbm():
+                cp = pltpu.make_async_copy(dst_ref.at[pl.ds(rf, ar)], head_ref, rmw_sem)
+                cp.start()
+                cp.wait()
+                work_ref.at[pl.ds(0, ar)][...] = jnp.where(
+                    iota_ar < rem, head_ref[...], work_ref[0:ar]
+                )
+
+        @pl.when(e_rem > 0)
+        def _save_tail():
+            for blk in range(w_rows // ar):
+                r0 = blk * ar
+
+                @pl.when(wr == r0)
+                def _copy_blk(r0=r0):
+                    carry_ref[...] = work_ref[r0 : r0 + ar]
+
+        @pl.when(wr > 0)
+        def _send():
+            pltpu.make_async_copy(
+                aligned_out_ref.at[slot, pl.ds(0, wr)],
+                dst_ref.at[pl.ds(rf, wr)],
+                sem,
+            ).start()
+
+        carry_smem[0] = ef
+        carry_smem[1] = e_rem
+
+    def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None and self.window_ref is not None
+        slot = self.current_wait_out_slot
+        sem = self.sem_sends.at[slot]
+        p_id = grid_indices[0]
+        ar = self.row_align
+        dr = self.metadata_ref.p_id_to_r_base[p_id, 0]
+        ds = self.metadata_ref.p_id_to_r_size[p_id, 0]
+        rf = (dr // ar) * ar
+        ef = ((dr + ds) // ar) * ar
+        wr = ef - rf
+
+        @pl.when(wr > 0)
+        def _w():
+            w = self.aligned_out_ref.ref.at[slot, pl.ds(0, wr)]
+            pltpu.make_async_copy(w, w, sem).wait()
+
+
+def _outer_kernel_bf16_epi_unaligned(
+    metadata_ref: memory_ref.MetadataRef,
+    qkv_ref: jax.Array,
+    b_ref: jax.Array,
+    a_ref: jax.Array,
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    in_act_ref: jax.Array | None,
+    weights_ref: memory_ref.WeightRefs,
+    norm_weight_ref: jax.Array,
+    out_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    carry_conv_scratch_ref: jax.Array,
+    carry_recurrent_scratch_ref: jax.Array,
+    *,
+    cfg: config.GDNConfig,
+    out_norm_eps: float,
+    num_lanes: int,
+    zero_tail_rows: bool,
+):
+    """Pallas outer kernel for unaligned 2D PER_SEQ super-tile with fused BF16 epi."""
+    del in_act_ref
+    if cfg.is_shared:
+        assert not isinstance(states_ref, tuple)
+        assert not isinstance(states_out_ref, tuple)
+        conv_state_ref = recurrent_state_ref = states_ref
+        conv_state_out_ref = recurrent_state_out_ref = states_out_ref
+    else:
+        assert len(states_ref) == 2
+        assert len(states_out_ref) == 2
+        conv_state_ref, recurrent_state_ref = states_ref
+        conv_state_out_ref, recurrent_state_out_ref = states_out_ref
+
+    tile_rows = cfg.chunk_size
+    v_dim = cfg.v_dim_size
+    in_cols = cfg.dim_size + v_dim
+    row_align = 16
+    in_rows = tile_rows + row_align
+    bc = cfg.num_buffers
+
+    pipeline_mode = pl.Buffered(buffer_count=bc, use_lookahead=False)
+    bs_p = functools.partial(
+        pl.BlockSpec,
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i,),
+        pipeline_mode=pipeline_mode,
+    )
+    conv_shape = (cfg.prev_kernel_size, 1, cfg.dim_size)
+    packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
+    recurrent_shape = (
+        cfg.num_v_heads,
+        cfg.kq_head_dim // packing,
+        cfg.v_head_dim,
+    )
+    state_in_p = functools.partial(
+        memory_ref.StateInBufferedRef.input,
+        buffer_count=bc,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    state_out_p = functools.partial(
+        memory_ref.StateOutBufferedRef.output,
+        buffer_count=bc,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    conv_in_alloc = state_in_p(
+        spec=bs_p(block_shape=(1, 1, *conv_shape)),
+        dtype_or_type=cfg.dtypes.conv_state,
+        offset=cfg.conv_hbm_offset,
+    )
+    recurrent_in_alloc = state_in_p(
+        spec=bs_p(block_shape=(1, 1, *recurrent_shape)),
+        dtype_or_type=jnp.uint32,
+        offset=cfg.recurrent_hbm_offset,
+    )
+    conv_out_alloc = state_out_p(
+        spec=bs_p(block_shape=(1, 1, *conv_shape)),
+        dtype_or_type=cfg.dtypes.conv_state,
+        offset=cfg.conv_hbm_offset,
+    )
+    recurrent_out_alloc = state_out_p(
+        spec=bs_p(block_shape=(1, 1, *recurrent_shape)),
+        dtype_or_type=jnp.uint32,
+        offset=cfg.recurrent_hbm_offset,
+    )
+
+    pad_v = cfg.aligned_num_v_heads - cfg.num_v_heads
+    a_log_p = jnp.pad(weights_ref.gdn.a_log[...], ((0, pad_v))).reshape(
+        1, 1, cfg.aligned_num_v_heads
+    )
+    neg_exp_a_log = -jnp.exp(a_log_p.astype(jnp.float32))
+    dt_bias_v = (
+        jnp.pad(weights_ref.gdn.dt_bias[...], ((0, pad_v)))
+        .reshape(1, 1, cfg.aligned_num_v_heads)
+        .astype(jnp.float32)
+    )
+
+    def _body(qkv_s, b_s, a_s, ci_s, ri_s, y_s, co_s, ro_s, *scratches):
+        return _run_2d_per_seq_super_tile_epi(
+            qkv_s,
+            b_s,
+            a_s,
+            ci_s,
+            ri_s,
+            (y_s,),
+            co_s,
+            ro_s,
+            *scratches,
+            cfg=cfg,
+            neg_exp_a_log=neg_exp_a_log,
+            dt_bias_v=dt_bias_v,
+            out_norm_eps=out_norm_eps,
+            num_lanes=num_lanes,
+            emit_fp8_epilogue=False,
+        )
+
+    num_tiles = metadata_ref.num_tiles[...]
+    scratches = (
+        metadata_ref,
+        weights_ref,
+        norm_weight_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+    )
+    qkv_spec = bs_p(block_shape=(tile_rows, in_cols))
+    b_spec = bs_p(block_shape=(tile_rows, cfg.aligned_num_v_heads))
+    a_spec = bs_p(block_shape=(tile_rows, cfg.aligned_gate_dim))
+    out_spec = bs_p(block_shape=(tile_rows, v_dim))
+
+    @pl.with_scoped(
+        raw_qkv=pltpu.VMEM((bc, in_rows, in_cols), jnp.bfloat16),
+        raw_b=pltpu.VMEM((bc, in_rows, cfg.aligned_num_v_heads), jnp.bfloat16),
+        raw_a=pltpu.VMEM((bc, in_rows, cfg.aligned_gate_dim), jnp.bfloat16),
+        aligned_out=pltpu.VMEM((bc, in_rows, v_dim), jnp.bfloat16),
+        carry_y=pltpu.VMEM((row_align, v_dim), jnp.bfloat16),
+        head_y=pltpu.VMEM((row_align, v_dim), jnp.bfloat16),
+        carry_smem=pltpu.SMEM((2,), jnp.int32),
+        rmw_sem=pltpu.SemaphoreType.DMA,
+    )
+    def _run_scoped(
+        raw_qkv, raw_b, raw_a, aligned_out, carry_y, head_y, carry_smem, rmw_sem
+    ):
+        carry_smem[0] = jnp.int32(-1)
+        carry_smem[1] = jnp.int32(0)
+        qkv_alloc = _UnalignedIn2DBufferedRef.create(
+            spec=qkv_spec,
+            dtype_or_type=qkv_ref,
+            buffer_type=pltpu.BufferType.INPUT,
+            buffer_count=bc,
+            use_lookahead=False,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            raw_ref=_UnalignedRefBox(raw_qkv),
+            row_align=row_align,
+        )
+        b_alloc = _UnalignedIn2DBufferedRef.create(
+            spec=b_spec,
+            dtype_or_type=b_ref,
+            buffer_type=pltpu.BufferType.INPUT,
+            buffer_count=bc,
+            use_lookahead=False,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            raw_ref=_UnalignedRefBox(raw_b),
+            row_align=row_align,
+        )
+        a_alloc = _UnalignedIn2DBufferedRef.create(
+            spec=a_spec,
+            dtype_or_type=a_ref,
+            buffer_type=pltpu.BufferType.INPUT,
+            buffer_count=bc,
+            use_lookahead=False,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            raw_ref=_UnalignedRefBox(raw_a),
+            row_align=row_align,
+        )
+        out_alloc = _UnalignedOut2DBufferedRef.create(
+            spec=out_spec,
+            dtype_or_type=jnp.bfloat16,
+            buffer_type=pltpu.BufferType.OUTPUT,
+            buffer_count=bc,
+            use_lookahead=False,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            aligned_out_ref=_UnalignedRefBox(aligned_out),
+            carry_ref=_UnalignedRefBox(carry_y),
+            head_ref=_UnalignedRefBox(head_y),
+            carry_smem=_UnalignedRefBox(carry_smem),
+            rmw_sem=_UnalignedRefBox(rmw_sem),
+            row_align=row_align,
+        )
+        pipe = pltpu.emit_pipeline(
+            body=_body,
+            grid=(num_tiles,),
+            in_specs=(
+                qkv_spec,
+                b_spec,
+                a_spec,
+                conv_in_alloc.spec,
+                recurrent_in_alloc.spec,
+            ),
+            out_specs=(out_spec, conv_out_alloc.spec, recurrent_out_alloc.spec),
+        )
+
+        @pl.with_scoped(
+            allocations=(
+                qkv_alloc,
+                b_alloc,
+                a_alloc,
+                conv_in_alloc,
+                recurrent_in_alloc,
+                out_alloc,
+                conv_out_alloc,
+                recurrent_out_alloc,
+            ),
+        )
+        def _exec(allocations):
+            pipe(
+                qkv_ref,
+                b_ref,
+                a_ref,
+                conv_state_ref,
+                recurrent_state_ref,
+                out_ref,
+                conv_state_out_ref,
+                recurrent_state_out_ref,
+                scratches=scratches,
+                allocations=allocations,
+            )
+
+        _exec()
+
+        c_rf = carry_smem[0]
+        c_val = carry_smem[1]
+
+        @pl.when(c_val > 0)
+        def _flush_final():
+            out_alloc._rmw_flush(out_ref, c_rf, c_val)
+
+        if zero_tail_rows:
+            last_p = jnp.maximum(num_tiles - 1, 0)
+            end_r = (
+                metadata_ref.p_id_to_r_base[last_p, 0]
+                + metadata_ref.p_id_to_r_size[last_p, 0]
+            )
+            valid_rows = jnp.where(num_tiles > 0, end_r, jnp.int32(0))
+            valid_chunks = (valid_rows + row_align - 1) // row_align
+            total_chunks = cfg.batch_size // row_align
+            rem_tail = valid_rows & (row_align - 1)
+
+            @pl.when(jnp.logical_and(num_tiles > 0, rem_tail > 0))
+            def _z_partial_tail():
+                iota_ar = jax.lax.broadcasted_iota(jnp.int32, (row_align, v_dim), 0)
+                rf_t = (valid_rows // row_align) * row_align
+                cp = pltpu.make_async_copy(
+                    out_ref.at[pl.ds(rf_t, row_align)], head_y, rmw_sem
+                )
+                cp.start()
+                cp.wait()
+                head_y[...] = jnp.where(
+                    iota_ar < rem_tail, head_y[...], jnp.bfloat16(0.0)
+                )
+                cp2 = pltpu.make_async_copy(
+                    head_y, out_ref.at[pl.ds(rf_t, row_align)], rmw_sem
+                )
+                cp2.start()
+                cp2.wait()
+
+            @pl.when(valid_chunks < total_chunks)
+            def _zero_rest():
+                head_y[...] = jnp.zeros(head_y.shape, dtype=jnp.bfloat16)
+
+                def _cond(ci):
+                    return ci < total_chunks
+
+                def _zb(ci):
+                    pos = ci * row_align
+                    cp = pltpu.make_async_copy(
+                        head_y, out_ref.at[pl.ds(pos, row_align)], rmw_sem
+                    )
+                    cp.start()
+                    cp.wait()
+                    return ci + 1
+
+                jax.lax.while_loop(_cond, _zb, valid_chunks)
+
+    _run_scoped()
+
+
+def _call_bf16_epi_unaligned(
+    cfg: config.GDNConfig,
+    meta_2d: memory_ref.MetadataRef,
+    in_states: jax.Array | tuple[jax.Array, jax.Array],
+    qkv_in: jax.Array,
+    b_in: jax.Array,
+    a_in: jax.Array,
+    weights: memory_ref.WeightRefs,
+    norm_w: jax.Array,
+    in_act: jax.Array | None,
+    *,
+    out_norm_eps: float,
+    num_lanes: int,
+    zero_initialize_out: bool,
+) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    """Invoke zero-pack unaligned 2D super-tile with fused BF16 RMSNormGated epi."""
+    smem_s = pl.BlockSpec(memory_space=pltpu.SMEM)
+    vmem_s = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm_s = pl.BlockSpec(memory_space=pltpu.HBM)
+    metadata_spec = jax.tree.map(lambda _: smem_s, meta_2d)
+    state_spec = jax.tree.map(lambda _: hbm_s, in_states)
+    weights_spec = jax.tree.map(lambda _: vmem_s, weights)
+    scratch_all = cfg.get_scratch_shape_dict()
+    scratch_shapes = {
+        "carry_conv_scratch_ref": scratch_all["carry_conv_scratch_ref"],
+        "carry_recurrent_scratch_ref": scratch_all["carry_recurrent_scratch_ref"],
+    }
+    state_pos = len(meta_2d) + 3
+    num_states = len(jax.tree.leaves(in_states))
+    input_output_aliases: dict[int, int] = {
+        state_pos + i: 1 + i for i in range(num_states)
+    }
+    in_act_spec = hbm_s if in_act is not None else None
+    if in_act is not None:
+        input_output_aliases[state_pos + num_states] = 0
+    y_struct = jax.ShapeDtypeStruct((cfg.batch_size, cfg.v_dim_size), jnp.bfloat16)
+    vmem_limit = int(0.90 * pltpu.get_tpu_info().vmem_capacity_bytes)
+    y_out, states_out = pl.pallas_call(
+        functools.partial(
+            _outer_kernel_bf16_epi_unaligned,
+            cfg=cfg,
+            out_norm_eps=out_norm_eps,
+            num_lanes=num_lanes,
+            zero_tail_rows=zero_initialize_out if in_act is None else False,
+        ),
+        out_shape=(y_struct, in_states),
+        in_specs=(
+            metadata_spec,
+            hbm_s,
+            hbm_s,
+            hbm_s,
+            state_spec,
+            in_act_spec,
+            weights_spec,
+            vmem_s,
+        ),
+        out_specs=(hbm_s, state_spec),
+        scratch_shapes=scratch_shapes,
+        input_output_aliases=input_output_aliases,
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True,
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name=f"{cfg.get_kernel_name()}_bf16epi_unaligned",
+        metadata=cfg.get_metadata(),
+    )(meta_2d, qkv_in, b_in, a_in, in_states, in_act, weights, norm_w)
+    return y_out, states_out
+
+
 def _build_packed_2d_metadata(
     meta: memory_ref.MetadataRef,
     max_tokens: int,
@@ -3022,6 +3605,81 @@ def fused_conv1d_gdn(
                         os2 = (os2[0].reshape(conv_state_shape), os2[1])
                     return epi_res, os2
 
+                def _run_unaligned_pure_2d_per_seq_epi(st_in, q_, b_, a_):
+                    b_, a_ = _pad_ba_2d(b_, a_)
+                    s_k = (
+                        st_in
+                        if is_shared
+                        else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
+                    )
+                    epi_res, os2 = _call_bf16_epi_unaligned(
+                        _make_cfg(
+                            config.GDNMode.PER_SEQ,
+                            use_2d_act=True,
+                            tile_size_override=super_tile_size,
+                            sub_chunk_size=mixed_tile_size,
+                        ),
+                        dr_per_seq_2d_metadata,
+                        s_k,
+                        q_,
+                        b_,
+                        a_,
+                        weights,
+                        out_norm_weight,
+                        None,
+                        out_norm_eps=out_norm_eps,
+                        num_lanes=num_lanes,
+                        zero_initialize_out=zero_initialize_out,
+                    )
+                    if not is_shared and conv_state_shape is not None:
+                        os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                    return epi_res, os2
+
+                def _run_unaligned_mixed_2d_per_seq_epi(st_in, q_, b_, a_):
+                    oa_dec, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
+                    dec_cap = min(
+                        padded_batch_size,
+                        pl.cdiv(num_seqs * window_size, 16) * 16,
+                    )
+                    y_dec = fallback_epilogue_fn(
+                        oa_dec.reshape(padded_batch_size, -1)[:dec_cap],
+                        q_[:dec_cap],
+                        out_norm_weight,
+                    )
+                    base_y = (
+                        jnp.pad(y_dec, ((0, padded_batch_size - dec_cap), (0, 0)))
+                        if dec_cap < padded_batch_size
+                        else y_dec
+                    )
+                    b_, a_ = _pad_ba_2d(b_, a_)
+                    s_k = (
+                        os_raw
+                        if is_shared
+                        else (os_raw[0].reshape(-1, kernel_size - 1, 1, dim), os_raw[1])
+                    )
+                    epi_res, os2 = _call_bf16_epi_unaligned(
+                        _make_cfg(
+                            config.GDNMode.PER_SEQ,
+                            use_2d_act=True,
+                            tile_size_override=super_tile_size,
+                            sub_chunk_size=mixed_tile_size,
+                        ),
+                        dr_per_seq_2d_metadata,
+                        s_k,
+                        q_,
+                        b_,
+                        a_,
+                        weights,
+                        out_norm_weight,
+                        base_y,
+                        out_norm_eps=out_norm_eps,
+                        num_lanes=num_lanes,
+                        zero_initialize_out=False,
+                    )
+                    if not is_shared and conv_state_shape is not None:
+                        os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                    return epi_res, os2
+
                 def _wrap_epi(fn):
                     def _wrapped(st_in, q_, b_, a_):
                         oa, os_raw = fn(st_in, q_, b_, a_)
@@ -3032,10 +3690,26 @@ def fused_conv1d_gdn(
 
                     return _wrapped
 
-                epi_branches = tuple(
-                    _run_pure_2d_per_seq_epi if i == 1 else _wrap_epi(fn)
-                    for i, fn in enumerate(base_branches)
-                )
+                if use_bf16_epi:
+                    epi_branches = tuple(
+                        _run_pure_2d_per_seq_epi
+                        if i == 1
+                        else (
+                            _run_unaligned_mixed_2d_per_seq_epi
+                            if i in (2, 3)
+                            else (
+                                _run_unaligned_pure_2d_per_seq_epi
+                                if i == 4
+                                else _wrap_epi(fn)
+                            )
+                        )
+                        for i, fn in enumerate(base_branches)
+                    )
+                else:
+                    epi_branches = tuple(
+                        _run_pure_2d_per_seq_epi if i == 1 else _wrap_epi(fn)
+                        for i, fn in enumerate(base_branches)
+                    )
                 epi_out, out_states = jax.lax.switch(
                     branch_idx,
                     epi_branches,
@@ -3304,6 +3978,27 @@ def fused_conv1d_gdn(
                 )
 
             def _run_packed_2d_per_seq_epi(st_in, q_, b_, a_):
+                if use_bf16_epi:
+                    b_, a_ = _pad_ba_2d(b_, a_)
+                    return _call_bf16_epi_unaligned(
+                        _make_cfg(
+                            config.GDNMode.PER_SEQ,
+                            use_2d_act=True,
+                            tile_size_override=super_tile_size,
+                            sub_chunk_size=mixed_tile_size,
+                        ),
+                        per_seq_2d_metadata,
+                        st_in,
+                        q_,
+                        b_,
+                        a_,
+                        weights,
+                        out_norm_weight,
+                        None,
+                        out_norm_eps=out_norm_eps,
+                        num_lanes=num_lanes,
+                        zero_initialize_out=zero_initialize_out,
+                    )
                 oa, os = _run_packed_2d_per_seq(st_in, q_, b_, a_)
                 return (
                     fallback_epilogue_fn(
