@@ -29,7 +29,7 @@ enum has no TPU fused-EP entry. Leave `--moe-backend=auto` for this model.
 | --- | --- | --- |
 | `deepseek_v41.execution` | `full`, `ced` | `full` |
 | `deepseek_v41.moe` | `gmm`, `fused_ep_w4a8` | `gmm` |
-| `deepseek_v41.expert_layout` | a shipped layout name, a path or a `gs://` URI | unset (the checkpoint's contiguous expert blocks) |
+| `deepseek_v41.expert_layout` | a shipped layout name, a path, a `gs://` URI or `contiguous` | `dsv41_flash_ep8_agentx_decode` for `fused_ep_w4a8` at EP8 with 384 experts x 40 layers; otherwise the checkpoint's contiguous expert blocks |
 | `engram_config.cpu_offload` | `false`, `true` | `false` (legacy TPU default) |
 
 `fused_ep_w4a8` explicitly selects FP4 weights with FP8 activations; selecting
@@ -59,6 +59,22 @@ a one-copy-per-rank constraint) and vetted with `check_layout.py`:
 qualification. `TPU_EXPERT_PLACEMENT=<name|path>` is the harness alias for a
 launcher whose `--additional-config` is fixed; it fills the field in when the
 policy left it out and conflicts with a policy that set a different one.
+
+A pure-permutation layout (one copy of every expert, no spare slot) under
+`fused_ep_w4a8` is applied router-ordered instead: the router's rows (gate
+weight, score biases, hash-table ids) load in slot order, so the router scores
+slot ids and no slot table is consulted in the forward. Top-k then picks the
+same experts in the same order as the unplaced model except where two scores
+tie exactly, and every id the router emits is a slot id: a consumer that reports
+routed experts maps them back through `expert_placement.router_order`.
+`dsv41_flash_ep8_agentx_decode` is such a layout, fitted per layer on served
+AgentX decode routing so the experts one decode step selects together sit on
+different ranks (the push MoE layer waits for the rank that visits the most of
+them); it is the default of the typed `deepseek_v41` policy at EP8
+(`dp * pcp * tp == 8`, 384 experts, 40 layers) outside EPLB, hierarchical EP
+and non-linear placement (the legacy env aliases keep the contiguous blocks).
+`contiguous`, or an exported empty `TPU_EXPERT_PLACEMENT`, keeps the
+checkpoint's blocks.
 
 `ced` deliberately approximates decoder SWA state and is not numerically
 equivalent to a full decoder pass for long prompts. It processes all encoder

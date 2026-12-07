@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_torchtpu import envs, expert_placement
 from vllm_torchtpu.models.vllm.deepseek_v41.config import (
+    EP8_EXPERT_LAYOUT,
     DeepseekV41Config,
     ExecutionMode,
     MoEBackend,
@@ -247,3 +249,69 @@ def test_legacy_placement_env_is_an_alias_and_may_not_conflict(
         verify_and_update_config(
             config(moe="fused_ep_w4a8", expert_layout="dsv41_flash_dp8_c384_perm")
         )
+
+
+# ---------------------------------------------------------------------------
+# The EP8 default layout.
+
+
+def _ep8(cfg, dp=8, experts=384, layers=40, pcp=1):
+    cfg.parallel_config.data_parallel_size = dp
+    cfg.parallel_config.tensor_parallel_size = 1
+    cfg.parallel_config.prefill_context_parallel_size = pcp
+    cfg.model_config.hf_config.text_config = SimpleNamespace(
+        n_routed_experts=experts, num_hidden_layers=layers
+    )
+    return cfg
+
+
+def test_fused_ep_at_ep8_defaults_to_the_shipped_decode_layout(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    cfg = _ep8(config(execution="ced", moe="fused_ep_w4a8"))
+    verify_and_update_config(cfg)
+    assert cfg.additional_config["deepseek_v41"]["expert_layout"] == EP8_EXPERT_LAYOUT
+    placement = expert_placement.static_placement(cfg)
+    assert placement.target.shards == 8 and placement.target.slots == 48
+    assert sorted(placement.target.layers) == list(range(40))
+
+
+@pytest.mark.parametrize(
+    "policy, dp, experts, layers, pcp",
+    [
+        ({"moe": "gmm"}, 8, 384, 40, 1),
+        ({"moe": "fused_ep_w4a8"}, 16, 384, 40, 1),
+        ({"moe": "fused_ep_w4a8"}, 8, 384, 40, 2),  # EP16 through PCP
+        ({"moe": "fused_ep_w4a8"}, 8, 128, 40, 1),
+        ({"moe": "fused_ep_w4a8"}, 8, 384, 10, 1),
+    ],
+)
+def test_other_topologies_keep_the_contiguous_blocks(
+    monkeypatch, policy, dp, experts, layers, pcp
+):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    cfg = _ep8(config(**policy), dp=dp, experts=experts, layers=layers, pcp=pcp)
+    verify_and_update_config(cfg)
+    assert "expert_layout" not in cfg.additional_config["deepseek_v41"]
+
+
+def test_dynamic_eplb_keeps_the_contiguous_blocks(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    monkeypatch.setitem(vars(envs), "TPU_MOE_EPLB_DYNAMIC", True)
+    cfg = _ep8(config(moe="fused_ep_w4a8"))
+    verify_and_update_config(cfg)
+    assert "expert_layout" not in cfg.additional_config["deepseek_v41"]
+
+
+def test_contiguous_opts_out_of_the_default(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    cfg = _ep8(config(moe="fused_ep_w4a8", expert_layout="contiguous"))
+    verify_and_update_config(cfg)
+    assert cfg.additional_config["deepseek_v41"]["expert_layout"] == "contiguous"
+    assert expert_placement.static_placement(cfg) is None
+
+
+def test_an_exported_empty_placement_alias_keeps_the_contiguous_blocks(monkeypatch):
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "")
+    cfg = _ep8(config(moe="fused_ep_w4a8"))
+    verify_and_update_config(cfg)
+    assert "expert_layout" not in cfg.additional_config["deepseek_v41"]
