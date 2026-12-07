@@ -19,6 +19,7 @@ Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
 import dataclasses
 import functools
+import sys
 
 import numpy as np
 import pytest
@@ -220,19 +221,49 @@ def test_matches_s5_rh_all_reduce():
     assert _report(got_f, want_f)["residual"]["ndiff"] == 0
 
 
-def test_matches_c16_hier_all_reduce():
-    """Against the c16 served composition at T=40, whose all-reduce takes the two-level kernel on 32..64 rows
-    (TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS=32, HIER_MODE=full, DIRECT_ROWS=16): pair sums are rounded twice
-    there, so the residual agrees with Kernel A's flat sum to about a bf16 ulp, not bitwise."""
+def _hier_spec(mode="full"):
     devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
-    got, want = _run(40, _weights(seed=7), hier_spec=(hier.layout_table(devs), "full", 32, 64))
+    return (hier.layout_table(devs), mode, 32, 64)
+
+
+def test_flat_kernel_vs_c16_hier_all_reduce():
+    """Kernel A without hier against the c16 served composition at T=40, whose all-reduce takes the two-level
+    kernel on 32..64 rows (HIER_MIN_ROWS=32, HIER_MODE=full, DIRECT_ROWS=16): pair sums are rounded twice there,
+    so the flat protocol's residual agrees to about a bf16 ulp, not bitwise."""
+    got, want = _run(40, _weights(seed=7), hier_spec=_hier_spec())
     rec = _report(got, want)
-    # The ulp-level residual difference moves the normed rows, so near-tie top-k swaps may appear.
     flips = _near_tie_flips(got[3][0], want[3][0], tol=2e-2)
-    print("near-tie flips", flips.tolist())
     assert len(flips) <= 40 // 8, flips
     assert 0 < rec["residual"]["ndiff"] and rec["residual"]["rel_l2"] < 5e-3
     assert rec["out"]["rel_l2"] < 2e-2
+
+
+@pytest.mark.parametrize("t,mode", [(40, "full"), (48, "full"), (32, "full"), (40, "ag"), (24, "full"), (8, "full")])
+def test_hier_all_reduce_matches_served(t, mode):
+    """With hier, both in-kernel all-reduces run the two-level protocol on 32..64 rows and the flat one below:
+    the residual is bitwise with the served composition using the same spec (the served kernel works on the
+    [16, w] view at these rows, Kernel A on [rows, h]; the per-element sum is the same), and every rank holds
+    the same output."""
+    spec = _hier_spec(mode)
+    got, want = _run(t, _weights(seed=7), hier_spec=spec, mk_kw=dict(hier=spec))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] == 0
+    assert all(np.array_equal(got[0][r], got[0][0]) for r in range(N))
+    flips = _near_tie_flips(got[3][0], want[3][0])
+    assert len(flips) <= max(1, t // 16), flips
+    assert rec["out"]["rel_l2"] < 2e-2
+    if rec["normed"]["ndiff"] == 0 and rec["routing"]["ndiff"] == 0:
+        assert rec["routed"]["ndiff"] == 0
+
+
+@pytest.mark.parametrize("mine,served", [("ag", "full"), ("full", "ag")])
+def test_hier_mode_mismatch_is_caught(mine, served):
+    """Fault control for the bitwise check above: Kernel A's two-level protocol in the other mode (ag sums the 8
+    partials in rank order, full rounds the pair sums first) must not pass as the served one. (A permuted chip
+    order is not a fault this check can see: the f32 sum of 4 bf16 pair sums is exact at these magnitudes.)"""
+    got, want = _run(40, _weights(seed=7), hier_spec=_hier_spec(served), mk_kw=dict(hier=_hier_spec(mine)))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] > 0
 
 
 @pytest.mark.parametrize("t", [8, 40, 48])
@@ -279,3 +310,141 @@ def test_c16_rows_supported_and_fit_vmem():
             # The 9.75 MiB of router / shared-expert weight operands sit outside the scoped limit.
             assert used - scoped == 128 * h * 4 + h * is2 + is2 // 2 * h
     assert not mk.supported(49, h, n)
+
+
+def test_wsplit_is_bitwise():
+    """wsplit (the expert record fetched as several row-slice DMAs on one semaphore) moves the same bytes."""
+    wts = _weights(seed=9)
+    base, _ = _run(8, wts)
+    got, _ = _run(8, wts, mk_kw=dict(wsplit=2))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+@pytest.mark.parametrize("probe", ["ar1_local", "ar2_local", "stream_off", "norm_off", "router_off5",
+                                   "loop_off+shared_off_t+ar_local+norm_off+router_off5", "empty", "empty+wany", "empty+nobarrier+inany+outany"])
+def test_probe_arms_run(probe):
+    """The microbench's timing-only decomposition arms trace and run (their numbers are wrong by design)."""
+    _run(8, _weights(seed=10), mk_kw=dict(probe=probe))
+
+
+@pytest.mark.parametrize("t", [8, 40])
+def test_wdma_is_bitwise(t):
+    """wdma (router / shared-expert weights DMA'd in-kernel at entry) gives the same bits as VMEM operands."""
+    wts = _weights(seed=11)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(wdma=True))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+@pytest.mark.parametrize("t,at,gate_pre", [(8, "bar", False), (8, "ar1", False), (40, "ar1", False),
+                                          (8, "ar1", True)])
+def test_wdma_at_is_bitwise(t, at, gate_pre):
+    """wdma_at (the weight DMAs started after the barrier / under the first all-reduce) gives the same bits as VMEM
+    operands; with gate_pre the router cast waits for the gate DMA inside the all-reduce."""
+    wts = _weights(seed=11)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(wdma=True, wdma_at=at, gate_pre=gate_pre))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_wdma_ar1_shared_off_is_caught():
+    """The oracle still turns red on the wdma_at="ar1" path (shared expert dropped)."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True, wdma_at="ar1"))
+    rec = _report(got, want)
+    assert rec["out"]["rel_l2"] > 2e-2, rec
+
+
+def test_wdma_shared_off_is_caught():
+    """The oracle still turns red on the wdma path (shared expert dropped)."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True))
+    rec = _report(got, want)
+    assert rec["out"]["rel_l2"] > 2e-2, rec
+
+
+@pytest.mark.parametrize("t,shot", [(8, 3), (8, 1), (40, 2)])
+def test_ar_shot_is_bitwise(t, shot):
+    """The one-round all-reduce (ar_shot) gives the same bits as the reduce-scatter + all-gather protocol."""
+    wts = _weights(seed=12)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(ar_shot=shot))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_ar_shot_fault_is_caught():
+    """Positive control on the ar_shot path: dropping the shared expert turns the oracle red."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(ar_shot=3))
+    assert _report(got, want)["out"]["rel_l2"] > 2e-2
+
+
+@pytest.mark.parametrize("t,kw", [(8, dict(gate_pre=True)), (40, dict(gate_pre=True)),
+                                  (8, dict(gate_pre=True, ar_shot=3))])
+def test_gate_pre_is_bitwise(t, kw):
+    """gate_pre (router weight cast under the first all-reduce) gives the same bits."""
+    wts = _weights(seed=13)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=kw)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_gate_pre_tie_fault_is_caught():
+    """Positive control on the gate_pre path: the tie rule flipped turns the oracle red."""
+    got, want = _run(8, _weights(seed=5, tie=True), mutate="tie_high", mk_kw=dict(gate_pre=True))
+    rec = _report(got, want)
+    assert (not rec["ids_equal"]) or rec["routing"]["rel_l2"] > 1e-2, rec
+
+
+@pytest.mark.parametrize("t", [8, 16, 24])
+def test_hier_from_small_rows_matches_served(t):
+    """hier<N> (two-level all-reduce from N padded rows, the c4 option): bitwise residual against the served
+    composition taking the two-level kernel on the same rows."""
+    devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
+    spec = (hier.layout_table(devs), "full", 8, 64)
+    got, want = _run(t, _weights(seed=7), hier_spec=spec, mk_kw=dict(hier=spec))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] == 0
+    assert rec["out"]["rel_l2"] < 2e-2
+    # Fault control: the flat protocol is not the two-level one at these rows.
+    flat, _ = _run(t, _weights(seed=7), hier_spec=spec)
+    assert _report(flat, want)["residual"]["ndiff"] > 0
+
+
+def test_bf16_router_operand_is_bitwise():
+    """gate_bf16: the kernel on the persisted bf16 router copy gives the bits of the f32 weight (the kernel casts it
+    to bf16 for the router matmul either way). Fault: a perturbed copy changes the routing."""
+    wts = _weights(seed=14)
+    base, _ = _run(8, wts)
+    w16 = dict(wts, gate_w=wts["gate_w"].astype(BF16))
+    got, _ = _run(8, w16)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+    bad = dict(wts, gate_w=w16["gate_w"].at[:, :64].multiply(-1))
+    got, _ = _run(8, bad)
+    assert not np.array_equal(got[3], base[3])
+
+
+@pytest.mark.parametrize("t,split", [(8, 1), (8, 2), (24, 2), (40, 3)])
+def test_ar2l_is_bitwise(monkeypatch, t, split):
+    """ar2l (flat protocol, peers in topology order, each chunk as `split` column DMAs) gives the flat kernel's
+    bits. H = 2048 so a chunk (256 columns) splits into whole lane tiles (split 3 falls back to 2)."""
+    monkeypatch.setattr(sys.modules[__name__], "H", 2048)
+    wts = _weights(seed=15)
+    base, want = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(ar2l=split))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+    assert _report(got, want)["residual"]["ndiff"] == 0
+
+
+@pytest.mark.parametrize("mutate", ["ar_dup_part", "ar_wrong_chunk"])
+def test_ar2l_fault_is_caught(monkeypatch, mutate):
+    """Positive controls on the ar2l transfers: a duplicated column part or a chunk sent to the wrong peer turns
+    the residual (the first all-reduce's output) red against the served composition."""
+    monkeypatch.setattr(sys.modules[__name__], "H", 2048)
+    got, want = _run(8, _weights(seed=15), mutate=mutate, mk_kw=dict(ar2l=2))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] > 0 and rec["out"]["rel_l2"] > 1e-2, rec
