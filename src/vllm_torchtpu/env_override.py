@@ -70,25 +70,12 @@ os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
 os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 
 
-def _apply_raiden_premapped_buffer_default() -> None:
-    """Size libtpu's premapped (DMA-mapped) host buffer pool for Raiden P/D.
-
-    Raiden's XlaHostMemoryAllocator deliberately skips per-allocation DMA
-    mapping on multi-process v7x workers (host_memory_allocator.cc), and
-    torch_tpu pins TPU_PREMAPPED_BUFFER_SIZE to "0" when unset (discovery.cc,
-    memoized at torch_tpu import). The combination routes every KV-cache
-    D2H/H2D through libtpu's synchronous staged-copy slow path (~0.4 GB/s
-    with per-transfer IOMMU map/unmap). A sized pool restores the pinned fast
-    path; 16 GiB per worker covers the connector's host mirrors with headroom.
-    Raiden P/D always runs with TPU_USE_RAIDEN_KV_CACHE_MANAGER enabled, so
-    key off that flag alone. Must run before torch_tpu is imported;
-    overridable by presetting TPU_PREMAPPED_BUFFER_SIZE.
-    """
-    if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
-        os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(16 << 30))
-
-
-_apply_raiden_premapped_buffer_default()
+# TPU_PREMAPPED_BUFFER_SIZE is intentionally left unset (delegating to
+# torch_tpu's own default), including when TPU_USE_RAIDEN_KV_CACHE_MANAGER is
+# enabled. With recent tpu-sync-torch builds on libtpu >= 0.0.47, Raiden's
+# XlaHostMemoryAllocator::Allocate() directly calls mmap() +
+# MADV_POPULATE_WRITE + PJRT_Client_DmaMap() for every host staging buffer and
+# bypasses PremappedMemoryManager. Explicit user overrides are still preserved.
 
 
 # Per-tensor-core VMEM capacity by TPU family (used to set the SC-offload
