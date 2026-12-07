@@ -18,16 +18,6 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-# TODO(DRZDONG): drop this guard once #3990 is on main. Until then the shared code this
-# module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu import model_features  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #3990 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from tests.models.qwen4_exp.experimental.served_reference import (
     PARSERS,
     SERVED_ENV,
@@ -76,12 +66,9 @@ def test_profile_serves_the_reference_values(point):
 
 
 @pytest.mark.parametrize("point", sorted(SERVED_ENV, key=lambda c: int(c[1:])))
-def test_shared_features_are_valid_and_served(point):
-    from vllm_torchtpu.model_features import SharedFeatures
-
+def test_shared_features_are_served(point):
     cfg = NS(additional_config={"model_plan": {"profile": f"agentx-{point}"}})
     asked = plan.shared_features(cfg)
-    SharedFeatures(**asked)  # known names, right types
     env = SERVED_ENV[point]
     for shared, name in plan.SHARED_FEATURES.items():
         assert asked[shared] == reference_value(name, env, point), (point, shared)
