@@ -136,6 +136,9 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
+    USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
+    FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
+    FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -143,6 +146,10 @@ if TYPE_CHECKING:
     TPU_GREEDY_TOP_TOKENS: bool = False
     DP_SCHED_ENABLED: bool = False
     TPU_SHORT_PREFILL_FIRST_TOKENS: int = 0
+    TPU_DEFER_STEP: bool = False
+    VLLM_TPU_FOLLOW_SHARED_PREFIX: bool = False
+    TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
+    TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
     MIXED_NUM_QUERIES_PER_BLOCK: int | None = None
@@ -293,6 +300,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -305,7 +313,13 @@ if TYPE_CHECKING:
     VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
+    VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS: bool = False
+    VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
+    VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR: str = ""
     VLLM_TPU_DETOK_PRIME_TOKENS: int = 32
+    VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS: int = 0
+    VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK: bool = False
+    VLLM_TPU_SEND_NEW_PROMPT_IDS: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
@@ -1483,6 +1497,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # independent and padding rows get zero weight, so each row's output
     # equals the larger bucket's bit for bit. Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
+    # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
+    # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
+    # expert, W4A8 block-quantized routed weights) with one op covering
+    # routing, the shared expert, the routed experts and the all-reduce up to
+    # 64 tokens, and the GMM path plus a psum above that
+    # (layers/adapter/moe_tp_decode_nvfp4.py). Also clamps
+    # MOE_REQUANTIZE_BLOCK_SIZE per matrix on non-EP-fused NVFP4 MoE layers
+    # (b13=512, b2=min(512, I_rank): 512/512 at EP2xTP4, 512/256 at TP8) so TP
+    # slices narrower than the block stay unpadded. Needs
+    # TPU_MOE_SKIP_PADDED_TOKENS=1. Remove once the path is the default for
+    # these layers or is folded into moe_tp_decode.
+    "USE_MOE_TP_DECODE_NVFP4_KERNEL": env_bool("USE_MOE_TP_DECODE_NVFP4_KERNEL"),
+    # With USE_MOE_TP_DECODE_NVFP4_KERNEL: serve mixed / prefill buckets at or
+    # above the mode's measured crossover (2048 tokens for w4a16, 512 for w4a8)
+    # on admitted NVFP4 TP or EP x TP MoE layers with fused_moe_prefill_nvfp4
+    # (Stage A) inside the same jax_op instead of the GMM + shared-expert TP
+    # chain plus psum. Default off.
+    "FUSED_MOE_PREFILL_NVFP4_KERNEL": env_bool("FUSED_MOE_PREFILL_NVFP4_KERNEL"),
+    # Activation mode for fused_moe_prefill_nvfp4 when
+    # FUSED_MOE_PREFILL_NVFP4_KERNEL=1: "w4a16" (default, BF16 activations and
+    # BF16 x BF16 MXU dots at >= 2048 tokens) or "w4a8" (per-row FP8
+    # activations and FP8 x FP8 MXU dots at >= 512 tokens).
+    "FUSED_MOE_PREFILL_NVFP4_ACT_MODE": env_with_choices(
+        "FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16", ["w4a16", "w4a8"]
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.
@@ -1512,6 +1551,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # running prefill chunks (core/short_prefill_first_scheduler.py); 0 is off.
     "TPU_SHORT_PREFILL_FIRST_TOKENS": env_nonnegative_int(
         "TPU_SHORT_PREFILL_FIRST_TOKENS", 0
+    ),
+    # Behind a step in flight with prefill tokens, choose the next step shortly
+    # before that step is expected to end instead of at its start
+    # (core/deferred_step.py).
+    "TPU_DEFER_STEP": env_bool("TPU_DEFER_STEP"),
+    # PrefixAwareScheduler: a running prefill whose next chunk another request
+    # has already cached waits instead of computing it, then takes the cached
+    # tokens (core/prefix_aware_scheduler.py). Exact; off computes every chunk.
+    "VLLM_TPU_FOLLOW_SHARED_PREFIX": env_bool("VLLM_TPU_FOLLOW_SHARED_PREFIX"),
+    # PrefixAwareScheduler serves short prompts beside running longer
+    # prefills (core/prefix_aware_scheduler.py, _short_prompt_limit says
+    # which prompts are short).
+    # A tradeoff: short prompts reach their first token sooner, and a second
+    # running long prefill gets fewer tokens per step. "off" schedules as
+    # before; "first" serves short prompts first; "first-short-step" also
+    # starts them in a smaller step, the smallest compiled size that holds one
+    # chunk, where the oldest long prefill gets fewer tokens too.
+    "TPU_PREFIX_AWARE_SHORT_PROMPTS": env_with_choices(
+        "TPU_PREFIX_AWARE_SHORT_PROMPTS", "off", ["off", "first", "first-short-step"]
+    ),
+    # PrefixAwareScheduler: a waiting prompt whose first uncached block a
+    # running prefill is still computing waits until that block is cached
+    # (core/prefix_aware_scheduler.py). A tradeoff: the held prompt is
+    # admitted later and computes no prefix its sibling computes. Exact; off
+    # admits it at once.
+    "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": env_bool(
+        "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX"
     ),
     # Tile size for MLA transpose pipeline.
     "MLA_XPOSE_N_TILE_SIZE": lambda: int(os.getenv("MLA_XPOSE_N_TILE_SIZE", "160")),
@@ -2176,6 +2242,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
     ),
+    # Lazy KV offloading: also store a partly filled cached HBM block under
+    # the hash of its valid tokens, and load it as a request's partial tail.
+    # Needs TPU_OFFLOAD_KEEP_EAGLE_TAIL. Host-only.
+    "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS": env_bool(
+        "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS", default=False
+    ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
     "VLLM_TORCHTPU_IPC_KEY": lambda: os.getenv("VLLM_TORCHTPU_IPC_KEY", ""),
@@ -2220,8 +2292,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS", 33554432
     ),
+    # Encode that cache's missed pieces with fastokens, which reads the same
+    # tokenizer file and returns the same ids, instead of the HF batch encode.
+    "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS": env_bool(
+        "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS"
+    ),
+    # Recent prompts whose ids a new prompt reuses up to the last added token
+    # they share (segment_tokenize.py). 0 keeps no prompts: every prompt is
+    # split and looked up piece by piece.
+    "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS": env_nonnegative_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", 0
+    ),
+    # Directory (e.g. /dev/shm/vllm-tpu-pieces) where every API server process
+    # of the container shares the segment tokenizer's encoded pieces, so a turn
+    # served by another process than its session's previous turn reuses the
+    # history's ids. Takes effect only with VLLM_TPU_SEGMENT_TOKENIZE=1. Each
+    # tokenizer of a process keeps up to 128 MiB of its own writes there, and
+    # each process trims older files to the same bound at startup. Empty: each
+    # process keeps its own cache only.
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR": env_str(
+        "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR", ""
+    ),
     # API server: prime the detokenizer with this many prompt-tail tokens; 0 = off.
     "VLLM_TPU_DETOK_PRIME_TOKENS": env_int("VLLM_TPU_DETOK_PRIME_TOKENS", 32),
+    # Engine core: the number of recent prompts whose block hashes a new prompt
+    # reuses for the blocks it shares with them (core/block_hash_reuse.py).
+    # Exact; 0 keeps none and hashes every block.
+    "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS", 0
+    ),
+    # API server: prompt ids the server's own tokenizer made skip the max/min
+    # scan that checks each lies in the vocabulary (input_range_check.py).
+    # Exact; prompts sent as ids keep the check.
+    "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK": env_bool(
+        "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK"
+    ),
+    # API server and engine core: the number of recent prompts both keep, so a
+    # request carries only the ids after those it shares with one of them
+    # (core/send_new_prompt_ids.py). Exact; 0 keeps none and sends every id.
+    "VLLM_TPU_SEND_NEW_PROMPT_IDS": env_nonnegative_int(
+        "VLLM_TPU_SEND_NEW_PROMPT_IDS", 0
+    ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
