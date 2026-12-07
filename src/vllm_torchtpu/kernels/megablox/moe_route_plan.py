@@ -150,10 +150,16 @@ def _fold_kernel(
         start_ref, ids_ref, w_ref, num_experts=num_experts, skip_padded=skip_padded
     )
     lane = lax.broadcasted_iota(jnp.int32, (t, _LANES), 1)
-    # Route k's rows in lane k, then one transpose puts tokens on lanes.
+    # Route k's rows in lane k, then one transpose puts tokens on lanes; the
+    # lanes past T (a token count that is not whole lanes) hold -1, no row.
     cols = jnp.zeros((t, _LANES), jnp.float32)
     for k in range(topk):
         cols = jnp.where(lane == k, pos[k], cols)
+    t_lanes = revert_t_ref.shape[1]
+    if t_lanes != t:
+        cols = jnp.concatenate(
+            [cols, jnp.full((t_lanes - t, _LANES), -1.0, jnp.float32)], axis=0
+        )
     revert_t_ref[...] = cols.T[:topk].astype(jnp.int32)
     weights_ref[...] = w.astype(weights_ref.dtype)
     sizes_ref[...] = counts[:, :num_experts].astype(jnp.int32)
@@ -214,12 +220,16 @@ def route_plan(
 FOLD_MAX_TOKENS = 512
 
 
-def fold_supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
+def fold_supported(
+    num_tokens: int, topk: int, local_num_experts: int, sublane: bool = False
+) -> bool:
     """`fold_plan`'s shapes: tokens filling whole lanes (the transposed row
-    table), every slot plus the invalid bucket on lanes."""
+    table), or with ``sublane`` whole bf16 sublane tiles (the table's lanes
+    are then padded to whole lanes), every slot plus the invalid bucket on
+    lanes."""
     return (
         0 < num_tokens <= FOLD_MAX_TOKENS
-        and num_tokens % _LANES == 0
+        and num_tokens % (16 if sublane else _LANES) == 0
         and 1 <= topk <= _LANES
         and local_num_experts + 1 <= _LANES
     )
@@ -237,13 +247,15 @@ def fold_plan(
     skip_padded: bool,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``(group_sizes [G], revert_t [K, T], weights [T, K], valid_count [1])``
+    """``(group_sizes [G], revert_t [K, Tl], weights [T, K], valid_count [1])``
     for the folded decode MoE kernel (``gmm_decode_stream_fold``), from the
     same inputs as `route_plan`: ``revert_t[k, t]`` is route (t, k)'s row in
     the expert-sorted order (the counting sort's ``argsort_revert_indices``,
-    transposed), ``weights`` the routing weights with invalid routes zeroed
+    transposed; ``Tl`` is T rounded up to whole lanes, and the lanes past T
+    hold -1), ``weights`` the routing weights with invalid routes zeroed
     (in ``topk_weights``' dtype) and ``valid_count`` the valid routes."""
     t, topk = topk_ids.shape
+    t_lanes = pl.cdiv(t, _LANES) * _LANES
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     sizes, revert_t, weights, valid = pl.pallas_call(
@@ -252,7 +264,7 @@ def fold_plan(
         ),
         out_shape=(
             jax.ShapeDtypeStruct((1, num_experts), jnp.int32),
-            jax.ShapeDtypeStruct((topk, t), jnp.int32),
+            jax.ShapeDtypeStruct((topk, t_lanes), jnp.int32),
             jax.ShapeDtypeStruct((t, topk), topk_weights.dtype),
             jax.ShapeDtypeStruct((1,), jnp.int32),
         ),

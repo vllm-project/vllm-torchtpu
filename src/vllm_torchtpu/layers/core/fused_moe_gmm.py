@@ -1635,7 +1635,12 @@ def fused_moe_func(
         and fold is not None
         and experts_start is not None
         and layer is None
-        and moe_route_plan.fold_supported(num_tokens, topk, w1v.shape[0])
+        # A bucket that is not whole lanes reaches here only when the fold
+        # took it (TPU_MOE_DECODE_STREAM_FOLD_RAGGED): fold_plan pads its
+        # transposed row table to whole lanes with -1 rows.
+        and moe_route_plan.fold_supported(
+            num_tokens, topk, w1v.shape[0], sublane=num_tokens % 128 != 0
+        )
     ):
         out = _route_plan_fold_moe(
             fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
