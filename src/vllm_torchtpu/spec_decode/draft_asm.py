@@ -1,19 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L4 DRAFT-ASM (VLLM_TPU_DRAFT_ASM_FOLD): the async draft path with no eager op and
-no
-spec-tail program (H1 cards DH-A NODEFER-LOOP and T-4 SPEC-TAIL-FOLD).
+"""DRAFT-ASM (VLLM_TPU_DRAFT_ASM_FOLD): the async draft path with no eager op and no
+separate spec-tail program.
 
 On a steady async decode verify step with every served draft lever on (fused seed with
-extras,
-fresh carry, fused draft loop, compiled spec tail with the padded rejected count), the
-base path
-runs three eager groups that torch-tpu's DEFER_AND_FUSE materializes as programs of
-their own
-(T98g census, M: ``tt_jit_sub``, ``tt_jit_add`` and ``tt_jit_cat`` once per step each),
-blocks
-on two deferred arguments at the fused loop call, and calls one more compiled program
-after the
-draft chain (``_spec_tail``):
+extras, fresh carry, fused draft loop, compiled spec tail with padded rejected counts),
+the base path runs three eager groups that torch-tpu's DEFER_AND_FUSE materializes as
+programs of their own (``tt_jit_sub``, ``tt_jit_add``, and ``tt_jit_cat`` once per step
+each), blocks on two deferred arguments at the fused loop call, and calls one more
+compiled program after the draft chain (``_spec_tail``):
 
   * step 1's ``seq_lens = attn seq_lens + 1 - rejected`` (eagle3
     ``_loop_step_attn_inputs``);
@@ -60,7 +54,7 @@ All-rank agreement (lead safety rule). The two paths' programs carry different T
 collectives, so
 no rank may change path on its own. The path changes only at agreement boundaries, which
 are
-ENGINE STEPS of the runner's one agreement clock (runner/l4_agree.py, q38 L4 AGREE): the
+ENGINE STEPS of the runner's agreement clock (optional runner/l4_agree.py): the
 first
 serving engine step and every AGREE_EVERY engine steps after (or every
 VLLM_TPU_L6_AB_STEPS with
@@ -120,11 +114,15 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
-from vllm_torchtpu.runner import l4_agree
 from vllm_torchtpu.spec_decode import eagle3
 from vllm_torchtpu.spec_decode.mtp_fused_loop import _MtpFusedLoop
 from vllm_torchtpu.spec_decode.utils import fit_rows
 from vllm_torchtpu.utils import synchronize_tensors
+
+try:
+    from vllm_torchtpu.runner import l4_agree
+except ImportError:
+    l4_agree = None  # type: ignore[assignment]
 
 logger = init_logger(__name__)
 
@@ -412,9 +410,6 @@ def _rss_bytes() -> int | None:
         return None
 
 
-_L6_AB: list = []
-
-
 def _l6_ab() -> Any:
     """Optional A/B window module; absent on this tree."""
     return None
@@ -432,8 +427,7 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
 class DraftAsm:
     """Per-proposer state of the fold: step mode, warm keys, CHECK, window, counters."""
 
-    # q38 L4 AGREE (runner/l4_agree.py): this lever's name and entries in the runner's
-    # one gather.
+    # Agreement clock registration (runner/l4_agree.py): this lever's name and width.
     AGREE_NAME = LEVER
     AGREE_WIDTH = 5
 
@@ -465,10 +459,10 @@ class DraftAsm:
         self.mismatch_logged = False
         self.static_reason: str | None = None
         self.rank: int | None = None
-        # The runner's agreement clock; set by l4_agree.register (its `step` is the
-        # engine step).
+        # The runner's agreement clock; set by l4_agree.register when present.
         self.agreement: Any = None
-        l4_agree.register(proposer.runner, self)
+        if l4_agree is not None:
+            l4_agree.register(proposer.runner, self)
 
     # -------------------------------------------------------- eligibility and mode
 
@@ -583,7 +577,7 @@ class DraftAsm:
     def _ab_error(self, msg: str) -> None:
         if not self.ab_error_logged:
             self.ab_error_logged = True
-            logger.error("q38 DRAFT-ASM: %s", msg)
+            logger.error("DRAFT-ASM: %s", msg)
 
     def begin(
         self, chunks, next_tokens_per_chunk, scheduler_output, return_device
@@ -658,9 +652,8 @@ class DraftAsm:
         if why not in self.local_disabled:
             self.local_disabled.append(why)
             logger.error(
-                "q38 DRAFT-ASM: local disable on TP rank %d (%s); every rank goes to "
-                "the base "
-                "path at the next agreement",
+                "DRAFT-ASM: local disable on TP rank %d (%s); every rank goes to "
+                "the base path at the next agreement",
                 self._rank(),
                 why,
             )
@@ -707,9 +700,8 @@ class DraftAsm:
                 )
             else:
                 logger.info(
-                    "q38 DRAFT-ASM CHECK: %d steps, 0 mismatches over the TP group; "
-                    "fold armed "
-                    "(TP rank %d)",
+                    "DRAFT-ASM CHECK: %d steps, 0 mismatches over the TP group; "
+                    "fold armed (TP rank %d)",
                     self.check_steps,
                     self._rank(),
                 )
@@ -723,18 +715,16 @@ class DraftAsm:
         if why and not self.failed:
             self.failed = True
             logger.error(
-                "q38 DRAFT-ASM agreement at engine step %d: %s; every rank keeps the "
-                "base path "
-                "for the rest of the run (TP rank %d)",
+                "DRAFT-ASM agreement at engine step %d: %s; every rank keeps the "
+                "base path for the rest of the run (TP rank %d)",
                 n,
                 "; ".join(why),
                 self._rank(),
             )
         if self.boundaries == 1 and self.loop_rss[1]:
             logger.info(
-                "q38 DRAFT-ASM warm-up: %d folded loop programs, RSS delta %.1f MiB "
-                "(%.1f MiB per "
-                "program) (TP rank %d)",
+                "DRAFT-ASM warm-up: %d folded loop programs, RSS delta %.1f MiB "
+                "(%.1f MiB per program) (TP rank %d)",
                 self.loop_rss[1],
                 self.loop_rss[0] / 2**20,
                 self.loop_rss[0] / 2**20 / self.loop_rss[1],
@@ -743,7 +733,7 @@ class DraftAsm:
         agreed = not self.failed and all(wants)
         if agreed != self.agreed or self.boundaries == 1:
             logger.info(
-                "q38 DRAFT-ASM agreement at engine step %d: fold %s (wishes %d of %d) "
+                "DRAFT-ASM agreement at engine step %d: fold %s (wishes %d of %d) "
                 "(TP rank %d)",
                 n,
                 "on" if agreed else "off",
@@ -773,7 +763,10 @@ class DraftAsm:
         (which the caller then runs); returns None. None also when the step does not
         fold."""
         st = self.step
-        if st is None or ov_i or chunk is not st.chunk or nt is not st.next_tokens:
+        if st is None or chunk is not st.chunk or nt is not st.next_tokens:
+            return None
+        if ov_i:
+            self.step = None
             return None
         if not _is_tpu(nt):
             self.step = None
@@ -799,10 +792,9 @@ class DraftAsm:
             return None
         out = None
         if st.mode == "fold" and hasattr(p, "_vfy_seed_take"):
-            # q38 L4 VFY-ONE value 2 (DH-C; one seed fold per step): the verify program
-            # already
-            # made this superset seed (vfy_seed_spec below); taken only on full argument
-            # identity.
+            # VFY-ONE value 2 (one seed fold per step): the verify program already
+            # made this superset seed (vfy_seed_spec below); taken only on full
+            # argument identity.
             out = p._vfy_seed_take(nt, _async_seed_inputs_asm_impl, args[1:])
         if out is None:
             out = _async_seed_inputs_asm_compiled(*args)
@@ -821,21 +813,15 @@ class DraftAsm:
         )
         return draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out
 
-    # -------------------------------------------------------- VFY-ONE value 2 (DH-C)
-    # hooks
-    # q38 L4 VFY-BUILD composition rule: one seed fold per step. With
-    # VLLM_TPU_VPS_VFY_ONE=2 the
+    # -------------------------------------------------------- VFY-ONE value 2 hooks
+    # Composition rule: one seed fold per step. With VLLM_TPU_VPS_VFY_ONE=2 the
     # runner's verify program traces the seed eagle3.Eagle3Proposer.vfy_seed_spec names;
-    # with a
-    # DraftAsm on the proposer that is this superset (the base five outputs, then step
-    # 1's seq_lens
-    # and the spec tail's bonus / rejected rows), so the fold-mode seed above takes it
-    # and DH-A's
-    # carry / loop / tail folds keep their inputs, while eagle3's base block (steps
-    # DRAFT-ASM does
-    # not fold) takes its first five. None when DRAFT-ASM can never fold here: then the
-    # verify does
-    # not fold the seed and every seed program runs as without VFY-ONE.
+    # with a DraftAsm on the proposer that is this superset (the base five outputs, then
+    # step 1's seq_lens and the spec tail's bonus / rejected rows), so fold-mode seed
+    # above takes it and the carry / loop / tail folds keep their inputs, while eagle3's
+    # base block (steps DRAFT-ASM does not fold) takes its first five. None when
+    # DRAFT-ASM can never fold here: then the verify does not fold the seed and every
+    # seed program runs as without VFY-ONE.
 
     def _vfy_seed_args(self, num_draft, qsl, num_reqs, input_ids, seq_lens, capacity):
         base = self.p._vfy_seed_args(num_draft, qsl, num_reqs, input_ids)
@@ -951,7 +937,7 @@ class DraftAsm:
                 # collectives
                 # pair across ranks), so one rank may not quietly skip it.
                 raise RuntimeError(
-                    "q38 DRAFT-ASM: could not build the folded draft loop; set "
+                    "DRAFT-ASM: could not build the folded draft loop; set "
                     "VLLM_TPU_DRAFT_ASM_FOLD=0 to run without the fold"
                 ) from exc
         return self.loop_module
@@ -1067,7 +1053,7 @@ class DraftAsm:
         self.stats["folded"] += 1
         if not self.engaged_logged:
             self.engaged_logged = True
-            logger.info("q38 DRAFT-ASM fold: on (TP rank %d)", self._rank())
+            logger.info("DRAFT-ASM fold: on (TP rank %d)", self._rank())
         l6 = _l6_ab()
         if l6 is not None and LEVER in getattr(l6, "LEVERS", {}):
             l6.note(LEVER, "fold")
@@ -1088,9 +1074,8 @@ class DraftAsm:
         if not self.mismatch_logged:
             self.mismatch_logged = True
             logger.error(
-                "q38 DRAFT-ASM CHECK mismatch: %s differs from the base path at %d "
-                "requests; "
-                "counted for the next agreement (TP rank %d)",
+                "DRAFT-ASM CHECK mismatch: %s differs from the base path at %d "
+                "requests; counted for the next agreement (TP rank %d)",
                 what,
                 st.num_reqs,
                 self._rank(),
@@ -1107,13 +1092,14 @@ class DraftAsm:
         if not _same(st.carry[3], pos_base):
             self._mismatch(st, "positions_step1")
         rejected = self.p._seed_extras.get(id(st.chunk))
-        if rejected is None or st.seq1_host is None:
-            self._mismatch(st, "seq_lens_step1 (no base rejected count)")
+        rejected_base = rejected[1] if rejected is not None else st.seed[4]
+        if st.seq1_host is None:
+            self._mismatch(st, "seq_lens_step1 (no folded seq_lens)")
         else:
             want = (
                 st.chunk.attn_ctx.seq_lens.detach().cpu()
                 + 1
-                - rejected[1].detach().cpu()
+                - rejected_base.detach().cpu()
             )
             if not _same(st.seq1_host, want):
                 self._mismatch(st, "seq_lens_step1")
@@ -1219,7 +1205,7 @@ class DraftAsm:
         warmed by
         eagle3's own precompiles; the folded loop by the spec-decode warm-up)."""
         if self._static():
-            logger.info("q38 DRAFT-ASM precompile skipped: %s", self._static())
+            logger.info("DRAFT-ASM precompile skipped: %s", self._static())
             return
         p, runner = self.p, self.p.runner
         k = p.speculative_config.num_speculative_tokens
@@ -1280,9 +1266,9 @@ class DraftAsm:
             )
         )
         logger.info(
-            "q38 DRAFT-ASM precompile: %d folded seed + %d folded carry programs "
-            "(steady decode "
-            "shapes); RSS delta %s; the folded loop warms in the spec-decode warm-up",
+            "DRAFT-ASM precompile: %d folded seed + %d folded carry programs "
+            "(steady decode shapes); RSS delta %s; the folded loop warms in the "
+            "spec-decode warm-up",
             n_seed,
             n_carry,
             delta,
@@ -1318,10 +1304,9 @@ class DraftAsm:
         c = self.counts(done=n)
         top = "+".join(f"{k}={v}" for k, v in self.reasons.most_common(4)) or "-"
         logger.info(
-            "q38 DRAFT-ASM: %d folded, %d base (window_off %d, ineligible %d [%s], "
-            "cold %d, "
-            "partial %d, failed %d), check %d steps %d mismatches, tail_miss %d; TP "
-            "rank %d",
+            "DRAFT-ASM: %d folded, %d base (window_off %d, ineligible %d [%s], "
+            "cold %d, partial %d, failed %d), check %d steps %d mismatches, "
+            "tail_miss %d; TP rank %d",
             c["folded"],
             c["base"],
             c["window_off"],
