@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     TPU_KERNEL_ITER_MODE: bool = False
     TPU_KERNEL_RELOAD_MODULES: str = ""
     TPU_GREEDY_TOP_TOKENS: bool = False
+    TPU_SPEC_VOCAB_PARALLEL_SAMPLING: bool = False
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
@@ -831,6 +832,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Greedy steps without logprobs or grammar take the vocabulary-parallel
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
+    # Speculative verify steps (no top-k/top-p, grammar, min_tokens,
+    # repetition penalty, thinking budget or token-id logprobs) sample and
+    # verify from the tensor-parallel LM head shards, and the draft's greedy
+    # tokens take the vocabulary-parallel argmax, instead of gathering the
+    # logits. See layers/adapter/sample/spec_vocab_parallel.py.
+    "TPU_SPEC_VOCAB_PARALLEL_SAMPLING": env_bool("TPU_SPEC_VOCAB_PARALLEL_SAMPLING"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
     # ignored with PP, context parallelism, speculative decoding, LoRA, pooling

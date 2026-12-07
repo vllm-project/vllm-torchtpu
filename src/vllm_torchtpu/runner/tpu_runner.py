@@ -46,7 +46,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -144,7 +144,11 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
-from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample import spec_vocab_parallel
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    RejectionSampler,
+    rejection_from_decisions,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     SAMPLING_EPS,
@@ -286,6 +290,9 @@ class ExecuteModelState:
     # logits_list holds the greedy tokens ([rows, 1]), not logits
     # (TPU_GREEDY_TOP_TOKENS).
     top_tokens: bool = False
+    # Per chunk: logits_list holds the LM head shard logits ([rows, V / tp])
+    # of a verify chunk (TPU_SPEC_VOCAB_PARALLEL_SAMPLING).
+    vp_spec_list: list[bool] = field(default_factory=list)
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
     distributed_sampling_modes: list[
@@ -1270,6 +1277,9 @@ class TPUModelRunner(GPUModelRunner):
         self._bf16_moe_skip_policy = moe_skip_policy.Bf16MoeSkipPolicy(enabled=False)
         # Set at load when TPU_GREEDY_TOP_TOKENS is on.
         self._greedy_head_owner: torch.nn.Module | None = None
+        # TPU_SPEC_VOCAB_PARALLEL_SAMPLING: the target's LM head owner when
+        # verify steps sample from the LM head shards.
+        self._vp_spec_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
@@ -4719,6 +4729,8 @@ class TPUModelRunner(GPUModelRunner):
         ] = []
         is_draft_model = self._is_async_drafter
         top_tokens = self._greedy_top_tokens_this_step()
+        vp_spec_step = self._spec_vocab_parallel_this_step(top_tokens)
+        vp_spec_list: list[bool] = []
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
@@ -4975,7 +4987,15 @@ class TPUModelRunner(GPUModelRunner):
                 sample_hidden_states = self._maybe_select_logits_hidden_states(
                     hidden_states, layout_plan, logits_indices
                 )
-                if sample_hidden_states is None:
+                vp_chunk = vp_spec_step and spec_decode_metadata is not None
+                if vp_chunk and sample_hidden_states is None:
+                    hidden_states = self._finalize_hidden_states(
+                        hidden_states, layout_plan
+                    )
+                    logits = self.compute_vp_shard_logits(hidden_states, logits_indices)
+                elif vp_chunk:
+                    logits = self.compute_vp_shard_logits(sample_hidden_states)
+                elif sample_hidden_states is None:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
@@ -5010,6 +5030,11 @@ class TPUModelRunner(GPUModelRunner):
                         prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
 
             logits_list.append(logits)
+            vp_spec_list.append(
+                vp_spec_step
+                and spec_decode_metadata is not None
+                and not self.is_pooling_model
+            )
             distributed_sampling_modes.append(chunk_dist_mode)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
@@ -5079,6 +5104,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices_list=mamba_state_indices_list,
             mamba_boundary_plans=mamba_boundary_plans,
             top_tokens=top_tokens,
+            vp_spec_list=vp_spec_list,
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
@@ -6034,15 +6060,52 @@ class TPUModelRunner(GPUModelRunner):
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
+            vp_flags = state.vp_spec_list or [False] * len(state.logits_list)
+            for logits, num_reqs, md, mamba_indices, boundary_plan, vp_chunk in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                vp_flags,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
-                if md is not None:
+                if md is not None and vp_chunk:
+                    with self._stage_timing.stage("sample"):
+                        next_tokens = self._sample_spec_verify_chunk_vp(
+                            logits,
+                            md,
+                            cur_start_idx,
+                            cur_end_idx,
+                            all_greedy,
+                            sampling_generator,
+                        )
+                    combined_selected_tokens.append(next_tokens)
+                    combined_selected_tokens_real_lens.append(num_reqs)
+                    next_tokens_per_chunk.append(next_tokens)
+                    read_offsets = self._update_mamba_slot_read_offsets(
+                        mamba_indices, next_tokens, num_reqs
+                    )
+                    spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
+                    if needs_logprobs:
+                        # _spec_vocab_parallel_this_step keeps token-id
+                        # logprob steps on the full logits.
+                        assert logprob_plan.width == 0
+                        row_tokens = self.spec_logprob_row_tokens(
+                            next_tokens,
+                            md.bonus_logits_indices,
+                            md.draft_lengths,
+                            md.final_logits_indices,
+                        )
+                        logprobs_chunks.append(
+                            LogprobsChunk(
+                                tensors=self.spec_vp_logprobs(logits, row_tokens),
+                                row_starts=np.concatenate(
+                                    ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
+                                ),
+                            )
+                        )
+                elif md is not None:
                     spec_processors: list[chunk_processors.SpecChunkProcessor] = []
                     if tb_step is not None:
                         tb_chunk = tb_step.spec_chunk(
@@ -8814,6 +8877,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         with moe_skip_policy.bf16_policy_scope(self._bf16_moe_skip_policy):
             self._async_drafter.load_model(self.model)
+            self._arm_spec_vocab_parallel()
 
     def _backbone_dummy_runs(self, num_tokens: int) -> None:
         """One warmup forward of the backbone per context bucket."""
@@ -10288,6 +10352,167 @@ class TPUModelRunner(GPUModelRunner):
             sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
         )
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+
+    def _arm_spec_vocab_parallel(self) -> None:
+        """TPU_SPEC_VOCAB_PARALLEL_SAMPLING: verify from the target's LM head
+        shards and take the draft's greedy tokens from the vocabulary-parallel
+        argmax. Load time, outside Dynamo."""
+        if not envs.TPU_SPEC_VOCAB_PARALLEL_SAMPLING or not self._pp_is_last:
+            return
+        owner, reason = spec_vocab_parallel.resolve_owner(
+            self.model, self._dp_lockstep_enabled()
+        )
+        if owner is None:
+            logger.warning(
+                "TPU_SPEC_VOCAB_PARALLEL_SAMPLING is set, but verify steps keep "
+                "the full logits: %s.",
+                reason,
+            )
+            return
+        if self.rejection_sampler is None or self.rejection_sampler.synthetic_mode:
+            logger.warning(
+                "TPU_SPEC_VOCAB_PARALLEL_SAMPLING is set, but verify steps keep "
+                "the full logits: synthetic rejection sampling."
+            )
+            return
+        spec_vocab_parallel.register_shard_buffers(owner, self.device)
+        self._vp_spec_owner = owner
+        draft = getattr(self.drafter, "draft_model", None)
+        if isinstance(draft, torch.nn.Module):
+            greedy_top_tokens.register_draft_head_owner(draft, self.device)
+        logger.info(
+            "TPU_SPEC_VOCAB_PARALLEL_SAMPLING: speculative verify steps sample "
+            "from the LM head shards."
+        )
+
+    def _spec_vocab_parallel_this_step(self, top_tokens: bool) -> bool:
+        """Whether this step's verify chunks sample from the LM head shards:
+        no request with top-k/top-p, grammar, min_tokens, repetition penalty
+        or a thinking budget. Logprobs (the sampled token's and the top
+        ``max_logprobs``) are computed from the shards as well."""
+        if self._vp_spec_owner is None or top_tokens:
+            return False
+        if self._sampler_applies_topk_topp():
+            return False
+        if self._min_tokens.any_in(self.input_batch.req_id_to_index):
+            return False
+        if self._repetition_penalty.active(self.input_batch):
+            return False
+        if self._thinking_budget:
+            return False
+        if token_id_logprobs.has_active(self.input_batch.logprob_token_ids):
+            return False
+        for req_id in self.input_batch.req_ids:
+            if req_id is None:
+                continue
+            params = self.requests[req_id].sampling_params
+            if params is not None and params.structured_outputs is not None:
+                return False
+        return True
+
+    @helper_compile("compute_vp_shard_logits")
+    def compute_vp_shard_logits(
+        self, hidden_states: torch.Tensor, indices: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        assert self._vp_spec_owner is not None
+        if indices is not None:
+            hidden_states = torch.index_select(hidden_states, 0, indices)
+        logits, _ = spec_vocab_parallel.shard_logits(self._vp_spec_owner, hidden_states)
+        return logits
+
+    @helper_compile("spec_vp_verify")
+    def spec_vp_verify(
+        self,
+        logits: torch.Tensor,
+        target_rows: torch.Tensor,
+        bonus_rows: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        target_temps: torch.Tensor,
+        bonus_temps: torch.Tensor,
+        u: torch.Tensor,
+    ):
+        assert self._vp_spec_owner is not None
+        return spec_vocab_parallel.verify(
+            logits,
+            spec_vocab_parallel.vocab_start(self._vp_spec_owner),
+            target_rows,
+            bonus_rows,
+            draft_token_ids,
+            target_temps,
+            bonus_temps,
+            u,
+        )
+
+    @helper_compile("spec_vp_logprobs")
+    def spec_vp_logprobs(
+        self, logits: torch.Tensor, token_ids: torch.Tensor
+    ) -> LogprobsTensors:
+        assert self._vp_spec_owner is not None
+        ids, logprobs, ranks = spec_vocab_parallel.token_logprobs(
+            logits,
+            spec_vocab_parallel.vocab_start(self._vp_spec_owner),
+            token_ids,
+            max(self.model_config.max_logprobs, 0),
+        )
+        return LogprobsTensors(
+            logprob_token_ids=ids,
+            logprobs=logprobs,
+            selected_token_ranks=ranks,
+        )
+
+    def _sample_spec_verify_chunk_vp(
+        self,
+        logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        all_greedy: bool,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        """``_sample_spec_verify_chunk`` from the LM head shards ``logits``
+        (``[rows, V / tp]``, TPU_SPEC_VOCAB_PARALLEL_SAMPLING)."""
+        assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
+        assert self.speculative_config is not None
+        max_draft_tokens = self.speculative_config.num_speculative_tokens
+        num_bonus = md.bonus_logits_indices.shape[0]
+        if all_greedy:
+            temps = torch.zeros(
+                (num_bonus, 1), dtype=torch.float32, device=logits.device
+            )
+        else:
+            temps, _, _ = self._build_padded_sampling_params(
+                cur_start_idx,
+                cur_end_idx,
+                torch.empty((num_bonus, 1), dtype=logits.dtype, device=logits.device),
+            )
+        width = 1 + spec_vocab_parallel.rng_width(
+            logits.shape[-1], get_tensor_model_parallel_world_size()
+        )
+        u = torch.rand(
+            (md.draft_token_ids.shape[0] + num_bonus, width),
+            dtype=torch.float32,
+            device=logits.device,
+            generator=sampling_generator,
+        )
+        accepted, recovered, bonus, _ = self.spec_vp_verify(
+            logits,
+            md.target_logits_indices,
+            md.bonus_logits_indices,
+            md.draft_token_ids,
+            temps[md.segment_ids],
+            temps,
+            u,
+        )
+        return rejection_from_decisions(
+            md.draft_token_ids,
+            accepted,
+            recovered,
+            md.draft_lengths,
+            bonus,
+            md.segment_ids,
+            md.group_indices,
+            max_draft_tokens,
+        )
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

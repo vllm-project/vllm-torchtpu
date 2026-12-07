@@ -30,13 +30,15 @@ This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
 
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
+
+from vllm_torchtpu.runner import greedy_top_tokens
 
 
 class MtpDraftModel(Protocol):
@@ -95,8 +97,8 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            input_ids = (
-                self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+            input_ids = greedy_top_tokens.draft_argmax(
+                cast(nn.Module, self.mtp), last_hidden
             )
             tokens.append(input_ids)
         return tuple(tokens)
