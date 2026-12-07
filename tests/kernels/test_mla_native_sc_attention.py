@@ -1570,6 +1570,9 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
 
     @parameterized.product(
         shape=(
+            (64, 57),
+            (80, 78),
+            (96, 92),
             (128, 100),
             (256, 200),
             (512, 300),
@@ -1598,7 +1601,10 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 self._live_fused_check(1024, 1000, True, fault=fault)
 
     @parameterized.parameters(
+        {"query_tokens": 48, "seq_q": (4, 4, 36)},
         {"query_tokens": 64, "seq_q": (4, 4, 49)},
+        {"query_tokens": 80, "seq_q": (4, 4, 70)},
+        {"query_tokens": 96, "seq_q": (4, 4, 84)},
         {"query_tokens": 512, "seq_q": (4, 4, 300)},
         {"query_tokens": 1024, "seq_q": (4, 4, 1000)},
         {"query_tokens": 2048, "seq_q": (4, 4, 2040)},
