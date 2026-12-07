@@ -398,25 +398,15 @@ def _chip_perm(devices) -> tuple[int, ...] | None:
 
 
 def _hier_rs_body(axis: str, min_rows: int, chip_perm):
-    from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch
-
-    local = dispatch.make_reduce_scatter_fn(
-        None, tuple(range(8)), axis_name=axis, chip_perm=chip_perm
-    ).local
-
-    def body(x, rank):
-        del rank
-        rows, hidden = x.shape
-        if hier_applies(rows, hidden, min_rows):
-            if rows not in _QRS_TRACED:
-                _QRS_TRACED.add(rows)
-                logger.warning(
-                    "tp_reduce_scatter: hierrs_tc lowered for [%d, %d]", rows, hidden
-                )
-            return local(x)
-        return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
-
-    return body
+    """TPU_MINIMAX_M3_SP_HIER_RS: the served path runs hierrs_tc's per-device
+    body inside this shard_map, in the mesh's chip order (`_chip_perm`); the
+    shared kernel's make_reduce_scatter_fn offers neither yet."""
+    del axis, min_rows
+    raise NotImplementedError(
+        "TPU_MINIMAX_M3_SP_HIER_RS needs the hierrs_tc reduce-scatter's "
+        "per-device body in the TP mesh's chip order, which the shared kernel "
+        f"does not offer yet (chip_perm {chip_perm}); unset it."
+    )
 
 
 def _make_rs_op(mesh, min_rows: int, hier: bool = False):
