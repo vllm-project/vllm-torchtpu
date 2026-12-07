@@ -39,7 +39,6 @@ from vllm.distributed import get_pcp_group
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation import decorators
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
@@ -52,6 +51,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     candidate,
     verify,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
+    main_features as model_features,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     MAX_TOP_K,
