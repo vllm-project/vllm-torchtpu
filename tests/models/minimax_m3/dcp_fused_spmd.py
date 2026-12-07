@@ -255,9 +255,13 @@ def main():
         # The fused call in its earlier order (the first page copies in the
         # attention body, after the query wait): the same bits, with any OPT
         # (pv1 / g32 included).
+        # and the LSE merge waiting for every tile's partials at once.
+        late = msa_dcp_fused._LATE_TILES
         msa_dcp_fused._EARLY_FIRST_COPIES = False
+        msa_dcp_fused._LATE_TILES = 1 << 20
         pre = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
         msa_dcp_fused._EARLY_FIRST_COPIES = True
+        msa_dcp_fused._LATE_TILES = late
         assert np.array_equal(pre, got), "prechange: output differs"
     rows = np.arange(DCP * num_tokens) % num_tokens
     assert np.isfinite(want).all(), "non-finite"
