@@ -2493,8 +2493,8 @@ def test_the_real_bind_failing_at_its_first_phase_is_not_loaded(monkeypatch):
 def test_w0_settings_stay_out_of_the_stock_compile_key(monkeypatch):
     """Flash Ruling 194 L904: a W0 that is not loaded compiles nothing of its
     own and changes no stock program: the switch, its program, its root and
-    its bound are outside the compile key, so the stock programs' keys equal
-    the W0-off process's."""
+    its bound and the planted compile failure (a test switch) are outside the
+    compile key, so the stock programs' keys equal the W0-off process's."""
     from vllm_torchtpu.compilation.tpu_compiler import _tpu_compile_env_factors
 
     names = (
@@ -2502,6 +2502,7 @@ def test_w0_settings_stay_out_of_the_stock_compile_key(monkeypatch):
         "VLLM_TPU_W0_PROGRAM",
         "TPU_MK_PROGRAM_ROOT",
         "VLLM_TPU_W0_DRY_BOUND_MS",
+        "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
     )
     for n in names:
         monkeypatch.delenv(n, raising=False)
@@ -2510,4 +2511,5 @@ def test_w0_settings_stay_out_of_the_stock_compile_key(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_W0_PROGRAM", "/root/w0root/w0-539dba72.json")
     monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", "/root/w0root")
     monkeypatch.setenv("VLLM_TPU_W0_DRY_BOUND_MS", "500")
+    monkeypatch.setenv("VLLM_TPU_W0_PLANT_COMPILE_FAILURE", "0")
     assert _tpu_compile_env_factors() == off

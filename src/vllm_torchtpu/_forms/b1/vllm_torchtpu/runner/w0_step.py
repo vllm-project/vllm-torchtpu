@@ -1153,6 +1153,11 @@ class W0:
 
     takes_model_kwargs = True
     decides_steps = True
+    # The model tags holding the program, whose failed compile the compiling
+    # rank publishes to its peers (set at bind, ``_build_programs``).
+    failure_tags: tuple[str, ...] = ()
+    # HBM the operand bind took (bytes), None where the backend does not say.
+    bind_bytes: int | None = None
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1436,6 +1441,7 @@ class W0:
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
+            self.bind_bytes = free_before - free_after
             logger.info(
                 "q38 W0 HBM at bind (rank %d): free %.2f GiB before, %.2f GiB after; "
                 "the bind holds %.2f GiB",
@@ -1569,7 +1575,35 @@ class W0:
             conv_rows,
         )
 
+    def _publish_compile_failures(self) -> None:
+        """The step model's program is compiled once a host, by the rank that
+        owns its range, and the other ranks wait for its artifact
+        (compile_all_ranges with peer replay): that rank publishes a failed
+        compile, so the others stop waiting at once and W0 is not loaded on
+        every rank with its reason (Flash Ruling 195 L907). Only the tags that
+        hold the program publish; every stock program waits as before."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        self.failure_tags = (TAG, CALL_TAG) if self.schedule.pieces else (TAG,)
+        rank = int(self.tp.rank_in_group)
+        plant = None
+        if rank == envs.VLLM_TPU_W0_PLANT_COMPILE_FAILURE:
+            plant = (
+                f"planted W0 compile failure (VLLM_TPU_W0_PLANT_COMPILE_FAILURE="
+                f"{rank}): this rank's compile of the program raises in place of "
+                "the backend"
+            )
+            logger.warning(
+                "q38 W0 test switch (rank %d): %s; tags %s",
+                rank,
+                plant,
+                self.failure_tags,
+            )
+        for tag in self.failure_tags:
+            tpu_compiler.publish_compile_failures(tag, plant)
+
     def _build_programs(self, runner: Any) -> None:
+        self._publish_compile_failures()
         cfg = copy.copy(runner.vllm_config)
         cc = copy.copy(runner.vllm_config.compilation_config)
         cc.compile_sizes = [int(runner.max_num_tokens)]
@@ -1986,14 +2020,25 @@ class W0:
             )
         except Exception as e:
             self._step_failed(d.phase, e)
-            self._count(d.phase, "stock:device_error")
+            self._count(
+                d.phase,
+                "stock:device_error" if self.not_loaded is None else "stock:not_loaded",
+            )
             return False, None
 
     def _step_failed(self, phase: str, e: Exception) -> None:
         """A W0 call that raised (a device error, or a check inside the step):
         W0 is disarmed for the life of the process, on this rank at once (the
         call did not finish, so the ranks cannot agree first), and stock
-        serves; under ``strict`` it raises (a refusal, ``_refuse``)."""
+        serves; under ``strict`` it raises (a refusal, ``_refuse``). A call
+        whose program failed to compile is not loaded (``_compile_failed``)."""
+        if self.failure_tags:
+            from vllm_torchtpu.compilation import tpu_compiler
+
+            failure = tpu_compiler.take_compile_failure(self.failure_tags)
+            if failure is not None:
+                self._compile_failed(phase, failure, e)
+                return
         self.watch.device_error(f"{type(e).__name__}: {e}")
         if self.schedule.strict:
             self.strict_error = self.strict_error or (
@@ -2007,6 +2052,34 @@ class W0:
             phase,
             self.watch.disarmed,
         )
+
+    def _compile_failed(self, phase: str, failure: Any, e: Exception) -> None:
+        """The program did not compile: on this rank, or on the rank that
+        compiles it for the host, whose published failure ended this rank's
+        wait for the artifact (Flash Ruling 195 L907). Every rank of the host
+        takes this path with the compiling rank's class and reason, so W0 is
+        not loaded on all of them (Flash Ruling 194 L904's form; the bind
+        stays allocated), or under ``strict`` all of them raise."""
+        if failure.peer:
+            why = (
+                f"rank {failure.rank}'s compile of {failure.prefix} ({failure.key}) "
+                f"failed, published at {failure.path}: {failure.error}"
+            )
+        else:
+            why = f"compile of {failure.prefix} ({failure.key}) failed: {failure.error}"
+        if self.schedule.strict:
+            self.watch.disarm_for(f"not loaded ({failure.cls}): {why}")
+            self.strict_error = self.strict_error or (
+                f"{ENV} strict, refusal load:{failure.cls} at {phase}: {why}"
+            )
+            raise e
+        held = (
+            "HBM not reported"
+            if self.bind_bytes is None
+            else f"W0's bind stays allocated ({self.bind_bytes / 2**30:.2f} GiB "
+            "at bind)"
+        )
+        self._load_failed(failure.cls, why, held, _rank(self.tp))
 
     def _program_step(self, runner, input_ids, positions, model_kwargs, d, shadow):
         """The step through the program: a shadow step, or a served one with
@@ -2522,6 +2595,12 @@ class W0:
         logger.info("q38 W0 warm-up steps %s", counts)
         if self.strict_error is not None:
             raise RuntimeError(self.strict_error)
+        if self.not_loaded is not None:
+            # The program did not compile (``_compile_failed``; the ranks that
+            # waited for its artifact read the compiling rank's published
+            # failure and took the same path): no program step ran, so there
+            # is nothing to drain, check or hash.
+            return
         # A served program step's words wait for the next program step; the
         # warm-up's last one is read here.
         try:
