@@ -4165,6 +4165,58 @@ def test_share_words_gate_reads_the_words_the_op_takes(cap, monkeypatch, pack):
     assert op.share_readers is None and op.words_tap is None
 
 
+def test_share_words_bind_places_a_reader_in_a_static_pack(cap, monkeypatch):
+    """A share reader in a pack the call takes other than the step pack (the
+    picks extent table dsar_<k>_pext, word 0 the rank's share, which the
+    builder packs with the static tables) is placed at its offset in that
+    pack, read as the op takes it and gated against the rank's share; the
+    same reader in a pack the call does not take refuses the bind."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "builder_share_words", lambda: _share_words_ref)
+    ext = {"table": "dsar_t0_pext", "word": 0, "reads": "share"}
+    readers = {**P1_RECORD["readers"], "t0": P1_RECORD["readers"]["t0"] + [ext]}
+    rec = {**P1_RECORD, "readers": readers}
+    rank = 6
+    op, scal = _p1_words_op(rank)
+    op.roles.append(("tabpack:s", "table", None, (40,), torch.int32))
+    op.args.append(None)
+    op.pack_tables = {"dsai_t0_lens": ("tabpack:s", 0, 16),
+                      "dsar_t0_pext": ("tabpack:s", 16, 8)}  # fmt: skip
+    op._share_words_bind(rec)
+    assert op.info["share_readers"] == {"t0": 11, "t2": 5}
+    at = [(i, k) for r, i, k in op.share_readers["t0"] if r["table"] == "dsar_t0_pext"]
+    assert at == [(len(op.roles) - 1, 16)]
+    _s, _t, out = _p1_fill(cap, rank, P1_BOUNDS_8, 8)
+    roles, op.roles = op.roles, op.roles[:-1]
+    xs = _p1_xs(op, scal, out)
+    op.roles = roles
+    pack_s = torch.zeros(40, dtype=torch.int32)
+    pack_s[16] = rank // 4
+    xs.append(pack_s)
+    op.arm_share_words()
+    op._share_words_read(xs)
+    ok, lines = op.share_words_gate(P1_BOUNDS_8)
+    assert ok, lines
+    assert any(
+        f"dsar_t0_pext[0] read {rank // 4} expected {rank // 4} ok" in x for x in lines
+    )
+    # The extent table's word read wrong (another share's position) refuses.
+    pack_s[16] = rank // 4 + 1
+    op.arm_share_words()
+    op._share_words_read(xs)
+    ok, lines = op.share_words_gate(P1_BOUNDS_8)
+    assert not ok and any(
+        "dsar_t0_pext[0]" in x and x.endswith("DIFFER") for x in lines
+    )
+    # The static pack is not among the call's operands: the reader is no word
+    # the call takes.
+    op2, _scal = _p1_words_op(rank)
+    op2.pack_tables = {"dsar_t0_pext": ("tabpack:s", 16, 8)}
+    with pytest.raises(ValueError, match=r"share readers \['dsar_t0_pext\[0\]'\]"):
+        op2._share_words_bind(rec)
+
+
 class _WordsOp:
     """The engine's view of a cut op's share words: what each armed call's
     gate returns."""

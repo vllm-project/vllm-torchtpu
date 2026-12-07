@@ -1772,6 +1772,13 @@ class CutOp(ProgramOp):
             and n != STEP_PACK
         }
         self.step_pack = self._step_pack_bind(lay, tabs, dev) if lay else None
+        # (every packed table's pack, offset and words: a share reader may sit in
+        # any pack the call takes, _share_words_bind)
+        self.pack_tables = (
+            {n: (p, int(off), int(ln)) for n, (p, off, ln) in lay["tables"].items()}
+            if lay
+            else {}
+        )
         # The build's values of the tables the fill lays in their place, beside
         # the fill spec's share, for the record against the per-step values.
         wst = sorted(n for n in tabs if WRAPPER_STEP_TABLE.match(n.split("#p")[0]))
@@ -3774,20 +3781,24 @@ class CutOp(ProgramOp):
     def _share_words_bind(self, rule: dict | None) -> None:
         """Places each reader of the share bounds (the key's share_rule
         "readers" under "group_extent") among the call's operands: a table
-        of its own, or a member of the step pack at its offset there. A
-        reader the call does not take, or a word past its table, refuses the
-        step."""
+        of its own, or a member of a pack the call takes (the step pack, or
+        a static pack such as the one holding the picks extent tables) at its
+        offset there. A reader the call does not take, or a word past its
+        table, refuses the step."""
         self.share_readers = None
         if rule is None or rule.get("rule") != SO.RULE_GROUPS:
             return
         rows = self.spec["rows"]
         pos = {r[0]: i for i, r in enumerate(self.roles)}
-        packed: dict[str, tuple[int, int]] = {}
+        packed: dict[str, tuple[str, int, int]] = {}
         if self.step_pack is not None and STEP_PACK in pos:
             off = 0
             for n, ln in self.step_pack["members"]:
-                packed[n] = (off, ln)
+                packed[n] = (STEP_PACK, off, ln)
                 off += ln
+        for n, (p, off, ln) in (getattr(self, "pack_tables", None) or {}).items():
+            if n not in packed and p in pos:
+                packed[n] = (p, off, ln)
         out: dict[str, list] = {}
         bad = []
         for c, recs in sorted(rule["readers"].items()):
@@ -3798,8 +3809,8 @@ class CutOp(ProgramOp):
                 )
             for r in recs:
                 t, w = r["table"], int(r["word"])
-                if t in packed and w < packed[t][1]:
-                    at = (pos[STEP_PACK], packed[t][0] + w)
+                if t in packed and w < packed[t][2]:
+                    at = (pos[packed[t][0]], packed[t][1] + w)
                 elif t in pos and t not in packed and w < self._operand_words(pos[t]):
                     at = (pos[t], w)
                 else:
