@@ -346,6 +346,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_KV_ALLOC_ASCENDING: bool = False
+    VLLM_TPU_KV_ALLOC_RUN_WINDOW: float = 0.0
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
@@ -2663,6 +2664,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_ALLOC_ASCENDING": env_bool(
         "VLLM_TPU_KV_ALLOC_ASCENDING", default=False
     ),
+    # Engine core: a request taking >= 32 new KV blocks picks them among the
+    # W x n oldest free blocks, longest consecutive-id runs first (0 = off,
+    # else >= 1; core/ascending_block_alloc.py). Changes which cached blocks are
+    # evicted, within that window. Host-only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW": env_float("VLLM_TPU_KV_ALLOC_RUN_WINDOW", 0.0),
     # Lazy KV offloading: also store a partly filled cached HBM block under
     # the hash of its valid tokens, and load it as a request's partial tail.
     # Needs TPU_OFFLOAD_KEEP_EAGLE_TAIL. Host-only.

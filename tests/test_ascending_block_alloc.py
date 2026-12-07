@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
 from vllm_torchtpu.core import ascending_block_alloc
 from vllm_torchtpu.core.ascending_block_alloc import ascending_runs
@@ -50,3 +51,38 @@ def test_patch_sorts_new_blocks_and_keeps_the_eviction_set(pool, monkeypatch):
     assert ascending_runs(_ids(again)) == 1
     assert all(b.ref_cnt == 1 for b in again)
     assert p.get_num_free_blocks() == 11
+
+
+def test_longest_runs_first_prefers_long_then_old_runs():
+    blocks = [KVCacheBlock(i) for i in range(1, 41)]
+    # Eviction order: one-block runs 1, 3, 5, 7 first, then 20..29, then 10..12.
+    order = [blocks[i - 1] for i in (1, 3, 5, 7, *range(20, 30), 10, 11, 12)]
+    got = _ids(ascending_block_alloc._longest_runs_first(order, 12))
+    assert got == sorted(got)
+    assert set(range(20, 30)) <= set(got)  # the longest run first
+    assert {10, 11} <= set(got)  # then the next longest
+    assert ascending_runs(got) == 2
+
+
+def test_run_window_allocates_within_the_window(monkeypatch):
+    monkeypatch.setattr(BlockPool, "get_new_blocks", BlockPool.get_new_blocks)
+    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", "1.5")
+    ascending_block_alloc.patch_ascending_block_alloc()
+    p = BlockPool(num_gpu_blocks=201, enable_caching=True, hash_block_size=16)
+    n = ascending_block_alloc.RUN_MIN_BLOCKS
+    queue = list(p.free_block_queue.iter_blocks_after(None))
+    window = {b.block_id for b in queue[: int(1.5 * n) + 1]}
+    got = p.get_new_blocks(n)
+    assert len(got) == n and {b.block_id for b in got} <= window
+    assert _ids(got) == sorted(_ids(got))
+    assert all(b.ref_cnt == 1 for b in got)
+    assert p.get_num_free_blocks() == 200 - n
+    small = p.get_new_blocks(3)  # below RUN_MIN_BLOCKS: the oldest, sorted
+    assert _ids(small) == sorted(_ids(small))
+
+
+def test_run_window_below_one_is_refused(monkeypatch):
+    monkeypatch.setattr(BlockPool, "get_new_blocks", BlockPool.get_new_blocks)
+    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", "0.5")
+    with pytest.raises(ValueError, match="RUN_WINDOW"):
+        ascending_block_alloc.patch_ascending_block_alloc()
