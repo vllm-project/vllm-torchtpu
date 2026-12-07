@@ -313,15 +313,23 @@ class DSparkProposer(DFlashProposer):
         assert self.draft_model is not None
         hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
         padded_num_reqs = hidden.shape[0] // block_size
-        valid_hidden = hidden[: padded_num_reqs * block_size]
-        logits = self.draft_model.compute_draft_logits(valid_hidden).to(torch.float32)
+        # Position-major rows (k * padded_num_reqs + request) from the head
+        # on: permuting the [rows, D] hidden costs D-wide rows, while any
+        # [rows, vocab] tensor in request-major order would need a vocab-wide
+        # relayout for every per-position slice below.
+        valid_hidden = (
+            hidden[: padded_num_reqs * block_size]
+            .view(padded_num_reqs, block_size, -1)
+            .transpose(0, 1)
+            .reshape(padded_num_reqs * block_size, -1)
+        )
+        logits = self.draft_model.compute_draft_logits(valid_hidden)
         vocab = logits.shape[-1]
-        logits_3d = logits.view(padded_num_reqs, block_size, vocab)
         u, _, gumbel_state = uniform_draws.uniform_draws(
             gumbel_state, padded_num_reqs * block_size, vocab, 0
         )
-        u = u.view(padded_num_reqs, block_size, vocab).clamp(min=1e-20, max=1.0 - 1e-7)
-        noise = -torch.log(-torch.log(u)) * temps.view(padded_num_reqs, 1, 1)
+        u = u.clamp(min=1e-20, max=1.0 - 1e-7)
+        noise = -torch.log(-torch.log(u)) * temps.repeat(block_size).view(-1, 1)
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
             padded_num_reqs, block_size
         )
@@ -334,11 +342,12 @@ class DSparkProposer(DFlashProposer):
             bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
             # Cached q is already divided by tau, so the rejection sampler's
             # softmax(q / T) is exactly the distribution sampled here.
-            q_i = (logits_3d[:, i] + bias.to(torch.float32)) * inv_tau
+            rows = slice(i * padded_num_reqs, (i + 1) * padded_num_reqs)
+            q_i = (logits[rows].to(torch.float32) + bias.to(torch.float32)) * inv_tau
             q_list.append(q_i.to(torch.bfloat16))
             if fused_verify:
                 q_i = q_list[-1].to(torch.float32)
-            draft = (q_i + noise[:, i]).argmax(dim=-1)
+            draft = (q_i + noise[rows]).argmax(dim=-1)
             if fused_verify:
                 # log q(x) from the row already in hand: two reductions and
                 # one gather, nothing [rows, vocab] is written.

@@ -383,11 +383,14 @@ def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
     logits = torch.randn((num_reqs * block, vocab), generator=gen) * 3
     logits[:block] = -10.0
     logits[:block, :2] = torch.tensor([5.0, 5.001])
-    model = mock.Mock(return_value=torch.zeros((num_reqs * block, 2)))
+    # Each hidden row carries its row index, so the head's logits follow
+    # whatever row order the drafter feeds it.
+    rows = torch.arange(num_reqs * block, dtype=torch.float32).unsqueeze(1)
+    model = mock.Mock(return_value=rows.expand(-1, 2))
     model.markov_head.markov_w2.weight = torch.zeros((vocab, 1))
     proposer.draft_model = SimpleNamespace(
         model=model,
-        compute_draft_logits=lambda hidden: logits,
+        compute_draft_logits=lambda hidden: logits[hidden[:, 0].long()],
         markov_embed=lambda ids: ids,
         markov_bias=lambda ids: torch.zeros((ids.shape[0], vocab)),
         map_draft_to_target=lambda ids: ids,
