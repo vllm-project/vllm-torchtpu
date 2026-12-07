@@ -62,8 +62,11 @@ UV_TORCH_BACKEND=cpu "${UV}" pip install --no-config \
 export PATH="${VENV}/bin:${PATH}"
 
 echo "--- :mag: The packages that run are the venv's"
-[[ "$(command -v vllm)" == "${VENV}/bin/vllm" ]] \
-    || die "vllm on PATH is '$(command -v vllm)', not the venv's."
+# The `vllm` that run_benchmarks.sh starts (`which vllm`).
+VLLM_BIN="$(command -v vllm || true)"
+echo "vllm command: ${VLLM_BIN}"
+[[ "${VLLM_BIN}" == "${VENV}/bin/vllm" ]] \
+    || die "vllm on PATH is '${VLLM_BIN}', not the venv's."
 python3 - "${VENV}" "${VERSION}" <<'EOF'
 import importlib.metadata
 import importlib.util

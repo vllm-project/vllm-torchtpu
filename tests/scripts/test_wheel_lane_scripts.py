@@ -378,6 +378,8 @@ class TestWheelLaneScripts(unittest.TestCase):
         )
         # The warmup result, with no completed request, is not a measured run.
         self.assertNotIn("warmup1", done.stdout)
+        # The log names the vllm command that serves: the venv's.
+        self.assertRegex(done.stdout, r"(?m)^vllm command: \S+/venv/bin/vllm$")
 
         # The wheels of the build, installed as the install guide says.
         self.assertIn("artifact download dist/* .", self._log("agent.log"))
