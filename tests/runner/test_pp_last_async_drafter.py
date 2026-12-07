@@ -329,6 +329,90 @@ def test_runner_sample_tokens_returns_device_drafts_and_fences_copy_gate(monkeyp
     assert pp_last_async_drafter.take_roots(runner) == []
 
 
+def test_qwen38_runner_sample_tokens_returns_device_drafts_and_fences_copy_gate(
+    monkeypatch,
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.async_output import (
+        QwenAsyncTPUCopyState,
+        QwenAsyncTPUModelRunnerOutput,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
+
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER", True, raising=False
+    )
+    monkeypatch.setattr(
+        pp_last_async_drafter, "_COUNT", {"fences": 0, "roots": 0}, raising=False
+    )
+    events: list[tuple[str, object]] = []
+    chunk0 = torch.tensor([[11, 12], [0, 0]], dtype=torch.int32)
+    chunk1 = torch.tensor([[21, 22], [0, 0]], dtype=torch.int32)
+    extra_root = torch.tensor([99], dtype=torch.int32)
+
+    propose_kwargs: dict[str, object] = {}
+
+    def propose(**kwargs):
+        propose_kwargs.update(kwargs)
+        events.append(("draft", kwargs["return_device"]))
+        return [chunk0, chunk1]
+
+    logits = torch.zeros((2, 8), dtype=torch.float32)
+    logits[0, 5] = 10.0
+    logits[1, 3] = 10.0
+    runner = _sample_tokens_runner(
+        [logits],
+        [2],
+        _pp_last_async_output=True,
+        _is_async_drafter=True,
+        _async_drafter=NS(bucketed_drafts=False),
+        _mtp_prefill_only=False,
+        _copygate_registers_ahead=True,
+        _dp_step_other_decode=False,
+        spec_decode_manager=NS(propose_draft_token_ids=propose),
+    )
+    runner.input_batch.no_penalties = True
+    pp_last_async_drafter.register_root(runner, extra_root)
+
+    def host_copy(chunks, lengths, **kwargs):
+        state = QwenAsyncTPUCopyState(
+            chunks_cpu=[c.clone() for c in chunks],
+            chunk_real_lens=list(lengths),
+            copy_ready_event=NS(synchronize=lambda: None),
+        )
+        state.fence_pending_device_work = lambda: events.append(("rearm", None))
+        return state
+
+    def sync_tensors(tensors, *, wait):
+        assert wait is False
+        events.append(("sync", list(tensors)))
+
+    with (
+        patch.object(
+            QwenAsyncTPUCopyState, "from_device_chunks", side_effect=host_copy
+        ),
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.experimental.runner.runner.synchronize_tensors",
+            side_effect=sync_tensors,
+        ),
+        patch(
+            "vllm_torchtpu.models.qwen4_exp.experimental.runner.runner.has_kv_transfer_group",
+            return_value=False,
+        ),
+    ):
+        out = Qwen38Runner.sample_tokens(runner, None)
+
+    assert isinstance(out, QwenAsyncTPUModelRunnerOutput)
+    assert propose_kwargs["return_device"] is True
+    assert events == [
+        ("draft", True),
+        ("sync", [chunk0]),
+        ("sync", [chunk1]),
+        ("sync", [extra_root]),
+        ("rearm", None),
+    ]
+    assert pp_last_async_drafter.take_roots(runner) == []
+
+
 def test_runner_sample_tokens_default_off_skips_device_drafter_path(monkeypatch):
     monkeypatch.setattr(
         envs, "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER", False, raising=False
