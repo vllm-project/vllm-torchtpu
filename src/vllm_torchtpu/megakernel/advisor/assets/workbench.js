@@ -185,7 +185,7 @@
       dispatch_regime: S.dispatchRegime, eta_dense: num('ctl-eta-dense', Number(DEFAULT_EFF.eta_dense)),
       eta_moe_grouped: num('ctl-eta-moe', Number(DEFAULT_EFF.eta_moe_grouped)),
       eta_hbm: num('ctl-eta-hbm', Number(DEFAULT_EFF.eta_hbm)), eta_ici: num('ctl-eta-ici', Number(DEFAULT_EFF.eta_ici)),
-      op_overhead_us: base.op_overhead_us != null ? base.op_overhead_us : 0.0,
+      op_overhead_us: base.op_overhead_us != null ? base.op_overhead_us : null,
       hbm_utilization_cap: base.hbm_utilization_cap != null ? base.hbm_utilization_cap : (WORKLOAD_DEFAULTS.hbm_utilization_cap != null ? WORKLOAD_DEFAULTS.hbm_utilization_cap : 0.92),
       objective: base.objective || 'step',
       max_rows_per_call: base.max_rows_per_call || 0,
