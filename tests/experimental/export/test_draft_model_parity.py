@@ -166,15 +166,17 @@ def test_precompute_context_kv_matches_the_tpu_runner(draft: _Draft) -> None:
 
 
 def test_layout_draft_block_matches_the_tpu_runner() -> None:
-    base_tokens = torch.tensor([7, 8, 31], dtype=torch.int32)
-    base_pos = torch.tensor([[12], [62], [0]], dtype=torch.int32)
+    base_tokens = torch.tensor([7, 8, 31, 4], dtype=torch.int32)
+    base_pos = torch.tensor([[12], [62], [0], [-5]], dtype=torch.int32)
     runner = SimpleNamespace(_max_model_len=64)
     expected = DFlashProposer._layout_draft_block(
-        runner, base_tokens, base_pos, 4, 12, 31
+        runner, base_tokens, base_pos, 4, 16, 31
     )
-    actual = draft_model.layout_draft_block(base_tokens, base_pos, 4, 12, 31, 64)
+    actual = draft_model.layout_draft_block(base_tokens, base_pos, 4, 16, 31, 64)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b)
+    assert actual[1].min().item() == 0
+    assert actual[2].min().item() == 4
 
 
 @pytest.mark.parametrize("from_anchor", [True, False])
