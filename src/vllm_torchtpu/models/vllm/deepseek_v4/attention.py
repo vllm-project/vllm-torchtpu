@@ -33,6 +33,7 @@ from vllm.models.deepseek_v4 import attention as dsv4_attention
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 
 if TYPE_CHECKING:
@@ -195,6 +196,11 @@ class VllmDeepseekV4MLAAttention(
             dsv4_attention.DeepseekCompressor = orig_compressor
             dsv4_attention.DeepseekV4SWACache = orig_swa_cache
             torch.cuda.Event = orig_cuda_event
+
+        # The Pallas rope, indexer, compressor and o-projection ops take the
+        # table as an operand.
+        rope_in_graph.require_cos_sin_table(self.rotary_emb)
+        rope_in_graph.require_cos_sin_table(self.indexer_rotary_emb)
 
         # Bind compressor key-cache reference to SWA or main layer depending on
         # compression ratio.
@@ -780,12 +786,11 @@ class VllmDeepseekV4MLAAttention(
         object.__setattr__(self, "_o_proj_op_instance", op)
         return op
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Store `wo_a` in the layout the fused o-projection kernel wants,
         which is (self.n_local_heads * self.head_dim // self.n_local_groups,
                   self.n_local_groups * self.o_lora_rank).
         """
-        del act_dtype
         weight = cast(torch.Tensor, self.wo_a.weight)
         transposed = (
             self.n_local_heads * self.head_dim // self.n_local_groups,

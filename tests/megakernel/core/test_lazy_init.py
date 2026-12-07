@@ -58,11 +58,15 @@ def _run(code: str) -> str:
 
 
 _HEAVY = (
-    "vllm_torchtpu.megakernel.core.kernel",
     "vllm_torchtpu.megakernel.core.cache",
+    "vllm_torchtpu.megakernel.core.exec_spec",
+    "vllm_torchtpu.megakernel.core.kernel",
     "vllm_torchtpu.megakernel.core.modules",
+    "vllm_torchtpu.megakernel.core.ops",
     "vllm_torchtpu.megakernel.core.planner",
+    "vllm_torchtpu.megakernel.core.pool",
     "vllm_torchtpu.megakernel.core.runtime.checks",
+    "vllm_torchtpu.megakernel.core.runtime.eligibility",
     "vllm_torchtpu.megakernel.core.runtime.exec_policy",
     "vllm_torchtpu.megakernel.core.runtime.layout_facts",
     "vllm_torchtpu.megakernel.core.runtime.policy",
@@ -79,7 +83,7 @@ import vllm_torchtpu.megakernel.core.runtime.contract as contract
 assert mk.MegakernelLayoutError and mk.MegakernelConfigError
 assert mk.EligibilityResult is contract.EligibilityResult is rt.EligibilityResult
 assert contract.TpuMonoSpec("toy", "1", create="m:create").parallelism == {{"tp"}}
-assert dma.__all__
+assert dma.__all__ and rt.__all__
 assert sys.modules["jax"] is None
 heavy = [m for m in {heavy!r} if m in sys.modules]
 assert not heavy, heavy
