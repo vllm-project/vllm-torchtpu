@@ -102,9 +102,11 @@ def register_models() -> None:
     # the text-only model.
     ModelRegistry.register_model("Qwen4ExpForConditionalGeneration", _QWEN4_EXP_MODEL)
     # transformers has no OLMo 3.5 config class; register ours for
-    # `model_type: olmo35` checkpoints.
+    # `model_type: olmo35` and Ai2's release format (`model_type: olmo3moe`,
+    # `Olmo3MoeForCausalLM`).
     register_olmo35_config()
     ModelRegistry.register_model("Olmo35ForCausalLM", _OLMO35_MODEL)
+    ModelRegistry.register_model("Olmo3MoeForCausalLM", _OLMO35_MODEL)
     MODELS_CONFIG_MAP["KimiK3ForConditionalGeneration"] = _TPUKimiK3Config
     MODELS_CONFIG_MAP["Qwen4ExpForCausalLM"] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen4ExpForConditionalGeneration"] = TPUQwen4ExpConfig
@@ -116,7 +118,8 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
-    # Qwen3.5 serving defaults and settings; see models/qwen3_5/hooks.py.
+    MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
+    # vLLM's Qwen3.5 checks and the Qwen3.5 settings; see models/qwen3_5/hooks.py.
     for arch in QWEN3_5_ARCHS:
         MODELS_CONFIG_MAP[arch] = TPUQwen35MoeConfig
 

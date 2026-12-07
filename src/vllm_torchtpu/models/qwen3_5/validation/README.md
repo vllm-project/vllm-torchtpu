@@ -86,6 +86,13 @@ cache size whatever default the tree has. Besides `--mamba-ssm-cache-dtype`
 (see below), this is the one value in `serve_args` that the record run did
 not pass.
 
+The record tree's config hook also set a 128-token prefix match unit on the
+record runs' prefill legs; that tree had no GDN internal prefill checkpoints.
+The entries do not pass `--prefix-match-unit` and this tree's config hook
+does not set it, so a prefill leg run here keeps main's unset unit and with
+it main's GDN internal prefill checkpoints, which a unit finer than the
+leg's Mamba block turns off.
+
 Two serve arguments need a capability that a tree may lack, and
 `not_yet_supported` lists environment values only:
 
