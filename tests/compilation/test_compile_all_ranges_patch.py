@@ -19,6 +19,7 @@ The biggest range takes far longer than the others, so startup is bounded by
 when it starts: local rank 0 must start on it, not reach it after the smallest.
 """
 
+import functools
 import itertools
 import os
 import time
@@ -89,9 +90,12 @@ def _compile(
     ranks_per_host=8,
     disable_cache=False,
     error=None,
+    cached=False,
 ):
     """(range end, peer wait in seconds) per compile, in order. A given
-    `error` is raised by the first compile."""
+    `error` is raised by the first compile. With `cached`, every range is in
+    vLLM's compile cache: vLLM's own CompilerManager.compile runs and returns
+    what its `load` finds, so nothing is compiled."""
     _host(monkeypatch, ranks_per_host)
     monkeypatch.setenv("LOCAL_RANK", str(local_rank))
     calls = []
@@ -103,6 +107,16 @@ def _compile(
         if error is not None:
             raise error
         return lambda *a: a
+
+    if cached:
+        from vllm.compilation.backends import CompilerManager
+
+        def load(graph, example_inputs, graph_index, compile_range):
+            calls.append((compile_range.end, 0.0))
+            return lambda *a: a
+
+        manager = SimpleNamespace(load=load, _log_prefix=lambda: "")
+        compile = functools.partial(CompilerManager.compile, manager)
 
     # In vLLM's order: smallest range first.
     backend = SimpleNamespace(
@@ -984,6 +998,28 @@ def test_rank_dependent_graph_compiles_every_range_without_waiting(
         calls = _compile(compile_all_ranges, monkeypatch, rank)
         assert all(wait == 0.0 for _, wait in calls)
         assert sorted(end for end, _ in calls) == SIZES
+    assert agreed == [True] * 8
+
+
+def test_rank_dependent_cache_hit_rank_joins_the_agreement(
+    compile_all_ranges, monkeypatch
+):
+    """A rank whose ranges are all in vLLM's compile cache runs
+    compile_all_ranges like a rank that compiles them (vLLM's
+    CompilerManager.compile loads each range there), so it enters
+    agree_all_ranks exactly once too: a cache warm on some ranks only cannot
+    leave a compiling peer waiting in the all-reduce."""
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    monkeypatch.setattr(graph_fingerprint, "graph_is_rank_dependent", lambda g: True)
+    agreed = []
+    monkeypatch.setattr(
+        tpu_compiler, "agree_all_ranks", lambda ok: agreed.append(ok) or ok
+    )
+    for rank in range(8):
+        calls = _compile(compile_all_ranges, monkeypatch, rank, cached=rank % 2 == 0)
+        assert sorted(end for end, _ in calls) == SIZES
+        assert all(wait == 0.0 for _, wait in calls)
     assert agreed == [True] * 8
 
 

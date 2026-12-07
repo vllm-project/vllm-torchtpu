@@ -2130,6 +2130,33 @@ def test_peer_replay_requires_the_compile_cache(
 
 
 @pytest.mark.parametrize(
+    "parallel, peer_replay, mega_aot, raises",
+    [
+        ("1", "1", "1", True),
+        ("1", "1", "0", False),
+        ("1", "0", "1", False),
+        ("0", "1", "1", False),
+    ],
+)
+def test_peer_replay_rejects_the_mega_aot_artifact(
+    monkeypatch, parallel, peer_replay, mega_aot, raises
+):
+    """A rank warm-started from the mega AOT artifact builds its piecewise
+    backends without compile_all_ranges, so it would never join the
+    agreement a peer compiling a rank-dependent graph waits in: peer replay
+    with VLLM_USE_MEGA_AOT_ARTIFACT=1 fails at startup instead of hanging."""
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    if raises:
+        with pytest.raises(ValueError, match="VLLM_USE_MEGA_AOT_ARTIFACT"):
+            _validate_peer_replay_config()
+    else:
+        _validate_peer_replay_config()
+
+
+@pytest.mark.parametrize(
     "additional_config, disable_cache, raises",
     [
         ({"tpu_artifact_store": True}, "1", "VLLM_DISABLE_COMPILE_CACHE"),
