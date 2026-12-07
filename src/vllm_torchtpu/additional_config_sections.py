@@ -15,13 +15,13 @@
 
 vLLM hands ``additional_config`` to the platform untouched, so a section whose
 reader is not in the tree is silently ignored, and a deployment that sets one
-runs without it. For the namespaces this package owns, every ``tpu_*`` key and
-the model folders' sections (``qwen3_5``), ``check`` fails instead: each change
-that adds a section defines its key here, lists it in ``KNOWN_SECTIONS``, and
-imports the key where it reads the section. Keys outside those namespaces
-(``abort_on_preemption``, ``raiden_pd_send_completion``, ``megakernel``, the
-``phased_profiler_*`` keys, or another plugin's) are not checked. This module
-imports only the standard library, so any module can import it.
+runs without it. For the keys this package owns, every ``tpu_*`` key and the
+name of every model directory under ``models/`` (such as ``qwen3_5``), ``check``
+fails instead: each change that adds a section defines its key here, lists it
+in ``KNOWN_SECTIONS``, and imports the key where it reads the section. Other
+keys (``abort_on_preemption``, ``raiden_pd_send_completion``, ``megakernel``,
+the ``phased_profiler_*`` keys, or another plugin's) are not checked. This
+module imports only the standard library, so any module can import it.
 
 ``TpuPlatform.check_and_update_config`` calls ``check`` for every engine,
 whatever its model, so a key missing from the list fails on every model.
@@ -29,6 +29,7 @@ whatever its model, so a key missing from the list fails on every model.
 
 from __future__ import annotations
 
+import pathlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -82,8 +83,31 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
     }
 )
 
-OWNED_KEYS = frozenset({"qwen3_5"})
 OWNED_PREFIX = "tpu_"
+
+# models/vllm is the legacy package that registers vLLM's models centrally, not
+# a model directory (docs/developers_guide/model_directories.md).
+_NOT_MODEL_DIRECTORIES = frozenset({"vllm"})
+
+
+def model_directory_names(models_dir: pathlib.Path) -> frozenset[str]:
+    """The names of the model directories in `models_dir`: every directory but
+    the legacy `models/vllm` and private ones such as `__pycache__`."""
+    return frozenset(
+        entry.name
+        for entry in models_dir.iterdir()
+        if entry.is_dir()
+        and entry.name.isidentifier()
+        and not entry.name.startswith("_")
+        and entry.name not in _NOT_MODEL_DIRECTORIES
+    )
+
+
+# Each model directory owns the section named after it, whether or not it reads
+# one yet, so a model section is refused until the change that reads it lists it.
+OWNED_KEYS: frozenset[str] = model_directory_names(
+    pathlib.Path(__file__).parent / "models"
+)
 
 
 def is_owned(key: str) -> bool:
@@ -108,6 +132,7 @@ def check(additional_config: Any) -> None:
     if unknown:
         raise ValueError(
             f"Unknown --additional-config section(s) {unknown}: this build reads "
-            f"{sorted(KNOWN_SECTIONS)} in the qwen3_5 and tpu_* namespaces. "
-            "The change that adds a section may not be in this build."
+            f"{sorted(KNOWN_SECTIONS)} of the keys it owns ({OWNED_PREFIX}* and "
+            f"the model directory names {sorted(OWNED_KEYS)}). The change that "
+            "adds a section may not be in this build."
         )

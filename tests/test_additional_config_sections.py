@@ -119,11 +119,11 @@ NOT_SECTIONS = frozenset(
 )
 
 
-def test_every_tpu_key_a_reader_names_is_listed(package_modules):
-    """A tpu_* key that a module takes from the registry, or that a module
-    which reads additional_config names in its code, must be in
-    KNOWN_SECTIONS. The platform refuses an unlisted key on every model, so a
-    reader added without its entry fails here first."""
+def test_every_owned_key_a_reader_names_is_listed(package_modules):
+    """An owned key (tpu_* or a model directory's name) that a module takes
+    from the registry, or that a module which reads additional_config names in
+    its code, must be in KNOWN_SECTIONS. The platform refuses an unlisted key
+    on every model, so a reader added without its entry fails here first."""
     missing = {}
     for module in package_modules:
         named = set(module.registry_keys)
@@ -131,12 +131,12 @@ def test_every_tpu_key_a_reader_names_is_listed(package_modules):
             named |= module.strings
         for value in named:
             if (
-                re.fullmatch(r"tpu_[a-z0-9_]+", value)
+                (re.fullmatch(r"tpu_[a-z0-9_]+", value) or value in sections.OWNED_KEYS)
                 and value not in sections.KNOWN_SECTIONS
                 and value not in NOT_SECTIONS
             ):
                 missing.setdefault(value, []).append(module.path)
-    assert not missing, f"tpu_* keys read but not in KNOWN_SECTIONS: {missing}"
+    assert not missing, f"owned keys read but not in KNOWN_SECTIONS: {missing}"
 
 
 # Listed keys that a module spells in its code for something other than the
@@ -168,6 +168,7 @@ def test_each_listed_key_is_spelled_only_in_the_registry(package_modules):
         ("tpu_scheduler", True),
         ("tpu_", True),
         ("qwen3_5_host", False),
+        ("vllm", False),
         ("megakernel", False),
         ("abort_on_preemption", False),
         ("TPU_SCHEDULER", False),
@@ -192,13 +193,22 @@ def test_check_names_the_keys_and_the_known_sections():
     sections.check({"tpu_online_fp8": {}, "other": 1})
 
 
-def test_a_model_section_without_its_reader_is_refused():
-    """qwen3_5 is owned, so it is refused until the change that reads it
-    lists it."""
-    if "qwen3_5" in sections.KNOWN_SECTIONS:
-        pytest.skip("this tree reads the qwen3_5 section")
-    with pytest.raises(ValueError, match=r"\['qwen3_5'\]"):
-        sections.check({"qwen3_5": {}})
+def test_owned_keys_are_the_model_directory_names(tmp_path):
+    for name in ("model_a", "vllm", "__pycache__", ".hidden", "not-a-name"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "module.py").write_text("")
+    assert sections.model_directory_names(tmp_path) == {"model_a"}
+    assert sections.model_directory_names(PACKAGE / "models") == sections.OWNED_KEYS
+
+
+def test_a_model_section_without_its_reader_is_refused(monkeypatch):
+    """A model directory's section is owned, so it is refused until the change
+    that reads it lists it, and the error names the owned model keys."""
+    monkeypatch.setattr(sections, "OWNED_KEYS", frozenset({"model_a", "model_b"}))
+    with pytest.raises(ValueError) as e:
+        sections.check({"model_b": {}, "model_c": {}})
+    assert "section(s) ['model_b']" in str(e.value)
+    assert "the model directory names ['model_a', 'model_b']" in str(e.value)
 
 
 # A name no change will register: a real section name stops being "unread"
