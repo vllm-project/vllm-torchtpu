@@ -40,7 +40,7 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
     )
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
-        model_config=SimpleNamespace(max_model_len=2048),
+        model_config=SimpleNamespace(max_model_len=2048, seed=0),
         compilation_config=SimpleNamespace(
             static_forward_context={
                 "model.layers.0.self_attn": mock.MagicMock(),
@@ -410,9 +410,10 @@ def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
     torch.testing.assert_close(
         drafts.logprobs, q.gather(1, drafts.token_ids.long().unsqueeze(1)).squeeze(1)
     )
-    assert torch.equal(drafts.token_ids, tokens.reshape(-1).to(torch.int32))
+    assert torch.equal(
+        drafts.token_ids[drafts.rows.long()], tokens.reshape(-1).to(torch.int32)
+    )
     assert tokens[0].tolist() == [0] * block
-    assert drafts.rows.tolist() == list(range(num_reqs * block))
 
     def signature(d):
         return tuple((t.dtype, tuple(t.shape)) for t in d)

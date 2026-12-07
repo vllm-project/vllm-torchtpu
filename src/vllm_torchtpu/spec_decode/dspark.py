@@ -34,7 +34,7 @@ import torch
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.adapter.sample import rejection_sampler
+from vllm_torchtpu.layers.adapter.sample import rejection_sampler, uniform_draws
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import compile_draft_model_call
@@ -64,7 +64,8 @@ class DSparkProposer(DFlashProposer):
         self._q_tok_all: torch.Tensor | None = None
         # (temperatures, logprobs) per _q_all row, for the fused verify.
         self._q_fused: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._q_rows: dict[str, int] = {}
+        # Request id -> (q cache row of its first draft, row stride).
+        self._q_rows: dict[str, tuple[int, int]] = {}
         # Draft temperature scale tau: drafts come from softmax(q / (tau * T)).
         # Any q keeps the output distribution exact; tau > 1 flattens an
         # over-confident drafter towards the target's distribution.
@@ -73,6 +74,12 @@ class DSparkProposer(DFlashProposer):
         self._q_calls = 0
         if self.sampled_draft:
             self._dflash_forward_and_sample = self._sampled_forward_and_sample
+            # The Gumbel draws' generator state (uniform_draws), on a stream
+            # of its own: the verify draws from initial_state(seed), and
+            # sharing it would tie each draft to its own accept test.
+            self._gumbel_state = torch.from_numpy(
+                uniform_draws.initial_state(int(vllm_config.model_config.seed or 0) + 1)
+            ).to(runner.device)
 
         if not self.dflash_config.get("target_layer_ids"):
             raise ValueError(
@@ -250,34 +257,25 @@ class DSparkProposer(DFlashProposer):
                 ].to(torch.float32)
             )
         temps = temps_cpu.to(input_ids.device)
-        gumbel_u = torch.rand(
-            (padded_num_reqs, block_size, self._draft_vocab_size()),
-            dtype=torch.float32,
-            device=input_ids.device,
-        )
         inv_tau = torch.full(
             (1,), 1.0 / self.draft_temp_scale, dtype=torch.float32
         ).to(input_ids.device)
-        tokens, hidden, q_logits, q_fused = self._sampled_forward_compiled(
-            input_ids,
-            positions,
-            block_size,
-            temps,
-            gumbel_u,
-            inv_tau,
-            self.fused_verify,
+        tokens, hidden, q_cache, q_fused, self._gumbel_state = (
+            self._sampled_forward_compiled(
+                input_ids,
+                positions,
+                block_size,
+                temps,
+                self._gumbel_state,
+                inv_tau,
+                self.fused_verify,
+            )
         )
         if chunk is not None:
             self._q_entries.append(
-                (chunk.start_index, chunk.num_reqs, q_logits, tokens, q_fused)
+                (chunk.start_index, chunk.num_reqs, padded_num_reqs, q_cache, q_fused)
             )
         return tokens, hidden
-
-    def _draft_vocab_size(self) -> int:
-        if not hasattr(self, "_vocab_cache"):
-            w = self.draft_model.model.markov_head.markov_w2.weight
-            self._vocab_cache = int(w.shape[0])
-        return self._vocab_cache
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _sampled_forward_compiled(
@@ -286,24 +284,31 @@ class DSparkProposer(DFlashProposer):
         positions: torch.Tensor,
         block_size: int,
         temps: torch.Tensor,
-        gumbel_u: torch.Tensor,
+        gumbel_state: torch.Tensor,
         inv_tau: torch.Tensor,
         fused_verify: bool,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
         tuple[torch.Tensor, torch.Tensor] | None,
+        torch.Tensor,
     ]:
         """Backbone forward + sequential Markov sampling from q, in-graph.
 
         x_k = argmax(q_k + T * G_k), q_k = base_k + markov(x_{k-1}), which is
         a draw from softmax(q_k / T) (T = 0 rows: argmax, the greedy draft).
-        Returns the drafts, the hidden states, the pre-temperature draft
-        logits q [padded_num_reqs, block_size, vocab] (bf16) and, with
-        ``fused_verify``, each row's temperature and log q(x_k)
-        ([padded_num_reqs * block_size] f32 each). Then q_k is drawn from as
-        cached (bf16), so the verify reads the distribution drafted from.
+        G is drawn in the program from ``gumbel_state``, so no [rows, vocab]
+        noise passes through HBM.
+        Returns the drafts [padded_num_reqs, block_size], the hidden states,
+        the q cache and, with ``fused_verify``, each cache row's temperature
+        and log q(x_k) (f32). The cache is the pre-temperature draft logits
+        q (bf16) and the drawn tokens, one row per (k, request) at row
+        k * padded_num_reqs + request: the order the loop produces them, so
+        the cache is written once, never transposed. With ``fused_verify``
+        q_k is drawn from as cached (bf16), so the verify reads the
+        distribution drafted from. Last comes the Gumbel state for the next
+        call.
         """
         assert self.draft_model is not None
         hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
@@ -312,7 +317,10 @@ class DSparkProposer(DFlashProposer):
         logits = self.draft_model.compute_draft_logits(valid_hidden).to(torch.float32)
         vocab = logits.shape[-1]
         logits_3d = logits.view(padded_num_reqs, block_size, vocab)
-        u = gumbel_u[:, :, :vocab].clamp(min=1e-20, max=1.0 - 1e-7)
+        u, _, gumbel_state = uniform_draws.uniform_draws(
+            gumbel_state, padded_num_reqs * block_size, vocab, 0
+        )
+        u = u.view(padded_num_reqs, block_size, vocab).clamp(min=1e-20, max=1.0 - 1e-7)
         noise = -torch.log(-torch.log(u)) * temps.view(padded_num_reqs, 1, 1)
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
             padded_num_reqs, block_size
@@ -341,36 +349,33 @@ class DSparkProposer(DFlashProposer):
             prev = step
         q_fused = None
         if fused_verify:
-            # [padded_num_reqs, block_size] -> one entry per cached q row.
-            q_fused = (
-                temps.repeat_interleave(block_size),
-                torch.stack(logq_list, dim=1).reshape(-1),
-            )
+            q_fused = (temps.repeat(block_size), torch.cat(logq_list))
         return (
             torch.stack(draft_tokens, dim=1),
             hidden,
-            torch.stack(q_list, dim=1),
+            (torch.cat(q_list), torch.cat(draft_tokens).to(torch.int32)),
             q_fused,
+            gumbel_state,
         )
 
     def _finish_q_cache(self) -> None:
         """Index this step's draft logits by request id for the next verify."""
-        rows: dict[str, int] = {}
+        rows: dict[str, tuple[int, int]] = {}
         qs, toks = [], []
         offset = 0
         req_ids = self.runner.input_batch.req_ids
         # One chunk's cache has a warmed shape (a draft bucket); a
         # concatenation of several does not, so it verifies unfused.
         self._q_fused = self._q_entries[0][4] if len(self._q_entries) == 1 else None
-        for start, num_reqs, q, tok, _ in self._q_entries:
-            padded, k, vocab = q.shape
+        for start, num_reqs, padded, (q, tok), _ in self._q_entries:
+            # Draft k of request r is row k * padded + r of this chunk.
             for r in range(num_reqs):
                 rid = req_ids[start + r]
                 if rid is not None:
-                    rows[rid] = offset + r * k
-            qs.append(q.reshape(padded * k, vocab))
-            toks.append(tok.reshape(padded * k).to(torch.int32))
-            offset += padded * k
+                    rows[rid] = (offset + r, padded)
+            qs.append(q)
+            toks.append(tok)
+            offset += q.shape[0]
         self._q_entries = []
         self._q_rows = rows
         if not qs:
@@ -467,8 +472,9 @@ class DSparkProposer(DFlashProposer):
         pos = 0
         for rid, n in zip(req_ids, draft_lengths_cpu):
             n = int(n)
-            base = self._q_rows.get(rid)
-            if base is not None and n > 0:
-                rows[pos : pos + n] = base + np.arange(n)
+            entry = self._q_rows.get(rid)
+            if entry is not None and n > 0:
+                base, stride = entry
+                rows[pos : pos + n] = base + stride * np.arange(n)
             pos += n
         return rows
