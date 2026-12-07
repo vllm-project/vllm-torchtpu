@@ -615,6 +615,13 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     return _pipeline_parallel_size(vllm_config) > 1
 
 
+def _pipeline_stage_dcp_size(vllm_config: VllmConfig) -> int:
+    """DCP ranks inside each pipeline stage; 1 without DCP or pipeline."""
+    if not _engine_is_pipeline(vllm_config):
+        return 1
+    return int(vllm_config.parallel_config.decode_context_parallel_size or 1)
+
+
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
     """PCP ranks inside each pipeline stage: a PP x PCP stage splits its
     layers' tokens and GDN heads over them; 1 without PCP or pipeline."""
@@ -2454,10 +2461,12 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             else self.block_size
         )
 
-        # A DCP identity producer's scheduler block spans its DCP ranks' pages.
+        # A DCP identity or PP x DCP producer's scheduler block spans its DCP
+        # ranks' pages.
         block_cp_size = pcp_size * (
             int(parallel_config.decode_context_parallel_size or 1)
             if _raiden_glm_dcp_identity()
+            or _pipeline_stage_dcp_size(self.vllm_config) > 1
             else 1
         )
 
@@ -2568,11 +2577,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 )
         elif _engine_is_pipeline(self.vllm_config):
             pp_size = _pipeline_parallel_size(self.vllm_config)
-            if src_parallelism != pp_size * pcp_size:
+            stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
+            if src_parallelism != pp_size * pcp_size * stage_dcp:
                 raise ValueError(
                     "Stage-3 pipeline producer transfer parallelism must "
-                    f"equal PP * PCP size: parallelism={src_parallelism}, "
-                    f"pp_size={pp_size}, pcp_size={pcp_size}"
+                    f"equal PP * PCP * DCP size: parallelism={src_parallelism}, "
+                    f"pp_size={pp_size}, pcp_size={pcp_size}, "
+                    f"dcp_size={stage_dcp}"
                 )
         elif src_parallelism != pcp_size * int(parallel_config.tensor_parallel_size):
             raise ValueError(
@@ -2695,8 +2706,10 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         if _uses_tp_stage3_source(self.vllm_config):
             return int(parallel_config.tensor_parallel_size or 1)
         if _engine_is_pipeline(self.vllm_config):
-            return _pipeline_parallel_size(self.vllm_config) * (
-                _pipeline_stage_pcp_size(self.vllm_config)
+            return (
+                _pipeline_parallel_size(self.vllm_config)
+                * _pipeline_stage_pcp_size(self.vllm_config)
+                * _pipeline_stage_dcp_size(self.vllm_config)
             )
         return int(parallel_config.prefill_context_parallel_size or 1) * int(
             parallel_config.tensor_parallel_size or 1
@@ -3274,6 +3287,8 @@ class TPURaidenConnectorWorker:
                 )
             if _raiden_glm_dcp_identity():
                 return self._glm_dcp_identity_producer_topology()
+            if _pipeline_stage_dcp_size(self.vllm_config) > 1:
+                return self._glm_pp_dcp_producer_topology(supported)
             # A DCP producer holds a token shard, not a replica: only the
             # identity lowering knows which tokens its pages hold.
             if int(parallel_config.decode_context_parallel_size or 1) > 1:
@@ -3384,6 +3399,64 @@ class TPURaidenConnectorWorker:
                 f"dcp_size: dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}, "
                 f"dcp_size={dcp_size}"
             )
+
+    def _glm_pp_dcp_producer_topology(self, supported: str) -> str:
+        """Validates a PP x DCP producer feeding a larger DCP decode.
+
+        Each stage's TP ranks are its DCP ranks, and both legs page at the
+        one DCP interleave, so a page is one interleave chunk of the request
+        and ships whole (lower_glm_dcp_page_scatter_spans).
+        """
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        dcp_size = _pipeline_stage_dcp_size(self.vllm_config)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size or 0)
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if tp_size != dcp_size or dst_dcp_size % dcp_size:
+            raise ValueError(
+                f"{supported}, and prefill pp{{N}}/tp{{D}}/dcp{{D}} -> decode "
+                "tp{M}/dcp{M} with D dividing M; got producer "
+                f"tensor_parallel_size={tp_size}, "
+                f"decode_context_parallel_size={dcp_size}, "
+                f"destination_decode_context_parallel_size={dst_dcp_size}"
+            )
+        if _raiden_dst_shards() != dst_dcp_size:
+            raise ValueError(
+                "A GLM DCP destination shards the cache over all of its TP "
+                "workers: TPU_RAIDEN_DST_SHARDS must equal "
+                "destination_decode_context_parallel_size, got "
+                f"{_raiden_dst_shards()} and {dst_dcp_size}"
+            )
+        if (
+            interleave <= 0
+            or page_tokens % interleave
+            or dst_interleave != interleave
+        ):
+            raise ValueError(
+                "A PP x DCP producer needs one cp_kv_cache_interleave_size on "
+                "both legs dividing its block size (equal to it ships whole "
+                f"pages, below it packed-row chunks): interleave={interleave}, "
+                f"destination_cp_kv_cache_interleave_size={dst_interleave}, "
+                f"block_size={page_tokens}"
+            )
+        if interleave != page_tokens and _glm_indexer_seq_along_lane(
+            self.vllm_config
+        ):
+            raise ValueError(
+                "A PP x DCP producer below whole-page interleave ships packed "
+                "rows, which the SEQ_ALONG_LANE indexer K cache does not have"
+            )
+        from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+        if get_dcp_rank() != self.tp_rank:
+            raise ValueError(
+                "A PP x DCP producer requires dcp_rank == tp_rank: "
+                f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}"
+            )
+        pp_size = _pipeline_parallel_size(self.vllm_config)
+        return f"pp{pp_size}tp{tp_size}dcp{dcp_size}_prefill"
 
     def _validate_glm_dcp_destination(self, supported: str) -> None:
         dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
@@ -3710,12 +3783,14 @@ class TPURaidenConnectorWorker:
         if _engine_is_pipeline(self.vllm_config):
             pp_size = _pipeline_parallel_size(self.vllm_config)
             stage_pcp = _pipeline_stage_pcp_size(self.vllm_config)
-            if transfer_parallelism != pp_size * stage_pcp:
+            stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
+            if transfer_parallelism != pp_size * stage_pcp * stage_dcp:
                 raise ValueError(
                     "Pipeline producer transfer parallelism must equal the "
-                    "complete PP stage count times the stage PCP size: "
-                    f"parallelism={transfer_parallelism}, pp_size={pp_size}, "
-                    f"pcp_size={stage_pcp}"
+                    "complete PP stage count times the stage PCP and DCP "
+                    f"sizes: parallelism={transfer_parallelism}, "
+                    f"pp_size={pp_size}, pcp_size={stage_pcp}, "
+                    f"dcp_size={stage_dcp}"
                 )
             if not _use_per_layer_pool_tags():
                 raise ValueError(
@@ -3765,6 +3840,11 @@ class TPURaidenConnectorWorker:
 
             stage = int(get_pp_group().rank_in_group)
             stage_pcp = _pipeline_stage_pcp_size(self.vllm_config)
+            stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
+            if self.is_producer and stage_dcp > 1:
+                # A PP x DCP producer is one unit per stage-local DCP rank,
+                # which is its TP rank: stage-major.
+                return stage * stage_dcp + int(self.tp_rank)
             if not self.is_producer or stage_pcp == 1:
                 return stage
             # A PP x PCP producer is one unit per stage-local PCP rank, the
@@ -4713,6 +4793,8 @@ class TPURaidenConnectorWorker:
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
             lower_glm_dcp_identity_spans,
+            lower_glm_dcp_page_scatter_spans,
+            lower_glm_pp_dcp_row_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
         )
@@ -4779,6 +4861,9 @@ class TPURaidenConnectorWorker:
         dst_interleave_tokens = (
             _raiden_dst_interleave_tokens(self.vllm_config) if dst_dcp_size > 1 else 0
         )
+        # A PP x DCP stage rank holds one interleave chunk per page and ships
+        # each page whole to the destination rank that holds those tokens.
+        stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4804,6 +4889,36 @@ class TPURaidenConnectorWorker:
                         dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
                         block_ids=scheduler_ids,
+                    )
+                    for tag in transfer_tags
+                ]
+            elif stage_dcp > 1 and dst_interleave_tokens != page_tokens:
+                pool_spans = [
+                    lower_glm_pp_dcp_row_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens,
+                        src_dcp_size=stage_dcp,
+                        src_dcp_rank=transfer_rank % stage_dcp,
+                        dst_dcp_size=dst_dcp_size,
+                        interleave_tokens=dst_interleave_tokens,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        row_bytes=tag_geometry[tag][1],
+                        block_ids=list(scheduler_ids),
+                    )
+                    for tag in transfer_tags
+                ]
+            elif stage_dcp > 1:
+                pool_spans = [
+                    lower_glm_dcp_page_scatter_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens,
+                        src_dcp_size=stage_dcp,
+                        src_dcp_rank=transfer_rank % stage_dcp,
+                        dst_dcp_size=dst_dcp_size,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
                     )
                     for tag in transfer_tags
                 ]
@@ -7286,7 +7401,11 @@ class TPURaidenConnectorWorker:
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
         glm_pages = 0
-        if _raiden_glm_dcp_identity():
+        # A PP x DCP stage ships whole pages of block_size * dcp scheduler
+        # blocks too, so it bounds GLM staging like the identity producer.
+        if _raiden_glm_dcp_identity() or (
+            self.is_producer and _pipeline_stage_dcp_size(self.vllm_config) > 1
+        ):
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )

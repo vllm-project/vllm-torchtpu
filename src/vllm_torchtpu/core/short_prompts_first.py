@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -99,6 +100,25 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
     _lookup_ttl_s: float = 0.0
     _uncached_ts_by_request: dict[str, float] | None = None
     _tier_prefix_meta_by_request: dict[str, tuple[float, int]] | None = None
+
+    # Without async scheduling, keep the synchronous Scheduler's bookkeeping.
+    # AsyncScheduler's output placeholders let a request be scheduled again
+    # before its sampled token returns; under pipeline parallelism the first
+    # stage then gets no token for it (IndexError in `_update_states`).
+    def _update_after_schedule(self, scheduler_output) -> None:
+        if self.scheduler_config.async_scheduling:
+            super()._update_after_schedule(scheduler_output)
+        else:
+            Scheduler._update_after_schedule(self, scheduler_output)
+
+    def _update_request_with_output(self, request, new_token_ids, is_stale=False):
+        if self.scheduler_config.async_scheduling:
+            return super()._update_request_with_output(
+                request, new_token_ids, is_stale=is_stale
+            )
+        return Scheduler._update_request_with_output(
+            self, request, new_token_ids, is_stale=is_stale
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
