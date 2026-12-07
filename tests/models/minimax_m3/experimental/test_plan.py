@@ -115,6 +115,17 @@ def test_int4_msa_cache_profile():
             plan.selected(_config(kv_cache_dtype=kv, additional=int4), "msa_cache")
 
 
+def test_spec_verify_slot_picks_the_fused_verify():
+    """fused: spec_verify.FusedSpecVerify (run by the runner hooks);
+    unfused, or no speculative decoding: None (the runner's verify)."""
+    from vllm_torchtpu.models.minimax_m3.experimental.spec_verify import (
+        FusedSpecVerify,
+    )
+
+    assert plan.selected(_config(), "spec_verify") is FusedSpecVerify
+    assert plan.selected(_config(spec=False), "spec_verify") is None
+
+
 _ENV_READS = re.compile(r"os\.environ|os\.getenv|\bgetenv\(")
 
 

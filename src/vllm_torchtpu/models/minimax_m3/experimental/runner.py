@@ -30,6 +30,9 @@ What is here is model-owned, each behind its reference env flag:
   (`skip_verify_precompile`, `precompile`);
 - the top-p-only sampler variant in the rejection sampler (no request sets
   top-k) and TPU_SAMPLER_TOP_P_KERNEL (experimental `sample/`);
+- the fused non-greedy verify the plan's ``spec_verify`` slot picks
+  (`spec_verify.FusedSpecVerify`; `sample_verify_chunk`, `precompile`), on
+  the runner's sampling parameters and draws (`runner/spec_verify_inputs.py`);
 - canonical parameter buffers, the draft DCP pair merge (`on_load`).
 """
 
@@ -39,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import random_sampler_variants
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs
 from vllm_torchtpu.models.minimax_m3.experimental.runner_ops import (
@@ -62,6 +66,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.sample.top_k_top_p import (
     apply_top_k_top_p,
 )
 from vllm_torchtpu.runner.model_adapters import ModelHooks, VerifyChunk
+from vllm_torchtpu.runner.spec_verify_inputs import verify_inputs, warm_verify_inputs
 from vllm_torchtpu.runner.tpu_runner import (
     SAMPLING_EPS,
     _get_padded_token_len,
@@ -73,6 +78,9 @@ from vllm_torchtpu.runner.tpu_runner import (
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
+    from vllm_torchtpu.models.minimax_m3.experimental.spec_verify import (
+        FusedSpecVerify,
+    )
     from vllm_torchtpu.runner.speculative_decoding_manager import SpecDecodeMetadata
 
 logger = init_logger(__name__)
@@ -234,10 +242,18 @@ class MiniMaxM3Hooks(ModelHooks):
         self.verify_applies_top_k = True
         self._sampler_variants_seen: set[str] = set()
         self._warm_sampler_variant_names_cache: tuple[str, ...] | None = None
+        # The fused non-greedy verify (plan slot ``spec_verify``) on the last
+        # PP stage under speculative decoding; None keeps the runner's verify.
+        self.spec_verify: FusedSpecVerify | None = None
 
     # --- load ----------------------------------------------------------------
 
     def on_load(self, runner: Any) -> None:
+        if runner.speculative_config is not None and runner._pp_is_last:
+            from vllm_torchtpu.models.minimax_m3.experimental import plan
+
+            fused = plan.selected(runner.vllm_config, "spec_verify")
+            self.spec_verify = fused() if fused is not None else None
         if runner.rejection_sampler is not None:
             # The served reference's sampler: the synthetic one-row verify
             # functions, apply_top_k and TPU_SAMPLER_TOP_P_KERNEL.
@@ -343,8 +359,10 @@ class MiniMaxM3Hooks(ModelHooks):
         self, runner: Any, chunk: VerifyChunk
     ) -> torch.Tensor | None:
         """A chunk `verify_logits` planned: already sampled by the fused verify
-        head, or one logits row per request. Any other chunk takes the stock
-        rejection sampler with the step's top-k choice."""
+        head, or one logits row per request. A non-greedy, grammar-free,
+        processor-free chunk takes the fused verify (`spec_verify`) when the
+        plan picks it; any other chunk the stock rejection sampler with the
+        step's top-k choice."""
         md = chunk.md
         synthetic_output = getattr(md, "synthetic_output", None)
         if synthetic_output is not None:
@@ -359,6 +377,10 @@ class MiniMaxM3Hooks(ModelHooks):
                 chunk.sampling_generator,
             )
         self.verify_applies_top_k = self.sampler_applies_top_k(runner)
+        if self.spec_verify is not None:
+            inputs = verify_inputs(runner, chunk)
+            if inputs is not None:
+                return self.spec_verify.sample(inputs)
         return None
 
     def _plan_synthetic_verify(
@@ -756,6 +778,7 @@ class MiniMaxM3Hooks(ModelHooks):
         synthetic_only = self.skip_verify_precompile(runner)
         if not synthetic_only:
             self._precompile_rejection_sampler_top_p(runner)
+            self._precompile_spec_verify(runner)
         head_pairs = self.rejection_sampler_pairs(runner)
         if synthetic:
             if synthetic_only:
@@ -784,6 +807,23 @@ class MiniMaxM3Hooks(ModelHooks):
                         num_reqs,
                     )
         self._precompile_synthetic_verify_heads(runner, head_pairs)
+
+    def _precompile_spec_verify(self, runner: Any) -> None:
+        """Every fused-verify program `sample_verify_chunk` can pick, at each
+        pair of the runner's rejection-sampler sweep (which runs whenever
+        this does), for each of the runner's (topk_candidates,
+        apply_topk_topp) choices."""
+        if self.spec_verify is None:
+            return
+        variants = list(random_sampler_variants(runner._topk_candidate_blocks()))
+        pairs = _rotate_precompile_sweep(
+            self.rejection_sampler_pairs(runner), "rejection_sampler"
+        )
+        with runner._precompile_timed("spec_verify_fused"):
+            for num_tokens, num_reqs in pairs:
+                self.spec_verify.precompile(
+                    warm_verify_inputs(runner, num_tokens, num_reqs), variants
+                )
 
     def _precompile_rejection_sampler_top_p(self, runner: Any) -> None:
         """The non-greedy rejection sampler with top-p only (no request sets

@@ -39,7 +39,8 @@ change any supported configuration):
 
 Shared-core hooks it uses: `register_tpu_quant_config`, `TpuOwnedKVCache`,
 `register_kv_head_spanning_dcp_architectures`; through its plan, the model
-attribute `model_all_reduce`.
+attribute `model_all_reduce`; through its runner hooks (`ModelHooks.sample_verify_chunk`), the fused
+spec verify on `runner/spec_verify_inputs.py`.
 
 ## Serving (Experimental)
 
