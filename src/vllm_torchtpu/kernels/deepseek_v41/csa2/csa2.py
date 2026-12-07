@@ -13,6 +13,12 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
+
+# The decode-step call's measured time and the row counts it covers.
+_DECODE_CALL_US = 4.4
+_DECODE_MAX_TOKENS = 64
+
 
 class _UniformTiles:
     # Metadata-only view used after the uniform-boundary guard has passed.
@@ -1259,6 +1265,13 @@ def csa2(
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
+        ),
+        # A decode step's call (<= 64 query rows a rank) runs ~4.4 us with
+        # little HBM traffic (v7, DSv4.1, 16 rows); see cost_estimates.
+        cost_estimate=(
+            latency_cost_estimate(_DECODE_CALL_US)
+            if tokens <= _DECODE_MAX_TOKENS
+            else None
         ),
         name="csa2",
     )(
