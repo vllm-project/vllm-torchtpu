@@ -37,7 +37,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.sparse_core import core_map_helper
+from vllm_torchtpu.kernels.sparse_core import core_map_helper, push
 
 NUM_CORES = 2
 NUM_SUBCORES = 16
@@ -293,11 +293,12 @@ def _kernel(
                         row = stream * (NUM_LANES // 2) + pair
                         nope_output[pl.ds(row, 1), pl.ds(0, half)] = x
                         nope_output[pl.ds(row, 1), pl.ds(half, half)] = y
+            # The gathered rows are read only by later kernels.
             for stream in range(ROPE_PACKING if not narrow_nope else 0):
-                copy = pltpu.make_async_copy(
+                copy = push.Push(
                     nope_inputs[stream],
                     nope_out_hbm_ref.at[destinations(atom, stream), :],
-                    sem_ref.at[stream],
+                    sem_ref.at[stream % sem_ref.shape[0]],
                 )
                 copy.start()
                 nope_copies.append(copy)
@@ -382,6 +383,7 @@ def _kernel(
                 in_specs=nope_specs + rope_specs,
                 out_specs=out_specs,
                 no_pipelining=not serve_pipelined,
+                **push.pipeline_output_kwargs(),
             )(
                 *([nope_hbm_ref] * ROPE_PACKING),
                 *([rope_hbm_ref] * ROPE_PACKING),
@@ -1259,7 +1261,12 @@ def dsa_gather_native_sc(
         or live_vec is not None
         or live_vec_offset is not None
     )
-    scratch_types = {"sem_ref": pltpu.SemaphoreType.DMA((ROPE_PACKING,))}
+    # Under the read wait the ROPE_PACKING output pushes of an atom share one
+    # semaphore: they are the same size, each wait takes one push's words, and
+    # all of them are waited before any source buffer is refilled. Three fewer
+    # stream flags keep every flag of the 32-token write form under 32.
+    push_sems = 1 if push.read_form() else ROPE_PACKING
+    scratch_types = {"sem_ref": pltpu.SemaphoreType.DMA((push_sems,))}
     if write_fault not in WRITE_FAULTS:
         raise ValueError(f"unknown {write_fault=}")
     # Arrays, or refs the kernel writes in place under `kv_write`.

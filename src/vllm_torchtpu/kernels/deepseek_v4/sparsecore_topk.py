@@ -61,6 +61,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.sparse_core import push
 
 LANES = 16
 NUM_BUCKETS = 256
@@ -597,10 +598,11 @@ def _topk_body(
             return
         if p == 1 and out_vmem is None:
             # The wave loop has no pipeline output block: write the row out.
+            # Later kernels read it; the wait frees the row buffer.
             out_off = pl.multiple_of(row * k, LANES)
-            pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
+            push.sync_push(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
             if return_scores:
-                pltpu.sync_copy(
+                push.sync_push(
                     keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)]
                 )
         elif p == 1:
@@ -1073,9 +1075,9 @@ def _topk_body(
 
         plsc.parallel_loop(0, k // LANES, unroll=4)(fill)
         out_off = pl.multiple_of(row * k, LANES)
-        pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
+        push.sync_push(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
         if return_scores:
-            pltpu.sync_copy(keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)])
+            push.sync_push(keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)])
 
     # Each row is split over its group's p subcores by its OWN length, not by
     # the width of the score matrix: rows are usually far shorter than
