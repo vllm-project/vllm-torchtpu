@@ -634,6 +634,262 @@ def test_relane_counts_matches_the_reshape(count_at):
     np.testing.assert_array_equal(np.asarray(got)[:, :, g:], 0)
 
 
+def _replica_routing(ep, primaries, replicas, t_local, topk, busy, seed):
+    """Top-k ids [ep * t_local, topk] on primary slots only of a layout with
+    `replicas` spare slots per rank (plan_kernel.replica_layout), `busy`
+    ranks with 6 real rows each and the rest routed nowhere; picks favour
+    the hot slots so that copies get chosen."""
+    g = primaries + replicas
+    e_total = ep * g
+    rng = np.random.default_rng(seed)
+    hot = [d * g + primaries - replicas + k for d in range(ep) for k in range(replicas)]
+    cold = [d * g + j for d in range(ep) for j in range(primaries - replicas)]
+    idx = np.full((ep * t_local, topk), e_total, np.int32)
+    for r in rng.choice(ep, busy, replace=False):
+        for i in range(6):
+            n_hot = int(rng.integers(1, topk))
+            picks = list(rng.choice(hot, n_hot, replace=False))
+            picks += list(rng.choice(cold, topk - n_hot, replace=False))
+            idx[r * t_local + i] = rng.permutation(picks)
+    return idx, e_total
+
+
+def _copy_choice_reference(counts, ep, g, replicas):
+    """The rounds of plan_kernel._copy_choice in numpy: moved [ep, replicas]."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        COPY_CHOICE_PASSES,
+        replica_layout,
+    )
+
+    hot0, _ = replica_layout(g, replicas)
+    vis = counts.sum(0).reshape(ep, g) > 0
+    c = vis.sum(1)
+    moved = np.zeros((ep, replicas), bool)
+    for _ in range(COPY_CHOICE_PASSES):
+        for k in range(replicas):
+            host_c = np.roll(c, -(1 + k))
+            mv = vis[:, hot0 + k] & ~moved[:, k] & (host_c + 1 < c)
+            c = c - mv + np.roll(mv, 1 + k)
+            moved[:, k] |= mv
+    return moved
+
+
+def _chosen_slots(moved, ep, g, replicas):
+    """Flat chosen slot of every slot under the reference's moved flags."""
+    hot0, rep0 = g - 2 * replicas, g - replicas
+    slot = np.arange(ep * g)
+    for d, k in zip(*np.nonzero(moved)):
+        slot[d * g + hot0 + k] = ((d + 1 + k) % ep) * g + rep0 + k
+    return slot
+
+
+@pytest.mark.parametrize("replicas", [1, 2, 4])
+@pytest.mark.parametrize("busy", [1, 2, 4, 8])
+def test_copy_choice_moves_whole_experts(replicas, busy):
+    """plan_kernel._copy_choice (interpret mode) moves exactly the reference
+    rounds' experts: every source's run of a moved hot slot onto the copy's
+    slot, this shard's run start with it; `_moved_flags` reports them and
+    `_pull_moved` gives each primary slot the value of the slot it moved to."""
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        LANES,
+        _copy_choice,
+        _moved_flags,
+        _pull_moved,
+        _seg3,
+    )
+
+    ep, primaries, t_local, topk = 8, 48, 16, 6
+    g = primaries + replicas
+    idx, e_total = _replica_routing(
+        ep, primaries, replicas, t_local, topk, busy, seed=7 * busy + replicas
+    )
+    counts = _counts(idx, ep, t_local, e_total)
+    r3 = np.zeros((ep, ep, LANES), np.int32)
+    r3[:, :, :g] = counts.reshape(ep, ep, g)
+    me = 3
+    seg_start = np.cumsum(counts[me]) - counts[me]
+    probe = np.zeros((ep, LANES), np.int32)
+    probe[:, :g] = np.arange(e_total).reshape(ep, g) * 7 + 1
+
+    def kernel(r3_ref, seg_ref, probe_ref, r3_o, seg_o, flags_o, pulled_o):
+        rows, seg, moved = _copy_choice(
+            [r3_ref[s] for s in range(ep)], seg_ref[...], ep=ep, g=g,
+            replicas=replicas,
+        )  # fmt: skip
+        for s, x in enumerate(rows):
+            r3_o[s] = x
+        seg_o[...] = seg
+        flags_o[...] = _moved_flags(moved, ep=ep, replicas=replicas)
+        pulled_o[...] = _pull_moved(
+            probe_ref[...], moved, ep=ep, g=g, replicas=replicas
+        )
+
+    tile = jax.ShapeDtypeStruct((ep, LANES), jnp.int32)
+    got_r3, got_seg, got_flags, got_pulled = (
+        np.asarray(x)
+        for x in pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((ep, ep, LANES), jnp.int32),
+                tile,
+                jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+                tile,
+            ),
+            interpret=True,
+        )(jnp.asarray(r3), _seg3(jnp.asarray(seg_start), ep, g), jnp.asarray(probe))
+    )
+    moved = _copy_choice_reference(counts, ep, g, replicas)
+    np.testing.assert_array_equal(got_flags[0, : ep * replicas], moved.reshape(-1))
+    np.testing.assert_array_equal(got_flags[0, ep * replicas :], 0)
+    slot = _chosen_slots(moved, ep, g, replicas)
+    routed = idx < e_total
+    moved_idx = np.where(routed, slot[np.minimum(idx, e_total - 1)], idx)
+    want_counts = _counts(moved_idx, ep, t_local, e_total)
+    np.testing.assert_array_equal(got_r3[:, :, :g].reshape(ep, e_total), want_counts)
+    np.testing.assert_array_equal(got_r3[:, :, g:], 0)
+    want_seg = seg_start.copy()
+    want_seg[slot[slot != np.arange(e_total)]] = seg_start[slot != np.arange(e_total)]
+    np.testing.assert_array_equal(got_seg[:, :g].reshape(-1), want_seg)
+    flat_probe = probe[:, :g].reshape(-1)
+    np.testing.assert_array_equal(got_pulled[:, :g].reshape(-1), flat_probe[slot])
+    if busy == 1 and replicas == 4:
+        assert moved.any(), "the skewed one-requester step should move a copy"
+
+
+@pytest.mark.parametrize("replicas", [2, 4])
+@pytest.mark.parametrize("busy", [1, 3, 8])
+def test_pair_tables_follow_the_copy_choice(replicas, busy):
+    """build_pair_tables fed the primary-slot payload, the moved flags and the
+    per-primary plan bases gives exactly what it gives fed a payload already
+    on the chosen slots with the table kernel's plan tables of the moved
+    counts."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        build_pair_tables,
+        build_push_tables,
+    )
+
+    ep, primaries, t_local, topk = 8, 48, 16, 6
+    g = primaries + replicas
+    idx, e_total = _replica_routing(
+        ep, primaries, replicas, t_local, topk, busy, seed=11 * busy + replicas
+    )
+    counts = _counts(idx, ep, t_local, e_total)
+    moved = _copy_choice_reference(counts, ep, g, replicas)
+    slot = _chosen_slots(moved, ep, g, replicas)
+    flags = np.zeros((1, 128), np.int32)
+    flags[0, : ep * replicas] = moved.reshape(-1)
+    moved_idx = np.where(idx < e_total, slot[np.minimum(idx, e_total - 1)], idx)
+    moved_counts = _counts(moved_idx, ep, t_local, e_total)
+    block = host.routing_block(t_local, topk)
+    stride = host.ragged_stride_bound(ep * t_local, topk, e_total, 128)
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    scale_rows = host.act_scale_slab_rows(stride)
+    bits = np.random.default_rng(busy).integers(-(2**31), 2**31, (ep, t_local))
+    bits = jnp.asarray(bits.astype(np.int64).astype(np.int32))
+    rows = -(-layout[2] // 128)
+
+    def payload(ids, cnt):
+        flat = jnp.stack(
+            [
+                _pack_routing_exchange(
+                    jnp.asarray(ids[s * t_local : (s + 1) * t_local].reshape(-1)),
+                    bits[s],
+                    cnt[s],
+                    layout,
+                )
+                for s in range(ep)
+            ]
+        )
+        return jnp.pad(flat, ((0, 0), (0, rows * 128 - layout[2]))).reshape(
+            ep, rows, 128
+        )
+
+    kw = dict(ep=ep, t_local=t_local, topk=topk, block=block, e_total=e_total,
+              scale_rows=scale_rows, interpret=True)  # fmt: skip
+    for me in (0, 5):
+        seg = jnp.asarray(np.cumsum(moved_counts[me]) - moved_counts[me])
+        rb, mb, run = build_push_tables(
+            jnp.asarray(moved_counts), seg, jnp.int32(me), ep=ep, n_pre=2,
+            tile_m=128, interpret=True,
+        )[8]  # fmt: skip
+        want = build_pair_tables(
+            payload(moved_idx, moved_counts), rb, mb, run, jnp.int32(me), **kw
+        )
+        pulled = [jnp.asarray(np.asarray(t)[slot]) for t in (rb, mb)]
+        got = build_pair_tables(
+            payload(idx, counts), *pulled, run, jnp.int32(me),
+            replicas=replicas, moved=jnp.asarray(flags), **kw,
+        )  # fmt: skip
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("t_local", [32, 64])
+@pytest.mark.parametrize("busy", [1, 3, 8])
+def test_plan_pairs_follow_the_copy_choice(t_local, busy):
+    """Above the pair kernel's 128 pairs, routing_pairs_from_tables fed the
+    per-primary plan bases and chosen_slots' pair ids gives exactly what it
+    gives for a routing already on the chosen slots."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        build_push_tables,
+        chosen_slots,
+    )
+
+    ep, primaries, topk, replicas = 8, 48, 6, 4
+    g = primaries + replicas
+    idx, e_total = _replica_routing(
+        ep, primaries, replicas, t_local, topk, busy, seed=13 * busy + t_local
+    )
+    # More rows on one rank than the 16-row bucket holds.
+    extra, _ = _replica_routing(ep, primaries, replicas, t_local, topk, 1, seed=busy)
+    r = int(np.nonzero(extra[:, 0] < e_total)[0][0] // t_local)
+    idx[r * t_local + 6 : r * t_local + 12] = extra[r * t_local : r * t_local + 6]
+    counts = _counts(idx, ep, t_local, e_total)
+    moved = _copy_choice_reference(counts, ep, g, replicas)
+    slot = _chosen_slots(moved, ep, g, replicas)
+    flags = np.zeros((1, 128), np.int32)
+    flags[0, : ep * replicas] = moved.reshape(-1)
+    moved_idx = np.where(idx < e_total, slot[np.minimum(idx, e_total - 1)], idx)
+    np.testing.assert_array_equal(
+        np.asarray(chosen_slots(jnp.asarray(idx), jnp.asarray(flags), ep=ep, g=g,
+                                replicas=replicas)),
+        moved_idx,
+    )  # fmt: skip
+    block = host.routing_block(t_local, topk)
+    kw = dict(
+        e_total=e_total, ep=ep, t_local=t_local, block=block,
+        shard_stride=host.ragged_stride_bound(ep * t_local, topk, e_total, 128),
+    )  # fmt: skip
+    for me in (0, r):
+        moved_counts = _counts(moved_idx, ep, t_local, e_total)
+        seg = jnp.asarray(np.cumsum(moved_counts[me]) - moved_counts[me])
+        rb, mb, run = build_push_tables(
+            jnp.asarray(moved_counts), seg, jnp.int32(me), ep=ep, n_pre=2,
+            tile_m=128, interpret=True,
+        )[8]  # fmt: skip
+        want = push_host.routing_pairs_from_tables(
+            jnp.int32(me), _gathered(moved_idx, me, kw), rb, mb, run, **kw
+        )
+        primary = _gathered(idx, me, kw)
+        got_gathered = primary._replace(
+            expert_blocks=chosen_slots(
+                primary.expert_blocks, jnp.asarray(flags), ep=ep, g=g, replicas=replicas
+            )
+        )
+        pulled = [jnp.asarray(np.asarray(t)[slot]) for t in (rb, mb)]
+        got = push_host.routing_pairs_from_tables(
+            jnp.int32(me), got_gathered, *pulled, run, **kw
+        )
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
 # Prefill-sized steps: the served mixed step (t_local 1024), a step whose
 # routing block is one 128-pair chunk, and an unaligned expert count.
 WIDE_GEOMETRIES = [

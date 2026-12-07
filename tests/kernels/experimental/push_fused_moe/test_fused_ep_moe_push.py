@@ -417,6 +417,100 @@ def test_expert_layout_serves_the_same_tokens_and_counts_its_rows(onehot_slots):
     np.testing.assert_array_equal(np.asarray(load), want)
 
 
+def _replica_slot_source(primaries, replicas, ep):
+    """Physical slot -> the router id whose weights it holds, in
+    plan_kernel.replica_layout: each rank's primaries, then copies of hot
+    slot k of rank (r - 1 - k) % ep."""
+    g = primaries + replicas
+    src = []
+    for slot in range(ep * g):
+        r, j = divmod(slot, g)
+        if j < primaries:
+            src.append(r * primaries + j)
+        else:
+            k = j - primaries
+            src.append(((r - 1 - k) % ep) * primaries + primaries - replicas + k)
+    return np.asarray(src, np.int32)
+
+
+@pytest.mark.parametrize("rows", [16, 32], ids=["pair_kernel", "plan_pairs"])
+@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize("split", [False, True], ids=["unsplit", "split"])
+def test_replica_slots_choose_copies_and_serve_the_same_tokens(replicas, split, rows):
+    """With replica_slots the routing-exchange kernel moves some hot experts
+    to their copies (plan_kernel._copy_choice) and the per-pair tables read
+    the choice back (the pair kernel at 16 rows a shard,
+    routing_pairs_from_tables at 32): at a decode size whose routing favours
+    the hot slots the output equals the unreplicated layer's bit for bit, and
+    a control whose copies hold zero weights differs, so copies were computed
+    on."""
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    mesh = _mesh()
+    primaries = FP4_SHAPE["e_total"] // EP
+    weights = _fp4_weights(mesh, 51, rhs_qb=512, **FP4_SHAPE)
+    shard = NamedSharding(mesh, P(AXIS))
+    repl = NamedSharding(mesh, P())
+    src = jnp.asarray(_replica_slot_source(primaries, replicas, EP))
+    placed = tuple(jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights)
+    is_copy = jnp.asarray(np.arange(len(src)) % (primaries + replicas) >= primaries)
+    zeroed = tuple(
+        jax.device_put(
+            jnp.where(is_copy.reshape((-1,) + (1,) * (w.ndim - 1)), 0, w).astype(
+                w.dtype
+            ),
+            shard,
+        )
+        for w in placed
+    )
+    hidden, n, tokens = FP4_SHAPE["hidden"], 256, EP * rows
+    rng = np.random.default_rng(53)
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    x, _ = _inputs(
+        mesh, 55, hidden=hidden, e_logical=FP4_SHAPE["e_total"], tokens=tokens
+    )
+    # Three ranks route 6 rows each, every row to all of rank 0's experts:
+    # rank 0 is the only busy destination, so its hot experts move.
+    g = np.full((tokens, FP4_SHAPE["e_total"]), -np.inf, np.float32)
+    for r in (1, 4, 6):
+        for i in range(6):
+            row = r * rows + i
+            g[row] = -8.0 + rng.normal(0, 0.1, FP4_SHAPE["e_total"])
+            g[row, :primaries] = 8.0 - rng.permutation(primaries)
+    gating = jax.device_put(g, shard)
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=1, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, pair_kernel=True, onehot_scale_slab=True,
+        split_exchange=split, shared_expert=shared, shared_limit=10.0,
+        shared_output_scale=1.5,
+    )  # fmt: skip
+
+    def layer(x, gating, ws, k):
+        return fused_ep_moe_push(x, *ws, gating, replica_slots=k, **common)
+
+    run = jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, weights, 0))
+    got = np.asarray(run(x, gating, placed, replicas))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    control = np.asarray(run(x, gating, zeroed, replicas))
+    assert not np.array_equal(control.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.parametrize("width", [384, 1029])
 def test_tc_exchange_all_gather_equals_lax_all_gather(width):
     mesh = _mesh()
