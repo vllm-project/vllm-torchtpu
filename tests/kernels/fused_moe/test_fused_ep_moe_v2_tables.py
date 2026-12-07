@@ -972,3 +972,16 @@ def test_no_device_record_on_a_tpu_is_logged(monkeypatch):
         if logged:
             assert all(isinstance(a, (str, int)) for a in warn.call_args.args)
     assert not host.taller_tile_applies(16, 8192, 2048, "fp8")
+
+
+def test_the_gate_sizes_both_builds_with_their_bias_tables():
+    """Expert-bias tables take VMEM the kernel build counts, so the gate sizes
+    both heights with them: this expert keeps its weight schedule at 256 rows
+    without biases and not with them."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8I, 1)
+    expert = (16, 8192, 3328)
+    biases = dict(has_w1_bias=True, has_w2_bias=True)
+    assert host.taller_tile_applies(*expert, "fp8", info=info)
+    assert not host.taller_tile_applies(*expert, "fp8", **biases, info=info)
+    assert host.prefill_tile_rows(*expert, "fp8", info=info) == host.PREFILL_TILE_M
+    assert host.prefill_tile_rows(*expert, "fp8", **biases, info=info) == host.TILE_M

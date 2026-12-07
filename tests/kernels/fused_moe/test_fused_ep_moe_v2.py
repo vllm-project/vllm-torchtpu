@@ -809,6 +809,73 @@ def test_the_step_tile_rule_reaches_the_kernel(monkeypatch, tokens, want):
     np.testing.assert_array_equal(np.asarray(outs[None]), np.asarray(outs[128]))
 
 
+@pytest.mark.parametrize(
+    "rows,want",
+    [
+        # Each TP pair holds the same tokens, so the step is half the input
+        # rows. With topk 4 of 32 experts, 2,560 rows would reach the cutoff
+        # (320 rows per expert) counted before the split, and 5,120 reach it
+        # after.
+        pytest.param(2560, 128, id="cutoff_before_split_only"),
+        pytest.param(5120, 256, id="cutoff_after_split"),
+    ],
+)
+def test_the_step_tile_rule_counts_the_step_after_the_replica_split(
+    monkeypatch, rows, want
+):
+    """The tile height follows the step as the layer counts it, after the
+    token replica split (the DP x TP layout, where each TP pair holds its
+    engine's tokens twice), not the input rows."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        host, "PREFILL_TILE_CHIPS", frozenset({pltpu.get_tpu_info().chip_version})
+    )
+    mesh = _mesh()
+    (axis,) = mesh.axis_names
+    pairs = tuple((2 * i, 2 * i + 1) for i in range(EP // 2))
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        92,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    # Both devices of a pair hold the same rows, as the adapter's TP pairs do.
+    rng = np.random.default_rng(93)
+    per_device = rows // EP
+    x = rng.standard_normal((EP // 2, per_device, SMALL["hidden"])) / 10
+    gating = rng.standard_normal((EP // 2, per_device, SMALL["e_total"]))
+    shard = NamedSharding(mesh, P(axis))
+    x = jax.device_put(
+        jnp.asarray(np.repeat(x, 2, axis=0).reshape(rows, -1), jnp.bfloat16), shard
+    )
+    gating = jax.device_put(
+        jnp.asarray(np.repeat(gating, 2, axis=0).reshape(rows, -1), jnp.float32),
+        shard,
+    )
+
+    def run(*a):
+        return fused_ep_moe_v2(
+            *a,
+            topk=SMALL["topk"],
+            renormalize=True,
+            mesh=mesh,
+            weight_format=WeightFormat.FP8,
+            sharded_plan=True,
+            token_replica_groups=pairs,
+        )
+
+    names = set(
+        re.findall(
+            r"fused_ep_moe_v2[A-Za-z0-9_]*?_c(\d+)_nb\d+",
+            jax.jit(run).lower(x, w1, w2, w1_scale, w2_scale, gating).as_text(),
+        )
+    )
+    assert names == {str(want)}, names
+
+
 @pytest.mark.parametrize("sharded_plan", [False, True], ids=["replicated", "sharded"])
 @pytest.mark.parametrize(
     "shape,shared_weights",

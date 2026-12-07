@@ -828,7 +828,15 @@ def fused_ep_moe_v2(
             T,
             topk,
             e_total,
-            lambda: taller_tile_applies(g_local, hidden, inter, weight_format, rhs_qb),
+            lambda: taller_tile_applies(
+                g_local,
+                hidden,
+                inter,
+                weight_format,
+                rhs_qb,
+                has_w1_bias=w1_bias is not None,
+                has_w2_bias=w2_bias is not None,
+            ),
         )
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
     if ragged_stride is None:

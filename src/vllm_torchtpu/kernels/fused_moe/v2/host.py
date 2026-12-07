@@ -1975,7 +1975,15 @@ def tpu_info_or_none():
 
 
 def taller_tile_applies(
-    g_local, hidden, inter, weight_format, rhs_qb=None, *, info=None
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
 ):
     """Whether a prefill-sized step of this expert takes the PREFILL_TILE_M
     build.
@@ -1986,15 +1994,21 @@ def taller_tile_applies(
     VMEM, or force fewer weight slots (a shallower prefetch, or none), the
     taller tile costs the weight streaming more than it saves in per-tile
     overhead. On TPU8i (192 MiB) Qwen3.8's FP8 expert fits at both heights
-    with the same three slots. A format outside the table is refused before
-    it is parsed, so any string gets an answer.
+    with the same three slots. Both builds are sized as the kernel builds
+    them, expert-bias tables included. A format outside the table is refused
+    before it is parsed, so any string gets an answer.
     """
     if weight_format not in PREFILL_TILE_FORMATS:
         return False
     info = info if info is not None else tpu_info_or_none()
     if info is None or info.chip_version not in PREFILL_TILE_CHIPS:
         return False
-    kw = dict(weight_format=WeightFormat(weight_format), info=info)
+    kw = dict(
+        weight_format=WeightFormat(weight_format),
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
     if rhs_qb is not None:
         kw["rhs_qb"] = rhs_qb
     short = fit_weight_slots(g_local, TILE_M, hidden, inter, **kw)
@@ -2017,10 +2031,28 @@ def step_tile_rows(n_tokens, topk, e_total, taller_applies):
     return PREFILL_TILE_M
 
 
-def prefill_tile_rows(g_local, hidden, inter, weight_format, rhs_qb=None, *, info=None):
+def prefill_tile_rows(
+    g_local,
+    hidden,
+    inter,
+    weight_format,
+    rhs_qb=None,
+    *,
+    has_w1_bias=False,
+    has_w2_bias=False,
+    info=None,
+):
     """The tile a prefill-sized step of this expert takes: TILE_M or
     PREFILL_TILE_M, by taller_tile_applies. What a caller sizes per-tile
     resources for (the token-gather windows in SMEM)."""
-    if taller_tile_applies(g_local, hidden, inter, weight_format, rhs_qb, info=info):
-        return PREFILL_TILE_M
-    return TILE_M
+    applies = taller_tile_applies(
+        g_local,
+        hidden,
+        inter,
+        weight_format,
+        rhs_qb,
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        info=info,
+    )
+    return PREFILL_TILE_M if applies else TILE_M
