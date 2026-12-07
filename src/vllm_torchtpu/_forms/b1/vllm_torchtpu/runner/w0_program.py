@@ -632,6 +632,7 @@ class StepServeProgram:
         module = os.path.join(os.path.dirname(sidecar), f"{key}.mlirbc")
         if not os.path.exists(module):
             raise W0ProgramError(f"the stored module {module} is missing")
+        check_kernels(self, key, module, fake_plugin())
         self.module = module
         if "rank_order" in stored:
             self.rank_order = tuple(int(r) for r in stored["rank_order"])
@@ -1020,6 +1021,115 @@ FIN_LIVE_FORMS = ("live_mask", "live_count")
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
 LAYOUT_KEY = "layout"
+# The sidecar's kernel list (Flash Ruling 170 L813): [{"name", "sha256",
+# "bytes", "async_starts"}], each tpu_custom_call of the stored module in
+# program order, its config's hash and size, and the async starts its
+# deviceless compile holds for it (Compare's kernels.stored_list).
+KERNELS_KEY = "kernels"
+_KERNEL_NAME = re.compile(r"[^\w.-]")
+
+
+def module_kernels(blob: bytes) -> list[dict]:
+    """[{"name", "sha256", "bytes"}] of each tpu_custom_call op of a stored
+    module (its serialized bytes) in program order, read as Compare's store
+    lists them."""
+    import hashlib
+
+    from jax._src.interpreters import mlir as jmlir
+    from jax._src.lib import _jax
+    from jax._src.lib.mlir import ir
+
+    out = []
+    with jmlir.make_ir_context():
+        got = _jax.mlir.deserialize_portable_artifact(blob)
+        m = got if isinstance(got, ir.Module) else ir.Module.parse(got)
+
+        def walk(x):
+            if x.name == "stablehlo.custom_call" and (
+                ir.StringAttr(x.attributes["call_target_name"]).value
+                == "tpu_custom_call"
+            ):
+                a = x.attributes
+                cfg = (
+                    ir.StringAttr(a["backend_config"]).value_bytes
+                    if "backend_config" in a
+                    else b""
+                )
+                name = (
+                    _KERNEL_NAME.sub("_", ir.StringAttr(a["kernel_name"]).value)
+                    if "kernel_name" in a
+                    else "tpu_custom_call"
+                )
+                out.append(
+                    {
+                        "name": name,
+                        "sha256": hashlib.sha256(cfg).hexdigest(),
+                        "bytes": len(cfg),
+                    }
+                )
+            for r in x.regions:
+                for b in r.blocks:
+                    for y in b.operations:
+                        walk(y.operation)
+
+        walk(m.operation)
+    return out
+
+
+def kernels_differ(listed: list, found: list) -> list[str]:
+    """Each kernel (name and config hash) the module holds fewer or more call
+    sites of than the sidecar lists, as "name sha256[:12]: n in the module,
+    m listed"; empty when the two agree call for call."""
+    import collections
+
+    def count(ks):
+        return collections.Counter((str(k["name"]), str(k["sha256"])) for k in ks)
+
+    have, want = count(found), count(listed)
+    return [
+        f"{n} {h[:12]}: {have[(n, h)]} in the module, {want[(n, h)]} listed"
+        for n, h in sorted(set(have) | set(want))
+        if have[(n, h)] != want[(n, h)]
+    ]
+
+
+def check_kernels(program, key: str, module: str, fake: bool) -> None:
+    """Refuses a stored module whose custom calls differ from its sidecar's
+    kernel list, each kernel short or extra named (Flash Ruling 170 L813: a
+    module short of a kernel is never armed); a sidecar with no list is
+    refused on real chips and logged under the fake plugin (gate B's
+    compile)."""
+    listed = (program.side or {}).get(KERNELS_KEY)
+    if listed is None:
+        if not fake:
+            raise W0ProgramError(
+                f"the stored module {key}'s sidecar names no {KERNELS_KEY} list: its "
+                "kernels cannot be checked, not armed on real chips (Flash Ruling 170 "
+                "L813)"
+            )
+        logger.warning(
+            "q38 W0 stored module %s: its sidecar names no %s list; the fake "
+            "plugin's compile goes on unchecked",
+            key,
+            KERNELS_KEY,
+        )
+        return
+    with open(module, "rb") as fh:
+        found = module_kernels(fh.read())
+    bad = kernels_differ(listed, found)
+    if bad:
+        raise W0ProgramError(
+            f"the stored module {key}'s kernels differ from its sidecar's list "
+            f"(Flash Ruling 170 L813): " + "; ".join(bad)
+        )
+    logger.info(
+        "q38 W0 stored module %s: %d kernels, call for call its sidecar's list (%s)",
+        key,
+        len(found),
+        ", ".join(
+            f"{k['name']} async starts {k.get('async_starts', 0)}" for k in listed
+        ),
+    )
 
 
 def _meta_forms(spec) -> list[dict]:

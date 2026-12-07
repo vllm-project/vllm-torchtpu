@@ -766,9 +766,10 @@ def _store(tmp_path, p, *, flags, change=None, key=None):
         ],
         "fill_spec": p.fill,
         "write_set": p.serve.write_set(),
+        "kernels": [dict(k, async_starts=0) for k in wp.module_kernels(_STORED)],
     }
     (tmp_path / f"{key}.json").write_text(json.dumps(side))
-    (tmp_path / f"{key}.mlirbc").write_bytes(b"module")
+    (tmp_path / f"{key}.mlirbc").write_bytes(_STORED)
     packs = np.stack([p.serve.pack_static(r)[0] for r in p.ranks])
     np.save(tmp_path / f"{key}.static.npy", packs)
     return str(tmp_path / f"{key}.json"), key
@@ -924,7 +925,7 @@ def test_stored_call_form_gives_table_dtypes_and_lane_operands(tmp_path, monkeyp
     stored["key"] = _export_key(stored["inputs"])
     side2 = tmp_path / f"{stored['key']}.json"
     side2.write_text(json.dumps(stored))
-    (tmp_path / f"{stored['key']}.mlirbc").write_bytes(b"module")
+    (tmp_path / f"{stored['key']}.mlirbc").write_bytes(_STORED)
     p = _program(serve, module=str(side2))
     ops = {o.name: o for o in p.spec.operands}
     assert ops["qsa_f32"].dtype == torch.float32
@@ -1183,3 +1184,95 @@ def test_load_passes_the_engines_mesh_order_into_the_build(tmp_path, monkeypatch
             m for m in sys.modules if m == "bottomup" or m.startswith("bottomup.")
         ]:
             monkeypatch.delitem(sys.modules, name)
+
+
+def _stored_bytes(calls) -> bytes:
+    """A serialized module holding one stablehlo custom call per (target,
+    kernel name, config) of ``calls``."""
+    from jax._src.interpreters import mlir as jmlir
+    from jax._src.lib import _jax
+    from jax._src.lib.mlir import ir
+
+    body, v = [], "%arg0"
+    for i, (target, name, cfg) in enumerate(calls):
+        attrs = f'backend_config = "{cfg}"' + (
+            f', kernel_name = "{name}"' if name else ""
+        )
+        body.append(
+            f"    %{i} = stablehlo.custom_call @{target}({v}) {{{attrs}}} : "
+            "(tensor<8xi32>) -> tensor<8xi32>"
+        )
+        v = f"%{i}"
+    text = (
+        "module @m {\n  func.func public @main(%arg0: tensor<8xi32>)"
+        " -> tensor<8xi32> {\n"
+        + "\n".join(body)
+        + f"\n    return {v} : tensor<8xi32>\n  }}\n}}\n"
+    )
+    with jmlir.make_ir_context():
+        m = ir.Module.parse(text)
+        return bytes(
+            _jax.mlir.serialize_portable_artifact(
+                m.operation.get_asm(binary=True), "1.0.0"
+            )
+        )
+
+
+# The test stores' module: one kernel, listed in each test sidecar.
+_STORED = _stored_bytes([("tpu_custom_call", "cmp_decode_step_p0", "tc")])
+
+
+def test_load_check_compares_the_module_kernels_with_the_sidecar_list(tmp_path):
+    """Flash Ruling 170 L813: the custom calls read from the stored bytes are
+    compared, call for call by name and config hash, with the sidecar's
+    kernel list; a module short of a kernel (the planted cut lane) or with
+    one more is refused by name, and a sidecar without the list is refused
+    on real chips only."""
+    import hashlib
+
+    blob = _stored_bytes(
+        [
+            ("tpu_custom_call", "part0/cmp decode", "tc"),
+            ("tpu_custom_call", "sc_topk", "sc1"),
+            ("Sharding", None, ""),
+            ("tpu_custom_call", "sc_topk", "sc1"),
+        ]
+    )
+    found = wp.module_kernels(blob)
+
+    def k(name, cfg):
+        return {
+            "name": name,
+            "sha256": hashlib.sha256(cfg.encode()).hexdigest(),
+            "bytes": len(cfg),
+        }
+
+    assert found == [
+        k("part0_cmp_decode", "tc"),
+        k("sc_topk", "sc1"),
+        k("sc_topk", "sc1"),
+    ]
+    listed = [dict(x, async_starts=1 if x["name"] == "sc_topk" else 0) for x in found]
+    assert wp.kernels_differ(listed, found) == []
+    (short,) = wp.kernels_differ(listed, found[:2])
+    assert short.startswith("sc_topk ") and short.endswith("1 in the module, 2 listed")
+    (extra,) = wp.kernels_differ(listed[:2], found)
+    assert extra.endswith("2 in the module, 1 listed")
+    (hashed,) = wp.kernels_differ([k("part0_cmp_decode", "tc2")] + listed[1:], found)[
+        :1
+    ]
+    assert "part0_cmp_decode" in hashed
+
+    module = tmp_path / "k.mlirbc"
+    module.write_bytes(_stored_bytes([("tpu_custom_call", "part0/cmp decode", "tc")]))
+    program = SimpleNamespace(side={"kernels": listed})
+    with pytest.raises(
+        wp.W0ProgramError, match=r"sc_topk .*: 0 in the module, 2 listed"
+    ):
+        wp.check_kernels(program, "k", str(module), fake=True)
+    program.side["kernels"] = listed[:1]
+    wp.check_kernels(program, "k", str(module), fake=False)
+    bare = SimpleNamespace(side={"key": "k"})
+    with pytest.raises(wp.W0ProgramError, match="names no kernels list"):
+        wp.check_kernels(bare, "k", str(module), fake=False)
+    wp.check_kernels(bare, "k", str(module), fake=True)
