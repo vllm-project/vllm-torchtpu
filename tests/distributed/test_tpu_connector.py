@@ -1224,6 +1224,7 @@ class TestTPURaidenConnectorScheduler:
             params
             == duplicate_params
             == {
+                "do_remote_prefill": True,
                 "req_id": req.request_id,
                 "uuid": 777,
                 "num_tokens": 65_023,
@@ -1244,6 +1245,33 @@ class TestTPURaidenConnectorScheduler:
         )
         assert duplicate_meta.reqs_to_send == {}
         assert req.status == status
+
+    def test_stage3_finish_params_carry_prefill_cached_tokens_to_decode(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        consumer = _make_raiden_scheduler(block_size=16)
+        req = SimpleNamespace(
+            request_id="cached-handoff",
+            num_prompt_tokens=33,
+            num_computed_tokens=33,
+            kv_transfer_params=None,
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            delay, params = producer.request_finished(req, [100, 101, 102])
+            assert delay
+            assert params["do_remote_prefill"] is True
+            # vLLM's P scheduler adds this to the params it returns to the client.
+            params["remote_prefill_cached_tokens"] = 16
+
+            req.kv_transfer_params = params
+            assert consumer.get_num_new_matched_tokens(req, 0) == (32, True)
 
     @pytest.mark.parametrize("num_computed_tokens", [32_775, 32_768])
     def test_v3_stage3_finish_trims_blocks_past_the_transfer_prefix(

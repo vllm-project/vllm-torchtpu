@@ -1937,6 +1937,9 @@ class TPURaidenConnectorScheduler:
             registered_ahead=ahead,
         )
         params: dict[str, Any] = {
+            # vLLM's P/D marker: P's scheduler then attaches its own cached-token
+            # count, which D's output processor reports instead of the pulled KV.
+            "do_remote_prefill": True,
             "req_id": request.request_id,
             "uuid": uuid,
             "num_tokens": num_tokens,
