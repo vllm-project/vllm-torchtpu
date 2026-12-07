@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 from torch._dynamo import mark_dynamic
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -44,6 +45,11 @@ NOPE_DIM = 448
 @pytest.fixture(autouse=True)
 def _tpu7x_abstract_mesh(request: pytest.FixtureRequest) -> Iterator[None]:
     if jax.default_backend() == "tpu":
+        if (
+            request.node.get_closest_marker("tpu_test") is not None
+            and pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X
+        ):
+            pytest.skip("Requires TPU7x hardware")
         yield
         return
     if request.node.get_closest_marker("tpu_test") is not None:

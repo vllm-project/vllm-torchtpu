@@ -27,6 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41 import indexer as indexer_pkg
 from vllm_torchtpu.kernels.experimental.deepseek_v41.indexer import (
@@ -1651,6 +1652,14 @@ def test_should_raise_runtime_error_when_benchmark_xplane_is_incomplete(
         benchmark_paged_indexer.run_benchmarks(warmup=1, repeat=1)
 
 
+def _require_tpu7x_hardware() -> None:
+    if (
+        jax.default_backend() != "tpu"
+        or pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X
+    ):
+        pytest.skip("TPU7x hardware required")
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     ("max_pages", "compress_ratio"),
@@ -1659,8 +1668,7 @@ def test_should_raise_runtime_error_when_benchmark_xplane_is_incomplete(
 def test_should_match_reference_on_tpu7x_hardware(
     max_pages: int, compress_ratio: int
 ) -> None:
-    if jax.default_backend() != "tpu":
-        pytest.skip("TPU7x hardware required")
+    _require_tpu7x_hardware()
     # Arrange
     rng = np.random.default_rng(77 + max_pages * 10 + compress_ratio)
     tokens, heads, page_rows, topk = 4, 32, 64, 16
@@ -1765,8 +1773,7 @@ def test_should_match_reference_on_tpu7x_hardware(
 
 @pytest.mark.tpu_test
 def test_should_reuse_single_compile_and_skip_trailing_tiles_at_128k_on_tpu7x() -> None:
-    if jax.default_backend() != "tpu":
-        pytest.skip("TPU7x hardware required")
+    _require_tpu7x_hardware()
     # Arrange: fixed static 128K block_tables (max_pages=1024 -> 131072 keys, 16 tiles)
     # with higher-scoring sentinel pages placed in tile 1 (8192..16383) and tile 15
     # (122880..131071) so shorter seq_lens must exclude unvisited trailing tiles.
@@ -1844,8 +1851,7 @@ def test_should_reuse_single_compile_and_skip_trailing_tiles_at_128k_on_tpu7x() 
 
 @pytest.mark.tpu_test
 def test_should_select_candidate_blocks_and_pin_tail_on_tpu7x_hardware() -> None:
-    if jax.default_backend() != "tpu":
-        pytest.skip("TPU7x hardware required")
+    _require_tpu7x_hardware()
 
     # Part 1: jax.lax.top_k block path (32 blocks < 2048) with high-ID winning
     # blocks, low-scoring pinned tail, unmapped page, negative weights, and empty row.
