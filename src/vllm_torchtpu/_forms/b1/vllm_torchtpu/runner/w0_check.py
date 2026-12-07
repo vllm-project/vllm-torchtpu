@@ -589,9 +589,13 @@ class StepWatch:
     fin_live: FinLive | None = None
     # The meta lane counting hand-off polls that reached their trip limit
     # (Flash Ruling 170 L814): non-zero disarms, reported apart from dropped
-    # rows.
+    # rows. The count is sticky from W0's bind (Flash Ruling 190 L887): the
+    # TensorCore's timed-out polls since the bind zeroed the ready buffer's
+    # count word, plus the step's own SparseCore ones.
     timeout_lane: int | None = None
     timeout_steps: int = 0
+    # The timeout lane at the last step read, None before one.
+    last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
     # 170 L814: stock's step waits behind it) is counted and disarms; None
     # applies no bound.
@@ -682,14 +686,18 @@ class StepWatch:
                     f"{overflow} (most entries, most sorted rows, list1 tile overflow "
                     "OR; lane 2 refuses nothing)"
                 )
-                if self.timeout_lane is not None and int(words[self.timeout_lane]):
-                    n = int(words[self.timeout_lane])
+                if self.timeout_lane is not None:
+                    self.last_timeout = int(words[self.timeout_lane])
+                if self.timeout_lane is not None and self.last_timeout:
+                    n = self.last_timeout
                     self.timeout_steps += 1
-                    self._saw(f"timed-out polls at {phase} step {step}: {n}")
+                    self._saw(f"timed-out polls at {phase} step {step}: {n} since bind")
                     lines.append(
                         f"TIMEOUT {phase} step {step}: {n} hand-off polls reached "
-                        f"their trip limit (meta[{self.timeout_lane}]); the program is "
-                        "disarmed for the rest of the run"
+                        f"their trip limit since W0's bind (meta[{self.timeout_lane}]: "
+                        "the TensorCore's since the bind, sticky, plus this step's "
+                        "SparseCore ones); the program is disarmed for the rest of the "
+                        "run"
                     )
                 why = self.refusal.dropped(words) if self.refusal is not None else None
                 if why:
