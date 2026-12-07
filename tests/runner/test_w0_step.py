@@ -42,6 +42,8 @@ def test_switch_modes_and_options():
     assert mode == "serve"
     assert (s.first, s.every, s.readback, s.plant, s.pieces) == (8, 128, 64, 3, 0)
     assert w0_check.parse_options("shadow,pieces=1")[1].pieces == 1
+    assert w0_check.parse_options("shadow;strict")[1] == Schedule(strict=1)
+    assert w0_check.parse_options("shadow,strict=0")[1].strict == 0
     # A recipe's comma-separated server environment carries ";" instead.
     assert w0_check.parse_options("shadow;plant=33;pieces=1")[1] == Schedule(
         plant=33, pieces=1
@@ -172,6 +174,8 @@ def _w0(mode="serve", schedule=None):
     w.hash_state = "one"
     w.tp = None
     w.readbacks = {True: 0, False: 0}
+    w.refusals = {}
+    w.strict_error = None
     return w
 
 
@@ -1463,17 +1467,32 @@ def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
         _warmup_spec_batch=batch,
         device=torch.device("cpu"),
     )
-    with pytest.raises(RuntimeError, match="ran no W0 program step"):
+    # Flash Ruling 193 L902: the refusal disarms W0 and stock serves; under
+    # strict it raises.
+    w.warmup(runner)
+    assert batches == [3, 4] and w.refusals == {"warmup_no_step": 1}
+    assert w.watch.disarmed.startswith(
+        "VLLM_TPU_W0: the warm-up ran no W0 program step"
+    )
+    w = _w0("shadow", Schedule(strict=1))
+    w.program = SimpleNamespace(reset_flags=())
+    w.log_hash = lambda: hashed.append(1)
+    hashed.clear()
+    with pytest.raises(
+        RuntimeError, match="strict, refusal warmup_no_step: .*ran no W0"
+    ):
         w.warmup(runner)
-    assert batches == [3, 4] and hashed == []
-    w.counts["warmup"] = {}
+    assert hashed == []
+    w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=())
+    w.log_hash = lambda: hashed.append(1)
 
     def ok(r, small, short, **kw):
         w._count("warmup", "shadow" if r % 2 else "stock:not_shadow")
 
     runner._warmup_spec_batch = ok
     w.warmup(runner)
-    assert hashed == [1]
+    assert hashed == [1] and w.watch.disarmed is None
 
 
 def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
@@ -1509,7 +1528,7 @@ def test_reset_flags_from_the_sidecar_and_the_arm_check():
         w0_program.reset_flags_of([{"operand": "x"}])
     with pytest.raises(RuntimeError, match="reset_flags entry"):
         w0_program.reset_flags_of([{"operand": "x", "bad": 1, "word": -1}])
-    w = _w0("shadow")
+    w = _w0("shadow", Schedule(strict=1))
     w.program = SimpleNamespace(reset_flags=flags)
     w.ops = SimpleNamespace(
         scratch={
@@ -1528,8 +1547,8 @@ def test_reset_flags_from_the_sidecar_and_the_arm_check():
 
 def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
     """Flash Ruling 167 L798 addition 1: after a device error in a W0 call the
-    step goes to stock, and every later step too; a warm-up error still
-    reaches the warm-up."""
+    step goes to stock, and every later step too, in warm-up as in serving
+    (Flash Ruling 193 L902); under ``strict`` the error reaches the caller."""
     w = _w0("serve", Schedule(first=0, every=0, readback=0))
 
     def fail(*a):
@@ -1541,11 +1560,19 @@ def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
     assert w.counts["serving"]["stock:device_error"] == 1
     assert _route(w) == (False, None)
     assert w.counts["serving"]["stock:disarmed"] == 1
+    assert w.refusals == {"step_error": 1}
     w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
     w2._program_step = fail
-    with pytest.raises(RuntimeError, match="TPU halted"):
-        _route(w2, phase="warmup")
-    assert not w2.watch.dead
+    assert _route(w2, phase="warmup") == (False, None)
+    assert w2.watch.dead and w2.counts["warmup"]["stock:device_error"] == 1
+    for phase in ("warmup", "serving"):
+        w3 = _w0("serve", Schedule(first=0, every=0, readback=0, strict=1))
+        w3._program_step = fail
+        with pytest.raises(RuntimeError, match="TPU halted"):
+            _route(w3, phase=phase)
+        assert w3.strict_error.endswith(
+            "step_error at " + phase + ": RuntimeError: TPU halted"
+        )
 
 
 def test_timeout_lane_from_the_sidecar_and_the_watch():
@@ -1673,8 +1700,9 @@ def test_warmup_refuses_to_arm_on_a_timeout_left_by_a_clean_call(monkeypatch):
     w.warmup(runner)
     assert w.watch.last_timeout == 2
     assert w.watch.disarmed == "timed-out polls at warmup step 2: 2 since bind"
-    (refused,) = [e for e in errors if e.startswith("q38 W0 already disarmed")]
+    (refused,) = [e for e in errors if e.startswith("q38 W0 REFUSED (timeout_after")]
     assert "1 program steps on this rank read meta[4] non-zero (last 2" in refused
+    assert "already disarmed: timed-out polls at warmup step 2" in refused
     hashed.clear()
     w.watch = w0_check.StepWatch(timeout_lane=4)
     w.counts["warmup"] = {}
@@ -1713,7 +1741,11 @@ def test_dry_run_over_its_bound_disarms_on_every_rank(monkeypatch):
     assert w.watch.disarmed == (
         "dry run of 60.0 ms over its bound of 50 ms at serving shadow step 3"
     )
-    assert warn and "W0 is disarmed" in warn[0]
+    (over,) = warn
+    assert over.startswith("q38 W0 DRY RUN OVER BOUND (rank 0): dry run of 60.0 ms")
+    assert "the step's pieces (ms) {'front': 20.0, 'call': 40.0}" in over
+    assert over.endswith("host phases (us) not recorded (VLLM_TPU_HOST_PHASES=0)")
+    assert w.refusals == {"dry_bound": 1}
 
     # Another rank's run over the bound disarms this one, whose own was within.
     other = _w0("shadow")
@@ -2045,7 +2077,7 @@ def test_reset_flag_protocol_word_alone_refuses(monkeypatch):
         ]
     )
     assert flags == (("qsai_tcflag", 1, 0), ("qsai_scflag", 1, None))
-    w = _w0("shadow")
+    w = _w0("shadow", Schedule(strict=1))
     w.program = SimpleNamespace(reset_flags=flags)
     tc = torch.zeros(1024, dtype=torch.int32)
     tc[:128] = 12
@@ -2073,11 +2105,12 @@ def test_reset_flag_protocol_word_alone_refuses(monkeypatch):
         w.check_reset_flags("after warm-up")
 
 
-def test_refusals_after_warmup_are_logged_once_disarmed(monkeypatch):
-    """Once W0 is disarmed at warm-up (it runs no program step again in the
-    process) a stuck reset flag and timed-out polls after warm-up are logged as
-    "already disarmed" and the warm-up ends, stock serving; while W0 is armed
-    the stuck flag still refuses to arm (Flash Ruling 167 L798, 190 L887)."""
+def test_refusals_at_warmup_end_disarm_unless_strict(monkeypatch):
+    """Flash Ruling 193 L902: a W0 refusal never stops the server. Each class
+    at the warm-up's end (FIN NOT LIVE and timed-out polls read by the last
+    drain, timed-out polls after warm-up, a stuck reset flag, no program
+    step) disarms W0, is counted and logged, and the warm-up ends with stock
+    serving; under ``strict`` the first refusal raises at the warm-up's end."""
     import contextlib
     import sys
 
@@ -2099,7 +2132,13 @@ def test_refusals_after_warmup_are_logged_once_disarmed(monkeypatch):
 
     def batch(r, small, short, **kw):
         w = state["w0"]
-        w._drain()
+        if not state["steps"]:
+            w._count("warmup", "stock:mixed")
+            return
+        try:
+            w._drain()
+        except RuntimeError:
+            return  # the runner's spec warm-up logs a failed batch and goes on
         d = w0_step.Pending("E", None, r, "warmup", [100] * r, tuple(range(r)))
         fin = torch.zeros(4 * W, 128, dtype=torch.int32)
         # The static live rows mark every row live, whatever the count.
@@ -2116,32 +2155,188 @@ def test_refusals_after_warmup_are_logged_once_disarmed(monkeypatch):
         device=torch.device("cpu"),
     )
 
-    def run(static, timeouts=0):
-        w = _w0("shadow")
+    def run(static=False, timeouts=0, stuck=True, steps=True, strict=0):
+        w = _w0("shadow", Schedule(strict=strict))
         w.watch = w0_check.StepWatch(timeout_lane=4, fin_live=w0_check.FinLive())
         w.other_roles = ["meta", "rowfinite"]
         w.log_hash = lambda: hashed.append(1)
         tc = torch.zeros(1024, dtype=torch.int32)
-        tc[1] = 1
+        tc[1] = int(stuck)
         w.program = SimpleNamespace(reset_flags=(("qsai_tcflag", 1, None),))
         w.ops = SimpleNamespace(scratch={"qsai_tcflag": tc})
-        state.update(w0=w, static=static, timeouts=timeouts)
+        state.update(w0=w, static=static, timeouts=timeouts, steps=steps)
         errors.clear()
         hashed.clear()
         w.warmup(runner)
-        return [e for e in errors if e.startswith("q38 W0 already disarmed: ")]
+        refused = [e for e in errors if e.startswith("q38 W0 REFUSED (")]
+        return w, refused
 
-    # The static form at 3 of 4 requests: FIN NOT LIVE disarms at warm-up step 1.
-    (stuck,) = run(static=True)
-    assert stuck.startswith("q38 W0 already disarmed: ex.fin not live at warmup step 1")
-    assert "reset flags after warm-up: qsai_tcflag: 1 words at 1 (words [1]" in stuck
-    assert stuck.endswith("stock serves every step") and hashed == [1]
-    # Timed-out polls at warm-up disarm; both refusals after it are logged.
-    timed, flag = run(static=False, timeouts=2)
-    assert "timed-out polls at warmup step 1: 2 since bind" in timed
-    assert "timed-out hand-off polls after warm-up: 2 program steps" in timed
-    assert "qsai_tcflag: 1 words at 1" in flag and hashed == [1]
-    # Armed: the stuck flag still refuses to arm.
-    with pytest.raises(RuntimeError, match=r"qsai_tcflag: 1 words at 1 \(words \[1\]"):
-        run(static=False)
-    assert hashed == []
+    # The static form at 3 of 4 requests: FIN NOT LIVE at warm-up step 1, then
+    # the stuck flag after warm-up.
+    w, (fin, flag) = run(static=True)
+    assert fin.startswith("q38 W0 REFUSED (watch, rank 0): ex.fin not live at warmup")
+    assert fin.endswith("W0 disarmed for the process; stock serves every step")
+    assert "reset flags after warm-up: qsai_tcflag: 1 words at 1 (words [1]" in flag
+    assert "already disarmed: ex.fin not live at warmup step 1" in flag
+    assert w.refusals == {"watch": 1, "reset_flag": 1} and hashed == [1]
+    # Timed-out polls at warm-up: the drain's TIMEOUT, then both checks after it.
+    w, refused = run(timeouts=2)
+    assert w.refusals == {"watch": 1, "timeout_after_warmup": 1, "reset_flag": 1}
+    assert "timed-out hand-off polls after warm-up: 2 program steps" in refused[1]
+    # Armed until the end: the stuck flag alone disarms.
+    w, (flag,) = run()
+    assert flag.startswith("q38 W0 REFUSED (reset_flag, rank 0): VLLM_TPU_W0: reset")
+    assert flag.endswith("W0 disarmed for the process; stock serves every step")
+    assert w.watch.disarmed.startswith("VLLM_TPU_W0: reset flags after warm-up")
+    assert hashed == [1]
+    # No program step in warm-up.
+    w, (none,) = run(stuck=False, steps=False)
+    assert "the warm-up ran no W0 program step" in none
+    assert w.refusals == {"warmup_no_step": 1}
+    # strict: each raises, the drain's at the warm-up's end with its own reason.
+    for kw, match in (
+        ({"static": True}, r"strict, refusal watch: ex\.fin not live at warmup step 1"),
+        ({"timeouts": 2}, r"strict, refusal watch: timed-out polls at warmup step 1"),
+        ({}, r"strict, refusal reset_flag: .*qsai_tcflag: 1 words at 1 \(words \[1\]"),
+        ({"stuck": False, "steps": False}, "strict, refusal warmup_no_step"),
+    ):
+        with pytest.raises(RuntimeError, match=match):
+            run(strict=1, **kw)
+        assert hashed == []
+
+
+def test_serving_refusals_disarm_unless_strict(monkeypatch):
+    """Flash Ruling 193 L902 in serving: timed-out polls read by the drain and
+    a dry run over its bound disarm W0, counted, with stock serving; under
+    ``strict`` each raises to the runner."""
+    for strict in (0, 1):
+        w = _w0("serve", Schedule(first=0, every=0, readback=0, strict=strict))
+        w.watch.timeout_lane = 4
+        w.sink = "sink"
+        w.plant_off = "off"
+        w.other_roles = ["meta"]
+        monkeypatch.setattr(
+            w, "_step", lambda *a: ("m", "s", "x", "sel", _meta(3)), raising=False
+        )
+        assert _route(w)[0] is True
+        if strict:
+            with pytest.raises(RuntimeError, match="strict, refusal watch: timed-out"):
+                _route(w)
+        else:
+            assert _route(w) == (False, None)
+            assert w.counts["serving"] == {"served": 1, "stock:disarmed": 1}
+        assert w.refusals == {"watch": 1}
+        d = _w0("shadow", Schedule(strict=strict))
+        d.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+        d._any_rank = lambda over: over
+        p = w0_step.Pending("E", None, 64, "serving", [100] * 64)
+        over = {"dry": (0, 60_000_000)}
+        if strict:
+            with pytest.raises(
+                RuntimeError, match="strict, refusal dry_bound: dry run"
+            ):
+                d._bound_dry_run(p, over)
+        else:
+            d._bound_dry_run(p, over)
+            assert d.watch.disarmed.startswith("dry run of 60.0 ms over its bound")
+        assert d.refusals == {"dry_bound": 1}
+
+
+def test_gate5_declines_on_a_rank_with_its_own_compile(tmp_path, monkeypatch):
+    """Flash Ruling 193 L897 (L870, D8): on every pod, a rank past the first
+    holding its own compile of the step model (a file not rank 0's) declines
+    W0 on every rank, counted as a gate 5 refusal; every rank linking rank
+    0's file keeps W0; under ``strict`` the decline raises."""
+    import json
+
+    import vllm.envs as venvs
+
+    assert w0_check.own_compile_ranks([{"a": "1:1"}] * 8) == []
+    assert w0_check.own_compile_ranks(
+        [{"a": "1:1"}] * 3 + [{"a": "1:9"}] + [{"a": "1:1", "b": "1:2"}] + [{}] * 3
+    ) == [3, 4]
+    monkeypatch.setattr(venvs, "VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        w0_check,
+        "executable_hash",
+        lambda root, rank, tag, gather: ("one", "h", ["h"] * 8, 1),
+    )
+    monkeypatch.setattr(w0_check, "artifact_inodes", lambda root, rank, tag: {})
+
+    def run(inodes, strict=0):
+        monkeypatch.setattr(
+            w0_check,
+            "gather_strings",
+            lambda value, group, world: [json.dumps(x) for x in inodes],
+        )
+        out = []
+        for r in range(8):
+            w = _w0("serve", Schedule(first=0, every=0, readback=0, strict=strict))
+            w.tp = SimpleNamespace(rank_in_group=r, cpu_group=None, world_size=8)
+            w.mesh_order = tuple(range(8))
+            w.program = SimpleNamespace(
+                spec=SimpleNamespace(
+                    rev="r",
+                    walk_snap=None,
+                    walked=lambda: False,
+                    package="p",
+                    export_key="k",
+                ),
+                rank_order=tuple(range(8)),
+            )
+            w.log_hash()
+            out.append(w)
+        return out
+
+    linked = [{"artifact_0": "64:7"}] * 8
+    assert all(w.hash_state == "one" and not w.refusals for w in run(linked))
+    own = linked[:5] + [{"artifact_0": "64:9"}] + linked[6:]
+    for w in run(own):
+        assert w.hash_state == "differ" and w.refusals == {"gate5": 1}
+        assert _route(w) == (False, None)
+        assert w.counts["serving"] == {"stock:hash_differ": 1}
+    with pytest.raises(
+        RuntimeError, match=r"strict, refusal gate5: gate 5: ranks \[5\]"
+    ):
+        run(own, strict=1)
+
+
+def test_host_phases_of_the_step_reach_a_dry_run_over_its_bound(monkeypatch):
+    """Flash Ruling 193 L897 (L871): a dry run over its bound is logged with
+    the step's host phases (this step's so far and the step before), as the
+    HOSTPHASES report sums them."""
+    from vllm_torchtpu.runner import host_phases as hp
+
+    monkeypatch.setattr(hp, "_EVERY", 1000)
+    monkeypatch.setattr(hp, "_last", None)
+    monkeypatch.setattr(hp, "_cur", {})
+    monkeypatch.setattr(hp, "_prev", {})
+    monkeypatch.setattr(hp, "_samples", {})
+    clock = iter(range(0, 10**9, 1_000_000))
+    monkeypatch.setattr(hp.time, "perf_counter_ns", lambda: next(clock))
+    hp.begin_step()
+    hp.mark("prepare_inputs")
+    hp.mark("prepare_inputs")
+    hp.begin_step()
+    hp.mark("fd_enter")
+    assert hp.step_phases() == (
+        {"idle": 1000, "fd_enter": 1000},
+        {"prepare_inputs": 2000},
+    )
+    warn = []
+    monkeypatch.setattr(
+        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
+    )
+    w = _w0("shadow")
+    w.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+    w._any_rank = lambda over: over
+    w._bound_dry_run(
+        w0_step.Pending("E", None, 64, "serving", [100] * 64), {"dry": (0, 60_000_000)}
+    )
+    (line,) = warn
+    assert line.endswith(
+        "host phases (us) this step before the forward {'idle': 1000, 'fd_enter': "
+        "1000}, the step before {'prepare_inputs': 2000}"
+    )
+    monkeypatch.setattr(hp, "_EVERY", 0)
+    assert hp.step_phases() is None

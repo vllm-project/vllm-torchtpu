@@ -238,6 +238,8 @@ def _w0(f: Fixture, schedule):
         ]
     )
     w.readbacks = {True: 0, False: 0}
+    w.refusals = {}
+    w.strict_error = None
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
