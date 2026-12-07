@@ -22,6 +22,7 @@ the production DCP adapter (set6: ``_prefill_attention(dcp, return_lse)``)
 is also compared against the production replicated kernel once it lands.
 """
 
+import dataclasses
 import inspect
 
 import jax.numpy as jnp
@@ -30,6 +31,8 @@ import pytest
 
 from tests.models.qwen4_exp.experimental.ci_params import ci_cases
 from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
+    DEFAULT_TOL,
+    ON_TPU,
     D,
     check_gated,
     check_pregate,
@@ -37,6 +40,7 @@ from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     combine_rank0_only,
     fault_attend,
     merge_pair,
+    noise_relative_check,
     owner_flipped,
     owner_token_parity,
     prefill_case,
@@ -152,16 +156,43 @@ def check_production_prefill(case, tol=None):
     """Production DCP prefill vs the production replicated prefill, gated and
     pre-gate; per-rank partials vs the f32 reference."""
     kw = {} if tol is None else {"tol": tol}
-    result, _ = run_dcp_attention(case, production_prefill_attend(case), **kw)
+    result, (full_out, _) = run_dcp_attention(
+        case, production_prefill_attend(case), **kw
+    )
     live = np.broadcast_to((case.lengths > 0)[:, None], (len(case.lengths), case.heads))
     gated = production_replicated(case)
     pre = production_replicated(case, pregate=True)
     out_pair = jnp.stack([p[0] for p in result.partial])
     lse_pair = jnp.stack([p[1] for p in result.partial])
     reports = dict(result.reports)
+    failures = []
     for r in range(D):
+        h = case.heads
+        merged = merge_pair(out_pair, lse_pair, r, h)
+        if ON_TPU:
+            # Real kernels: judged against the replicated kernel's own error
+            # vs the exact f32 reference; the gated comparison is report-only.
+            ok, reports[f"noise{r}"] = noise_relative_check(
+                merged[0],
+                pre[r][0],
+                full_out[:, r * h : (r + 1) * h],
+                case.lengths,
+                page_size=case.layout.page_size,
+                rank=r,
+                what="prefill pre-gate",
+            )
+            if not ok:
+                failures.append(r)
+            reports[f"gated{r}"] = check_gated(
+                result.gated[r],
+                gated[r],
+                live,
+                dataclasses.replace(DEFAULT_TOL, max_ulp=np.inf),
+                what=f"prefill gated {r}",
+            )
+            continue
         reports[f"pregate{r}"] = check_pregate(
-            *merge_pair(out_pair, lse_pair, r, case.heads),
+            *merged,
             *pre[r],
             live,
             *([] if tol is None else [tol]),
@@ -174,6 +205,7 @@ def check_production_prefill(case, tol=None):
             *([] if tol is None else [tol]),
             what=f"prefill production DCP rank {r}",
         )
+    assert not failures, f"noise-relative check failed on ranks {failures}: {reports}"
     return reports
 
 

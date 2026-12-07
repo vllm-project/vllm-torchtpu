@@ -43,6 +43,7 @@ from tests.models.qwen4_exp.experimental.kernels.dcp2.dcp2_harness import (
     decode_case,
     fault_attend,
     merge_pair,
+    noise_relative_check,
     owner_flipped,
     owner_of_group,
     owner_token_parity,
@@ -173,27 +174,52 @@ def check_case(case, attend=reference_attend, combine=None, check_partials=True)
         pre = oracle(case, pregate=True)
         out_pair = jax.numpy.stack([p[0] for p in result.partial])
         lse_pair = jax.numpy.stack([p[1] for p in result.partial])
+    # On TPU the real kernels round differently per tile (bf16 P, running
+    # maxima), so DCP is judged against the replicated kernel's own error vs
+    # the exact f32 reference (noise_relative_check); the gated comparisons
+    # are report-only there.
+    report_only = dataclasses.replace(DEFAULT_TOL, max_ulp=np.inf)
+    failures = []
     for r in range(D):
+        h = case.heads
         if check_partials:
             # Before the gate: merged pair vs the replicated route's f32 output.
-            merged = merge_pair(out_pair, lse_pair, r, case.heads)
-            reports[f"pregate_dcp_vs_oracle{r}"] = check_pregate(
-                *merged, *pre[r], live, what=f"pre-gate DCP vs oracle rank {r}"
-            )
-        # The f32 reference agrees with the production replicated route...
-        # (Report-only on TPU: that compares the replicated kernel's own
-        # precision with float32, not DCP.)
+            merged = merge_pair(out_pair, lse_pair, r, h)
+            if ON_TPU:
+                ok, reports[f"noise{r}"] = noise_relative_check(
+                    merged[0],
+                    pre[r][0],
+                    full_out[:, r * h : (r + 1) * h],
+                    case.lengths,
+                    page_size=case.layout.page_size,
+                    rank=r,
+                    what="decode pre-gate",
+                )
+                if not ok:
+                    failures.append(r)
+            else:
+                reports[f"pregate_dcp_vs_oracle{r}"] = check_pregate(
+                    *merged, *pre[r], live, what=f"pre-gate DCP vs oracle rank {r}"
+                )
+        # The f32 reference vs the production replicated route (report-only on
+        # TPU: that is the replicated kernel's own precision, not DCP)...
         reports[f"oracle_vs_ref{r}"] = check_gated(
             ref_gated[r],
             gated[r],
             live,
-            dataclasses.replace(DEFAULT_TOL, max_ulp=np.inf) if ON_TPU else DEFAULT_TOL,
+            report_only if ON_TPU else DEFAULT_TOL,
             what=f"reference vs oracle rank {r}",
         )
-        # ...and the DCP output agrees with the production replicated route.
+        # ...and the DCP output vs the production replicated route (on TPU
+        # judged by the noise-relative rule above, reported here).
         reports[f"dcp_vs_oracle{r}"] = check_gated(
-            result.gated[r], gated[r], live, what=f"DCP vs oracle rank {r}"
+            result.gated[r],
+            gated[r],
+            live,
+            report_only if ON_TPU else DEFAULT_TOL,
+            what=f"DCP vs oracle rank {r}",
         )
+    assert not failures, f"noise-relative check failed on ranks {failures}: {reports}"
     return reports
 
 

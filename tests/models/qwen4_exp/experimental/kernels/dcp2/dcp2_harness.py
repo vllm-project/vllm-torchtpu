@@ -450,8 +450,11 @@ class Tolerance:
 
 CPU_TOL = Tolerance()
 # Real kernels: the replicated and per-rank kernels see different tiles and
-# running maxima, so bf16 rounding inside the kernels differs; held to the
-# same 2-ulp gated bar, with fp32-level checks relaxed to kernel precision.
+# running maxima, so bf16 rounding inside the kernels differs. A fixed bar
+# does not hold there (decode and prefill partials exceed 4e-3 on a few
+# elements, the same as the replicated kernel does against f32), so attention
+# values are judged by noise_relative_check; these tolerances only set its
+# "beyond tol" counts and the ulp floor of the report-only gated checks.
 TPU_TOL = Tolerance(rtol=4e-3, atol=4e-3, lse_atol=1e-3, pregate_rel=4e-3)
 DEFAULT_TOL = TPU_TOL if ON_TPU else CPU_TOL
 
@@ -481,8 +484,19 @@ def assert_no_nan(x, what):
     assert not len(bad), f"{what}: NaN leaked at {bad[:5].tolist()} ({len(bad)} total)"
 
 
-def check_partial(out, lse, ref_out, ref_lse, kv_lens, tol=DEFAULT_TOL, what="partial"):
-    """One rank's (out, lse) vs the f32 reference restricted to owned keys."""
+def check_partial(
+    out,
+    lse,
+    ref_out,
+    ref_lse,
+    kv_lens,
+    tol=DEFAULT_TOL,
+    what="partial",
+    values=not ON_TPU,
+):
+    """One rank's (out, lse) vs the f32 reference restricted to owned keys.
+    ``values=False`` (TPU): contract checks only (no NaN, empty rows 0/-inf,
+    finite owned lse); value error is judged by ``noise_relative_check``."""
     out = np.asarray(out)
     lse = np.asarray(lse)
     assert out.dtype == np.float32 and lse.dtype == np.float32, (out.dtype, lse.dtype)
@@ -495,6 +509,8 @@ def check_partial(out, lse, ref_out, ref_lse, kv_lens, tol=DEFAULT_TOL, what="pa
     )
     assert np.all(np.isfinite(lse[~empty])), f"{what}: owned rows need finite lse"
     ref_out, ref_lse = np.asarray(ref_out), np.asarray(ref_lse)
+    if not values:
+        return diff_report(out, ref_out)
     np.testing.assert_allclose(out, ref_out, rtol=tol.rtol, atol=tol.atol, err_msg=what)
     fin = np.isfinite(ref_lse)
     np.testing.assert_array_equal(np.isfinite(lse), fin, f"{what} lse support")
@@ -770,7 +786,7 @@ def run_dcp_attention(
         case.full_pool,
         **opts,
     )
-    if check_partials:
+    if check_partials and not ON_TPU:
         reports["combined_f32"] = check_combined_prenorm(
             out_pair, lse_pair, np.asarray(full_out), np.asarray(full_lse), tol
         )
@@ -816,6 +832,100 @@ def check_pregate(
         1.0, float(np.abs(le).max(initial=1))
     ), f"{what}: {rep}"
     return rep
+
+
+def _row_errors(x, exact):
+    """Per (row, head): max_d |x - exact| / max_d |exact|."""
+    x = np.asarray(x, np.float64)
+    exact = np.asarray(exact, np.float64)
+    return np.abs(x - exact).max(-1) / np.maximum(np.abs(exact).max(-1), 1e-30)
+
+
+def noise_relative_check(
+    dcp_out,
+    rep_out,
+    exact_out,
+    lengths,
+    *,
+    page_size,
+    ratio=4,
+    rank=0,
+    factor=2.0,
+    pct=99.99,
+    tol=DEFAULT_TOL,
+    what="noise",
+):
+    """TPU pass rule: the DCP merged pre-gate output may not be materially
+    worse than the replicated kernel against the same exact (f32 HIGHEST)
+    reference: p``pct`` of the per-row-normalized error <= ``factor`` x the
+    replicated kernel's, and no structural clustering of the outliers (rows
+    whose DCP error exceeds ``factor`` x the replicated p``pct``) at B / 2B
+    owner edges, in partial tail groups, on one head or one owner rank.
+    Prints one ``SUMMARY`` line; returns (ok, report)."""
+    lengths = np.asarray(lengths)
+    live = np.broadcast_to((lengths > 0)[:, None], np.asarray(exact_out).shape[:2])
+    e_d = _row_errors(dcp_out, exact_out)
+    e_r = _row_errors(rep_out, exact_out)
+    p_d = float(np.percentile(e_d[live], pct)) if live.any() else 0.0
+    p_r = float(np.percentile(e_r[live], pct)) if live.any() else 0.0
+    exact = np.asarray(exact_out, np.float64)
+
+    def beyond(x):
+        err = np.abs(np.asarray(x, np.float64) - exact)
+        return int((err > tol.atol + tol.rtol * np.abs(exact))[live].sum())
+
+    limit = factor * p_r + 1e-6
+    out = live & (e_d > limit)
+    rows, heads = np.nonzero(out)
+    t = lengths - 1
+    b = page_size
+    feats = {
+        "B_edge": (t % b < ratio) | (t % b >= b - ratio),
+        "2B_mid": np.abs(t % (2 * b) - b) < ratio,
+        "tail_group": lengths % ratio != 0,
+        "owner1": (t // b) % 2 == 1,
+    }
+    live_rows = lengths > 0
+    clusters = {}
+    structural = []
+    for name, f in feats.items():
+        fo = float(f[rows].mean()) if len(rows) else 0.0
+        fa = float(f[live_rows].mean()) if live_rows.any() else 0.0
+        clusters[name] = (round(fo, 3), round(fa, 3))
+        concentrated = fo >= 0.5 and fo >= 3 * fa
+        if name == "owner1":
+            concentrated = (fo >= 0.9 and fa <= 0.7) or (fo <= 0.1 and fa >= 0.3)
+        if len(rows) >= 5 and concentrated:
+            structural.append(name)
+    h = np.asarray(exact_out).shape[1]
+    head_share = np.bincount(heads, minlength=h) / max(1, len(heads))
+    clusters["head_share"] = [round(float(x), 3) for x in head_share]
+    if len(heads) >= 5 and h > 1 and head_share.max() >= 0.8:
+        structural.append("head")
+    ok = p_d <= limit and not structural
+    rep = dict(
+        dcp_p=p_d,
+        rep_p=p_r,
+        ratio=p_d / max(p_r, 1e-30),
+        dcp_max=float(e_d[live].max(initial=0)),
+        rep_max=float(e_r[live].max(initial=0)),
+        dcp_beyond_tol=beyond(dcp_out),
+        rep_beyond_tol=beyond(rep_out),
+        n_outlier_rows=int(len(rows)),
+        clusters=clusters,
+        outlier_rows=sorted(set(rows.tolist()))[:12],
+    )
+    test = os.environ.get("PYTEST_CURRENT_TEST", "?").split(" ")[0]
+    tag = "PASS" if ok else ("FAIL STRUCTURAL" if structural else "FAIL")
+    print(
+        f"SUMMARY {test} rank{rank} {tag} {what}: p{pct} dcp={p_d:.3e} rep={p_r:.3e} "
+        f"ratio={rep['ratio']:.2f} max dcp={rep['dcp_max']:.3e} "
+        f"rep={rep['rep_max']:.3e} beyond_tol dcp={rep['dcp_beyond_tol']} "
+        f"rep={rep['rep_beyond_tol']} outlier_rows={len(set(rows.tolist()))} "
+        f"structural={structural} clusters={clusters}",
+        flush=True,
+    )
+    return ok, rep
 
 
 def replicated_gated(case, full_out, full_lse):

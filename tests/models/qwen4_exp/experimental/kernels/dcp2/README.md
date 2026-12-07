@@ -9,14 +9,15 @@ Two simulated ranks run the DCP path on projections of a replicated pool: the ow
 - combine: `qsa_rpa.dcp_combine(out_pair [2,T,2H,Dh], lse_pair [2,T,2H], gate [T,H,Dh], rank_i32[1]) -> bf16 [T,H,Dh]`.
 
 **Tolerance.** Writes, ownership and per-rank compacted metadata must match exactly (raw bytes / ints). Attention is not bit-equal because the split softmax reorders the sums:
-- Pre-gate f32 merge vs the replicated route's `return_lse` output: err / max|head vector| <= 1e-4 (CPU) or 4e-3 (TPU).
-- Gated bf16 <= 2 ulps. The kernels round twice (`bf16(out)`, then `bf16(bf16(out) * bf16(sigmoid(gate)))`), so a 1-ulp flip of `bf16(out)` can become 2 ulps after the gate.
+- Pre-gate f32 merge vs the replicated route's `return_lse` output: err / max|head vector| <= 1e-4 (CPU).
+- On TPU (real Mosaic kernels) the rule is noise-relative: against an exact f32 reference, the p99.99 of the DCP per-row-normalized pre-gate error must be <= 2x the replicated kernel's, and the outliers must not cluster at B/2B edges, in tail groups, on one head or on one owner rank (`noise_relative_check`, one `SUMMARY` line per check). The per-rank partials keep the contract checks (no NaN, empty rows 0 / lse -inf); the gated comparisons are report-only.
+- Gated bf16 <= 2 ulps (CPU). The kernels round twice (`bf16(out)`, then `bf16(bf16(out) * bf16(sigmoid(gate)))`), so a 1-ulp flip of `bf16(out)` can become 2 ulps after the gate.
 - Any NaN fails.
 
 **Poison.** Unallocated pages and the replicated layout's pages are NaN. On CPU, the null page 0 and rows past the sequence end hold 448: they may be loaded and masked, and the CPU RPA stand-in multiplies by 0. With `DCP2_HARNESS_DEVICE=tpu` they are NaN (0x7F) too.
 
 **Run (CPU):** `PYTHONPATH=src python3 -m pytest -q tests/models/qwen4_exp/experimental/kernels/dcp2`. Pallas kernels run in interpret mode; batched RPA uses the CPU stand-in `conftest.reference_rpa_lse`.
-**Run (TPU):** the TPU lane (`-m tpu_test`) runs it through `test_dcp2_tpu_lane.py`; by hand: `DCP2_HARNESS_DEVICE=tpu python3 -m pytest -q tests/models/qwen4_exp/experimental/kernels/dcp2/test_dcp2_tpu.py`. This uses the real Mosaic kernels.
+**Run (TPU):** the TPU lane (`-m tpu_test`) runs it through `test_dcp2_tpu_lane.py`; by hand: `DCP2_HARNESS_DEVICE=tpu python3 -m pytest -q -s tests/models/qwen4_exp/experimental/kernels/dcp2/test_dcp2_tpu.py`. This uses the real Mosaic kernels.
 
 **Tests**
 - `test_dcp2_writes.py` (c): owned writes are byte-exact (whole-row and paired slots 0/1, fused writer, 2048-token chunk); compressed keys and rings stay replicated. Fault controls: unowned writes, flipped owner, B-span.
