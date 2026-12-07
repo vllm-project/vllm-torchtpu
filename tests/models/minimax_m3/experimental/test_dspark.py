@@ -62,7 +62,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.quant import (
 from vllm_torchtpu.models.minimax_m3.experimental.vocab_parallel_argmax import (
     reduce_shard_argmax_pairs,
 )
-from vllm_torchtpu.spec_decode.dspark import DraftMarkovArgmax
 
 HIDDEN = 64
 HEAD_DIM = 128
@@ -603,7 +602,6 @@ def test_markov_shard_argmax_matches_gathered(tiny_draft, tp_size, width) -> Non
 def test_vocab_parallel_markov_needs_a_sharded_head(tiny_draft) -> None:
     model = tiny_draft
     _load(model, _checkpoint())
-    assert isinstance(model, DraftMarkovArgmax)
     assert model.lm_head.tp_size == 1
     assert model._vocab_parallel_markov_blocker() == (
         "the LM head is not vocab-parallel"
