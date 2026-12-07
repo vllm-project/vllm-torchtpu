@@ -261,6 +261,37 @@ class Qwen4ExpExportableLLM:
         self._model._export_mk_segments = self._segments
         self._model._export_mk_whole = self._whole
 
+        if self._has_mtp and self._mtp_draft is not None:
+            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import (
+                MkDraft,
+            )
+            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
+                Qwen38GdnPoolLayout,
+            )
+
+            mtp_attn = self._mtp_draft.model.layers[0].self_attn
+            mtp_attn.main_cache_name = mtp_attn.prefix
+            mtp_attn.compressed_cache_name = mtp_attn.prefix + ".compressed_k"
+            dummy_pool = torch.empty(
+                (2, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
+                dtype=torch.float8_e4m3fn,
+                device=mtp_attn.k_norm.weight.device,
+            )
+            norm_eps = float(mtp_attn.q_norm.variance_epsilon)
+            rotary_dim = int(getattr(mtp_attn, "rotary_dim", 64))
+            self._mk_draft = MkDraft(
+                self._mtp_draft,
+                g,
+                self._mesh,
+                Qwen38GdnPoolLayout.from_pool(dummy_pool),
+                dummy_pool,
+                budget=budget,
+                max_groups=max_groups,
+                norm_eps=norm_eps,
+                rotary_dim=rotary_dim,
+            )
+            self._mtp_draft.model.mk_draft = self._mk_draft
+
     # ------------------------------------------------------------------ contract metadata
     def compile_env(self) -> dict[str, bool]:
         return dict(QWEN4_EXP_COMPILE_ENV)
@@ -727,6 +758,10 @@ class Qwen4ExpExportableLLM:
         """Runs Qwen4Exp's MTP drafter over ``mtp_pool`` for ``k`` steps."""
         from vllm.forward_context import set_forward_context
 
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_draft import (
+            LOOP_T,
+            STEP0_T,
+        )
         from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.shard_argmax import (
             greedy_draft_token,
         )
@@ -743,18 +778,23 @@ class Qwen4ExpExportableLLM:
         bt_2d = block_tables.reshape(cfg.max_num_seqs, pages_per_seq)
         ring, main, comp = self._layout.mtp_tables(bt_2d)
 
-        mtp_attn = mtp.layers[0].self_attn
+        mtp_attn = mtp.model.layers[0].self_attn
         mtp_attn.bind_pool(
             mtp_view,
             compressed_owner=(mtp_attn.prefix + ".compressed_k", 0),
             main_owner=(mtp_attn.prefix, -1),
         )
+        qsl = query_start_loc.to(torch.int32)
+        q_lens = qsl[1:] - qsl[:-1]
+        step0_seq_lens = kv_lens.to(torch.int32) + q_lens
         attn_md = {
+            mtp_attn.prefix: AttentionMetadata(
+                query_start_loc=qsl,
+                seq_lens=step0_seq_lens,
+                block_tables=main.reshape(-1),
+            ),
             mtp_attn.prefix + ".raw_ring": AttentionMetadata(
                 block_tables=ring.reshape(-1),
-            ),
-            mtp_attn.main_cache_name: AttentionMetadata(
-                block_tables=main.reshape(-1),
             ),
             mtp_attn.compressed_cache_name: AttentionMetadata(
                 block_tables=comp.reshape(-1),
@@ -769,28 +809,74 @@ class Qwen4ExpExportableLLM:
         target_weights = {
             name: val for name, val in weights.items() if not name.startswith("mtp.")
         }
+        bucket_size = int(input_ids.shape[0])
+        use_mk_draft = (
+            self._mk_draft is not None
+            and bucket_size <= _WHOLESTEP_MAX_ROWS
+            and bucket_size % STEP0_T == 0
+        )
+        if use_mk_draft:
+            object.__setattr__(self._mk_draft, "pool", mtp_view)
+
         tokens: list[torch.Tensor] = []
+        idx = last_token_indices.to(torch.int64).clamp(0, bucket_size - 1)
+        loop_starts = torch.arange(
+            cfg.max_num_seqs + 1, dtype=torch.int32, device=positions.device
+        )
         with (
-            universal_adapter._weights_bound_in_place(self._model, target_weights),
+            universal_adapter._weights_bound_in_place(
+                self._model, self._expand_aliases(target_weights)
+            ),
             universal_adapter._weights_bound_in_place(mtp, mtp_weights),
             set_forward_context(attn_md, self._vllm_config),
         ):
-            # Step 0: over all tokens in bucket, then gather at last_token_indices.
-            out0 = mtp(input_ids, positions, aux_hidden_states)
-            last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
-            idx = last_token_indices.to(torch.int64).clamp(0, input_ids.shape[0] - 1)
-            tok = greedy_draft_token(mtp, last_h[idx]).to(torch.int32)
-            tokens.append(tok)
-            cur_h = carry_h[idx]
-            cur_pos = positions[idx]
-            cur_kv = kv_lens.to(torch.int32) + 1
-            for step_i in range(1, k):
-                cur_pos = cur_pos + 1
-                cur_kv = cur_kv + (1 if step_i > 1 else 0)
-                out_i = mtp(tok, cur_pos, cur_h, spec_step_idx=step_i)
-                lh, cur_h = out_i if isinstance(out_i, tuple) else (out_i, out_i)
-                tok = greedy_draft_token(mtp, lh).to(torch.int32)
+            if use_mk_draft:
+                carry0, tok0 = mtp.mk_draft_step(
+                    input_ids,
+                    positions,
+                    aux_hidden_states,
+                    STEP0_T,
+                    starts=qsl,
+                    seq_lens=step0_seq_lens,
+                )
+                tok = tok0[idx].to(torch.int32)
                 tokens.append(tok)
+                cur_h = carry0[idx]
+                cur_pos = positions[idx]
+                cur_seq = step0_seq_lens
+                for _ in range(1, k):
+                    cur_pos = cur_pos + 1
+                    cur_seq = cur_seq + 1
+                    cur_h, tok = mtp.mk_draft_step(
+                        tok,
+                        cur_pos,
+                        cur_h,
+                        LOOP_T,
+                        starts=loop_starts,
+                        seq_lens=cur_seq,
+                    )
+                    tok = tok.to(torch.int32)
+                    tokens.append(tok)
+            else:
+                out0 = mtp(input_ids, positions, aux_hidden_states)
+                last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
+                tok = greedy_draft_token(mtp, last_h[idx]).to(torch.int32)
+                tokens.append(tok)
+                cur_h = carry_h[idx]
+                cur_pos = positions[idx]
+                cur_seq = step0_seq_lens
+                for step_i in range(1, k):
+                    cur_pos = cur_pos + 1
+                    cur_seq = cur_seq + 1
+                    attn_md[mtp_attn.prefix] = AttentionMetadata(
+                        query_start_loc=loop_starts,
+                        seq_lens=cur_seq,
+                        block_tables=main.reshape(-1),
+                    )
+                    out_i = mtp(tok, cur_pos, cur_h, spec_step_idx=step_i)
+                    lh, cur_h = out_i if isinstance(out_i, tuple) else (out_i, out_i)
+                    tok = greedy_draft_token(mtp, lh).to(torch.int32)
+                    tokens.append(tok)
 
         draft_tokens = torch.stack(tokens, dim=1)
         return [mtp_view.reshape(mtp_pool.shape)], draft_tokens
