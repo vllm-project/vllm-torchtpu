@@ -726,7 +726,7 @@ def _qb_rope_pair_kernel(
     coeff_ref[0] = cos_lanes
     coeff_ref[1] = sin_lanes
 
-    def matmul(p, streamed):
+    def matmul(p, parity, streamed):
         if streamed:
             weight_copy(p).wait()
             weights = weight_ref.at[p - staged]
@@ -734,19 +734,19 @@ def _qb_rope_pair_kernel(
             columns = pl.multiple_of(p * 2 * head_dim, 2 * head_dim)
             weights = head_ref.at[:, pl.ds(columns, 2 * head_dim)]
         for h in range(2):
-            products_ref[p % 2, h] = jnp.dot(
+            products_ref[parity, h] = jnp.dot(
                 encoded_ref[...],
                 weights[:, pl.ds(h * head_dim, head_dim)],
                 preferred_element_type=jnp.float32,
             )
 
-    def post(p):
+    def post(p, parity):
         """Scale, round, rotate and pack pair p, then start its copies."""
         head0 = (first_pair + p) * 2
         halves = []
         for h in range(2):
             columns = pl.ds(pl.multiple_of((head0 + h) * head_dim, head_dim), head_dim)
-            projected = products_ref[p % 2, h] * row_scale_ref[...]
+            projected = products_ref[parity, h] * row_scale_ref[...]
             projected = (projected * scale_ref[columns][None, :]).astype(jnp.bfloat16)
             tail = projected[:, -_LANE:].astype(jnp.float32)
             partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
@@ -774,24 +774,38 @@ def _qb_rope_pair_kernel(
         local_copy.wait()
         remote_copy.wait_send()
 
+    def step(p, parity, streamed, reuse):
+        if reuse:
+            reclaim(p - 1)
+        matmul(p, parity, streamed)
+        post(p - 1, 1 - parity)
+
     def steps(first, last, streamed, reuse):
         """Pairs [first, last): each one's dots beside the previous pair's
-        epilogue; ``reuse``: the previous pair's slot was used before."""
+        epilogue; ``reuse``: the previous pair's slot was used before. A loop
+        body takes two pairs, so the products buffer each one writes and the
+        one its epilogue reads have static indices: with ``p % 2`` the
+        compiler cannot tell them apart and keeps the dots after the
+        epilogue's loads."""
+        if last <= first:
+            return
+        parity = first % 2
 
-        def step(p, _):
-            if reuse:
-                reclaim(p - 1)
-            matmul(p, streamed)
-            post(p - 1)
+        def two(k, _):
+            p = first + 2 * k
+            step(p, parity, streamed, reuse)
+            step(p + 1, 1 - parity, streamed, reuse)
 
-        jax.lax.fori_loop(first, last, step, None)
+        jax.lax.fori_loop(0, (last - first) // 2, two, None)
+        if (last - first) % 2:
+            step(last - 1, (last - 1) % 2, streamed, reuse)
 
-    matmul(0, staged == 0)
+    matmul(0, 0, staged == 0)
     steps(1, staged, False, False)
     steps(max(staged, 1), slots + 1, True, False)
     steps(slots + 1, pairs, True, True)
     reclaim(pairs - 1)
-    post(pairs - 1)
+    post(pairs - 1, (pairs - 1) % 2)
     for p in range(max(pairs - slots, 0), pairs):
         local_copy, remote_copy = pair_copies(p)
         local_copy.wait()
