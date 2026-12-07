@@ -283,6 +283,7 @@ def load_head(
     ckpt_idx: int,
     v: int,
     *,
+    n_v: int,
     d_k: int,
     fmt: RecurrentStateFormat,
     scale_row: jax.Array,
@@ -291,10 +292,11 @@ def load_head(
     """Loads one packed FP8 head `v` from `slot_ref` as `[d_k, d_v]` float32."""
     if fmt != RecurrentStateFormat.FP8:
         raise ValueError(f"load_head requires FP8; got {fmt!r}.")
+    _check_positive("n_v", n_v)
+    if not (0 <= v < n_v):
+        raise ValueError(f"Head index v must be in 0..{n_v - 1}; got {v}.")
     _validate_slot_indices(slot_ref, seq_idx, ckpt_idx)
     rph = data_rows_per_head(fmt, d_k)
-    if v < 0:
-        raise ValueError(f"Head index v must be non-negative; got {v}.")
     row0 = v * rph
     if row0 + rph > slot_ref.shape[2]:
         raise ValueError(
@@ -405,6 +407,7 @@ def unpack_slot_to_carry(
                 0,
                 0,
                 v,
+                n_v=n_v,
                 d_k=d_k,
                 fmt=fmt,
                 scale_row=scale_tile[i : i + 1, :],
@@ -589,6 +592,7 @@ class RecurrentStateStream:
                 s,
                 0,
                 v,
+                n_v=self._n_v,
                 d_k=self._d_k,
                 fmt=self._fmt,
                 scale_row=self._scale_row(s, v),

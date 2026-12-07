@@ -781,6 +781,7 @@ class RecurrentStateTest(parameterized.TestCase):
                 0,
                 0,
                 0,
+                n_v=8,
                 d_k=128,
                 fmt=rs.RecurrentStateFormat.F32,
                 scale_row=jnp.ones((1, 128), jnp.float32),
@@ -896,22 +897,55 @@ class RecurrentStateTest(parameterized.TestCase):
             rs.load_scale_tile(valid_slot, -1, 0, 0, n_v=8, d_k=128, fmt=fp8)
         with self.assertRaisesRegex(ValueError, "ckpt_idx"):
             rs.load_scale_tile(valid_slot, 0, 1, 0, n_v=8, d_k=128, fmt=fp8)
-        with self.assertRaisesRegex(ValueError, "non-negative"):
+        with self.assertRaisesRegex(ValueError, "n_v must be positive"):
+            rs.load_head(
+                valid_slot,
+                0,
+                0,
+                0,
+                n_v=0,
+                d_k=128,
+                fmt=fp8,
+                scale_row=jnp.ones((1, 128), jnp.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "Head index v"):
             rs.load_head(
                 valid_slot,
                 0,
                 0,
                 -1,
+                n_v=8,
                 d_k=128,
                 fmt=fp8,
                 scale_row=jnp.ones((1, 128), jnp.float32),
             )
+        # At n_v=32, d_k=128, scale rows occupy rows 1024..1055 (1 head tall);
+        # v=32 must fail instead of reading the scale rows as packed FP8 data.
+        slot_32 = cast(
+            jax.Ref,
+            _FakeSlotRef(
+                jnp.zeros((1, 1, rs.packed_rows(fp8, 32, 128), 128), jnp.uint32)
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "Head index v"):
+            rs.load_head(
+                slot_32,
+                0,
+                0,
+                32,
+                n_v=32,
+                d_k=128,
+                fmt=fp8,
+                scale_row=jnp.ones((1, 128), jnp.float32),
+            )
+        short_slot = cast(jax.Ref, _FakeSlotRef(jnp.zeros((1, 1, 16, 128), jnp.uint32)))
         with self.assertRaisesRegex(ValueError, "exceeds slot rows"):
             rs.load_head(
-                valid_slot,
+                short_slot,
                 0,
                 0,
-                9,
+                0,
+                n_v=8,
                 d_k=128,
                 fmt=fp8,
                 scale_row=jnp.ones((1, 128), jnp.float32),
