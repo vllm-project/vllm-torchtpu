@@ -170,6 +170,13 @@ def test_parse_rows_and_runner_bucket():
     assert mk_engine.padded_rows([16, 32, 64, 96, 128, 160], 96) == 96
 
 
+def _host_table(reqs, width, block=7):
+    """The input batch's block tables, one a KV cache group: every entry
+    `block`, so no admitted step writes block 0, the pools' zero page."""
+    t = torch.full((reqs, width), block, dtype=torch.int32)
+    return [types.SimpleNamespace(get_cpu_tensor=lambda: t)]
+
+
 def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
     """begin_step counts a decline at once; an admitted step is counted when
     try_forward runs its program."""
@@ -185,6 +192,9 @@ def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
     eng.readback_at, eng._pending_reqs = set(), 0
     eng.steps = {128: lambda ids, pos, scratch: ids * 0 + 7}
     eng.scratch, eng.md_layer = [], "L0"
+    eng.geometry = MT.TableGeometry.for_cap(
+        ctx_cap=131072, num_pages=4096, page=256, dcp=1, interleave=1, member=0
+    )
     md = types.SimpleNamespace(
         query_start_loc=torch.zeros(49),
         seq_lens=torch.zeros(48),
@@ -197,6 +207,7 @@ def test_engine_counts_declines_and_runs_admitted_steps(monkeypatch):
         req_id_to_index={r: i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.full(32, 86000),
         num_prompt_tokens=np.full(32, 83968),
+        block_table=_host_table(32, 512),
     )
     runner = types.SimpleNamespace(
         input_batch=ib, num_tokens_paddings=[64, 96, 128, 160]
@@ -3084,6 +3095,7 @@ def _order_engine(monkeypatch, seqs, bucket=64, ireq=4, own_scan=True):
         req_id_to_index={r: i for i, r in enumerate(ids)},
         num_computed_tokens_cpu=np.asarray(seqs) - 4,
         num_prompt_tokens=np.full(n, 1024),
+        block_table=_host_table(n, 1024),
     )
     runner = types.SimpleNamespace(input_batch=ib, num_tokens_paddings=[bucket])
     sched = types.SimpleNamespace(

@@ -1624,6 +1624,53 @@ class TestTPURaidenConnectorScheduler:
         load = consumer.reqs_to_load[req.request_id]
         assert load.mamba_state_block_ids == [11]
 
+    @pytest.mark.parametrize("mk_engine", [False, True])
+    def test_stage3_consumer_fill_off_the_null_block(self, monkeypatch, mk_engine):
+        """With TPU_MK_ENGINE the decode fill refuses a destination page on
+        block 0, the pools' zero page the decode megakernel reads; without it
+        the fill takes the pages as before."""
+        from vllm_torchtpu import mk_envs
+
+        monkeypatch.setattr(mk_envs, "TPU_MK_ENGINE", mk_engine, raising=False)
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
+        consumer._stage3_fa_group_index = 0
+        consumer._stage3_mamba_group_indices = []
+
+        def fill(req_id, pages):
+            req = MagicMock()
+            req.request_id = req_id
+            req.num_prompt_tokens = 33
+            req.kv_transfer_params = {
+                "req_id": f"{req_id}-src",
+                "uuid": 995,
+                "num_tokens": 32,
+                "src_controller_address": "prefill-controller.test:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "producer-engine",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 1,
+                "dst_tp_size": 1,
+                "dst_dcp_size": 1,
+            }
+            blocks = MagicMock()
+            blocks.get_block_ids.return_value = (pages,)
+            consumer.update_state_after_alloc(req, blocks, 32)
+
+        fill("on-real-pages", [200, 201])
+        assert consumer.reqs_to_load["on-real-pages"].local_block_ids == [200, 201]
+        if mk_engine:
+            with pytest.raises(
+                AssertionError, match="the prefill-to-decode fill writes block 0"
+            ):
+                fill("on-the-null-block", [200, 0])
+            assert "on-the-null-block" not in consumer.reqs_to_load
+        else:
+            fill("on-the-null-block", [200, 0])
+            assert consumer.reqs_to_load["on-the-null-block"].local_block_ids == [
+                200,
+                0,
+            ]
+
     @pytest.mark.parametrize("hybrid", [False, True])
     def test_stage3_consumer_prefix_hit_pulls_suffix_pages_only(self, hybrid):
         req = MagicMock()

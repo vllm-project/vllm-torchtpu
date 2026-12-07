@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Step admission, runtime tables, share order and union flags of the decode
 megakernel adapter.
 
@@ -68,6 +80,31 @@ from vllm_torchtpu.runner.share_order import share_order as share_order
 
 # Rows a verify request carries: its last accepted token plus K = 3 drafts.
 ROWS_PER_REQ = 4
+
+# The pools' zero page. Block 0 of every pool of a backbone layer is the
+# allocator's null block (vLLM v1 BlockPool.null_block, the first block its
+# free queue pops at init, vllm/v1/core/block_pool.py:188-191, which no
+# request's block table names) and holds all-zero words in the pool's stored
+# form, its latent rows (nope), its packed rotary words (rope) and, on a
+# selecting layer, its index rows (index), for the pool's life: the
+# megakernel's gather reads it for its padding slots, and row quarantine
+# stage 2 reads it zero (`MkEngine.page0_nonzero`, over the same pools). Its
+# writers:
+# - the step's page write and staged scatter: `fill_tables` drops every row on
+#   it, and each admitted step's host block table rows for its written
+#   positions are held off it (`MkEngine._writes_off_null_page`);
+# - the prefill-to-decode fill of the decode pools (tpu_connector
+#   `_update_stage3_state_after_alloc`, the destination pages of the
+#   allocator's `blocks.get_block_ids()`) and
+#   the offload restore (raiden_connector's device blocks from the scheduler's
+#   load spec): `assert_off_null_page` at each, with TPU_MK_ENGINE;
+# - dummy runs, over zero block tables: the runner's stock warmups and the
+#   megakernel's own all come before `MkEngine.warmup`'s last act, which zeroes
+#   it (`zero_null_page`) and reads it zero (`null_page_refusal`), refusing the
+#   bind by name otherwise; the first served step refuses the engine if any
+#   forward ran in between, and the bind refuses data or pipeline parallelism,
+#   whose idle steps and chunk profile run dummy forwards after warmup.
+NULL_PAGE = 0
 
 DECLINE_REASONS = (
     "off",
@@ -433,11 +470,13 @@ def fill_tables(
 
     cyc = g.dcp * g.interleave
     owner = (row_pos % cyc) // g.interleave
-    mine = live_row & (owner == mem)
     own_idx = (row_pos // cyc) * g.interleave + row_pos % g.interleave
     vpage = torch.clamp(own_idx // g.page, 0, g.width - 1)
     # One flat index: gathers here take a single int32 index tensor.
     page = ptab.reshape(-1)[torch.clamp(q, 0, R - 1) * g.width + vpage]
+    # Page 0 is the allocator's null block, the pools' zero page (NULL_PAGE): a
+    # row on it (a dummy run's request, whose block table is zeros) writes nothing.
+    mine = live_row & (owner == mem) & (page != NULL_PAGE)
     slot = own_idx % g.page
     row = page * g.page + slot
     rope_row = page * (g.page // 8) + slot // 8
@@ -554,8 +593,13 @@ def engine_write_rows(
     slot = (offset // cycle) * g.interleave + offset % g.interleave
     local = torch.remainder(block_tables.to(i32), g.num_pages).reshape(S, -1)
     vpage = torch.clamp(pos // vsize, 0, local.shape[1] - 1)
-    ok = valid & (owner == (g.member if member is None else member))
     page = local.reshape(-1)[seq_id * local.shape[1] + vpage]
+    # (the null block's rows write nothing, as `fill_tables` lays the page write)
+    ok = (
+        valid
+        & (owner == (g.member if member is None else member))
+        & (page != NULL_PAGE)
+    )
     return torch.where(ok, page * g.page + slot, torch.full_like(page, -1))
 
 
@@ -590,6 +634,72 @@ def dummy_write_pages(
             if vp < bt.shape[1]:
                 pages.add(int(bt[q, vp]) % g.num_pages)
     return sorted(pages)
+
+
+def assert_off_null_page(block_ids, what: str) -> None:
+    """Refuses a write into the pools' zero page: `block_ids` (host ints) a
+    writer of `what` aims at must not name block NULL_PAGE."""
+    ids = [int(b) for b in block_ids]
+    if NULL_PAGE in ids:
+        raise AssertionError(
+            f"{what} writes block {NULL_PAGE}, the null block the pools keep "
+            f"zero (at {ids.index(NULL_PAGE)} of {len(ids)} blocks)"
+        )
+
+
+def null_block_id() -> int:
+    """The block id vLLM's allocator keeps as its null block: a two-block
+    BlockPool's `null_block` (vllm/v1/core/block_pool.py:188-191)."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    return int(BlockPool(2, False, 1).null_block.block_id)
+
+
+def null_page_words(layer_pools) -> list[tuple[int, str, int]]:
+    """(layer, pool, non-zero bytes) of block NULL_PAGE of every pool of
+    `layer_pools` (`LayerPools`' nope, rope and index) whose bytes there are
+    not all zero."""
+    out = []
+    for lp in layer_pools:
+        for what, t in lp.pools.items():
+            # (read on the host: a device-side dtype view of a pool is a copy)
+            n = int(
+                torch.count_nonzero(t[NULL_PAGE].cpu().contiguous().view(torch.uint8))
+            )
+            if n:
+                out.append((int(lp.layer), what, n))
+    return out
+
+
+def null_page_refusal(layer_pools) -> str | None:
+    """Why the engine may not serve with these pools (the allocator's null block
+    is not block NULL_PAGE, or block NULL_PAGE of a pool holds a non-zero
+    byte), or None."""
+    nb = null_block_id()
+    if nb != NULL_PAGE:
+        return f"the allocator's null block is block {nb}, not {NULL_PAGE}"
+    bad = null_page_words(layer_pools)
+    if bad:
+        li, what, n = bad[0]
+        return (
+            f"block {NULL_PAGE} of layer {li}'s {what} pool holds {n} non-zero "
+            f"bytes ({len(bad)} pools)"
+        )
+    return None
+
+
+def zero_null_page(layer_pools) -> int:
+    """Block NULL_PAGE of every pool of `layer_pools` (nope, rope and index)
+    set to zero words (the runner's stock warmups write it through their zero
+    block tables); the pools zeroed."""
+    n = 0
+    for lp in layer_pools:
+        for t in lp.pools.values():
+            # (zeros made on the host and uploaded: uint32 and float8 have no
+            # device fill kernel, as the engine makes its pools)
+            t[NULL_PAGE].copy_(torch.zeros(t.shape[1:], dtype=t.dtype).to(t.device))
+            n += 1
+    return n
 
 
 def check_counts(
