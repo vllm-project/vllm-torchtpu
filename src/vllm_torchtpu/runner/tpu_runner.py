@@ -5413,6 +5413,8 @@ class TPUModelRunner(GPUModelRunner):
         if md is None or self.rejection_sampler is None:
             return False
         rows = md.target_logits_indices.shape[0]
+        if envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE:
+            return self._verify_rows_split(rows)
         return hidden_rows == logits_rows == rows and self._verify_rows_split(rows)
 
     def _verify_rows_split(self, rows: int) -> bool:

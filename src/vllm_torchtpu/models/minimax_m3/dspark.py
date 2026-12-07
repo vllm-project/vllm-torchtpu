@@ -670,7 +670,10 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         """Model-level post-load hook, as the target's: the Gemma RMSNorms'
         ``1 + w`` once (TPU_MINIMAX_M3_NORM_WEIGHT_HOIST) instead of an XLA
         fusion per norm per draft forward and context K/V write."""
-        if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
+        if (
+            envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST
+            and envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT
+        ):
             norm_hoist.hoist(self.model)
 
     def tpu_precompute_and_store_context_kv(

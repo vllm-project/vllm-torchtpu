@@ -256,6 +256,8 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE: bool = False
+    TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT: bool = True
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -2146,6 +2148,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-gathered. Same tokens; padded_num_reqs must divide over the ranks.
     "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS", default=False
+    ),
+    # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD at every verify chunk whose rows divide,
+    # mixed steps included (shapes the precompile does not warm), as the c56
+    # point served (set 1 there). Default off: decode-only chunks only.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_ANY_SHAPE", default=False
+    ),
+    # With TPU_MINIMAX_M3_NORM_WEIGHT_HOIST, the DSpark draft's Gemma norms
+    # are hoisted after loading too (same bits). 0: the target's only, as the
+    # c56 point served (set 0 there).
+    "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT": env_bool(
+        "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST_DRAFT", default=True
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
