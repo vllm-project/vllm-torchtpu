@@ -206,16 +206,19 @@ def _gather_call(n: int, m: int, w: int, dtype):
 
 
 def gather_view(numel: int, itemsize: int) -> tuple[int, int] | None:
-    """(rows, lanes) of the 32-bit [rows, 128] view one rank sends, rows a
-    multiple of 8 (zero padded), or None when the tensor does not fit it."""
-    if itemsize != 4:
+    """(rows, lanes) of the [rows, 128] view one rank sends, rows a whole
+    number of sublane tiles (8 for 32-bit, 16 for 16-bit; zero padded), or
+    None when the dtype has no such view. The copies move bytes, so a 16-bit
+    tensor goes as it is rather than packed into 32-bit words."""
+    if itemsize not in (2, 4):
         return None
-    rows = -(-numel // (8 * _LANES)) * 8
+    sublanes = 32 // (8 * itemsize) * 8
+    rows = -(-numel // (sublanes * _LANES)) * sublanes
     return rows, _LANES
 
 
 def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
-    """Concatenation over the n ranks (rank order) of a small 32-bit x
+    """Concatenation over the n ranks (rank order) of a small 32- or 16-bit x
     [rows, ...] along rows: one barrier and one direct copy to every peer, a
     latency-bound replacement for XLA's TensorCore all-gather of a few KiB
     (16 KiB of row scales: ~20 us there). Call under shard_map."""
