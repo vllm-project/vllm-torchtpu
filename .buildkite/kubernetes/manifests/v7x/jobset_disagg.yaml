@@ -187,8 +187,6 @@ spec:
                   value: "false"
                 - name: VLLM_ALLOW_LONG_MAX_MODEL_LEN
                   value: "1"
-                - name: TPU_PREMAPPED_BUFFER_SIZE
-                  value: "17179869184"
                 - name: TPU_P2P_WAIT_PULL_TIMEOUT
                   value: "600"
                 - name: TPU_KV_TRANSFER_PORT
@@ -386,8 +384,6 @@ spec:
                   value: "false"
                 - name: VLLM_ALLOW_LONG_MAX_MODEL_LEN
                   value: "1"
-                - name: TPU_PREMAPPED_BUFFER_SIZE
-                  value: "17179869184"
                 - name: TPU_P2P_WAIT_PULL_TIMEOUT
                   value: "600"
                 - name: TPU_KV_TRANSFER_PORT

@@ -356,7 +356,6 @@ check_role_environment() {
   unset PYTHONPATH
   export HF_HOME=/mnt/disk
   export HUGGINGFACE_HUB_CACHE=/mnt/disk/hub
-  export TPU_PREMAPPED_BUFFER_SIZE="${TPU_PREMAPPED_BUFFER_SIZE:-17179869184}"
   export TPU_VISIBLE_CHIPS=0,1,2,3,4,5,6,7
 
   if [[ "${model}" == /* ]]; then
@@ -456,10 +455,6 @@ def package_fingerprint(package, suffixes):
 connector_path = pathlib.Path(sys.modules[TPURaidenConnector.__module__].__file__)
 connector_text = connector_path.read_text(encoding="utf-8")
 premapped = int(os.environ.get("TPU_PREMAPPED_BUFFER_SIZE", "0"))
-if premapped < 17179869184:
-    raise SystemExit(
-        "TPU_PREMAPPED_BUFFER_SIZE must be at least 17179869184 for golden "
-        f"transfer performance, got {premapped}")
 
 print(json.dumps({
     "role": role,
@@ -599,7 +594,6 @@ configure_role_environment() {
 
   export XLA_PYTHON_CLIENT_PREALLOCATE=false
   export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
-  export TPU_PREMAPPED_BUFFER_SIZE="${TPU_PREMAPPED_BUFFER_SIZE:-17179869184}"
 
   export TPU_P2P_WAIT_PULL_TIMEOUT=600
   export TPU_KV_TRANSFER_PORT="${transfer_port}"
