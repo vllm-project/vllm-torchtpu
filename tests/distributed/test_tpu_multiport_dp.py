@@ -39,7 +39,10 @@ _BOOTSTRAP_KEYS = (
     "TORCH_TPU_SLICEBUILDER_ADDRESSES",
     "TORCH_TPU_BASE_PORT",
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_XPROF_SESSION_ID",
     "TPU_VISIBLE_CHIPS",
+    tpu_mp_multihost._DP_DONE_SENTINEL,
 )
 
 
@@ -58,6 +61,7 @@ def isolated_environment(monkeypatch):
 
 
 ON = {"tpu_multiport_dp": {"enabled": True}}
+ON_MULTIHOST = {"tpu_multiport_dp": {"enabled": True, "multihost": True}}
 
 
 def _vllm_config(pc, additional=None):
@@ -69,7 +73,7 @@ def _vllm_config(pc, additional=None):
     )
 
 
-def _child_config(rank, *, dp=4, tp=2, external_lb=True, rpc_port=29550):
+def _child_config(rank, *, dp=4, tp=2, external_lb=True, rpc_port=29550, master_ip=""):
     """ParallelConfig fields of one multi-port child (DPSupervisor shape)."""
     return SimpleNamespace(
         data_parallel_size=dp,
@@ -77,6 +81,7 @@ def _child_config(rank, *, dp=4, tp=2, external_lb=True, rpc_port=29550):
         data_parallel_rank=rank,
         data_parallel_external_lb=external_lb,
         data_parallel_rpc_port=rpc_port,
+        data_parallel_master_ip=master_ip,
         nnodes=1,
         world_size=tp,
         world_size_across_dp=dp * tp,
@@ -424,3 +429,186 @@ def test_device_ids_patch_is_installed_once(monkeypatch):
     mpdp.install_device_ids_patch()
     assert arg_utils.EngineArgs._resolve_device_ids is first
     assert first._tpu_multiport_dp_patch
+
+
+# --- multi-host multi-port DP (multihost=True) --------------------------------
+
+
+def _stub_multihost_store(monkeypatch, host_ips, *, sb_hosts=None, session="42"):
+    sb_hosts = host_ips if sb_hosts is None else sb_hosts
+    published = {"tpu_mp_multiport_dp_xprof_session_id": session.encode()}
+    for i, (ip, sb) in enumerate(zip(host_ips, sb_hosts)):
+        published[f"tpu_mp_multiport_dp_ip_{i}"] = ip.encode()
+        published[f"tpu_mp_multiport_dp_sb_host_{i}"] = sb.encode()
+    store = Mock()
+    store.get.side_effect = published.__getitem__
+    tcp_store = Mock(return_value=store)
+    monkeypatch.setattr(tpu_mp_multihost.dist, "TCPStore", tcp_store)
+    return tcp_store
+
+
+@pytest.mark.parametrize(
+    "additional,master_ip,match",
+    [
+        (
+            {"tpu_multiport_dp": {"enabled": False, "multihost": True}},
+            "10.0.0.1",
+            "requires enabled=true",
+        ),
+        (
+            {"tpu_multiport_dp": {"enabled": True, "multihost": "yes"}},
+            "10.0.0.1",
+            "must be a bool",
+        ),
+        (ON_MULTIHOST, "", "--data-parallel-address"),
+    ],
+)
+def test_multihost_validation_rejects_invalid_configs(additional, master_ip, match):
+    pc = _child_config(0, dp=8, tp=4, master_ip=master_ip)
+    with pytest.raises(ValueError, match=match):
+        mpdp.validate(_vllm_config(pc, additional))
+
+
+def test_multihost_rejects_colliding_rendezvous_and_dp_master_port(monkeypatch):
+    monkeypatch.setenv("TORCH_TPU_MP_RENDEZVOUS_PORT", "29551")
+    pc = _child_config(0, dp=8, tp=4, rpc_port=29550, master_ip="10.0.0.1")
+    with pytest.raises(ValueError, match="must differ"):
+        mpdp.prepare_multiport_dp_env(_vllm_config(pc, ON_MULTIHOST))
+
+
+def test_multihost_4x2_dp8_tp4_bootstrap_and_chip_binding(monkeypatch):
+    """4 hosts x 2 DP ranks/host x TP4 (32 chips): every rank derives the same
+    32-entry slicebuilder table with disjoint per-host ports, uses rpc_port+2
+    for rendezvous (distinct from TORCH_TPU_DP_MASTER_PORT=rpc_port+1), and
+    binds chips 0..3 / 4..7 on each host with unique global ranks 0..31."""
+    from vllm_torchtpu.platforms import tpu_platform
+    from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+
+    host_ips = [f"10.0.0.{h + 1}" for h in range(4) for _ in range(2)]
+    topology = Mock(return_value="2,4,4")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    monkeypatch.setenv("TORCH_TPU_BASE_PORT", "8476")
+
+    seen_bootstraps = []
+    global_ranks = set()
+    chips_per_host: dict[str, set[int]] = {}
+
+    for dp_rank in range(8):
+        for key in (
+            "TORCH_TPU_DP_MASTER_PORT",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            tpu_mp_multihost._DP_DONE_SENTINEL,
+        ):
+            monkeypatch.delenv(key, raising=False)
+        tcp_store = _stub_multihost_store(monkeypatch, host_ips)
+        monkeypatch.setattr(tpu_mp_multihost, "get_ip", lambda ip=host_ips[dp_rank]: ip)
+
+        pc = _child_config(dp_rank, dp=8, tp=4, rpc_port=29550, master_ip="10.0.0.1")
+        cfg = _vllm_config(pc, ON_MULTIHOST)
+        mpdp.validate(cfg)
+        assert mpdp.prepare_multiport_dp_env(cfg) is True
+
+        # Rendezvous runs on rpc_port + 2 across all 8 external-LB children.
+        call_kw = tcp_store.call_args.kwargs
+        assert call_kw["port"] == 29552
+        assert call_kw["world_size"] == 8
+        assert call_kw["is_master"] == (dp_rank == 0)
+
+        assert mpdp.is_multihost_slice(cfg) is True
+        assert mpdp.local_dp_size(cfg) == 2
+        seen_bootstraps.append(
+            (
+                os.environ["TORCH_TPU_DP_MASTER_PORT"],
+                os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"],
+                os.environ["TORCH_TPU_TOPOLOGY"],
+                os.environ["TORCH_TPU_XPROF_SESSION_ID"],
+                tuple(pc._data_parallel_master_port_list),
+            )
+        )
+
+        # Engine core derives (local_dp_rank, data_parallel_size_local=2).
+        out = mpdp.engine_core_kwargs(
+            {"vllm_config": cfg, "dp_rank": dp_rank, "local_dp_rank": 0}
+        )
+        assert out["local_dp_rank"] == dp_rank % 2
+        assert pc.data_parallel_size_local == 2
+
+        # Verify physical chip ordinals and global ranks through worker binding.
+        worker_pc = SimpleNamespace(
+            data_parallel_size=8,
+            data_parallel_size_local=pc.data_parallel_size_local,
+            data_parallel_index=dp_rank,
+            data_parallel_rank_local=out["local_dp_rank"],
+            enable_expert_parallel=True,
+            world_size=4,
+            prefill_context_parallel_size=1,
+        )
+        host = host_ips[dp_rank]
+        for tp_rank in range(4):
+            binding = get_tpu_worker_binding(
+                worker_pc, rank=tp_rank, local_rank=tp_rank, env={}
+            )
+            global_ranks.add(binding.rank)
+            chips_per_host.setdefault(host, set()).add(binding.native_local_rank)
+
+    assert len(set(seen_bootstraps)) == 1
+    master_port, sb_addrs, topo, session, dp_ports = seen_bootstraps[0]
+    assert master_port == "29551"
+    assert topo == "2,4,4"
+    assert session == "42"
+    assert dp_ports == (29650, 29651, 29652, 29653, 29654)
+    expected_addrs = ",".join(
+        f"10.0.0.{h + 1}:{8476 + slot}" for h in range(4) for slot in range(8)
+    )
+    assert sb_addrs == expected_addrs
+    assert global_ranks == set(range(32))
+    assert chips_per_host == {f"10.0.0.{h + 1}": set(range(8)) for h in range(4)}
+
+
+def test_multihost_one_rank_per_host_leaves_local_dp_rank_zero(monkeypatch):
+    """4 hosts x 1 DP rank/host x TP8: local_dp_size is 1 so engine_core_kwargs
+    keeps local_dp_rank=0 while still building the 32-entry cross-host table."""
+    from vllm_torchtpu.platforms import tpu_platform
+
+    host_ips = [f"10.0.0.{h + 1}" for h in range(4)]
+    _stub_multihost_store(monkeypatch, host_ips)
+    monkeypatch.setattr(tpu_mp_multihost, "get_ip", lambda: host_ips[2])
+    monkeypatch.setattr(
+        tpu_platform, "get_tpu_multihost_topology", Mock(return_value="2,4,4")
+    )
+    pc = _child_config(2, dp=4, tp=8, rpc_port=29550, master_ip="10.0.0.1")
+    cfg = _vllm_config(pc, ON_MULTIHOST)
+    assert mpdp.prepare_multiport_dp_env(cfg) is True
+    assert mpdp.is_multihost_slice(cfg) is True
+    assert mpdp.local_dp_size(cfg) == 1
+    kwargs = {"vllm_config": cfg, "dp_rank": 2, "local_dp_rank": 0}
+    assert mpdp.engine_core_kwargs(kwargs) is kwargs
+    assert pc.data_parallel_size_local == 1
+
+
+def test_multihost_prepare_is_idempotent(monkeypatch):
+    from vllm_torchtpu.platforms import tpu_platform
+
+    host_ips = ["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.2"]
+    tcp_store = _stub_multihost_store(monkeypatch, host_ips)
+    monkeypatch.setattr(tpu_mp_multihost, "get_ip", lambda: "10.0.0.1")
+    monkeypatch.setattr(
+        tpu_platform, "get_tpu_multihost_topology", Mock(return_value="1,2,2,2")
+    )
+    pc = _child_config(0, dp=4, tp=2, rpc_port=29550, master_ip="10.0.0.1")
+    cfg = _vllm_config(pc, ON_MULTIHOST)
+    assert mpdp.prepare_multiport_dp_env(cfg) is True
+    assert tcp_store.call_count == 1
+    pc._data_parallel_master_port_list = [1, 2]
+    assert mpdp.prepare_multiport_dp_env(cfg) is True
+    assert tcp_store.call_count == 1
+    assert pc._data_parallel_master_port_list == [29650, 29651, 29652, 29653, 29654]
+
+
+def test_multihost_engine_core_requires_slicebuilder_addresses():
+    pc = _child_config(1, dp=4, tp=2, master_ip="10.0.0.1")
+    cfg = _vllm_config(pc, ON_MULTIHOST)
+    with pytest.raises(RuntimeError, match="TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        mpdp.engine_core_kwargs({"vllm_config": cfg, "dp_rank": 1, "local_dp_rank": 0})

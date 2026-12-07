@@ -1526,7 +1526,12 @@ class TpuPlatform(Platform):
                     prepare_mp_multihost_dp_env,
                 )
 
-                if multiport_dp or not prepare_mp_multihost_dp_env(
+                if multiport_dp:
+                    if not tpu_multiport_dp.is_multihost_slice(vllm_config):
+                        cls._prepare_singlehost_tpu_env(
+                            parallel_config.world_size_across_dp
+                        )
+                elif not prepare_mp_multihost_dp_env(
                     parallel_config, parallel_config.world_size_across_dp
                 ):
                     cls._prepare_singlehost_tpu_env(
