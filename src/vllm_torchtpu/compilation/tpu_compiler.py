@@ -335,6 +335,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     # Which offload keys the lazy scan probes per step only (host-side).
     "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN",
+    # Order of the offload tier's host / device block copies only (host-side).
+    "TPU_OFFLOAD_HOST_ORDER_DMA",
     # Offloading tier hit length only: whether a tier hit keeps its last chunk
     # (the offload scheduler's drafter-group flags).
     "TPU_OFFLOAD_KEEP_EAGLE_TAIL",

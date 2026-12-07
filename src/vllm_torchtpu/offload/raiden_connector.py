@@ -88,6 +88,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -145,6 +146,7 @@ if TYPE_CHECKING:
         SchedulerOffloadConfig,
     )
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -1300,6 +1302,78 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._tier_counters.note_lookup(request, num_computed_tokens, result[0])
         return result
 
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens:
+            self._align_load_blocks_to_host_order(request, blocks)
+
+    def _align_load_blocks_to_host_order(
+        self, request: Request, blocks: KVCacheBlocks
+    ) -> None:
+        """Give the load's fresh blocks to its keys in host-block order
+        (`TPU_OFFLOAD_HOST_ORDER_DMA`; a no-op without host blocks).
+
+        A load moves fastest into device blocks that ascend with the host
+        blocks it reads (`raiden_store._dma_order`). The blocks the scheduler
+        just allocated for the load hold nothing yet, so which key lands in
+        which of them is free: sort them, and hand the lowest one to the key
+        with the lowest host block. The request's block list is permuted in
+        place, so its block table and later prefix caching follow: `blocks`
+        must wrap the KV cache manager's own lists, as the scheduler's
+        `get_blocks()` does on the load path. Only a layout with one offloaded
+        KV cache group is aligned; with more the blocks keep allocation order.
+        """
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or len(req_status.transfer_jobs) != 1:
+            return
+        job = self._current_batch_load_jobs.get(next(iter(req_status.transfer_jobs)))
+        if job is None:
+            return
+        src_spec, dst_spec = job.src_spec, job.dst_spec
+        if not isinstance(src_spec, RaidenLoadStoreSpec):
+            return
+        host_ids = src_spec.host_block_ids
+        if not src_spec.pinned or not host_ids:
+            return
+        if len(self.config.kv_group_configs) != 1:
+            logger.info_once(
+                "TPURaidenOffloadingConnector: TPU_OFFLOAD_HOST_ORDER_DMA keeps "
+                "load blocks in allocation order with %d offloaded KV cache "
+                "groups (it aligns them only with one group)",
+                len(self.config.kv_group_configs),
+            )
+            return
+        # pyrefly: ignore[missing-attribute]
+        num_blocks = len(dst_spec.block_ids)
+        if num_blocks < 2 or len(src_spec.keys) != num_blocks:
+            return
+        if len(host_ids) % num_blocks or min(host_ids) < 0:
+            return  # some bytes come from a peer or the storage tier
+        # Every key expands to the same number of sub-hashes, which travel
+        # together: order keys by their first one. Any assignment of the fresh
+        # blocks is correct; the order only decides how well the copy coalesces.
+        key_host_ids = host_ids[:: len(host_ids) // num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        start = dst_spec.block_indices[0]
+        group_blocks = blocks.blocks[self.config.kv_group_configs[0].group_idx]
+        fresh = group_blocks[start : start + num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        if [b.block_id for b in fresh] != dst_spec.block_ids.tolist() or any(
+            b.block_hash is not None or b.ref_cnt != 1 for b in fresh
+        ):
+            return
+        by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
+        block_at = dict(zip(by_host, sorted(fresh, key=lambda b: b.block_id)))
+        aligned = [block_at[pos] for pos in range(num_blocks)]
+        # pyrefly: ignore[unsupported-operation]
+        group_blocks[start : start + num_blocks] = aligned
+        # pyrefly: ignore[missing-attribute]
+        dst_spec.block_ids = np.array(
+            [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
+        )
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1398,6 +1472,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 device_block_ids,
                 job.req_id,
                 pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
             )
             if tier is not None:
                 tier.counts["load_jobs"] += 1
