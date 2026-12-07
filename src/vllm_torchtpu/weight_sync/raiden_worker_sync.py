@@ -385,11 +385,13 @@ def _stage_fp4(
     return out
 
 
-def _l1_sum(v: BoundVariable) -> torch.Tensor:
-    t = v.tensor.detach()
+def _l1_sum(v: BoundVariable, param: torch.Tensor | None = None) -> torch.Tensor:
+    """L1 of what the model serves: for a staged fp4 variable, the installed
+    parameter (its bytes), not the staging buffer Raiden writes."""
     if v.staged_fp4:
-        return _fp4_bytes_l1_sum(t)
-    return t.abs().sum(dtype=torch.float32)
+        src = v.tensor if param is None else _fp4_to_bytes(param.detach())
+        return _fp4_bytes_l1_sum(src.detach())
+    return v.tensor.detach().abs().sum(dtype=torch.float32)
 
 
 def _logical_numel(v: BoundVariable) -> int:
@@ -710,19 +712,55 @@ class RaidenWorkerSync:
             uuid,
         )
 
-    def finalize_staged(self) -> None:
+    def finalize_staged(self, *, max_retries: int = 3) -> None:
         """Install the staged fp4 bytes into their parameters.
 
-        Runs after the h2d wait and device sync, before serving resumes. Each
-        parameter gets a fresh `float4_e2m1fn_x2` tensor: torch_tpu cannot
-        copy into an fp4 tensor in place. The staging buffers Raiden writes do
-        not move, so the binding stays valid.
+        Runs after the h2d wait and device sync, and again from
+        `finish_weight_update`, before serving resumes. Each parameter gets a
+        fresh `float4_e2m1fn_x2` tensor: torch_tpu cannot copy into an fp4
+        tensor in place. The staging buffers Raiden writes do not move, so the
+        binding stays valid.
+
+        Raiden writes the staging buffers out of band, so after installing,
+        the parameter bytes are compared with the staging bytes on device; a
+        mismatch (a DMA still landing) is re-installed, and raises if it
+        persists.
         """
         staged = [v for v in self.variables if v.staged_fp4]
         if not staged:
             return
         if self._bound_model is None:
             raise RuntimeError(f"{self.job_name}: no bound model to finalize.")
+        t0 = time.monotonic()
+        pending = staged
+        retries = 0
+        while True:
+            self._install_staged(pending)
+            pending = self._staged_mismatches(pending)
+            if not pending:
+                break
+            if retries >= max_retries:
+                raise RuntimeError(
+                    f"{self.job_name}: {len(pending)} fp4 parameters still differ "
+                    f"from their staging bytes after {retries} retries "
+                    f"(e.g. {pending[0].name})."
+                )
+            retries += 1
+            from vllm_torchtpu.utils import synchronize_device
+
+            synchronize_device()
+            time.sleep(0.05 * retries)
+        log = logger.warning if retries else logger.info
+        log(
+            "[raiden_sync] %s: installed %d staged fp4 tensors in %.3fs (%d retries).",
+            self.job_name,
+            len(staged),
+            time.monotonic() - t0,
+            retries,
+        )
+
+    def _install_staged(self, staged: list[BoundVariable]) -> None:
+        assert self._bound_model is not None
         params = dict(self._bound_model.named_parameters(remove_duplicate=False))
         updated = []
         with torch.no_grad():
@@ -741,6 +779,17 @@ class RaidenWorkerSync:
 
             synchronize_tensors(updated, wait=True)
 
+    def _staged_mismatches(self, staged: list[BoundVariable]) -> list[BoundVariable]:
+        """Staged variables whose parameter bytes differ from the staging."""
+        assert self._bound_model is not None
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        with torch.no_grad():
+            return [
+                v
+                for v in staged
+                if not torch.equal(_fp4_to_bytes(params[v.name].data), v.tensor)
+            ]
+
     def metrics(self) -> dict[str, Any]:
         return dict(self._sync.get_metrics()) if self._sync is not None else {}
 
@@ -751,7 +800,16 @@ class RaidenWorkerSync:
                 "__tensor_count__": 0,
                 "__element_count__": 0,
             }
-        per_tensor = torch.stack([_l1_sum(v) for v in self.variables]).cpu().tolist()
+        params = (
+            dict(self._bound_model.named_parameters(remove_duplicate=False))
+            if self._bound_model is not None
+            else {}
+        )
+        per_tensor = (
+            torch.stack([_l1_sum(v, params.get(v.name)) for v in self.variables])
+            .cpu()
+            .tolist()
+        )
         out: dict[str, float | int] = {
             v.name: float(val)
             for v, val in zip(self.variables[:sample], per_tensor[:sample])

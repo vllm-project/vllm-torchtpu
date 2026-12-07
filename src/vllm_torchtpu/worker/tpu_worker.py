@@ -1279,6 +1279,12 @@ class TPUWorker(WorkerBase):
                 "session; ignoring idempotently."
             )
             return
+        sync = self._raiden_rl_weight_sync
+        if sync is not None and getattr(self, "_raiden_staged_pending", False):
+            # Re-install staged fp4 experts now that every Raiden write of this
+            # round has landed (no-op without staged variables).
+            sync.finalize_staged()
+        self._raiden_staged_pending = False
         self._weight_update_active = False
 
     def _require_raiden_sync(self, op: str) -> Any:
@@ -1394,6 +1400,7 @@ class TPUWorker(WorkerBase):
             self._weight_update_failed = True
             raise
         self._weight_update_failed = False
+        self._raiden_staged_pending = True
         should_verify = (
             self._raiden_verify_weights
             if verify_weights is None
