@@ -31,9 +31,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling impor
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import (
     assemble_rejection_output_dense,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
-    _static_shape_args as static_shape_args,
-)
+from vllm_torchtpu.spec_decode.utils import static_shape_args
 
 
 def _candidate_uniforms_count(
