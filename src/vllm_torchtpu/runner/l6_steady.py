@@ -62,12 +62,12 @@ per target chunk), ``ro_fast`` / ``ro_full`` (reorder + count), ``up_skip`` /
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import numpy as np
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.layers.core import attention_metadata as _am
 from vllm_torchtpu.logger import init_logger
@@ -105,10 +105,7 @@ _CHECK: list[int | None] = [None]
 def check_every() -> int:
     v = _CHECK[0]
     if v is None:
-        raw = os.environ.get("VLLM_TPU_L6_STEADY_STEP_CHECK", "").strip()
-        v = int(raw) if raw else 0
-        if v < 0:
-            raise ValueError(f"VLLM_TPU_L6_STEADY_STEP_CHECK must be >= 0, got {v}")
+        v = int(envs.environment_variables["VLLM_TPU_L6_STEADY_STEP_CHECK"]())
         _CHECK[0] = v
     # VLLM_TPU_L6_CHECK_STEPS bounds every L6 CHECK mode to the first N worker steps.
     return v if _l6_ab.check_allowed() else 0

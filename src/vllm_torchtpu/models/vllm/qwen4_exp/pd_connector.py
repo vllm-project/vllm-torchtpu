@@ -11,14 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Compatibility shim re-exporting ``Qwen4ExpRaidenConnector`` for upstream CDK recipes."""
+"""Compatibility shim re-exporting ``Qwen4ExpRaidenConnector`` for CDK recipes."""
 
 from typing import Any
 
 from vllm_torchtpu.models.qwen4_exp import pd_connector as _qwen4_pd_connector
 
-__all__ = ["Qwen4ExpRaidenConnector"]
-
 
 def __getattr__(name: str) -> Any:
     return getattr(_qwen4_pd_connector, name)
+
+
+def __dir__() -> list[str]:
+    return ["Qwen4ExpRaidenConnector"]

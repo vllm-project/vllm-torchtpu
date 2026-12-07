@@ -188,9 +188,9 @@ def _patch_vllm_l6_aotskip() -> None:
 
     With VLLM_TPU_L6_AOT_SKIP unset this imports nothing.
     """
-    import os
+    from vllm_torchtpu import envs
 
-    if (os.environ.get("VLLM_TPU_L6_AOT_SKIP", "") or "").strip().lower() in (
+    if (envs.environment_variables["VLLM_TPU_L6_AOT_SKIP"]() or "").strip().lower() in (
         "",
         "0",
         "false",

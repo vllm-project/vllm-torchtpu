@@ -42,6 +42,7 @@ from __future__ import annotations
 import functools
 import os
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab
 from vllm_torchtpu.logger import init_logger
 
@@ -59,7 +60,7 @@ _state: dict = {"applied": None, "check_n": 0, "new": 0, "not_kept": 0}
 def flag_set() -> bool:
     """Whether the lever's env var asks for anything (the patch is installed only
     then)."""
-    return (os.environ.get(ENV, "") or "").strip().lower() not in (
+    return (envs.environment_variables[ENV]() or "").strip().lower() not in (
         "",
         "0",
         "false",
@@ -68,8 +69,7 @@ def flag_set() -> bool:
 
 
 def _check_every() -> int:
-    raw = (os.environ.get(CHECK_ENV, "") or "").strip()
-    return int(raw) if raw else 0
+    return int(envs.environment_variables[CHECK_ENV]())
 
 
 def register(fn) -> None:
@@ -152,12 +152,7 @@ def install() -> None:
     Idempotent; a no-op unless ``VLLM_TPU_L6_AOT_SKIP`` is set."""
     if not flag_set():
         return
-    if (os.environ.get("VLLM_TPU_AOT_SKIP_GUARD_CHECK", "") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if envs.environment_variables["VLLM_TPU_AOT_SKIP_GUARD_CHECK"]():
         # X-H14-AOTSKIP already turns the check off at compile; a lever-off window here
         # would turn it back on.
         logger.error(

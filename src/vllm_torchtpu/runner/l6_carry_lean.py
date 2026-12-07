@@ -65,7 +65,6 @@ Engagement on the L6AB window line: ``clean.fast`` (lean accepts),
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import numpy as np
@@ -89,10 +88,7 @@ def check_every() -> int:
     if v == 0:
         return 0
     if v is None:
-        raw = os.environ.get("VLLM_TPU_L6_CARRY_LEAN_CHECK", "").strip()
-        v = int(raw) if raw else 0
-        if v < 0:
-            raise ValueError(f"VLLM_TPU_L6_CARRY_LEAN_CHECK must be >= 0, got {v}")
+        v = int(envs.environment_variables["VLLM_TPU_L6_CARRY_LEAN_CHECK"]())
         _CHECK[0] = v
     # VLLM_TPU_L6_CHECK_STEPS bounds every L6 CHECK mode to the first N worker steps.
     return v if _l6_ab.check_allowed() else 0

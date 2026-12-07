@@ -32,9 +32,11 @@ logger = init_logger(__name__)
 
 
 def patch_aot_guard_skip() -> None:
-    import os
+    from vllm_torchtpu import envs
 
-    if (os.environ.get("VLLM_TPU_L6_AOT_SKIP", "") or "").strip().lower() not in (
+    if (
+        envs.environment_variables["VLLM_TPU_L6_AOT_SKIP"]() or ""
+    ).strip().lower() not in (
         "",
         "0",
         "false",

@@ -24,8 +24,6 @@ import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-import pytest
-
 from vllm_torchtpu import envs
 from vllm_torchtpu.worker.exos_prefetch_cleanup import (
     EXOS_PREFETCH_ENV_VAR,
@@ -271,8 +269,9 @@ def test_moe_decode_padding_mask_requires_skip_padded_tokens(monkeypatch):
 def test_exos_prefetch_logs_mem_available_before_and_after(
     monkeypatch, tmp_path, caplog
 ):
-    """Verify local_rank 0 logs MemAvailable at INFO level both before and after unlink."""
+    """Verify rank 0 logs MemAvailable at INFO level before and after unlink."""
     import logging
+
     from vllm_torchtpu.worker import exos_prefetch_cleanup as epc
 
     base_prefix = str(tmp_path / "exos-model-prefetch")
@@ -302,7 +301,7 @@ def test_exos_prefetch_logs_mem_available_before_and_after(
 
 
 def test_load_gc_trim_default_off_and_dual_pd_connector(monkeypatch):
-    """Verify VLLM_TPU_LOAD_GC_TRIM default-OFF registration and dual pd_connector shim."""
+    """Verify VLLM_TPU_LOAD_GC_TRIM default-OFF and dual pd_connector shim."""
     monkeypatch.delenv("VLLM_TPU_LOAD_GC_TRIM", raising=False)
     assert "VLLM_TPU_LOAD_GC_TRIM" in envs.environment_variables
     assert envs.environment_variables["VLLM_TPU_LOAD_GC_TRIM"]() is False

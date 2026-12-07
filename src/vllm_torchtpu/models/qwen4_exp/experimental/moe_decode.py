@@ -150,20 +150,15 @@ def prime_early_enabled() -> bool:
 # at arming from FP8 to FP4 e2m1 (per-output-channel f32 scales = absmax / 6).
 # The kernel streams fp4 weights at half the bytes and widens to e4m3 at the
 # MXU feed (W4A8); above the token cap the GMM path widens to e4m3.
-FP4_EXPERTS_ENV = "VLLM_TPU_FP4_DECODE_EXPERTS"
 FP4_ENGAGED = "Fused MoE decode FP4_DECODE_EXPERTS engaged"
 _FP4_OPS: dict[tuple, Any] = {}
 
 
 def fp4_experts_requested() -> bool:
-    """VLLM_TPU_FP4_DECODE_EXPERTS: unset / '' / '0' -> False, '1' -> True,
-    else ValueError."""
-    value = os.environ.get(FP4_EXPERTS_ENV, "").strip()
-    if value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
+    """VLLM_TPU_FP4_DECODE_EXPERTS (default off; registered in envs.py)."""
+    return bool(
+        shared_envs.VLLM_TPU_FP4_DECODE_EXPERTS  # experimental-env-read: shared switch
+    )
 # Token cap of the kernel path (served 256); larger steps run the GMM MoE.
 MAX_TOKENS = 256
 # Minimum token count for non-pipelined routed-row compaction.

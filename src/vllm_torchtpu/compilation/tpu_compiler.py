@@ -289,10 +289,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_MTP_WARMUP_BARRIER",
     # Scheduler remote KV load pacing (host-only).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
-    # Scheduler Mamba prefix-cache checkpoint retention and steady-state decode
-    # KV bookkeeping fast path (host-only).
-    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
-    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # Steady-state decode KV bookkeeping fast path (host-only).
     "VLLM_TPU_KV_DECODE_FAST_PATH",
     # Packed H2D upload for mamba seed-copy index tensors (host-only; values
     # and compiled programs are unchanged).
@@ -339,6 +336,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_L6_MK_THIN_TT_CHECK",
     "VLLM_TPU_L6_AOT_SKIP",
     "VLLM_TPU_L6_AOT_SKIP_CHECK",
+    "VLLM_TPU_AOT_SKIP_GUARD_CHECK",
     "VLLM_TPU_S3_SUBMARKS",
     # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
     # bound, read per step, never at trace time.
@@ -770,11 +768,6 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
-    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
-    # so it keys the compile cache only when set; unset leaves factors unchanged.
-    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
-    if fp4_decode:
-        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
     pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
     if pe:
         factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe

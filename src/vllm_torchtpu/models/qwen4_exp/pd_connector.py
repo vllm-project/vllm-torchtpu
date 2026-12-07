@@ -15,8 +15,6 @@
 
 from typing import Any
 
-__all__ = ["Qwen4ExpRaidenConnector", "get_experimental_pd_connector"]
-
 
 def get_experimental_pd_connector() -> Any:
     """Import and return the experimental ``pd_connector`` module on demand."""
@@ -29,3 +27,7 @@ def get_experimental_pd_connector() -> Any:
 
 def __getattr__(name: str) -> Any:
     return getattr(get_experimental_pd_connector(), name)
+
+
+def __dir__() -> list[str]:
+    return ["Qwen4ExpRaidenConnector", "get_experimental_pd_connector"]

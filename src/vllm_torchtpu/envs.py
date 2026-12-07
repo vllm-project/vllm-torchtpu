@@ -401,6 +401,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_MK_THIN_TT_CHECK: int = 0
     VLLM_TPU_L6_AOT_SKIP: str = ""
     VLLM_TPU_L6_AOT_SKIP_CHECK: int = 0
+    VLLM_TPU_AOT_SKIP_GUARD_CHECK: bool = False
+    VLLM_TPU_FP4_DECODE_EXPERTS: bool = False
     VLLM_TPU_S3_SUBMARKS: bool = False
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
@@ -2412,6 +2414,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L6_AOT_SKIP": env_str("VLLM_TPU_L6_AOT_SKIP", ""),
     "VLLM_TPU_L6_AOT_SKIP_CHECK": env_nonnegative_int(
         "VLLM_TPU_L6_AOT_SKIP_CHECK", 0
+    ),
+    "VLLM_TPU_AOT_SKIP_GUARD_CHECK": env_bool(
+        "VLLM_TPU_AOT_SKIP_GUARD_CHECK", default=False
+    ),
+    # Requantize routed decode experts from FP8 to native FP4 (e2m1fn,
+    # per-output-channel f32 scales) at arming/pack time for the fused MoE
+    # decode kernel and megakernel routed experts. Default off.
+    "VLLM_TPU_FP4_DECODE_EXPERTS": env_bool(
+        "VLLM_TPU_FP4_DECODE_EXPERTS", default=False
     ),
     # Diagnostic sub-marks for Stage-3 KV load submit phases
     # (distributed/kv_transfer/stage3_async.py; host-only).

@@ -755,6 +755,7 @@ class TpuPlatform(Platform):
         "QWEN4_EXP_PACK_COMPRESSED_K_128",
         "VLLM_TPU_LOAD_GC_TRIM",
         "VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD",
+        "VLLM_TPU_FP4_DECODE_EXPERTS",
     ]
 
     @classmethod

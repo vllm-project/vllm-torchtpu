@@ -71,7 +71,7 @@ def is_safe_exos_prefetch_dir(
 
 
 def _read_mem_available_mb() -> float:
-    """Return host ``MemAvailable`` in MiB from ``/proc/meminfo`` (0.0 if unavailable)."""
+    """Return host ``MemAvailable`` in MiB from ``/proc/meminfo`` (0.0 on error)."""
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
@@ -112,7 +112,7 @@ def _get_default_cpu_barrier() -> Callable[[], None] | None:
                 cpu_group = getattr(world, "cpu_group", None)
                 return lambda: dist.barrier(group=cpu_group)
     except Exception:
-        pass
+        logger.debug("CPU barrier unavailable during Exos prefetch cleanup.")
     return None
 
 
@@ -213,7 +213,8 @@ def cleanup_exos_prefetch_after_load(
     if local_rank == 0:
         mem_after_mb = _read_mem_available_mb()
         logger.info(
-            "[exos-prefetch] post-unlink MemAvailable=%.1f MiB (%.2f GiB, delta=%+.1f MiB) removed=%s",
+            "[exos-prefetch] post-unlink MemAvailable=%.1f MiB "
+            "(%.2f GiB, delta=%+.1f MiB) removed=%s",
             mem_after_mb,
             mem_after_mb / 1024.0,
             mem_after_mb - mem_before_mb,
