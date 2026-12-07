@@ -1,0 +1,49 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+extend = "../../../../../pyproject.toml"
+
+[lint.isort]
+known-first-party = ["vllm_torchtpu"]
+
+# The served tier moved here as the served reference config ran it. These
+# files keep findings from that tree; cleanup follow-ups fix them and drop
+# their entries (do not add new ones).
+[lint.extend-per-file-ignores]
+"collectives/pallas_all_reduce.py" = ["E501"]
+"cp_draft_attention.py" = ["E741"]
+"dspark.py" = ["E501"]
+"fused_moe_gmm.py" = ["E501"]
+"kernels/collectives/qar_all_reduce.py" = ["E731"]
+"kernels/megablox/gmm_decode_stream.py" = ["B023"]
+"kernels/megablox/tc_combine_v2.py" = ["B008"]
+"kernels/moe_replica_assign.py" = ["B023"]
+"kernels/moe_tp_dense_fp4/__init__.py" = ["E501"]
+"kernels/moe_tp_dense_fp4/kernel.py" = ["B023", "E501", "F841"]
+"kernels/msa_attention_lse.py" = ["E501", "T201"]
+"kernels/msa_dcp.py" = ["E501"]
+"kernels/msa_fp4.py" = ["E501"]
+"kernels/router_topk.py" = ["T201"]
+"kernels/sparse_core/ragged_gather_reduce_v3.py" = ["B023"]
+"moe_permute.py" = ["E501"]
+"moe_redundant.py" = ["E501", "T201"]
+"moe_route_trace.py" = ["T201"]
+"moe_tp_dense.py" = ["E501", "E741"]
+"ops/qk_norm_rope.py" = ["T201"]
+"quant.py" = ["E501"]
+
+[format]
+# Reformatting would move the `experimental-env-read` markers off the lines
+# that read the environment (tests/models/test_experimental_contract.py).
+exclude = ["envs.py", "kernels/megablox/gmm_v2.py"]
