@@ -35,12 +35,20 @@ from vllm_torchtpu.layers.adapter import routing_moe as bridge
 _STUB_EP = 2
 
 
-def _moe_config(*, use_ep=True, pcp_size=1, dp_size=1, sequence_parallel=False):
+def _moe_config(
+    *,
+    use_ep=True,
+    pcp_size=1,
+    dp_size=1,
+    sequence_parallel=False,
+    skip_final_all_reduce=False,
+):
     return SimpleNamespace(
         moe_parallel_config=SimpleNamespace(use_ep=use_ep),
         pcp_size=pcp_size,
         dp_size=dp_size,
         is_sequence_parallel=sequence_parallel,
+        skip_final_all_reduce=skip_final_all_reduce,
     )
 
 
@@ -97,6 +105,11 @@ def test_arms_on_a_supported_layer():
     [
         (dict(moe_config=_moe_config(use_ep=False)), True, "expert-parallel"),
         (dict(moe_config=_moe_config(pcp_size=2)), True, "context parallelism"),
+        (
+            dict(moe_config=_moe_config(skip_final_all_reduce=True)),
+            True,
+            "reduces the MoE output itself",
+        ),
         ({}, False, "no EP group"),
         (dict(global_num_experts=9), True, "split evenly"),
     ],

@@ -82,6 +82,8 @@ def unsupported_reason(layer) -> str | None:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
         return "prefill context parallelism isn't wired up here"
+    if layer.moe_config.skip_final_all_reduce:
+        return "the model reduces the MoE output itself"
     return None
 
 
