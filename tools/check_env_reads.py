@@ -89,8 +89,9 @@ EXEMPT_PATHS = {
 # Only names actually read in this package are listed. Adding a new bootstrap
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
-#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX inside a stdlib-only Ray
-#                           probe closure that must not import vllm_torchtpu.
+#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX and TPU_SLICEBUILDER_HOST
+#                           inside a stdlib-only Ray probe closure that must
+#                           not import vllm_torchtpu.
 BOOTSTRAP_VARS = {
     "LIBTPU_INIT_ARGS",
     "LOCAL_RANK",
@@ -108,6 +109,7 @@ BOOTSTRAP_VARS = {
     "TORCH_TPU_XPROF_SESSION_ID",
     "TPU_LOG_DIR",
     "TPU_NUM_HOSTS",
+    "TPU_SLICEBUILDER_HOST",
     "TPU_VISIBLE_CHIPS",
     "WORLD_SIZE",
     "XLA_FLAGS",

@@ -92,6 +92,7 @@ _TPU_WORKER_SPECIFIC_ENV_VARS: frozenset[str] = frozenset(
         "CLOUD_TPU_TASK_ID",
         "TPU_WORKER_ID",
         "LWS_WORKER_INDEX",
+        "TPU_SLICEBUILDER_HOST",
     }
 )
 

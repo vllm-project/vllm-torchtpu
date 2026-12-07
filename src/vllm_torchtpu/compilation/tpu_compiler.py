@@ -259,6 +259,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # across hosts and deployments without changing the compiled XLA program.
     "LWS_WORKER_INDEX",
     "LWS_LEADER_ADDRESS",
+    # Per-host slicebuilder hostname; an address only.
+    "TPU_SLICEBUILDER_HOST",
     "VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE",
     "VLLM_XLA_CHECK_RECOMPILATION",
     "TPU_PARALLEL_PRECOMPILE",

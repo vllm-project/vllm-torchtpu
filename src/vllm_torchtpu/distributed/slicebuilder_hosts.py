@@ -110,7 +110,9 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
     ``vllm_torchtpu``, ``torch``, or ``libtpu`` on remote probe workers. Given
     ``verify_host`` (the driver's slicebuilder host), first raises
     ``ValueError`` unless this node resolves it to a non-loopback address,
-    retrying for up to ``_PEER_RESOLVE_TIMEOUT_S``.
+    retrying for up to ``_PEER_RESOLVE_TIMEOUT_S``. On an IPv6 node, a
+    ``TPU_SLICEBUILDER_HOST`` set in the node's environment is the published
+    host; it raises ``ValueError`` unless it resolves to a non-loopback address.
     """
 
     def _probe(
@@ -182,6 +184,17 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
             return worker_idx, ip
 
         norm_ip = _norm(ip)
+        # Each node reads its own value; a remote probe sees the environment
+        # its raylet started with.
+        explicit = (_os.getenv("TPU_SLICEBUILDER_HOST") or "").strip()
+        if explicit:
+            if _resolves(explicit):
+                return worker_idx, explicit
+            raise ValueError(
+                f"TPU_SLICEBUILDER_HOST={explicit!r} on {ip!r} does not resolve "
+                "to a non-loopback address."
+            )
+
         leader = leader_address.strip()
         if leader and worker_idx is not None:
             leader_pod, sep, domain = leader.partition(".")
@@ -214,9 +227,9 @@ def resolve_local_slicebuilder_host(local_ip: str) -> str:
     """Return a colon-free slicebuilder host published by this host.
 
     IPv4 literals pass through unchanged. IPv6 literals are replaced by a
-    forward-resolvable, non-loopback hostname known to this host (LWS pod DNS
-    from ``LWS_LEADER_ADDRESS`` + ``LWS_WORKER_INDEX``, local FQDN/hostname, or
-    reverse DNS PTR).
+    forward-resolvable, non-loopback hostname known to this host
+    (``TPU_SLICEBUILDER_HOST``, LWS pod DNS from ``LWS_LEADER_ADDRESS`` +
+    ``LWS_WORKER_INDEX``, local FQDN/hostname, or reverse DNS PTR).
     """
     if ":" not in local_ip:
         return local_ip
