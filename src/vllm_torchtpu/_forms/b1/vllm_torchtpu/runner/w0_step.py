@@ -922,6 +922,22 @@ def _named(fn, name: str):
     )
 
 
+def pool_op_donates(local) -> tuple[int, ...] | None:
+    """The arguments a pool kernel writes in place (its input_output_aliases),
+    donated so that the call and its ``copy_`` writeback update them in place:
+    an operand written but not donated is copied whole on every call (the
+    pool is 54 GiB a rank at the served size; resource gate B j-23ffe166:
+    the swap's HBM temporaries 110.19G of 94.74G). None for a kernel that
+    writes no operand."""
+    from vllm_torchtpu.kernels import q38_w0_pool as kp
+
+    return {
+        kp.gather_spans_local: (1,),
+        kp.swap_spans_local: (0, 1),
+        kp.copy_spans_local: (0,),
+    }.get(local)
+
+
 def _compile(fn, name: str):
     """A torch.compile'd function with its own code object (so its own
     dynamo cache) and no guards; called only at its warm-up shapes."""
@@ -1476,6 +1492,7 @@ class W0:
                     f"pallas::q38_w0_{name}", (mesh, axis, sorted(static.items()))
                 ),
                 kp.sharded(local, mesh, axis, n_in, n_out, f8_pool=True, **static),
+                donate_argnums=pool_op_donates(local),
                 mesh=mesh,
                 input_partition_specs=(spec,) * n_in,
                 output_partition_specs=spec if n_out == 1 else (spec,) * n_out,

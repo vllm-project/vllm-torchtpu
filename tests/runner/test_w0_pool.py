@@ -418,3 +418,29 @@ def test_sharded_ops_carry_the_signature_jax_op_reads(n_out):
     ref = local(x, x, x, k=2)
     for g, r in zip(got if n_out > 1 else [got], ref if n_out > 1 else [ref]):
         np.testing.assert_array_equal(np.asarray(g), np.asarray(r))
+
+
+def test_pool_ops_donate_the_operands_their_kernels_write():
+    """Each pool kernel's in-place operands (its input_output_aliases: the
+    gather's buffer, the swap's pool and buffer, the copy's pool) are donated
+    by the op w0_step builds over it; a read-only kernel donates nothing
+    (resource gate B j-23ffe166: the swap copied the 54 GiB pool, HBM
+    temporaries 110.19G of 94.74G)."""
+    import inspect
+
+    from vllm_torchtpu.runner import w0_step
+
+    assert w0_step.pool_op_donates(kp.gather_spans_local) == (1,)
+    assert w0_step.pool_op_donates(kp.swap_spans_local) == (0, 1)
+    assert w0_step.pool_op_donates(kp.copy_spans_local) == (0,)
+    for fn in (
+        kp.compare_spans_local,
+        kp.compare_planes_local,
+        kp.checksum_spans_local,
+    ):
+        assert w0_step.pool_op_donates(fn) is None
+    # Every kernel that aliases an operand is in the table.
+    for name, fn in vars(kp).items():
+        if name.endswith("_local") and callable(fn):
+            aliases = "input_output_aliases" in inspect.getsource(fn)
+            assert aliases == (w0_step.pool_op_donates(fn) is not None), name
