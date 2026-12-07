@@ -13,8 +13,13 @@
 # limitations under the License.
 
 import importlib.util
+import itertools
 import json
+from collections.abc import Callable
 from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
 
 
 def _load_toy_proxy_server():
@@ -105,3 +110,90 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         assert "token_ids" in str(exc)
     else:
         raise AssertionError("malformed render response should fail")
+
+
+_REJECTED = {"error": {"message": "min_tokens must be at most max_tokens"}}
+
+
+def _proxy_client(
+    prefill: Callable[[httpx.Request], httpx.Response],
+    decode: Callable[[httpx.Request], httpx.Response],
+) -> TestClient:
+    """A client for the proxy app, with handlers standing in for both servers.
+
+    The lifespan, which would connect to real servers, is not run.
+    """
+    state = _toy_proxy_server.app.state
+    state.prefill_clients = [
+        {
+            "client": httpx.AsyncClient(
+                transport=httpx.MockTransport(prefill), base_url="http://prefill"
+            ),
+            "id": 0,
+        }
+    ]
+    state.prefill_iterator = itertools.cycle([0])
+    state.decode_clients = [
+        {
+            "client": httpx.AsyncClient(
+                transport=httpx.MockTransport(decode), base_url="http://decode"
+            ),
+            "id": 0,
+        }
+    ]
+    state.decode_router = _toy_proxy_server._DecodeRouter(1, "round_robin", 3600.0)
+    return TestClient(_toy_proxy_server.app, raise_server_exceptions=False)
+
+
+def _prefill_ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"kv_transfer_params": {"uuid": "kv-1"}})
+
+
+def _decode_ok(request: httpx.Request) -> httpx.Response:
+    assert json.loads(request.content)["kv_transfer_params"] == {"uuid": "kv-1"}
+    return httpx.Response(200, json={"choices": [{"text": "hi"}]})
+
+
+def _rejects(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(400, json=_REJECTED)
+
+
+def _never_called(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"unexpected request to {request.url}")
+
+
+def _completion(client: TestClient) -> httpx.Response:
+    return client.post("/v1/completions", json={"model": "m", "prompt": "hello"})
+
+
+def test_proxy_streams_decode_response() -> None:
+    response = _completion(_proxy_client(_prefill_ok, _decode_ok))
+
+    assert response.status_code == 200
+    assert response.json() == {"choices": [{"text": "hi"}]}
+
+
+def test_proxy_passes_prefill_4xx_to_client() -> None:
+    response = _completion(_proxy_client(_rejects, _never_called))
+
+    assert response.status_code == 400
+    assert response.json() == _REJECTED
+
+
+def test_proxy_passes_decode_4xx_to_client() -> None:
+    client = _proxy_client(_prefill_ok, _rejects)
+
+    response = _completion(client)
+
+    assert response.status_code == 400
+    assert response.json() == _REJECTED
+    assert _toy_proxy_server.app.state.decode_router.inflight == [0]
+
+
+def test_proxy_answers_500_for_backend_5xx() -> None:
+    def fails(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    response = _completion(_proxy_client(fails, _never_called))
+
+    assert response.status_code == 500
