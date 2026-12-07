@@ -68,6 +68,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     verify_share,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
+    chunk_scheduling_group_base,
+    layer_index_of,
     register_indexer_layer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -1340,6 +1342,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
+        # Per-layer chunked-pipeline group ids: a shared jax.jit trace would repeat them.
+        layer = layer_index_of(self.k_cache.prefix)
+        self._chunk_group_base = (
+            None if layer is None else chunk_scheduling_group_base(layer)
+        )
         # TPU_DSA_VERIFY_TOPK_SHARE: resolved before the ops capture it.
         self._verify_share = _verify_share_config(self.k_cache.prefix)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
@@ -1526,6 +1533,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=self._chunk_group_base,
             )
             if share_rows is not None:
                 assert verify_share_cfg is not None
@@ -1767,6 +1775,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=self._chunk_group_base,
                 **overlap,
             )
             local_topk, q_out = out if qb_overlap else (out, None)
@@ -2194,6 +2203,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=self._chunk_group_base,
                 overlap_fn=qb_fn,
                 overlap_args=ov_args,
                 merge_overlap_fn=_absorb_fn,
