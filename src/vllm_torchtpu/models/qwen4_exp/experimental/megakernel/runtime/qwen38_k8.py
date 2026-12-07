@@ -23,6 +23,8 @@ import logging
 
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 
+from .qwen38_live_rows import live_rows_mode
+
 K8_BIND_PREFIX = "q38 HIX-KERN K8 bind rank="
 
 
@@ -31,16 +33,10 @@ def rec_skip_on() -> bool:
     return bool(getattr(envs, "VLLM_TPU_MK_KERN_REC_SKIP", False))
 
 
-def _live_rows_mode() -> int:
-    if not bool(getattr(envs, "VLLM_TPU_MK_LIVE_ROWS", False)):
-        return 0
-    return 2 if bool(getattr(envs, "VLLM_TPU_MK_LIVE_GDN_COMPUTE", False)) else 1
-
-
 def k8_fields() -> dict[str, int]:
     return {
         "rec_skip": int(rec_skip_on()),
-        "live_rows_mode": _live_rows_mode(),
+        "live_rows_mode": live_rows_mode(),
         "gdn_ink": int(str(getattr(envs, "VLLM_TPU_MK_GDN_INK", "0") or "0")),
     }
 

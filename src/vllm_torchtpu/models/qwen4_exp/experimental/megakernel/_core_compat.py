@@ -26,19 +26,53 @@ import dataclasses
 import inspect
 from typing import Any
 
+import jax.numpy as jnp
+
 from vllm_torchtpu.megakernel.core import collectives
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.megakernel.core.modules.gdn.params import GDNTunables
 from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
 from vllm_torchtpu.megakernel.core.modules.moe.params import MoETunables
 
+_EXEC_SPEC_FIELDS = frozenset(f.name for f in dataclasses.fields(ExecSpec))
 _TILES_FIELDS = frozenset(f.name for f in dataclasses.fields(Tiles))
 _MOE_FIELDS = frozenset(f.name for f in dataclasses.fields(MoETunables))
 _GDN_FIELDS = frozenset(f.name for f in dataclasses.fields(GDNTunables))
 _HC_HAS_FUSED_UP = "fused_up" in inspect.signature(HCSublayer.__init__).parameters
+_HC_HAS_AR0ST = "ar0st" in inspect.signature(HCSublayer.__init__).parameters
 
+EXEC_SPEC_HAS_LIVE_ROWS: bool = "live_rows" in _EXEC_SPEC_FIELDS
 HIER_EXACT_WIDTH: int | None = getattr(collectives, "HIER_EXACT_WIDTH", None)
 HIER_AR2D: int | None = getattr(collectives, "HIER_AR2D", None)
+
+try:
+    from vllm_torchtpu.megakernel.core.live_rows import (
+        LIVE_ROWS,
+        live_on,
+        live_rows_from_qsl,
+        req_live,
+    )
+except ImportError:
+    LIVE_ROWS = "live_rows"
+
+    def live_rows_from_qsl(qsl: Any, NS: int, T: int) -> Any:
+        q = qsl[: NS + 1]
+        if q.shape[0] < NS + 1:
+            q = jnp.pad(q, (0, NS + 1 - q.shape[0]))
+        live = (q[1:] - q[:-1]) > 0
+        return jnp.repeat(live.astype(jnp.int32), T)
+
+    def live_on(ctx: Any) -> bool:
+        return bool(getattr(ctx.ex, "live_rows", 0)) and LIVE_ROWS in ctx.extra
+
+    def req_live(ctx: Any, s: Any) -> Any:
+        return ctx.extra[LIVE_ROWS][s * ctx.ex.T] != 0
+
+
+def make_exec_spec(**kwargs: Any) -> ExecSpec:
+    """Build `ExecSpec` filtering optional #4030 fields (e.g. `live_rows`)."""
+    filtered = {k: v for k, v in kwargs.items() if k in _EXEC_SPEC_FIELDS}
+    return ExecSpec(**filtered)
 
 
 def make_tiles(
@@ -77,10 +111,18 @@ def with_moe_tunables(tiles: Tiles, **kwargs: Any) -> Tiles:
     return tiles.with_modules({"moe": cfg}) if cfg else tiles
 
 
-def make_hc_sublayer(inner: Any, *, fused_up: bool = False, **kwargs: Any) -> Any:
-    """Construct `HCSublayer`, forwarding `fused_up` when #4030 core supports it."""
+def make_hc_sublayer(
+    inner: Any,
+    *,
+    fused_up: bool = False,
+    ar0st: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Construct `HCSublayer`, forwarding optional #4030 kwargs when supported."""
     if _HC_HAS_FUSED_UP:
         kwargs["fused_up"] = fused_up
+    if _HC_HAS_AR0ST:
+        kwargs["ar0st"] = ar0st
     return HCSublayer(inner, **kwargs)
 
 

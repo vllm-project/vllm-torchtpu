@@ -32,13 +32,14 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.exec_spec import Tiles
 from vllm_torchtpu.megakernel.core.ops import BF16 as REC
 from vllm_torchtpu.megakernel.core.ops import F32
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import (
     HIER_AR2D,
     HIER_EXACT_WIDTH,
+    make_exec_spec,
     moe_skip_pad,
     replace_tiles,
     with_moe_tunables,
@@ -61,6 +62,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec impor
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
+from .qwen38_live_rows import live_rows_for_bucket, live_rows_inputs
 from .qwen38_qsa_write_all import kernel_values_from_outputs, qsa_write_kval_enabled
 from .qwen38_scatter import scatter_gdn_ckpts_fast
 from .qwen38_segment_call import (
@@ -684,13 +686,14 @@ def build_wholestep_call(
     """Build `(fn, in_specs, out_specs, donate_argnums)` for whole-step bucket `B`."""
     R = mesh.size
     T = T_VERIFY
-    ex = ExecSpec(
+    ex = make_exec_spec(
         R=R,
         B=B,
         T=T,
         ctx=128,
         tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
         interpret=interpret,
+        live_rows=live_rows_for_bucket(B),
     )
     skip_pad = moe_skip_pad(ex)
     n_att = -(-L // g.att_every)
@@ -932,6 +935,7 @@ def build_wholestep_call(
         rb: Any,
         wb: Any,
         hi: Any,
+        qsl: Any,
         tables: Any,
         positions: Any,
         starts: Any,
@@ -944,6 +948,8 @@ def build_wholestep_call(
         *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
         xs = dict(zip(names, xin, strict=True))
         xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
+        live = live_rows_inputs(ex, qsl, NS, T)
+        xs.update(live)
         if skip_pad:
             xs["moe_valid_rows"] = _safe_valid_rows(starts, B)
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
@@ -954,6 +960,7 @@ def build_wholestep_call(
                 pool, tables, positions, starts, context, trig
             )
             xt = dict(zip(names, xin_t, strict=True))
+            xt.update(live)
             if skip_pad:
                 xt["moe_valid_rows"] = _safe_valid_rows(starts, B)
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
@@ -1013,6 +1020,7 @@ def build_wholestep_call(
             rb,
             wb,
             hi,
+            meta[3],
             tables,
             positions,
             starts,
@@ -1052,6 +1060,7 @@ def build_wholestep_call(
             rb,
             wb,
             hi,
+            qsl,
             tables,
             positions,
             starts,
