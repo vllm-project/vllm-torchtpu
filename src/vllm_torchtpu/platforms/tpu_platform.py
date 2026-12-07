@@ -2064,18 +2064,21 @@ _MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"}
 
 
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it."""
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
+
+    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
+    """
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
         return
-    if vllm_config.model_config is None:
+    if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
     if model_type not in _MOE_REMOTE_SCATTER_MODEL_TYPES:
         logger.warning_once(
             "tpu_moe_remote_scatter has no effect on model_type=%s "
-            "(only Qwen4Exp is supported).",
+            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
             model_type,
         )
 

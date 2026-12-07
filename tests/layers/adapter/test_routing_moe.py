@@ -68,11 +68,17 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
     return layer
 
 
-def _prebuild(layer, *, has_mesh=True, ep_order=(0, 1), build_op=None):
+def _prebuild(
+    layer, *, has_mesh=True, ep_order=(0, 1), build_op=None, additional_config=None
+):
     """Call prebuild with the distributed lookups and the op build stubbed."""
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP}) if has_mesh else None
     build_op = build_op or (lambda *_args, **_kwargs: "op")
+    vllm_config = SimpleNamespace(additional_config=additional_config or {})
     with (
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
         patch.object(bridge, "ep_mesh_index", return_value=1),
         patch.object(bridge, "ep_rank_order", return_value=ep_order),
@@ -84,10 +90,7 @@ def _prebuild(layer, *, has_mesh=True, ep_order=(0, 1), build_op=None):
 @pytest.fixture(autouse=True)
 def _armed():
     """Every test here runs as if the operator asked for the kernel."""
-    with (
-        patch.object(envs, "TPU_USE_ROUTING_MOE", True),
-        patch.object(envs, "TPU_ROUTING_MOE_REMOTE_SCATTER", True),
-    ):
+    with patch.object(envs, "TPU_USE_ROUTING_MOE", True):
         yield
 
 
@@ -122,23 +125,25 @@ def test_refuses_an_unsupported_layer(overrides, has_mesh, want):
 
 
 @pytest.mark.parametrize(
-    "flag, sequence_parallel, remote",
-    [
-        (True, False, True),
-        (False, True, False),
-        (None, True, True),
-        (None, False, False),
-    ],
-    ids=["on", "off", "unset_sp", "unset_replicated"],
+    "additional_config, remote",
+    [({"tpu_moe_remote_scatter": True}, True), ({}, False)],
+    ids=["set", "unset"],
 )
-def test_scatter_mode_follows_the_flag(flag, sequence_parallel, remote):
-    """An unset flag picks remote scatter when each device holds its own
-    tokens."""
+def test_scatter_mode_follows_the_additional_config(additional_config, remote):
     seen = []
-    layer = _layer(moe_config=_moe_config(sequence_parallel=sequence_parallel))
-    with patch.object(envs, "TPU_ROUTING_MOE_REMOTE_SCATTER", flag):
-        _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
+    layer = _layer(moe_config=_moe_config(sequence_parallel=True))
+    _prebuild(
+        layer,
+        build_op=lambda *args, **kw: seen.append(args) or "op",
+        additional_config=additional_config,
+    )
     assert seen[0][3] is remote
+
+
+def test_remote_scatter_refuses_replicated_tokens():
+    """Remote scatter needs each device to hold its own tokens."""
+    with pytest.raises(ValueError, match="hold its own tokens"):
+        _prebuild(_layer(), additional_config={"tpu_moe_remote_scatter": True})
 
 
 @pytest.mark.parametrize(

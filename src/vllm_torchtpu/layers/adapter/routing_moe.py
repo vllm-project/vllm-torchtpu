@@ -15,21 +15,18 @@
 
 tokamax's routing_moe (tokamax/_src/ops/experimental/routing_moe) all-gathers
 the tokens over the EP axis; each device then gathers its experts' token rows
-by index and runs gate/up and down. TPU_ROUTING_MOE_REMOTE_SCATTER picks how
-the results are combined; unset picks remote scatter when each device holds
-its own tokens (tokamax's use_sp) and local mode when every device holds the
-same tokens:
+by index and runs gate/up and down. The results are combined by remote scatter
+when additional_config["tpu_moe_remote_scatter"] is set, and as the kernel's
+default plan picks otherwise:
 
-- remote scatter (1): each result row goes straight to the device that owns
-  the token, which sums the token's top-k rows weighted by the routing
-  weights;
-- local mode (0): each device sums its experts' rows into a partial result for
+- remote scatter: each result row goes straight to the device that owns the
+  token, which sums the token's top-k rows weighted by the routing weights;
+- local mode: each device sums its experts' rows into a partial result for
   every token, and a reduce-scatter combines the partial results.
 
 That is for devices holding their own tokens. When every device holds the
-same tokens (DP = 1 without MoE SP), remote scatter gives each device an equal
-share of them and all-gathers the results, and local mode all-reduces the
-partial results.
+same tokens (DP = 1 without MoE SP), local mode all-reduces the partial
+results, and remote scatter is refused.
 
 The experts are picked before the op by the shared router
 (moe_routing.route). The whole layer is one op over the EP mesh that takes
@@ -43,8 +40,13 @@ import jax
 import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
+from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_REMOTE_SCATTER_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -177,12 +179,12 @@ def _build_op(
 ):
     from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
-    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
+    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=True) if remote_scatter else None
     cfg = _moe_config(mesh, activation, moe_plan, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
-    scatter = "remote" if remote_scatter else "local"
+    scatter = "remote" if cfg.plan.remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
     op = pallas.jax_op(
         f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
@@ -241,6 +243,20 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
             f"{layer.global_num_experts} experts don't split evenly over "
             f"{ep} EP ranks of {local_experts}"
         )
+    # tokamax's use_sp=False means every device holds the same tokens, which
+    # is so only at DP = 1 without MoE SP. Otherwise each device's rows count
+    # as its own: at DP > 1 a TP group's ranks pass the same rows, and each
+    # rank's copy is computed.
+    moe_config = layer.moe_config
+    use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
+    remote_scatter = additional_config_bool(
+        get_current_vllm_config_or_none(), MOE_REMOTE_SCATTER_KEY
+    )
+    if remote_scatter and not use_sp:
+        raise _refusal(
+            f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
+            "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
+        )
 
     layer.register_buffer(
         ROUTING_MOE_EP_SHARD_IDX_ATTR,
@@ -249,22 +265,13 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         ),
         persistent=False,
     )
-    # tokamax's use_sp=False means every device holds the same tokens, which
-    # is so only at DP = 1 without MoE SP. Otherwise each device's rows count
-    # as its own: at DP > 1 a TP group's ranks pass the same rows, and each
-    # rank's copy is computed.
-    moe_config = layer.moe_config
-    use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
-    remote_scatter = envs.TPU_ROUTING_MOE_REMOTE_SCATTER
-    if remote_scatter is None:
-        remote_scatter = use_sp
     order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s scatter.",
         ep,
         local_experts,
         "per-device" if use_sp else "replicated",
-        "remote" if remote_scatter else "local",
+        "remote" if remote_scatter else "default",
     )
     return _build_op(
         mesh,
