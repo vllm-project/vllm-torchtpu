@@ -150,6 +150,31 @@ class TestTpuCompilerCache:
 
         assert first_pod == second_pod
 
+    def test_tpu_hash_ignores_the_pipeline_extra_steps(self):
+        """The steps a pipeline engine keeps in flight size host-side queues
+        and message rings only: unset, 2 and 4 share one compile cache, and
+        the key is the one a tree without the knob computes."""
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            _tpu_compile_env_factors,
+            compute_tpu_compilation_hash,
+        )
+
+        key = "TPU_PP_BUFFERED_EXTRA_STEPS"
+        hashes = []
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            for value in (None, "2", "4"):
+                with patch.dict(os.environ):
+                    os.environ.pop(key, None)
+                    if value is not None:
+                        os.environ[key] = value
+                    hashes.append(compute_tpu_compilation_hash(self._config()))
+                    assert key not in _tpu_compile_env_factors()
+
+        assert len(set(hashes)) == 1
+
     def test_tpu_hash_covers_native_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
