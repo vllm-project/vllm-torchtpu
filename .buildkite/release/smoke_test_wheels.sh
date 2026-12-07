@@ -62,11 +62,8 @@ UV_TORCH_BACKEND=cpu "${UV}" pip install --no-config \
 export PATH="${VENV}/bin:${PATH}"
 
 echo "--- :mag: The packages that run are the venv's"
-# The `vllm` that run_benchmarks.sh starts (`which vllm`).
-VLLM_BIN="$(command -v vllm || true)"
-echo "vllm command: ${VLLM_BIN}"
-[[ "${VLLM_BIN}" == "${VENV}/bin/vllm" ]] \
-    || die "vllm on PATH is '${VLLM_BIN}', not the venv's."
+[[ "$(command -v vllm)" == "${VENV}/bin/vllm" ]] \
+    || die "vllm on PATH is '$(command -v vllm)', not the venv's."
 python3 - "${VENV}" "${VERSION}" <<'EOF'
 import importlib.metadata
 import importlib.util
@@ -87,6 +84,7 @@ for dist in ("vllm-torchtpu", "vllm-torchtpu-core"):
     if found != version:
         sys.exit(f"ERROR: {dist} is {found}, not {version}.")
 EOF
+echo "vllm serve runs from the venv's wheels: $(command -v vllm)"
 
 echo "+++ :rocket: Serving from the venv (run_benchmarks.sh --config ${CONFIG})"
 bash "${REPO_ROOT}/scripts/vllm/benchmarking/run_benchmarks.sh" \
