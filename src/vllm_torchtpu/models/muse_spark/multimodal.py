@@ -58,13 +58,13 @@ from vllm.transformers_utils.processor import get_processor_config
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
+from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
 from vllm_torchtpu.utils import (
     dp_engines_in_lockstep,
     fresh_buffer,
     synchronize_tensors,
 )
 
-from ..multimodal_utils import merge_multimodal_embeddings
 from .audio import AutoEncoder, reachable_audio_shapes
 from .layers import MuseRMSNorm
 from .model import MuseSparkForCausalLM, _MuseModelComponents

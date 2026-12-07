@@ -22,14 +22,14 @@ from torch import nn
 from vllm.models.muse_spark.common import audio as upstream_audio
 
 from vllm_torchtpu.math_utils import next_power_of_2
-from vllm_torchtpu.models.vllm.muse_spark.audio import (
+from vllm_torchtpu.models.muse_spark.audio import (
     AutoEncoder,
     audio_bucket_tokens,
     max_batch_rows,
     reachable_audio_shapes,
 )
-from vllm_torchtpu.models.vllm.muse_spark.layers import MuseRMSNorm
-from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+from vllm_torchtpu.models.muse_spark.layers import MuseRMSNorm
+from vllm_torchtpu.models.muse_spark.multimodal import (
     MuseSparkForConditionalGeneration,
 )
 
@@ -314,7 +314,7 @@ def test_processor_keeps_raw_waveforms_on_the_host():
     from vllm.multimodal.inputs import MultiModalKwargsItems
     from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
-    from vllm_torchtpu.models.vllm.muse_spark.multimodal import (
+    from vllm_torchtpu.models.muse_spark.multimodal import (
         MuseSparkHostAudioProcessor,
     )
 
