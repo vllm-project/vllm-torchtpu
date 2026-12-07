@@ -399,6 +399,48 @@ def _logical_numel(v: BoundVariable) -> int:
     return v.tensor.numel() * (2 if v.staged_fp4 else 1)
 
 
+_DIGEST_MOD = 65521
+_DIGEST_LAYERS = (0, 39)
+_DIGEST_LEAVES = (
+    "w13_weight",
+    "w2_weight",
+    "w13_weight_scale_inv",
+    "w2_weight_scale_inv",
+)
+# Twice the signed e2m1 value of each 4-bit code (integers, so sums are exact).
+_E2M1_X2 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
+
+
+def _position_digest(
+    values: Any, offset: int, *, doubled: bool
+) -> tuple[float, float, int]:
+    """(L1, P, n) of flat `values` at global flat offset `offset`:
+    L1 = sum |v|, P = sum ((i % 65521) + 1) * v over global index i."""
+    import numpy as np
+
+    n = int(values.size)
+    w = (np.arange(offset, offset + n, dtype=np.int64) % _DIGEST_MOD) + 1
+    if doubled:  # int64 values holding 2 * v: exact
+        l1 = float(np.abs(values).sum()) / 2
+        pos = float(int((w * values).sum())) / 2
+    else:
+        v = values.astype(np.float64)
+        l1 = float(np.abs(v).sum())
+        pos = float((w * v).sum())
+    return l1, pos, n
+
+
+def _unpack_fp4_x2(b: Any) -> Any:
+    """uint8 bytes [..., N/2] -> int64 2 * e2m1 values [..., N], low nibble
+    first (even N)."""
+    import numpy as np
+
+    lut = np.asarray(_E2M1_X2, dtype=np.int64)
+    return np.stack([lut[b & 0x0F], lut[b >> 4]], axis=-1).reshape(
+        *b.shape[:-1], b.shape[-1] * 2
+    )
+
+
 def _get_ws_lib() -> Any:
     global _ws_lib
     if _ws_lib is None:
@@ -504,6 +546,7 @@ class RaidenWorkerSync:
         self.variables: list[BoundVariable] = []
         self._bound_model: torch.nn.Module | None = None
         self._bound_ptrs: list[int] = []
+        self._installs = 0
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
         self._sync: Any = None
 
@@ -751,6 +794,7 @@ class RaidenWorkerSync:
             synchronize_device()
             time.sleep(0.05 * retries)
         log = logger.warning if retries else logger.info
+        self._installs += 1
         log(
             "[raiden_sync] %s: installed %d staged fp4 tensors in %.3fs (%d retries).",
             self.job_name,
@@ -758,6 +802,67 @@ class RaidenWorkerSync:
             time.monotonic() - t0,
             retries,
         )
+
+    def log_expert_digests(self, tag: str) -> None:
+        """Log position-sensitive digests of layers 0 and 39's routed experts,
+        read back from the installed parameters (VTT_RAIDEN_DIGEST=1).
+
+        Per local EP shard, with its global expert offset: fp4 weights over
+        their logical (unpacked, unscaled) values, scales as stored; global
+        row-major flat index. Sum the ranks to compare with the source.
+        """
+        if self._bound_model is None:
+            return
+        from vllm_torchtpu.utils import ep_rank as compute_ep_rank
+
+        ep_rank = compute_ep_rank(
+            dp_rank=self.dp_rank, tp_rank=self.tp_rank, tp_size=self.tp_size
+        )
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        for name, p in params.items():
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in _DIGEST_LEAVES or ".routed_experts." not in name:
+                continue
+            if not any(f".layers.{i}.mlp." in name for i in _DIGEST_LAYERS):
+                continue
+            t = p.detach()
+            if t.dtype == FP4_PACKED_DTYPE:
+                vals = _unpack_fp4_x2(_fp4_to_bytes(t).cpu().numpy())
+                doubled = True
+            else:
+                vals = t.float().cpu().numpy()
+                doubled = False
+            e_loc = vals.shape[0]
+            per_expert = int(vals[0].size)
+            e0 = ep_rank * e_loc
+            l1, pos, n = _position_digest(
+                vals.reshape(-1), e0 * per_expert, doubled=doubled
+            )
+            logger.info(
+                "[raiden_digest] tag=%s install=%d ep_rank=%d e0=%d %s full "
+                "L1=%.17g P=%.17g n=%d",
+                tag,
+                self._installs,
+                ep_rank,
+                e0,
+                name,
+                l1,
+                pos,
+                n,
+            )
+            if e0 == 0:
+                l1, pos, n = _position_digest(vals[0].reshape(-1), 0, doubled=doubled)
+                logger.info(
+                    "[raiden_digest] tag=%s install=%d ep_rank=%d e0=0 %s "
+                    "expert0 L1=%.17g P=%.17g n=%d",
+                    tag,
+                    self._installs,
+                    ep_rank,
+                    name,
+                    l1,
+                    pos,
+                    n,
+                )
 
     def _install_staged(self, staged: list[BoundVariable]) -> None:
         assert self._bound_model is not None

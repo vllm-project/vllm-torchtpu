@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     TPU_KV_RESHARD_TRANSPORT: str = "raiden"
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
     TPU_RAIDEN_JOB_NAME: str = ""
+    VTT_RAIDEN_DIGEST: bool = False
     TPU_RAIDEN_ENGINE_ID: str = "0"
     TPU_RAIDEN_TRANSFER_PARALLELISM: int = 8
     TPU_RAIDEN_TRANSFER_STREAMS: int = 0
@@ -689,6 +690,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_RAIDEN_CONTROLLER_ADDRESS", ""
     ).strip(),
     "TPU_RAIDEN_JOB_NAME": lambda: os.getenv("TPU_RAIDEN_JOB_NAME", "").strip(),
+    # Debug: after each RL weight update, log position-sensitive digests of
+    # layers 0 and 39's routed experts as installed (see raiden_worker_sync).
+    "VTT_RAIDEN_DIGEST": lambda: os.getenv("VTT_RAIDEN_DIGEST", "0").strip().lower()
+    in ("1", "true"),
     "TPU_RAIDEN_ENGINE_ID": lambda: os.getenv("TPU_RAIDEN_ENGINE_ID", "0").strip(),
     "TPU_RAIDEN_TRANSFER_PARALLELISM": lambda: int(
         os.getenv("TPU_RAIDEN_TRANSFER_PARALLELISM") or "8"

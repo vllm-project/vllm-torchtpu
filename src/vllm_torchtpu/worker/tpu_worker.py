@@ -1284,6 +1284,8 @@ class TPUWorker(WorkerBase):
             # Re-install staged fp4 experts now that every Raiden write of this
             # round has landed (no-op without staged variables).
             sync.finalize_staged()
+            if envs.VTT_RAIDEN_DIGEST:
+                sync.log_expert_digests("finish")
         self._raiden_staged_pending = False
         self._weight_update_active = False
 
