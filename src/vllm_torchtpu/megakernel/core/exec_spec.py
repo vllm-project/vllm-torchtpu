@@ -254,6 +254,9 @@ class ExecSpec:
     # using plain states without page tables; one equal to its own defaults is
     # stored as None). Core execution config never reads it.
     cache: Any = None
+    # Live-row mask mode (`live_rows.py`): 0 off; 1 the kernel takes the
+    # `live_rows` input and modules may skip pad rows' work.
+    live_rows: int = 0
 
     def __post_init__(self) -> None:
         cx = self.cache
