@@ -516,26 +516,36 @@ def _run_2d_per_seq_super_tile_epi(
     a_all = a_slot_ref[...].astype(jnp.float32)
 
     state_cur = prev_recurrent[0]
-    for sc_i in range(sub_chunks):
-        r0 = sc_i * c_sz
-        r1 = r0 + c_sz
-        rsz_i = jnp.clip(real_size - r0, 0, c_sz)
-        out_h, state_cur = _gdn_schur_sub_chunk_tpu(
-            qkv_silu[r0:r1],
-            b_all[r0:r1],
-            a_all[r0:r1],
-            rsz_i,
-            state_cur,
-            neg_exp_a_log,
-            dt_bias_v,
-            cfg,
-        )
-        epi_res = _rmsnorm_gated_epilogue_sub(
-            out_h,
-            qkv_slot_ref[r0:r1, dim : dim + v_dim],
+    use_fast_h2_epi = (
+        cfg.fast_prefill_math
+        and c_sz >= 16
+        and c_sz % 16 == 0
+        and cfg.num_v_heads % 8 == 0
+    )
+    if use_fast_h2_epi:
+        out_hs = []
+        for sc_i in range(sub_chunks):
+            r0 = sc_i * c_sz
+            r1 = r0 + c_sz
+            rsz_i = jnp.clip(real_size - r0, 0, c_sz)
+            out_h, state_cur = compute_gdn.gdn_schur_h2_sub_chunk_tpu(
+                qkv_silu[r0:r1],
+                b_all[r0:r1],
+                a_all[r0:r1],
+                rsz_i,
+                state_cur,
+                neg_exp_a_log,
+                dt_bias_v,
+                cfg,
+            )
+            out_hs.append(out_h)
+        out_all = jnp.concatenate(out_hs, axis=1) if len(out_hs) > 1 else out_hs[0]
+        epi_res = compute_gdn.rmsnorm_gated_epilogue_vec(
+            out_all,
+            qkv_slot_ref[:, dim : dim + v_dim],
             norm_w_2d,
             out_norm_eps,
-            rsz_i,
+            real_size,
             cfg.num_v_heads,
             cfg.v_head_dim,
             emit_fp8_epilogue=emit_fp8_epilogue,
@@ -543,11 +553,44 @@ def _run_2d_per_seq_super_tile_epi(
         if emit_fp8_epilogue:
             assert isinstance(epi_res, tuple) and len(out_slot_refs) == 2
             xq, sc_col = epi_res
-            out_slot_refs[0][r0:r1] = xq
-            out_slot_refs[1][r0:r1] = jnp.broadcast_to(sc_col, (c_sz, num_lanes))
+            out_slot_refs[0][...] = xq
+            out_slot_refs[1][...] = jnp.broadcast_to(sc_col, (tile_rows, num_lanes))
         else:
             assert not isinstance(epi_res, tuple) and len(out_slot_refs) == 1
-            out_slot_refs[0][r0:r1] = epi_res
+            out_slot_refs[0][...] = epi_res
+    else:
+        for sc_i in range(sub_chunks):
+            r0 = sc_i * c_sz
+            r1 = r0 + c_sz
+            rsz_i = jnp.clip(real_size - r0, 0, c_sz)
+            out_h, state_cur = _gdn_schur_sub_chunk_tpu(
+                qkv_silu[r0:r1],
+                b_all[r0:r1],
+                a_all[r0:r1],
+                rsz_i,
+                state_cur,
+                neg_exp_a_log,
+                dt_bias_v,
+                cfg,
+            )
+            epi_res = _rmsnorm_gated_epilogue_sub(
+                out_h,
+                qkv_slot_ref[r0:r1, dim : dim + v_dim],
+                norm_w_2d,
+                out_norm_eps,
+                rsz_i,
+                cfg.num_v_heads,
+                cfg.v_head_dim,
+                emit_fp8_epilogue=emit_fp8_epilogue,
+            )
+            if emit_fp8_epilogue:
+                assert isinstance(epi_res, tuple) and len(out_slot_refs) == 2
+                xq, sc_col = epi_res
+                out_slot_refs[0][r0:r1] = xq
+                out_slot_refs[1][r0:r1] = jnp.broadcast_to(sc_col, (c_sz, num_lanes))
+            else:
+                assert not isinstance(epi_res, tuple) and len(out_slot_refs) == 1
+                out_slot_refs[0][r0:r1] = epi_res
 
     carry_recurrent_scratch_ref[0] = state_cur
     recurrent_out_slot_ref[0, 0] = pltpu.bitcast(

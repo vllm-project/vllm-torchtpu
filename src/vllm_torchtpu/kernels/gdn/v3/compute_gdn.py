@@ -532,3 +532,164 @@ def recurrent_gdn(
         None if on_step_state is not None else jnp.stack(state_list, axis=1)
     )
     return jnp.stack(out_list, axis=1), new_recurrent_state
+
+
+_SCHUR_DN_KK = (((2,), (2,)), ((0,), (0,)))
+_SCHUR_DN_MM = (((2,), (1,)), ((0,), (0,)))
+_SCHUR_DN_TN = (((1,), (1,)), ((0,), (0,)))
+_FP8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+_INV_FP8_E4M3_MAX = 1.0 / _FP8_E4M3_MAX
+
+
+def _bf16_dot_f32(x: jax.Array, y: jax.Array, dn) -> jax.Array:
+    """MXU dot with explicit BF16 operand cast and FP32 accumulation."""
+    return jax.lax.dot(
+        x.astype(jnp.bfloat16),
+        y.astype(jnp.bfloat16),
+        dimension_numbers=dn,
+        preferred_element_type=jnp.float32,
+    )
+
+
+def _schur_unit_lower_inv(lm: jax.Array, size: int) -> jax.Array:
+    """Invert unit lower-triangular (I + lm) via power-of-two block Schur doubling."""
+    ir = jax.lax.broadcasted_iota(jnp.int32, (1, size, size), 1)
+    ic = jax.lax.broadcasted_iota(jnp.int32, (1, size, size), 2)
+    eye = jnp.where(ir == ic, 1.0, 0.0).astype(jnp.float32)
+    m1 = (ir == (ic + 1)) & ((ic % 2) == 0)
+    inv = eye - jnp.where(m1, lm, 0.0)
+    bs = 2
+    while bs < size:
+        ms = ((ir // bs) == ((ic // bs) + 1)) & (((ic // bs) % 2) == 0)
+        ob = jnp.where(ms, lm, 0.0)
+        ib = _bf16_dot_f32(inv, ob, _SCHUR_DN_MM)
+        inv = inv - _bf16_dot_f32(ib, inv, _SCHUR_DN_MM)
+        bs *= 2
+    return inv
+
+
+def gdn_schur_h2_sub_chunk_tpu(
+    qkv_sub: jax.Array,
+    b_sub: jax.Array,
+    a_sub: jax.Array,
+    real_size_sub: jax.Array,
+    state_prev: jax.Array,
+    neg_exp_a_log: jax.Array,
+    dt_bias_v: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """Fast 2-block hierarchical Schur GDN sub-chunk with direct XLU gate transpose.
+
+    Requires sub_chunk_size divisible by 16 and num_v_heads divisible by 8.
+    Preserves exact FP32 decay computation (no rank-1 overflow risk) and
+    lossless FP32 recurrent state carryover.
+    """
+    c_sz = cfg.sub_chunk_size
+    half = c_sz // 2
+    n_kq = cfg.num_kq_heads
+    n_v = cfg.num_v_heads
+    d_k = cfg.kq_head_dim
+    d_v = cfg.v_head_dim
+    v_per_kq = cfg.v_per_kq_head
+    kq_dim = n_kq * d_k
+
+    q_l = qkv_sub[:, :kq_dim].reshape(c_sz, n_kq, d_k).swapaxes(0, 1)
+    k_l = qkv_sub[:, kq_dim : 2 * kq_dim].reshape(c_sz, n_kq, d_k).swapaxes(0, 1)
+    v_l = (
+        qkv_sub[:, 2 * kq_dim : 2 * kq_dim + n_v * d_v]
+        .reshape(c_sz, n_v, d_v)
+        .swapaxes(0, 1)
+    )
+    mask = jax.lax.broadcasted_iota(jnp.int32, (1, c_sz, 1), 1) < real_size_sub
+    q_m = jnp.where(mask, q_l, 0.0)
+    k_m = jnp.where(mask, k_l, 0.0)
+    q_l = (
+        q_m
+        * jax.lax.rsqrt(jnp.sum(q_m * q_m, axis=-1, keepdims=True) + 1e-6)
+        * (d_k**-0.5)
+    )
+    k_l = k_m * jax.lax.rsqrt(jnp.sum(k_m * k_m, axis=-1, keepdims=True) + 1e-6)
+    v_l = jnp.where(mask, v_l, 0.0)
+
+    beta = jnp.where(mask, jax.nn.sigmoid(b_sub[None]), 0.0)
+    g_cs = jnp.where(
+        mask, neg_exp_a_log * jax.nn.softplus(a_sub[None] + dt_bias_v), 0.0
+    )
+    step = 1
+    while step < c_sz:
+        g_cs = g_cs + jnp.pad(g_cs[:, :-step, :], ((0, 0), (step, 0), (0, 0)))
+        step *= 2
+
+    # Reuse the single [c_sz, aligned_v] -> [aligned_v, c_sz] transpose for
+    # both the column and row operands of g_diff (avoids O(C^2) mask-sums).
+    gt2 = g_cs[0].T[:n_v]
+    bt2 = beta[0].T[:n_v]
+    g_cs_h = gt2[:, :, None]
+    beta_h = bt2[:, :, None]
+    g_diff = g_cs_h - gt2[:, None, :]
+
+    ir = jax.lax.broadcasted_iota(jnp.int32, (1, c_sz, c_sz), 1)
+    ic = jax.lax.broadcasted_iota(jnp.int32, (1, c_sz, c_sz), 2)
+    sl_m = ir > ic
+    low_m = ir >= ic
+    g_map = jnp.exp(jnp.where(low_m, g_diff, 0.0))
+    g_bwd = jnp.exp(-g_diff[..., -1:])
+    g_fwd = jnp.exp(g_cs_h)
+    g_last = g_fwd[:, -1:]
+
+    q_rep = jnp.repeat(q_l, v_per_kq, axis=0)
+    k_rep = jnp.repeat(k_l, v_per_kq, axis=0)
+    k_beta = k_rep * beta_h
+    kkt_u = _bf16_dot_f32(k_l, k_l, _SCHUR_DN_KK)
+    lm = jnp.where(sl_m, g_map * (beta_h * jnp.repeat(kkt_u, v_per_kq, axis=0)), 0.0)
+    rhs = jnp.concat([v_l * beta_h, k_beta * g_fwd], axis=-1)
+
+    diag_pair = jnp.concatenate([lm[:, :half, :half], lm[:, half:, half:]], axis=0)
+    inv_tl, inv_br = jnp.split(_schur_unit_lower_inv(diag_pair, half), 2, axis=0)
+    x0 = _bf16_dot_f32(inv_tl, rhs[:, :half, :], _SCHUR_DN_MM)
+    rhs_bot = rhs[:, half:, :] - _bf16_dot_f32(lm[:, half:, :half], x0, _SCHUR_DN_MM)
+    x1 = _bf16_dot_f32(inv_br, rhs_bot, _SCHUR_DN_MM)
+    u, w = jnp.split(jnp.concatenate([x0, x1], axis=1), [d_v], axis=-1)
+
+    merged_ws_out = _bf16_dot_f32(
+        jnp.concat([w, q_rep * g_fwd], axis=1), state_prev, _SCHUR_DN_MM
+    )
+    ws, out_upd = jnp.split(merged_ws_out, 2, axis=1)
+    u_ws = u - ws
+    state_out = state_prev * g_last + _bf16_dot_f32(k_rep * g_bwd, u_ws, _SCHUR_DN_TN)
+    out_qk = _bf16_dot_f32(q_l, k_l, _SCHUR_DN_KK)
+    out_qk = jnp.where(low_m, jnp.repeat(out_qk, v_per_kq, axis=0) * g_map, 0.0)
+    return out_upd + _bf16_dot_f32(out_qk, u_ws, _SCHUR_DN_MM), state_out
+
+
+def rmsnorm_gated_epilogue_vec(
+    out_h: jax.Array,
+    z_bf16: jax.Array,
+    norm_w_2d: jax.Array,
+    eps: float,
+    real_size: jax.Array,
+    n_v: int,
+    d_v: int,
+    *,
+    emit_fp8_epilogue: bool = True,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Vectorized head-major z-gated RMSNorm (+ optional dynamic FP8 quant)."""
+    n_rows = z_bf16.shape[0]
+    inv_d = 1.0 / float(d_v)
+    zt = jnp.swapaxes(z_bf16.astype(jnp.float32).reshape(n_rows, n_v, d_v), 0, 1)
+    sz = zt * jax.nn.sigmoid(zt)
+    xf = out_h.astype(jnp.bfloat16).astype(jnp.float32)
+    msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
+    yt = (xf * jax.lax.rsqrt(msq + eps) * norm_w_2d[None] * sz).astype(jnp.bfloat16)
+    y_bf16 = jnp.swapaxes(yt, 0, 1).reshape(n_rows, n_v * d_v)
+    valid = jax.lax.broadcasted_iota(jnp.int32, (n_rows, 1), 0) < real_size
+    if not emit_fp8_epilogue:
+        return jnp.where(valid, y_bf16, jnp.zeros_like(y_bf16))
+    y_2d = jnp.where(valid, y_bf16.astype(jnp.float32), 0.0)
+    amax = jnp.max(jnp.abs(y_2d), axis=-1, keepdims=True)
+    sc = jnp.where(valid, amax * _INV_FP8_E4M3_MAX, 0.0)
+    sc = jnp.where(sc == 0.0, 1.0, sc)
+    xq = jnp.clip(y_2d * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+        jnp.float8_e4m3fn
+    )
+    return xq, sc
