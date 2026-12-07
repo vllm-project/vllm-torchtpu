@@ -11,6 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from .config import Olmo35Config, register_olmo35_config
+from .config import Olmo3MoeConfig, Olmo35Config, register_olmo35_config
 
-__all__ = ["Olmo35Config", "register_olmo35_config"]
+__all__ = ["Olmo3MoeConfig", "Olmo35Config", "register_olmo35_config"]

@@ -27,7 +27,7 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
-from vllm_torchtpu.runner import min_tokens, repetition_penalty
+from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -216,6 +216,8 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._needs_host_schedule = False
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),
@@ -382,6 +384,8 @@ def _make_sample_runner(
         execute_model_state=None,
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=len(req_ids),
             req_ids=list(req_ids),
             req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
@@ -399,6 +403,10 @@ def _make_sample_runner(
         ),
         requests=requests,
         num_prompt_logprobs={},
+        _unfenced_h2d_sources=[],
+        _fenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
@@ -475,6 +483,8 @@ def _make_sample_runner(
         TPUModelRunner.spec_gather_bonus_and_target_logits,
         TPUModelRunner.spec_logprob_row_tokens,
         TPUModelRunner.gather_logprobs,
+        TPUModelRunner.gather_logprobs_for_token_ids,
+        TPUModelRunner.gather_logprobs_with_token_ids,
         TPUModelRunner.maybe_wait_for_kv_save,
         TPUModelRunner.get_finished_kv_transfers,
         TPUModelRunner._build_kv_connector_output,

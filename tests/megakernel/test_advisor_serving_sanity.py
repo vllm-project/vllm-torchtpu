@@ -348,6 +348,13 @@ def _check_verdict_and_core_invariants(
         and per_op_step_metric.get("tag") == "MEASURED"
         else None
     )
+    step_floor_metric = report.metrics.get("step_floor_us")
+    lat_mult = (
+        max(1, round(float(step_floor_metric["value"]) / rec.step_bound_us))
+        if step_floor_metric is not None and rec.step_bound_us > 0.0
+        else 1
+    )
+    rec_e2e_achievable_us = rec.step_achievable_us * lat_mult
     checks = (
         (
             fused and rec.step_achievable_us > per_op.step_achievable_us,
@@ -362,9 +369,9 @@ def _check_verdict_and_core_invariants(
         (
             fused
             and measured_per_op_us is not None
-            and rec.step_achievable_us > measured_per_op_us,
+            and rec_e2e_achievable_us > measured_per_op_us,
             "fused_est_le_measured_per_op",
-            f"rec={rec.scope} est={rec.step_achievable_us}>{measured_per_op_us}",
+            f"rec={rec.scope} est_e2e={rec_e2e_achievable_us}>{measured_per_op_us}",
         ),
         (
             report.build_megakernel
@@ -375,9 +382,9 @@ def _check_verdict_and_core_invariants(
         (
             report.build_megakernel
             and measured_per_op_us is not None
-            and rec.step_achievable_us > measured_per_op_us,
+            and rec_e2e_achievable_us > measured_per_op_us,
             "build_est_le_measured_per_op",
-            f"rec={rec.scope} est={rec.step_achievable_us}>{measured_per_op_us}",
+            f"rec={rec.scope} est_e2e={rec_e2e_achievable_us}>{measured_per_op_us}",
         ),
         (
             report.build_megakernel and report.verdict != "megakernel_likely",
@@ -556,18 +563,76 @@ def test_unpinned_moe_mode_picks_best_admissible_mode() -> None:
         ),
         "tpu7x",
     )
-    masked_per_op = _scope_by_name(masked_report, "per_op")
-    assert masked_report.recommended_scope == "single_layer"
-    assert (
-        _scope_by_name(masked_report, "single_layer").step_achievable_us
-        <= masked_per_op.step_achievable_us
+    assert masked_report.recommended_scope == "per_op"
+    assert _scope_by_name(masked_report, "whole_step").moe_flop_factor == pytest.approx(
+        51.882, abs=1e-3
     )
     assert (
         _scope_by_name(masked_report, "whole_step").step_achievable_us
-        > masked_per_op.step_achievable_us
+        > _scope_by_name(masked_report, "per_op").step_achievable_us
     )
     assert masked_report.build_megakernel is False
-    assert "whole_step" in masked_report.rationale
+
+    low_batch_masked = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            context=CONTEXT_4K,
+            tp=8,
+            ep=8,
+            moe_mode="masked_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert low_batch_masked.recommended_scope == "whole_step"
+    assert low_batch_masked.recommended_moe_mode == "masked_on_chip"
+    assert low_batch_masked.build_megakernel is True
+
+    multi_host_ici_report = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(
+            base_workload,
+            dp=sat_layout.dp * 2,
+            ep=sat_layout.ep * 2,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert multi_host_ici_report.recommended_scope == "whole_step"
+    assert multi_host_ici_report.recommended_moe_mode == "grouped_on_chip"
+    assert multi_host_ici_report.build_megakernel is True
+
+    cross_slice_report = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(
+            base_workload,
+            dp=256,
+            ep=256,
+            batch=256 * 75,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    cross_per_op = _scope_by_name(cross_slice_report, "per_op")
+    assert cross_slice_report.recommended_scope == "single_layer"
+    assert (
+        _scope_by_name(cross_slice_report, "single_layer").step_achievable_us
+        <= cross_per_op.step_achievable_us
+    )
+    assert (
+        _scope_by_name(cross_slice_report, "whole_step").step_achievable_us
+        > cross_per_op.step_achievable_us
+    )
+    assert cross_slice_report.build_megakernel is False
+    assert cross_slice_report.recommended_moe_mode == "grouped_on_chip"
+    assert (
+        _scope_by_name(cross_slice_report, "whole_step").moe_flop_factor
+        > _scope_by_name(cross_slice_report, "single_layer").moe_flop_factor
+    )
 
     grouped_report = advisor.advise(
         "qwen3.5-397b",

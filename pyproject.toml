@@ -78,6 +78,8 @@ dependencies = [
     # proper fix is figured out.
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
+    # Pinned latest tokamax version.
+    "tokamax==0.0.19.dev20261205",
 ]
 
 [project.optional-dependencies]
@@ -307,6 +309,7 @@ ignore-missing-imports = [
     "ray", "ray.*",
     "requests", "requests.*",
     "sympy", "sympy.*",
+    "tokamax", "tokamax.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
     "runai_model_streamer", "runai_model_streamer.*",

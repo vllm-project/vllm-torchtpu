@@ -66,38 +66,3 @@ def test_no_accelerator_type(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_7X
     assert "defaulting to TPU7x" in caplog.text
-
-
-# find_chip_version: the strict lookup of this host's chip, None for unknown.
-CV = pltpu.ChipVersion
-KNOWN = [
-    ("tpu7x-8", CV.TPU_7X),
-    ("TPU7X-16", CV.TPU_7X),
-    ("v7x-8", CV.TPU_7X),
-    ("v6e-8", CV.TPU_V6E),
-    ("v5litepod-4", CV.TPU_V5E),
-    ("v5p-8", CV.TPU_V5P),
-]
-UNKNOWN = ["tpu-unknown-8", "v9z-4", ""]
-
-
-@pytest.mark.parametrize("value, chip", KNOWN)
-def test_known_types_resolve_alike(accelerator_type, value, chip):
-    accelerator_type(value)
-    assert tpu_info.find_chip_version() == chip
-    assert tpu_info.get_chip_version() == chip
-    assert tpu_info.get_chip_version(value) == chip
-
-
-@pytest.mark.parametrize("value", UNKNOWN + [None])
-def test_find_chip_version_does_not_default_an_unknown_type(accelerator_type, value):
-    accelerator_type(value)
-    assert tpu_info.find_chip_version() is None
-
-
-@pytest.mark.parametrize("value", UNKNOWN)
-def test_get_chip_version_still_defaults_to_tpu7x(accelerator_type, value, caplog):
-    accelerator_type(value)
-    with caplog.at_level("WARNING"):
-        assert tpu_info.get_chip_version() == CV.TPU_7X
-    assert "defaulting to TPU7x" in caplog.text

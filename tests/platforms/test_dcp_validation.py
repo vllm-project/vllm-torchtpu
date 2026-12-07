@@ -140,8 +140,12 @@ def _heads_of(rank, tp, heads):
     "tp,pcp,heads",
     [
         (tp, pcp, heads)
+        # TP 6 and 12 too: with powers of 2 alone, a DCP size that divides
+        # TP x PCP and fits in one head's ranks always divides them, so a
+        # rule that checked only TP x PCP would pass (TP6 with 2 KV heads:
+        # DCP 2 divides 6 but not the 3 ranks of a head).
         for tp, pcp, heads in itertools.product(
-            (1, 2, 4, 8, 16, 32), (1, 2, 4, 8), (1, 2, 4, 8, 16)
+            (1, 2, 4, 6, 8, 12, 16, 32), (1, 2, 4, 8), (1, 2, 4, 8, 16)
         )
         if tp % heads == 0 or heads % tp == 0
     ],
@@ -171,7 +175,7 @@ def test_plan_layouts_are_admitted(tp, dcp):
     assert config.enabled is (dcp > 1)
 
 
-@pytest.mark.parametrize("tp,dcp", [(8, 8), (16, 16), (32, 32), (4, 4)])
+@pytest.mark.parametrize("tp,dcp", [(8, 8), (16, 16), (32, 32), (4, 4), (6, 2)])
 def test_group_crossing_kv_heads_is_rejected(tp, dcp):
     with pytest.raises(ValueError, match="must share one KV head"):
         DcpStaticSupportValidator.validate_platform_config(
