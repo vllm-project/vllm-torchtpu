@@ -59,6 +59,7 @@ from .test_glm_dcp_fold_connector import (
     _fold_decode,
     _fold_request,
     _patched_scheduler_calls,
+    _unpin_switches,
 )
 from .test_tpu_connector import _MOD
 
@@ -101,6 +102,7 @@ class _Connector(KVConnectorBase_V1):
 
 @pytest.fixture
 def fold_lane_env(monkeypatch):
+    _unpin_switches(monkeypatch)
     monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
     monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
     monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", "1")
