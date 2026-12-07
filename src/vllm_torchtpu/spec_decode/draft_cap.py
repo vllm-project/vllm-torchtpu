@@ -1,57 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L4 DRAFT-CAP inside DH-D (VLLM_TPU_DRAFT_ASM_CAP; card DRAFT-CAP,
-reports/decode_levers_v6_delta.md,
-design scratch/l4/draft1b/draft_cap_design.md).
+"""DRAFT-CAP (VLLM_TPU_DRAFT_ASM_CAP): per-bucket request-slot capping inside
+the combined draft-one program.
 
-DH-D (spec_decode/draft_one.py, VLLM_TPU_DRAFT_ASM_ONE) runs draft step 0, the carry and
-the K-1 loop steps as
-one program per loop bucket p. Its draft passes read the verify step's attention
-metadata, whose request
-dimension is the chunk's request capacity (max-num-seqs, 64 in serving): every pass runs
-the ragged decode
-attention over the capacity's request slots and all-gathers a capacity-slot DCP partial,
-and step 0's
-``draft_rows`` (the seed's gather indices padded with -1 to the capacity) put o_proj,
-the HCs, the MoE and the
-final mix on capacity rows, while p (the padded live request count R <= p) is 16 / 16-32
-/ 48 at c16-c48.
+The combined draft-one program (spec_decode/draft_one.py, VLLM_TPU_DRAFT_ASM_ONE)
+runs draft step 0, the carry, and the K-1 loop steps as one program per loop
+bucket p. Its draft passes read the verify step's attention metadata, whose request
+dimension is the chunk's request capacity (max-num-seqs, e.g. 64): every pass runs
+ragged decode attention over all capacity slots and all-gathers a capacity-slot DCP
+partial, and step 0's ``draft_rows`` (the seed's gather indices padded with -1 to
+the capacity) run o_proj, MoE, and the final mix on capacity rows even when the
+padded live request count p (R <= p) is smaller.
 
-With the flag on, the program at loop bucket p runs every draft pass over R_d = min(p,
-capacity) request
-slots, which is p in serving (static per program instance; R <= p on every step, so no
-request is dropped):
+With VLLM_TPU_DRAFT_ASM_CAP enabled, the program at loop bucket p runs every draft
+pass over R_d = min(p, capacity) request slots (static per program instance;
+R <= p on every step, so no request is dropped):
 
-  * persistent per-R_d buffers for seq_lens [R_d], query_start_loc [R_d + 1] and every
-    distinct per-group
-    block table (the draft layer's main, compressed-key and raw-ring groups, each
-    request-major and flat,
-    [R_d * cols]) are what the program's forward context holds; the program fills them
-    by in-program
-    ``copy_`` from the first R_d request slots of the verify metadata (step 0, ``md0``)
-    and of the loop
-    metadata (``md1``), through DH-D's own in-place switch (``draft_one.dh_one_body``'s
-    ``bufs``). Block
-    tables cannot change within a propose, so the table prefixes are copied once, before
-    step 0;
-  * slots past the live requests are padding either way: query_start_loc entries past R
-    hold the total
-    token count, so step 0's KV writes and every live row's attention are unchanged;
-  * step 0's ``draft_rows`` are the seed's gather indices [p] (seed output 1, the first
-    p entries of the
-    capacity rows DH-D passes otherwise; ``carry_rows`` then takes them whole).
+  * persistent per-R_d buffers for seq_lens [R_d], query_start_loc [R_d + 1], and
+    every distinct per-group block table (each request-major and flat, [R_d * cols])
+    are held by the program's forward context; the program fills them by in-program
+    ``copy_`` from the first R_d request slots of the verify metadata (step 0,
+    ``md0``) and of the loop metadata (``md1``), through ``draft_one.dh_one_body``'s
+    in-place switch (``bufs``). Block tables cannot change within a propose, so the
+    table prefixes are copied once, before step 0;
+  * slots past the live requests are padding either way: query_start_loc entries
+    past R hold the total token count, so step 0's KV writes and every live row's
+    attention are unchanged;
+  * step 0's ``draft_rows`` are the seed's gather indices [p] (seed output 1, the
+    first p entries of the capacity rows passed otherwise; ``carry_rows`` then takes
+    them whole).
 
-Effects (C): the ragged decode attention runs over R_d slots, the DCP partial all-gather
-is [R_d, ., .]
-(``qsa_op._dcp_finish``), step 0's MoE runs at m_{R_d}, and pooled QSA's row-wise path
-still holds
-(len(rows) = R_d <= len(context) = R_d). The program count stays DH-D's (one per loop
-bucket, compiling only
-its token buckets) at smaller shapes. Stage A, DRAFT-ASM and the base path keep the
-capacity.
+As a result, ragged decode attention runs over R_d slots, the DCP partial all-gather
+is [R_d, ., .] (``qsa_op._dcp_finish``), step 0's MoE runs at R_d rows, and pooled
+QSA's row-wise path still holds (len(rows) = R_d <= len(context) = R_d). Program
+count stays one per loop bucket (compiling only its token buckets) at smaller shapes.
+Carry-loop, DRAFT-ASM, and the base path keep full request capacity.
 
-The sliced shapes enter the DH-D warm keys and so DRAFT-ASM's agreement fingerprint:
-ranks with different
-VLLM_TPU_DRAFT_ASM_CAP values end on the base path, never on different programs.
+The sliced shapes enter the draft-one warm keys and DRAFT-ASM's agreement
+fingerprint, so ranks with different VLLM_TPU_DRAFT_ASM_CAP values fall back to the
+base path rather than diverging.
 """
 
 import dataclasses
@@ -69,10 +55,9 @@ from vllm_torchtpu.spec_decode import draft_asm, draft_one
 
 logger = init_logger(__name__)
 
-# Distinct per-group block tables one program takes (the draft QSA layer's main,
-# compressed-key and raw-ring
-# groups, plus one spare); a draft whose metadata has more keeps DH-D off (reason
-# "one_cap_tables").
+# Distinct per-group block tables one program takes (the draft layer's main,
+# compressed-key, and raw-ring groups, plus one spare); a draft whose metadata
+# has more keeps draft-one off (reason "one_cap_tables").
 TABLE_SLOTS = 4
 
 
@@ -108,10 +93,9 @@ def dh_cap_body(
     table_bufs: tuple,
     **kw: Any,
 ) -> tuple[torch.Tensor, ...]:
-    """DH-D's program body (``draft_one.dh_one_body``) at R_d = len(bufs[0]) request
-    slots: the per-group table
-    prefixes into `table_bufs`, then DH-D's switch over the R_d prefixes of `md0` and
-    `md1`. `md0` / `md1` /
+    """Combined draft-one body (``draft_one.dh_one_body``) at R_d = len(bufs[0])
+    request slots: copies per-group table prefixes into `table_bufs`, then runs
+    the metadata switch over the R_d prefixes of `md0` and `md1`. `md0` / `md1` /
     `tables` are the capacity-sized metadata, read only. Returns (token0, ..,
     token_{K-1}, source)."""
     r_d = bufs[0].shape[0]
@@ -122,11 +106,11 @@ def dh_cap_body(
 
 
 class _DraftCapProgram(draft_one._DraftOneProgram):
-    """DH-D's program at one loop bucket with R_d request slots (`dh_cap_body`): DH-D's
-    arguments (step 0's
-    ``draft_rows`` [R_d]; the metadata buffers [R_d] / [R_d + 1]), then the
-    capacity-sized block table of each
-    draft cache group and its [R_d * cols] buffer (unused slots None)."""
+    """Combined draft-one program at one loop bucket with R_d request slots
+    (`dh_cap_body`): draft-one's arguments (step 0's ``draft_rows`` [R_d]; the
+    metadata buffers [R_d] / [R_d + 1]), followed by the capacity-sized block
+    table of each draft cache group and its [R_d * cols] buffer (unused slots
+    None)."""
 
     def forward(  # pyrefly: ignore[bad-override]
         self,
@@ -267,9 +251,9 @@ def cap_module(ctl: Any, p_rows: int):
                     p=p_rows,
                 )
         except Exception as exc:
-            # Fail-stop: every rank runs the DH-D program on the same steps.
+            # Fail-stop: every rank runs the draft-one program on the same steps.
             raise RuntimeError(
-                "q38 DRAFT-CAP: could not build the DH-D R_d program; set "
+                "DRAFT-CAP: could not build the capped draft-one program; set "
                 "VLLM_TPU_DRAFT_ASM_CAP=0 to run without it"
             ) from exc
         serves = ctl._one_serves(p_rows)
@@ -351,9 +335,8 @@ def ready(
     if st.mode == "fold" and r_d not in logged:
         logged.add(r_d)
         logger.info(
-            "q38 DRAFT-CAP: on at loop bucket %d: R_d %d of capacity %d request slots, "
-            "%d block tables "
-            "(TP rank %d)",
+            "DRAFT-CAP: on at loop bucket %d: %d of capacity %d request slots, "
+            "%d block tables (TP rank %d)",
             p_rows,
             r_d,
             cap,
