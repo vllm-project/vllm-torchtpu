@@ -3704,10 +3704,9 @@ class TPUModelRunner(GPUModelRunner):
             # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
             if hostdiet.reqvec_enabled() and num_reqs >= hostdiet.REQVEC_MIN_REQS:
                 hostdiet.count("reqvec_arange")
-                n64 = num_scheduled_tokens_per_req.astype(np.int64)
-                arange = np.arange(
-                    int(n64.sum()), dtype=self.arange_np.dtype
-                ) - np.repeat(np.cumsum(n64) - n64, n64).astype(self.arange_np.dtype)
+                arange = hostdiet.batched_arange(
+                    num_scheduled_tokens_per_req, self.arange_np.dtype
+                )
             else:
                 arange = np.concatenate(
                     [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
