@@ -184,10 +184,13 @@ def main():
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
-    if {"mutes", "mutpk", "mutrp"} & modes:  # a wrong half / column / window must show
+    # a wrong half / column / window / pick / tile's key rows must show
+    if {"mutes", "mutpk", "mutrp", "mutrk", "mutkr"} & modes:
         msa_dcp_fused._MUTATE_ES = "mutes" in modes
         msa_dcp_fused._MUTATE_PK = "mutpk" in modes
         msa_dcp_fused._MUTATE_RP = "mutrp" in modes
+        msa_dcp._MUTATE_RANK = "mutrk" in modes
+        msa_dcp_fused._MUTATE_KR = "mutkr" in modes
         got = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
         if shared:
             got = None  # the shared page is built below; mutate on the plain page only

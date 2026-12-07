@@ -880,6 +880,41 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
     o_ref[...] = jnp.concatenate(out, axis=0).T
 
 
+# Tests: `_merge_kernel_rank_t` drops pick 0 (place 0 counts as place 1).
+_MUTATE_RANK = False
+
+
+def _merge_kernel_rank_t(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t`'s picks by ranking: a real candidate's place is the
+    number of real candidates ahead of it (a higher score, or the same score
+    and a lower block; the blocks are distinct), so the ``dcp * topk``
+    compare-sums are independent instead of `topk` dependent max / min
+    steps. Pick ``k`` is the candidate in place ``k`` (-1 for none), as
+    `merge_candidates` ranks them. ``c_ref [dcp, Bt, G * 2 * topk]``,
+    ``o_ref [Bt, G * topk]``."""
+    dcp, block_t, width = c_ref.shape
+    ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
+    out = []
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        s = jnp.concatenate([c[base : base + topk] for c in ranks], axis=0)
+        b = jnp.concatenate(
+            [c[base + topk : base + 2 * topk] for c in ranks], axis=0
+        ).astype(jnp.int32)
+        real = s > _NEG_INF
+        place = jnp.zeros(s.shape, jnp.int32)
+        for j in range(s.shape[0]):
+            s_j, b_j = s[j : j + 1], b[j : j + 1]
+            ahead = real[j : j + 1] & ((s_j > s) | ((s_j == s) & (b_j < b)))
+            place = place + ahead.astype(jnp.int32)
+        if _MUTATE_RANK:
+            place = jnp.maximum(place, 1)
+        place = jnp.where(real, place, topk)
+        for k in range(topk):
+            out.append(jnp.max(jnp.where(place == k, b, -1), axis=0, keepdims=True))
+    o_ref[...] = jnp.concatenate(out, axis=0).T
+
+
 # Merges of more than this many candidates per token (DCP 8: 128) run
 # `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
 # of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
