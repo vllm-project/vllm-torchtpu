@@ -27,6 +27,7 @@ from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
     load_locked_bundle,
     load_locked_config,
+    modules_by_name,
 )
 from vllm_torchtpu.roofline import (
     CHIPS,
@@ -40,6 +41,7 @@ from vllm_torchtpu.roofline import (
     ServingRequest,
     SpecShape,
     StepShape,
+    UnpaddedFloorOptions,
     cli,
     from_hf_config,
     hbm_footprint_per_core_bytes,
@@ -48,6 +50,7 @@ from vllm_torchtpu.roofline import (
     spec_cycle_floor,
     step_floor,
     torus_collective_s,
+    unpadded_strict_resource_buckets,
 )
 from vllm_torchtpu.roofline import constants as rf_constants
 from vllm_torchtpu.roofline.collectives import CollectiveConfig, make, submesh_for_group
@@ -59,6 +62,7 @@ from vllm_torchtpu.roofline.modules import (
     dsa_indexer_layer_weight_elems,
     experts_touched,
     kv_bytes_per_token_per_layer,
+    routed_moe_min_unpack_vector_flops,
 )
 from vllm_torchtpu.roofline.occupancy import ep_busiest_experts
 from vllm_torchtpu.roofline.step import combine_modules
@@ -1754,3 +1758,230 @@ def test_glm52_mtp_weights_exclude_unshared_indexer() -> None:
             chip=chip,
         )
         assert actual_mtp_bytes == pytest.approx(without_full_idx_mtp, rel=1e-9)
+
+
+def test_unpadded_prefill_capacity_bound_keeps_sampled_lm_head_rows() -> None:
+    """Unpadded prefill capacity strips weights and keeps 1 sampled LM-head row."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    geometry, dtypes = bundle.geometry, bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x1"]
+    parallel = Parallel(
+        tp=8,
+        dp=1,
+        ep=8,
+        moe="ep",
+        moe_dispatch="ag_ep",
+        ranks_per_chip=topology.cores_per_chip,
+    )
+    short_shape = StepShape(
+        batch=0, rows_per_seq=1, context=0, prefill_tokens=1024, prefix_hit_rate=0.0
+    )
+    long_shape = StepShape(
+        batch=0, rows_per_seq=1, context=0, prefill_tokens=8192, prefix_hit_rate=0.0
+    )
+    short_lm = modules_by_name(
+        geometry, parallel, short_shape, dtypes, unpadded_linear=True, chip=chip
+    )["lm_head"]
+    long_lm = modules_by_name(
+        geometry, parallel, long_shape, dtypes, unpadded_linear=True, chip=chip
+    )["lm_head"]
+    assert short_lm.bf16_flops > 0.0
+    assert short_lm.ici_bytes > 0.0
+    assert short_lm.bf16_flops == pytest.approx(long_lm.bf16_flops, rel=0, abs=0)
+    assert short_lm.ici_bytes == pytest.approx(long_lm.ici_bytes, rel=0, abs=0)
+
+    zero_lm = modules_by_name(
+        geometry,
+        parallel,
+        StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0),
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["lm_head"]
+    assert zero_lm.bf16_flops == 0.0
+    assert zero_lm.vector_flops == 0.0
+    assert zero_lm.ici_bytes == 0.0
+
+    unp_with_w = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=False),
+    )
+    unp_short = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    unp_long = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        long_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    no_vocab_geom = replace(geometry, vocab=0)
+    no_vocab_short = unpadded_strict_resource_buckets(
+        no_vocab_geom,
+        chip,
+        parallel,
+        short_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    no_vocab_long = unpadded_strict_resource_buckets(
+        no_vocab_geom,
+        chip,
+        parallel,
+        long_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, topology=topology, zero_weights=True),
+    )
+    assert all(val >= 0.0 for val in unp_short[:3])
+    assert unp_short[0] < unp_with_w[0]
+    assert unp_short[0] == pytest.approx(no_vocab_short[0], rel=1e-12)
+    expected_lm_matmul_s = short_lm.strict_bf16_flops / chip.bf16_flops
+    assert (unp_short[1] - no_vocab_short[1]) == pytest.approx(
+        expected_lm_matmul_s, rel=1e-12
+    )
+    assert (unp_long[1] - no_vocab_long[1]) == pytest.approx(
+        expected_lm_matmul_s, rel=1e-12
+    )
+    assert unp_long[1] > unp_short[1]
+
+
+def test_unpadded_strict_buckets_uses_mtp_dtypes_for_nvfp4() -> None:
+    """Verify unpadded strict buckets resolve BF16 MTP weights on NVFP4 checkpoints."""
+    bundle = load_locked_bundle("qwen3_5_397b_nvfp4.json")
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x1"]
+    parallel = Parallel(tp=topology.num_cores, ep=topology.num_cores)
+    decode_shape = StepShape(
+        batch=64,
+        rows_per_seq=4,
+        context=4096,
+        state_writes=4,
+    )
+    assert bundle.dtypes.w_mtp is not None
+    assert bundle.dtypes.w_mtp > bundle.dtypes.w_expert
+    same_weight_dtypes = replace(bundle.dtypes, w_mtp=bundle.dtypes.w_expert)
+
+    hbm_with_mtp, matmul_with_mtp, _, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=bundle.dtypes, spec_k=3, zero_weights=False),
+    )
+    hbm_without_mtp, matmul_without_mtp, _, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=same_weight_dtypes, spec_k=3, zero_weights=False),
+    )
+    assert hbm_with_mtp > hbm_without_mtp
+    assert matmul_with_mtp > matmul_without_mtp
+
+    _, _, vec_zero_with_mtp, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=bundle.dtypes, spec_k=3, zero_weights=True),
+    )
+    _, _, vec_zero_without_mtp, _ = unpadded_strict_resource_buckets(
+        bundle.geometry,
+        chip,
+        parallel,
+        decode_shape,
+        UnpaddedFloorOptions(dtypes=same_weight_dtypes, spec_k=3, zero_weights=True),
+    )
+    assert vec_zero_with_mtp == pytest.approx(vec_zero_without_mtp, rel=1e-9)
+
+
+def test_routed_moe_min_unpack_vector_flops_matches_module_layout() -> None:
+    """Shared routed-MoE unpack helper matches pass_costs and zero_weights stripping."""
+    bundle = load_locked_bundle("qwen3_5_397b_nvfp4.json")
+    geometry, dtypes = bundle.geometry, bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    native_fp4_chip = replace(chip, fp4_flops=2e15)
+    parallel = Parallel(
+        tp=8,
+        dp=1,
+        ep=8,
+        moe="ep",
+        moe_dispatch="ag_ep",
+        ranks_per_chip=chip.cores_per_chip,
+    )
+    assert (
+        routed_moe_min_unpack_vector_flops(
+            geometry, parallel, dtypes, chip=chip, active_rows=0
+        )
+        == 0.0
+    )
+    unpack_active = routed_moe_min_unpack_vector_flops(
+        geometry, parallel, dtypes, chip=chip, active_rows=4
+    )
+    assert unpack_active > 0.0
+    active_shape = StepShape(batch=4, rows_per_seq=1, context=1024)
+    moe_with_rows = modules_by_name(
+        geometry,
+        parallel,
+        active_shape,
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["moe"]
+    moe_no_unpack = modules_by_name(
+        geometry,
+        parallel,
+        active_shape,
+        dtypes,
+        unpadded_linear=True,
+        chip=native_fp4_chip,
+    )["moe"]
+    moe_zero_rows = modules_by_name(
+        geometry,
+        parallel,
+        StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0),
+        dtypes,
+        unpadded_linear=True,
+        chip=chip,
+    )["moe"]
+    assert moe_zero_rows.strict_vector_flops == 0.0
+    assert moe_with_rows.strict_vector_flops - moe_no_unpack.strict_vector_flops == (
+        pytest.approx(unpack_active, rel=1e-12)
+    )
+    _, _, vec_s_zero_chip, _ = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=True),
+    )
+    _, _, vec_s_zero_native, _ = unpadded_strict_resource_buckets(
+        geometry,
+        native_fp4_chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=True),
+    )
+    _, _, vec_s_full_chip, _ = unpadded_strict_resource_buckets(
+        geometry,
+        chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=False),
+    )
+    _, _, vec_s_full_native, _ = unpadded_strict_resource_buckets(
+        geometry,
+        native_fp4_chip,
+        parallel,
+        active_shape,
+        UnpaddedFloorOptions(dtypes=dtypes, zero_weights=False),
+    )
+    assert vec_s_zero_chip == pytest.approx(vec_s_zero_native, rel=1e-12)
+    assert vec_s_full_chip > vec_s_full_native
