@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
@@ -100,6 +101,35 @@ def test_throttle_reaches_the_vllm_hook(base7):
     s = _pas(inflight=2, running=3)
     s._kv_prefetch_in_waiting = False
     assert s._inflight_prefill_reserved_blocks() == 128
+
+
+def test_prefetch_at_the_cap_adds_its_reserve_to_the_throttle(base7):
+    """KV prefetch at the cap with the throttle on, as the p08 decode legs
+    run: a prefetched load reserves the throttle's blocks plus the prefetch
+    reserve, and is refused while 16 loads or prefills are in flight, even
+    with fewer than 8 requests held."""
+
+    def at_cap(held, prefilling, running):
+        s = _pas(running=running)
+        s._parked_reservations = {
+            MagicMock(status=RequestStatus.WAITING_FOR_REMOTE_KVS): 4
+            for _ in range(held)
+        }
+        s._inflight_prefills = {
+            MagicMock(status=RequestStatus.RUNNING) for _ in range(prefilling)
+        }
+        s.num_waiting_for_streaming_input = 0
+        s._kv_prefetch_in_waiting = True
+        s._kv_prefetch_cap = running
+        s._kv_prefetch_n = 8
+        s._kv_prefetch_reserve = 512
+        s._kv_prefetch_full_refusals = 0
+        return s
+
+    assert at_cap(2, 0, 3)._inflight_prefill_reserved_blocks() == 128 + 512
+    s = at_cap(6, 10, 3)
+    assert s._inflight_prefill_reserved_blocks() >= 1 << 30
+    assert s._kv_prefetch_full_refusals == 0
 
 
 def _built(monkeypatch, options, kv_role="kv_consumer", dcp=4):
