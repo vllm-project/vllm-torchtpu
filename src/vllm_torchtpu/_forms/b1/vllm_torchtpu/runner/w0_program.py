@@ -1076,6 +1076,58 @@ def module_kernels(blob: bytes) -> list[dict]:
     return out
 
 
+# The sidecar's writer of each output lane it declares (Flash L813's class on
+# the engine side): [{"output", "lane", "kernel", "sha256"}], the kernel (its
+# name and its config's sha256, as the kernel list carries them) whose code
+# writes that lane, from the build that made the bytes. Declared lanes: the
+# cap form's dropped lane and the timeout lane (ex.meta), and the fin_live
+# lane (ex.fin).
+LANE_WRITERS_KEY = "lane_writers"
+
+
+def declared_lanes(program) -> list[tuple[str, int, str]]:
+    """(output, lane, what) of each output lane the sidecar's forms declare."""
+    out = []
+    cap = getattr(program, "cap_refusal", None)
+    if cap is not None and cap.dropped_lane is not None:
+        out.append(("ex.meta", int(cap.dropped_lane), "the cap form's dropped lane"))
+    if getattr(program, "timeout_lane", None) is not None:
+        out.append(("ex.meta", int(program.timeout_lane), "the timeout lane"))
+    fin = getattr(program, "fin_live", None)
+    if fin is not None:
+        out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
+    return out
+
+
+def lanes_unwritten(program, found: list) -> list[str]:
+    """Each declared output lane with no writer among the module's kernels: no
+    writer record in the sidecar, or one naming a kernel (name and config
+    hash) the bytes do not hold."""
+    have = {(str(k["name"]), str(k["sha256"])) for k in found}
+    writers = (program.side or {}).get(LANE_WRITERS_KEY) or []
+    bad = []
+    for output, lane, what in declared_lanes(program):
+        recs = [
+            w
+            for w in writers
+            if str(w.get("output")) == output and int(w.get("lane", -1)) == lane
+        ]
+        if not recs:
+            bad.append(f"{what} ({output} lane {lane}): no writer named")
+            continue
+        missing = [
+            f"{w.get('kernel')} {str(w.get('sha256'))[:12]}"
+            for w in recs
+            if (str(w.get("kernel")), str(w.get("sha256"))) not in have
+        ]
+        if missing:
+            bad.append(
+                f"{what} ({output} lane {lane}): its writer {missing} is not among the "
+                "module's kernels"
+            )
+    return bad
+
+
 def kernels_differ(listed: list, found: list) -> list[str]:
     """Each kernel (name and config hash) the module holds fewer or more call
     sites of than the sidecar lists, as "name sha256[:12]: n in the module,
@@ -1121,6 +1173,20 @@ def check_kernels(program, key: str, module: str, fake: bool) -> None:
         raise W0ProgramError(
             f"the stored module {key}'s kernels differ from its sidecar's list "
             f"(Flash Ruling 170 L813): " + "; ".join(bad)
+        )
+    unwritten = lanes_unwritten(program, found)
+    if unwritten and not fake:
+        raise W0ProgramError(
+            f"the stored module {key} declares output lanes no kernel of its bytes "
+            "is named to write (a declared lane nothing writes reads 0, a silent "
+            "pass): " + "; ".join(unwritten)
+        )
+    if unwritten:
+        logger.warning(
+            "q38 W0 stored module %s: declared lanes without a writer in its "
+            "kernels (%s); the fake plugin's compile goes on",
+            key,
+            "; ".join(unwritten),
         )
     logger.info(
         "q38 W0 stored module %s: %d kernels, call for call its sidecar's list (%s)",

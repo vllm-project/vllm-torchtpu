@@ -693,6 +693,10 @@ def test_stored_ex_fin_needs_its_liveness_form(tmp_path, monkeypatch):
     with pytest.raises(wp.W0ProgramError, match="states no fin_live form"):
         _program(module=side)
     d[wp.FIN_LIVE_KEY] = {"form": "live_mask", "lane": 1}
+    (k,) = wp.module_kernels(_STORED)
+    d[wp.LANE_WRITERS_KEY] = [
+        {"output": "ex.fin", "lane": 1, "kernel": k["name"], "sha256": k["sha256"]}
+    ]
     with open(side, "w") as fh:
         json.dump(d, fh)
     assert _program(module=side).fin_live == w0_check.FinLive(lane=1, form="live_mask")
@@ -1276,3 +1280,53 @@ def test_load_check_compares_the_module_kernels_with_the_sidecar_list(tmp_path):
     with pytest.raises(wp.W0ProgramError, match="names no kernels list"):
         wp.check_kernels(bare, "k", str(module), fake=False)
     wp.check_kernels(bare, "k", str(module), fake=True)
+
+
+def test_declared_lanes_need_a_writer_among_the_module_kernels(tmp_path):
+    """Each output lane the sidecar's forms declare (the cap form's dropped
+    lane, the timeout lane, the fin_live lane) names its writer, a kernel of
+    the stored bytes by name and config hash; a declared lane with no writer,
+    or a writer the bytes do not hold (a sidecar from another build: the
+    planted control), is refused on real chips and logged under the fake
+    plugin."""
+    module = tmp_path / "k.mlirbc"
+    module.write_bytes(_STORED)
+    (tc,) = wp.module_kernels(_STORED)
+    listed = [dict(tc, async_starts=0)]
+    side = {
+        "kernels": listed,
+        "meta_caps": [
+            {"form": "dropped_lane", "lane": 3},
+            {"form": "timeout_lane", "lane": 4},
+        ],
+        "fin_live": {"form": "live_mask", "lane": 1},
+    }
+
+    def program(writers):
+        s = dict(side, lane_writers=writers)
+        return SimpleNamespace(
+            side=s,
+            cap_refusal=wp.cap_refusal_of(s["meta_caps"]),
+            timeout_lane=wp.timeout_lane_of(s["meta_caps"]),
+            fin_live=wp.fin_live_of(s["fin_live"]),
+        )
+
+    def w(output, lane, sha=tc["sha256"]):
+        return {"output": output, "lane": lane, "kernel": tc["name"], "sha256": sha}
+
+    full = [w("ex.meta", 3), w("ex.meta", 4), w("ex.fin", 1)]
+    assert [x[:2] for x in wp.declared_lanes(program(full))] == [
+        ("ex.meta", 3),
+        ("ex.meta", 4),
+        ("ex.fin", 1),
+    ]
+    assert wp.lanes_unwritten(program(full), [tc]) == []
+    wp.check_kernels(program(full), "k", str(module), fake=False)
+    with pytest.raises(
+        wp.W0ProgramError, match=r"dropped lane \(ex.meta lane 3\): no writer"
+    ):
+        wp.check_kernels(program(full[1:]), "k", str(module), fake=False)
+    other = [w("ex.meta", 3, sha="0" * 64)] + full[1:]
+    with pytest.raises(wp.W0ProgramError, match="not among the module's kernels"):
+        wp.check_kernels(program(other), "k", str(module), fake=False)
+    wp.check_kernels(program(other), "k", str(module), fake=True)
