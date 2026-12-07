@@ -58,6 +58,7 @@ class Qwen4ExpAttention(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
         reduce_results: bool = True,
+        attn_batched_rpa: bool = False,
         attn_w8a8: bool = False,
         core_attn: CoreAttn | None = None,
     ) -> None:
@@ -114,6 +115,7 @@ class Qwen4ExpAttention(nn.Module):
             sparse=model_config.max_model_len > self.dense_max_model_len,
             model_config=model_config,
             cache_config=cache_config,
+            batched_rpa=attn_batched_rpa,
         )
         self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
         self.w8a8 = False
@@ -222,9 +224,9 @@ class Qwen4ExpAttention(nn.Module):
                     v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
                 q_scale: float | None = None
                 if self.w8a8:
-                    # Guard against 0.0/None so the kernel never divides Q by zero.
-                    raw_q_scale = self.attn._q_scale_float  # noqa: SLF001
-                    q_scale = float(raw_q_scale) if raw_q_scale else 1.0
+                    # Upstream vLLM stores static Q scale on a private float attr.
+                    raw_q_scale = self.attn._q_scale_float  # noqa: SLF001 - upstream private attr
+                    q_scale = _resolve_q_scale(raw_q_scale)
                 return batched_rpa_attention(
                     q=q,
                     k=k,
@@ -278,6 +280,15 @@ class Qwen4ExpAttention(nn.Module):
                 return out
             case OutProj.FUSED:
                 raise NotImplementedError("OutProj.FUSED is wired in a follow-up PR.")
+
+
+def _resolve_q_scale(raw_q_scale: float | None) -> float:
+    if raw_q_scale is None:
+        return 1.0
+    q_scale = float(raw_q_scale)
+    if q_scale == 0.0:
+        raise ValueError("q_scale_float must be non-zero when tpu_attn_w8a8=True.")
+    return q_scale
 
 
 def _tp_head_counts(config: Qwen4ExpTextConfig) -> tuple[int, int]:

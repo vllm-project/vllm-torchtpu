@@ -180,10 +180,8 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp on TPU does not support speculative decoding yet."
             )
         additional = vllm_config.additional_config
-        if (
-            additional is not None
-            and "tpu_attn_w8a8" in additional
-            and not isinstance(additional["tpu_attn_w8a8"], bool)
-        ):
-            raise ValueError("additional_config['tpu_attn_w8a8'] must be a bool.")
+        if additional is not None:
+            for key in ("tpu_attn_batched_rpa", "tpu_attn_w8a8"):
+                if key in additional and not isinstance(additional[key], bool):
+                    raise ValueError(f"additional_config[{key!r}] must be a bool.")
         _verify_parallel_config(parallel_config)

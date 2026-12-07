@@ -75,6 +75,8 @@ def _desc(
     kv_layout: KVCacheLayout = KVCacheLayout.LBNHC,
     dtype: torch.dtype = torch.bfloat16,
     kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
+    page_size: int | None = 128,
+    batched_rpa: bool = False,
 ) -> AttentionDesc:
     return AttentionDesc(
         num_heads=16,
@@ -84,6 +86,8 @@ def _desc(
         kv_cache_dtype=kv_cache_dtype,
         kv_layout=kv_layout,
         sparse=sparse,
+        page_size=page_size,
+        batched_rpa=batched_rpa,
     )
 
 
@@ -177,6 +181,15 @@ def test_attention_plan_resolve_defaults() -> None:
     dense = AttentionPlan.resolve(_desc(sparse=False))
     assert dense == AttentionPlan(
         qkv_proj=QKVProj.UNFUSED,
+        core_attn=CoreAttn.RPA_V3,
+        out_proj=OutProj.UNFUSED,
+        qkv_layout=unfused_qkv(torch.bfloat16),
+        o_layout=unfused_o(torch.bfloat16),
+    )
+
+    dense_batched = AttentionPlan.resolve(_desc(sparse=False, batched_rpa=True))
+    assert dense_batched == AttentionPlan(
+        qkv_proj=QKVProj.UNFUSED,
         core_attn=CoreAttn.BATCHED_RPA,
         out_proj=OutProj.UNFUSED,
         qkv_layout=unfused_qkv(torch.bfloat16),
@@ -184,7 +197,7 @@ def test_attention_plan_resolve_defaults() -> None:
     )
 
     dense_hnd = AttentionPlan.resolve(
-        _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC)
+        _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC, batched_rpa=True)
     )
     assert dense_hnd == AttentionPlan(
         qkv_proj=QKVProj.UNFUSED,
@@ -312,6 +325,7 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
             "CacheConfig",
             SimpleNamespace(
                 cache_dtype=cache_dtype_str,
+                block_size=128,
                 get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
             ),
         )
@@ -326,6 +340,8 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
         assert desc.dtype == torch.bfloat16
         assert desc.kv_cache_dtype == expected_kv
         assert desc.kv_layout is KVCacheLayout.LBHNC
+        assert desc.page_size == 128
+        assert desc.batched_rpa is False
 
 
 @pytest.mark.parametrize(
@@ -360,11 +376,21 @@ def test_tp_head_counts_and_head_dim_fallback(
     assert (cfg.head_dim or (cfg.hidden_size // cfg.num_attention_heads)) == 256
 
 
-@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize(
+    ("sparse", "attn_batched_rpa", "expected_core"),
+    [
+        (False, False, CoreAttn.RPA_V3),
+        (False, True, CoreAttn.BATCHED_RPA),
+        (True, False, CoreAttn.QSA),
+    ],
+)
 def test_qwen4_exp_attention_init_and_forward_cpu(
-    monkeypatch: pytest.MonkeyPatch, sparse: bool
+    monkeypatch: pytest.MonkeyPatch,
+    sparse: bool,
+    attn_batched_rpa: bool,
+    expected_core: CoreAttn,
 ) -> None:
-    """Instantiates real Qwen4ExpAttention and runs forward for RPA_V3 and QSA."""
+    """Instantiates real Qwen4ExpAttention and runs RPA_V3, BATCHED_RPA, and QSA."""
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
@@ -413,10 +439,9 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
                 cache_config=cache_cfg,
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
+                attn_batched_rpa=attn_batched_rpa,
             )
-            assert layer.plan.core_attn is (
-                CoreAttn.QSA if sparse else CoreAttn.BATCHED_RPA
-            )
+            assert layer.plan.core_attn is expected_core
             assert (layer.indexer is not None) is sparse
 
             # Stub self.attn to exercise _qkv_proj -> _core_attn -> _out_proj on CPU.
@@ -440,7 +465,10 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
             )
             assert tuple(out.shape) == (num_tokens, hidden_size)
             assert out.dtype == torch.bfloat16
-            if sparse:
+            if expected_core is CoreAttn.BATCHED_RPA:
+                # Warmup (empty kv_cache) returns zeros without invoking self.attn.
+                assert seen_shapes == []
+            else:
                 assert seen_shapes == [
                     (
                         (num_tokens, num_heads * head_dim),
@@ -448,9 +476,6 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
                         (num_tokens, num_kv_heads * head_dim),
                     )
                 ]
-            else:
-                # Warmup (empty kv_cache) returns zeros without invoking self.attn.
-                assert seen_shapes == []
             if sparse:
                 assert layer.indexer is not None
                 with pytest.raises(NotImplementedError, match="packed KV layout"):

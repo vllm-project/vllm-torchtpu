@@ -184,57 +184,84 @@ def _sample_inputs(kv_dtype: torch.dtype = torch.float8_e4m3fn) -> dict[str, Any
     }
 
 
-def test_plan_selects_batched_rpa_for_dense_nhd_and_falls_back_for_hd64() -> None:
-    desc_128 = AttentionDesc(
+def _dense_desc(
+    *,
+    head_dim: int = 128,
+    kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
+    kv_layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    sparse: bool = False,
+    page_size: int | None = 128,
+    batched_rpa: bool = True,
+) -> AttentionDesc:
+    return AttentionDesc(
         num_heads=16,
         num_kv_heads=2,
-        head_dim=128,
+        head_dim=head_dim,
         dtype=torch.bfloat16,
-        kv_cache_dtype=torch.float8_e4m3fn,
-        kv_layout=KVCacheLayout.LBNHC,
-        sparse=False,
+        kv_cache_dtype=kv_cache_dtype,
+        kv_layout=kv_layout,
+        sparse=sparse,
+        page_size=page_size,
+        batched_rpa=batched_rpa,
     )
-    assert AttentionPlan.resolve(desc_128).core_attn is CoreAttn.BATCHED_RPA
+
+
+def test_plan_batched_rpa_opt_in_and_admission() -> None:
+    # Default (flag off) stays on RPA_V3.
+    desc_default = _dense_desc(batched_rpa=False)
+    assert AttentionPlan.resolve(desc_default).core_attn is CoreAttn.RPA_V3
+    with pytest.raises(ValueError, match="No compatible"):
+        AttentionPlan.resolve(desc_default, core_attn=CoreAttn.BATCHED_RPA)
+
+    # Opt-in + supported power-of-two page sizes -> BATCHED_RPA; RPA_V3 override works.
+    for page_size in (16, 128, 1024, 4096):
+        desc_ok = _dense_desc(page_size=page_size)
+        assert AttentionPlan.resolve(desc_ok).core_attn is CoreAttn.BATCHED_RPA
     assert (
-        AttentionPlan.resolve(desc_128, core_attn=CoreAttn.RPA_V3).core_attn
+        AttentionPlan.resolve(_dense_desc(), core_attn=CoreAttn.RPA_V3).core_attn
         is CoreAttn.RPA_V3
     )
 
-    desc_64 = AttentionDesc(
-        num_heads=16,
-        num_kv_heads=2,
-        head_dim=64,
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.float8_e4m3fn,
-        kv_layout=KVCacheLayout.LBNHC,
-        sparse=False,
+    # Unsupported page sizes (e.g. unified-pool 400/1600, >4096, None) -> RPA_V3.
+    for bad_page_size in (400, 1600, 8192, 0, None):
+        desc_bad_page = _dense_desc(page_size=bad_page_size)
+        assert AttentionPlan.resolve(desc_bad_page).core_attn is CoreAttn.RPA_V3
+
+    # float8_e5m2 falls back to RPA_V3.
+    assert (
+        AttentionPlan.resolve(_dense_desc(kv_cache_dtype=torch.float8_e5m2)).core_attn
+        is CoreAttn.RPA_V3
     )
-    assert AttentionPlan.resolve(desc_64).core_attn is CoreAttn.RPA_V3
+
+    # head_dim not a multiple of 128 falls back to RPA_V3.
+    for bad_head_dim in (64, 192):
+        assert (
+            AttentionPlan.resolve(_dense_desc(head_dim=bad_head_dim)).core_attn
+            is CoreAttn.RPA_V3
+        )
 
     # Folded FP8 KV (head_dim > 128) falls back; bf16 head_dim=256 uses BATCHED_RPA.
-    desc_256_fp8 = AttentionDesc(
-        num_heads=16,
-        num_kv_heads=2,
-        head_dim=256,
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.float8_e4m3fn,
-        kv_layout=KVCacheLayout.LBNHC,
-        sparse=False,
-    )
+    desc_256_fp8 = _dense_desc(head_dim=256, kv_cache_dtype=torch.float8_e4m3fn)
     assert AttentionPlan.resolve(desc_256_fp8).core_attn is CoreAttn.RPA_V3
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(desc_256_fp8, core_attn=CoreAttn.BATCHED_RPA)
 
-    desc_256_bf16 = AttentionDesc(
-        num_heads=16,
-        num_kv_heads=2,
-        head_dim=256,
-        dtype=torch.bfloat16,
-        kv_cache_dtype=torch.bfloat16,
-        kv_layout=KVCacheLayout.LBNHC,
-        sparse=False,
-    )
+    desc_256_bf16 = _dense_desc(head_dim=256, kv_cache_dtype=torch.bfloat16)
     assert AttentionPlan.resolve(desc_256_bf16).core_attn is CoreAttn.BATCHED_RPA
+
+
+def test_quantize_kv_tensor_guards_zero_scale_and_clamps_out_of_range() -> None:
+    x = torch.tensor([-1e6, -1.0, 2.0, 1e6], dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="non-zero"):
+        dense_attn_mod._quantize_kv_tensor(x, torch.float8_e4m3fn, 0.0)
+
+    q = dense_attn_mod._quantize_kv_tensor(x, torch.float8_e4m3fn, 0.5)
+    info = torch.finfo(torch.float8_e4m3fn)
+    assert q.dtype == torch.float8_e4m3fn
+    assert q[0].float().item() == info.min
+    assert q[1].float().item() == -2.0
+    assert q[2].float().item() == 4.0
+    assert q[3].float().item() == info.max
 
 
 def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
@@ -249,8 +276,6 @@ def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
         q_scale=0.25,
         k_scale=0.5,
         v_scale=2.0,
-        skip_kv_update=True,
-        decode_query_size=2,
         quantize_p=True,
     )
 
@@ -267,13 +292,19 @@ def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
     assert args[4].dtype == torch.int32
     assert args[5].dtype == torch.int32
     assert args[5].ndim == 1
+    assert torch.equal(args[5], inputs["block_tables"].reshape(-1).to(torch.int32))
     assert args[6].dtype == torch.int32
     assert args[7].dtype == torch.int32
+    assert kwargs["sm_scale"] == inputs["sm_scale"]
+    assert kwargs["use_causal_mask"] is True
+    assert kwargs["sliding_window"] is None
+    assert kwargs["soft_cap"] is None
+    assert kwargs["skip_kv_update"] is False
+    assert kwargs["kv_layout"] == "head_along_sublane"
+    assert kwargs["decode_query_size"] == 1
     assert kwargs["q_scale"] == 0.25
     assert kwargs["k_scale"] == 0.5
     assert kwargs["v_scale"] == 2.0
-    assert kwargs["skip_kv_update"] is True
-    assert kwargs["decode_query_size"] == 2
     assert kwargs["quantize_p"] is True
     assert torch.all(out == 3.0)
     assert torch.all(inputs["kv_cache"].float() == 1.0)
@@ -307,7 +338,6 @@ def test_adapter_warns_once_and_drops_w8a8_when_tokamax_lacks_quantize_p(
     assert len(calls) == 2
     for call in calls:
         assert call["kwargs"]["q_scale"] is None
-        assert "quantize_p" not in call["kwargs"]
     w8a8_warnings = [r for r in caplog.records if "tpu_attn_w8a8" in r.message]
     assert len(w8a8_warnings) == 1
 
@@ -337,6 +367,8 @@ def _build_qwen4_attn(
     *,
     sparse: bool = False,
     cache_dtype: str = "fp8",
+    block_size: int = 16,
+    attn_batched_rpa: bool = True,
     attn_w8a8: bool = False,
     core_attn: CoreAttn | None = None,
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
@@ -362,7 +394,7 @@ def _build_qwen4_attn(
         rope_parameters={"rope_type": "default", "rope_theta": 1e7},
         max_position_embeddings=512,
     )
-    cache_cfg = CacheConfig(cache_dtype=cache_dtype, block_size=16)
+    cache_cfg = CacheConfig(cache_dtype=cache_dtype, block_size=block_size)
     monkeypatch.setattr(
         cache_cfg, "get_resolved_kv_cache_layout", lambda: KVCacheLayout.LBNHC
     )
@@ -386,6 +418,7 @@ def _build_qwen4_attn(
                 cache_config=cache_cfg,
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
+                attn_batched_rpa=attn_batched_rpa,
                 attn_w8a8=attn_w8a8,
                 core_attn=core_attn,
             )
@@ -396,20 +429,31 @@ def _build_qwen4_attn(
 
 
 @pytest.mark.parametrize(
-    ("sparse", "cache_dtype", "core_attn", "expect_w8a8"),
+    (
+        "sparse",
+        "cache_dtype",
+        "block_size",
+        "attn_batched_rpa",
+        "core_attn",
+        "expect_w8a8",
+    ),
     [
-        (False, "fp8", None, True),
-        (False, "fp8_e4m3", None, True),
-        (False, "fp8_e5m2", None, False),
-        (False, "auto", None, False),
-        (True, "fp8", None, False),
-        (False, "fp8", CoreAttn.RPA_V3, False),
+        (False, "fp8", 16, True, None, True),
+        (False, "fp8_e4m3", 16, True, None, True),
+        (False, "fp8", 16, False, None, False),
+        (False, "fp8", 400, True, None, False),
+        (False, "fp8_e5m2", 16, True, None, False),
+        (False, "auto", 16, True, None, False),
+        (True, "fp8", 16, True, None, False),
+        (False, "fp8", 16, True, CoreAttn.RPA_V3, False),
     ],
 )
 def test_qwen4_attention_w8a8_gating(
     monkeypatch: pytest.MonkeyPatch,
     sparse: bool,
     cache_dtype: str,
+    block_size: int,
+    attn_batched_rpa: bool,
     core_attn: CoreAttn | None,
     expect_w8a8: bool,
 ) -> None:
@@ -423,6 +467,8 @@ def test_qwen4_attention_w8a8_gating(
         monkeypatch,
         sparse=sparse,
         cache_dtype=cache_dtype,
+        block_size=block_size,
+        attn_batched_rpa=attn_batched_rpa,
         attn_w8a8=True,
         core_attn=core_attn,
     )
@@ -430,13 +476,17 @@ def test_qwen4_attention_w8a8_gating(
     assert len(warnings) == (0 if expect_w8a8 else 1)
 
 
-@pytest.mark.parametrize("raw_q_scale", [0.25, 0.0, None])
+@pytest.mark.parametrize("raw_q_scale", [0.25, None])
 def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     monkeypatch: pytest.MonkeyPatch,
     raw_q_scale: float | None,
 ) -> None:
     layer, _ = _build_qwen4_attn(
-        monkeypatch, sparse=False, cache_dtype="fp8", attn_w8a8=True
+        monkeypatch,
+        sparse=False,
+        cache_dtype="fp8",
+        attn_batched_rpa=True,
+        attn_w8a8=True,
     )
     assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
     assert layer.w8a8 is True
@@ -485,14 +535,64 @@ def test_qwen4_attention_batched_rpa_forward_plumbs_metadata_and_scales(
     assert out.shape == (num_tokens, 256)
     assert len(captured) == 1
     assert captured[0]["kv_cache"] is kv_cache
+    assert captured[0]["seq_lens"] is md.seq_lens
+    assert captured[0]["block_tables"] is md.block_tables
+    assert captured[0]["query_start_loc"] is md.query_start_loc
+    assert captured[0]["request_distribution"] is md.request_distribution
+    assert captured[0]["sm_scale"] == layer.scaling
     assert captured[0]["k_scale"] == 0.5
     assert captured[0]["v_scale"] == 0.75
     assert captured[0]["q_scale"] == (0.25 if raw_q_scale == 0.25 else 1.0)
     assert captured[0]["quantize_p"] is True
 
 
-def test_config_rejects_non_bool_tpu_attn_w8a8(
+def test_qwen4_attention_batched_rpa_rejects_zero_q_scale(
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer, _ = _build_qwen4_attn(
+        monkeypatch,
+        sparse=False,
+        cache_dtype="fp8",
+        attn_batched_rpa=True,
+        attn_w8a8=True,
+    )
+    num_tokens = 4
+    kv_cache = torch.zeros((4, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.kv_cache = kv_cache
+            self.layer_name = "model.layers.0.self_attn.attn"
+            self._q_scale_float = 0.0
+            self._k_scale_float = 0.5
+            self._v_scale_float = 0.75
+
+    fake_attn = _FakeAttn()
+    monkeypatch.setattr(layer, "attn", fake_attn)
+    md = SimpleNamespace(
+        seq_lens=torch.tensor([num_tokens, 0], dtype=torch.int32),
+        block_tables=torch.arange(8, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, num_tokens, num_tokens], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        attn_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={fake_attn.layer_name: md}),
+    )
+
+    with pytest.raises(ValueError, match="q_scale_float must be non-zero"):
+        layer(
+            torch.arange(num_tokens, dtype=torch.int64),
+            torch.zeros((num_tokens, 256), dtype=torch.bfloat16),
+        )
+
+
+@pytest.mark.parametrize("flag_name", ["tpu_attn_w8a8", "tpu_attn_batched_rpa"])
+def test_config_rejects_non_bool_tpu_attn_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    flag_name: str,
 ) -> None:
     monkeypatch.setattr(
         qwen4_config_mod.Qwen4ExpForCausalLMConfig,
@@ -529,8 +629,8 @@ def test_config_rejects_non_bool_tpu_attn_w8a8(
                 decode_context_parallel_size=1,
             ),
             speculative_config=None,
-            additional_config={"tpu_attn_w8a8": "yes"},
+            additional_config={flag_name: "yes"},
         ),
     )
-    with pytest.raises(ValueError, match="tpu_attn_w8a8"):
+    with pytest.raises(ValueError, match=flag_name):
         qwen4_config_mod.TPUQwen4ExpConfig.verify_and_update_config(vllm_cfg)

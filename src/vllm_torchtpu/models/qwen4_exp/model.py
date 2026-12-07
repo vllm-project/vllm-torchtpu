@@ -137,6 +137,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.sequence_parallel,
+                attn_batched_rpa=bool(additional.get("tpu_attn_batched_rpa", False)),
                 attn_w8a8=bool(additional.get("tpu_attn_w8a8", False)),
             )
         else:

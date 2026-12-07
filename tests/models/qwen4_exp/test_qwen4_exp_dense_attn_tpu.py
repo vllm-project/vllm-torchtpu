@@ -73,6 +73,8 @@ def _run_vendored_batched_rpa(
     block_tables_cpu: torch.Tensor,
     query_start_loc_cpu: torch.Tensor,
     distribution_cpu: torch.Tensor,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_heads = q_cpu.shape[1]
     num_kv_heads = k_cpu.shape[1]
@@ -94,8 +96,8 @@ def _run_vendored_batched_rpa(
     )
     layer = SimpleNamespace(
         _q_scale_float=1.0,
-        _k_scale_float=1.0,
-        _v_scale_float=1.0,
+        _k_scale_float=k_scale,
+        _v_scale_float=v_scale,
     )
     with (
         set_current_vllm_config(config),
@@ -155,14 +157,19 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
             cache_dtype_str=kv_cache_dtype,
         )
 
-    q_cpu = (torch.randn(total_q, num_q_heads, head_dim) * 0.25).to(torch.bfloat16)
-    k_cpu = (torch.randn(total_q, num_kv_heads, head_dim) * 0.25).to(torch.bfloat16)
-    v_cpu = (torch.randn(total_q, num_kv_heads, head_dim) * 0.25).to(torch.bfloat16)
-    kv_cache_cpu = (torch.randn(kv_shape) * 0.25).to(torch_kv_dtype)
+    q_cpu = torch.randn(total_q, num_q_heads, head_dim).to(torch.bfloat16)
+    k_cpu = torch.randn(total_q, num_kv_heads, head_dim).to(torch.bfloat16)
+    v_cpu = torch.randn(total_q, num_kv_heads, head_dim).to(torch.bfloat16)
+    kv_cache_cpu = torch.randn(kv_shape).to(torch_kv_dtype)
     seq_lens_cpu = torch.tensor(kv_lens, dtype=torch.int32)
     block_tables_cpu = torch.arange(len(q_lens) * pages_per_seq, dtype=torch.int32)
     query_start_loc_cpu = torch.tensor([0, 1, total_q], dtype=torch.int32)
     distribution_cpu = torch.tensor([1, 1, 2], dtype=torch.int32)
+
+    is_fp8 = torch_kv_dtype == torch.float8_e4m3fn
+    k_scale = 0.5 if is_fp8 else 1.0
+    v_scale = 2.0 if is_fp8 else 1.0
+    q_scale = 0.5 if w8a8 else None
 
     out_ref, kv_ref = _run_vendored_batched_rpa(
         kv_cache_dtype=kv_cache_dtype,
@@ -174,11 +181,12 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
         block_tables_cpu=block_tables_cpu,
         query_start_loc_cpu=query_start_loc_cpu,
         distribution_cpu=distribution_cpu,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
 
     device = torch.device("tpu")
     kv_brpa = kv_cache_cpu.clone().to(device)
-    is_fp8 = torch_kv_dtype == torch.float8_e4m3fn
     out_brpa = batched_rpa_attention(
         q=q_cpu.to(device),
         k=k_cpu.to(device),
@@ -189,9 +197,9 @@ def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
         query_start_loc=query_start_loc_cpu.to(device),
         request_distribution=distribution_cpu.to(device),
         sm_scale=head_dim**-0.5,
-        q_scale=1.0 if w8a8 else None,
-        k_scale=1.0 if is_fp8 else None,
-        v_scale=1.0 if is_fp8 else None,
+        q_scale=q_scale,
+        k_scale=k_scale if is_fp8 else None,
+        v_scale=v_scale if is_fp8 else None,
         quantize_p=w8a8,
     ).cpu()
     kv_brpa_cpu = kv_brpa.cpu()

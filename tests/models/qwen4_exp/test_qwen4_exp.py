@@ -391,7 +391,10 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _model_vllm_config(
-    text_config: Qwen4ExpTextConfig, *, enable_hc_sp: bool = False
+    text_config: Qwen4ExpTextConfig,
+    *,
+    enable_hc_sp: bool = False,
+    additional_config: dict[str, object] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
@@ -401,7 +404,7 @@ def _model_vllm_config(
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
         ),
-        additional_config={},
+        additional_config={} if additional_config is None else additional_config,
     )
 
 
@@ -464,6 +467,38 @@ def test_model_matches_hyper_connection_reference() -> None:
 
     assert output.shape == (input_ids.numel(), HIDDEN)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+def test_model_forwards_additional_config_attn_flags() -> None:
+    text_config = _text_config()
+    enabled = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(
+            text_config,
+            additional_config={
+                "tpu_attn_batched_rpa": True,
+                "tpu_attn_w8a8": True,
+            },
+        ),
+        prefix="model",
+    )
+    default = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(text_config, additional_config={}),
+        prefix="model",
+    )
+    attn_layers_enabled = [
+        layer for layer in enabled.layers if layer.layer_type == "indexed_attention"
+    ]
+    attn_layers_default = [
+        layer for layer in default.layers if layer.layer_type == "indexed_attention"
+    ]
+    assert attn_layers_enabled
+    for layer in attn_layers_enabled:
+        assert layer.self_attn.kwargs["attn_batched_rpa"] is True
+        assert layer.self_attn.kwargs["attn_w8a8"] is True
+    for layer in attn_layers_default:
+        assert layer.self_attn.kwargs["attn_batched_rpa"] is False
+        assert layer.self_attn.kwargs["attn_w8a8"] is False
 
 
 @pytest.mark.usefixtures("fake_sublayers")
