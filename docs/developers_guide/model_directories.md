@@ -93,6 +93,19 @@ into `vllm_config`, as `_TPUQwen2Config` does, and the model code reads it from
 `ModelRegistry.register_model`, has no effect in the process that loads the
 model.
 
+To turn on a shared `--additional-config` setting by default for the model,
+use `setdefault` in the hook, so an explicit user value still wins. For
+example, worker CPU pinning (`vllm_torchtpu/worker/cpu_pinning.py`):
+
+```python
+class _MyModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        from vllm_torchtpu.worker import cpu_pinning
+
+        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
+```
+
 ## Order and overrides
 
 Model directories run after `register_models()`, in `MODEL_DIRECTORIES` order. A
