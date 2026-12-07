@@ -1193,10 +1193,22 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
     )
 
 
-def _fake_attn_impl(cls, decode_query_size, *, kernel_entry=None, built=True):
+def _fake_attn_impl(
+    cls,
+    decode_query_size,
+    *,
+    kernel_entry=None,
+    built=True,
+    chunk_prefill_size=None,
+    head_size=128,
+):
+    # The fields `fixed_length_stage` reads, as `initialize_kernel` leaves them.
     impl = cls.__new__(cls)
     impl.decode_query_size = decode_query_size
     impl.rpa_kernel = object() if built else None
+    impl.chunk_prefill_size = chunk_prefill_size
+    impl.head_size = head_size
+    impl._pcp_streaming = False
     if kernel_entry is not None:
         impl._kernel_entry = kernel_entry
     return impl
@@ -1257,7 +1269,7 @@ def test_draft_forward_takes_decode_stage_on_batched_rpa():
 def test_draft_forward_stays_mixed_without_a_matching_decode_tile(impls):
     proposer = _make_proposer()
     _set_draft_impls(proposer, impls)
-    assert proposer._draft_uses_decode_stage() is False
+    assert proposer._draft_fixed_length_stage() is None
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == [0, 0, 3]
 
@@ -1269,3 +1281,113 @@ def test_draft_forward_stays_mixed_without_a_loaded_draft_model():
     assert proposer.draft_model is None
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == [0, 0, 3]
+
+
+def _v3(chunk_prefill_size, **kwargs):
+    return _fake_attn_impl(
+        attention_adapter.PallasAttentionBackendImpl,
+        1,
+        chunk_prefill_size=chunk_prefill_size,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "impls",
+    [
+        [_v3(5), _v3(5)],
+        # The runner rebinds a replicated draft to the local RPA v3 kernel.
+        [
+            _batched(
+                1,
+                kernel_entry=attention_adapter._pallas_rpa_kernel_local,
+                chunk_prefill_size=5,
+            )
+        ],
+    ],
+    ids=["v3_sharded", "replicated_local"],
+)
+def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
+    proposer = _make_proposer()  # K = 4, so 5 queries per request.
+    _set_draft_impls(proposer, impls)
+    assert proposer._draft_fixed_length_stage() == "prefill"
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "impls",
+    [
+        # The kernel was built without the stage: RPA v3 would skip the rows.
+        [_v3(None)],
+        # Built with a stage of the wrong length.
+        [_v3(4)],
+        [_v3(6)],
+        # One layer without the stage is enough to keep MIXED.
+        [_v3(5), _v3(None)],
+        # hd64 layers get no PREFILL stage yet.
+        [_v3(5, head_size=64)],
+        [_v3(5, built=False)],
+        # A layer that wants DECODE next to one that wants PREFILL.
+        [_batched(5), _v3(5)],
+    ],
+    ids=[
+        "not_built",
+        "short_stage",
+        "long_stage",
+        "one_layer_without",
+        "hd64",
+        "no_layer_major_kernel",
+        "decode_and_prefill_mix",
+    ],
+)
+def test_draft_forward_stays_mixed_without_a_matching_prefill_stage(impls):
+    proposer = _make_proposer()
+    _set_draft_impls(proposer, impls)
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == [0, 0, 3]
+
+
+@pytest.mark.parametrize(
+    "verify_len, stage_size, draft_dist",
+    [(None, 5, [0, 3, 3]), (5, 5, [0, 3, 3]), (6, 6, [0, 0, 3])],
+    ids=["no_static_verify", "verify_len_matches_block", "verify_len_differs"],
+)
+def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
+    monkeypatch, verify_len, stage_size, draft_dist
+):
+    # The context-KV update runs the draft kernels on the target's verify
+    # metadata, whose PREFILL segment then holds the verify windows: the stage
+    # takes their length, and the one-block draft forward falls back to MIXED
+    # when the lengths differ.
+    monkeypatch.setattr(dflash_module, "static_verify_q_len", lambda _: verify_len)
+    proposer = _make_proposer()  # K = 4, so 5 queries per request.
+    draft, target = _make_vocab_models()
+    impl = _v3(None, built=False)
+    seen = {}
+
+    def initialize_kernel(_layer):
+        seen["chunk_prefill_size"] = impl.chunk_prefill_size
+        impl.rpa_kernel = object()
+
+    impl.initialize_kernel = initialize_kernel
+    attn = SimpleNamespace(impl=impl)
+    draft.model.layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attn))]
+    draft.get_draft_attn_causal = lambda: [False]
+
+    def load_draft_model():
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    monkeypatch.setattr(
+        spec_decode_utils, "gather_sharded_weight", _fake_gather_sharded_weight
+    )
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    assert seen == {"chunk_prefill_size": stage_size}
+    assert impl.use_causal_mask is False
+    _, rd = proposer._get_static_attn_tensors(3)
+    assert rd.tolist() == draft_dist
