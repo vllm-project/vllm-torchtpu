@@ -56,12 +56,12 @@ def test_shared_prefix_decode_env_default_and_block_sizes():
 @pytest.mark.parametrize(
     ("kv_dtype", "page_size", "expected_bkv_sz"),
     [
-        (jnp.float8_e4m3fn, 1600, 12800),
-        (jnp.float8_e4m3fn, 1664, 13312),
-        (jnp.float8_e4m3fn, 1792, 14336),
-        (jnp.bfloat16, 800, 8000),
-        (jnp.bfloat16, 832, 7488),
-        (jnp.bfloat16, 1024, 8192),
+        (jnp.float8_e4m3fn, 1600, 6400),
+        (jnp.float8_e4m3fn, 1664, 6656),
+        (jnp.float8_e4m3fn, 1792, 7168),
+        (jnp.bfloat16, 800, 3200),
+        (jnp.bfloat16, 832, 3328),
+        (jnp.bfloat16, 1024, 4096),
     ],
 )
 def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_bkv_sz):
@@ -106,12 +106,12 @@ def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_
 @pytest.mark.parametrize(
     ("kv_dtype", "page_size", "expected_decode", "expected_mixed"),
     [
-        (jnp.bfloat16, 800, (1, 8000, 1, 800), (192, 6400, 64, 1280)),
-        (jnp.bfloat16, 832, (1, 7488, 1, 832), (256, 6656, 64, 512)),
-        (jnp.bfloat16, 1024, (1, 8192, 1, 1024), (512, 2048, 128, 1024)),
-        (jnp.float8_e4m3fn, 1600, (1, 12800, 1, 1600), (256, 6400, 128, 1280)),
-        (jnp.float8_e4m3fn, 1664, (1, 13312, 1, 1664), (256, 6656, 128, 512)),
-        (jnp.float8_e4m3fn, 1792, (1, 14336, 1, 1792), (256, 3584, 128, 512)),
+        (jnp.bfloat16, 800, (1, 3200, 1, 800), (192, 6400, 64, 1280)),
+        (jnp.bfloat16, 832, (1, 3328, 1, 832), (256, 6656, 64, 512)),
+        (jnp.bfloat16, 1024, (1, 4096, 1, 1024), (512, 2048, 128, 1024)),
+        (jnp.float8_e4m3fn, 1600, (1, 6400, 1, 1600), (256, 6400, 128, 1280)),
+        (jnp.float8_e4m3fn, 1664, (1, 6656, 1, 1664), (256, 6656, 128, 512)),
+        (jnp.float8_e4m3fn, 1792, (1, 7168, 1, 1792), (256, 3584, 128, 512)),
     ],
 )
 def test_v7x_default_block_sizes_valid(
@@ -379,11 +379,11 @@ def test_shared_prefix_static_verify_parity_and_xtalk(break_seq):
 def test_shared_prefix_static_verify_mnt128_block_sizes():
     with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
         for kv_dtype, page_size, exp_64, exp_128 in [
-            (jnp.float8_e4m3fn, 1600, 12800, 8000),
-            (jnp.float8_e4m3fn, 1664, 13312, 6656),
-            (jnp.float8_e4m3fn, 1792, 14336, 7168),
-            (jnp.bfloat16, 800, 6400, 4000),
-            (jnp.bfloat16, 1024, 6144, 4096),
+            (jnp.float8_e4m3fn, 1600, 6400, 6400),
+            (jnp.float8_e4m3fn, 1664, 6656, 6656),
+            (jnp.float8_e4m3fn, 1792, 7168, 7168),
+            (jnp.bfloat16, 800, 3200, 3200),
+            (jnp.bfloat16, 1024, 4096, 4096),
         ]:
             pps = (262144 + page_size - 1) // page_size
             common = dict(
@@ -868,3 +868,48 @@ def test_bf16_8page_promotion_guards(page_size, expected_base, expected_opt):
         skip_bkv_stride_pad=True,
     )
     assert padded - unpadded == 2 * (8 * page_size) * 2 * 256 * 2
+
+
+def test_v7x_decode_4slot_ring_vmem_and_geometry_guard():
+    # 4-slot x 4-page ring matches the 2-slot x 8-page bkv VMEM footprint.
+    for kv_dtype, page_size in [(jnp.float8_e4m3fn, 1664), (jnp.bfloat16, 832)]:
+        ring4 = rpa_v3.get_vmem_estimate_bytes(
+            2,
+            6,
+            256,
+            4,
+            4 * page_size,
+            jnp.bfloat16,
+            kv_dtype,
+            jnp.bfloat16,
+            skip_bkv_stride_pad=(kv_dtype == jnp.bfloat16),
+            num_bkv_bufs=4,
+        )
+        dbl8 = rpa_v3.get_vmem_estimate_bytes(
+            2,
+            6,
+            256,
+            4,
+            8 * page_size,
+            jnp.bfloat16,
+            kv_dtype,
+            jnp.bfloat16,
+            skip_bkv_stride_pad=(kv_dtype == jnp.bfloat16),
+            num_bkv_bufs=2,
+        )
+        assert ring4 == dbl8
+    # Non-2-KV-head geometry keeps full >4-page decode block sizing.
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+        d_nkv4 = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            16,
+            4,
+            256,
+            512,
+            64,
+            64,
+            512,
+            case=rpa_v3.RpaCase.DECODE,
+        )
+        assert d_nkv4["bkv_sz"] > 4 * 512
