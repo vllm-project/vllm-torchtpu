@@ -89,8 +89,8 @@ The c32, c48 and c64 servers change the c72 server's commands as follows:
 - The decode runs DSpark at `--max-num-seqs 32` with this loader and speculative configuration, adds `--speculative-config "$SPEC_CFG"` to its command and keeps 27.5 GiB of KV cache per rank (`--kv-cache-memory-bytes 29527900160`). Its MoE runs data-free hot-expert replicas at the B16x4, B24x4 and B32x4 verifies (`routed_expert_replica_shapes`): each EP group's last 16 experts have a copy on another group, and every step all cores pick the same copy of each from the step's routing, which evens out the EP groups' expert work. The copies hold 6.09 GiB more weights per device, hence the smaller KV cache. At the same verifies its routed expert stream runs an expert visit of one or two rows as one narrow pass (`routed_expert_narrow_shapes`, on by default at these verifies for an attention DP2 decode; `[]` turns it off):
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"routed_expert_replica_shapes":[[32,4],[24,4],[16,4]],"synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","attention_dp":2,"routed_expert_replica_shapes":[[32,4],[24,4],[16,4]],"synthetic_acceptance_lengths":{"3":3.006,"7":3.957}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,2,7],[3,32,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.957}' "$DSPARK_DIR")
 ```
 
 The c64, v2 prefill MoE server needs #117 merged. It runs the c64 server's commands with the prefill's routed experts in the v2 prefill MoE, their block scales pre-expanded to u32 words at load: `LOADER_CFG=$(printf '{"presharded":"%s","draft":"%s","prefill_moe_v2":true,"prefill_moe_v2_preexpand_scales":true}' "$PRESHARDED_DIR" "$DSPARK_DIR")`. The pre-expanded scales add about 7.8 GiB of weights per stage, so its prefill keeps 20 GiB of KV cache per rank (`--kv-cache-memory-bytes 21474836480`); at 28 GiB a stage could not load its window program.
@@ -113,16 +113,16 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 
 | Server | Status | Requests | P90 TTFT (s) | P90 interactivity (tok/s/user) | P90 E2E latency (s) | Total tok/s | Total tok/s per chip |
 |---|---|---|---|---|---|---|---|
-| c32 | current | 4,639 | 1.87 | 165.1 | 13.12 | 229,559 | 7,173.7 |
+| c32 | to refresh | 4,639 | 1.87 | 165.1 | 13.12 | 229,559 | 7,173.7 |
 | c48 | to refresh | 6,134 | 2.73 | 83.3 | 24.19 | 262,871 | 8,214.7 |
-| c64 | current | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
-| c64, v2 prefill MoE (with #117 merged) | current | 10,163 | 5.20 | 108.4 | 21.30 | 388,410 | 12,137.8 |
+| c64 | to refresh | 9,292 | 6.80 | 91.5 | 26.09 | 348,656 | 10,895.5 |
+| c64, v2 prefill MoE (with #117 merged) | to refresh | 10,163 | 5.20 | 108.4 | 21.30 | 388,410 | 12,137.8 |
 | c72 | current | 8,080 | 2.87 | 34.9 | 52.13 | 266,793 | 8,337.3 |
-| c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
+| c100 | to refresh | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
-| 1P2D c60 | current | 9,995 | 2.41 | 194.1 | 12.06 | 424,439 | 8,842.5 |
-| 1P3D c48 | current | 7,427 | 2.04 | 256.8 | 9.88 | 337,917 | 5,280.0 |
+| 1P2D c60 | current | 9,973 | 2.36 | 188.8 | 12.44 | 423,681 | 8,826.7 |
+| 1P3D c48 | current | 7,387 | 2.01 | 247.3 | 10.01 | 335,986 | 5,249.8 |
 
 The c32 run served 6ae1f956b (#152). It had no failed requests. Its P50 TTFT was 0.87 s and its P50 and P90 TPOT were 4.46 and 6.06 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
 
@@ -136,6 +136,6 @@ The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed r
 
 The c72 and c150 runs served 1072c089 (#103) with this change. Neither had failed requests. P50 TTFT was 1.46 s (c72) and 11.05 s (c150), and P50 and P90 TPOT were 23.66 and 28.62 ms (c72) and 38.85 and 41.23 ms (c150). In the same window, the c72 server with the old `--max-num-seqs 4` and cost model served 7,928 requests at 8,152.9 tok/s per chip, P90 TTFT 5.24 s.
 
-The 1P2D c60 and 1P3D c48 runs served beb2bd1c0 (#169). Neither had failed requests. P50 TTFT was 1.32 s (c60) and 1.10 s (c48), and P50 and P90 TPOT were 4.23 and 5.15 ms (c60) and 3.20 and 3.89 ms (c48). Eval-only runs of the same servers (drafts verified against the target) scored GSM8K 0.9810 (strict) on both and `kimi_tool_call_schema_full` 0.9902 (c60) and 0.9951 (c48).
+The 1P2D c60 and 1P3D c48 runs served 5f80145ca (#173) with the BF16 draft KV cache (the default) at acceptance lengths 3.006 and 3.957. Neither had failed requests. P50 TTFT was 1.29 s (c60) and 1.06 s (c48), and P50 and P90 TPOT were 4.39 and 5.30 ms (c60) and 3.32 and 4.04 ms (c48). Eval-only runs of the same servers on beb2bd1c0 (#169) (drafts verified against the target, so independent of the synthetic acceptance lengths) scored GSM8K 0.9810 (strict) on both and `kimi_tool_call_schema_full` 0.9902 (c60) and 0.9951 (c48).
 
 The c200 run served #54 (2f75a918) with `--max-num-seqs 16` and the old cost model; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. It had no failed requests in the measured hour. P50 TTFT was 73.29 s, and P50 and P90 TPOT were 42.03 and 50.92 ms.

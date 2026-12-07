@@ -58,8 +58,8 @@ KV_TRANSFER_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_modu
 On each decode host, with the shared and decode environments. The decode has only the Raiden transfer connector and keeps 38 GiB of KV cache per rank in HBM, the most that runs:
 
 ```bash
-LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":3.08,"7":4.16}}' "$PRESHARDED_DIR")
-SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,16,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.16}' "$DSPARK_DIR")
+LOADER_CFG=$(printf '{"presharded":"%s","synthetic_acceptance_lengths":{"3":3.006,"7":3.957}}' "$PRESHARDED_DIR")
+SPEC_CFG=$(printf '{"method":"dspark","model":"%s","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,7],[2,16,3]],"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.957}' "$DSPARK_DIR")
 KV_TRANSFER_CFG='{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer"}'
 "$VENV/bin/vllm" serve "$MODEL_DIR" --port 19540 "${COMMON_ARGS[@]}" \
   --tensor-parallel-size 32 --block-size 512 --cp-kv-cache-interleave-size 512 \
