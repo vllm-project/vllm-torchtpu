@@ -922,6 +922,21 @@ def _named(fn, name: str):
     )
 
 
+def hbm_info(device: Any) -> tuple[int, int] | None:
+    """(used, limit) bytes of the device's HBM, None where the backend does
+    not report it (observability only)."""
+    try:
+        free, limit = torch.accelerator.get_memory_info(device)
+    except Exception:  # noqa: BLE001 - a log line, never the serving path
+        return None
+    return int(limit) - int(free), int(limit)
+
+
+def hbm_free(device: Any) -> int | None:
+    info = hbm_info(device)
+    return None if info is None else info[1] - info[0]
+
+
 def pool_op_donates(local) -> tuple[int, ...] | None:
     """The arguments a pool kernel writes in place (its input_output_aliases),
     donated so that the call and its ``copy_`` writeback update them in place:
@@ -1317,6 +1332,7 @@ class W0:
         from vllm_torchtpu.runner.w0_weights import EngineTensors
 
         tensors = EngineTensors(runner.model, tp)
+        free_before = hbm_free(device)
         self.ops = w0_operands.bind(
             program,
             runner.model,
@@ -1326,6 +1342,16 @@ class W0:
             rank=int(tp.rank_in_group),
             tensors=tensors,
         )
+        free_after = hbm_free(device)
+        if free_before is not None and free_after is not None:
+            logger.info(
+                "q38 W0 HBM at bind (rank %d): free %.2f GiB before, %.2f GiB after; "
+                "the bind holds %.2f GiB",
+                int(tp.rank_in_group),
+                free_before / 2**30,
+                free_after / 2**30,
+                (free_before - free_after) / 2**30,
+            )
         self.weights_info = tensors.info()
         self.other_roles = [
             o.role
@@ -2370,6 +2396,17 @@ class W0:
                 "shadow lines and spec-decode warm-up errors above say why"
             )
         self.log_hash()
+        info = hbm_info(runner.device)
+        if info is not None:
+            used, limit = info
+            logger.info(
+                "q38 W0 HBM after warm-up (rank %d, every bucket and W0's programs "
+                "compiled): used %.2f GiB of %.2f GiB, free %.2f GiB",
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                used / 2**30,
+                limit / 2**30,
+                (limit - used) / 2**30,
+            )
 
     def check_reset_flags(self, when: str) -> None:
         """Refuses to arm while a protocol-reset flag holds its bad start value

@@ -1456,6 +1456,7 @@ def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
         max_num_reqs=4,
         num_tokens_paddings=[16, 256],
         _warmup_spec_batch=batch,
+        device=torch.device("cpu"),
     )
     with pytest.raises(RuntimeError, match="ran no W0 program step"):
         w.warmup(runner)
