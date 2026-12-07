@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import inspect
 from types import SimpleNamespace
 
 import jax
@@ -32,18 +31,14 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
-    _load_batched_rpa_op,
     batched_rpa_attention,
+    batched_rpa_supports_quantize_p,
 )
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 
 pytestmark = pytest.mark.tpu_test
-
-
-def _tokamax_supports_quantize_p() -> bool:
-    return "quantize_p" in inspect.signature(_load_batched_rpa_op()).parameters
 
 
 def _make_single_device_mesh() -> Mesh:
@@ -132,7 +127,7 @@ def _run_vendored_batched_rpa(
 def test_qwen4_exp_batched_rpa_matches_vendored_on_tpu(
     head_dim: int, kv_cache_dtype: str, torch_kv_dtype: torch.dtype, w8a8: bool
 ) -> None:
-    if w8a8 and not _tokamax_supports_quantize_p():
+    if w8a8 and not batched_rpa_supports_quantize_p():
         pytest.skip("installed tokamax PallasMosaicTpuBatchedRpa lacks quantize_p")
 
     torch.default_generator.manual_seed(0)

@@ -27,7 +27,10 @@ from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLine
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import batched_rpa_attention
+from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
+    batched_rpa_attention,
+    batched_rpa_supports_quantize_p,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
     AttentionPlan,
@@ -124,7 +127,16 @@ class Qwen4ExpAttention(nn.Module):
                 self.plan.core_attn is CoreAttn.BATCHED_RPA
                 and self.desc.kv_cache_dtype == torch.float8_e4m3fn
             ):
-                self.w8a8 = True
+                # Probe tokamax once here, not in forward, so torch.compile never
+                # traces it. Temporary until the tokamax pin has quantize_p.
+                if batched_rpa_supports_quantize_p():
+                    self.w8a8 = True
+                else:
+                    init_logger(__name__).warning_once(
+                        "additional_config['tpu_attn_w8a8']=True: installed tokamax "
+                        "PallasMosaicTpuBatchedRpa does not expose quantize_p; "
+                        "running dense batched RPA without w8a8."
+                    )
             else:
                 init_logger(__name__).warning_once(
                     "additional_config['tpu_attn_w8a8']=True is only supported "

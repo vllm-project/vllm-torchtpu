@@ -310,36 +310,30 @@ def test_adapter_forwards_args_quantizes_fp8_kv_and_writes_back(
     assert torch.all(inputs["kv_cache"].float() == 1.0)
 
 
-def test_adapter_warns_once_and_drops_w8a8_when_tokamax_lacks_quantize_p(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("with_quantize_p", [True, False])
+def test_supports_quantize_p_probes_installed_op(
+    monkeypatch: pytest.MonkeyPatch, with_quantize_p: bool
 ) -> None:
+    fake_op, calls = _make_fake_tokamax_op(with_quantize_p=with_quantize_p)
+    monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
+    assert dense_attn_mod.batched_rpa_supports_quantize_p() is with_quantize_p
+    assert calls == []
+
+
+def test_adapter_omits_quantize_p_kwarg_when_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A tokamax op without quantize_p would raise TypeError if it were passed.
     fake_op, calls = _make_fake_tokamax_op(with_quantize_p=False)
     monkeypatch.setattr(dense_attn_mod, "_load_batched_rpa_op", lambda: fake_op)
-    monkeypatch.setattr(dense_attn_mod, "_WARNED_QUANTIZE_P_UNSUPPORTED", False)
 
     inputs = _sample_inputs(torch.float8_e4m3fn)
-    with caplog.at_level("WARNING"):
-        dense_attn_mod.batched_rpa_attention(
-            **inputs,
-            q_scale=0.25,
-            k_scale=1.0,
-            v_scale=1.0,
-            quantize_p=True,
-        )
-        dense_attn_mod.batched_rpa_attention(
-            **inputs,
-            q_scale=0.25,
-            k_scale=1.0,
-            v_scale=1.0,
-            quantize_p=True,
-        )
+    dense_attn_mod.batched_rpa_attention(
+        **inputs, q_scale=None, k_scale=1.0, v_scale=1.0, quantize_p=False
+    )
 
-    assert len(calls) == 2
-    for call in calls:
-        assert call["kwargs"]["q_scale"] is None
-    w8a8_warnings = [r for r in caplog.records if "tpu_attn_w8a8" in r.message]
-    assert len(w8a8_warnings) == 1
+    assert len(calls) == 1
+    assert calls[0]["kwargs"]["q_scale"] is None
 
 
 def test_adapter_guards_invalid_kv_shapes_and_missing_scales(
@@ -371,7 +365,11 @@ def _build_qwen4_attn(
     attn_batched_rpa: bool = True,
     attn_w8a8: bool = False,
     core_attn: CoreAttn | None = None,
+    quantize_p_supported: bool = True,
 ) -> tuple[Qwen4ExpAttention, Qwen4ExpTextConfig]:
+    monkeypatch.setattr(
+        attn_mod, "batched_rpa_supports_quantize_p", lambda: quantize_p_supported
+    )
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
@@ -474,6 +472,29 @@ def test_qwen4_attention_w8a8_gating(
     )
     assert layer.w8a8 is expect_w8a8
     assert len(warnings) == (0 if expect_w8a8 else 1)
+
+
+def test_qwen4_attention_w8a8_off_when_tokamax_lacks_quantize_p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        attn_mod,
+        "init_logger",
+        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+    )
+    layer, _ = _build_qwen4_attn(
+        monkeypatch,
+        sparse=False,
+        cache_dtype="fp8",
+        attn_batched_rpa=True,
+        attn_w8a8=True,
+        quantize_p_supported=False,
+    )
+    assert layer.plan.core_attn is CoreAttn.BATCHED_RPA
+    assert layer.w8a8 is False
+    assert len(warnings) == 1
+    assert "quantize_p" in str(warnings[0][0])
 
 
 @pytest.mark.parametrize("raw_q_scale", [0.25, None])

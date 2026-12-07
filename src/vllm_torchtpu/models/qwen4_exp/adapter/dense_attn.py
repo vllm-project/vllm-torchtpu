@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import inspect
-import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _KV_CACHE_NDIM = 5
-_WARNED_QUANTIZE_P_UNSUPPORTED = False
 
 
 def _load_batched_rpa_op() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
@@ -50,16 +48,14 @@ def _quantize_kv_tensor(
     )
 
 
-def _warn_quantize_p_unsupported_once() -> None:
-    global _WARNED_QUANTIZE_P_UNSUPPORTED  # noqa: PLW0603 - one-shot module warning flag
-    if _WARNED_QUANTIZE_P_UNSUPPORTED:
-        return
-    _WARNED_QUANTIZE_P_UNSUPPORTED = True
-    logging.getLogger(f"vllm.{__name__}").warning(
-        "tpu_attn_w8a8=True: installed tokamax PallasMosaicTpuBatchedRpa does "
-        "not expose quantize_p; running dense batched RPA without w8a8 "
-        "(requires a newer tokamax release with quantize_p on the torch op)."
-    )
+def batched_rpa_supports_quantize_p() -> bool:
+    """Whether the installed tokamax PallasMosaicTpuBatchedRpa accepts quantize_p.
+
+    Callers check this once at layer init, never in forward, so the probe stays
+    out of torch.compile tracing. Temporary until the pinned tokamax release
+    exposes quantize_p on the PyTorch op.
+    """
+    return "quantize_p" in inspect.signature(_load_batched_rpa_op()).parameters
 
 
 def batched_rpa_attention(
@@ -100,14 +96,9 @@ def batched_rpa_attention(
         v = _quantize_kv_tensor(v, kv_cache.dtype, v_scale)
 
     op = _load_batched_rpa_op()
-    effective_q_scale = q_scale
-    extra_kwargs: dict[str, bool] = {}
-    if quantize_p:
-        if "quantize_p" in inspect.signature(op).parameters:
-            extra_kwargs["quantize_p"] = True
-        else:
-            _warn_quantize_p_unsupported_once()
-            effective_q_scale = None
+    # Pass quantize_p only when set: tokamax releases without it reject the kwarg.
+    # Callers gate quantize_p on batched_rpa_supports_quantize_p() at init.
+    extra_kwargs: dict[str, bool] = {"quantize_p": True} if quantize_p else {}
 
     out, new_kv_cache = op(
         q,
@@ -122,7 +113,7 @@ def batched_rpa_attention(
         sm_scale=sm_scale,
         sliding_window=None,
         soft_cap=None,
-        q_scale=effective_q_scale,
+        q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
         skip_kv_update=False,
