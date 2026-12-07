@@ -684,7 +684,9 @@ class VllmDeepseekCompressor(DeepseekCompressor):
             torch.div(positions, self.compress_ratio, rounding_mode="floor")
             * self.compress_ratio
         )
-        cos_sin = rotary_emb.cos_sin_cache.index_select(0, compressed_positions)
+        cos_sin = cast(torch.Tensor, rotary_emb.cos_sin_cache).index_select(
+            0, compressed_positions
+        )
         operands = (
             hidden_states,
             self.fused_wkv_wgate.weight,
