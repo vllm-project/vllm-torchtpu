@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Qwen3.5 config hook: vLLM's Qwen3.5 checks and the Qwen3.5 settings.
+"""The Qwen3.5 config hook: checks, settings and the KV-transfer page default.
 
 ``TPUQwen35MoeConfig`` is registered in vLLM's ``MODELS_CONFIG_MAP`` for the
 architectures in ``settings.ARCHITECTURES``, so vLLM calls it from

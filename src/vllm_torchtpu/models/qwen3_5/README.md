@@ -34,9 +34,9 @@ that needs it:
   implements it (see [Settings](#settings)).
 - `hooks.py`: this model's implementation of the shared-core hooks. Its config
   hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
-  Qwen3.5 checks and validates the settings. It sets no serving default; a
-  default measured for this model is added there by the change that measured
-  it (see its docstring).
+  Qwen3.5 checks, validates the settings, and sets one serving default, the
+  128-token KV-transfer kernel page for this checkpoint's prefill and decode
+  engines, where the user left it unset (see its docstring).
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs. The first entries are the
   1P1D accuracy gates and the serving configs of the two prefill/decode
