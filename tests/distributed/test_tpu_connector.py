@@ -8666,6 +8666,37 @@ class TestRegisterAheadDrafterBind:
         ):
             worker.register_runner(runner)
 
+    def test_register_runner_refuses_ahead_with_the_glm_dcp_fold(self):
+        worker = _glm_dcp_worker()
+        runner = self._runner()
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                return_value=True,
+            ),
+            patch(f"{_MOD}._raiden_glm_dcp_fold", return_value=4),
+            pytest.raises(
+                ValueError,
+                match=r"TPU_RAIDEN_STAGE3_REGISTER_AHEAD\) and the GLM DCP fold",
+            ),
+        ):
+            worker.register_runner(runner)
+        # The fold with register-ahead off, and register-ahead without the
+        # fold, go on to admission.
+        for flag, fold in ((False, 4), (True, 0)):
+            with (
+                patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+                patch(
+                    f"{_MOD}.dist_utils.get_stage3_register_ahead_enabled",
+                    return_value=flag,
+                ),
+                patch(f"{_MOD}._raiden_glm_dcp_fold", return_value=fold),
+                patch(f"{_MOD}.validate_raiden_pd_config", return_value="X"),
+                pytest.raises(AssertionError),
+            ):
+                worker.register_runner(runner)
+
 
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypatch):

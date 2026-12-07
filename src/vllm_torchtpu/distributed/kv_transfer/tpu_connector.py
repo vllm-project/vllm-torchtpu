@@ -3525,6 +3525,17 @@ class TPURaidenConnectorWorker:
                 "bucketed drafts. Set TPU_RAIDEN_STAGE3_REGISTER_AHEAD=0 on "
                 "this producer."
             )
+        if register_ahead and _raiden_glm_dcp_fold():
+            # The fold checks a send's source pages where the worker registers
+            # it (_stage3_fold_check_source), which for a send registered
+            # ahead comes before its prompt's last forward.
+            raise ValueError(
+                "Stage-3 register-ahead (TPU_RAIDEN_STAGE3_REGISTER_AHEAD) and the "
+                "GLM DCP fold (TPU_RAIDEN_GLM_DCP_FOLD) do not run together: the "
+                "fold's source check runs at a send's registration, before the "
+                "forward of a send registered ahead. Set "
+                "TPU_RAIDEN_STAGE3_REGISTER_AHEAD=0 on this producer."
+            )
         admission = validate_raiden_pd_config(
             self.vllm_config,
             tp_size_fallback=self.tp_size,
