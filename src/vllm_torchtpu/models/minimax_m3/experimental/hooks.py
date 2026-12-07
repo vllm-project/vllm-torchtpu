@@ -145,6 +145,61 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
             raise NotImplementedError(
                 "MiniMax M3 on TPU requires pipeline_parallel_size=1."
             )
+        _raiden_host_store_defaults(vllm_config)
+
+
+_RAIDEN_CONNECTOR = "TPURaidenOffloadingConnector"
+# The served reference ran these with no flag (always on).
+_RAIDEN_ALWAYS_ON = {
+    "host_order_dma": True,
+    "contiguous_alloc_scan_factor": 3,
+}
+
+
+def raiden_host_store_values() -> dict[str, object]:
+    """The Raiden host-store tuning keys (offload `HostStoreTuning`) the
+    served reference ran with: its always-on pieces plus its env flags, read
+    with the reference's names, parse and defaults."""
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    return {
+        **_RAIDEN_ALWAYS_ON,
+        "max_inflight_load_mib": envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB,
+        "max_inflight_store_mib": envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB,
+        "max_inflight_load_runs": envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
+        "lru_refresh": envs.TPU_RAIDEN_LRU_REFRESH,
+        "touch_on_finish": envs.VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH,
+        "flush_real_reuse": envs.TPU_RAIDEN_FLUSH_REAL_REUSE,
+        "staged_rescue": envs.TPU_RAIDEN_STAGED_RESCUE,
+        "staged_rescue_split": envs.TPU_RAIDEN_STAGED_RESCUE_SPLIT,
+    }
+
+
+def _raiden_extra_config(vllm_config: "VllmConfig") -> dict | None:
+    """The Raiden offload connector's mutable extra config, top level or a
+    child of a multi-connector; None without the connector."""
+    kv_tc = vllm_config.kv_transfer_config
+    if kv_tc is None:
+        return None
+    if kv_tc.kv_connector == _RAIDEN_CONNECTOR:
+        if kv_tc.kv_connector_extra_config is None:
+            kv_tc.kv_connector_extra_config = {}
+        return kv_tc.kv_connector_extra_config
+    for child in (kv_tc.kv_connector_extra_config or {}).get("connectors") or ():
+        if isinstance(child, dict) and child.get("kv_connector") == _RAIDEN_CONNECTOR:
+            return child.setdefault("kv_connector_extra_config", {})
+    return None
+
+
+def _raiden_host_store_defaults(vllm_config: "VllmConfig") -> None:
+    """With the Raiden KV offload connector, run its host-store tuning as the
+    served reference did (`raiden_host_store_values`); keys the user set in
+    kv_connector_extra_config win."""
+    extra = _raiden_extra_config(vllm_config)
+    if extra is None:
+        return
+    for key, value in raiden_host_store_values().items():
+        extra.setdefault(key, value)
 
 
 def _verify_dcp(vllm_config: "VllmConfig", block_size: int) -> None:
