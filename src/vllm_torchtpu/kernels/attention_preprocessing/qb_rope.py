@@ -579,9 +579,9 @@ def fused_qb_rope(
 
 # Chip-pair split (``fused_qb_rope_pair``): the two TensorCores of a chip each
 # project half of the heads for both cores' rows, so each streams half of the
-# weight. Rows per core: multiples of 8 up to PAIR_MAX_ROWS, each core's in a
-# slot of BF16 row tiles; at 16, both cores' rows fill the 32-row tile a
-# single core's rows pad to.
+# weight. Rows per core: up to PAIR_MAX_ROWS, each core's in a slot of BF16
+# row tiles; at 16, both cores' rows fill the 32-row tile a single core's rows
+# pad to.
 PAIR_MAX_ROWS = 64
 # Barrier semaphore id; distinct from the MoE kernels' (0-2) and the paired
 # output projection's (3).
@@ -592,8 +592,7 @@ def is_pair_supported(qr: jax.Array, weight: jax.Array, head_dim: int = 512) -> 
     """Whether ``fused_qb_rope_pair`` takes these per-core inputs."""
     tokens, rank = qr.shape
     heads = weight.shape[1] // head_dim
-    # Output rows are copied as whole (8, 128) u32 tiles.
-    if not (0 < tokens <= PAIR_MAX_ROWS and tokens % 8 == 0):
+    if not 0 < tokens <= PAIR_MAX_ROWS:
         return False
     # Each core takes at least two of the single-core call's head windows,
     # which also bounds fused_qb_rope_pair's loops: pairs = heads / 4 >= 16 >
@@ -619,7 +618,7 @@ def _qb_rope_pair_kernel(
     scale_ref,  # VMEM [heads * head_dim] f32
     rope_ref,  # VMEM [S, rotary_dim] f32
     head_ref,  # VMEM [rank, staged * 2 * head_dim] fp8: this half's first pairs
-    out_hbm,  # HBM [T, heads, head_dim] bf16: this core's rows
+    out_hbm,  # HBM [R, heads, head_dim] bf16: this core's rows, R = T rounded up to 8
     # VMEM scratch. Rows are both cores' slots of S (2S), half h's at h * S.
     encoded_ref,  # [2S, rank] fp8
     row_scale_ref,  # [2S, 1] f32
@@ -645,7 +644,7 @@ def _qb_rope_pair_kernel(
     pair's epilogue share one branch-free loop body; the loops split where
     the weights' source and the output-slot reuse change."""
     span = qr_ref.shape[0]
-    tokens = out_hbm.shape[0]
+    out_rows = out_hbm.shape[0]  # rows each core copies out
     rows = 2 * span
     pairs = weight_ref.shape[0] + head_ref.shape[1] // (2 * head_dim)
     staged = pairs - weight_ref.shape[0]
@@ -656,7 +655,7 @@ def _qb_rope_pair_kernel(
     mine = pl.multiple_of(half * span, _BF16_ROW_TILE)
     theirs = pl.multiple_of(span - mine, _BF16_ROW_TILE)
     first_pair = half * pairs  # this half's first head pair
-    out_words = out_hbm.bitcast(jnp.uint32)  # [T, heads / 2, head_dim]
+    out_words = out_hbm.bitcast(jnp.uint32)  # [R, heads / 2, head_dim]
 
     def weight_copy(p):
         columns = pl.ds(
@@ -675,10 +674,10 @@ def _qb_rope_pair_kernel(
         slot = p % slots
         return (
             pltpu.make_async_copy(
-                obuf_ref.at[slot, pl.ds(mine, tokens)], dst, out_sems.at[slot]
+                obuf_ref.at[slot, pl.ds(mine, out_rows)], dst, out_sems.at[slot]
             ),
             pltpu.make_async_remote_copy(
-                obuf_ref.at[slot, pl.ds(theirs, tokens)],
+                obuf_ref.at[slot, pl.ds(theirs, out_rows)],
                 dst,
                 out_send.at[slot],
                 out_recv,
@@ -828,6 +827,10 @@ def fused_qb_rope_pair(
     # Each core's rows fill a slot of BF16 row tiles (the DSpark draft's 40
     # rows, 48), zero past its rows as the single-core call's pad makes them.
     span = _pair_span(tokens)
+    # Output rows are copied as whole (8, 128) u32 tiles: a row count that is
+    # not a multiple of 8 (the DSpark draft's 10) writes padded rows that the
+    # caller does not see.
+    out_rows = -(-tokens // 8) * 8
     qr = jnp.pad(qr, ((0, span - tokens), (0, 0)))
     rope_rows = jnp.pad(rope_rows, ((0, span - tokens), (0, 0)))
     rows = 2 * span  # one token tile of both cores' rows
@@ -889,7 +892,7 @@ def fused_qb_rope_pair(
                 dma,
             ),
         ),
-        out_shape=pltpu.HBM((tokens, heads, head_dim), jnp.bfloat16),
+        out_shape=pltpu.HBM((out_rows, heads, head_dim), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit,
             collective_id=PAIR_COLLECTIVE_ID,
@@ -902,7 +905,7 @@ def fused_qb_rope_pair(
         weight_scale.reshape(-1),
         rope_rows,
         head,
-    )
+    )[:tokens]
 
 
 def pair_head_columns(

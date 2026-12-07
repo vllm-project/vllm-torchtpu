@@ -556,12 +556,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),
-    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 64 tokens per rank (a
-    # multiple of 8) of the target model and of a lockstep draft, each chip's
-    # two TensorCores split the fused Q-B projection: each projects half of
-    # the heads for both cores' rows, so a core streams half of the q_b
-    # weight (fused_qb_rope_pair). Same outputs as the replicated projection;
-    # no extra HBM. Every rank must run the same token bucket.
+    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 64 tokens per rank of the
+    # target model and of a lockstep draft, each chip's two TensorCores split
+    # the fused Q-B projection: each projects half of the heads for both
+    # cores' rows, so a core streams half of the q_b weight
+    # (fused_qb_rope_pair). Same outputs as the replicated projection; no
+    # extra HBM. Every rank must run the same token bucket.
     "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
     ),
