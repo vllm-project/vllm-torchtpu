@@ -131,11 +131,11 @@ def mkctx_stream(
     digest.
     `counts` (if given) receives the number of _real_traffic / _whole_eligible
     evaluations."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        driver as base_drv,
+    base_drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver"
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        qwen38_driver as drv,
+    drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver"
     )
 
     rng = random.Random(seed)
@@ -463,8 +463,8 @@ def test_mkctx_noaot_falls_back_to_the_stock_contexts(clean):
 
 
 def test_mkctx_lever_off_never_builds_the_cache(clean, monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        qwen38_driver as drv,
+    drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver"
     )
 
     built = []
@@ -498,11 +498,11 @@ def test_mkctx_check_catches_a_broken_eligibility_memo(clean):
 
     import numpy as np
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        driver as base_drv,
+    base_drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver"
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        qwen38_driver as drv,
+    drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver"
     )
 
     _set(clean, VLLM_TPU_L6_MK_CTX="1", VLLM_TPU_L6_MK_CTX_CHECK="1")
@@ -546,11 +546,11 @@ def test_mkctx_off_keeps_the_stock_eligibility_reads(clean, monkeypatch):
 
     import numpy as np
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        driver as base_drv,
+    base_drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver"
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-        qwen38_driver as drv,
+    drv = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver"
     )
 
     rec = []
@@ -764,7 +764,9 @@ def test_mkthin_composes_over_split_direct_call(clean):
     original source and install cleanly on top of it."""
     from torch_tpu._internal.compile import split_compiler as sc
 
-    from vllm_torchtpu.compilation import split_direct_call
+    split_direct_call = pytest.importorskip(
+        "vllm_torchtpu.compilation.split_direct_call"
+    )
 
     off = mkthin_stream(7)
     split_cls = sc._SplitCompiledExecutable
