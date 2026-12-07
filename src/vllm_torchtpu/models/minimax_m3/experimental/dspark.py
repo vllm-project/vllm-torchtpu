@@ -61,6 +61,7 @@ try:
 except ImportError:  # vLLM >= 0.34 takes the text config from transformers.
     from transformers import MiniMaxM3VLTextConfig as MiniMaxM3TextConfig
 
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import cp_draft_attention, envs
@@ -455,13 +456,13 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         return context
 
 
-class MiniMaxM3DSparkForCausalLM(DraftMarkovArgmax, Qwen3DSparkForCausalLM):
+class MiniMaxM3DSparkForCausalLM(
+    DraftDcpAttentionProvider, DraftMarkovArgmax, Qwen3DSparkForCausalLM
+):
     """Registry entry for ``architectures=DSparkMiniMaxDraftModel``."""
 
     # Under DCP the draft's sliding-window KV is sharded over the group like
-    # the target's (`cp_draft_attention`) once DFlash asks the drafter for
-    # its DCP attention (`make_draft_dcp_attention`); until then it is whole
-    # per rank.
+    # the target's (`cp_draft_attention`), not whole per rank.
     shards_draft_kv_over_dcp = True
 
     def make_draft_dcp_attention(
@@ -473,10 +474,9 @@ class MiniMaxM3DSparkForCausalLM(DraftMarkovArgmax, Qwen3DSparkForCausalLM):
         kv_head_replicas: int,
         max_query_len: int,
     ):
-        """The drafter's DCP attention (not called by DFlash yet): sliding-window
-        layers keep their KV DCP-sharded (``additional_config.draft_kv_over_dcp``:
-        auto / sharded shard, replicated keeps it whole), as in the served
-        reference.
+        """`DraftDcpAttentionProvider`: sliding-window layers keep their KV
+        DCP-sharded (``additional_config.draft_kv_over_dcp``: auto / sharded
+        shard, replicated keeps it whole), as in the served reference.
 
         Reads the config this draft was built with, not the global one: the
         async drafter sets its attention up outside `set_current_vllm_config`."""
