@@ -37,6 +37,7 @@ from typing import Any
 
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     TEMPERATURE_EPS,
@@ -438,7 +439,7 @@ def _random_rejection_sample_with_segment_impl(
     return selected_tokens[:batch_size]
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def spec_verify_sample_fused(
     logits: torch.Tensor,
     bonus_logits_indices: torch.Tensor,

@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import envs
 from vllm_torchtpu.models.minimax_m3.experimental.runner_ops import (
@@ -98,7 +99,7 @@ def _apply_temperature(logits: torch.Tensor, temperatures: torch.Tensor):
     return logits / safe_temperatures
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def sample_from_logits_top_k(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -128,7 +129,7 @@ def sample_from_logits_top_k(
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def compute_selected_logit_rows(
     model: torch.nn.Module, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
 ) -> torch.Tensor:
@@ -157,7 +158,7 @@ def compute_selected_logit_rows(
     return logits[:, : model.logits_processor.org_vocab_size]
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def synthetic_verify_head(
     model: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -669,10 +670,12 @@ class MiniMaxM3Hooks(ModelHooks):
             rows_args = (md.synthetic_row_rank,)
         return sample(
             logits,
+            # pyrefly: ignore[bad-argument-type]
             *rows_args,
             recover_draft,
             accepted_count,
             temperatures,
+            # pyrefly: ignore[bad-argument-count]
             top_k,
             top_p,
             recover_u,
@@ -681,8 +684,11 @@ class MiniMaxM3Hooks(ModelHooks):
             md.segment_ids,
             md.group_indices,
             k,
+            # pyrefly: ignore[bad-keyword-argument]
             topk_candidates=topk_candidates,
+            # pyrefly: ignore[bad-keyword-argument]
             apply_topk_topp=apply_topk_topp,
+            # pyrefly: ignore[bad-keyword-argument]
             apply_top_k=apply_top_k,
         )
 

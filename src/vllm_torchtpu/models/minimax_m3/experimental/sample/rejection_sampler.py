@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental.sample import top_p_sample
 from vllm_torchtpu.models.minimax_m3.experimental.sample.top_k_top_p import (
@@ -290,7 +291,7 @@ def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
     return segment_ids, group_indices
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _greedy_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -318,7 +319,7 @@ def _greedy_rejection_sample_with_segment(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _greedy_rejection_sample_from_argmax(
     draft_token_ids: torch.Tensor,
     target_argmax: torch.Tensor,
@@ -600,7 +601,7 @@ def _recover_tokens(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -950,7 +951,7 @@ def _synthetic_sample_and_assemble_impl(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def synthetic_sample_rows_and_assemble(
     logit_rows: torch.Tensor,
     rank: torch.Tensor,
@@ -1054,12 +1055,8 @@ def _assemble_synthetic(
     return selected_tokens
 
 
-synthetic_verify_rows = torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
-    _synthetic_verify_rows_impl
-)
-synthetic_sample_and_assemble = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_synthetic_sample_and_assemble_impl)
+synthetic_verify_rows = tpu_compile(_synthetic_verify_rows_impl)
+synthetic_sample_and_assemble = tpu_compile(_synthetic_sample_and_assemble_impl)
 
 
 # ---------------------------------------------------------------------------
@@ -1183,9 +1180,5 @@ def _synthetic_sample_and_assemble_rng_impl(
     return out, rng_counter + 1
 
 
-synthetic_verify_rows_rng = torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
-    _synthetic_verify_rows_rng_impl
-)
-synthetic_sample_and_assemble_rng = torch.compile(
-    backend="tpu", fullgraph=True, dynamic=False
-)(_synthetic_sample_and_assemble_rng_impl)
+synthetic_verify_rows_rng = tpu_compile(_synthetic_verify_rows_rng_impl)
+synthetic_sample_and_assemble_rng = tpu_compile(_synthetic_sample_and_assemble_rng_impl)
