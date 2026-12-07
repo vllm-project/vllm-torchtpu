@@ -20,8 +20,6 @@ and split the reduce-scatters by rows, so every variant must give the
 one-piece result bit for bit.
 """
 
-import contextlib
-import threading
 import types
 
 import pytest
@@ -100,50 +98,11 @@ def _assert_same(outs, want):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
-_CONFIGS = {
-    "full": dict(TPU_MINIMAX_M3_SP_MODE="full"),
-    "full-fp8": dict(
-        TPU_MINIMAX_M3_SP_MODE="full",
-        TPU_MINIMAX_M3_SP_FP8_GATHER=True,
-        TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER=True,
-    ),
-    "target": base._TARGET,
-}
-
-
 # ------------------------------------------------------------ FFN pieces
-@pytest.mark.parametrize("dense_per_piece", [False, True])
-@pytest.mark.parametrize("name", list(_CONFIGS))
-def test_ffn_pieces_bit_exact(tp, monkeypatch, name, dense_per_piece):
-    """The FFN input gathered in two pieces and its output reduce-scattered
-    per piece: same bits as one piece; one more reduce-scatter per layer."""
-    cfg = dict(_CONFIGS[name])
-    want, calls1, _ = _run(tp, monkeypatch, **cfg)
-    outs, calls2, models = _run(
-        tp,
-        monkeypatch,
-        **cfg,
-        **_pieces(TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE=dense_per_piece),
-    )
-    _assert_same(outs, want)
-    base._flags_restored(models)
-    assert calls2.count("rs") == calls1.count("rs") + 4
-    assert "ar" not in calls2
-
-
-def test_ffn_pieces_hand_the_ffn_a_list(tp, monkeypatch):
-    """The MoE and MLP get the gathered pieces as a list of e4m3 rows."""
-    seen = []
-    forward = base.MiniMaxM3MoE.forward
-
-    def spy(self, x):
-        seen.append(x)
-        return forward(self, x)
-
-    monkeypatch.setattr(base.MiniMaxM3MoE, "forward", spy)
-    _run(tp, monkeypatch, **base._TARGET, **_pieces())
-    assert seen and all(isinstance(x, list) and len(x) == 2 for x in seen)
-    assert all(isinstance(p, tuple) for x in seen for p in x)
+def test_ffn_gather_pieces_are_not_supported(tp, monkeypatch):
+    """FFN gather pieces need the padding mask in piece-major row order."""
+    with pytest.raises(NotImplementedError, match="piece-major"):
+        _run(tp, monkeypatch, **base._TARGET, **_pieces())
 
 
 def test_ffn_pieces_off_below_min_tokens(tp, monkeypatch):
@@ -191,19 +150,6 @@ def test_pieces_env_defaults(monkeypatch):
         assert envs.environment_variables[key]() == default, key
 
 
-@pytest.mark.parametrize("op", ["qrs", "hier"])
-def test_ffn_pieces_reduce_scatter_through_sp_rows(tp, monkeypatch, op):
-    """Every per-piece reduce-scatter goes through `_reduce_scatter_rows`
-    and so through the armed QRS / HIER_RS op."""
-    key = "TPU_MINIMAX_M3_SP_QRS" if op == "qrs" else "TPU_MINIMAX_M3_SP_HIER_RS"
-    emu = base._qrs_emulation(tp) if op == "qrs" else base._exact_rs(tp)
-    monkeypatch.setattr(mm, "get_tp_group", tp.group)
-    monkeypatch.setattr(pallas_all_reduce, "reduce_scatter", emu)
-    _, calls, _ = _run(tp, monkeypatch, **base._TARGET, **{key: True}, **_pieces())
-    assert "rs" not in calls
-    assert calls.count(op) == 8  # 4 layers x 2 FFN pieces
-
-
 def test_piece_major_rows():
     x = torch.arange(32)
     got = mm._piece_major_rows(16, 2, 2, x)
@@ -222,47 +168,6 @@ class _MaskedExperts(base._Experts):
             return out
         mask = token_padding._padding_state.get_local_padding_mask(out.shape[0])
         return torch.where(mask[:, None], torch.zeros_like(out), out)
-
-
-def test_ffn_pieces_padding_mask_follows_rows(tp, monkeypatch):
-    """The MoE sees its rows piece-major; the padding mask it reads must be
-    in the same order (token_padding.padding_of_rows), or a valid row would
-    be zeroed: same bits as one piece with a padded tail."""
-    monkeypatch.setattr(base, "_Experts", _MaskedExperts)
-    # The rank threads share the module's mask state: one rank at a time
-    # inside padding_of_rows (the FFN makes no collective under it).
-    real, lock = token_padding.padding_of_rows, threading.Lock()
-
-    @contextlib.contextmanager
-    def one_rank_at_a_time(select):
-        with lock, real(select):
-            yield
-
-    monkeypatch.setattr(token_padding, "padding_of_rows", one_rank_at_a_time)
-    state = token_padding.TokenPaddingState.create(BIG_T, "cpu")
-    state.update(BIG_T - 40, BIG_T)
-    monkeypatch.setattr(token_padding, "_padding_state", state)
-    want, _, _ = _run(tp, monkeypatch, **base._TARGET)
-    # (The rank threads share the module's state; reset it between runs.)
-    monkeypatch.setattr(token_padding, "_padding_state", state)
-    outs, _, _ = _run(tp, monkeypatch, **base._TARGET, **_pieces())
-    _assert_same(outs, want)
-    monkeypatch.setattr(token_padding, "_padding_state", None)
-    unmasked, _, _ = _run(tp, monkeypatch, **base._TARGET)
-    assert not torch.equal(unmasked[0][0], want[0][0])
-
-
-def test_padding_of_rows_restores_state(monkeypatch):
-    state = token_padding.TokenPaddingState.create(8, "cpu")
-    state.update(5, 8)
-    monkeypatch.setattr(token_padding, "_padding_state", state)
-    with token_padding.padding_of_rows(lambda m: m[:8].flip(0)):
-        mask = token_padding._padding_state.get_local_padding_mask(8)
-        assert mask.tolist() == [True] * 3 + [False] * 5
-    assert token_padding._padding_state is state
-    monkeypatch.setattr(token_padding, "_padding_state", None)
-    with token_padding.padding_of_rows(lambda m: m):
-        assert token_padding._padding_state is None
 
 
 def _jax_e4m3_matmul(monkeypatch):
@@ -331,43 +236,6 @@ def piece_attn(monkeypatch):
     monkeypatch.setattr(base, "_Attn", _PieceAttn)
     monkeypatch.setattr(
         attn_mod, "get_tensor_model_parallel_world_size", lambda: base.TP
-    )
-
-
-_ATTN_CONFIGS = {
-    # The r15-merge job's SP flags: e4m3 gathers, fused norm, e4m3 qkv,
-    # e4m3 all-to-all o_proj, FFN and attention pieces.
-    "target": base._TARGET,
-    "rs-o_proj": dict(base._TARGET, TPU_MINIMAX_M3_SP_A2A_OPROJ="off"),
-}
-
-
-@pytest.mark.parametrize("name", list(_ATTN_CONFIGS))
-def test_attn_pieces_bit_exact(tp, monkeypatch, piece_attn, name):
-    """The attention input gathered in pieces (qkv per piece) and o_proj's
-    e4m3 all-to-all + projection per piece: same bits as one piece."""
-    cfg = _ATTN_CONFIGS[name]
-    want, calls1, _ = _run(tp, monkeypatch, **cfg)
-    outs, calls2, models = _run(
-        tp, monkeypatch, **cfg, **_pieces(TPU_MINIMAX_M3_SP_ATTN_PIECES=True)
-    )
-    _assert_same(outs, want)
-    base._flags_restored(models)
-    # Layers 1-3 get their attention input as pieces (layer 0 attends to
-    # the embedding, which is not gathered).
-    kinds = [
-        c[0] for m in models[:1] for layer in m.layers for c in layer.self_attn.calls
-    ]
-    assert kinds == ["Tensor", "list", "list", "list"]
-    a2a = [c for c in calls2 if c.startswith("a2a")]
-    if cfg["TPU_MINIMAX_M3_SP_A2A_OPROJ"] != "off":
-        # q and scales per piece on layers 1-3, once on layer 0.
-        assert len(a2a) == 2 + 3 * 2 * 2
-    else:
-        assert not a2a
-    # Gathers: one per piece on both sides of layers 1-3.
-    assert calls2.count("ag:torch.float8_e4m3fn") > calls1.count(
-        "ag:torch.float8_e4m3fn"
     )
 
 
@@ -550,29 +418,3 @@ _JOB = dict(
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS=4096,
     TPU_MINIMAX_M3_SP_ATTN_PIECES=True,
 )
-
-
-def test_piece_traces_keep_the_signature(monkeypatch):
-    """The r15-merge job's flags (SP from 1024 tokens, FFN + attention pieces
-    from 4096). shape_variants hands a bucket between traces only when they
-    take the same inputs in the same order. The SP traces without pieces
-    (1024, 2048) and with pieces (8192, 16384) must agree, and every trace
-    must be exactly the one with the pieces flags off: the small plain
-    buckets (16..512) trace unchanged. (Plain vs SP is not compared here:
-    the stand-ins read the armed rank only on the SP path, unlike serving.)"""
-    sizes = _SMALL + _SP_ONLY + _LARGE
-    on = _signatures(monkeypatch, sizes, **_JOB)
-    nodes_on = dict(NODES)
-    off = _signatures(
-        monkeypatch,
-        sizes,
-        **dict(
-            _JOB, TPU_MINIMAX_M3_SP_FFN_PIECES=1, TPU_MINIMAX_M3_SP_ATTN_PIECES=False
-        ),
-    )
-    # The pieces engage only from 4096 tokens: smaller traces are identical.
-    assert all(nodes_on[t] == NODES[t] for t in _SMALL + _SP_ONLY)
-    assert all(nodes_on[t] > NODES[t] for t in _LARGE)
-    assert on == off
-    assert len({on[t] for t in _SMALL}) == 1
-    assert len({on[t] for t in _SP_ONLY + _LARGE}) == 1
