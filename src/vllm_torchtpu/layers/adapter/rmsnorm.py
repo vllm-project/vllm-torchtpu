@@ -573,6 +573,15 @@ def _plain_fp8_weight(linear, prequant_ok: bool) -> bool:
     )
 
 
+def _uploaded_row(t: torch.Tensor) -> torch.Tensor:
+    """Copies 1-D ``t`` into a ``[1, n]`` device buffer with the row layout."""
+    # Shaped on the host and uploaded. On torch-tpu 0.2.0 an on-device
+    # reshape(1, -1).clone() keeps the vector's 1-D layout, so every program
+    # reading the row first runs a tt_jit_execute_as_strided relayout: one
+    # launch per layer per decode step, ~5 ms of device idle a step at 78 layers.
+    return t.detach().to("cpu", copy=True).reshape(1, -1).to(t.device, copy=True)
+
+
 def arm_norm_qkva(model: torch.nn.Module) -> int:
     """TPU_FUSED_NORM_QKVA: pair each decoder layer's ``input_layernorm`` with
     its MLA wrapper, so at decode buckets (at most ``fused_norm_qkva.MAX_ROWS``
@@ -667,16 +676,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
         # The kernel reads the vectors as [1, n] rows. A 1-D vector's layout is
         # tiled by 1024, so reshaping it per call is a real relayout: 0.6 us
         # each where XLA puts the result in HBM (16- and 32-row programs).
-        # Rows built once here need none.
+        # Rows built once here, in buffers with the row layout, need none.
         for name, t in (
             ("_nq_lnw", ln_in.weight),
             ("_nq_ws", cast(torch.Tensor, qkv.weight_scale).float()),
             ("_nq_qa", cast(torch.Tensor, q_norm.weight)),
             ("_nq_kva", cast(torch.Tensor, kv_norm.weight)),
         ):
-            ln_in.register_buffer(
-                name, t.detach().reshape(1, -1).clone(), persistent=False
-            )
+            ln_in.register_buffer(name, _uploaded_row(t), persistent=False)
         ln_in._nq_ops = {
             emit: _get_norm_qkva_op(
                 ln_in.variance_epsilon,
