@@ -456,6 +456,30 @@ class Qwen4ExpExportableLLM:
         bt_2d = block_tables.reshape(cfg.max_num_seqs, pages_per_seq)
         attn_rd = req_dist[:3]
         mamba_rd = req_dist[3:6]
+        qsl = query_start_loc.to(torch.int32)
+        q_lens = qsl[1:] - qsl[:-1]
+        # rvllm passes context length before this step in kv_lens; vLLM attention/GDN
+        # metadata expects total seq_lens = context_len + query_len.
+        seq_lens = kv_lens.to(torch.int32) + q_lens
+        # Expand per-slot read offsets [num_state_slots] so indexing by physical
+        # GDN manager block (slot * slot_mb + l) or PLE block (slot * slot_kb + off)
+        # resolves back to mamba_slot_read_offsets[slot].
+        gdn_read_offsets = (
+            mamba_slot_read_offsets.to(torch.int32)
+            .unsqueeze(1)
+            .expand(-1, self._layout.slot_mb)
+            .reshape(-1)
+            if mamba_slot_read_offsets is not None
+            else None
+        )
+        ple_read_offsets = (
+            mamba_slot_read_offsets.to(torch.int32)
+            .unsqueeze(1)
+            .expand(-1, self._layout.slot_kb)
+            .reshape(-1)
+            if mamba_slot_read_offsets is not None
+            else None
+        )
 
         backbone = self._model.model
         layers = list(backbone.layers)
@@ -482,25 +506,25 @@ class Qwen4ExpExportableLLM:
                 else None
             )
             md[gdn.prefix] = AttentionMetadata(
-                query_start_loc=query_start_loc,
-                seq_lens=kv_lens,
+                query_start_loc=qsl,
+                seq_lens=seq_lens,
                 request_distribution=attn_rd,
                 mamba_request_distribution=mamba_rd,
                 mamba_state_indices=gdn_si,
                 mamba_ckpt_indices=gdn_ck,
-                mamba_slot_read_offsets=mamba_slot_read_offsets,
+                mamba_slot_read_offsets=gdn_read_offsets,
             )
 
         for idx in self._ple_layer_ids:
             ple = layers[idx].ple
             ple_si = self._layout.ple_block_ids(mamba_state_indices)
             md[ple.prefix] = AttentionMetadata(
-                query_start_loc=query_start_loc,
-                seq_lens=kv_lens,
+                query_start_loc=qsl,
+                seq_lens=seq_lens,
                 request_distribution=attn_rd,
                 mamba_request_distribution=mamba_rd,
                 mamba_state_indices=ple_si,
-                mamba_slot_read_offsets=mamba_slot_read_offsets,
+                mamba_slot_read_offsets=ple_read_offsets,
             )
 
         return md
