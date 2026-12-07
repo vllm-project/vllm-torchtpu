@@ -1783,6 +1783,16 @@ class TestFp4MoERequantization:
         with pytest.raises(ValueError, match="prebuild_fused_moe_ep refused"):
             method_refused.process_weights_after_loading(layer_refused)
 
+        # 3) Same refusal with the FP4-block512 TP decode kernel on: that kernel
+        #    serves the unpacked FP4 layer, so the layer loads without a fused op.
+        monkeypatch.setenv("USE_MOE_TP_DECODE_NVFP4_KERNEL", "1")
+        layer_nvfp4, method_nvfp4 = self._routed_layer_and_method(
+            monkeypatch, use_ep=True
+        )
+        method_nvfp4.process_weights_after_loading(layer_nvfp4)
+        assert layer_nvfp4.w13_weight.dtype == torch.float4_e2m1fn_x2
+        assert getattr(method_nvfp4, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+
     def test_force_fp8_mtp_layer_skips_fused_ep_prebuild(self, monkeypatch):
         from vllm_torchtpu.layers.adapter import fused_moe_ep
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod

@@ -1452,7 +1452,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             rhs_qb=requant_block_size if is_fp4_weight else None,
             weights=ep_weights,
         )
-        if is_fp4_weight and _ep_op is None:
+        # Under the FP4-block512 TP decode / fused prefill kernels
+        # (USE_MOE_TP_DECODE_NVFP4_KERNEL, FUSED_MOE_PREFILL_NVFP4_KERNEL) the
+        # unpacked FP4 layout is theirs, and they serve a layer fused EP
+        # refuses, so the refusal is not an error there.
+        if is_fp4_weight and _ep_op is None and not _nvfp4_moe_kernels_enabled():
             raise ValueError(
                 f"MoE layer {self.prefix!r} was requantized to unpacked FP4 "
                 "(float4_e2m1fn_x2) for USE_MOE_FUSED_EP_KERNEL=1 + "
