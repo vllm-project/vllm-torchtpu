@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
 Stage = Literal[
+    "plugin_load",
     "pre_register",
     "general_plugin",
     "platform_activation",
@@ -174,6 +175,11 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # vLLM config validation, before any VllmConfig is built (the API server
+    # validates the parallel config before platform activation).
+    # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
+    # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
+    Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

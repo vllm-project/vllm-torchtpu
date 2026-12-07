@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from vllm_torchtpu import patch_registry
+
 # Imported for their registration side effects; the out-of-tree
 # RowParallelLinear in `linear` and GateLinear in `gate_linear` only affect
 # layers built after the import, so this module must be imported before any
 # model is constructed.
-from vllm_torchtpu import patch_registry
 from vllm_torchtpu.layers.adapter import attention as attention
 from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
@@ -25,6 +26,7 @@ from vllm_torchtpu.tokenizers import register_tokenizers
 
 
 def register_layers() -> None:
+    patch_registry.apply("plugin_load")
     register_models()
     register_model_directories()
     register_tokenizers()
