@@ -110,3 +110,54 @@ def test_heads_layout_same_bits(monkeypatch, case, base_opt):
         b = base[:, cu[i] : cu[i + 1], :pages]
         assert np.isfinite(b).all()
         np.testing.assert_array_equal(got[:, cu[i] : cu[i + 1], :pages], b)
+
+
+@pytest.mark.parametrize("case", range(len(CASES)))
+def test_heads_off_under_quad(monkeypatch, case):
+    """``quad`` (fp8 queries, four pages per MXU row) has no ``heads``
+    layout: with both set, the step scores as ``quad`` alone, bit for bit."""
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT",
+        "noclamp+lanes+ds+spread+pages256+even+quad",
+    )
+    ctx, q_lens, num_tokens = CASES[case]
+    args, cu = _case(5 + case, ctx, q_lens, num_tokens, 6, 512)
+    base = _run(monkeypatch, "gather+compose+lookup", args)
+    got = _run(monkeypatch, "gather+compose+lookup+heads", args)
+    assert got.shape == base.shape
+    for i, c in enumerate(ctx):
+        pages = -(-c // S)
+        np.testing.assert_array_equal(
+            got[:, cu[i] : cu[i + 1], :pages], base[:, cu[i] : cu[i + 1], :pages]
+        )
+
+
+@pytest.mark.parametrize("case", range(len(CASES)))
+def test_quad_scores_near_served(monkeypatch, case):
+    """``quad`` rounds the queries to fp8: block scores stay within the fp8
+    rounding of the served (bf16 query) scores and keep most of each row's
+    top 16 pages."""
+    opt = "noclamp+lanes+ds+spread+pages256+even"
+    ctx, q_lens, num_tokens = CASES[case]
+    args, cu = _case(5 + case, ctx, q_lens, num_tokens, 6, 512)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", opt)
+    base = _run(monkeypatch, "gather+compose+lookup+heads", args)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", opt + "+quad")
+    got = _run(monkeypatch, "gather+compose+lookup+heads", args)
+    assert got.shape == base.shape
+    for i, c in enumerate(ctx):
+        pages = -(-c // S)
+        if cu[i + 1] == cu[i]:
+            continue
+        b = base[:, cu[i] : cu[i + 1], :pages]
+        g = got[:, cu[i] : cu[i + 1], :pages]
+        assert np.isfinite(g).all()
+        span = np.abs(b).max(axis=-1, keepdims=True)
+        assert (np.abs(g - b) <= 0.08 * span).all()
+        k = min(16, pages)
+        tb = np.argsort(-b, axis=-1)[..., :k]
+        tg = np.argsort(-g, axis=-1)[..., :k]
+        agree = np.mean(
+            [len(set(x) & set(y)) / k for x, y in zip(tb.reshape(-1, k), tg.reshape(-1, k))]
+        )
+        assert agree >= 0.75, agree

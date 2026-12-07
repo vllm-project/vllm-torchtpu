@@ -139,6 +139,37 @@ def test_split_equals_served(dcp, ctx, ties, row0, slots, pps, q, pad, monkeypat
             assert np.isfinite(got[:real, :TOPK]).any()
 
 
+SERVED_C64_INDEXER_ENV = {
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+    "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose+lookup+heads",
+    "TPU_MINIMAX_M3_INDEXER_K20": "ds+fb",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_K21": "cw",
+    "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": "1",
+}
+
+
+@pytest.mark.parametrize("quad", [False, True])
+@pytest.mark.parametrize(
+    "dcp,ctx,ties,row0,slots,pps,q,pad",
+    [
+        (4, [9000, 4100, 12000], False, 4, 6, 256, None, 0),
+        (4, [8000, 3000], True, 4, 6, 256, None, 8),
+        (2, [3000, 9000, 700, 5000], False, 2, 6, 512, None, 0),
+    ],
+)
+def test_split_equals_served_c64_indexer_env(
+    dcp, ctx, ties, row0, slots, pps, q, pad, quad, monkeypatch
+):
+    """MSA_INDEX_SPLIT under the served c48/c64 indexer env (lanes, folded
+    heads, ``heads`` layout; optionally ``quad``): still the served
+    candidates bit for bit (the split scores with the shared scale row, so
+    ``heads`` stays off on both sides)."""
+    for key, val in SERVED_C64_INDEXER_ENV.items():
+        monkeypatch.setenv(key, val + ("+quad" if quad and "DECODE_OPT" in key else ""))
+    jax.clear_caches()
+    test_split_equals_served(dcp, ctx, ties, row0, slots, pps, q, pad, monkeypatch)
+
+
 @pytest.mark.parametrize("width,parts", [(4096, 4), (64, 2), (10, 4)])
 def test_split_part_tables(width, parts):
     tables = np.arange(3 * width, dtype=np.int32).reshape(3, width) * 7 + 1
