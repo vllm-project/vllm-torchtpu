@@ -257,16 +257,14 @@ def test_tpu_dp_shared_engram_storage_error_propagation(
 
 
 def _make_ngram_state(monkeypatch: pytest.MonkeyPatch) -> NgramHashState:
+    # Fakes upstream's (vLLM v0.34.0) __init__ without the tokenizer; the TPU
+    # __init__ then adds the slot-cache state upstream no longer keeps.
     def _fake_super_init(
         self: Any, vllm_config: Any, layout: Any, swa_cache_module: Any
     ) -> None:
         torch.nn.Module.__init__(self)
         self.lookback_depth = 3
-        self.block_size = 4
-        self.use_slot_cache = True
         self.pad_id = 0
-        self._cache = None
-        self._kv_cache_ref = None
         self.swa_cache_module = swa_cache_module
         self.register_buffer(
             "token_map", torch.arange(32, dtype=torch.int32), persistent=False
