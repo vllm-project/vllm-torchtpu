@@ -743,6 +743,8 @@ class TestForwardPass:
             }
         )
         layer = _linear(input_size=k, output_size=2 * n)
+        # The shard ids a MergedColumnParallelLinear gate_up_proj defines.
+        layer.shard_ids = (0, 1)
         method = cfg.get_quant_method(layer, f"{prefix}.gate_up_proj")
         assert isinstance(method, VllmNvfp4LinearMethod)
         with torch.device(device):

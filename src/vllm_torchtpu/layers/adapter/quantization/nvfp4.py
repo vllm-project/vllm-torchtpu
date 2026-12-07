@@ -41,6 +41,7 @@ Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -608,9 +609,48 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         return fused_moe_gmm(**kwargs)
 
 
-# Slot of each QKVParallelLinear shard id in a per-shard scale parameter, as in
-# vLLM's PerTensorScaleParameter. Merged-column layers use integer shard ids.
-_QKV_SHARD_INDEX = {"q": 0, "k": 1, "v": 2}
+def _nvfp4_scalar_weight_loader(
+    layer: torch.nn.Module,
+    param: torch.nn.Parameter,
+    loaded_weight: torch.Tensor,
+    loaded_shard_id: str | int | tuple[str | int, ...] | None = None,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    """Load a 0-d checkpoint scale into its fused shard's slot of ``param``.
+
+    ``input_scale`` and ``weight_scale_2`` hold one scalar per fused shard. Not
+    every linear layer's own loader can place a 0-d scale, so this writes the
+    slot directly. A shard's slot is its position in the layer's ``shard_ids``
+    (``q``/``k``/``v``, merged-column indices, or model-specific names such as
+    MiniMax M3's ``index_q``), which is also the order of its output rows.
+    """
+    assert loaded_weight.numel() == 1, (
+        f"NVFP4 per-tensor scale must be a scalar, got {tuple(loaded_weight.shape)}"
+    )
+    if loaded_shard_id is None:
+        loaded_shard_id = kwargs.get("shard_id")
+    value = loaded_weight.item()
+    if loaded_shard_id is None:
+        # An unfused layer, or a fused layer stored fused on disk with one
+        # scale for all of its shards.
+        param.data.fill_(value)
+        return
+    shard_names = tuple(getattr(layer, "shard_ids", ()))
+    assert len(shard_names) == param.shape[0], (
+        f"{param.shape[0]} scale slots for shard ids {shard_names}"
+    )
+    shard_ids = (
+        loaded_shard_id if isinstance(loaded_shard_id, tuple) else (loaded_shard_id,)
+    )
+    for shard_id in shard_ids:
+        # bool is an int subclass, so True would otherwise match shard 1.
+        if isinstance(shard_id, bool) or shard_id not in shard_names:
+            raise ValueError(
+                f"NVFP4 scale has unknown shard id {shard_id!r}; "
+                f"{type(layer).__name__} has shard ids {shard_names}."
+            )
+        param.data.narrow(0, shard_names.index(shard_id), 1).fill_(value)
 
 
 class _NullInputQuantKernel:
@@ -719,41 +759,9 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         self.kernel = _NullInputQuantKernel()
 
-        # input_scale and weight_scale_2 hold one scalar per fused shard (q/k/v
-        # or gate/up). Not every linear layer's own loader can place a 0-d
-        # checkpoint scale, so this loader writes each scalar into its shard's
-        # slot directly. Shards of one fused layer may have different global
-        # scales, and process_weights_after_loading applies each to its rows.
-        def scalar_weight_loader(
-            param, loaded_weight, loaded_shard_id=None, *args, **kwargs
-        ):
-            assert loaded_weight.numel() == 1
-            value = loaded_weight.item()
-            if loaded_shard_id is None:
-                # An unfused layer, or a fused layer stored fused on disk with
-                # one scale for all of its shards.
-                param.data.fill_(value)
-                return
-            shard_ids = (
-                loaded_shard_id
-                if isinstance(loaded_shard_id, tuple)
-                else (loaded_shard_id,)
-            )
-            for shard_id in shard_ids:
-                if isinstance(shard_id, str):
-                    if shard_id not in _QKV_SHARD_INDEX:
-                        raise ValueError(f"Unknown NVFP4 shard id: {shard_id!r}")
-                    slot = _QKV_SHARD_INDEX[shard_id]
-                elif type(shard_id) is int:
-                    slot = shard_id
-                else:
-                    raise ValueError(f"Invalid NVFP4 shard id: {shard_id!r}")
-                if not 0 <= slot < param.shape[0]:
-                    raise ValueError(
-                        f"NVFP4 shard id {shard_id!r} (slot {slot}) out of range "
-                        f"for {param.shape[0]} shards"
-                    )
-                param.data.narrow(0, slot, 1).fill_(value)
+        # Shards of one fused layer may have different global scales;
+        # process_weights_after_loading applies each to its own rows.
+        scalar_weight_loader = functools.partial(_nvfp4_scalar_weight_loader, layer)
 
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
@@ -794,14 +802,17 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
                 f"{global_scale.numel()} global scales for "
                 f"{len(shard_rows)} output partitions"
             )
-            assert sum(shard_rows) == weight_scale.shape[0]
-            row_scale = torch.cat(
-                [
-                    global_scale[i : i + 1].expand(rows)
-                    for i, rows in enumerate(shard_rows)
-                ]
-            )  # [N]
-            weight_scale = weight_scale * row_scale.unsqueeze(1)
+            assert sum(shard_rows) == weight_scale.shape[0], (
+                f"logical widths {shard_rows} do not cover "
+                f"{weight_scale.shape[0]} weight rows"
+            )
+            row_scale = (
+                global_scale.cpu()
+                .repeat_interleave(torch.tensor(shard_rows))
+                .unsqueeze(1)
+                .to(weight_scale.device)
+            )  # [N, 1]
+            weight_scale = weight_scale * row_scale
         # gmm_v2 rhs scale layout for a single group: [1, num_blocks, 1, N].
         scale_4d = fresh_buffer(
             _to_kernel_scale(weight_scale).unsqueeze(0)

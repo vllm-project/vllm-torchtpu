@@ -88,6 +88,31 @@ def make_linear_layer(input_size: int = 64, output_size: int = 32) -> LinearBase
     return layer
 
 
+def make_nvfp4_scale_layer(shard_ids: tuple = (), N: int = 32) -> LinearBase:
+    """Run VllmNvfp4LinearMethod.create_weights on a bare layer.
+
+    The stubbed upstream create_weights registers only a weight_scale_2 with one
+    slot per shard, which is all the scale loader needs. ``shard_ids`` stands in
+    for the attribute that vLLM's fused linear layers define.
+    """
+    layer = make_linear_layer(64, N)
+    layer.shard_ids = shard_ids
+    num_shards = max(len(shard_ids), 1)
+
+    def mock_base_create_weights(self, lyr, *args, **kwargs):
+        lyr.weight_scale_2 = torch.nn.Parameter(
+            torch.zeros(num_shards), requires_grad=False
+        )
+
+    method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
+    with patch(
+        "vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.create_weights",
+        mock_base_create_weights,
+    ):
+        method.create_weights(layer, 64, [N] * num_shards, 64, N, torch.bfloat16)
+    return layer
+
+
 class TestNvfp4Helpers:
     """Tests for low-level memory and scale helper routines."""
 
@@ -299,34 +324,32 @@ class TestNvfp4LinearMethod:
             layer.input_scale.weight_loader(layer.input_scale, torch.tensor([1.0, 2.0]))
 
     @pytest.mark.parametrize(
-        ("num_shards", "loads", "expected"),
+        ("shard_ids", "loads", "expected"),
         [
             # QKVParallelLinear passes "q" / "k" / "v".
-            (3, [("q", 1.0), ("k", 2.0), ("v", 3.0)], [1.0, 2.0, 3.0]),
+            (("q", "k", "v"), [("q", 1.0), ("k", 2.0), ("v", 3.0)], [1.0, 2.0, 3.0]),
             # MergedColumnParallelLinear passes the shard index.
-            (2, [(1, 5.0), (0, 4.0)], [4.0, 5.0]),
+            ((0, 1), [(1, 5.0), (0, 4.0)], [4.0, 5.0]),
             # A tuple of shard ids gives every listed shard the same scale.
-            (3, [((0, 2), 7.0), (1, 8.0)], [7.0, 8.0, 7.0]),
+            ((0, 1, 2), [((0, 2), 7.0), (1, 8.0)], [7.0, 8.0, 7.0]),
+            # Model-specific shard names map by position (MiniMax M3's QKV).
+            (
+                ("q", "k", "v", "index_q", "index_k"),
+                [
+                    ("index_k", 5.0),
+                    ("index_q", 4.0),
+                    ("q", 1.0),
+                    ("k", 2.0),
+                    ("v", 3.0),
+                ],
+                [1.0, 2.0, 3.0, 4.0, 5.0],
+            ),
             # No shard id: an unfused layer, or a fused layer stored fused.
-            (2, [(None, 9.0)], [9.0, 9.0]),
+            ((0, 1), [(None, 9.0)], [9.0, 9.0]),
         ],
     )
-    def test_scalar_loader_writes_each_shard_slot(self, num_shards, loads, expected):
-        method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
-        layer = make_linear_layer(64, 32)
-
-        def mock_base_create_weights(self, lyr, *args, **kwargs):
-            lyr.weight_scale_2 = torch.nn.Parameter(
-                torch.zeros(num_shards), requires_grad=False
-            )
-
-        with patch(
-            "vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.create_weights",
-            mock_base_create_weights,
-        ):
-            method.create_weights(layer, 64, [32], 64, 32, torch.bfloat16)
-
-        param = layer.weight_scale_2
+    def test_scalar_loader_writes_each_shard_slot(self, shard_ids, loads, expected):
+        param = make_nvfp4_scale_layer(shard_ids).weight_scale_2
         for shard_id, value in loads:
             if shard_id is None:
                 param.weight_loader(param, torch.tensor(value))
@@ -334,51 +357,58 @@ class TestNvfp4LinearMethod:
                 param.weight_loader(param, torch.tensor(value), shard_id)
         assert param.tolist() == expected
 
+    def test_scalar_loader_accepts_shard_id_keyword(self):
+        param = make_nvfp4_scale_layer(("q", "k", "v")).weight_scale_2
+        for shard_id, value in (("q", 1.0), ("k", 2.0), ("v", 3.0)):
+            param.weight_loader(param, torch.tensor(value), shard_id=shard_id)
+        assert param.tolist() == [1.0, 2.0, 3.0]
+
     @pytest.mark.parametrize(
-        ("num_shards", "bad_shard_id"),
+        ("shard_ids", "bad_shard_id"),
         [
-            (2, -1),
-            (2, 2),
-            (2, True),
-            (2, "v"),
-            (3, "index_q"),
+            ((0, 1), -1),
+            ((0, 1), 2),
+            ((0, 1), True),
+            ((0, 1), "v"),
+            (("q", "k", "v"), 0),
         ],
     )
-    def test_scalar_loader_rejects_invalid_shard_id(self, num_shards, bad_shard_id):
-        method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
-        layer = make_linear_layer(64, 32)
-
-        def mock_base_create_weights(self, lyr, *args, **kwargs):
-            lyr.weight_scale_2 = torch.nn.Parameter(
-                torch.zeros(num_shards), requires_grad=False
-            )
-
-        with patch(
-            "vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.create_weights",
-            mock_base_create_weights,
-        ):
-            method.create_weights(layer, 64, [32] * num_shards, 64, 32, torch.bfloat16)
-
-        param = layer.weight_scale_2
-        with pytest.raises(ValueError, match="shard id"):
+    def test_scalar_loader_rejects_unknown_shard_id(self, shard_ids, bad_shard_id):
+        param = make_nvfp4_scale_layer(shard_ids).weight_scale_2
+        with pytest.raises(ValueError, match="unknown shard id"):
             param.weight_loader(param, torch.tensor(1.0), bad_shard_id)
 
-    def test_process_weights_after_loading(self):
-        N, K, group_size = 32, 64, 16
-        layer = make_linear_layer(K, N)
+    @pytest.mark.parametrize(
+        ("shard_rows", "global_scales"),
+        [
+            # One global scale for an unfused layer.
+            ([32], [2.5]),
+            # A fused gate_up_proj whose shards have different global scales:
+            # each shard's rows must be scaled by its own value.
+            ([16, 8], [0.03, 0.05]),
+        ],
+    )
+    def test_process_weights_after_loading(self, shard_rows, global_scales):
+        K, group_size = 64, 16
+        N = sum(shard_rows)
+        shard_ids = tuple(range(len(shard_rows)))
+        layer = make_nvfp4_scale_layer(shard_ids if len(shard_rows) > 1 else (), N)
+        layer.logical_widths = shard_rows
+        param = layer.weight_scale_2
+        for shard_id, scale in enumerate(global_scales):
+            if len(shard_rows) > 1:
+                param.weight_loader(param, torch.tensor(scale), shard_id)
+            else:
+                param.weight_loader(param, torch.tensor(scale))
         layer.weight = torch.nn.Parameter(
             torch.randint(0, 256, (N, K // 2), dtype=torch.uint8), requires_grad=False
         )
         layer.weight_scale = torch.nn.Parameter(
             torch.ones(N, K // group_size, dtype=torch.float32), requires_grad=False
         )
-        layer.weight_scale_2 = torch.nn.Parameter(
-            torch.tensor([2.5], dtype=torch.float32), requires_grad=False
-        )
         layer.input_scale = torch.nn.Parameter(
-            torch.tensor([1.0], dtype=torch.float32), requires_grad=False
+            torch.ones(len(shard_rows), dtype=torch.float32), requires_grad=False
         )
-
         method = VllmNvfp4LinearMethod(MagicMock(group_size=group_size), MagicMock())
 
         with patch(
@@ -389,56 +419,47 @@ class TestNvfp4LinearMethod:
 
         assert layer.weight.shape == (K, N)
         assert layer.weight_scale.shape == (1, K // group_size, 1, N)
+        row_scale = torch.tensor(global_scales).repeat_interleave(
+            torch.tensor(shard_rows)
+        )
         expected_scale = _to_kernel_scale(
-            torch.ones(N, K // group_size) * 2.5
+            torch.ones(N, K // group_size) * row_scale.unsqueeze(1)
         ).unsqueeze(0)
         assert torch.allclose(layer.weight_scale, expected_scale)
         assert not hasattr(layer, "weight_scale_2")
         assert not hasattr(layer, "input_scale")
 
-    def test_process_weights_per_shard_global_scale(self):
-        # A fused gate_up_proj whose shards have different global scales: each
-        # shard's rows must be scaled by its own value.
-        group_size, K = 16, 64
-        shard_rows = [16, 8]
-        N = sum(shard_rows)
-        layer = make_linear_layer(K, N)
-        layer.logical_widths = shard_rows
-        layer.weight = torch.nn.Parameter(
-            torch.randint(0, 256, (N, K // 2), dtype=torch.uint8), requires_grad=False
-        )
-        layer.weight_scale = torch.nn.Parameter(
-            torch.ones(N, K // group_size, dtype=torch.float32), requires_grad=False
-        )
-        layer.weight_scale_2 = torch.nn.Parameter(
-            torch.tensor([0.03, 0.05], dtype=torch.float32), requires_grad=False
-        )
-        method = VllmNvfp4LinearMethod(MagicMock(group_size=group_size), MagicMock())
-
-        with patch(
-            "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4"
-        ) as mock_load:
-            mock_load.side_effect = lambda t: torch.zeros(K, N, dtype=torch.uint8)
-            method.process_weights_after_loading(layer)
-
-        row_scale = torch.tensor([0.03] * 16 + [0.05] * 8)
-        expected_scale = _to_kernel_scale(
-            torch.ones(N, K // group_size) * row_scale.unsqueeze(1)
-        ).unsqueeze(0)
-        assert torch.allclose(layer.weight_scale, expected_scale)
-
     def test_process_weights_unloaded_global_scale_raises(self):
-        layer = make_linear_layer(64, 32)
+        # The checkpoint supplied a global scale for shard 0 only.
+        layer = make_nvfp4_scale_layer((0, 1))
         layer.logical_widths = [16, 16]
+        layer.weight_scale_2.weight_loader(layer.weight_scale_2, torch.tensor(1.0), 0)
         layer.weight_scale = torch.nn.Parameter(
             torch.ones(32, 4, dtype=torch.float32), requires_grad=False
-        )
-        layer.weight_scale_2 = torch.nn.Parameter(
-            torch.tensor([1.0, float("nan")]), requires_grad=False
         )
         method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
 
         with pytest.raises(ValueError, match="was not loaded for every fused shard"):
+            method.process_weights_after_loading(layer)
+
+    @pytest.mark.parametrize(
+        ("logical_widths", "match"),
+        [([32], "global scales for 1 output partitions"), ([16, 8], "do not cover")],
+    )
+    def test_process_weights_mismatched_logical_widths_raises(
+        self, logical_widths, match
+    ):
+        layer = make_linear_layer(64, 32)
+        layer.logical_widths = logical_widths
+        layer.weight_scale = torch.nn.Parameter(
+            torch.ones(32, 4, dtype=torch.float32), requires_grad=False
+        )
+        layer.weight_scale_2 = torch.nn.Parameter(
+            torch.tensor([1.0, 2.0]), requires_grad=False
+        )
+        method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
+
+        with pytest.raises(AssertionError, match=match):
             method.process_weights_after_loading(layer)
 
     def test_apply_without_bias(self):
