@@ -22,9 +22,9 @@ from __future__ import annotations
 import functools
 
 import jax
-import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kernels.raiden_staging import (
     StagingLayout,
     make_pack_fn,
@@ -56,7 +56,7 @@ def staging_programs(layout: StagingLayout):
         f"pallas::raiden_staging_unpack_{tag}", _unpack, donate_argnums=(0,)
     )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def run_pack(staging, pools, blocks, rows):
         # The staging buffer is donated and written back with `copy_`. The
         # body writes with `.at[].set()`, an XLA scatter, not a Pallas kernel
@@ -66,7 +66,7 @@ def staging_programs(layout: StagingLayout):
         staging.copy_(new_staging)
         return marker
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def run_unpack(pools, staging, rows, blocks):
         new_pools, marker = unpack_op(pools, staging, rows, blocks)
         for pool, new_pool in zip(pools, new_pools):
