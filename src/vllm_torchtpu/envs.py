@@ -1243,12 +1243,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_MIXED_MASK_IN_KERNEL": env_bool(
         "TPU_DCP_MLA_MIXED_MASK_IN_KERNEL", default=False
     ),
-    # With TPU_DCP_MLA_MIXED_LIVE, mixed / prefill buckets: build kv_lens, the
-    # live-group table and the window rows in ONE TensorCore Pallas call
-    # (`prepare_capped_window_live_fused`) that reads the top-k as 128-lane
-    # rows (a bitcast of the SparseCore top-k output: no [T, 2048] relayout)
-    # and writes one window array per chunk (no per-chunk slice copy). Same
-    # rows, kv_lens and table; decode buckets unaffected.
+    # With TPU_DCP_MLA_MIXED_LIVE, live-group buckets (mixed / prefill, and the
+    # one-chunk decode buckets above the fused-prep ones, e.g. 48..96): build
+    # kv_lens, the live-group table and the window rows in ONE TensorCore
+    # Pallas call (`prepare_capped_window_live_fused`) that reads the top-k as
+    # 128-lane rows (a bitcast of the SparseCore top-k output: no [T, 2048]
+    # relayout) and writes one window array per chunk (no per-chunk slice
+    # copy). Same rows, kv_lens and table.
     "TPU_DCP_MLA_MIXED_FUSED_PREP": env_bool(
         "TPU_DCP_MLA_MIXED_FUSED_PREP", default=False
     ),
