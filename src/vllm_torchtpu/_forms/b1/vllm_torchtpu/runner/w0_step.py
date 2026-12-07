@@ -1142,7 +1142,7 @@ class W0:
         self.kv: KvSave | None = None
         self.keys: KeySave | None = None
         self.mesh_order: tuple[int, ...] = ()
-        self.watch = w0_check.StepWatch()
+        self.watch = w0_check.StepWatch(dry_bound_ms=envs.VLLM_TPU_W0_DRY_BOUND_MS)
         self.times = w0_check.ProgramTimes()
         # Roles of the step model's outputs past the rows and the sink.
         self.other_roles: list[str] = []
@@ -2106,6 +2106,7 @@ class W0:
         synchronize_tensors([mixed_s, streams_s])
         times["stock"] = (t, time.perf_counter_ns())
         self._log_times(d, times)
+        self._bound_dry_run(d, times)
         stats = self.compare_program(self.pool, self.save_buf, pages)
         planes = []
         if kv is not None:
@@ -2209,6 +2210,21 @@ class W0:
             "sides, in neither)",
         ),
     )
+
+    def _bound_dry_run(self, d: Pending, times: dict) -> None:
+        """Disarms W0 on every rank once a serving shadow step's dry run (the
+        step model, or its front and program call apart) took longer than the
+        bound on any rank (Flash Ruling 170 L814); the step itself completes,
+        stock serving it."""
+        if d.phase != "serving" or self.watch.dry_bound_ms is None:
+            return
+        keys = ("dry",) if "dry" in times else ("front", "call")
+        ms = sum(times[k][1] - times[k][0] for k in keys) / 1e6
+        why = self.watch.dry_run(d.phase, self.shadows, ms)
+        if why is not None:
+            logger.warning("q38 W0 %s; W0 is disarmed", why)
+        if self._any_rank(why is not None):
+            self.watch.disarm_for(why or "a dry run over its bound on another rank")
 
     def _log_times(self, d: Pending, times: dict) -> None:
         """One line a shadow step on every rank: each piece's time from
@@ -2413,7 +2429,8 @@ class W0:
             "first compare that counts; warm-up shadow steps %d apart, their "
             "compare not read); hash %s; steps dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
-            "refuses nothing); timed-out polls on %d; meta not live on %d; ex.fin "
+            "refuses nothing); timed-out polls on %d; dry runs over the %s ms "
+            "bound %d; meta not live on %d; ex.fin "
             "not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
@@ -2431,6 +2448,8 @@ class W0:
             self.watch.overflow_steps,
             self.watch.meta_steps,
             self.watch.timeout_steps,
+            self.watch.dry_bound_ms,
+            self.watch.dry_over_steps,
             self.watch.meta_dead_steps,
             self.watch.fin_dead_steps,
             self.watch.fin_steps,

@@ -512,6 +512,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0: str = ""
     VLLM_TPU_W0_PROGRAM: str = ""
     TPU_MK_PROGRAM_ROOT: str = ""
+    VLLM_TPU_W0_DRY_BOUND_MS: float = 1000.0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3369,6 +3370,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are named relative to (the workspace on the VM, the share's mount in a
     # pod).
     "TPU_MK_PROGRAM_ROOT": lambda: os.getenv("TPU_MK_PROGRAM_ROOT", "").strip(),
+    # q38 W0: the wall-time bound of a serving shadow step's dry run, in ms
+    # (stock's step waits behind it); a dry run over it is counted and
+    # disarms W0.
+    "VLLM_TPU_W0_DRY_BOUND_MS": env_float("VLLM_TPU_W0_DRY_BOUND_MS", 1000.0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

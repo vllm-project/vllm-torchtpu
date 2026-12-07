@@ -1570,6 +1570,46 @@ def test_timeout_lane_from_the_sidecar_and_the_watch():
     assert watch.disarmed.startswith("timed-out polls")
 
 
+def test_dry_run_over_its_bound_disarms_on_every_rank(monkeypatch):
+    """Flash Ruling 170 L814: a serving shadow step's dry run over its
+    wall-time bound is counted and disarms W0 once any rank read one; warm-up
+    steps (compiles) and runs within the bound do not."""
+    w = _w0("shadow")
+    w.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+    w.shadows = 3
+    w.tp = None
+    seen = []
+    w._any_rank = lambda over: seen.append(over) or over
+    warn = []
+    monkeypatch.setattr(
+        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
+    )
+    ms = 1_000_000
+
+    def pend(phase):
+        return w0_step.Pending("E", None, 64, phase, [100] * 64)
+
+    w._bound_dry_run(pend("warmup"), {"dry": (0, 900 * ms)})
+    w._bound_dry_run(pend("serving"), {"dry": (0, 49 * ms)})
+    w._bound_dry_run(pend("serving"), {"front": (0, 20 * ms), "call": (0, 25 * ms)})
+    assert seen == [False, False] and w.watch.disarmed is None
+    assert w.watch.dry_over_steps == 0
+    w._bound_dry_run(pend("serving"), {"front": (0, 20 * ms), "call": (0, 40 * ms)})
+    assert seen[-1] is True and w.watch.dry_over_steps == 1
+    assert w.watch.disarmed == (
+        "dry run of 60.0 ms over its bound of 50 ms at serving shadow step 3"
+    )
+    assert warn and "W0 is disarmed" in warn[0]
+
+    # Another rank's run over the bound disarms this one, whose own was within.
+    other = _w0("shadow")
+    other.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+    other._any_rank = lambda over: True
+    other._bound_dry_run(pend("serving"), {"dry": (0, 10 * ms)})
+    assert other.watch.disarmed == "a dry run over its bound on another rank"
+    assert other.watch.dry_over_steps == 0
+
+
 def test_real_chip_arm_needs_the_timeout_lane():
     """Flash Ruling 173 L824: a stored module without its timeout lane is
     refused on real chips and accepted under the fake plugin (gate B)."""

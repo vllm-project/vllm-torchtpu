@@ -590,6 +590,11 @@ class StepWatch:
     # rows.
     timeout_lane: int | None = None
     timeout_steps: int = 0
+    # A serving shadow step's dry run over its wall-time bound (Flash Ruling
+    # 170 L814: stock's step waits behind it) is counted and disarms; None
+    # applies no bound.
+    dry_bound_ms: float | None = None
+    dry_over_steps: int = 0
     # A device error in a W0 call (Flash Ruling 167 L798): the program stays
     # disarmed for the life of the process and is never armed again.
     dead: bool = False
@@ -624,6 +629,21 @@ class StepWatch:
     def _saw(self, why: str) -> None:
         if self.seen is None:
             self.seen = why
+
+    def dry_run(self, phase: str, step: int, ms: float) -> str | None:
+        """Counts a serving dry run over its bound; returns why it is, None for
+        one within it (the ranks then agree before ``disarm_for``)."""
+        if self.dry_bound_ms is None or phase != "serving" or ms <= self.dry_bound_ms:
+            return None
+        self.dry_over_steps += 1
+        return (
+            f"dry run of {ms:.1f} ms over its bound of {self.dry_bound_ms:g} ms at "
+            f"{phase} shadow step {step}"
+        )
+
+    def disarm_for(self, why: str) -> None:
+        if self.disarmed is None:
+            self.disarmed = why
 
     def device_error(self, why: str) -> None:
         """Disarms the program for the life of the process after a device error

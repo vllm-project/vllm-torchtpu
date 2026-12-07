@@ -398,6 +398,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 W0: where the program's files are found (the VM's workspace or a
     # pod's mount of it); the store key names the program.
     "TPU_MK_PROGRAM_ROOT",
+    # q38 W0: a host-side bound on a shadow step's wall time; no program reads
+    # it.
+    "VLLM_TPU_W0_DRY_BOUND_MS",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).
