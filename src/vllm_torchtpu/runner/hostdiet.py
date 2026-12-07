@@ -29,6 +29,9 @@ no device program, collective, or scheduler decision changes.
 from __future__ import annotations
 
 import os
+from typing import Any
+
+import numpy as np
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -38,6 +41,15 @@ logger = init_logger(__name__)
 STATS_EVERY = 2000
 # Below this request count, numpy dispatch overhead exceeds the Python loop.
 REQVEC_MIN_REQS = 48
+
+
+def batched_arange(num_per_req: np.ndarray, dtype: Any) -> np.ndarray:
+    """``np.concatenate([np.arange(n) for n in num_per_req])`` without the
+    per-request loop, e.g. [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]."""
+    n64 = np.asarray(num_per_req).astype(np.int64)
+    return np.arange(int(n64.sum()), dtype=dtype) - np.repeat(
+        np.cumsum(n64) - n64, n64
+    ).astype(dtype)
 
 
 def stage_cpu_enabled() -> bool:
