@@ -277,8 +277,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
-    # Scheduler prefix-cache hit length only.
+    # Scheduler prefix-cache hit length and admission order only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    "TPU_PREFIX_AWARE_MAX_LONG_RUNNING",
+    "TPU_PREFIX_AWARE_LONG_TOKENS",
+    "TPU_PREFIX_AWARE_STEP_FILL",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",

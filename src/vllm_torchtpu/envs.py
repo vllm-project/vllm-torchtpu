@@ -267,6 +267,9 @@ if TYPE_CHECKING:
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
+    TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_LONG_TOKENS: int = 0
+    TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
@@ -2082,6 +2085,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFIX_AWARE_TIER_WARMTH": env_bool(
         "TPU_PREFIX_AWARE_TIER_WARMTH", default=False
     ),
+    # PrefixAwareScheduler: maximum number of long prefills (those with
+    # strictly more than the long-prefill cutoff in uncached prompt tokens)
+    # that may hold long slots concurrently. 0 keeps admission unlimited; >= 1
+    # bounds concurrent long prefills while letting warm/short turns bypass
+    # queued long prefills.
+    "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler: uncached prompt-token cutoff above which a prefill
+    # counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING. 0 (default) derives from
+    # scheduler_config.long_prefill_token_threshold when > 0, else
+    # max_num_batched_tokens. A positive value is an operator latency/throughput
+    # tradeoff override (e.g. 8192 for multi-turn agentic workloads so warm
+    # turns bypass queued cold prefills).
+    "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_LONG_TOKENS", 0
+    ),
+    # PrefixAwareScheduler: when True alongside TPU_PREFIX_AWARE_MAX_LONG_RUNNING
+    # > 0, allow admitting a waiting long prefill in the same step when an
+    # active long prefill drops within the long-prefill cutoff in remaining
+    # prompt tokens and non-long waiting prompts do not fill the tail budget.
+    "TPU_PREFIX_AWARE_STEP_FILL": env_bool("TPU_PREFIX_AWARE_STEP_FILL", default=False),
     # Offload tier: serve the whole tier hit when no KV cache group is
     # annotated as an MTP/EAGLE drafter group. The pinned vLLM then flags every
     # group as a drafter group and pops the last chunk of every tier hit (vLLM
