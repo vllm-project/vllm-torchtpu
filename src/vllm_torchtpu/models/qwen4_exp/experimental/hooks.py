@@ -104,6 +104,7 @@ def register_runtime() -> None:
     from . import envs
 
     shared_envs.register_freeze_hook(envs.freeze_reads)  # experimental-env-read: freeze
+    shared_envs.register_freeze_hook(plan.freeze_reads)  # experimental-env-read: freeze
 
     register_compile_cache_key(
         "qwen4_exp",
