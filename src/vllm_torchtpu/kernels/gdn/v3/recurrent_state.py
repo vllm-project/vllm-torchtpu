@@ -22,7 +22,7 @@ per-column scale rows bitcast to `uint32`.
 """
 
 import enum
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -31,9 +31,13 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import fp8_matmul
 
-# Upper bound for scaled FP8 columns (1 binade headroom below e4m3fn max 448).
+# Target ceiling for scaled FP8 columns, leaving headroom below the 448 max of
+# 8-bit float (float8_e4m3fn).
 _COLUMN_MAX = 256.0
-# TPU vector-register sublane count (row alignment granularity for VMEM slices).
+# Highest power-of-two scale whose reciprocal (2**-120) stays a normal 16-bit
+# bfloat16 number (minimum normal bfloat16 is 2**-126).
+_MAX_POW2_SCALE = 2.0**120
+# Number of sublane rows in one TPU vector register (VMEM row alignment unit).
 _SUBLANES = 8
 
 
@@ -72,8 +76,25 @@ def resolve_format(
     raise NotImplementedError(f"Unsupported recurrent_dtype: {recurrent_dtype}")
 
 
+def _check_positive(name: str, value: int) -> None:
+    if value <= 0:
+        raise ValueError(f"{name} must be positive; got {value}.")
+
+
+def _validate_slot_indices(slot_ref: jax.Ref, seq_idx: int, ckpt_idx: int) -> None:
+    if not (0 <= seq_idx < slot_ref.shape[0]):
+        raise ValueError(
+            f"seq_idx must be in 0..{slot_ref.shape[0] - 1}; got {seq_idx}."
+        )
+    if not (0 <= ckpt_idx < slot_ref.shape[1]):
+        raise ValueError(
+            f"ckpt_idx must be in 0..{slot_ref.shape[1] - 1}; got {ckpt_idx}."
+        )
+
+
 def data_rows_per_head(fmt: RecurrentStateFormat, d_k: int) -> int:
     """Returns `uint32` data rows per value head for `fmt`."""
+    _check_positive("d_k", d_k)
     if is_scaled(fmt) and d_k % (4 * _SUBLANES) != 0:
         raise ValueError(
             f"d_k must be a multiple of {4 * _SUBLANES} for {fmt.value}; got {d_k}."
@@ -92,6 +113,7 @@ def data_rows_per_head(fmt: RecurrentStateFormat, d_k: int) -> int:
 
 def scale_rows(fmt: RecurrentStateFormat, n_v: int) -> int:
     """Returns 8-aligned `uint32` scale rows per sequence slot for `fmt`."""
+    _check_positive("n_v", n_v)
     if not is_scaled(fmt):
         return 0
     return pl.cdiv(n_v, _SUBLANES) * _SUBLANES
@@ -104,9 +126,7 @@ def packed_rows(fmt: RecurrentStateFormat, n_v: int, d_k: int) -> int:
 
 def slot_bytes(fmt: RecurrentStateFormat, n_v: int, d_k: int, d_v: int) -> int:
     """Returns stored bytes of one sequence slot across all `n_v` heads."""
-    if not is_scaled(fmt):
-        itemsize = 2 if fmt == RecurrentStateFormat.BF16 else 4
-        return n_v * d_k * d_v * itemsize
+    _check_positive("d_v", d_v)
     return packed_rows(fmt, n_v, d_k) * d_v * 4
 
 
@@ -114,6 +134,7 @@ def slot_granules(
     fmt: RecurrentStateFormat, n_v: int, d_k: int, d_v: int, num_lanes: int
 ) -> int:
     """Returns `num_lanes * 4`-byte granules per sequence slot."""
+    _check_positive("num_lanes", num_lanes)
     lane_bytes = num_lanes * 4
     total_bytes = slot_bytes(fmt, n_v, d_k, d_v)
     if total_bytes % lane_bytes != 0:
@@ -128,8 +149,10 @@ def slot_window_shape(
     fmt: RecurrentStateFormat, n_v: int, d_k: int, d_v: int
 ) -> tuple[int, ...]:
     """Returns one sequence's `uint32` VMEM window shape for `fmt`."""
+    _check_positive("d_v", d_v)
     if is_scaled(fmt):
         return (packed_rows(fmt, n_v, d_k), d_v)
+    _check_positive("n_v", n_v)
     return (n_v, data_rows_per_head(fmt, d_k), d_v)
 
 
@@ -145,7 +168,9 @@ def _pow2_scale_from_amax_bf16(
     amax: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """Computes bfloat16 power-of-two `(scale, inverse_scale)` from `amax`."""
-    return fp8_matmul.pow2_scales_from_amax(amax, _COLUMN_MAX)
+    return fp8_matmul.pow2_scales_from_amax(
+        amax, _COLUMN_MAX, max_scale=_MAX_POW2_SCALE
+    )
 
 
 def _pow2_column_scale_bf16(
@@ -214,7 +239,7 @@ def unpack_head(
     if fmt != RecurrentStateFormat.FP8:
         raise ValueError(f"unpack_head requires FP8; got {fmt!r}.")
     val_bf16 = pltpu.bitcast(raw_u32, jnp.float8_e4m3fn).astype(jnp.bfloat16)
-    # Exact in bfloat16 because scale_f32 is a power of two (shifts only exponent).
+    # Exact in bfloat16: scale_f32 is a power of two (exponent shift only).
     return (val_bf16 * scale_f32.astype(jnp.bfloat16)).astype(jnp.float32)
 
 
@@ -232,14 +257,21 @@ def load_scale_tile(
     """Loads one `[8, d_v]` float32 column-scale tile starting at head `v0`."""
     if fmt != RecurrentStateFormat.FP8:
         raise ValueError(f"load_scale_tile requires FP8; got {fmt!r}.")
+    _check_positive("n_v", n_v)
     if v0 % _SUBLANES != 0:
         raise ValueError(f"v0 must be a multiple of {_SUBLANES}; got {v0}.")
     if not (0 <= v0 < n_v):
         raise ValueError(f"v0 must be in 0..{n_v - 1}; got {v0}.")
+    _validate_slot_indices(slot_ref, seq_idx, ckpt_idx)
     data_rows = n_v * data_rows_per_head(fmt, d_k)
     row0 = data_rows + v0
+    if row0 + _SUBLANES > slot_ref.shape[2]:
+        raise ValueError(
+            f"Scale row range {row0}..{row0 + _SUBLANES - 1} exceeds slot rows"
+            f" {slot_ref.shape[2]}."
+        )
     raw_scale = _mask_u32(
-        slot_ref[seq_idx, ckpt_idx, pl.ds(row0, _SUBLANES), :],
+        slot_ref[seq_idx, ckpt_idx, row0 : row0 + _SUBLANES, :],
         has_init,
     )
     return jax.lax.bitcast_convert_type(raw_scale, jnp.float32)
@@ -259,9 +291,17 @@ def load_head(
     """Loads one packed FP8 head `v` from `slot_ref` as `[d_k, d_v]` float32."""
     if fmt != RecurrentStateFormat.FP8:
         raise ValueError(f"load_head requires FP8; got {fmt!r}.")
+    _validate_slot_indices(slot_ref, seq_idx, ckpt_idx)
     rph = data_rows_per_head(fmt, d_k)
+    if v < 0:
+        raise ValueError(f"Head index v must be non-negative; got {v}.")
     row0 = v * rph
-    raw_v = _mask_u32(slot_ref[seq_idx, ckpt_idx, pl.ds(row0, rph), :], has_init)
+    if row0 + rph > slot_ref.shape[2]:
+        raise ValueError(
+            f"Head {v} row range {row0}..{row0 + rph - 1} exceeds slot rows"
+            f" {slot_ref.shape[2]}."
+        )
+    raw_v = _mask_u32(slot_ref[seq_idx, ckpt_idx, row0 : row0 + rph, :], has_init)
     return unpack_head(raw_v, scale_row, fmt)
 
 
@@ -280,6 +320,8 @@ def store_head_block(
     """Packs and writes `<= 8` FP8 heads starting at `v0` into `slot_ref`."""
     if fmt != RecurrentStateFormat.FP8:
         raise ValueError(f"store_head_block requires FP8; got {fmt!r}.")
+    _check_positive("n_v", n_v)
+    _check_positive("d_v", d_v)
     if v0 % _SUBLANES != 0:
         raise ValueError(f"v0 must be a multiple of {_SUBLANES}; got {v0}.")
     blk = len(heads_blk)
@@ -289,9 +331,23 @@ def store_head_block(
         raise ValueError(
             f"Head range {v0}..{v0 + blk - 1} is out of bounds for n_v={n_v}."
         )
+    _validate_slot_indices(slot_ref, seq_idx, ckpt_idx)
     rph = data_rows_per_head(fmt, d_k)
     data_rows = n_v * rph
-    bf16_heads = [h.astype(jnp.bfloat16) for h in heads_blk]
+    sc_row0 = data_rows + v0
+    if sc_row0 + _SUBLANES > slot_ref.shape[2]:
+        raise ValueError(
+            f"Scale row range {sc_row0}..{sc_row0 + _SUBLANES - 1} exceeds slot"
+            f" rows {slot_ref.shape[2]}."
+        )
+    for i, h in enumerate(heads_blk):
+        if h.shape != (d_k, d_v):
+            raise ValueError(
+                f"heads_blk[{i}] must have shape {(d_k, d_v)}; got {h.shape}."
+            )
+    bf16_heads = [
+        h if h.dtype == jnp.bfloat16 else h.astype(jnp.bfloat16) for h in heads_blk
+    ]
     amax_8 = _max_abs_8_heads(bf16_heads, d_v)
     scale_bf16, inv_bf16 = _pow2_scale_from_amax_bf16(amax_8)
     for i, x_bf16 in enumerate(bf16_heads):
@@ -300,15 +356,14 @@ def store_head_block(
             (x_bf16 * inv_bf16[i : i + 1, :]).astype(jnp.float8_e4m3fn),
             jnp.uint32,
         )
-        slot_ref[seq_idx, ckpt_idx, pl.ds(row0, rph), :] = raw_v
+        slot_ref[seq_idx, ckpt_idx, row0 : row0 + rph, :] = raw_v
 
     scale_u32 = jax.lax.bitcast_convert_type(scale_bf16.astype(jnp.float32), jnp.uint32)
     # Zero trailing padding rows so partial tail blocks match host pack_state.
     if blk < _SUBLANES:
         iota = jax.lax.broadcasted_iota(jnp.int32, (_SUBLANES, d_v), 0)
         scale_u32 = jnp.where(iota < blk, scale_u32, jnp.uint32(0))
-    sc_row0 = data_rows + v0
-    slot_ref[seq_idx, ckpt_idx, pl.ds(sc_row0, _SUBLANES), :] = scale_u32
+    slot_ref[seq_idx, ckpt_idx, sc_row0 : sc_row0 + _SUBLANES, :] = scale_u32
 
 
 def unpack_slot_to_carry(
@@ -321,7 +376,18 @@ def unpack_slot_to_carry(
     fmt: RecurrentStateFormat,
 ) -> None:
     """Streams one sequence slot from `slot_ref[0, 0]` to float32 `carry_ref`."""
+    _check_positive("n_v", n_v)
+    data_rows_per_head(fmt, d_k)
+    _validate_slot_indices(slot_ref, 0, 0)
+    if carry_ref.shape[0] < 1 or carry_ref.shape[1] < n_v:
+        raise ValueError(
+            f"carry_ref leading shape must cover (1, {n_v}); got {carry_ref.shape}."
+        )
     if not is_scaled(fmt):
+        if slot_ref.shape[2] < n_v:
+            raise ValueError(
+                f"slot_ref head dimension must cover {n_v}; got {slot_ref.shape}."
+            )
         dtype = _unscaled_dtype(fmt)
         for v in range(n_v):
             raw_v = _mask_u32(slot_ref[0, 0, v], has_init)
@@ -356,7 +422,19 @@ def pack_carry_to_slot(
     fmt: RecurrentStateFormat,
 ) -> None:
     """Writes `carry_ref[0]` into `slot_ref[0, 0]` using storage format `fmt`."""
+    _check_positive("n_v", n_v)
+    data_rows_per_head(fmt, d_k)
+    _check_positive("d_v", d_v)
+    _validate_slot_indices(slot_ref, 0, 0)
+    if carry_ref.shape[0] < 1 or carry_ref.shape[1] < n_v:
+        raise ValueError(
+            f"carry_ref leading shape must cover (1, {n_v}); got {carry_ref.shape}."
+        )
     if not is_scaled(fmt):
+        if slot_ref.shape[2] < n_v:
+            raise ValueError(
+                f"slot_ref head dimension must cover {n_v}; got {slot_ref.shape}."
+            )
         dtype = _unscaled_dtype(fmt)
         for v in range(n_v):
             slot_ref[0, 0, v] = pltpu.bitcast(carry_ref[0, v].astype(dtype), jnp.uint32)
@@ -403,22 +481,51 @@ class RecurrentStateStream:
         """Initializes the per-head VMEM state stream.
 
         Args:
-            in_slot_ref: Input `uint32` VMEM slot ref holding incoming sequence state.
-            out_slot_ref: Output `uint32` VMEM slot ref receiving checkpoint states.
-            fmt: Storage format (`F32`, `BF16`, or packed `FP8`).
-            n_v: Number of value heads per sequence.
-            d_k: Key/query head dimension.
-            d_v: Value head dimension.
-            window_size: Number of speculative checkpoints written per sequence.
-            seq_has_init: Per-sequence booleans indicating whether `in_slot_ref`
-                holds valid initial state (False masks raw bits to zero).
-            carry_ref: Optional inter-tile float32 VMEM carry scratchpad.
-            seq_is_first_tile: Per-sequence booleans selecting `in_slot_ref` vs
-                `carry_ref`; required when `carry_ref` is set.
-            flush_cond: Optional scalar boolean gating FP8 writes to `out_slot_ref`.
+          in_slot_ref: Input `uint32` VMEM slot ref holding incoming sequence state.
+          out_slot_ref: Output `uint32` VMEM slot ref receiving checkpoint states.
+          fmt: Storage format (`F32`, `BF16`, or packed `FP8`).
+          n_v: Number of value heads per sequence.
+          d_k: Key/query head dimension.
+          d_v: Value head dimension.
+          window_size: Number of speculative checkpoints written per sequence.
+          seq_has_init: Per-sequence booleans indicating whether `in_slot_ref` holds
+            valid initial state (False masks raw bits to zero).
+          carry_ref: Optional inter-tile float32 VMEM carry scratchpad.
+          seq_is_first_tile: Per-sequence booleans selecting `in_slot_ref` vs
+            `carry_ref`; required when `carry_ref` is set.
+          flush_cond: Optional scalar boolean gating writes to `out_slot_ref`.
         """
+        _check_positive("n_v", n_v)
+        data_rows_per_head(fmt, d_k)
+        _check_positive("d_v", d_v)
+        _check_positive("window_size", window_size)
+        n_seq = len(seq_has_init)
+        if n_seq == 0:
+            raise ValueError("seq_has_init must be non-empty.")
         if carry_ref is not None and seq_is_first_tile is None:
             raise ValueError("seq_is_first_tile is required when carry_ref is set.")
+        if seq_is_first_tile is not None and len(seq_is_first_tile) != n_seq:
+            raise ValueError(
+                f"seq_is_first_tile length ({len(seq_is_first_tile)}) must match"
+                f" seq_has_init length ({n_seq})."
+            )
+        if in_slot_ref.shape[0] < n_seq or in_slot_ref.shape[1] < 1:
+            raise ValueError(
+                f"in_slot_ref leading shape must cover ({n_seq}, 1); got"
+                f" {in_slot_ref.shape}."
+            )
+        if out_slot_ref.shape[0] < n_seq or out_slot_ref.shape[1] < window_size:
+            raise ValueError(
+                f"out_slot_ref leading shape must cover ({n_seq}, {window_size});"
+                f" got {out_slot_ref.shape}."
+            )
+        if carry_ref is not None and (
+            carry_ref.shape[0] < n_seq or carry_ref.shape[1] < n_v
+        ):
+            raise ValueError(
+                f"carry_ref leading shape must cover ({n_seq}, {n_v}); got"
+                f" {carry_ref.shape}."
+            )
         self._in_slot_ref = in_slot_ref
         self._out_slot_ref = out_slot_ref
         self._fmt = fmt
@@ -436,10 +543,46 @@ class RecurrentStateStream:
         self._ckpt_heads: list[list[jax.Array]] = [[] for _ in range(window_size)]
         self._ckpt_keys: list[tuple[int, int] | None] = [None] * window_size
 
+    def __enter__(self) -> "RecurrentStateStream":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        del exc_val, exc_tb
+        if exc_type is None:
+            self.check_flushed()
+
+    def check_flushed(self) -> None:
+        """Raises `ValueError` if any buffered FP8 block has not been flushed."""
+        for w_idx, buf in enumerate(self._ckpt_heads):
+            if buf:
+                key = self._ckpt_keys[w_idx]
+                assert key is not None
+                blk = min(_SUBLANES, self._n_v - key[1])
+                raise ValueError(
+                    f"RecurrentStateStream checkpoint {w_idx} has {len(buf)}/{blk}"
+                    f" unflushed buffered heads for (seq, v0)={key}."
+                )
+
+    def _validate_seq_and_head(self, s: int, v: int) -> None:
+        n_seq = len(self._seq_has_init)
+        if not (0 <= s < n_seq):
+            raise ValueError(f"Sequence index s must be in 0..{n_seq - 1}; got {s}.")
+        if not (0 <= v < self._n_v):
+            raise ValueError(f"Head index v must be in 0..{self._n_v - 1}; got {v}.")
+
+    def _run_if_flush(self, fn: Callable[[], None]) -> None:
+        if self._flush_cond is not None:
+
+            @pl.when(self._flush_cond)
+            def _() -> None:
+                fn()
+
+        else:
+            fn()
+
     def load_head(self, s: int, v: int) -> jax.Array:
         """Loads head `v` of sequence `s` as `[d_k, d_v]` float32."""
-        if not (0 <= v < self._n_v):
-            raise ValueError(f"Head index v must be in 0..{self._n_v - 1}; got v={v}.")
+        self._validate_seq_and_head(s, v)
         if self._is_scaled:
             hbm_v = load_head(
                 self._in_slot_ref,
@@ -461,32 +604,40 @@ class RecurrentStateStream:
 
     def store_ckpt_head(self, s: int, v: int, w_idx: int, state: jax.Array) -> None:
         """Writes head `v` for checkpoint `w_idx`, flushing 8-head FP8 blocks."""
-        if not (0 <= v < self._n_v):
-            raise ValueError(f"Head index v must be in 0..{self._n_v - 1}; got v={v}.")
+        self._validate_seq_and_head(s, v)
+        if not (0 <= w_idx < self._window_size):
+            raise ValueError(
+                f"Checkpoint index w_idx must be in 0..{self._window_size - 1};"
+                f" got {w_idx}."
+            )
         if self._carry_ref is not None and w_idx == self._window_size - 1:
             self._carry_ref[s, v] = state
         if not self._is_scaled:
-            self._out_slot_ref[s, w_idx, v] = pltpu.bitcast(
-                state.astype(_unscaled_dtype(self._fmt)), jnp.uint32
-            )
+
+            def _write_unscaled() -> None:
+                self._out_slot_ref[s, w_idx, v] = pltpu.bitcast(
+                    state.astype(_unscaled_dtype(self._fmt)), jnp.uint32
+                )
+
+            self._run_if_flush(_write_unscaled)
             return
 
         v0 = (v // _SUBLANES) * _SUBLANES
         blk = min(_SUBLANES, self._n_v - v0)
         buf = self._ckpt_heads[w_idx]
-        key = (s, v0)
         active_key = self._ckpt_keys[w_idx]
-        if active_key is not None and active_key != key:
+        if active_key is not None and active_key != (s, v0):
             raise ValueError(
-                "RecurrentStateStream expects contiguous ascending heads per "
-                f"(seq, block); expected {active_key}, got {key} (v={v})."
+                "RecurrentStateStream cannot switch (seq, block) before finishing"
+                f" block {active_key}; got {(s, v0)} at v={v}."
             )
         if v != v0 + len(buf):
             raise ValueError(
                 f"RecurrentStateStream expects heads in ascending order; got v={v}"
                 f" at block offset {len(buf)} (v0={v0})."
             )
-        self._ckpt_keys[w_idx] = key
+        if active_key is None:
+            self._ckpt_keys[w_idx] = (s, v0)
         buf.append(state.astype(jnp.bfloat16))
         if len(buf) < blk:
             return
@@ -530,14 +681,7 @@ class RecurrentStateStream:
                 fmt=self._fmt,
             )
 
-        if self._flush_cond is not None:
-
-            @pl.when(self._flush_cond)
-            def _() -> None:
-                _write()
-
-        else:
-            _write()
+        self._run_if_flush(_write)
 
 
 def _host_bitcast_dim_m2(x: jax.Array, ty: jax.typing.DTypeLike) -> jax.Array:
@@ -568,14 +712,24 @@ def pack_state(state: jax.Array, fmt: RecurrentStateFormat | str) -> jax.Array:
     """Packs host `[..., n_v, d_k, d_v]` state into the kernel's HBM layout.
 
     Args:
-        state: Unpacked recurrent state `[..., n_v, d_k, d_v]`.
-        fmt: Target storage format (`"f32"`, `"bf16"`, or `"fp8"`).
+      state: Unpacked recurrent state `[..., n_v, d_k, d_v]`.
+      fmt: Target storage format (`"f32"`, `"bf16"`, or `"fp8"`).
 
     Returns:
-        `[..., n_v, d_k, d_v]` in float32/bfloat16 for unscaled formats, or
-        `[..., packed_rows, d_v]` in `uint32` for packed FP8.
+      `[..., n_v, d_k, d_v]` in float32/bfloat16 for unscaled formats, or
+      `[..., packed_rows, d_v]` in `uint32` for packed FP8.
     """
     fmt = RecurrentStateFormat(fmt)
+    if state.ndim < 3:
+        raise ValueError(
+            f"state must have rank >= 3 ([..., n_v, d_k, d_v]); got {state.shape}."
+        )
+    if not jnp.issubdtype(state.dtype, jnp.floating):
+        raise ValueError(f"state must have a floating dtype; got {state.dtype}.")
+    *batch, n_v, d_k, d_v = state.shape
+    _check_positive("n_v", n_v)
+    rph = data_rows_per_head(fmt, d_k)
+    _check_positive("d_v", d_v)
     state = state.astype(jnp.float32)
     if fmt == RecurrentStateFormat.F32:
         return state
@@ -586,8 +740,6 @@ def pack_state(state: jax.Array, fmt: RecurrentStateFormat | str) -> jax.Array:
     if fmt == RecurrentStateFormat.BF16:
         return x_bf16
 
-    *batch, n_v, d_k, d_v = state.shape
-    rph = data_rows_per_head(fmt, d_k)
     scale_bf16, inv_bf16 = _pow2_column_scale_bf16(x_bf16)
     raw_u32 = _host_bitcast_dim_m2(
         (x_bf16 * inv_bf16).astype(jnp.float8_e4m3fn), jnp.uint32
@@ -612,21 +764,39 @@ def unpack_state(
 ) -> jax.Array:
     """Unpacks HBM `packed` back to float32 `[..., n_v, d_k, d_v]`."""
     fmt = RecurrentStateFormat(fmt)
-    if not is_scaled(fmt):
-        return packed.astype(jnp.float32)
-    if packed.dtype != jnp.uint32:
-        raise ValueError(
-            f"Expected uint32 packed buffer for {fmt.value}; got {packed.dtype}."
-        )
-
-    *batch, total_rows, d_v = packed.shape
-    expected_rows = packed_rows(fmt, n_v, d_k)
-    if total_rows != expected_rows:
-        raise ValueError(
-            f"Expected {expected_rows} packed rows for {fmt.value} (n_v={n_v},"
-            f" d_k={d_k}); got {total_rows}."
-        )
+    _check_positive("n_v", n_v)
+    # Validates that d_k is positive and aligned for `fmt` (even for BF16,
+    # multiple of 32 for FP8) and returns packed uint32 rows per value head.
     rph = data_rows_per_head(fmt, d_k)
+    # Last axis is the value head dimension d_v (0 for a 0D scalar).
+    d_v = packed.shape[-1] if packed.ndim else 0
+
+    if not is_scaled(fmt):
+        want_dtype = _unscaled_dtype(fmt)
+        # Reject wrong dtypes (such as raw uint32 slot buffers, whose bits would
+        # cast into garbage floats) and verify rank >= 3 with trailing
+        # (n_v, d_k, d_v) shape.
+        if packed.dtype != want_dtype or packed.shape[-3:] != (n_v, d_k, d_v):
+            raise ValueError(
+                f"Expected {want_dtype} shape (..., {n_v}, {d_k}, d_v) for"
+                f" {fmt.value}; got {packed.dtype} {packed.shape}."
+            )
+        # Reject an empty value dimension (d_v == 0).
+        _check_positive("d_v", d_v)
+        return packed.astype(jnp.float32)
+
+    want_rows = packed_rows(fmt, n_v, d_k)
+    # Packed FP8 stores data and scale rows in uint32 with rank >= 2 and
+    # trailing (packed_rows, d_v) shape.
+    if packed.dtype != jnp.uint32 or packed.shape[-2:] != (want_rows, d_v):
+        raise ValueError(
+            f"Expected uint32 shape (..., {want_rows}, d_v) for {fmt.value};"
+            f" got {packed.dtype} {packed.shape}."
+        )
+    # Reject an empty value dimension (d_v == 0).
+    _check_positive("d_v", d_v)
+
+    *batch, _, _ = packed.shape
     data_rows = n_v * rph
     raw_u32 = packed[..., :data_rows, :].reshape(*batch, n_v, rph, d_v)
     scale_f32 = jax.lax.bitcast_convert_type(

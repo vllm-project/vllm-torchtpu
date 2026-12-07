@@ -22,7 +22,6 @@ import pytest
 from absl.testing import absltest, parameterized
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.gdn.v3 import recurrent_state as rs
 
@@ -37,11 +36,9 @@ def _rel_l2(ref: np.ndarray, got: np.ndarray) -> float:
 
 def _independent_fp8_quantize_ref(state_f32: np.ndarray) -> np.ndarray:
     """Independent NumPy reference for per-column power-of-two FP8 quantization."""
-    # Pack quantizes via bfloat16 first, then shifts exponents into float8_e4m3fn.
     x_bf16 = np.asarray(jnp.asarray(state_f32, jnp.bfloat16), dtype=np.float32)
     amax = np.max(np.abs(x_bf16), axis=-2, keepdims=True)
-    # Match power-of-two scale keeping |x / scale| < 256 in float8_e4m3fn.
-    clipped = np.clip(amax * (2.0 / 256.0), 2.0**-110, 2.0**118)
+    clipped = np.clip(amax * (2.0 / 256.0), 2.0**-110, 2.0**120)
     scale = np.ldexp(1.0, np.floor(np.log2(clipped)).astype(np.int32)).astype(
         np.float32
     )
@@ -58,13 +55,21 @@ def _pallas_stream_roundtrip(
     d_k: int,
     d_v: int,
     window_size: int,
+    with_carry_and_flush: bool = False,
 ) -> jax.Array:
     """Runs `RecurrentStateStream` on real Pallas VMEM refs."""
     n_seq = in_slot.shape[0]
     out_shape = (n_seq, window_size, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
 
-    def _kernel(in_ref, has_init_ref, out_ref):
-        stream = rs.RecurrentStateStream(
+    def _kernel(in_ref, has_init_ref, out_ref, *scratch):
+        carry_ref = scratch[0] if with_carry_and_flush else None
+        seq_is_first_tile = (
+            [has_init_ref[s] != 0 for s in range(n_seq)]
+            if with_carry_and_flush
+            else None
+        )
+        flush_cond = has_init_ref[0] != 0 if with_carry_and_flush else None
+        with rs.RecurrentStateStream(
             in_ref,
             out_ref,
             fmt=fmt,
@@ -73,13 +78,21 @@ def _pallas_stream_roundtrip(
             d_v=d_v,
             window_size=window_size,
             seq_has_init=[has_init_ref[s] != 0 for s in range(n_seq)],
-        )
-        for s in range(n_seq):
-            for v in range(n_v):
-                h = stream.load_head(s, v)
-                for w_idx in range(window_size):
-                    stream.store_ckpt_head(s, v, w_idx, h * float(w_idx + 1))
+            carry_ref=carry_ref,
+            seq_is_first_tile=seq_is_first_tile,
+            flush_cond=flush_cond,
+        ) as stream:
+            for s in range(n_seq):
+                for v in range(n_v):
+                    h = stream.load_head(s, v)
+                    for w_idx in range(window_size):
+                        stream.store_ckpt_head(s, v, w_idx, h * float(w_idx + 1))
 
+    scratch_shapes = (
+        (pltpu.VMEM((n_seq, n_v, d_k, d_v), jnp.float32),)
+        if with_carry_and_flush
+        else ()
+    )
     return pl.pallas_call(
         _kernel,
         out_shape=jax.ShapeDtypeStruct(out_shape, jnp.uint32),
@@ -88,6 +101,7 @@ def _pallas_stream_roundtrip(
             pl.BlockSpec(memory_space=pltpu.SMEM),
         ),
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=scratch_shapes,
     )(in_slot, seq_has_init_arr)
 
 
@@ -133,25 +147,76 @@ def _pallas_carry_roundtrip(
     )(in_slot, has_init_arr)
 
 
-def _normalize_idx(idx: Any) -> Any:
-    if not isinstance(idx, tuple):
-        idx = (idx,)
-    return tuple(
-        slice(k.start, k.start + k.size) if isinstance(k, pl.Slice) else k for k in idx
-    )
+def _pallas_stream_carry_flush(
+    in_slot: jax.Array,
+    carry_in: jax.Array,
+    out_init: jax.Array,
+    flags: jax.Array,
+    *,
+    fmt: rs.RecurrentStateFormat,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    window_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Runs `RecurrentStateStream` with carry and flush gating on VMEM refs."""
+    out_shape = (1, window_size, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+
+    def _kernel(in_ref, carry_in_ref, out_init_ref, flags_ref, carry_out_ref, out_ref):
+        carry_out_ref[...] = carry_in_ref[...]
+        out_ref[...] = out_init_ref[...]
+        with rs.RecurrentStateStream(
+            in_ref,
+            out_ref,
+            fmt=fmt,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            window_size=window_size,
+            seq_has_init=[flags_ref[0] != 0],
+            carry_ref=carry_out_ref,
+            seq_is_first_tile=[flags_ref[1] != 0],
+            flush_cond=flags_ref[2] != 0,
+        ) as stream:
+            for v in range(n_v):
+                h = stream.load_head(0, v)
+                for w_idx in range(window_size):
+                    stream.store_ckpt_head(0, v, w_idx, h * float(w_idx + 1))
+
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((1, n_v, d_k, d_v), jnp.float32),
+            jax.ShapeDtypeStruct(out_shape, jnp.uint32),
+        ),
+        in_specs=(
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ),
+        out_specs=(
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ),
+    )(in_slot, carry_in, out_init, flags)
 
 
 class _FakeSlotRef:
-    """In-memory stand-in for a Pallas VMEM ref supporting `pl.ds` slices."""
+    """In-memory stand-in for a Pallas VMEM ref."""
 
     def __init__(self, arr: jax.Array):
         self.arr = arr
 
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.arr.shape
+
     def __getitem__(self, idx: Any) -> jax.Array:
-        return self.arr[_normalize_idx(idx)]
+        return self.arr[idx]
 
     def __setitem__(self, idx: Any, val: jax.Array) -> None:
-        self.arr = self.arr.at[_normalize_idx(idx)].set(val)
+        self.arr = self.arr.at[idx].set(val)
 
 
 def _to_u32_slot(state: jax.Array, fmt: rs.RecurrentStateFormat) -> jax.Array:
@@ -211,11 +276,11 @@ class RecurrentStateTest(parameterized.TestCase):
                     )
             return slot.arr[:, 0]
 
-        stored = store_all(state)
+        # Pre-round to bfloat16 before `@jax.jit`: outside Pallas, XLA:TPU folds
+        # `f32 -> bf16` into the following multiply, whereas Mosaic Pallas TPU
+        # and `pack_state` both round to bfloat16 first (tested on TPU below).
+        stored = store_all(state.astype(jnp.bfloat16))
         np.testing.assert_array_equal(np.asarray(packed), np.asarray(stored))
-        # Verify unpacked values accurately reconstruct the original state and
-        # match an independent NumPy quantization reference (catches symmetric
-        # pack/unpack bugs such as all-zero output).
         state_np = np.asarray(state, dtype=np.float32)
         unpacked_np = np.asarray(unpacked_all, dtype=np.float32)
         self.assertLess(_rel_l2(state_np, unpacked_np), 5e-2)
@@ -301,7 +366,7 @@ class RecurrentStateTest(parameterized.TestCase):
         def run(slot_in):
             in_ref = _FakeSlotRef(slot_in)
             out_ref = _FakeSlotRef(jnp.zeros(out_shape, jnp.uint32))
-            stream = rs.RecurrentStateStream(
+            with rs.RecurrentStateStream(
                 cast(jax.Ref, in_ref),
                 cast(jax.Ref, out_ref),
                 fmt=fmt,
@@ -310,16 +375,16 @@ class RecurrentStateTest(parameterized.TestCase):
                 d_v=d_v,
                 window_size=window_size,
                 seq_has_init=[jnp.bool_(True), jnp.bool_(False)],
-            )
-            loaded = []
-            for s in range(2):
-                seq_heads = []
-                for v in range(n_v):
-                    h = stream.load_head(s, v)
-                    seq_heads.append(h)
-                    for w_idx in range(window_size):
-                        stream.store_ckpt_head(s, v, w_idx, h * float(w_idx + 1))
-                loaded.append(jnp.stack(seq_heads, axis=0))
+            ) as stream:
+                loaded = []
+                for s in range(2):
+                    seq_heads = []
+                    for v in range(n_v):
+                        h = stream.load_head(s, v)
+                        seq_heads.append(h)
+                        for w_idx in range(window_size):
+                            stream.store_ckpt_head(s, v, w_idx, h * float(w_idx + 1))
+                    loaded.append(jnp.stack(seq_heads, axis=0))
             return jnp.stack(loaded, axis=0), out_ref.arr
 
         loaded, out_u32 = run(in_slot)
@@ -378,7 +443,7 @@ class RecurrentStateTest(parameterized.TestCase):
         )
 
     def test_recurrent_state_stream_rejects_out_of_order_heads(self):
-        n_v, d_k, d_v = 8, 128, 128
+        n_v, d_k, d_v = 16, 128, 128
         fmt = rs.RecurrentStateFormat.FP8
         slot_shape = (2, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
         head = jnp.zeros((d_k, d_v), jnp.float32)
@@ -398,29 +463,16 @@ class RecurrentStateTest(parameterized.TestCase):
         with self.assertRaisesRegex(ValueError, "ascending order"):
             _make_stream().store_ckpt_head(0, 1, 0, head)
 
-        # Cross-sequence interleaving within an unfinished 8-head block fails.
-        stream_seq = _make_stream()
-        stream_seq.store_ckpt_head(0, 0, 0, head)
-        with self.assertRaisesRegex(ValueError, "contiguous ascending"):
-            stream_seq.store_ckpt_head(1, 1, 0, head)
+        s_seq = _make_stream()
+        s_seq.store_ckpt_head(0, 0, 0, head)
+        with self.assertRaisesRegex(ValueError, "cannot switch"):
+            s_seq.store_ckpt_head(1, 1, 0, head)
 
-        # Skipping to another 8-head block before finishing block 0 fails.
-        slot_16 = (1, 1, *rs.slot_window_shape(fmt, 16, d_k, d_v))
-        stream_blk = rs.RecurrentStateStream(
-            cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_16, jnp.uint32))),
-            cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_16, jnp.uint32))),
-            fmt=fmt,
-            n_v=16,
-            d_k=d_k,
-            d_v=d_v,
-            window_size=1,
-            seq_has_init=[jnp.bool_(True)],
-        )
-        stream_blk.store_ckpt_head(0, 0, 0, head)
-        with self.assertRaisesRegex(ValueError, "contiguous ascending"):
-            stream_blk.store_ckpt_head(0, 9, 0, head)
+        s_blk = _make_stream()
+        s_blk.store_ckpt_head(0, 0, 0, head)
+        with self.assertRaisesRegex(ValueError, "cannot switch"):
+            s_blk.store_ckpt_head(0, 9, 0, head)
 
-        # Out-of-bounds head index fails on both load and store.
         with self.assertRaisesRegex(ValueError, "Head index v"):
             _make_stream().load_head(0, n_v)
         with self.assertRaisesRegex(ValueError, "Head index v"):
@@ -448,7 +500,7 @@ class RecurrentStateTest(parameterized.TestCase):
             in_ref = jax.new_ref(slot_in)
             out_ref = jax.new_ref(jnp.zeros(out_shape, jnp.uint32))
             carry_ref = jax.new_ref(carry_in)
-            stream = rs.RecurrentStateStream(
+            with rs.RecurrentStateStream(
                 in_ref,
                 out_ref,
                 fmt=fmt,
@@ -460,13 +512,13 @@ class RecurrentStateTest(parameterized.TestCase):
                 carry_ref=carry_ref,
                 seq_is_first_tile=[is_first],
                 flush_cond=flush_flag,
-            )
-            loaded = []
-            for v in range(n_v):
-                h = stream.load_head(0, v)
-                loaded.append(h)
-                for w_idx, factor in enumerate(factors):
-                    stream.store_ckpt_head(0, v, w_idx, h * factor)
+            ) as stream:
+                loaded = []
+                for v in range(n_v):
+                    h = stream.load_head(0, v)
+                    loaded.append(h)
+                    for w_idx, factor in enumerate(factors):
+                        stream.store_ckpt_head(0, v, w_idx, h * factor)
             return jnp.stack(loaded, axis=0), carry_ref[...], out_ref[...]
 
         # First tile reads in_slot (not carry_ref) and carries the last window.
@@ -480,8 +532,7 @@ class RecurrentStateTest(parameterized.TestCase):
         np.testing.assert_array_equal(
             np.asarray(carry_first[0]), np.asarray(want_from_slot * last_factor)
         )
-        if rs.is_scaled(fmt):
-            np.testing.assert_array_equal(np.asarray(out_first_skipped), 0)
+        np.testing.assert_array_equal(np.asarray(out_first_skipped), 0)
 
         # Non-first tile reads carry_ref and carries the last window.
         loaded_c, carry_after, out_skipped = run(
@@ -491,8 +542,7 @@ class RecurrentStateTest(parameterized.TestCase):
         np.testing.assert_array_equal(
             np.asarray(carry_after[0]), np.asarray(carry_init[0] * last_factor)
         )
-        if rs.is_scaled(fmt):
-            np.testing.assert_array_equal(np.asarray(out_skipped), 0)
+        np.testing.assert_array_equal(np.asarray(out_skipped), 0)
 
         # flush_cond=True flushes every checkpoint window bit-exact.
         _, _, out_flushed = run(in_slot, carry_init, jnp.bool_(False), jnp.bool_(True))
@@ -502,18 +552,16 @@ class RecurrentStateTest(parameterized.TestCase):
                 np.asarray(out_flushed[:, w_idx]), np.asarray(want_w)
             )
 
-    def test_unpack_slot_to_carry_masks_nan_when_uninitialized(self):
+    def test_unpack_slot_to_carry_uninitialized_masks_nan(self):
         n_v, d_k, d_v = 6, 128, 128
         fmt = rs.RecurrentStateFormat.FP8
-        poison = jnp.full(
-            (1, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v)),
-            jnp.uint32(0xFFFFFFFF),
-        )
+        slot_shape = (1, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+        poison = jnp.full(slot_shape, jnp.uint32(0xFFFFFFFF))
 
         @jax.jit
         def run(slot_in):
             in_ref = _FakeSlotRef(slot_in)
-            carry_ref = _FakeSlotRef(jnp.ones((1, n_v, d_k, d_v), jnp.float32))
+            carry_ref = _FakeSlotRef(jnp.full((1, n_v, d_k, d_v), jnp.nan))
             rs.unpack_slot_to_carry(
                 cast(jax.Ref, in_ref),
                 cast(jax.Ref, carry_ref),
@@ -545,33 +593,163 @@ class RecurrentStateTest(parameterized.TestCase):
         with self.assertRaisesRegex(ValueError, "divisible by lane_bytes"):
             rs.slot_granules(rs.RecurrentStateFormat.FP8, 8, 128, 63, 128)
 
-    def test_pallas_roundtrip_kernels_trace_for_tpu(self):
-        """Verifies real Pallas VMEM helpers trace cleanly under an abstract TPU."""
+    @parameterized.parameters(*rs.RecurrentStateFormat)
+    def test_pallas_roundtrip_kernels_lower_for_tpu(self, fmt: rs.RecurrentStateFormat):
         n_v, d_k, d_v = 6, 128, 128
-        fmt = rs.RecurrentStateFormat.FP8
-        in_slot = jnp.zeros(
+        slot_spec = jax.ShapeDtypeStruct(
             (2, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v)), jnp.uint32
         )
-        mesh = AbstractMesh(
-            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        carry_slot_spec = jax.ShapeDtypeStruct(
+            (1, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v)), jnp.uint32
         )
-        with use_abstract_mesh(mesh):
-            stream_jaxpr = str(
-                jax.make_jaxpr(
+        mesh = jax.sharding.AbstractMesh(
+            (),
+            (),
+            (),
+            abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+        )
+        with jax.sharding.use_abstract_mesh(mesh):
+            stream_exported = jax.export.export(
+                jax.jit(
                     lambda s, h: _pallas_stream_roundtrip(
-                        s, h, fmt=fmt, n_v=n_v, d_k=d_k, d_v=d_v, window_size=2
+                        s,
+                        h,
+                        fmt=fmt,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        window_size=2,
+                        with_carry_and_flush=True,
                     )
-                )(in_slot, jnp.array([1, 0], jnp.int32))
-            )
-            carry_jaxpr = str(
-                jax.make_jaxpr(
+                ),
+                platforms=["tpu"],
+            )(slot_spec, jax.ShapeDtypeStruct((2,), jnp.int32))
+            carry_exported = jax.export.export(
+                jax.jit(
                     lambda s, h: _pallas_carry_roundtrip(
                         s, h, fmt=fmt, n_v=n_v, d_k=d_k, d_v=d_v
                     )
-                )(in_slot[:1], jnp.array([1], jnp.int32))
+                ),
+                platforms=["tpu"],
+            )(carry_slot_spec, jax.ShapeDtypeStruct((1,), jnp.int32))
+        self.assertIn("tpu_custom_call", stream_exported.mlir_module())
+        self.assertIn("tpu_custom_call", carry_exported.mlir_module())
+
+    def test_fp8_large_finite_values_stay_finite_and_preserve_nan(self):
+        n_v, d_k, d_v = 2, 128, 128
+        fmt = rs.RecurrentStateFormat.FP8
+        bf16_max = float(jnp.finfo(jnp.bfloat16).max)
+        # Magnitudes above 464 * 2**118 previously produced NaN when max_scale
+        # was capped at 2**118. Up to 240 * 2**120 (~3.19e38), pack and unpack
+        # both stay finite; up to bf16_max (~3.39e38), packed FP8 values stay
+        # non-NaN.
+        extreme_vals = np.array(
+            [
+                0.0,
+                2.0**-126,
+                464.0 * (2.0**118),
+                -464.0 * (2.0**118),
+                240.0 * (2.0**120),
+                -240.0 * (2.0**120),
+            ],
+            dtype=np.float32,
+        )
+        state_np = np.zeros((1, n_v, d_k, d_v), dtype=np.float32)
+        for col, val in enumerate(extreme_vals):
+            state_np[0, 0, 0, col] = val
+            state_np[0, 1, 1, col] = val
+        state = jnp.asarray(state_np)
+
+        packed = rs.pack_state(state, fmt)
+        unpacked = rs.unpack_state(packed, fmt, n_v=n_v, d_k=d_k)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(unpacked))))
+        np.testing.assert_array_equal(
+            np.asarray(unpacked), _independent_fp8_quantize_ref(state_np)
+        )
+
+        @jax.jit
+        def store_extreme(state_in):
+            slot = _FakeSlotRef(
+                jnp.zeros((1, 1, rs.packed_rows(fmt, n_v, d_k), d_v), jnp.uint32)
             )
-        self.assertIn("pallas_call", stream_jaxpr)
-        self.assertIn("pallas_call", carry_jaxpr)
+            rs.store_head_block(
+                cast(jax.Ref, slot),
+                0,
+                0,
+                0,
+                [state_in[0, 0], state_in[0, 1]],
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                fmt=fmt,
+            )
+            return slot.arr[0, 0]
+
+        np.testing.assert_array_equal(
+            np.asarray(store_extreme(state)), np.asarray(packed[0])
+        )
+
+        # Full finite bfloat16 range (including +/-bf16_max) must pack with no NaN.
+        max_bf16_state = (
+            state.at[0, 0, 0, 6].set(bf16_max).at[0, 0, 0, 7].set(-bf16_max)
+        )
+        max_packed = rs.pack_state(max_bf16_state, fmt)
+        np.testing.assert_array_equal(
+            np.asarray(store_extreme(max_bf16_state)), np.asarray(max_packed[0])
+        )
+        max_unpacked = rs.unpack_state(max_packed, fmt, n_v=n_v, d_k=d_k)
+        self.assertFalse(bool(jnp.any(jnp.isnan(max_unpacked))))
+
+        # Explicit NaN inputs must remain NaN instead of being clamped away.
+        nan_state = state.at[0, 0, 0, 0].set(jnp.nan)
+        nan_unpacked = rs.unpack_state(
+            rs.pack_state(nan_state, fmt), fmt, n_v=n_v, d_k=d_k
+        )
+        self.assertTrue(bool(jnp.isnan(nan_unpacked[0, 0, 0, 0])))
+        self.assertTrue(bool(jnp.all(jnp.isfinite(nan_unpacked[0, 0, :, 1:]))))
+        nan_stored_unpacked = rs.unpack_state(
+            store_extreme(nan_state)[None], fmt, n_v=n_v, d_k=d_k
+        )
+        self.assertTrue(bool(jnp.isnan(nan_stored_unpacked[0, 0, 0, 0])))
+        self.assertTrue(bool(jnp.all(jnp.isfinite(nan_stored_unpacked[0, 0, :, 1:]))))
+
+    def test_recurrent_state_stream_rejects_unflushed_block(self):
+        n_v, d_k, d_v = 8, 128, 128
+        fmt = rs.RecurrentStateFormat.FP8
+        slot_shape = (1, 1, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+        head = jnp.zeros((d_k, d_v), jnp.float32)
+
+        with (
+            self.assertRaisesRegex(ValueError, "unflushed buffered heads"),
+            rs.RecurrentStateStream(
+                cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_shape, jnp.uint32))),
+                cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_shape, jnp.uint32))),
+                fmt=fmt,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                window_size=1,
+                seq_has_init=[jnp.bool_(True)],
+            ) as stream,
+        ):
+            stream.store_ckpt_head(0, 0, 0, head)
+
+        # An exception raised inside the block must propagate without being masked.
+        with (
+            self.assertRaisesRegex(RuntimeError, "inner boom"),
+            rs.RecurrentStateStream(
+                cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_shape, jnp.uint32))),
+                cast(jax.Ref, _FakeSlotRef(jnp.zeros(slot_shape, jnp.uint32))),
+                fmt=fmt,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                window_size=1,
+                seq_has_init=[jnp.bool_(True)],
+            ) as stream,
+        ):
+            stream.store_ckpt_head(0, 0, 0, head)
+            raise RuntimeError("inner boom")
 
     @parameterized.parameters(1, 4, 6, 8)
     def test_max_abs_8_heads_butterfly_matches_per_head_max(self, blk):
@@ -589,7 +767,13 @@ class RecurrentStateTest(parameterized.TestCase):
         dummy_ref = cast(jax.Ref, _FakeSlotRef(jnp.zeros((1, 1, 8, 128), jnp.uint32)))
         with self.assertRaisesRegex(ValueError, "requires FP8"):
             rs.load_scale_tile(
-                dummy_ref, 0, 0, 0, n_v=8, d_k=128, fmt=rs.RecurrentStateFormat.F32
+                dummy_ref,
+                0,
+                0,
+                0,
+                n_v=8,
+                d_k=128,
+                fmt=rs.RecurrentStateFormat.F32,
             )
         with self.assertRaisesRegex(ValueError, "requires FP8"):
             rs.load_head(
@@ -604,14 +788,18 @@ class RecurrentStateTest(parameterized.TestCase):
         with self.assertRaisesRegex(ValueError, "uint32"):
             rs.unpack_state(
                 jnp.zeros(
-                    (1, rs.packed_rows(rs.RecurrentStateFormat.FP8, 8, 128), 128),
+                    (
+                        1,
+                        rs.packed_rows(rs.RecurrentStateFormat.FP8, 8, 128),
+                        128,
+                    ),
                     jnp.float32,
                 ),
                 rs.RecurrentStateFormat.FP8,
                 n_v=8,
                 d_k=128,
             )
-        with self.assertRaisesRegex(ValueError, "Expected .* packed rows"):
+        with self.assertRaisesRegex(ValueError, "Expected uint32 shape"):
             rs.unpack_state(
                 jnp.zeros((1, 10, 128), jnp.uint32),
                 rs.RecurrentStateFormat.FP8,
@@ -624,11 +812,23 @@ class RecurrentStateTest(parameterized.TestCase):
             rs.data_rows_per_head(rs.RecurrentStateFormat.BF16, 127)
         with self.assertRaisesRegex(ValueError, "multiple of 8"):
             rs.load_scale_tile(
-                dummy_ref, 0, 0, 4, n_v=8, d_k=128, fmt=rs.RecurrentStateFormat.FP8
+                dummy_ref,
+                0,
+                0,
+                4,
+                n_v=8,
+                d_k=128,
+                fmt=rs.RecurrentStateFormat.FP8,
             )
         with self.assertRaisesRegex(ValueError, "v0 must be in"):
             rs.load_scale_tile(
-                dummy_ref, 0, 0, 8, n_v=8, d_k=128, fmt=rs.RecurrentStateFormat.FP8
+                dummy_ref,
+                0,
+                0,
+                8,
+                n_v=8,
+                d_k=128,
+                fmt=rs.RecurrentStateFormat.FP8,
             )
         with self.assertRaisesRegex(ValueError, "multiple of 8"):
             rs.store_head_block(
@@ -668,42 +868,175 @@ class RecurrentStateTest(parameterized.TestCase):
                     fmt=rs.RecurrentStateFormat.FP8,
                 )
 
+    def test_layout_and_vmem_validation_guards(self):
+        fp8 = rs.RecurrentStateFormat.FP8
+        f32 = rs.RecurrentStateFormat.F32
+        bf16 = rs.RecurrentStateFormat.BF16
+
+        # Non-positive dimensions and lane counts in layout sizing helpers.
+        for bad in (0, -32):
+            with self.assertRaisesRegex(ValueError, "d_k must be positive"):
+                rs.data_rows_per_head(fp8, bad)
+            with self.assertRaisesRegex(ValueError, "n_v must be positive"):
+                rs.scale_rows(f32, bad)
+            with self.assertRaisesRegex(ValueError, "d_v must be positive"):
+                rs.slot_bytes(fp8, 8, 128, bad)
+            with self.assertRaisesRegex(ValueError, "num_lanes must be positive"):
+                rs.slot_granules(fp8, 8, 128, 128, bad)
+            with self.assertRaisesRegex(ValueError, "n_v must be positive"):
+                rs.slot_window_shape(f32, bad, 128, 128)
+
+        # Standalone VMEM helper bounds, head shapes, and positive n_v checks.
+        slot_rows = rs.packed_rows(fp8, 8, 128)
+        valid_slot = cast(
+            jax.Ref, _FakeSlotRef(jnp.zeros((1, 1, slot_rows, 128), jnp.uint32))
+        )
+        carry = cast(jax.Ref, _FakeSlotRef(jnp.zeros((1, 8, 128, 128), jnp.float32)))
+        with self.assertRaisesRegex(ValueError, "seq_idx"):
+            rs.load_scale_tile(valid_slot, -1, 0, 0, n_v=8, d_k=128, fmt=fp8)
+        with self.assertRaisesRegex(ValueError, "ckpt_idx"):
+            rs.load_scale_tile(valid_slot, 0, 1, 0, n_v=8, d_k=128, fmt=fp8)
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            rs.load_head(
+                valid_slot,
+                0,
+                0,
+                -1,
+                d_k=128,
+                fmt=fp8,
+                scale_row=jnp.ones((1, 128), jnp.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "exceeds slot rows"):
+            rs.load_head(
+                valid_slot,
+                0,
+                0,
+                9,
+                d_k=128,
+                fmt=fp8,
+                scale_row=jnp.ones((1, 128), jnp.float32),
+            )
+        with self.assertRaisesRegex(ValueError, "must have shape"):
+            rs.store_head_block(
+                valid_slot,
+                0,
+                0,
+                0,
+                [jnp.zeros((64, 128), jnp.float32)],
+                n_v=8,
+                d_k=128,
+                d_v=128,
+                fmt=fp8,
+            )
+        with self.assertRaisesRegex(ValueError, "n_v must be positive"):
+            rs.unpack_slot_to_carry(
+                valid_slot, carry, jnp.bool_(True), n_v=0, d_k=128, fmt=fp8
+            )
+        with self.assertRaisesRegex(ValueError, "n_v must be positive"):
+            rs.pack_carry_to_slot(carry, valid_slot, n_v=0, d_k=128, d_v=128, fmt=fp8)
+
+        # RecurrentStateStream constructor and method index bounds.
+        with self.assertRaisesRegex(ValueError, "window_size must be positive"):
+            rs.RecurrentStateStream(
+                valid_slot,
+                valid_slot,
+                fmt=fp8,
+                n_v=8,
+                d_k=128,
+                d_v=128,
+                window_size=0,
+                seq_has_init=[jnp.bool_(True)],
+            )
+        with self.assertRaisesRegex(ValueError, "seq_is_first_tile length"):
+            rs.RecurrentStateStream(
+                valid_slot,
+                valid_slot,
+                fmt=fp8,
+                n_v=8,
+                d_k=128,
+                d_v=128,
+                window_size=1,
+                seq_has_init=[jnp.bool_(True)],
+                carry_ref=carry,
+                seq_is_first_tile=[jnp.bool_(True), jnp.bool_(False)],
+            )
+        stream = rs.RecurrentStateStream(
+            valid_slot,
+            valid_slot,
+            fmt=fp8,
+            n_v=8,
+            d_k=128,
+            d_v=128,
+            window_size=1,
+            seq_has_init=[jnp.bool_(True)],
+        )
+        with self.assertRaisesRegex(ValueError, "Sequence index s"):
+            stream.load_head(-1, 0)
+        with self.assertRaisesRegex(ValueError, "Checkpoint index w_idx"):
+            stream.store_ckpt_head(0, 0, -1, jnp.zeros((128, 128), jnp.float32))
+
+        # pack_state and unpack_state rank, dtype, and shape checks for all formats.
+        with self.assertRaisesRegex(ValueError, "rank >= 3"):
+            rs.pack_state(jnp.zeros((128, 128), jnp.float32), f32)
+        with self.assertRaisesRegex(ValueError, "floating dtype"):
+            rs.pack_state(jnp.zeros((1, 8, 128, 128), jnp.uint32), f32)
+        with self.assertRaisesRegex(ValueError, "must be even"):
+            rs.pack_state(jnp.zeros((1, 8, 127, 128), jnp.float32), bf16)
+        with self.assertRaisesRegex(ValueError, "Expected float32 shape"):
+            rs.unpack_state(
+                jnp.zeros((1, 8, 128, 128), jnp.uint32), f32, n_v=8, d_k=128
+            )
+        with self.assertRaisesRegex(ValueError, "Expected bfloat16 shape"):
+            rs.unpack_state(
+                jnp.zeros((1, 8, 128, 128), jnp.float32), bf16, n_v=8, d_k=128
+            )
+        with self.assertRaisesRegex(ValueError, "Expected float32 shape"):
+            rs.unpack_state(
+                jnp.zeros((1, 4, 128, 128), jnp.float32), f32, n_v=8, d_k=128
+            )
+        with self.assertRaisesRegex(ValueError, "Expected float32 shape"):
+            rs.unpack_state(jnp.zeros((128, 128), jnp.float32), f32, n_v=8, d_k=128)
+        with self.assertRaisesRegex(ValueError, "d_v must be positive"):
+            rs.unpack_state(jnp.zeros((1, 8, 128, 0), jnp.float32), f32, n_v=8, d_k=128)
+
 
 @pytest.mark.tpu_test
 class RecurrentStateTpuTest(parameterized.TestCase):
     """Real TPU Pallas VMEM roundtrip tests for `recurrent_state` helpers."""
 
     @parameterized.product(fmt=tuple(rs.RecurrentStateFormat), n_v=(6, 10))
-    def test_pallas_stream_and_carry_roundtrip_on_tpu(self, fmt, n_v):
+    def test_pallas_stream_and_carry_roundtrip_on_tpu(
+        self, fmt: rs.RecurrentStateFormat, n_v: int
+    ):
         d_k, d_v, window_size = 128, 128, 2
-        state = _wide_state(11, n_v=n_v)
+        # Use wide, non-symmetric per-column values so row/column transposes fail.
+        state = _wide_state(7, n_v=n_v)
         in_slot = _to_u32_slot(state, fmt)
-        # Poison sequence 1 with NaN bits to verify has_init=False on real VMEM.
-        in_slot = in_slot.at[1].set(jnp.uint32(0xFFFFFFFF))
+        # Poison sequence 1 with all-1s (NaN bits) and verify has_init=0 zeroes it.
+        poison_slot = in_slot.at[1].set(jnp.uint32(0xFFFFFFFF))
+        has_init = jnp.array([1, 0], jnp.int32)
 
-        out_stream = _pallas_stream_roundtrip(
-            in_slot,
-            jnp.array([1, 0], jnp.int32),
+        got_stream = _pallas_stream_roundtrip(
+            poison_slot,
+            has_init,
             fmt=fmt,
             n_v=n_v,
             d_k=d_k,
             d_v=d_v,
             window_size=window_size,
         )
-        unpacked = np.asarray(
-            _from_u32_slot(out_stream, fmt, n_v=n_v, d_k=d_k), dtype=np.float32
-        )
-        state0 = np.asarray(state[0], dtype=np.float32)
-        tol = {
-            rs.RecurrentStateFormat.F32: 1e-6,
-            rs.RecurrentStateFormat.BF16: 1e-2,
-            rs.RecurrentStateFormat.FP8: 5e-2,
-        }[fmt]
-        self.assertLess(_rel_l2(state0, unpacked[0, 0]), tol)
-        self.assertLess(_rel_l2(state0 * 2.0, unpacked[0, 1]), tol)
-        np.testing.assert_array_equal(unpacked[1], 0.0)
+        want_in_0 = _from_u32_slot(in_slot[:1, 0], fmt, n_v=n_v, d_k=d_k)
+        zero_slot = _to_u32_slot(jnp.zeros((1, n_v, d_k, d_v), jnp.float32), fmt)[0, 0]
+        for w_idx in range(window_size):
+            want_w = _to_u32_slot(want_in_0 * float(w_idx + 1), fmt)[0, 0]
+            np.testing.assert_array_equal(
+                np.asarray(got_stream[0, w_idx]), np.asarray(want_w)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(got_stream[1, w_idx]), np.asarray(zero_slot)
+            )
 
-        out_carry = _pallas_carry_roundtrip(
+        got_carry = _pallas_carry_roundtrip(
             in_slot[:1],
             jnp.array([1], jnp.int32),
             fmt=fmt,
@@ -711,24 +1044,101 @@ class RecurrentStateTpuTest(parameterized.TestCase):
             d_k=d_k,
             d_v=d_v,
         )
-        unpacked_carry = np.asarray(
-            _from_u32_slot(out_carry, fmt, n_v=n_v, d_k=d_k), dtype=np.float32
+        # Re-packing already-unpacked FP8 values can pick a 2x larger
+        # power-of-two column scale when the first pack rounded a column maximum
+        # onto a power-of-two boundary. Compare against host-repacked `want_in_0`
+        # to check bit-exact TPU-vs-host parity.
+        np.testing.assert_array_equal(
+            np.asarray(got_carry), np.asarray(_to_u32_slot(want_in_0, fmt))
         )
-        self.assertLess(_rel_l2(state0, unpacked_carry[0, 0]), tol)
-
-        out_carry_uninit = _pallas_carry_roundtrip(
-            in_slot[1:2],
+        got_carry_zero = _pallas_carry_roundtrip(
+            poison_slot[1:2],
             jnp.array([0], jnp.int32),
             fmt=fmt,
             n_v=n_v,
             d_k=d_k,
             d_v=d_v,
         )
-        unpacked_uninit = np.asarray(
-            _from_u32_slot(out_carry_uninit, fmt, n_v=n_v, d_k=d_k),
-            dtype=np.float32,
+        np.testing.assert_array_equal(
+            np.asarray(got_carry_zero[0, 0]), np.asarray(zero_slot)
         )
-        np.testing.assert_array_equal(unpacked_uninit, 0.0)
+
+        # Pack raw float32 state inside Pallas to verify Mosaic f32->bf16->fp8
+        # rounding matches host `pack_state` bit-for-bit on TPU silicon.
+        def _pack_raw_kernel(carry_in_ref, out_ref):
+            rs.pack_carry_to_slot(
+                carry_in_ref, out_ref, n_v=n_v, d_k=d_k, d_v=d_v, fmt=fmt
+            )
+
+        got_raw_pack = pl.pallas_call(
+            _pack_raw_kernel,
+            out_shape=jax.ShapeDtypeStruct(in_slot[:1].shape, jnp.uint32),
+            in_specs=(pl.BlockSpec(memory_space=pltpu.VMEM),),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        )(state[:1])
+        np.testing.assert_array_equal(np.asarray(got_raw_pack), np.asarray(in_slot[:1]))
+
+    @parameterized.parameters(*rs.RecurrentStateFormat)
+    def test_pallas_stream_carry_and_flush_on_tpu(self, fmt: rs.RecurrentStateFormat):
+        n_v, d_k, d_v, window_size = 6, 128, 128, 2
+        in_slot = _to_u32_slot(_wide_state(11, n_v=n_v)[:1], fmt)
+        carry_in = _wide_state(13, n_v=n_v)[:1]
+        out_shape = (1, window_size, *rs.slot_window_shape(fmt, n_v, d_k, d_v))
+        sentinel = jnp.full(out_shape, jnp.uint32(0xA5A5A5A5))
+
+        # First tile with flush_cond=False reads in_slot and leaves out_slot alone.
+        carry_first, out_first = _pallas_stream_carry_flush(
+            in_slot,
+            carry_in,
+            sentinel,
+            jnp.array([1, 1, 0], jnp.int32),
+            fmt=fmt,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            window_size=window_size,
+        )
+        want_from_slot = _from_u32_slot(in_slot[:, 0], fmt, n_v=n_v, d_k=d_k)
+        np.testing.assert_array_equal(
+            np.asarray(carry_first), np.asarray(want_from_slot * 2.0)
+        )
+        np.testing.assert_array_equal(np.asarray(out_first), np.asarray(sentinel))
+
+        # Non-first tile with flush_cond=False reads carry_in and skips out_slot.
+        carry_mid, out_mid = _pallas_stream_carry_flush(
+            in_slot,
+            carry_in,
+            sentinel,
+            jnp.array([1, 0, 0], jnp.int32),
+            fmt=fmt,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            window_size=window_size,
+        )
+        np.testing.assert_array_equal(np.asarray(carry_mid), np.asarray(carry_in * 2.0))
+        np.testing.assert_array_equal(np.asarray(out_mid), np.asarray(sentinel))
+
+        # Non-first tile with flush_cond=True writes every checkpoint bit-exact.
+        carry_last, out_last = _pallas_stream_carry_flush(
+            in_slot,
+            carry_in,
+            sentinel,
+            jnp.array([1, 0, 1], jnp.int32),
+            fmt=fmt,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            window_size=window_size,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(carry_last), np.asarray(carry_in * 2.0)
+        )
+        for w_idx in range(window_size):
+            want_w = _to_u32_slot(carry_in * float(w_idx + 1), fmt)[0, 0]
+            np.testing.assert_array_equal(
+                np.asarray(out_last[0, w_idx]), np.asarray(want_w)
+            )
 
 
 if __name__ == "__main__":
