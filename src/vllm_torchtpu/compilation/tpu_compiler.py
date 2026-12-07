@@ -297,10 +297,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_MTP_WARMUP_BARRIER",
     # Scheduler remote KV load pacing (host-only).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
-    # Scheduler Mamba prefix-cache checkpoint retention and steady-state decode
-    # KV bookkeeping fast path (host-only).
-    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
-    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # Scheduler steady-state decode KV bookkeeping fast path (host-only).
     "VLLM_TPU_KV_DECODE_FAST_PATH",
     # Packed H2D upload for mamba seed-copy index tensors (host-only; values
     # and compiled programs are unchanged).
@@ -1757,6 +1754,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1775,6 +1773,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1810,7 +1809,6 @@ class TpuCompilerAdaptor(CompilerInterface):
         # A rank-dependent graph always records its rank-salted fingerprint:
         # `load` checks it (see there).
         caching = save_path is not None
-        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
         rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)

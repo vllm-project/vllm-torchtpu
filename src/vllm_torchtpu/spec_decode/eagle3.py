@@ -31,7 +31,6 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import bucket_filter
-from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -3000,6 +2999,9 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            draft_rows=draft_rows,
+            step0_model=step0_model,
+            serves=serves,
         )
 
     def _run_draft_model(
@@ -3009,6 +3011,9 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        draft_rows: torch.Tensor | None = None,
+        step0_model: torch.nn.Module | None = None,
+        serves: Callable[[int], bool] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""

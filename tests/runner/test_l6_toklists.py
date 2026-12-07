@@ -170,7 +170,7 @@ def test_spec_logprobs_gen_lens_equal(clean):
     clean.setattr(
         tao,
         "logprobs_lists",
-        lambda chunks, gen_lens: seen.append(list(gen_lens)) or "LP",
+        lambda chunks, gen_lens, **_kw: seen.append(list(gen_lens)) or "LP",
     )
     rng = random.Random(3)
     for _ in range(30):

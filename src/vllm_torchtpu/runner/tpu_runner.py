@@ -94,7 +94,6 @@ from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.core import newreq_blkarr
@@ -205,11 +204,11 @@ from vllm_torchtpu.runner import (
     distributed_sampling,
     gc_worker,
     greedy_top_tokens,
-    pp_last_async_drafter,
-    pp_last_async_output,
     hostdiet,
     newreq_refresh,
     pam_incr,
+    pp_last_async_drafter,
+    pp_last_async_output,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
@@ -14240,22 +14239,6 @@ class TPUModelRunner(GPUModelRunner):
         output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
         return output
-
-    def _padded_sampling_params(
-        self,
-        cur_start_idx: int,
-        cur_end_idx: int,
-        padded_num_reqs: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self._padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            logits.shape[0],
-            temp_dtype or logits.dtype,
-            logits.device,
-        )
 
     def _padded_sampling_params(
         self,

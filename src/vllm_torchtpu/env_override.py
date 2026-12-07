@@ -239,7 +239,3 @@ def _patch_fast_compiled_call() -> None:
 
 
 _patch_fast_compiled_call()
-
-from vllm_torchtpu import patch_registry  # noqa: E402
-
-patch_registry.apply("import")
