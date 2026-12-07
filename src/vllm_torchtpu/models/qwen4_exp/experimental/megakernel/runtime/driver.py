@@ -51,6 +51,7 @@ except ImportError:
         raise RuntimeError("vllm.forward_context is unavailable")
 
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gqa import (
@@ -807,9 +808,7 @@ def _get_compiled_prepare_step_inputs() -> Callable[..., Any]:
     global _compiled_prepare_step_inputs
     fn = _compiled_prepare_step_inputs
     if fn is None:
-        fn = torch.compile(
-            prepare_step_inputs_eager, backend="tpu", fullgraph=True, dynamic=False
-        )
+        fn = tpu_compile(prepare_step_inputs_eager)
         _compiled_prepare_step_inputs = fn
     return fn
 
