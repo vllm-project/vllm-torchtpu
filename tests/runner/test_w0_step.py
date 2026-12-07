@@ -2059,49 +2059,69 @@ def test_static_live_rows_refused_at_bind_fb94c309_sidecar():
     _check_static_form_refused(side)
 
 
-def test_reset_flag_protocol_word_alone_refuses(monkeypatch):
-    """A reset flag whose sidecar entry names its protocol word ("word": 0) is
-    refused only when that word holds the bad value; other words at it (the
-    stale SMEM line tc_post copies into words 1-127) are named in a logged
-    line, not refused. Without a word every word is refused, by index."""
+def test_reset_flag_polled_words_alone_refuse(monkeypatch):
+    """A reset flag whose sidecar entry names the words a poll reads
+    ("polled_words", else "word") is refused only when one of them holds the
+    bad value; other words at it (the stale SMEM line tc_post copies into
+    words 1-127) are named in a logged line, not refused. Without them every
+    word is refused, by index."""
     from vllm_torchtpu.runner import w0_program
 
     warn = []
     monkeypatch.setattr(
         w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
     )
+    # 539dba728e411e0cadc646ad's entries, and one without words.
     flags = w0_program.reset_flags_of(
         [
-            {"operand": "qsai_tcflag", "bad": 1, "word": 0},
-            {"operand": "qsai_scflag", "bad": 1},
+            {"operand": "qsai_tcflag", "bad": 1, "word": 0, "polled_words": [0]},
+            {"operand": "qsai_scflag", "bad": 1, "word": 0, "polled_words": [0, 16]},
+            {"operand": "qsai_other", "bad": 1},
         ]
     )
-    assert flags == (("qsai_tcflag", 1, 0), ("qsai_scflag", 1, None))
+    assert flags == (
+        ("qsai_tcflag", 1, (0,)),
+        ("qsai_scflag", 1, (0, 16)),
+        ("qsai_other", 1, None),
+    )
+    assert w0_program.reset_flags_of([{"operand": "f", "bad": 1, "word": 3}]) == (
+        ("f", 1, (3,)),
+    )
+    with pytest.raises(RuntimeError, match="reset_flags entry"):
+        w0_program.reset_flags_of([{"operand": "f", "bad": 1, "polled_words": []}])
     w = _w0("shadow", Schedule(strict=1))
     w.program = SimpleNamespace(reset_flags=flags)
     tc = torch.zeros(1024, dtype=torch.int32)
     tc[:128] = 12
     tc[[5, 9]] = 1
+    sc = torch.zeros(1024, dtype=torch.int32)
+    other = torch.zeros(1024, dtype=torch.int32)
     w.ops = SimpleNamespace(
-        scratch={"qsai_tcflag": tc, "qsai_scflag": torch.zeros(1024, dtype=torch.int32)}
+        scratch={"qsai_tcflag": tc, "qsai_scflag": sc, "qsai_other": other}
     )
     w.check_reset_flags("after warm-up")
     (line,) = warn
     assert "qsai_tcflag: 2 words at 1 (words [5, 9]" in line
-    assert "its protocol word 0 at 12; outside the protocol word, not refused" in line
+    assert "its polled words [0] at [12]; outside the polled words, not refused" in line
     tc[0] = 1
     with pytest.raises(
-        RuntimeError, match=r"words \[0, 5, 9\].*protocol word 0 among them"
+        RuntimeError, match=r"words \[0, 5, 9\].*its polled words \[0\] at \[1\]"
     ):
         w.check_reset_flags("after warm-up")
     tc[0] = 12
-    w.ops.scratch["qsai_scflag"][300] = 1
+    sc[16] = 1  # the second SparseCore's ready word, which tc_wait polls
     with pytest.raises(
-        RuntimeError, match=r"qsai_scflag: 1 words at 1 \(words \[300\]"
+        RuntimeError, match=r"qsai_scflag: .*polled words \[0, 16\] at \[0, 1\]"
     ):
         w.check_reset_flags("after warm-up")
-    w.program = SimpleNamespace(reset_flags=(("qsai_tcflag", 1, 1024),))
-    with pytest.raises(RuntimeError, match="1024 words, its protocol word is 1024"):
+    sc[16] = 0
+    other[300] = 1
+    with pytest.raises(RuntimeError, match=r"qsai_other: 1 words at 1 \(words \[300\]"):
+        w.check_reset_flags("after warm-up")
+    w.program = SimpleNamespace(reset_flags=(("qsai_tcflag", 1, (0, 1024)),))
+    with pytest.raises(
+        RuntimeError, match=r"1024 words, its polled words are \[0, 1024\]"
+    ):
         w.check_reset_flags("after warm-up")
 
 

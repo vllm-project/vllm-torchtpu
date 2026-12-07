@@ -342,9 +342,9 @@ class Program(Protocol):
     # (runner/w0_check.py ``FinLive``; Flash Ruling 148 L711); None for a
     # program that returns no ex.fin.
     fin_live: Any
-    # Its protocol-reset flags, (scratch operand, bad start value, protocol
-    # word or None for every word) each (Flash Ruling 167 L798); empty when it
-    # names none.
+    # Its protocol-reset flags, (scratch operand, bad start value, the words a
+    # poll reads or None for every word) each (Flash Ruling 167 L798); empty
+    # when it names none.
     reset_flags: tuple
     # The ex.meta lane counting timed-out hand-off polls (Flash Ruling 170
     # L814); None when its cut names none.
