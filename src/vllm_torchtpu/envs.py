@@ -353,6 +353,7 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_PALLAS_SITES: str = "q_b_proj,self_attn.o_proj,mlp.gate_up_proj"
     TPU_SAMPLER_VERIFY_TRIM: bool = False
     TPU_SAMPLER_VERIFY_TRIM_ROWS: list[int] = []
+    VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
 
 
 def _positive_int_list(env_name: str) -> list[int]:
@@ -2570,6 +2571,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # last bf16 ulp (the kernel's bf16 x fp8 dot accumulates in f32; XLA's fp8 x
     # fp8 dot below it).
     "TPU_FUSED_NORM_QKVA": env_bool("TPU_FUSED_NORM_QKVA"),
+    # Skip O(prompt_len) host copies of already-computed prompt tokens in
+    # InputBatch.add_request / swap_states / condense when no penalties, prompt
+    # logprobs, prompt embeddings, or host-context draft proposers are active,
+    # materializing lazily if a prompt-reading consumer later joins the batch.
+    "VLLM_TPU_DECODE_SKIP_PROMPT_COPY": env_bool(
+        "VLLM_TPU_DECODE_SKIP_PROMPT_COPY", default=False
+    ),
 }
 
 

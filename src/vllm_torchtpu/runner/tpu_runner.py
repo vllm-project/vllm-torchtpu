@@ -128,6 +128,10 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import greedy_top_tokens, spec_precompile_shapes
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner.decode_prompt_copy import (
+    install_decode_skip_prompt_copy,
+    materialize_rolled_back_prefixes,
+)
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
@@ -2631,6 +2635,10 @@ class TPUModelRunner(GPUModelRunner):
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
         self._install_spec_token_room_guard()
+        if envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY:
+            install_decode_skip_prompt_copy(
+                self.input_batch, speculative_config=self.speculative_config
+            )
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained
@@ -2647,6 +2655,8 @@ class TPUModelRunner(GPUModelRunner):
             else scheduler_output
         )
         result = super()._update_states(base_output)
+        if envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY:
+            materialize_rolled_back_prefixes(self.input_batch)
         # Copy after the base zeroes new blocks (the CoW dst is one of them).
         if use_page_local_copy:
             self._apply_kv_cache_block_copies(copies)
