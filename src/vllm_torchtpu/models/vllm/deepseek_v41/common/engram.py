@@ -215,6 +215,41 @@ class NgramHashState(upstream.NgramHashState):
         slot write, plus ``~image_sentinel_mask(input_ids)``. One op call
         instead of five separately dispatched programs.
         """
+        args = self._fused_prep_args(
+            input_ids,
+            positions,
+            query_start_loc,
+            lookback_token_ids,
+            block_tables,
+            num_reqs,
+            rows_per_page,
+        )
+        if torch.compiler.is_compiling():
+            # Traced into a compiled stage: the stage is the program.
+            cache, hashes, keep = _fused_prep_op()(*args)
+            self._cache.copy_(cache)
+            return hashes, keep
+        return _fused_prep_program(embed=False)(*args)
+
+    def fused_prep_and_embed(
+        self, embedding: torch.Tensor, *prep_args
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``fused_prep(*prep_args)`` and the rows of ``embedding`` at its
+        input ids (the step's token embeddings), from one compiled program."""
+        assert not torch.compiler.is_compiling()
+        args = self._fused_prep_args(*prep_args)
+        return _fused_prep_program(embed=True)(embedding, *args)
+
+    def _fused_prep_args(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lookback_token_ids: torch.Tensor,
+        block_tables: torch.Tensor,
+        num_reqs: int,
+        rows_per_page: int,
+    ) -> tuple:
         assert self.use_slot_cache and self._cache is not None
         assert self._cache.numel() < 2**31 and rows_per_page == self.block_size
         pad_id, tables = self._fused_hash_tables()
@@ -235,12 +270,7 @@ class NgramHashState(upstream.NgramHashState):
             IMAGE_SENTINEL_BASE_ID,
             bool(envs.TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER),
         )
-        if torch.compiler.is_compiling():
-            # Traced into a compiled stage: the stage is the program.
-            cache, hashes, keep = _fused_prep_op()(*args)
-            self._cache.copy_(cache)
-            return hashes, keep
-        return _fused_prep_program()(*args)
+        return args
 
     def _fused_hash(
         self,
@@ -656,28 +686,37 @@ def _fused_prep_op():
     return _FUSED_PREP_OP
 
 
-_FUSED_PREP_PROGRAM: DirectCompiled | None = None
+_FUSED_PREP_PROGRAMS: dict[bool, DirectCompiled] = {}
 
 
-def _fused_prep_program() -> DirectCompiled:
-    """``_fused_prep_op`` and the slot-cache write-back as one compiled program.
+def _fused_prep_program(embed: bool) -> DirectCompiled:
+    """``_fused_prep_op`` and the slot-cache write-back as one compiled program;
+    with ``embed``, also the embedding rows of its input ids (the program then
+    takes the embedding table first and returns the rows third).
 
     Called eagerly, the op re-validates and re-keys its arguments in Python
     on every decode step; a compiled program called directly does not.
     """
-    global _FUSED_PREP_PROGRAM
-    if _FUSED_PREP_PROGRAM is None:
+    program = _FUSED_PREP_PROGRAMS.get(embed)
+    if program is None:
         op = _fused_prep_op()
 
-        def program(token_map, limbs, primes, offsets, cache, *args):
+        def prep(token_map, limbs, primes, offsets, cache, *args):
             new_cache, hashes, keep = op(
                 token_map, limbs, primes, offsets, cache, *args
             )
             cache.copy_(new_cache)
             return hashes, keep
 
-        _FUSED_PREP_PROGRAM = DirectCompiled(program, backend="tpu")
-    return _FUSED_PREP_PROGRAM
+        def prep_and_embed(embedding, token_map, limbs, primes, offsets, cache, *args):
+            hashes, keep = prep(token_map, limbs, primes, offsets, cache, *args)
+            input_ids = args[0]
+            rows = torch.nn.functional.embedding(input_ids.long(), embedding)
+            return hashes, keep, rows
+
+        program = DirectCompiled(prep_and_embed if embed else prep, backend="tpu")
+        _FUSED_PREP_PROGRAMS[embed] = program
+    return program
 
 
 def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:

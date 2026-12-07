@@ -103,6 +103,9 @@ def test_fused_prep_matches_separate_calls(
     )
     v2_cache.initialize_cache_ops()
     separate, fused, direct = _state(device), _state(device), _state(device)
+    embedded = _state(device)
+    # The served table's shape: bf16 [vocab, hidden].
+    table = torch.randn((VOCAB, 5120), dtype=torch.bfloat16).to(device)
     data = _inputs(device, requests, per_request, padding)
     kv_cache = torch.empty((PAGES, BLOCK), dtype=torch.int8, device=device)
     metadata = SimpleNamespace(
@@ -151,6 +154,26 @@ def test_fused_prep_matches_separate_calls(
             tiles,
         )
         direct._cache.copy_(cache)
+        # The same program with the step's token embeddings gathered in it.
+        embedded_hashes, embedded_keep, rows = embedded.fused_prep_and_embed(
+            table,
+            ids,
+            positions,
+            data["query_start_loc"],
+            data["lookback"],
+            data["block_tables"],
+            requests,
+            BLOCK,
+        )
+        # Image sentinels are not vocabulary rows; compare the token rows.
+        tokens = (ids < VOCAB).cpu()
+        expected = torch.nn.functional.embedding(
+            torch.where(ids < VOCAB, ids, 0).long(), table
+        )
+        assert torch.equal(rows.cpu()[tokens], expected.cpu()[tokens])
+        assert torch.equal(embedded_hashes.cpu(), hashes.cpu())
+        assert torch.equal(embedded_keep.cpu(), keep.cpu())
+        assert torch.equal(embedded._cache.cpu(), fused._cache.cpu())
         assert torch.equal(hashes.cpu(), ref.cpu())
         assert torch.equal(hashes.cpu(), direct_hashes.cpu())
         assert torch.equal(keep.cpu(), (~image_sentinel_mask(ids)).cpu())

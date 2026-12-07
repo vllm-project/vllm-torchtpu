@@ -2108,6 +2108,67 @@ def test_dp_embeddings_materialized_before_stage(monkeypatch, dp_size, supplied)
     )
 
 
+@pytest.mark.parametrize("fused", [True, False])
+def test_dp_embeddings_from_the_fused_engram_prep(monkeypatch, fused):
+    """With CPU-offloaded Engram under DP, the token embeddings come from the
+    fused Engram prep program; a step without it looks them up after it."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as module
+
+    ids = SimpleNamespace(device=SimpleNamespace(type="tpu"))
+    positions = torch.arange(2)
+    table = torch.zeros(8, 4).bfloat16()
+    embeddings = torch.arange(8).reshape(2, 4).bfloat16()
+    events = []
+    owner = DeepseekV41Model.__new__(DeepseekV41Model)
+    torch.nn.Module.__init__(owner)
+
+    def prepare(tokens, pos, history, *, stage, embedding):
+        assert tokens is ids and embedding is table
+        events.append("prep")
+        if fused:
+            owner._prep_inputs_embeds = embeddings
+        return None, None
+
+    def lookup(tokens):
+        events.append("lookup")
+        return embeddings
+
+    def synchronize(values, *, wait):
+        assert values[0] is embeddings and wait is False
+        events.append("enqueue")
+
+    def stage(tokens, pos, intermediate, inputs_embeds, history, engram_hashes=None):
+        assert inputs_embeds is embeddings
+        events.append("stage")
+        return inputs_embeds
+
+    owner.additional_config = {}
+    owner.engram_config = None
+    owner.parallel_config = SimpleNamespace(data_parallel_size=8)
+    owner.embed_tokens = SimpleNamespace(
+        tp_size=1, quant_method=UnquantizedEmbeddingMethod(), weight=table
+    )
+    owner.engram_hash = object()
+    owner.use_native_mega_moe = False
+    owner.embed_input_ids = lookup
+    owner._prepare_engram = prepare
+    owner._has_cpu_offloaded_engram = lambda: True
+    owner._ced_enabled = False
+    owner.full_stage = stage
+    monkeypatch.setattr(module, "synchronize_tensors", synchronize)
+    DeepseekV41Model.forward(owner, ids, positions, lookback_token_ids=None)
+    assert events == (
+        ["prep", "enqueue", "stage"]
+        if fused
+        else ["prep", "lookup", "enqueue", "stage"]
+    )
+    assert owner._prep_inputs_embeds is None
+
+
 @pytest.mark.cpu_test
 def test_v41_architecture_registers_vision_wrapper():
     with patch("vllm.model_executor.models.ModelRegistry.register_model") as register:

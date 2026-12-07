@@ -13,6 +13,9 @@ from torch.utils._pytree import tree_leaves
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.forward_context import override_forward_context
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.deepseek_v41.nvidia import model as upstream
 from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
@@ -602,6 +605,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _engrams_in_layers: dict[tuple[int, int], list] | None = None
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
+    # The step's token embeddings from the fused Engram prep program.
+    _prep_inputs_embeds: torch.Tensor | None = None
 
     @cached_property
     def _window_starts_upload(self) -> dict:
@@ -665,6 +670,19 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
         return self._cpu_offloaded_engram_cached
 
+    def _embeds_in_engram_prep(self) -> bool:
+        """TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS: the step's out-of-graph token
+        embedding lookup runs in the fused Engram prep program (one program
+        fewer per decode step) when it is a plain row gather of the table."""
+        return (
+            envs.TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS
+            and envs.TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP
+            and self._has_cpu_offloaded_engram()
+            and self.engram_hash is not None
+            and self.embed_tokens.tp_size == 1
+            and type(self.embed_tokens.quant_method) is UnquantizedEmbeddingMethod
+        )
+
     def _host_hash_inputs(self, input_ids, swa_metadata, lookback_token_ids):
         """CPU ``hash_on_host`` arguments for this step, or None.
 
@@ -722,7 +740,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         *,
         stage: str = "full",
         skip_lookup: bool = False,
+        embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The step's Engram hashes and keep mask. With ``embedding`` (the
+        token embedding table), a step that takes the fused prep also leaves
+        its token embeddings in ``_prep_inputs_embeds``."""
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
         if (
@@ -778,7 +800,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         engram_hashes = self.engram_hash.hash_on_host(*host)
                     engram_mask = ~upstream.image_sentinel_mask(host[0])
                 elif self._fuses_engram_prep(input_ids, swa_metadata):
-                    engram_hashes, engram_mask = self.engram_hash.fused_prep(
+                    prep_args = (
                         input_ids,
                         positions,
                         swa_metadata.query_start_loc,
@@ -787,6 +809,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         swa_metadata.seq_lens.shape[0],
                         self.engram_hash.swa_cache_module.kv_cache.shape[1],
                     )
+                    if embedding is None:
+                        engram_hashes, engram_mask = self.engram_hash.fused_prep(
+                            *prep_args
+                        )
+                    else:
+                        engram_hashes, engram_mask, self._prep_inputs_embeds = (
+                            self.engram_hash.fused_prep_and_embed(embedding, *prep_args)
+                        )
                 else:
                     image_mask = upstream.image_sentinel_mask(input_ids)
                     engram_mask = ~image_mask
@@ -1033,12 +1063,20 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         ):
             # TP1/DP8 full-graph compilation can misinterpret the BF16 tiles
             # of the unsharded embedding lookup. The same lookup is exact
-            # outside the graph. Materialize it before either compiled stage;
-            # retain input_ids for Engram hashing and token-based MoE routing.
-            inputs_embeds = self.embed_input_ids(input_ids)
-            # Enqueue the lookup without blocking CPU Engram preparation behind
-            # the previous chunk. The compiled stage consumes its device buffer.
-            synchronize_tensors((inputs_embeds,), wait=False)
+            # outside the graph, and as the plain row gather the small Engram
+            # prep program runs (test_dsv41_v2_engram_fused_prep.py compares it
+            # bitwise with the eager lookup). Materialize it before either
+            # compiled stage; retain input_ids for Engram hashing and
+            # token-based MoE routing.
+            embedding_in_prep = self._embeds_in_engram_prep()
+            if not embedding_in_prep:
+                inputs_embeds = self.embed_input_ids(input_ids)
+                # Enqueue the lookup without blocking CPU Engram preparation
+                # behind the previous chunk. The compiled stage consumes its
+                # device buffer.
+                synchronize_tensors((inputs_embeds,), wait=False)
+        else:
+            embedding_in_prep = False
         if self._ced_enabled or getattr(self, "_prefix_replay", False):
             context = upstream.get_forward_context()
             metadata = context.attn_metadata
@@ -1075,6 +1113,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 else lambda: plan
             )
         offload_engram = self._has_cpu_offloaded_engram()
+        # Rows a failed earlier step left behind must not serve this one.
+        self._prep_inputs_embeds = None
         if offload_engram:
             input_ids_prep = (
                 input_ids.to(torch.int64)
@@ -1088,11 +1128,18 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 positions,
                 lookback_token_ids,
                 stage="encoder" if self._ced_enabled else "full",
+                embedding=self.embed_tokens.weight if embedding_in_prep else None,
             )
             self._engram_prepared_outside_stage = True
             self._stage_engram_hashes = self._hbm_stage_hashes(
                 prepared_hashes, input_ids
             )
+        if embedding_in_prep:
+            inputs_embeds, self._prep_inputs_embeds = self._prep_inputs_embeds, None
+            if inputs_embeds is None:
+                # The step did not take the fused prep (a prompt step).
+                inputs_embeds = self.embed_input_ids(input_ids)
+            synchronize_tensors((inputs_embeds,), wait=False)
         try:
             if not self._ced_enabled and not getattr(self, "_prefix_replay", False):
                 return self.full_stage(
