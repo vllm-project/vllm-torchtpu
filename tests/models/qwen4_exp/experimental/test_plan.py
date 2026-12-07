@@ -164,6 +164,61 @@ def test_ple_cpu_offload_follows_the_engram_config(monkeypatch):
         plan.unbind()
 
 
+def test_value_matches_features_and_avoids_full_env_scan(monkeypatch):
+    monkeypatch.setattr(plan, "configure_kernels", lambda p=None: None)
+    try:
+        # Unbound: value(k) == features()[k] for every feature.
+        unbound_feats = plan.features()
+        for k, expected in unbound_feats.items():
+            assert plan.value(k) == expected, k
+        with pytest.raises(KeyError):
+            plan.value("NO_SUCH_FEATURE")
+
+        # Bound: value(k) == features()[k] for every feature.
+        plan.bind(_config())
+        bound_feats = plan.features()
+        for k, expected in bound_feats.items():
+            assert plan.value(k) == expected, k
+
+        # Hot-path static lookup must not parse any REFERENCE_ENV entries.
+        parsed: list[str] = []
+        orig_parse = plan._parse_reference_env
+
+        def spy(name, kind, default):
+            parsed.append(name)
+            return orig_parse(name, kind, default)
+
+        monkeypatch.setattr(plan, "_parse_reference_env", spy)
+        assert (
+            plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW")
+            == bound_feats["VLLM_TPU_QWEN4_NGRAM_WINDOW"]
+        )
+        assert (
+            plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
+            == bound_feats["VLLM_TPU_QWEN4_FUSED_PREP"]
+        )
+        assert parsed == []
+
+        # Single REFERENCE_ENV lookup parses only that key.
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "4")
+        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 4
+        assert parsed == ["VLLM_TPU_QSA_MAIN_KV_DCP"]
+
+        # freeze_reads caches REFERENCE_ENV parses on first read.
+        parsed.clear()
+        monkeypatch.setattr(plan, "_frozen", False)
+        monkeypatch.setattr(plan, "_frozen_ref_values", {})
+        plan.freeze_reads()
+        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 4
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
+        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 4
+        assert parsed == ["VLLM_TPU_QSA_MAIN_KV_DCP"]
+    finally:
+        plan.unbind()
+        monkeypatch.setattr(plan, "_frozen", False)
+        monkeypatch.setattr(plan, "_frozen_ref_values", {})
+
+
 def test_compile_key_tells_bound_from_unbound(monkeypatch):
     """A bound plan whose variant names equal `UNBOUND_PLAN` still serves the
     always-served features, so its compile key differs."""
