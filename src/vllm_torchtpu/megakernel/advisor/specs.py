@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, get_args
 
@@ -59,7 +59,10 @@ ProvenanceTag = Literal["DERIVED", "ASSUMED", "MEASURED"]
 ObjectiveMode = Literal["step", "throughput", "both"]
 DispatchRegime = Literal["auto", "zero_floor", "compiled_xla", "unfused_eager"]
 SupportStatus = Literal["baseline", "within_core_limits", "outside_core_limits"]
+StepUnit = Literal["", "per_stage", "e2e"]
+StepFloorKind = Literal["single", "pipeline", "microbatch"]
 VALID_SOURCE_SCOPES: frozenset[str] = frozenset({"", *get_args(FusionScope)})
+VALID_STEP_UNITS: frozenset[str] = frozenset(get_args(StepUnit))
 
 __all__ = [
     "CORE_MODULE_FAMILIES",
@@ -89,6 +92,7 @@ __all__ = [
     "RegimeEntry",
     "RingPlan",
     "ScopeEstimate",
+    "StepFloorKind",
     "SupportStatus",
     "WorkloadSpec",
     "as_mapping",
@@ -287,6 +291,8 @@ class MeasurementsData:
     source_kind: str = "trace"
     source_image: str = ""
     source_scope: str = ""
+    source_pp: int = 1
+    step_unit: StepUnit = ""
     launch_gap_p50_us: float | None = None
     launch_gap_p90_us: float | None = None
     launch_gap_n: int = 0
@@ -312,7 +318,7 @@ def format_measurements_source(measurements: MeasurementsData | None) -> str:
 
 def _parse_measurements_source(
     payload: Mapping[str, object], file_label: str
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, int, StepUnit]:
     """Parse and validate the `source` metadata block in measurements JSON."""
     source_map = optional_mapping(payload.get("source"), "source")
     kind = scalar_str(source_map.get("kind", "trace"), "source.kind")
@@ -324,7 +330,27 @@ def _parse_measurements_source(
             f"source.scope must be one of {sorted(VALID_SOURCE_SCOPES)}, got {scope!r}"
         )
         raise errors.MegakernelConfigError(msg)
-    return f"{kind}:{src_file}", kind, image, scope
+    raw_pp = source_map.get("pp")
+    source_pp = 1 if raw_pp is None else _checked_int(raw_pp, "source.pp", lo=1)
+    raw_step_unit = source_map.get("step_unit")
+    step_unit_raw = (
+        ""
+        if raw_step_unit is None
+        else scalar_str(raw_step_unit, "source.step_unit").strip()
+    )
+    if step_unit_raw == "":
+        step_unit: StepUnit = ""
+    elif step_unit_raw == "per_stage":
+        step_unit = "per_stage"
+    elif step_unit_raw == "e2e":
+        step_unit = "e2e"
+    else:
+        msg = (
+            f"source.step_unit must be one of {sorted(VALID_STEP_UNITS)}, "
+            f"got {step_unit_raw!r}"
+        )
+        raise errors.MegakernelConfigError(msg)
+    return f"{kind}:{src_file}", kind, image, scope, source_pp, step_unit
 
 
 def _parse_one_collective_call(idx: int, entry: Mapping[str, object]) -> CollectiveCall:
@@ -492,8 +518,8 @@ def load_measurements(target: object, *, chip_name: str = "tpu7x") -> Measuremen
             f"expected {MEASUREMENTS_SCHEMA!r}"
         )
         raise errors.MegakernelConfigError(msg)
-    src_desc, src_kind, src_image, src_scope = _parse_measurements_source(
-        payload, file_label
+    src_desc, src_kind, src_image, src_scope, src_pp, src_step_unit = (
+        _parse_measurements_source(payload, file_label)
     )
     lg_p50, lg_p90, lg_n = _parse_nonneg_quantiles(payload, "launch_gap_us")
     head_p50, head_p90, head_n = _parse_nonneg_quantiles(payload, "host_head_us")
@@ -513,6 +539,8 @@ def load_measurements(target: object, *, chip_name: str = "tpu7x") -> Measuremen
         source_kind=src_kind,
         source_image=src_image,
         source_scope=src_scope,
+        source_pp=src_pp,
+        step_unit=src_step_unit,
         launch_gap_p50_us=lg_p50,
         launch_gap_p90_us=lg_p90,
         launch_gap_n=lg_n,
@@ -675,6 +703,46 @@ class WorkloadSpec:
                     val, f"WorkloadSpec.{name}", lo=lo, hi=hi, strict_lo=strict_lo
                 )
 
+    def with_layout(
+        self,
+        layout: ParallelLayout | ParallelismRecommendation,
+        *,
+        override_layer_groups: bool = False,
+    ) -> WorkloadSpec:
+        """Return a copy carrying `layout` axes, groups, and reconciled `kv_split`."""
+        eff_pcp = max(1, layout.pcp) if self.phase in ("prefill", "mixed") else 1
+        eff_dcp = 1 if self.phase == "prefill" else max(1, layout.dcp)
+        eff_tp = (
+            eff_dcp
+            if (layout.tp == 1 and eff_pcp == 1 and eff_dcp > 1)
+            else max(1, layout.tp)
+        )
+        if self.kv_split > 1:
+            if eff_dcp > 1 and eff_tp % eff_dcp == 0:
+                kv_split = eff_dcp
+            elif eff_dcp == 1 and eff_tp % self.kv_split == 0:
+                kv_split = self.kv_split
+            else:
+                kv_split = 1
+        else:
+            kv_split = self.kv_split
+        layer_groups = (
+            layout.layer_groups
+            if override_layer_groups
+            else (layout.layer_groups or self.layer_groups)
+        )
+        return replace(
+            self,
+            tp=layout.tp,
+            ep=layout.ep,
+            dp=layout.dp,
+            pp=layout.pp,
+            dcp=layout.dcp,
+            pcp=layout.pcp,
+            kv_split=kv_split,
+            layer_groups=layer_groups,
+        )
+
 
 @dataclass(frozen=True)
 class ScopeEstimate:
@@ -788,6 +856,7 @@ class AdvisorReport:
     core_ready: bool = False
     core_ready_scope: FusionScope = "per_op"
     layout: str = ""
+    step_floor_kind: StepFloorKind = "single"
     measurements_source: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, object]:
@@ -816,6 +885,7 @@ class LayerGroupCandidate:
     step_achievable_us: float
     step_upper_us: float
     is_listed: bool = False
+    moe_mode: MoEMode = "masked_on_chip"
 
 
 @dataclass(frozen=True)
@@ -939,6 +1009,7 @@ class RegimeEntry:
     core_blockers: tuple[str, ...] = ()
     core_ready: bool = False
     core_ready_scope: FusionScope = "per_op"
+    step_floor_kind: StepFloorKind = "single"
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `RegimeEntry` to a JSON-compatible dictionary."""
