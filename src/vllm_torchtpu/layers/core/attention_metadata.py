@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -248,6 +249,12 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # SharedFeatures.steady_decode_metadata, for model metadata builders that
+    # reuse walk products while the step repeats: the device seq_lens bounds
+    # (`steady_decode_metadata.walk_seq_bounds`) of a steady-decode candidate
+    # (None otherwise) and whether this chunk hit the steady cache.
+    steady_walk_bounds: tuple | None = None
+    steady_hit: bool = False
 
 
 def _gather_prefill_ckpt_ids(
@@ -749,6 +756,7 @@ def stage_block_table_uploads(
     ctx: AttentionMetadataBuilderContext,
     num_reqs_padded: int,
     gids: set[int] | None = None,
+    stage: Callable[[tuple[int, ...], torch.Tensor], torch.Tensor] | None = None,
 ) -> None:
     """One batched H2D transfer for every block table a walk will build.
 
@@ -758,6 +766,11 @@ def stage_block_table_uploads(
     per build). `gids` limits staging to a subset of groups; None stages every
     group. Dummy runs stage the same layout zero-filled so warmup dispatches
     the program sequence serving will. Views die with the per-chunk context.
+
+    ``stage(walk, host)`` uploads the packed CPU buffer (default:
+    `stage_h2d_upload`); ``walk`` is the walk's kv cache group ids in order.
+    A caller may return an earlier upload of identical bytes for the same walk
+    instead, since the staged tables are only read downstream.
     """
     if not runner.attn_groups:
         # Pre-initialization dummy runs build metadata before the KV cache
@@ -803,7 +816,10 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = stage_h2d_upload(runner, flat)
+    if stage is None:
+        staged_dev = stage_h2d_upload(runner, flat)
+    else:
+        staged_dev = stage(tuple(e[0] for e in entries), flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

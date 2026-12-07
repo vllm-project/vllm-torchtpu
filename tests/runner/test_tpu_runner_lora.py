@@ -62,7 +62,9 @@ def test_each_chunk_maps_its_own_requests_padded_to_what_the_graph_reads():
             runner, _scheduler_output(scheduled), start_index, num_decode_reqs=4
         )
         logits_indices, end_index = prepared[1], prepared[4]
-        graph_lengths.append((runner.input_ids.shape[0], logits_indices.shape[0]))
+        graph_lengths.append(
+            (runner._step_input_ids_cpu.shape[0], logits_indices.shape[0])
+        )
         start_index = end_index
 
     assert [(prompt, token) for prompt, token, _ in calls] == [
