@@ -152,6 +152,21 @@ _ROUTE_PLAN_KERNEL = envs.TPU_MOE_ROUTE_PLAN_KERNEL
 # Fixed at import: the route-plan fold also takes sublane-tiled token counts
 # up to this many tokens (0 = off).
 _FOLD_SUBLANE = envs.TPU_MOE_DECODE_STREAM_FOLD_SUBLANE if _ROUTE_PLAN_KERNEL else 0
+
+
+def _parse_fold_ragged(raw: str | None) -> frozenset[int]:
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED: comma/slash list of token counts."""
+    items = (raw or "").replace("/", ",").split(",")
+    return frozenset(int(x) for x in items if x.strip())
+
+
+# Fixed at import: sublane-tiled buckets the route-plan fold also takes, by
+# exact token count, on top of the TPU_MOE_DECODE_STREAM_FOLD_SUBLANE bound.
+_FOLD_RAGGED = (
+    _parse_fold_ragged(envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED)
+    if _ROUTE_PLAN_KERNEL
+    else frozenset()
+)
 if _ROUTE_PLAN_KERNEL:
     logger.warning(
         "TPU_MOE_ROUTE_PLAN_KERNEL=1 on: EP one-hot MoE routing metadata from "
@@ -1407,7 +1422,7 @@ def fused_moe_func(
         topk_weights = weights_flat.reshape(num_tokens, topk)
 
     fold_sublane = (
-        0 < num_tokens <= _FOLD_SUBLANE
+        (0 < num_tokens <= _FOLD_SUBLANE or num_tokens in _FOLD_RAGGED)
         and num_tokens % 128  # whole-lane buckets take the fold as before
         and experts_start is not None
         and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0], sublane=True)
