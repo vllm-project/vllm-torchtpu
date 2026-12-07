@@ -52,7 +52,13 @@ from .emit import (
     format_solve_json,
     slice_per_concurrency,
 )
+from .families import (
+    attach_reference_report,
+    parse_layout,
+    reference_layout_report,
+)
 from .geometry import (
+    ModelGeometry,
     UnsupportedArchitectureError,
     config_has_routed_experts,
     from_hf_config,
@@ -81,12 +87,16 @@ from .solver import (
     SolveOptions,
     TrafficScenario,
     build_example_scenario,
+    explain_layout_rejection,
+    resolve_solve_topologies,
     solve_serving_plan,
 )
 from .step import FloorOptions, SpecShape, spec_cycle_floor, step_floor
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from .schema import ReferenceLayoutReport
 
 _DTYPE_BYTES_TOL: float = 1e-12
 
@@ -424,8 +434,9 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Keep at most top-K ranked candidates per concurrency (frontier "
-            "preserves the full Pareto set)."
+            "Keep at most top-K ranked rows per concurrency (tables, ceiling, "
+            "concurrency_top_k) and at most top-K global top_layouts in top_k "
+            "(frontier preserves the full Pareto set)."
         ),
     )
     parser.add_argument(
@@ -469,6 +480,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Write an offline HTML report to PATH.",
+    )
+    solve_parser.add_argument(
+        "--reference-layout",
+        default=None,
+        help=(
+            "Compare a reference layout (e.g. 'TP8 x EP8' or "
+            "'P: PP4 / D: TP8') against solver candidates."
+        ),
     )
 
     ceiling_parser = sub.add_parser(
@@ -784,6 +803,7 @@ def _parse_pd_ratio(
 def _write_solve_text_output(
     serving_plan: ServingPlan,
     dtypes: Dtypes | None = None,
+    ref_report: ReferenceLayoutReport | None = None,
     *,
     top_k: int | None = None,
 ) -> int:
@@ -855,6 +875,7 @@ def _write_solve_text_output(
                 f"{record.request_rate_per_instance:>9.3f}  "
                 f"{ttft_text}  {tpot_text}\n"
             )
+    _write_reference_summary(ref_report)
     return 0
 
 
@@ -907,28 +928,38 @@ def _dispatch_solve(
     chip, custom_topos = _resolve_chip_and_topos(args)
     chip = _apply_chip_overrides(chip, args)
     resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
+    if args.cmd == "solve" and args.reference_layout is not None:
+        try:
+            parse_layout(args.reference_layout)
+        except ValueError as err:
+            parser.error(f"invalid --reference-layout: {err}")
+    geometry = from_hf_config(config, model_ref=model_ref)
+    solve_opts = SolveOptions(
+        mode=args.mode,
+        max_chips=args.max_chips,
+        max_instances=args.max_instances,
+        hbm_reserve_gb=args.hbm_reserve_gb,
+        topologies=tuple(custom_topos.values()) if custom_topos else None,
+        sort_by=args.sort_by,
+        include_pairs=include_pairs,
+        prefill_topology=args.prefill_topology,
+        decode_topology=args.decode_topology,
+        pd_ratio=pd_ratio,
+        hbm_utilization=args.hbm_utilization,
+    )
     serving_plan = solve_serving_plan(
-        from_hf_config(config, model_ref=model_ref),
+        geometry,
         resolved_dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode=args.mode,
-            max_chips=args.max_chips,
-            max_instances=args.max_instances,
-            hbm_reserve_gb=args.hbm_reserve_gb,
-            topologies=tuple(custom_topos.values()) if custom_topos else None,
-            sort_by=args.sort_by,
-            include_pairs=include_pairs,
-            prefill_topology=args.prefill_topology,
-            decode_topology=args.decode_topology,
-            pd_ratio=pd_ratio,
-            hbm_utilization=args.hbm_utilization,
-        ),
+        solve_opts,
     )
     if args.cmd == "ceiling":
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
     model_source = args.model if args.model is not None else (model_ref or args.config)
+    ref_report = _build_reference_report_for_cli(
+        args.reference_layout, geometry, serving_plan, chip, solve_opts
+    )
     payload = (
         build_solve_payload(
             serving_plan,
@@ -941,13 +972,59 @@ def _dispatch_solve(
         if (args.html is not None or args.json)
         else None
     )
+    if payload is not None and ref_report is not None:
+        payload = attach_reference_report(payload, ref_report)
     if args.html is not None and payload is not None:
         write_html(payload, args.html)
     if args.json and payload is not None:
         sys.stdout.write(format_solve_json(payload) + "\n")
         return 0
     return _write_solve_text_output(
-        serving_plan, dtypes=resolved_dtypes, top_k=args.top_k
+        serving_plan,
+        dtypes=resolved_dtypes,
+        ref_report=ref_report,
+        top_k=args.top_k,
+    )
+
+
+def _build_reference_report_for_cli(
+    ref_layout: str | None,
+    geometry: ModelGeometry,
+    serving_plan: ServingPlan,
+    chip: ChipSpec,
+    solve_opts: SolveOptions,
+) -> ReferenceLayoutReport | None:
+    """Build optional reference-layout diagnostic report for solve CLI."""
+    if ref_layout is None:
+        return None
+    resolved_ref = parse_layout(ref_layout)
+    topos = resolve_solve_topologies(solve_opts, chip=chip)
+    rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
+    return reference_layout_report(
+        serving_plan,
+        ref_layout,
+        rejected_by,
+    )
+
+
+def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
+    """Write reference-layout summary line to stdout in text mode."""
+    if ref_report is None:
+        return
+    if ref_report["found"]:
+        concurrency = ref_report["concurrency"]
+        concurrency_part = f"c={concurrency}, " if concurrency is not None else ""
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: "
+            f"{concurrency_part}"
+            f"tpot_bound_rank={ref_report['rank_by_tpot_bound']}/"
+            f"{ref_report['candidates']}, "
+            f"tput_rank={ref_report['rank_by_estimated_throughput']}/"
+            f"{ref_report['candidates']}\n"
+        )
+        return
+    sys.stdout.write(
+        f"reference {ref_report['layout']}: not found ({ref_report['rejected_by']})\n"
     )
 
 
