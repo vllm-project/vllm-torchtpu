@@ -14,6 +14,7 @@
 """The MiniMax config hook fills the Raiden connector's host-store tuning keys
 from the served reference's env flags and always-on values."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -149,10 +150,10 @@ def test_multi_connector_child(env):
         )
     )
     hooks._raiden_host_store_defaults(config)
-    assert (
-        HostStoreTuning.from_extra_config(child["kv_connector_extra_config"])
-        == _REF_C64
-    )
+    # No staging rows in the child's extra config: no staged-rescue keys.
+    assert HostStoreTuning.from_extra_config(
+        child["kv_connector_extra_config"]
+    ) == dataclasses.replace(_REF_C64, staged_rescue=False, staged_rescue_split=False)
 
 
 def test_other_connectors_untouched(env):
@@ -165,3 +166,21 @@ def test_other_connectors_untouched(env):
     hooks._raiden_host_store_defaults(config)
     assert config.kv_transfer_config.kv_connector_extra_config == {}
     hooks._raiden_host_store_defaults(_config(None))  # no connector: no-op
+
+
+@pytest.mark.parametrize("staging", [None, 0, "0"])
+def test_staged_rescue_needs_staging_rows(env, staging):
+    """The r5 line: staged-rescue flags on, no staging rows. The connector
+    rejects staged_rescue without staging_blocks, so the hook leaves both
+    staged-rescue keys out and fills the rest."""
+    env(_C48_R5C2)
+    extra = {k: v for k, v in _SERVED_EXTRA.items() if k != "staging_blocks"}
+    if staging is not None:
+        extra["staging_blocks"] = staging
+    config = _config(_raiden(extra))
+    hooks._raiden_host_store_defaults(config)
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    assert "staged_rescue" not in extra and "staged_rescue_split" not in extra
+    assert HostStoreTuning.from_extra_config(extra) == dataclasses.replace(
+        _REF_C48_R5C2, staged_rescue=False, staged_rescue_split=False
+    )
