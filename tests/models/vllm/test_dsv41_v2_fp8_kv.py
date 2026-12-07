@@ -2,7 +2,6 @@
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 import torch
 
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.attention_kernels import compact_records
@@ -10,8 +9,6 @@ from vllm_torchtpu.models.vllm.deepseek_v41.v2.cache import (
     PagedCacheRows,
     scatter_cache_values,
 )
-
-pytestmark = pytest.mark.usefixtures("cpu_engram_transfer")
 
 
 def _latent(n, seed=0):
@@ -36,9 +33,9 @@ def test_companion_scatter_places_slot_by_row():
 def test_paged_cache_rows_pages_match_row_indices():
     pages, block = 3, 4
     raw = torch.zeros((pages * block * 2, 128), dtype=torch.int32)
-    rope = torch.zeros((raw.shape[0] // 4, 128), dtype=torch.int32)
+    scale = torch.zeros((raw.shape[0],), dtype=torch.float32)
     layout = ((pages, block, 512), torch.uint8, 2 * block * 512, block * 512)
-    cache = PagedCacheRows(raw, layout, rope)
+    cache = PagedCacheRows(raw, layout, scale)
     table = torch.tensor([[2, 0], [1, 2]])
     physical = cache.pages(table)
     for request in range(2):
@@ -49,7 +46,7 @@ def test_paged_cache_rows_pages_match_row_indices():
             assert int(got) == int(expected)
     # A layer offset that is not a whole page cannot be expressed as pages.
     odd = ((pages, block, 512), torch.uint8, 2 * block * 512, 2 * 512)
-    assert PagedCacheRows(raw, odd, rope).pages(table) is None
+    assert PagedCacheRows(raw, odd, scale).pages(table) is None
 
 
 def test_compact_records_moves_invalid_to_tail():
@@ -97,7 +94,7 @@ def test_parallel_engram_embedding_cpu_offload_and_row_slice(monkeypatch):
 
     head_sizes = (16, 16, 16, 16)
     num_embeddings = sum(head_sizes)
-    dim = 64
+    dim = 256
 
     with torch.device("meta"):
         monkeypatch.setenv("TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD", "1")
@@ -140,29 +137,24 @@ def test_parallel_engram_embedding_cpu_offload_and_row_slice(monkeypatch):
     emb_cpu.lookup(indices, out_cpu)
     assert torch.equal(out_dev, out_cpu)
 
-    # Also exercise Engram._init_staging + Engram.prepare_embeddings: the host
-    # gathers raw FP8/scale bytes (invalid rows get the sentinel scale;
-    # invalid raw bytes may contain FP8 NaN 0x7F) and _ready_rows
-    # unpacks the int32 staging and dequantizes it, bitwise equal to the
-    # host-dequant lookup.
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.engram import _INVALID_SCALE
-
+    # Also exercise Engram._init_staging + Engram.publish_host_table: the native
+    # HostRowChannel worker gathers 256-byte FP8 rows and pairs them with
+    # HBM-resident scales, bitwise equal to the host-dequant lookup.
     engram_stub = object.__new__(Engram)
     torch.nn.Module.__init__(engram_stub)
+    engram_stub.layer_hash_index = 0
     engram_stub.embed_tokens = emb_cpu
     Engram._init_staging(engram_stub, max_tokens=5, head_dim=dim)
-    assert engram_stub._staged_raw is not None
-    engram_stub._host_packed_buf.fill_(0x7F)
-    engram_stub._host_scale.fill_(200)
-    packed_bytes = indices.shape[0] * emb_cpu.part_n_hash_cols * (dim + dim // 32)
-    untouched_tail = engram_stub._host_packed_buf[packed_bytes:].clone()
-    engram_stub.prepare_embeddings(indices)
-    got = engram_stub._ready_rows(indices.shape[0])
-    assert torch.equal(got.view(torch.int16), out_cpu.view(torch.int16))
-    assert engram_stub._active_raw.shape[0] == indices.shape[0]
-    assert torch.all(engram_stub._host_scale[2, 1] == _INVALID_SCALE)
-    assert engram_stub._host_scale.shape[0] == indices.shape[0]
-    assert torch.equal(engram_stub._host_packed_buf[packed_bytes:], untouched_tail)
+    engram_stub._uses_hbm = False
+    assert engram_stub.publish_host_table(device="cpu", rank=0)
+    try:
+        anchor = torch.zeros((indices.shape[0], 8), dtype=torch.bfloat16)
+        anchor = engram_stub.prefetch_host(indices, before=anchor)
+        anchor = engram_stub.prefetch_h2d(after=anchor)
+        got, _ = engram_stub._finish_host_prefetch(after=anchor)
+        assert torch.equal(got.view(torch.int16), out_cpu.view(torch.int16))
+    finally:
+        engram_stub.close_host_channel()
 
 
 def test_dequant_fp8_rows_matches_exp2_lookup_bitwise():

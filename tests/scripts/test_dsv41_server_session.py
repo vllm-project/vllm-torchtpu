@@ -327,8 +327,8 @@ def test_ci_launch_and_optional_profile_share_one_server(
         assert manifest["moe_eplb_dynamic"] is True
         assert manifest["packages"]["tpu-sync-torch"] == "1"
     assert manifest["serialization"] == "enabled"
-    assert manifest["engram_transfer"] == "raw_dma"
-    assert manifest["identity"]["engram_transfer"] == "raw_dma"
+    assert manifest["engram_transfer"] == "host_row_channel"
+    assert manifest["identity"]["engram_transfer"] == "host_row_channel"
     assert manifest["identity"]["model_weights"] == (model_uri or str(tmp_path))
     command = starts[0]
     assert json.loads(command[command.index("--compilation-config") + 1]) == {

@@ -280,7 +280,7 @@ def main() -> None:
         "cache_mode": "fresh per host",
         "parallel_precompile_override": env.get("TPU_PARALLEL_PRECOMPILE"),
         "serialization": "enabled",
-        "engram_transfer": "raw_dma",
+        "engram_transfer": "host_row_channel",
         "tier2": "disabled (public and internal)",
         "packages": {
             name: importlib.metadata.version(name)
@@ -315,7 +315,7 @@ def main() -> None:
     model = Path(env["MODEL_PATH"])
     identity = {
         "scenario": args.scenario,
-        "engram_transfer": "raw_dma",
+        "engram_transfer": "host_row_channel",
         "compile_sizes": buckets,
         "packages": manifest["packages"],
         "torchtpu": source_identity(

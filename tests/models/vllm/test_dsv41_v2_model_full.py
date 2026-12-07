@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""100% full-module line and branch coverage tests for DeepSeek-V4.1
-v2/model.py and v2/host_engram.py.
-
-Covers all lines and branch decision points in:
-- src/vllm_torchtpu/models/vllm/deepseek_v41/v2/host_engram.py (lines 1-82)
-- src/vllm_torchtpu/models/vllm/deepseek_v41/v2/model.py (lines 1-758)
-"""
+"""Full-module line and branch coverage tests for DeepSeek-V4.1 v2/model.py."""
 
 from __future__ import annotations
 
@@ -17,7 +11,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 import torch
 
@@ -28,15 +21,8 @@ os.environ.setdefault("TPU_SKIP_MDS_QUERY", "true")
 from vllm.config import CompilationMode
 from vllm.models.deepseek_v41.nvidia import vl_model as upstream_vl
 
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import DecoderReplayPlan
-from vllm_torchtpu.models.vllm.deepseek_v41.v2.host_engram import (
-    HOST_ENGRAM_KEY,
-    HostEngramInputs,
-    capture_host_engram_inputs,
-    install_host_engram_inputs,
-)
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
     DeepseekV41DecoderLayer,
     DeepseekV41DecoderStage,
@@ -49,7 +35,6 @@ from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
     _StageBase,
     _use_sequence_parallel,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 # ==============================================================================
 # Helper Mock Factories
@@ -70,26 +55,6 @@ class _FakeAttnMeta:
     query_start_loc: Any = None
     seq_lens: Any = None
     block_tables: Any = None
-
-
-def _mock_runner(
-    seq_lens: list[int],
-    num_prompt: list[int],
-    kind: SequenceLayoutKind = SequenceLayoutKind.ALL,
-    has_plan: bool = True,
-) -> SimpleNamespace:
-    plan = SimpleNamespace(kind=kind) if has_plan else None
-    return SimpleNamespace(
-        _last_sequence_layout_plan=plan,
-        input_batch=SimpleNamespace(num_prompt_tokens=np.array(num_prompt)),
-        seq_lens_np=np.array(seq_lens),
-        input_ids_cpu=torch.tensor([1, 2, 3, 4], dtype=torch.int32),
-        positions_cpu=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
-        query_start_loc_cpu=torch.tensor([0, 2, 4], dtype=torch.int32),
-        lookback_token_ids=SimpleNamespace(
-            cpu=torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
-        ),
-    )
 
 
 def _mock_vllm_config(
@@ -132,102 +97,6 @@ def _mock_vllm_config(
         speculative_config=speculative_config,
         kernel_config=kernel_config,
     )
-
-
-# ==============================================================================
-# 1. Tests for host_engram.py
-# ==============================================================================
-
-
-class TestHostEngram:
-    def test_host_engram_inputs_dataclass(self) -> None:
-        inputs = HostEngramInputs(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.tensor([0, 1]),
-            query_start_loc=torch.tensor([0, 2]),
-            lookback_token_ids=torch.tensor([[10]]),
-            all_prompt=True,
-        )
-        assert inputs.all_prompt is True
-        assert inputs.input_ids.shape == (2,)
-
-    def test_capture_host_engram_inputs_none_when_no_plan(self) -> None:
-        runner = _mock_runner([2, 2], [5, 5], has_plan=False)
-        assert capture_host_engram_inputs(runner, 2) is None
-
-    def test_capture_host_engram_inputs_none_when_kind_not_all(self) -> None:
-        other_kind = next(
-            k for k in SequenceLayoutKind if k is not SequenceLayoutKind.ALL
-        )
-        runner = _mock_runner([2, 2], [5, 5], kind=other_kind)
-        assert capture_host_engram_inputs(runner, 2) is None
-
-    def test_capture_host_engram_inputs_all_prompt_true_and_false(self) -> None:
-        runner_prompt = _mock_runner([2, 3], [5, 5])
-        captured_prompt = capture_host_engram_inputs(runner_prompt, 2)
-        assert captured_prompt is not None
-        assert captured_prompt.all_prompt is True
-        assert torch.equal(captured_prompt.input_ids, runner_prompt.input_ids_cpu)
-        assert torch.equal(captured_prompt.positions, runner_prompt.positions_cpu)
-        assert torch.equal(
-            captured_prompt.query_start_loc, runner_prompt.query_start_loc_cpu
-        )
-        assert torch.equal(
-            captured_prompt.lookback_token_ids, runner_prompt.lookback_token_ids.cpu
-        )
-
-        runner_decode = _mock_runner([6, 3], [5, 5])
-        captured_decode = capture_host_engram_inputs(runner_decode, 2)
-        assert captured_decode is not None
-        assert captured_decode.all_prompt is False
-
-    def test_install_host_engram_inputs_lifecycle_and_idempotency(self) -> None:
-        orig_fn = TPUModelRunner._prepare_lookback_token_ids
-
-        def dummy_prepare(self: object, num_reqs: int) -> torch.Tensor:
-            return torch.tensor([123])
-
-        try:
-            TPUModelRunner._prepare_lookback_token_ids = dummy_prepare
-
-            mock_ctx = SimpleNamespace(additional_kwargs={})
-            mock_runner_inst = _mock_runner([2], [5])
-            mock_is_avail = MagicMock(return_value=True)
-
-            with (
-                patch(
-                    "vllm_torchtpu.models.vllm.deepseek_v41.v2.host_engram.is_forward_context_available",
-                    mock_is_avail,
-                ),
-                patch(
-                    "vllm_torchtpu.models.vllm.deepseek_v41.v2.host_engram.get_forward_context",
-                    return_value=mock_ctx,
-                ),
-            ):
-                # First install
-                install_host_engram_inputs()
-                wrapped = TPUModelRunner._prepare_lookback_token_ids
-                assert getattr(wrapped, "_deepseek_v41_host_engram", False) is True
-
-                # Idempotent second install does not re-wrap
-                install_host_engram_inputs()
-                assert TPUModelRunner._prepare_lookback_token_ids is wrapped
-
-                # Execution with forward context available
-                res = TPUModelRunner._prepare_lookback_token_ids(mock_runner_inst, 1)
-                assert torch.equal(res, torch.tensor([123]))
-                assert HOST_ENGRAM_KEY in mock_ctx.additional_kwargs
-                assert isinstance(
-                    mock_ctx.additional_kwargs[HOST_ENGRAM_KEY], HostEngramInputs
-                )
-
-                # Execution without forward context available (covers 74->78 branch)
-                mock_is_avail.return_value = False
-                res2 = TPUModelRunner._prepare_lookback_token_ids(mock_runner_inst, 1)
-                assert torch.equal(res2, torch.tensor([123]))
-
-        finally:
-            TPUModelRunner._prepare_lookback_token_ids = orig_fn
 
 
 # ==============================================================================
@@ -444,9 +313,7 @@ class TestStageClasses:
             1, 2, intermediate_tensors=3, inputs_embeds=4, lookback_token_ids=5
         )
         assert res == "full_res"
-        owner._forward_stage.assert_called_once_with(
-            1, 2, 3, 4, 5, stage="full", engram_hashes=None
-        )
+        owner._forward_stage.assert_called_once_with(1, 2, 3, 4, 5, stage="full")
 
     def test_encoder_stage_forward(self) -> None:
         owner = SimpleNamespace(_forward_stage=MagicMock(return_value="enc_res"))
@@ -458,9 +325,7 @@ class TestStageClasses:
             1, 2, intermediate_tensors=3, inputs_embeds=4, lookback_token_ids=5
         )
         assert res == "enc_res"
-        owner._forward_stage.assert_called_once_with(
-            1, 2, 3, 4, 5, stage="encoder", engram_hashes=None
-        )
+        owner._forward_stage.assert_called_once_with(1, 2, 3, 4, 5, stage="encoder")
 
     def test_decoder_stage_forward(self) -> None:
         owner = SimpleNamespace(_forward_stage=MagicMock(return_value="dec_res"))
@@ -481,7 +346,7 @@ class TestStageClasses:
 
 
 class TestModelEngramMethods:
-    def _create_mock_model(self, *, cpu_offload: bool = True) -> DeepseekV41Model:
+    def _create_mock_model(self, *, cpu_offload: bool = False) -> DeepseekV41Model:
         model = DeepseekV41Model.__new__(DeepseekV41Model)
         torch.nn.Module.__init__(model)
         model.start_layer = 0
@@ -503,9 +368,7 @@ class TestModelEngramMethods:
         hash_state.lookback_depth = 2
         hash_state.multipliers = torch.zeros((4,))
         hash_state.ensure_cache = MagicMock(return_value=True)
-        hash_state.hash_on_host = MagicMock(
-            return_value=torch.ones((2, 4, 1), dtype=torch.int32)
-        )
+        hash_state.fuses_dead_masks = MagicMock(return_value=False)
         hash_state.return_value = torch.ones((2, 4, 1), dtype=torch.int32)
         hash_state.dummy_hashes = MagicMock(
             return_value=(
@@ -528,66 +391,60 @@ class TestModelEngramMethods:
         model_no_engram.layers = [SimpleNamespace()]
         assert model_no_engram._has_cpu_offloaded_engram() is False
 
-    def test_host_hash_inputs_branches(self) -> None:
+    def test_publish_engram_tables_builds_schedule_and_hooks(self) -> None:
+        from vllm_torchtpu.models.vllm.deepseek_v41.v2.engram import Engram
+
         model = self._create_mock_model(cpu_offload=True)
-        input_ids = torch.tensor([1, 2], dtype=torch.int32)
-        swa_meta = SimpleNamespace(
-            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
-            block_tables=None,
-        )
-        lookback = torch.tensor([[10, 11]], dtype=torch.int32)
+        fake_attn = torch.nn.Identity()
 
-        # 1. lookback is None
-        assert model._host_hash_inputs(input_ids, swa_meta, None) is None
+        class _StubEngram(Engram):
+            def __init__(self, hash_idx: int, dp_size: int):
+                torch.nn.Module.__init__(self)
+                self.layer_hash_index = hash_idx
+                self.embed_tokens = SimpleNamespace(dp_size=dp_size)
 
-        # 2. torch.compiler.is_compiling() is True
-        with patch("torch.compiler.is_compiling", return_value=True):
-            assert model._host_hash_inputs(input_ids, swa_meta, lookback) is None
+            def publish_host_table(self, *, device=None, rank=0):
+                self._published_rank = rank
+                return True
 
-        # 3. Not cpu offloaded
-        with patch.object(model, "_has_cpu_offloaded_engram", return_value=False):
-            assert model._host_hash_inputs(input_ids, swa_meta, lookback) is None
+        e1 = _StubEngram(0, 8)
+        e3 = _StubEngram(1, 8)
+        model.start_layer = 0
+        model.end_layer = 4
+        model.layers = [
+            SimpleNamespace(attn=fake_attn, engram=None),
+            SimpleNamespace(attn=torch.nn.Identity(), engram=e1),
+            SimpleNamespace(attn=torch.nn.Identity(), engram=None),
+            SimpleNamespace(attn=torch.nn.Identity(), engram=e3),
+        ]
 
-        # 4. host is None
-        mock_ctx = SimpleNamespace(additional_kwargs={})
         with patch(
-            "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-            return_value=mock_ctx,
+            "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.get_engram_dp_group",
+            return_value=SimpleNamespace(rank_in_group=5),
         ):
-            assert model._host_hash_inputs(input_ids, swa_meta, lookback) is None
+            host_engrams = model.publish_engram_tables()
+            assert set(host_engrams) == {1, 3}
+            assert model._engram_dp_size == 8
+            assert e1._published_rank == 5
+            assert e3._published_rank == 5
+            # Layer 0's attn receives the sublayer H2D trigger hook for Layer 1.
+            assert len(fake_attn._forward_hooks) == 1
+            # Idempotent second call returns cached dict.
+            assert model.publish_engram_tables() is host_engrams
 
-        # 5. host is not all_prompt
-        mock_ctx.additional_kwargs[HOST_ENGRAM_KEY] = HostEngramInputs(
-            input_ids=input_ids,
-            positions=torch.tensor([0, 1]),
-            query_start_loc=swa_meta.query_start_loc,
-            lookback_token_ids=lookback,
-            all_prompt=False,
-        )
-        with patch(
-            "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-            return_value=mock_ctx,
-        ):
-            assert model._host_hash_inputs(input_ids, swa_meta, lookback) is None
+        # Inconsistent DP sizes across layers raises ValueError.
+        bad_model = self._create_mock_model(cpu_offload=True)
+        bad_model.start_layer = 0
+        bad_model.end_layer = 3
+        bad_model.layers = [
+            SimpleNamespace(attn=torch.nn.Identity(), engram=None),
+            SimpleNamespace(attn=torch.nn.Identity(), engram=_StubEngram(0, 8)),
+            SimpleNamespace(attn=torch.nn.Identity(), engram=_StubEngram(1, 4)),
+        ]
+        with pytest.raises(ValueError, match="Inconsistent Engram DP sizes"):
+            bad_model.publish_engram_tables()
 
-        # 6. Valid host inputs
-        mock_ctx.additional_kwargs[HOST_ENGRAM_KEY] = HostEngramInputs(
-            input_ids=input_ids,
-            positions=torch.tensor([0, 1]),
-            query_start_loc=swa_meta.query_start_loc,
-            lookback_token_ids=lookback,
-            all_prompt=True,
-        )
-        with patch(
-            "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-            return_value=mock_ctx,
-        ):
-            res = model._host_hash_inputs(input_ids, swa_meta, lookback)
-            assert res is not None
-            assert len(res) == 6
-            assert torch.equal(res[0], input_ids)
-
-    def test_prepare_engram_early_exits_and_skip_lookup(self) -> None:
+    def test_prepare_engram_early_exits(self) -> None:
         model = self._create_mock_model(cpu_offload=True)
         pos = torch.tensor([0, 1], dtype=torch.int64)
 
@@ -615,35 +472,8 @@ class TestModelEngramMethods:
             torch.tensor([1, 2]), pos, None, stage="full"
         ) == (None, None)
 
-        # 5. skip_lookup is True
-        input_ids = torch.tensor([1, 2], dtype=torch.int32)
-        swa_meta = SimpleNamespace(
-            query_start_loc=torch.tensor([0, 2]),
-            seq_lens=torch.tensor([2]),
-            block_tables=None,
-        )
-        mock_ctx = SimpleNamespace(
-            attn_metadata={"swa_0": swa_meta}, additional_kwargs={}
-        )
-        with (
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.is_forward_context_available",
-                return_value=True,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-                return_value=mock_ctx,
-            ),
-        ):
-            hashes, mask = model._prepare_engram(
-                input_ids, pos, None, stage="full", skip_lookup=True
-            )
-            assert hashes is not None
-            assert hashes.shape == (2, 4, 1)
-            assert mask is not None
-
     def test_prepare_engram_lookback_handling_and_dp_dummy_hashes(self) -> None:
-        model = self._create_mock_model(cpu_offload=True)
+        model = self._create_mock_model(cpu_offload=False)
         pos = torch.tensor([0, 1], dtype=torch.int64)
         input_ids = torch.tensor([1, 2], dtype=torch.int32)
         swa_meta = SimpleNamespace(
@@ -673,7 +503,7 @@ class TestModelEngramMethods:
             model._prepare_engram(input_ids, pos, None, stage="full")
 
         # 2. lookback is None with use_slot_cache=True -> creates dummy
-        # lookback and calls hash
+        # lookback and calls hash + device prepare_embeddings
         model.engram_hash.use_slot_cache = True
         with (
             patch(
@@ -699,6 +529,7 @@ class TestModelEngramMethods:
         ):
             hashes, mask = model._prepare_engram(input_ids, pos, None, stage="full")
             assert hashes is not None
+            assert mask is not None
             model.layers[0].engram.prepare_embeddings.assert_called_once()
 
         # 3. attn_metadata is a list (ubatch wrapper)
@@ -731,7 +562,7 @@ class TestModelEngramMethods:
                 return_value=torch.zeros((2, 4, 1)),
             ),
         ):
-            hashes, mask = model._prepare_engram(
+            hashes, _ = model._prepare_engram(
                 input_ids, pos, torch.tensor([[10, 11]]), stage="full"
             )
             assert hashes is not None
@@ -758,15 +589,13 @@ class TestModelEngramMethods:
                 return_value=torch.zeros((2, 4, 1)),
             ),
         ):
-            hashes, mask = model._prepare_engram(input_ids, pos, None, stage="full")
+            hashes, _ = model._prepare_engram(input_ids, pos, None, stage="full")
             assert hashes is not None
             model.engram_hash.dummy_hashes.assert_called_once()
 
-        # 5. The host collective already returns CPU hashes; do not copy again.
-        model.engram_hash.ensure_cache.return_value = True
-        gathered_hashes = torch.zeros((2, 4, 1), dtype=torch.int32)
-        prepared = model.layers[0].engram.prepare_embeddings
-        prepared.reset_mock()
+        # 5. Host-offloaded layers skip eager prepare_embeddings (handled by
+        # HostRowChannel prefetch inside _forward_stage).
+        model_host = self._create_mock_model(cpu_offload=True)
         with (
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.is_forward_context_available",
@@ -784,59 +613,14 @@ class TestModelEngramMethods:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model._cache_slots",
                 return_value=None,
             ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.gather_engram_hashes",
-                return_value=gathered_hashes,
-            ),
-            patch.object(
-                gathered_hashes, "to", wraps=gathered_hashes.to
-            ) as gathered_to,
         ):
-            model._prepare_engram(
+            h_host, _ = model_host._prepare_engram(
                 input_ids, pos, torch.tensor([[10, 11]]), stage="full"
             )
-            gathered_to.assert_not_called()
-            prepared.assert_called_once()
-            torch.testing.assert_close(
-                prepared.call_args.args[0], gathered_hashes[:, 0]
-            )
-
-        # 6. host is not None calls hash_on_host (line 270) and layer with no
-        # engram (branch 303->301)
-        model_host = self._create_mock_model(cpu_offload=True)
-        model_host.layers.append(SimpleNamespace(engram=None))
-        model_host.end_layer = 2
-        model_host._host_hash_inputs = MagicMock(
-            return_value=(
-                input_ids,
-                pos,
-                swa_meta.query_start_loc,
-                None,
-                torch.tensor([[10, 11]]),
-                None,
-            )
-        )
-        with (
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.is_forward_context_available",
-                return_value=True,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-                return_value=mock_ctx,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.gather_engram_hashes",
-                return_value=torch.zeros((2, 4, 1)),
-            ),
-        ):
-            h_host, m_host = model_host._prepare_engram(
-                input_ids, pos, torch.tensor([[10, 11]]), stage="full"
-            )
-            model_host.engram_hash.hash_on_host.assert_called_once()
             assert h_host is not None
+            model_host.layers[0].engram.prepare_embeddings.assert_not_called()
 
-        # 7. ensure_cache False with engram_dp_shared_memory=True (branch 286->290)
+        # 6. ensure_cache False with engram_dp_shared_memory=True
         model_shm = self._create_mock_model()
         model_shm.engram_hash.ensure_cache.return_value = False
         model_shm.engram_dp_shared_memory = True
@@ -854,34 +638,10 @@ class TestModelEngramMethods:
             assert h_shm is None
             assert m_shm is None
 
-        # 8. dummy_hashes with skip_lookup=True (branch 290->307)
-        model_dummy = self._create_mock_model()
-        model_dummy.engram_hash.ensure_cache.return_value = False
-        model_dummy.engram_dp_shared_memory = False
-        with (
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.is_forward_context_available",
-                return_value=True,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_forward_context",
-                return_value=mock_ctx,
-            ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_engram_dp_size",
-                return_value=2,
-            ),
-        ):
-            h_dum, m_dum = model_dummy._prepare_engram(
-                input_ids, pos, None, stage="full", skip_lookup=True
-            )
-            assert h_dum is not None
-            assert m_dum is not None
-
-        # 9. stage == "encoder" scopes layer iteration to _ced_boundary
-        model_enc = self._create_mock_model(cpu_offload=True)
+        # 7. stage == "encoder" scopes layer iteration to _ced_boundary
+        model_enc = self._create_mock_model(cpu_offload=False)
         dec_engram = SimpleNamespace(
-            embed_tokens=SimpleNamespace(host_offload=True),
+            embed_tokens=SimpleNamespace(host_offload=False),
             layer_hash_index=0,
             prepare_embeddings=MagicMock(),
         )
@@ -958,16 +718,18 @@ class TestModelForward:
         assert res.shape == (4, 64)
         model.full_stage.assert_called_once()
 
-    def test_forward_offload_engram_mega_moe_int64(self) -> None:
+    def test_forward_publishes_engram_tables_and_ensures_hash_cache(self) -> None:
         model = self._create_model(
             ced_enabled=False, cpu_offload=True, use_native_mega_moe=True
         )
+        model.engram_hash = SimpleNamespace(ensure_cache=MagicMock())
+        model.publish_engram_tables = MagicMock()
         model.full_stage = MagicMock(return_value=torch.zeros((2, 64)))
         inp = torch.tensor([1, 2], dtype=torch.int32)
         model.forward(inp, torch.tensor([0, 1]))
-        model._prepare_engram.assert_called_once()
-        prep_inp = model._prepare_engram.call_args[0][0]
-        assert prep_inp.dtype == torch.int64
+        model.engram_hash.ensure_cache.assert_called_once()
+        model.publish_engram_tables.assert_called_once()
+        model.full_stage.assert_called_once()
 
     def test_forward_ced_incomplete_prefill_early_exit(self) -> None:
         model = self._create_model(ced_enabled=True)
@@ -1876,7 +1638,7 @@ class TestDeepseekV41ForCausalLM:
         ("dp_size", "engram_dp_size"),
         [(8, 8), (16, 8), (24, 8), (32, 8), (64, 8), (12, 4)],
     )
-    def test_dp_accepts_both_host_table_layouts(
+    def test_dp_uses_per_rank_host_tables(
         self,
         shared_memory: bool,
         resolved_shared_memory: bool,
@@ -1889,8 +1651,8 @@ class TestDeepseekV41ForCausalLM:
         )
 
         def init(self, *, vllm_config, prefix=""):
-            # Upstream may disable sharing when /dev/shm is too small.
-            vllm_config.engram_config.dp_shared_memory = resolved_shared_memory
+            if vllm_config.engram_config.dp_shared_memory:
+                vllm_config.engram_config.dp_shared_memory = resolved_shared_memory
             self.config = SimpleNamespace(expert_dtype="fp4")
 
         with (
@@ -1899,9 +1661,6 @@ class TestDeepseekV41ForCausalLM:
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.upstream.get_engram_dp_size",
                 return_value=engram_dp_size,
             ),
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.install_host_engram_inputs"
-            ) as mock_host_engram,
             patch(
                 "vllm.models.deepseek_v41.nvidia.model.DeepseekV41LLMForCausalLM.__init__",
                 init,
@@ -1914,9 +1673,8 @@ class TestDeepseekV41ForCausalLM:
             model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
             model.__init__(vllm_config=cfg)
 
-        assert cfg.engram_config.dp_shared_memory is resolved_shared_memory
+        assert cfg.engram_config.dp_shared_memory is False
         assert model.hf_to_vllm_mapper == "mock_mapper"
-        mock_host_engram.assert_called_once()
 
     @pytest.mark.cpu_test
     @pytest.mark.parametrize("engram_dp_size", [1, 3, 32])
@@ -1938,10 +1696,18 @@ class TestDeepseekV41ForCausalLM:
         with pytest.raises(NotImplementedError, match="requires PP1"):
             DeepseekV41ForCausalLM(vllm_config=cfg_pp)
 
-        # DP > 1
+        # DP > 1 without EP/offload
         cfg_dp = _mock_vllm_config(dp_size=2)
         with pytest.raises(NotImplementedError, match="DP requires TP1, EP"):
             DeepseekV41ForCausalLM(vllm_config=cfg_dp)
+
+        # TP > 1 with Engram CPU offload
+        cfg_tp = _mock_vllm_config(tp_size=2)
+        with (
+            patch.dict(os.environ, {"TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD": "1"}),
+            pytest.raises(NotImplementedError, match="requires TP1"),
+        ):
+            DeepseekV41ForCausalLM(vllm_config=cfg_tp)
 
         # Speculation not None
         cfg_spec = _mock_vllm_config(speculative_config=object())
@@ -1952,14 +1718,12 @@ class TestDeepseekV41ForCausalLM:
 
     def test_init_hooks_and_weight_mapper(self) -> None:
         cfg = _mock_vllm_config(async_scheduling=True)
+        cfg.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=True)
         with (
             patch.dict(os.environ, {"TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD": "1"}),
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.async_fence.install_lookback_fence"
             ) as mock_fence,
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.install_host_engram_inputs"
-            ) as mock_host_engram,
             patch(
                 "vllm.models.deepseek_v41.nvidia.model.DeepseekV41LLMForCausalLM.__init__",
                 return_value=None,
@@ -1973,9 +1737,18 @@ class TestDeepseekV41ForCausalLM:
             model_inst.config = SimpleNamespace(expert_dtype="fp4")
             model_inst.__init__(vllm_config=cfg)
             mock_fence.assert_called_once()
-            mock_host_engram.assert_called_once()
+            assert cfg.engram_config.dp_shared_memory is False
             mock_make_mapper.assert_called_once_with("fp4", "weight_scale_inv")
             assert model_inst.hf_to_vllm_mapper == "mock_mapper"
+
+        # load_weights publishes engram tables before KV cache sizing
+        model_inst.model = SimpleNamespace(publish_engram_tables=MagicMock())
+        with patch(
+            "vllm.models.deepseek_v41.nvidia.model.DeepseekV41LLMForCausalLM.load_weights",
+            return_value={"w"},
+        ):
+            assert model_inst.load_weights([]) == {"w"}
+            model_inst.model.publish_engram_tables.assert_called_once()
 
         # When async_scheduling and offload are False
         cfg_sync = _mock_vllm_config(async_scheduling=False)
@@ -1984,9 +1757,6 @@ class TestDeepseekV41ForCausalLM:
             patch(
                 "vllm_torchtpu.models.vllm.deepseek_v41.v2.async_fence.install_lookback_fence"
             ) as mock_fence,
-            patch(
-                "vllm_torchtpu.models.vllm.deepseek_v41.v2.model.install_host_engram_inputs"
-            ) as mock_host_engram,
             patch(
                 "vllm.models.deepseek_v41.nvidia.model.DeepseekV41LLMForCausalLM.__init__",
                 return_value=None,
@@ -2000,7 +1770,6 @@ class TestDeepseekV41ForCausalLM:
             model_inst.config = SimpleNamespace()
             model_inst.__init__(vllm_config=cfg_sync)
             mock_fence.assert_not_called()
-            mock_host_engram.assert_not_called()
 
     def test_forward_ensure_cache_branches(self) -> None:
         model_inst = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
@@ -2045,11 +1814,9 @@ def test_dp_embeddings_materialized_before_stage(monkeypatch, dp_size, supplied)
         assert values[0] is embeddings and wait is False
         events.append("enqueue")
 
-    def stage(tokens, pos, intermediate, inputs_embeds, history, engram_hashes=None):
+    def stage(tokens, pos, intermediate, inputs_embeds, history):
         assert tokens is ids and pos is positions and history is lookback
         assert intermediate is None
-        # No HBM Engram layer here, so no hashes are handed to the stage.
-        assert engram_hashes is None
         assert inputs_embeds is (embeddings if supplied or dp_size > 1 else None)
         events.append("stage")
         return inputs_embeds
@@ -2058,6 +1825,8 @@ def test_dp_embeddings_materialized_before_stage(monkeypatch, dp_size, supplied)
     torch.nn.Module.__init__(owner)
     owner.additional_config = {}
     owner.engram_config = None
+    owner.engram_hash = None
+    owner._engram_tables_published = True
     owner.parallel_config = SimpleNamespace(data_parallel_size=dp_size)
     owner.embed_input_ids = lookup
     owner._has_cpu_offloaded_engram = lambda: False

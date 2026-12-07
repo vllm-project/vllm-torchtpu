@@ -6,15 +6,17 @@ its SWA cache module differs, the cache lifetime in ``ensure_cache``.
 """
 
 import functools
-import mmap
-import tempfile
-from contextlib import ExitStack
+from collections.abc import Callable
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import torch
+from jax import lax
+from jax.sharding import PartitionSpec as P
 from vllm.config import get_current_vllm_config_or_none
 from vllm.models.deepseek_v41.common import engram as upstream
 from vllm.models.deepseek_v41.common.mm_preprocess import (
@@ -23,8 +25,15 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
-from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
+from vllm_torchtpu.kernels.host_row_channel import ROW_BYTES, ROW_WORDS
+from vllm_torchtpu.layers.adapter.custom_ops._host_row_native import advise_hugepages
+from vllm_torchtpu.layers.adapter.custom_ops.host_row_channel_op import (
+    HostRowChannel,
+    IssuedRowTicket,
+    TransferringRowTicket,
+)
 from vllm_torchtpu.layers.adapter.upstream_bindings import (
     bind_device_ops,
     device_hooks,
@@ -34,11 +43,6 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import register_row_slice
 
 from ..config import engram_cpu_offload
-from .host_exchange import start_exchange_rows
-from .host_gather import gather_weight_scale
-
-if TYPE_CHECKING:
-    from .host_transfer import PreparedEngramUpload
 
 logger = init_logger(__name__)
 
@@ -89,7 +93,12 @@ class NgramHashState(upstream.NgramHashState):
             if self.block_size != block_size:
                 self.block_size = block_size
                 self._kv_cache_ref = None
-        return super().ensure_cache()
+        ready = super().ensure_cache()
+        if ready and self.uses_fused_hash(self.token_map):
+            self._fused_hash_tables()
+            _fused_hash_op()
+            _fused_prep_op()
+        return ready
 
     def forward(
         self,
@@ -180,22 +189,41 @@ class NgramHashState(upstream.NgramHashState):
 
     def _fused_hash_tables(self) -> tuple[int, tuple[torch.Tensor, ...]]:
         """(pad id, device limbs/primes/offsets), built once."""
-        fused = getattr(self, "_fused_tables", None)
-        if fused is None:
+        pad_id = getattr(self, "_fused_pad_id", None)
+        if pad_id is None:
             pad_id = int(self.pad_id)
             token_map, multipliers, primes, offsets = (
                 np.asarray(t.to("cpu"), dtype=np.int64)
                 for t in (self.token_map, self.multipliers, self.primes, self.offsets)
             )
-            limbs, primes, offsets = hash_tables(
+            limbs_np, primes_np, offsets_np = hash_tables(
                 token_map, multipliers, primes, offsets, pad_id
             )
             device = self.token_map.device
-            tables = tuple(
-                torch.from_numpy(t).to(device) for t in (limbs, primes, offsets)
+            self.register_buffer(
+                "_fused_limbs",
+                torch.from_numpy(limbs_np).to(device),
+                persistent=False,
             )
-            fused = self._fused_tables = (pad_id, tables)
-        return fused
+            self.register_buffer(
+                "_fused_primes",
+                torch.from_numpy(primes_np).to(device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_fused_offsets",
+                torch.from_numpy(offsets_np).to(device),
+                persistent=False,
+            )
+            self._fused_pad_id = pad_id
+        return (
+            pad_id,
+            (
+                cast(torch.Tensor, self._fused_limbs),
+                cast(torch.Tensor, self._fused_primes),
+                cast(torch.Tensor, self._fused_offsets),
+            ),
+        )
 
     def fused_prep(
         self,
@@ -280,78 +308,6 @@ class NgramHashState(upstream.NgramHashState):
             use_cache,
             sentinel,
         )
-
-    def hash_on_host(
-        self,
-        input_ids,
-        positions,
-        query_start_loc,
-        dead_mask,
-        lookback_token_ids,
-        lookback_dead_mask,
-    ):
-        """``forward`` on CPU tensors, for steps whose tokens are all prompt.
-
-        Every n-gram source of a real prompt row is then either in the chunk
-        or in ``lookback_token_ids`` (the runner fills it from the prompt), so
-        the generated-token slot cache is never consulted and is not written:
-        prompt history is always re-supplied by lookback, and decode steps
-        (which do need the cache) keep the device path. Padded rows read
-        ``pad_id`` here instead of an arbitrary cache slot; their outputs are
-        never consumed. Integer math, so hashes equal the device path's.
-        """
-        count = input_ids.numel()
-        layers, ngram = self.multipliers.shape
-        if count == 0:
-            return input_ids.new_empty(
-                (0, layers, (ngram - 1) * self.primes.shape[-1]), dtype=torch.int32
-            )
-        tables = getattr(self, "_host_tables", None)
-        if tables is None:
-            tables = tuple(
-                np.asarray(t.to("cpu"), dtype=np.int64)
-                for t in (self.token_map, self.multipliers, self.primes, self.offsets)
-            )
-            self._host_tables = tables
-        token_map_np, mult_np, primes_np, offsets_np = tables
-        ids_np = np.asarray(input_ids, dtype=np.int64)
-        pos_np = np.asarray(positions, dtype=np.int64)
-        qsl_np = np.asarray(query_start_loc, dtype=np.int64)
-        dead_np = np.asarray(dead_mask, dtype=np.bool_)
-        lb_np = np.asarray(lookback_token_ids, dtype=np.int64)
-        lb_dead_np = np.asarray(lookback_dead_mask, dtype=np.bool_)
-        rows = np.arange(count, dtype=np.int64)
-        reqs = np.minimum(
-            np.searchsorted(qsl_np[1:], rows, side="right"),
-            lb_np.shape[0] - 1,
-        )
-        starts = np.minimum(qsl_np[reqs], count - 1)
-        chunk_positions = pos_np[starts]
-        shifts = np.arange(ngram, dtype=np.int64)
-        past = pos_np[:, None] - shifts
-        in_chunk = past >= chunk_positions[:, None]
-        indices = np.maximum(rows[:, None] - shifts, 0)
-        mapped_batch = token_map_np[ids_np].copy()
-        mapped_batch[dead_np] = upstream.DEAD_ID
-        batch = mapped_batch[indices]
-        cols = chunk_positions[:, None] - 1 - past
-        in_window = (~in_chunk) & (cols >= 0) & (cols < self.lookback_depth)
-        cols_clamped = np.clip(cols, 0, self.lookback_depth - 1)
-        reqs_col = reqs[:, None]
-        window_ids = lb_np[reqs_col, cols_clamped]
-        known = in_window & (window_ids >= 0)
-        mapped_lb = token_map_np[np.maximum(lb_np, 0)].copy()
-        mapped_lb[lb_dead_np] = upstream.DEAD_ID
-        window = mapped_lb[reqs_col, cols_clamped]
-        source = np.where(in_chunk, batch, np.where(known, window, int(self.pad_id)))
-        blocked = np.cumsum((past < 0) | (source == upstream.DEAD_ID), axis=1) > 0
-        source = np.where(blocked, int(self.pad_id), source)
-        terms = source[:, None, :] * mult_np[None, :, :]
-        rolled = np.bitwise_xor.accumulate(terms, axis=2)[:, :, 1:]
-        hashed = (rolled[:, :, :, None] % primes_np[None, :, :, :]).reshape(
-            count, layers, -1
-        ) + offsets_np[None, :, :]
-        return torch.from_numpy(np.ascontiguousarray(hashed, dtype=np.int32))
 
     def _hash(
         self,
@@ -610,96 +566,15 @@ def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     param.data.copy_(loaded_weight)
 
 
-def _shared_row_range(num_rows: int, group) -> tuple[int, int]:
-    """First row and row count this EDP rank loads into a shared table."""
-    chunk = -(-num_rows // group.world_size)
-    start = min(group.rank_in_group * chunk, num_rows)
-    return start, min(chunk, num_rows - start)
+class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
+    """Reuse upstream head sharding and checkpoint loaders; support Host DRAM.
 
-
-class DPSharedEngramStorage(upstream.DPSharedEngramStorage):
-    """Upstream's /dev/shm table shared by a node-local DP group, for TPU.
-
-    TPU lookups gather on the host (``gather_raw``), so the mapping needs
-    neither CUDA registration nor an accelerator view. Each EDP rank loads a
-    disjoint row range; the barrier after every tensor publishes all ranges.
+    Host-offloaded shards keep 256-byte FP8 rows in THP-advised CPU memory and
+    serve lookups through ``HostRowChannel`` (``Engram.prefetch_host``) or, for
+    ``TPU_DEEPSEEK_V41_ENGRAM_HBM`` layers, an HBM copy (``engram_hbm.py``).
     """
 
-    def _allocate(self, num_bytes: int) -> torch.Tensor:
-        group = self.group
-        with ExitStack() as stack:
-            path = error = None
-            if group.rank_in_group == 0:
-                try:
-                    upstream.check_shm_free_space(
-                        num_bytes, upstream.SHM_PATH, allocation_name="Engram tables"
-                    )
-                    backing_file = stack.enter_context(
-                        tempfile.NamedTemporaryFile(
-                            prefix="vllm_engram_", dir=upstream.SHM_PATH
-                        )
-                    )
-                    backing_file.truncate(num_bytes)
-                    path = backing_file.name
-                except Exception as exc:
-                    error = f"{type(exc).__name__}: {exc}"
-            path, error = group.broadcast_object((path, error))
-            if error is not None:
-                raise RuntimeError(
-                    "Engram shared-memory creation failed on EDP rank 0: " + error
-                )
-
-            tensor = None
-            try:
-                with open(path, "r+b") as file:
-                    mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-                # The tensor keeps the array, and the array the mapping.
-                tensor = torch.from_numpy(np.frombuffer(mapping, dtype=np.uint8))
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-
-            # Also fences peer mappings before the leader unlinks the file.
-            errors: list[str | None] = [None] * group.world_size
-            torch.distributed.all_gather_object(errors, error, group=group.cpu_group)
-            failures = "; ".join(
-                f"EDP rank {rank}: {error}"
-                for rank, error in enumerate(errors)
-                if error is not None
-            )
-            if failures:
-                raise RuntimeError(
-                    "Engram shared-memory initialization failed: " + failures
-                )
-            assert tensor is not None
-            return tensor
-
-    def load_weight(
-        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
-    ) -> None:
-        start, rows = _shared_row_range(param.shape[0], self.group)
-        if loaded_weight.shape[0] != rows:
-            # A full table, rather than the row slice the Run:AI stream
-            # registered for this rank (see Engram._create_embedding).
-            loaded_weight = loaded_weight.narrow(
-                0, param.engram_vocab_start + start, rows
-            )
-        _load_local_rows(param.data.narrow(0, start, rows), loaded_weight)
-        # Every rank loads each tensor once, so barrier counts match.
-        torch.distributed.barrier(group=self.group.cpu_group)
-
-    def get_views(
-        self, weight: torch.Tensor, scales: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if (weight.data_ptr(), scales.data_ptr()) != (
-            self.weight.data_ptr(),
-            self.weight_scale_inv.data_ptr(),
-        ):
-            raise RuntimeError("Shared Engram parameter storage must not be replaced")
-        return self.weight, self.weight_scale_inv
-
-
-class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
-    """Reuse upstream head sharding and checkpoint loaders; support Host DRAM."""
+    max_shard_embeddings: int | None = None
 
     @staticmethod
     def _weight_loader(param, loaded_weight):
@@ -720,13 +595,7 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         loader(stager.host_param(param), loaded_weight)
         stager.flush(param)
 
-    def __init__(
-        self,
-        *args,
-        cpu_offload: bool | None = None,
-        dp_shared_memory: bool = False,
-        **kwargs,
-    ):
+    def __init__(self, *args, cpu_offload: bool | None = None, **kwargs):
         # Upstream's own `cpu_offload` means a pinned table read through UVA
         # (CUDA only) and it resets the attribute in `__init__`; keep it False
         # and track the TPU host table separately.
@@ -738,61 +607,59 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
                 else envs.TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD
             )
         self.host_offload = bool(cpu_offload)
-        # Co-located DP replicas map one host table from /dev/shm and each
-        # looks up only its own tokens, so heads stay TP-sharded only.
-        self.tpu_dp_shared_memory = bool(dp_shared_memory)
-        if self.tpu_dp_shared_memory and not self.host_offload:
-            raise ValueError("dp_shared_memory requires Engram CPU offload")
+        kwargs.pop("dp_shared_memory", None)
         # Upstream asks for the SM count solely to size its Triton lookup grid.
         # The TPU lookup below does not use that launch property.
-        with device_hooks(
-            torch.cuda,
-            get_device_properties=lambda _: SimpleNamespace(multi_processor_count=0),
+        with (
+            device_hooks(
+                torch.cuda,
+                get_device_properties=lambda _: SimpleNamespace(
+                    multi_processor_count=0
+                ),
+            ),
+            device_hooks(torch.accelerator, current_device_index=lambda: 0),
         ):
             super().__init__(*args, cpu_offload=False, **kwargs)
-        if self.tpu_dp_shared_memory:
-            self.dp_size = 1
+        if (
+            len(args) >= 3
+            and isinstance(args[2], tuple)
+            and hasattr(self, "tp_size")
+            and hasattr(self, "dp_size")
+            and hasattr(self, "part_n_hash_cols")
+        ):
+            head_sizes = tuple(int(s) for s in args[2])
+            num_shards = int(self.tp_size) * int(self.dp_size)
+            part_cols = int(self.part_n_hash_cols)
+            padded = head_sizes + (0,) * (num_shards * part_cols - len(head_sizes))
+            self.max_shard_embeddings = max(
+                sum(padded[s * part_cols : (s + 1) * part_cols])
+                for s in range(num_shards)
+            )
         upstream.set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
         if self.weight_scale_inv is not None:
             upstream.set_weight_attrs(
                 self.weight_scale_inv, {"dummy_weight_value": 127}
             )
 
-    def _get_shard_info(self) -> tuple[int, int]:
-        if self.tpu_dp_shared_memory:
-            return self.tp_size, upstream.get_tensor_model_parallel_rank()
-        return super()._get_shard_info()
-
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.tpu_dp_shared_memory:
-            group = upstream.get_engram_dp_group()
-            if group is None or group.world_size <= 1:
-                raise ValueError(
-                    "dp_shared_memory requires a node-local Engram DP group "
-                    "with size > 1"
-                )
-            storage = DPSharedEngramStorage(
-                self.part_num_embeddings, self.dim, self.block_size, group
-            )
-            self._shared_memory = storage
-            self._weight_loader = storage.load_weight
-            return storage.weight, storage.weight_scale_inv
         if not self.host_offload:
             return super()._allocate_weights()
-        return (
-            torch.empty(
-                self.part_num_embeddings,
-                self.dim,
-                dtype=torch.float8_e4m3fn,
-                device="cpu",
-            ),
-            torch.empty(
-                self.part_num_embeddings,
-                self.dim // self.block_size,
-                dtype=torch.uint8,
-                device="cpu",
-            ),
+        weight = torch.empty(
+            self.part_num_embeddings,
+            self.dim,
+            dtype=torch.float8_e4m3fn,
+            device="cpu",
         )
+        # Advise MADV_HUGEPAGE before weight loading faults the 12.3 GiB table
+        # so Linux allocates 2 MiB transparent hugepages on first touch.
+        advise_hugepages(weight)
+        scales = torch.empty(
+            self.part_num_embeddings,
+            self.dim // self.block_size,
+            dtype=torch.uint8,
+            device="cpu",
+        )
+        return weight, scales
 
     def lookup(self, indices, out, background=False):
         weight, scales = self._storage()
@@ -816,62 +683,6 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
             (scales[rows].float() - 127).exp2().repeat_interleave(self.block_size, -1)
         )
         out.copy_((values * scale).masked_fill(~valid[:, :, None], 0).to(out.dtype))
-
-    def gather_raw(self, indices, raw_out, scale_out):
-        """Gather local heads' raw FP8 bytes and E8M0 scale bytes (no dequant).
-
-        ``raw_out`` is ``[T, local_heads, dim]`` uint8 and ``scale_out`` is
-        ``[T, local_heads, dim // block_size]`` uint8, both on the table's
-        device. Rows outside this shard (or padded heads) get the
-        ``_INVALID_SCALE`` sentinel in every scale block; their raw bytes are
-        left as gathered (masking them too cost ~11 ms per 8192-token step on
-        the host). ``dequant_fp8_rows`` maps sentinel blocks to +0,
-        exactly the zero rows that ``lookup`` writes for them.
-        Unsharded shared tables require in-range hash IDs.
-        """
-        weight, scales = self._storage()
-        if self.tpu_dp_shared_memory and self.tp_size == 1:
-            rows = indices
-            valid = None
-        else:
-            work_device = weight.device
-            heads_cache = getattr(self, "_gather_heads_cache", None)
-            if heads_cache is None or heads_cache[0].device != work_device:
-                heads = (
-                    torch.arange(self.part_n_hash_cols, device=work_device)
-                    + self.head_start
-                )
-                heads_cache = (
-                    heads.clamp(max=self.n_hash_cols - 1),
-                    (heads < self.n_hash_cols)[None, :],
-                )
-                self._gather_heads_cache = heads_cache
-            heads_clamped, heads_valid = heads_cache
-            selected = indices[:, heads_clamped].long()
-            valid = (
-                heads_valid
-                & (selected >= self.vocab_start_idx)
-                & (selected < self.vocab_end_idx)
-            )
-            rows = (selected - self.vocab_start_idx).clamp(
-                min=0, max=self.part_num_embeddings - 1
-            )
-        raw_rows = raw_out.view(-1, self.dim)
-        scale_rows = scale_out.view(-1, self.dim // self.block_size)
-        if weight.device.type == "cpu":
-            gather_weight_scale(
-                weight.view(torch.uint8),
-                scales,
-                rows,
-                raw_rows,
-                scale_rows,
-            )
-        else:
-            flat = rows.flatten()
-            torch.index_select(weight.view(torch.uint8), 0, flat, out=raw_rows)
-            torch.index_select(scales, 0, flat, out=scale_rows)
-        if valid is not None and not bool(valid.all()):
-            scale_out.masked_fill_(~valid[:, :, None], _INVALID_SCALE)
 
 
 # E8M0 scale byte for 2**0. Scale bytes encode 2**(byte - 127).
@@ -924,8 +735,129 @@ def _gather_engram_rows(rows, dim):
     return result[..., :width].contiguous() if padding else result
 
 
+def _pack_bytes_le(byte_tensor: torch.Tensor) -> torch.Tensor:
+    assert byte_tensor.dtype == torch.uint8 and byte_tensor.shape[-1] % 4 == 0
+    words = byte_tensor.unflatten(-1, (byte_tensor.shape[-1] // 4, 4)).to(torch.int32)
+    shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=byte_tensor.device)
+    return (words << shifts).sum(dim=-1, dtype=torch.int32)
+
+
+def _unpack_words_le(words: torch.Tensor) -> torch.Tensor:
+    shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=words.device)
+    return ((words.unsqueeze(-1) >> shifts) & 0xFF).to(torch.uint8).flatten(-2)
+
+
+_DP_COLLECTIVE_OPS: dict[
+    int,
+    tuple[
+        Callable[[torch.Tensor], torch.Tensor],
+        Callable[[torch.Tensor], torch.Tensor],
+    ],
+] = {}
+
+
+def _dp_collective_ops(
+    dp_size: int,
+) -> tuple[
+    Callable[[torch.Tensor], torch.Tensor],
+    Callable[[torch.Tensor], torch.Tensor],
+]:
+    if dp_size in _DP_COLLECTIVE_OPS:
+        return _DP_COLLECTIVE_OPS[dp_size]
+    from torch_tpu._internal.pallas import jax_op
+
+    mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
+    if mesh is None or mesh.size % dp_size != 0:
+        raise RuntimeError(
+            f"DP-sharded Engram requires an EP mesh divisible by dp_size={dp_size}"
+        )
+    groups = (
+        [list(range(g, g + dp_size)) for g in range(0, mesh.size, dp_size)]
+        if mesh.size > dp_size
+        else None
+    )
+    sharded = P(EP_AXIS_NAME)
+
+    def _gather_local(x: jax.Array) -> jax.Array:
+        # Use broadcast + all_to_all rather than lax.all_gather so serving's
+        # --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0 does not
+        # offload this small int32 collective to SparseCore.
+        copies = jnp.broadcast_to(x[None], (dp_size, *x.shape)).reshape(
+            dp_size * x.shape[0], *x.shape[1:]
+        )
+        return lax.all_to_all(
+            copies,
+            EP_AXIS_NAME,
+            split_axis=0,
+            concat_axis=0,
+            tiled=True,
+            axis_index_groups=groups,
+        )
+
+    def _wrap(fn):
+        return lambda x: jax.shard_map(
+            fn, mesh=mesh, in_specs=sharded, out_specs=sharded, check_vma=False
+        )(x)
+
+    # pyrefly: ignore[no-matching-overload]
+    gather_op = jax_op(
+        f"engram_pipeline::gather_hashes_dp{dp_size}",
+        _wrap(_gather_local),
+        mesh=mesh,
+        input_partition_specs=(sharded,),
+        output_partition_specs=(sharded,),
+    )
+    gather_op.register_fake(lambda h: h.new_empty((h.shape[0] * dp_size, *h.shape[1:])))
+
+    # pyrefly: ignore[no-matching-overload]
+    exchange_op = jax_op(
+        f"engram_pipeline::exchange_rows_dp{dp_size}",
+        _wrap(
+            lambda x: lax.all_to_all(
+                x,
+                EP_AXIS_NAME,
+                split_axis=0,
+                concat_axis=1,
+                tiled=True,
+                axis_index_groups=groups,
+            )
+        ),
+        mesh=mesh,
+        input_partition_specs=(sharded,),
+        output_partition_specs=(sharded,),
+    )
+    exchange_op.register_fake(
+        lambda p: p.new_empty((p.shape[0] // dp_size, p.shape[1] * dp_size, p.shape[2]))
+    )
+
+    _DP_COLLECTIVE_OPS[dp_size] = (gather_op, exchange_op)
+    return gather_op, exchange_op
+
+
+def gather_dp_engram_hashes(hashes: torch.Tensor, dp_size: int) -> torch.Tensor:
+    if dp_size <= 1:
+        return hashes
+    if hashes.device.type != "tpu":
+        raise NotImplementedError(
+            "DP-sharded Engram pipeline exchange requires TPU tensors"
+        )
+    return _dp_collective_ops(dp_size)[0](hashes)
+
+
+@dataclass(eq=False)
+class _HostPrefetchState:
+    ticket: IssuedRowTicket | TransferringRowTicket
+    clamped_rows: torch.Tensor
+    valid_mask: torch.Tensor
+
+
 class Engram(upstream.Engram):
     """Inherit projections, staging and collective head gather from upstream."""
+
+    _host_channel: HostRowChannel | None
+    _host_prefetch: _HostPrefetchState | None = None
+    _host_scales: torch.Tensor
+    _shard_interval: torch.Tensor
 
     # Upstream's embed with the TPU row gather; ``embed`` adds the HBM path.
     _device_embed = bind_device_ops(
@@ -933,235 +865,273 @@ class Engram(upstream.Engram):
     )
 
     def _create_embedding(self, layout, layer_hash_index):
-        vllm_config = get_current_vllm_config_or_none()
-        engram_config = getattr(vllm_config, "engram_config", None)
-        dp_shared_memory = bool(getattr(engram_config, "dp_shared_memory", False))
         embedding = ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
-            dp_shared_memory=dp_shared_memory,
         )
         # Each table is ~98 GB in one tensor, over the Run:AI streamer's
         # per-tensor memory limit, and a rank keeps only its heads' rows.
-        # A DP-shared table is loaded by its EDP ranks in disjoint ranges.
-        start, rows = 0, embedding.part_num_embeddings
-        if dp_shared_memory:
-            start, rows = _shared_row_range(rows, upstream.get_engram_dp_group())
+        rows = embedding.part_num_embeddings
         layer_id = layout.layer_ids[layer_hash_index]
         for leaf in ("weight", "scale"):
             if rows:
                 register_row_slice(
                     f"layers.{layer_id}.engram.embed.{leaf}",
-                    embedding.vocab_start_idx + start,
+                    embedding.vocab_start_idx,
                     rows,
                 )
         return embedding
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
-        if not self.embed_tokens.host_offload:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None and vllm_config.compilation_config is not None:
+            compile_sizes = [
+                int(s)
+                for s in (vllm_config.compilation_config.compile_sizes or ())
+                if isinstance(s, int)
+            ]
+            if compile_sizes:
+                max_tokens = max(max_tokens, *compile_sizes)
+        self._host_max_tokens = int(max_tokens)
+        if not getattr(self.embed_tokens, "host_offload", False):
             super()._init_staging(max_tokens, head_dim)
         else:
-            # Packed host staging replaces the upstream BF16 device buffer.
+            # Host-offloaded tables are served through HostRowChannel or HBM.
             self._prefetch_stream = None
             self._prefetch_done = None
-        self._staged_raw: torch.Tensor | None = None
-        self._active_raw: torch.Tensor | None = None
-        self._staged_by_tokens: dict[int, torch.Tensor] = {}
-        self._staged_views_by_tokens: dict[int, torch.Tensor] = {}
-        self._prepared_uploads: dict[int, list[PreparedEngramUpload]] | None = None
-        self._active_upload: PreparedEngramUpload | None = None
-        # TPU_DEEPSEEK_V41_ENGRAM_HBM state (``engram_hbm``), set on first use.
         self._uses_hbm: bool | None = None
         self._hbm_table: tuple | None = None
-        # The lookup op, built with the table (it builds the EP mesh, a
-        # collective that must not run first inside a trace).
         self._hbm_op = None
-        if getattr(self.embed_tokens, "host_offload", False):
-            # Host DRAM tables: the host only gathers raw FP8 bytes and scale
-            # bytes (a memcpy-bound index_select); dequantization runs inside
-            # the compiled graph (`_ready_rows`). Dequantizing on the host cost
-            # ~86 ms/layer per 8192-token chunk single-threaded vs ~16 ms for the
-            # raw gather.
-            # Both buffers cross H2D packed into a single 1-D int32 tensor per
-            # layer (`_unpack_bytes`): a 3-D uint8 `copy_()` takes TorchTPU's
-            # slow XlaLinearize path (~9.75 vs ~0.59 ms/layer),
-            # and packing raw + scale halves PJRT H2D transfers per step.
-            cols = self.embed_tokens.part_n_hash_cols * self.embed_tokens.dp_size
-            blocks = head_dim // self.embed_tokens.block_size
-            assert head_dim % 4 == 0, head_dim
-            raw_words_per_tok = (cols * head_dim) // 4
-            scale_words_per_tok = -(-(cols * blocks) // 4)
-            words_per_tok = raw_words_per_tok + scale_words_per_tok
-            self._host_packed_buf = torch.zeros(
-                max_tokens * words_per_tok * 4, dtype=torch.uint8, device="cpu"
-            )
-            self._host_raw = self._host_packed_buf[
-                : max_tokens * raw_words_per_tok * 4
-            ].view(max_tokens, cols, head_dim)
-            scale_bytes = max_tokens * cols * blocks
-            self._host_scale_buf = self._host_packed_buf[
-                max_tokens * raw_words_per_tok * 4 :
-            ]
-            self._host_scale_buf.fill_(_INVALID_SCALE)
-            self._host_scale = self._host_scale_buf[:scale_bytes].view(
-                max_tokens, cols, blocks
-            )
-            self._staged_raw = torch.zeros(
-                max_tokens * words_per_tok, dtype=torch.int32
-            )
-            # -1 is four `_INVALID_SCALE` bytes, matching `_host_scale_buf`.
-            self._staged_raw[max_tokens * raw_words_per_tok :].fill_(-1)
-            self._staged_by_tokens[max_tokens] = self._staged_raw
-            self._active_raw = self._staged_views(max_tokens)
-            self._prepared_uploads = {}
-
-    def _reserve_upload(self, num_tokens: int) -> "PreparedEngramUpload":
-        from .host_transfer import PreparedEngramUpload
-
-        uploads = cast(dict[int, list[PreparedEngramUpload]], self._prepared_uploads)
-        for tokens, slots in uploads.items():
-            if tokens != num_tokens:
-                for slot in slots:
-                    slot.release_consumers()
-        slots = uploads.get(num_tokens)
-        if slots is None:
-            cols, dim = self._host_raw.shape[1:]
-            blocks = dim // self.embed_tokens.block_size
-            words = num_tokens * (cols * dim // 4 + -(-(cols * blocks) // 4))
-            device = cast(torch.Tensor, self._staged_raw).device
-            slots = [PreparedEngramUpload(words, device) for _ in range(2)]
-            uploads[num_tokens] = slots
-            logger.info(
-                "[DSV41] raw_dma Engram: layer=%d tokens=%d slots=2 bytes=%d",
-                self.layer_hash_index,
-                num_tokens,
-                slots[0].host_buffer.size_bytes,
-            )
-        return next(slot for slot in slots if slot is not self._active_upload)
-
-    def start_prepared_embeddings(
-        self, hash_ids: torch.Tensor
-    ) -> "PreparedEngramUpload":
-        num_tokens = hash_ids.shape[0]
-        if num_tokens > self._host_raw.shape[0]:
-            raise ValueError("Engram hashes exceed the configured staging capacity")
-        upload = self._reserve_upload(num_tokens)
-        packed = upload.acquire().view(torch.uint8)
-        cols, dim = self._host_raw.shape[1:]
-        blocks = dim // self.embed_tokens.block_size
-        raw_bytes = num_tokens * cols * dim
-        scale_bytes = num_tokens * cols * blocks
-        raw = packed[:raw_bytes].view(num_tokens, cols, dim)
-        scales = packed[raw_bytes : raw_bytes + scale_bytes].view(
-            num_tokens, cols, blocks
-        )
-        packed[raw_bytes + scale_bytes :].fill_(_INVALID_SCALE)
-        self.embed_tokens.gather_raw(hash_ids, raw, scales)
-        upload.start()
-        return upload
-
-    def activate_prepared_embeddings(
-        self, num_tokens: int, upload: "PreparedEngramUpload"
-    ) -> None:
-        upload.activate()
-        self._active_upload = upload
-        self._staged_by_tokens[num_tokens] = upload.device
-        self._staged_views_by_tokens.pop(num_tokens, None)
-        self._active_raw = self._staged_views(num_tokens)
-
-    def _staged_views(self, num_tokens: int) -> torch.Tensor:
-        view = self._staged_views_by_tokens.get(num_tokens)
-        if view is None:
-            _, cols, head_dim = self._host_raw.shape
-            blocks = self._host_scale.shape[-1]
-            raw_words_per_tok = (cols * head_dim) // 4
-            scale_words_per_tok = -(-(cols * blocks) // 4)
-            staged = self._staged_by_tokens[num_tokens]
-            view = staged.view(num_tokens, raw_words_per_tok + scale_words_per_tok)
-            if num_tokens >= 2:
-                torch._dynamo.mark_dynamic(view, 0)
-            self._staged_views_by_tokens[num_tokens] = view
-        return view
-
-    def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
-        """Look up rows, redistribute local tokens, and upload packed data."""
-        if self._staged_raw is None:
-            super().prepare_embeddings(hash_ids)
-            return
-        if self.uses_hbm_lookup:
-            # Rows are looked up inside the compiled stage (``embed``).
-            return
-        dp_size = self.embed_tokens.dp_size
-        num_tokens, remainder = divmod(hash_ids.shape[0], dp_size)
-        if remainder or num_tokens > self._host_raw.shape[0]:
-            raise ValueError("Engram hashes exceed the configured DP staging slots")
-        _, cols, head_dim = self._host_raw.shape
-        blocks = self._host_scale.shape[-1]
-        raw_words = num_tokens * ((cols * head_dim) // 4)
-        scale_bytes = num_tokens * cols * blocks
-        scale_words = num_tokens * (-(-(cols * blocks) // 4))
-        if not num_tokens:
-            self._active_upload = None
-            self._active_raw = self._staged_raw[:0].view(
-                0, cols * head_dim // 4 + -(-(cols * blocks) // 4)
-            )
-            return
-        # Scale rows follow this call's raw prefix, not the maximum-capacity raw region.
-        self._host_scale_buf = self._host_packed_buf[
-            raw_words * 4 : (raw_words + scale_words) * 4
-        ]
-        self._host_scale = self._host_scale_buf[:scale_bytes].view(
-            num_tokens, cols, blocks
-        )
-        if dp_size > 1:
-            # Lookup and redistribution stay on CPU. A device all-gather
-            # here would materialize DP copies of every replica's rows.
-            cols = self.embed_tokens.part_n_hash_cols
-            raw = torch.empty(
-                (hash_ids.shape[0], cols, self._host_raw.shape[-1]),
-                dtype=torch.uint8,
-                device="cpu",
-            )
-            scales = torch.empty(
-                (hash_ids.shape[0], cols, self._host_scale.shape[-1]),
-                dtype=torch.uint8,
-                device="cpu",
-            )
-            self.embed_tokens.gather_raw(hash_ids, raw, scales)
-            group = upstream.get_engram_dp_group()
-            assert group is not None and group.world_size == dp_size
-            exchange = start_exchange_rows(raw, scales, group.cpu_group, dp_size)
-            raw, scales = exchange.wait()
-            self._host_raw[:num_tokens].copy_(raw)
-            self._host_scale[:num_tokens].copy_(scales)
-        else:
-            self.embed_tokens.gather_raw(
-                hash_ids, self._host_raw[:num_tokens], self._host_scale[:num_tokens]
-            )
-        if scale_words * 4 > scale_bytes:
-            self._host_scale_buf[scale_bytes : scale_words * 4].fill_(_INVALID_SCALE)
-        host_words = self._host_packed_buf.view(torch.int32)
-        upload = self._reserve_upload(num_tokens)
-        upload.copy_from(host_words[: raw_words + scale_words])
-        self.activate_prepared_embeddings(num_tokens, upload)
+        self._host_channel = None
+        self._host_prefetch = None
 
     @property
     def uses_hbm_lookup(self) -> bool:
         """``TPU_DEEPSEEK_V41_ENGRAM_HBM``: rows come from the HBM copy of the host
-        head shard through ``engram_hbm`` instead of the host exchange.
+        head shard through ``engram_hbm`` instead of the host pipeline.
         Decided once, after staging and the EP group exist."""
         if self._uses_hbm is None:
             from .engram_hbm import should_use_hbm_lookup
 
             self._uses_hbm = should_use_hbm_lookup(
-                staged_raw=self._staged_raw,
+                host_offload=bool(getattr(self.embed_tokens, "host_offload", False)),
                 dp_size=int(self.embed_tokens.dp_size),
                 layer_hash_index=int(self.layer_hash_index),
             )
         return self._uses_hbm
 
-    def upload_hbm_table(self):
+    @property
+    def uses_host_channel(self) -> bool:
+        return getattr(self, "_host_channel", None) is not None
+
+    @property
+    def has_pending_host_prefetch(self) -> bool:
+        return self._host_prefetch is not None
+
+    @property
+    def has_issued_host_prefetch(self) -> bool:
+        return self._host_prefetch is not None and isinstance(
+            self._host_prefetch.ticket, IssuedRowTicket
+        )
+
+    def close_host_channel(self) -> None:
+        channel = getattr(self, "_host_channel", None)
+        if channel is not None:
+            channel.close()
+            self._host_channel = None
+            self._host_prefetch = None
+
+    def publish_host_table(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        rank: int = 0,
+    ) -> bool:
+        """Upload the HBM copy or initialize ``HostRowChannel`` for Host lookups."""
+        if not getattr(self.embed_tokens, "host_offload", False):
+            return False
+        if self.uses_hbm_lookup:
+            self.upload_hbm_table(device=device)
+            return False
+        if getattr(self, "_host_channel", None) is None:
+            emb = cast(ParallelEngramEmbedding, self.embed_tokens)
+            weight, scales = emb._storage()
+            raw_weight = weight.data.view(torch.uint8)
+            if (
+                raw_weight.ndim != 2
+                or raw_weight.shape[1] != ROW_BYTES
+                or scales.data.ndim != 2
+                or scales.data.shape[0] != raw_weight.shape[0]
+                or scales.data.shape[1] <= 0
+                or ROW_BYTES % scales.data.shape[1] != 0
+            ):
+                raise ValueError(
+                    f"Incompatible Host Engram weight {tuple(raw_weight.shape)} "
+                    f"and scale {tuple(scales.data.shape)}"
+                )
+            num_rows = int(raw_weight.shape[0])
+            padded_rows = (
+                num_rows
+                if emb.max_shard_embeddings is None
+                else int(emb.max_shard_embeddings)
+            )
+            scale_blocks = int(scales.data.shape[1])
+            scales_view = scales.data.view(torch.uint8)
+            if padded_rows > num_rows:
+                scales_src = torch.full(
+                    (padded_rows, scale_blocks), _INVALID_SCALE, dtype=torch.uint8
+                )
+                scales_src[:num_rows].copy_(scales_view)
+            else:
+                scales_src = scales_view.contiguous()
+
+            target_device = (
+                self.q_weight.device if device is None else torch.device(device)
+            )
+            scales_hbm = scales_src.to(device=target_device)
+            del scales_src
+            shard_interval = torch.tensor(
+                [int(emb.head_start), int(emb.vocab_start_idx), num_rows],
+                dtype=torch.int64,
+                device=target_device,
+            )
+            dp_size = int(emb.dp_size)
+            if target_device.type == "tpu":
+                from torch_tpu._internal import sync
+
+                sync.synchronize([scales_hbm, shard_interval], wait=True)
+                if dp_size > 1:
+                    _dp_collective_ops(dp_size)
+
+            self.register_buffer("_host_scales", scales_hbm, persistent=False)
+            # Keep rank-specific shard bounds in a buffer placeholder rather than
+            # Python int literals so every DP rank compiles an identical FX graph.
+            self.register_buffer("_shard_interval", shard_interval, persistent=False)
+            self._host_channel = HostRowChannel(
+                raw_weight.contiguous(),
+                max_rows=self._host_max_tokens * dp_size * int(emb.part_n_hash_cols),
+                device=target_device,
+                rank=rank,
+            )
+            logger.info(
+                "[DSV41] Engram Host pipeline table: layer=%d heads=[%d, %d) "
+                "rows=%d (padded=%d) max_tokens=%d scales_hbm_mib=%.1f",
+                self.layer_hash_index,
+                emb.head_start,
+                emb.head_start + emb.part_n_hash_cols,
+                num_rows,
+                padded_rows,
+                self._host_max_tokens,
+                scales_hbm.nbytes / (1024**2),
+            )
+        return True
+
+    def _select_local_rows(
+        self, hash_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        emb = cast(ParallelEngramEmbedding, self.embed_tokens)
+        head_start, vocab_start, vocab_count = (
+            self._shard_interval[0],
+            self._shard_interval[1],
+            self._shard_interval[2],
+        )
+        local_heads = int(emb.part_n_hash_cols)
+        n_hash_cols = int(emb.n_hash_cols)
+        heads = (
+            torch.arange(local_heads, device=hash_ids.device, dtype=torch.int64)
+            + head_start
+        )
+        selected = hash_ids[:, heads.clamp(max=n_hash_cols - 1)].to(torch.int64)
+        valid = (
+            (heads < n_hash_cols).unsqueeze(0)
+            & (selected >= vocab_start)
+            & (selected < vocab_start + vocab_count)
+        )
+        return torch.where(valid, selected - vocab_start, 0).to(torch.int32), valid
+
+    def prefetch_host(
+        self, hash_ids: torch.Tensor, *, before: torch.Tensor
+    ) -> torch.Tensor:
+        """Stage 0: dispatch Host row gather before compute Window 1."""
+        channel = getattr(self, "_host_channel", None)
+        if channel is None:
+            raise RuntimeError(
+                "prefetch_host called without an initialized Host channel"
+            )
+        if self._host_prefetch is not None:
+            raise RuntimeError(
+                "prefetch_host called while a prefetch is already pending"
+            )
+        if hash_ids.ndim != 2:
+            raise ValueError(
+                f"Engram.prefetch_host expects 2-D hashes, got {tuple(hash_ids.shape)}"
+            )
+        clamped, valid = self._select_local_rows(hash_ids)
+        ticket, ordered = channel.issue(clamped.reshape(-1), before=before)
+        self._host_prefetch = _HostPrefetchState(ticket, clamped, valid)
+        return ordered
+
+    def prefetch_h2d(self, *, after: torch.Tensor) -> torch.Tensor:
+        """Stage 1: confirm Host gather completion and launch HOST -> HBM DMA."""
+        state = self._host_prefetch
+        if state is None:
+            raise RuntimeError("prefetch_h2d called before prefetch_host()")
+        if not isinstance(state.ticket, IssuedRowTicket):
+            raise RuntimeError("prefetch_h2d called more than once for one step")
+        xfer, ordered = state.ticket.start_h2d(after=after)
+        self._host_prefetch = _HostPrefetchState(
+            xfer, state.clamped_rows, state.valid_mask
+        )
+        return ordered
+
+    def _finish_host_prefetch(
+        self, *, after: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state = self._host_prefetch
+        self._host_prefetch = None
+        if state is None:
+            raise RuntimeError(
+                "Host-offloaded Engram forward called before prefetch_host()"
+            )
+        ticket = state.ticket
+        if isinstance(ticket, IssuedRowTicket):
+            ticket, after = ticket.start_h2d(after=after)
+        raw_words, ordered = ticket.wait(after=after)
+
+        emb = cast(ParallelEngramEmbedding, self.embed_tokens)
+        local_heads = int(emb.part_n_hash_cols)
+        n_hash_cols = int(emb.n_hash_cols)
+        dp_size = int(emb.dp_size)
+        block_size = int(emb.block_size)
+        scale_blocks = int(self._host_scales.shape[1])
+
+        raw_words_3d = raw_words.reshape(
+            state.clamped_rows.shape[0], local_heads, ROW_WORDS
+        )
+        local_scales = self._host_scales[state.clamped_rows.to(torch.int64)]
+        masked_scales = torch.where(
+            state.valid_mask.unsqueeze(-1),
+            local_scales,
+            torch.full_like(local_scales, _INVALID_SCALE),
+        )
+        if dp_size > 1:
+            pad_bytes = (-scale_blocks) % 4
+            if pad_bytes:
+                masked_scales = torch.nn.functional.pad(
+                    masked_scales, (0, pad_bytes), value=_INVALID_SCALE
+                )
+            packed = torch.cat((raw_words_3d, _pack_bytes_le(masked_scales)), dim=-1)
+            exchanged = _dp_collective_ops(dp_size)[1](packed)[:, :n_hash_cols]
+            raw_bytes = _unpack_words_le(exchanged[..., :ROW_WORDS])
+            scales = _unpack_words_le(exchanged[..., ROW_WORDS:])[..., :scale_blocks]
+            return dequant_fp8_rows(raw_bytes, scales, block_size), ordered
+        return (
+            dequant_fp8_rows(_unpack_words_le(raw_words_3d), masked_scales, block_size),
+            ordered,
+        )
+
+    def upload_hbm_table(self, *, device: torch.device | str | None = None):
         """Copy this rank's host head shard to HBM once; returns
         (table, scales, shard metadata, rows per rank)."""
         if self._hbm_table is not None:
@@ -1179,8 +1149,8 @@ class Engram(upstream.Engram):
             int(weight.shape[0]),
         )
         rows = max(m[3] for m in meta)
-        device = cast(torch.Tensor, self._staged_raw).device
-        table, table_scales = upload_table(weight, scales, device, rows)
+        target_device = self.q_weight.device if device is None else torch.device(device)
+        table, table_scales = upload_table(weight, scales, target_device, rows)
         self._hbm_table = (table, table_scales, meta, rows)
         # Buffers, so the compiled stage that calls the lookup takes them as
         # module state; non-persistent, so they never enter the state dict.
@@ -1189,7 +1159,9 @@ class Engram(upstream.Engram):
         self.register_buffer(
             "_hbm_rank_index",
             torch.tensor(
-                [[cast(int, ep_mesh_index())]], dtype=torch.int32, device=device
+                [[cast(int, ep_mesh_index())]],
+                dtype=torch.int32,
+                device=target_device,
             ),
             persistent=False,
         )
@@ -1198,7 +1170,7 @@ class Engram(upstream.Engram):
             int(emb.n_hash_cols),
             int(emb.part_n_hash_cols),
             rows,
-            int(self._host_raw.shape[-1]),
+            int(emb.dim),
             int(emb.block_size),
             int(emb.dp_size),
             meta,
@@ -1212,12 +1184,7 @@ class Engram(upstream.Engram):
         return self._hbm_table
 
     def _hbm_lookup(self, hash_ids: torch.Tensor) -> torch.Tensor:
-        """This step's rows, looked up from HBM inside the compiled stage.
-
-        ``hash_ids`` [T, C] are the real device hashes the model passes into
-        the stage. Under DP+EP lockstep every rank runs the same token bucket,
-        so ``T`` is already the DP-wide size the lookup's collectives need.
-        """
+        """This step's rows, looked up from HBM inside the compiled stage."""
         assert self._hbm_op is not None, "upload_hbm_table() runs at load"
         return self._hbm_op(
             hash_ids.to(torch.int32),
@@ -1227,45 +1194,16 @@ class Engram(upstream.Engram):
         )
 
     def _rows_for(self, hash_ids: torch.Tensor) -> torch.Tensor:
-        if self._staged_raw is not None and self.uses_hbm_lookup:
+        if getattr(self.embed_tokens, "host_offload", False) and self.uses_hbm_lookup:
             return self._hbm_lookup(hash_ids)
         return self._ready_rows(hash_ids.shape[0])
 
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
-        if self._staged_raw is not None and self.uses_hbm_lookup:
+        if getattr(self.embed_tokens, "host_offload", False) and self.uses_hbm_lookup:
             return self._hbm_lookup(hash_ids)[:, : self.embed_tokens.n_hash_cols]
         return self._device_embed(hash_ids)
 
-    def _ready_rows(self, num_tokens: int) -> torch.Tensor:
-        if self._staged_raw is None:
-            return super()._ready_rows(num_tokens)
-        local_num_tokens = num_tokens
-        assert self._active_raw is not None
-        num_tokens = self._active_raw.shape[0]
-        _, cols, head_dim = self._host_raw.shape
-        blocks = self._host_scale.shape[-1]
-        raw_words_per_tok = (cols * head_dim) // 4
-        scale_words_per_tok = -(-(cols * blocks) // 4)
-        raw_bytes = num_tokens * cols * head_dim
-        scale_bytes = num_tokens * cols * blocks
-        words = self._active_raw.flatten()
-        raw = _unpack_bytes(words[: num_tokens * raw_words_per_tok], raw_bytes)
-        scale_words = packed_suffix(words, num_tokens * scale_words_per_tok)
-        scale = _unpack_bytes(scale_words.flatten(), scale_bytes)
-        return dequant_fp8_rows(
-            raw.reshape(num_tokens, cols, head_dim),
-            scale.reshape(num_tokens, cols, blocks),
-            self.embed_tokens.block_size,
-        )[:local_num_tokens]
-
-    def _sp_embed(self, hash_ids):
-        """Rows for this rank's SP token chunk with all hash heads.
-
-        Each rank stages ``[T, local_heads, dim]`` rows for every token. A
-        token-axis all-gather yields ``[tp, T_pad, local_heads, dim]`` whose
-        rank-major head order matches upstream's non-SP ``dim=1`` gather.
-        """
-        rows = self._rows_for(hash_ids)
+    def _sp_embed_from_rows(self, rows: torch.Tensor) -> torch.Tensor:
         cols = self.embed_tokens.n_hash_cols
         tp = self.embed_tokens.tp_size
         num_tokens = rows.shape[0]
@@ -1280,7 +1218,15 @@ class Engram(upstream.Engram):
         local = gathered[:, rank * chunk : (rank + 1) * chunk]
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
+    def _sp_embed(self, hash_ids):
+        """Rows for this rank's SP token chunk with all hash heads."""
+        return Engram._sp_embed_from_rows(self, Engram._rows_for(self, hash_ids))
+
     def forward(self, hidden_states, hash_ids, token_mask=None):
+        host_rows: torch.Tensor | None = None
+        if self.uses_host_channel:
+            host_rows, hidden_states = self._finish_host_prefetch(after=hidden_states)
+
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
             chunk = -(-hash_ids.shape[0] // tp)
@@ -1291,7 +1237,13 @@ class Engram(upstream.Engram):
                 token_mask = torch.cat([token_mask, token_mask.new_zeros(pad)])
                 rank = upstream.get_tensor_model_parallel_rank()
                 token_mask = token_mask[rank * chunk : (rank + 1) * chunk]
-            embedded = self._sp_embed(hash_ids)
+            embedded = (
+                self._sp_embed_from_rows(host_rows)
+                if host_rows is not None
+                else self._sp_embed(hash_ids)
+            )
+        elif host_rows is not None:
+            embedded = host_rows[:, : self.embed_tokens.n_hash_cols]
         else:
             embedded = self.embed(hash_ids)
         kv = self.wkv(embedded.flatten(-2))

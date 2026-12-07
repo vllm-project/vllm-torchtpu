@@ -122,8 +122,7 @@ def _gate(monkeypatch, mode, *, ep=16, explicit=False, tp=1, **kw):
         monkeypatch.setenv("TPU_DEEPSEEK_V41_ENGRAM_HBM", mode)
     else:
         monkeypatch.delenv("TPU_DEEPSEEK_V41_ENGRAM_HBM", raising=False)
-    staged = SimpleNamespace(device=SimpleNamespace(type=kw.pop("dev", "tpu")))
-    args = dict(staged_raw=staged, dp_size=8, layer_hash_index=0) | kw
+    args = dict(host_offload=True, dp_size=8, layer_hash_index=0) | kw
     return engram_hbm.should_use_hbm_lookup(**args)
 
 
@@ -149,7 +148,7 @@ def test_explicit_modes_and_gating(monkeypatch):
     assert _gate(monkeypatch, "all", ep=8, explicit=True) is True
     assert _gate(monkeypatch, "all", explicit=True, layer_hash_index=1) is True
     assert _gate(monkeypatch, "off", explicit=True) is False
-    for kw in ({"dev": "cpu"}, {"dp_size": 1}, {"tp": 2}, {"ep": None}):
+    for kw in ({"host_offload": False}, {"dp_size": 1}, {"tp": 2}, {"ep": None}):
         with pytest.raises(ValueError, match="cannot apply"):
             _gate(monkeypatch, "first", explicit=True, **kw)
     # A layer the mode does not select never raises.
@@ -191,6 +190,7 @@ def _hbm_engram():
     torch.nn.Module.__init__(e)
     e.layer_hash_index = 0
     e.embed_tokens = SimpleNamespace(
+        host_offload=True,
         n_hash_cols=COLS,
         part_n_hash_cols=PART_COLS,
         block_size=BLOCK,
@@ -198,7 +198,7 @@ def _hbm_engram():
         tp_size=1,
     )
     e.use_sequence_parallel = False
-    e._staged_raw = torch.zeros(1)
+    e._host_channel = None
     e._uses_hbm = True
     e._hbm_op = op
     e.register_buffer(
@@ -207,12 +207,6 @@ def _hbm_engram():
     e.register_buffer("_hbm_scale_table", torch.ones((HEAD_ROWS, 2), dtype=torch.uint8))
     e.register_buffer("_hbm_rank_index", torch.tensor([[3]], dtype=torch.int32))
     return e, seen
-
-
-def test_hbm_prepare_embeddings_leaves_the_lookup_to_the_stage():
-    e, seen = _hbm_engram()
-    e.prepare_embeddings(torch.ones((4, COLS), dtype=torch.int32))
-    assert not seen  # no device program is launched outside the stage
 
 
 def test_hbm_embed_looks_up_the_stage_hashes():
@@ -235,53 +229,3 @@ def test_hbm_embed_rows_follow_the_hash_token_dim():
             e.embed(torch.zeros((tokens, COLS), dtype=torch.int32)).shape[0] == tokens
         )
     assert [h.shape[0] for h, *_ in seen] == [1, 3, 8]
-
-
-def test_stage_hashes_only_with_hbm_layers():
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import DeepseekV41Model
-
-    model = DeepseekV41Model.__new__(DeepseekV41Model)
-    torch.nn.Module.__init__(model)
-    hashes = torch.ones((4, 2, COLS), dtype=torch.int64)
-    model._hbm_engram_cached = False
-    assert model._hbm_stage_hashes(hashes, torch.zeros(4)) is None
-    model._hbm_engram_cached = True
-    assert model._hbm_stage_hashes(None, torch.zeros(4)) is None
-    staged = model._hbm_stage_hashes(hashes, torch.zeros(4))
-    assert staged.dtype == torch.int32 and torch.equal(staged, hashes.to(torch.int32))
-
-
-def test_step_hashes_gathers_host_layers_once():
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.engram import Engram
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import _StepHashes
-
-    def engram(uses_hbm: bool) -> Engram:
-        e = Engram.__new__(Engram)
-        torch.nn.Module.__init__(e)
-        e._uses_hbm = uses_hbm
-        return e
-
-    calls: list[torch.Tensor] = []
-    device = torch.arange(4)
-    step = _StepHashes(device, lambda h: calls.append(h) or h + 100, eager=False)
-    assert step.for_layer(engram(True)) is device
-    assert not calls  # no D2H/gather while only HBM layers ran
-    host = step.for_layer(engram(False))
-    assert torch.equal(host, device + 100)
-    assert step.for_layer(engram(False)) is host and len(calls) == 1
-
-
-def test_step_hashes_eager_gathers_up_front():
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.engram import Engram
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import _StepHashes
-
-    host_layer = Engram.__new__(Engram)
-    torch.nn.Module.__init__(host_layer)
-    host_layer._uses_hbm = False
-    calls: list[torch.Tensor] = []
-    device = torch.arange(4)
-    step = _StepHashes(device, lambda h: calls.append(h) or h + 100, eager=True)
-    assert len(calls) == 1  # gathered before any layer is staged
-    host = step.for_layer(host_layer)
-    assert torch.equal(host, device + 100)
-    assert step.for_layer(host_layer) is host and len(calls) == 1

@@ -68,7 +68,8 @@ def engram_cache_slots(kv_cache, metadata, positions):
     32-bit halves. The slot cache holds one int32 per SWA KV row, so its slots
     fit in int32.
     """
-    fn = _slots_int32_compiled if positions.device.type == "tpu" else _slots_int32
+    use_compiled = positions.device.type == "tpu" and not torch.compiler.is_compiling()
+    fn = _slots_int32_compiled if use_compiled else _slots_int32
     return fn(
         kv_cache,
         metadata.block_tables,
@@ -86,16 +87,21 @@ class NgramHashState(common.NgramHashState):
     @override
     def write_token_ids(self, cache, slots, input_ids, dead_mask):
         assert cache.numel() < 2**31
+        use_compiled = (
+            input_ids.device.type == "tpu" and not torch.compiler.is_compiling()
+        )
+        live_fn = (
+            _mapped_live_token_ids_compiled if use_compiled else _mapped_live_token_ids
+        )
+        masked_fn = _mapped_token_ids_compiled if use_compiled else _mapped_token_ids
         mapped = (
-            _mapped_live_token_ids_compiled(
+            live_fn(
                 self.token_map,
                 input_ids,
                 common.IMAGE_SENTINEL_BASE_ID,
                 upstream.DEAD_ID,
             )
             if dead_mask is None
-            else _mapped_token_ids_compiled(
-                self.token_map, input_ids, dead_mask, upstream.DEAD_ID
-            )
+            else masked_fn(self.token_map, input_ids, dead_mask, upstream.DEAD_ID)
         )
         write_cache_slots(cache, slots, mapped)

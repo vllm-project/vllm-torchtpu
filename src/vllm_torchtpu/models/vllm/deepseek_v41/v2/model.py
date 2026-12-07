@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Upstream V4.1 model assembly with TPU device operations."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import cached_property, partial
 from itertools import islice
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
-from torch.utils._pytree import tree_leaves
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
+from vllm.distributed import get_engram_dp_group
 from vllm.forward_context import override_forward_context
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.deepseek_v41.nvidia import model as upstream
@@ -22,10 +22,14 @@ from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
     initialize_shifted_mhc,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.host_row_channel_op import (
+    _host_world_barrier,
+)
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
+from ..common.engram import gather_dp_engram_hashes
 from ..common.mhc import (
     collapse,
     flat_collapse,
@@ -56,25 +60,9 @@ from .ced import (
     prefix_replay_enabled,
 )
 from .engram import Engram, NgramHashState, engram_cache_slots
-from .host_engram import (
-    HOST_ENGRAM_KEY,
-    HostEngramInputs,
-    gather_host_engram_hashes,
-    install_host_engram_inputs,
-)
 from .ops import bind_device_ops, compact_rope_caches, device_hooks
 
 logger = init_logger(__name__)
-
-if TYPE_CHECKING:
-    from ..common.host_transfer import EngramHashDownload, PreparedEngramUpload
-
-
-@dataclass
-class _EngramPrefetch:
-    inputs: HostEngramInputs
-    hashes: torch.Tensor
-    uploads: dict[int, "PreparedEngramUpload"]
 
 
 def _ced_config(
@@ -198,7 +186,6 @@ class _StageBase(torch.nn.Module):
         "input_ids": 0,
         "positions": 0,
         "inputs_embeds": 0,
-        "engram_hashes": 0,
     }
 )
 class DeepseekV41FullStage(_StageBase):
@@ -209,7 +196,6 @@ class DeepseekV41FullStage(_StageBase):
         intermediate_tensors=None,
         inputs_embeds=None,
         lookback_token_ids=None,
-        engram_hashes=None,
     ):
         return self.owner._forward_stage(
             input_ids,
@@ -218,7 +204,6 @@ class DeepseekV41FullStage(_StageBase):
             inputs_embeds,
             lookback_token_ids,
             stage="full",
-            engram_hashes=engram_hashes,
         )
 
 
@@ -227,7 +212,6 @@ class DeepseekV41FullStage(_StageBase):
         "input_ids": 0,
         "positions": 0,
         "inputs_embeds": 0,
-        "engram_hashes": 0,
     }
 )
 class DeepseekV41EncoderStage(_StageBase):
@@ -238,7 +222,6 @@ class DeepseekV41EncoderStage(_StageBase):
         intermediate_tensors=None,
         inputs_embeds=None,
         lookback_token_ids=None,
-        engram_hashes=None,
     ):
         return self.owner._forward_stage(
             input_ids,
@@ -247,110 +230,6 @@ class DeepseekV41EncoderStage(_StageBase):
             inputs_embeds,
             lookback_token_ids,
             stage="encoder",
-            engram_hashes=engram_hashes,
-        )
-
-
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": 0,
-        "inputs_embeds": 0,
-        "engram_hashes": 0,
-    }
-)
-class DeepseekV41EncoderHeadStage(_StageBase):
-    """Encoder layers before the split Engram layer (see ``_engram_split_layer``)."""
-
-    def forward(
-        self,
-        input_ids,
-        positions,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        lookback_token_ids=None,
-        engram_hashes=None,
-    ):
-        return self.owner._forward_stage(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-            stage="encoder_head",
-            engram_hashes=engram_hashes,
-        )
-
-
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": 0,
-        "inputs_embeds": 0,
-        "encoder_residual": 0,
-        "encoder_post_mix": 0,
-        "encoder_res_mix": 0,
-        "encoder_pre_mix": 0,
-    }
-)
-class DeepseekV41EncoderMiddleStage(_StageBase):
-    def forward(
-        self,
-        input_ids,
-        positions,
-        inputs_embeds,
-        encoder_residual,
-        encoder_post_mix,
-        encoder_res_mix,
-        encoder_pre_mix,
-    ):
-        return self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            inputs_embeds,
-            encoder_pre_mix=encoder_pre_mix,
-            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
-            stage="encoder_middle",
-        )
-
-
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": 0,
-        "inputs_embeds": 0,
-        "encoder_residual": 0,
-        "encoder_post_mix": 0,
-        "encoder_res_mix": 0,
-        "encoder_pre_mix": 0,
-    }
-)
-class DeepseekV41EncoderTailStage(_StageBase):
-    """Encoder layers from the split Engram layer to the CED boundary.
-
-    Takes the head's un-finalized layer carry, so the split layer still
-    injects Engram between the previous post and its own pre.
-    """
-
-    def forward(
-        self,
-        input_ids,
-        positions,
-        inputs_embeds,
-        encoder_residual,
-        encoder_post_mix,
-        encoder_res_mix,
-        encoder_pre_mix,
-    ):
-        return self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            inputs_embeds,
-            encoder_pre_mix=encoder_pre_mix,
-            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
-            stage="encoder_tail",
         )
 
 
@@ -374,94 +253,24 @@ class DeepseekV41DecoderStage(_StageBase):
         )
 
 
-def _stages_engram_on_host(layer) -> bool:
-    """Whether ``layer``'s Engram rows are prepared on the host each step.
-
-    HBM-lookup layers (``TPU_DEEPSEEK_V41_ENGRAM_HBM``) keep the host table
-    only as the source of their HBM copy; their per-step lookup is one device
-    op with nothing for an encoder split to overlap.
-    """
-    engram = getattr(layer, "engram", None)
-    return bool(
-        getattr(getattr(engram, "embed_tokens", None), "host_offload", False)
-        and not getattr(engram, "uses_hbm_lookup", False)
-    )
-
-
-class _StepHashes:
-    """A step's Engram hashes: device hashes for HBM layers, the host path's
-    downloaded and gathered ones for the rest. With `eager` (no HBM layer) the
-    host gather runs at construction, before the decoder layers, as it always
-    did; otherwise on the first host layer's use."""
-
-    def __init__(self, hashes: torch.Tensor, gather_host, *, eager: bool) -> None:
-        self.hashes = hashes
-        self._gather_host = gather_host
-        self._host: torch.Tensor | None = gather_host(hashes) if eager else None
-
-    def for_layer(self, engram) -> torch.Tensor:
-        if isinstance(engram, Engram) and engram.uses_hbm_lookup:
-            return self.hashes
-        if self._host is None:
-            self._host = self._gather_host(self.hashes)
-        return self._host
-
-
 class DeepseekV41Model(upstream.DeepseekV4Model):
-    # Encoder layer whose host Engram staging overlaps the encoder head on
-    # device; derived from host placement. None runs one encoder graph.
-    _engram_split_layer: int | None = None
-    _engram_first_split_layer: int | None = None
-    _gathered_engram_hashes: _StepHashes | None = None
-    # Device hashes whose download waits until the encoder head is dispatched.
-    _pending_engram_hashes: torch.Tensor | None = None
-    _raw_dma_enabled = False
-    _engram_prefetch: _EngramPrefetch | None = None
-    _current_host_inputs: HostEngramInputs | None = None
-    _prefetched_uploads: dict[int, "PreparedEngramUpload"] | None = None
-    _hbm_engram_cached: bool | None = None
-    # Device hashes handed to the stage that runs the HBM Engram layer.
-    _stage_engram_hashes: torch.Tensor | None = None
+    _engram_tables_published = False
+    _host_engrams: dict[int, Engram] | None = None
+    _engram_dp_size: int = 1
 
     @cached_property
     def _window_starts_upload(self) -> dict:
         """Last window-starts upload (TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS)."""
         return {}
 
-    @cached_property
-    def _hash_download(self) -> "EngramHashDownload":
-        from ..common.host_transfer import EngramHashDownload
-
-        return EngramHashDownload()
-
-    def _hbm_engrams(self) -> list:
-        """Engram layers served from HBM (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)."""
+    def _engrams(self, end_layer: int | None = None) -> list[Engram]:
         return [
             layer.engram
-            for layer in islice(self.layers, self.start_layer, self.end_layer)
+            for layer in islice(
+                self.layers, self.start_layer, end_layer or self.end_layer
+            )
             if isinstance(getattr(layer, "engram", None), Engram)
-            and layer.engram.uses_hbm_lookup
         ]
-
-    def _uses_hbm_engram(self) -> bool:
-        if self._hbm_engram_cached is None:
-            self._hbm_engram_cached = bool(self._hbm_engrams())
-        return self._hbm_engram_cached
-
-    def _hbm_stage_hashes(
-        self, hashes: torch.Tensor | None, input_ids: torch.Tensor | None
-    ) -> torch.Tensor | None:
-        """Device hashes for the stage's in-graph HBM lookup, or None.
-
-        Only HBM layers need them; host hashes (host-hashed prompts) are
-        uploaded once here, as the out-of-graph lookup used to do. Under
-        DP+EP lockstep the token dim is the DP-wide bucket on every rank.
-        """
-        if hashes is None or not self._uses_hbm_engram():
-            return None
-        if input_ids is not None and hashes.device != input_ids.device:
-            hashes = hashes.to(input_ids.device)
-        return hashes.to(torch.int32)
 
     def _has_cpu_offloaded_engram(self) -> bool:
         for layer in islice(self.layers, self.start_layer, self.end_layer):
@@ -472,39 +281,55 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 return True
         return False
 
-    def _host_hash_inputs(self, input_ids, swa_metadata, lookback_token_ids):
-        """CPU ``hash_on_host`` arguments for this step, or None.
-
-        Applies only to Host-DRAM Engram tables outside compilation, when the
-        runner published host-ready copies (``host_engram.py``). Slices follow
-        the device tensors' static shapes, so the host hashes cover exactly the
-        device rows.
-        """
-        if (
-            lookback_token_ids is None
-            or torch.compiler.is_compiling()
-            or not self._has_cpu_offloaded_engram()
-        ):
-            return None
-        host = upstream.get_forward_context().additional_kwargs.get(HOST_ENGRAM_KEY)
-        if host is None or not host.can_hash_on_host:
-            return None
-        if self._raw_dma_enabled and host.all_prompt:
-            self._current_host_inputs = host.snapshot(
-                input_ids.shape[0],
-                lookback_token_ids.shape[0],
-                swa_metadata.query_start_loc.shape[0],
+    def publish_engram_tables(self) -> dict[int, Engram]:
+        """Upload HBM Engram tables and initialize ``HostRowChannel`` layers."""
+        if self._engram_tables_published:
+            return self._host_engrams or {}
+        self._engram_tables_published = True
+        layers = getattr(self, "layers", None)
+        if not layers:
+            self._host_engrams = {}
+            return {}
+        engram_layers = [
+            (idx, layer.engram)
+            for idx, layer in enumerate(
+                islice(layers, self.start_layer, self.end_layer),
+                start=self.start_layer,
             )
-        ids = host.input_ids[: input_ids.shape[0]]
-        lookback = host.lookback_token_ids[: lookback_token_ids.shape[0]]
-        return (
-            ids,
-            host.positions[: input_ids.shape[0]],
-            host.query_start_loc[: swa_metadata.query_start_loc.shape[0]],
-            upstream.image_sentinel_mask(ids),
-            lookback,
-            upstream.image_sentinel_mask(lookback),
-        )
+            if isinstance(getattr(layer, "engram", None), Engram)
+        ]
+        if not engram_layers:
+            self._host_engrams = {}
+            return {}
+        _host_world_barrier()
+        engram_group = get_engram_dp_group()
+        local_rank = int(engram_group.rank_in_group) if engram_group is not None else 0
+        host_engrams: dict[int, Engram] = {}
+        dp_sizes: set[int] = set()
+        for idx, engram in engram_layers:
+            if engram.publish_host_table(rank=local_rank):
+                host_engrams[idx] = engram
+                dp_sizes.add(int(engram.embed_tokens.dp_size))
+            _host_world_barrier()
+        if not host_engrams:
+            self._host_engrams = {}
+            return {}
+        if len(dp_sizes) != 1:
+            raise ValueError(f"Inconsistent Engram DP sizes across layers: {dp_sizes}")
+        self._engram_dp_size = next(iter(dp_sizes))
+        self._host_engrams = host_engrams
+        early = host_engrams.get(self.start_layer + 1)
+        if early is not None:
+
+            def _advance_h2d(_mod, _inp, output):
+                if early.has_issued_host_prefetch and isinstance(output, torch.Tensor):
+                    return early.prefetch_h2d(after=output)
+                return output
+
+            cast(torch.nn.Module, layers[self.start_layer].attn).register_forward_hook(
+                _advance_h2d
+            )
+        return host_engrams
 
     def _fuses_engram_prep(self, input_ids, swa_metadata) -> bool:
         """TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: slot write and hash in one op."""
@@ -528,7 +353,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         lookback_token_ids: torch.Tensor | None,
         *,
         stage: str = "full",
-        skip_lookup: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
@@ -544,18 +368,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = attn_metadata[self.engram_swa_prefix]
-                # Image-span tokens are dead: they break n-grams (hash op
-                # takes True=dead) and their gate is zeroed (Engram.forward
-                # takes True=keep).
-                if skip_lookup:
-                    # `Engram.embed` only reads `hash_ids.shape[0]` (`self._ready_rows(
-                    # hash_ids.shape[0])`) after `prepare_embeddings` has populated
-                    # `staged_rows` outside the compiled stage.
-                    engram_mask = ~upstream.image_sentinel_mask(input_ids)
-                    num_layers = int(self.engram_hash.multipliers.shape[0])
-                    engram_hashes = input_ids[:, None, None].expand(-1, num_layers, 1)
-                    assert engram_hashes.shape[0] == input_ids.shape[0]
-                    return engram_hashes, engram_mask
                 if lookback_token_ids is None:
                     if not self.engram_hash.use_slot_cache:
                         raise NotImplementedError(
@@ -566,25 +378,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     lookback_token_ids = input_ids.new_full(
                         (num_reqs, self.engram_hash.lookback_depth), -1
                     )
-                host = self._host_hash_inputs(
-                    input_ids, swa_metadata, lookback_token_ids
-                )
-                if host is not None:
-                    prefetched = self._engram_prefetch
-                    self._engram_prefetch = None
-                    current = self._current_host_inputs
-                    if (
-                        prefetched is not None
-                        and current is not None
-                        and prefetched.inputs.matches(current)
-                    ):
-                        engram_hashes = prefetched.hashes
-                        self._prefetched_uploads = prefetched.uploads
-                        logger.info_once("[DSV41] Engram next-prompt prefetch matched")
-                    else:
-                        engram_hashes = self.engram_hash.hash_on_host(*host)
-                    engram_mask = ~upstream.image_sentinel_mask(host[0])
-                elif self._fuses_engram_prep(input_ids, swa_metadata):
+                if self._fuses_engram_prep(input_ids, swa_metadata):
                     engram_hashes, engram_mask = self.engram_hash.fused_prep(
                         input_ids,
                         positions,
@@ -625,112 +419,30 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # DP-sharded lookups are collective, so a replica skipping the
                 # hash still has to reach them.
                 engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
-            if engram_hashes is not None and not skip_lookup:
-                if self._defers_hash_download(engram_hashes, stage):
-                    # Enqueue the device hash, then let the encoder head
-                    # dispatch before the blocking download; the split
-                    # encoder downloads it after the head.
-                    synchronize_tensors((engram_hashes,), wait=False)
-                    self._pending_engram_hashes = engram_hashes
-                    logger.info_once(
-                        "[DSV41] Engram hash download follows the encoder head"
-                    )
-                    return engram_hashes, engram_mask
-                gathered_hashes = self._gather_engram_hashes(engram_hashes)
+            if engram_hashes is not None:
                 end_layer = (
                     getattr(self, "_ced_boundary", self.end_layer)
                     if stage == "encoder"
                     else self.end_layer
                 )
-                split = getattr(self, "_engram_split_layer", None)
-                if stage == "encoder" and split is not None:
-                    # Stage later segments after their preceding graphs
-                    # have been enqueued.
-                    self._gathered_engram_hashes = gathered_hashes
-                    first_split = self._engram_first_split_layer
-                    end_layer = first_split if first_split is not None else split
-                self._stage_engram_layers(self.start_layer, end_layer, gathered_hashes)
+                device_engrams = [
+                    layer.engram
+                    for layer in islice(self.layers, self.start_layer, end_layer)
+                    if getattr(layer, "engram", None) is not None
+                    and not getattr(
+                        getattr(layer.engram, "embed_tokens", None),
+                        "host_offload",
+                        False,
+                    )
+                ]
+                if device_engrams:
+                    gathered = upstream.gather_engram_hashes(
+                        engram_hashes,
+                        dp_shared_memory=self.engram_dp_shared_memory,
+                    )
+                    for engram in device_engrams:
+                        engram.prepare_embeddings(gathered[:, engram.layer_hash_index])
         return engram_hashes, engram_mask
-
-    def _gather_engram_hashes(self, engram_hashes: torch.Tensor) -> _StepHashes:
-        # Gather all Engram rows before entering the decoder layers.
-        # One gather feeds every layer sharing the DP-split table.
-        # HBM layers take the device hashes (their lookup gathers the
-        # node's hashes itself). Host layers download and gather them
-        # once: up front when no layer is on HBM, else when the first
-        # host layer is staged, after the layers before it are enqueued.
-        # Idle/decode replicas may hash on device while a prefill
-        # replica hashes on host, so all use the CPU collective.
-        return _StepHashes(
-            engram_hashes,
-            self._gather_host_hashes,
-            eager=not self._uses_hbm_engram(),
-        )
-
-    def _gather_host_hashes(self, engram_hashes: torch.Tensor) -> torch.Tensor:
-        """The host Engram path's hashes: downloaded and node-gathered."""
-        if self._has_cpu_offloaded_engram():
-            engram_hashes = self._hash_download.copy_to_host(engram_hashes)
-        return gather_host_engram_hashes(
-            engram_hashes,
-            dp_shared_memory=self.engram_dp_shared_memory,
-            gather_fn=upstream.gather_engram_hashes,
-        )
-
-    def _defers_hash_download(self, engram_hashes: torch.Tensor, stage: str) -> bool:
-        """Whether the split encoder head may dispatch before the hash download.
-
-        Only device hashes of host tables are downloaded, and only a head that
-        stages no Engram layer can run without them. A DP-shared table gathers
-        hashes without a collective, so no replica reorders one.
-        """
-        first_split = self._engram_first_split_layer
-        return (
-            stage == "encoder"
-            and self._engram_split_layer is not None
-            and first_split is not None
-            and engram_hashes.device.type != "cpu"
-            and self.engram_dp_shared_memory
-            and self._has_cpu_offloaded_engram()
-            and all(
-                getattr(layer, "engram", None) is None
-                for layer in islice(self.layers, self.start_layer, first_split)
-            )
-        )
-
-    def _stage_engram_layers(
-        self,
-        start_layer: int,
-        end_layer: int,
-        step_hashes: _StepHashes | None,
-    ) -> None:
-        """Prepare each Engram in the segment before its graph is dispatched."""
-        if step_hashes is not None:
-            for layer in islice(self.layers, start_layer, end_layer):
-                engram = getattr(layer, "engram", None)
-                if engram is not None:
-                    gathered_hashes = step_hashes.for_layer(engram)
-                    if (
-                        isinstance(engram, Engram)
-                        and engram.embed_tokens.host_offload
-                        and engram.embed_tokens.dp_size == 1
-                    ):
-                        upload = (
-                            self._prefetched_uploads.pop(engram.layer_hash_index, None)
-                            if self._prefetched_uploads is not None
-                            else None
-                        )
-                        if upload is None:
-                            upload = engram.start_prepared_embeddings(
-                                gathered_hashes[:, engram.layer_hash_index]
-                            )
-                        engram.activate_prepared_embeddings(
-                            gathered_hashes.shape[0], upload
-                        )
-                    else:
-                        engram.prepare_embeddings(
-                            gathered_hashes[:, engram.layer_hash_index]
-                        )
 
     def forward(
         self,
@@ -740,91 +452,12 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
-        if not self._raw_dma_enabled:
-            return self._forward_impl(
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds,
-                lookback_token_ids,
-            )
-        self._current_host_inputs = None
-        self._prefetched_uploads = None
-        output = self._forward_impl(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-        )
-        self._record_engram_consumers(self.start_layer, self.end_layer, output)
-        self._prefetch_next_prompt()
-        return output
-
-    def _record_engram_consumers(self, start: int, end: int, output) -> None:
-        if not self._raw_dma_enabled:
-            return
-        uploads = [
-            layer.engram._active_upload
-            for layer in islice(self.layers, start, end)
-            if isinstance(layer.engram, Engram)
-            and layer.engram._active_upload is not None
-            and layer.engram._active_upload.needs_consumer
-        ]
-        if not uploads:
-            return
-        if isinstance(output, upstream.IntermediateTensors):
-            output = output.tensors
-        tensors = [
-            value for value in tree_leaves(output) if isinstance(value, torch.Tensor)
-        ]
-        synchronize_tensors(tensors, wait=False)
-        for upload in uploads:
-            upload.record_consumers(tensors)
-
-    def _prefetch_next_prompt(self) -> None:
-        current = self._current_host_inputs
-        self._engram_prefetch = None
-        if current is None or not current.all_prompt or current.next_prompt is None:
-            return
-        end = self._ced_boundary if self._ced_enabled else self.end_layer
-        engrams = [
-            layer.engram
-            for layer in islice(self.layers, self.start_layer, end)
-            if isinstance(layer.engram, Engram)
-            and layer.engram.embed_tokens.host_offload
-        ]
-        # Predicting work must never introduce an unmatched DP collective.
-        if not engrams or any(engram.embed_tokens.dp_size != 1 for engram in engrams):
-            return
-        following = current.next_prompt(current)
-        if following is None:
-            return
-        assert self.engram_hash is not None
-        hashes = self.engram_hash.hash_on_host(
-            following.input_ids,
-            following.positions,
-            following.query_start_loc,
-            upstream.image_sentinel_mask(following.input_ids),
-            following.lookback_token_ids,
-            upstream.image_sentinel_mask(following.lookback_token_ids),
-        )
-        uploads = {
-            engram.layer_hash_index: engram.start_prepared_embeddings(
-                hashes[:, engram.layer_hash_index]
-            )
-            for engram in engrams
-        }
-        self._engram_prefetch = _EngramPrefetch(following, hashes, uploads)
-
-    def _forward_impl(
-        self,
-        input_ids,
-        positions,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        lookback_token_ids=None,
-    ):
+        if isinstance(self, DeepseekV41Model):
+            engram_hash = getattr(self, "engram_hash", None)
+            if engram_hash is not None:
+                engram_hash.ensure_cache()
+            if not self._engram_tables_published and not torch.compiler.is_compiling():
+                self.publish_engram_tables()
         if (
             inputs_embeds is None
             and input_ids is not None
@@ -836,8 +469,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             # outside the graph. Materialize it before either compiled stage;
             # retain input_ids for Engram hashing and token-based MoE routing.
             inputs_embeds = self.embed_input_ids(input_ids)
-            # Enqueue the lookup without blocking CPU Engram preparation behind
-            # the previous chunk. The compiled stage consumes its device buffer.
             synchronize_tensors((inputs_embeds,), wait=False)
         if self._ced_enabled or getattr(self, "_prefix_replay", False):
             context = upstream.get_forward_context()
@@ -845,82 +476,42 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             first = (
                 next(iter(metadata.values())) if isinstance(metadata, dict) else None
             )
-            # Upload window bounds before Engram's blocking hash D2H.
             encoder_context = _with_window_starts(
                 context,
                 first,
                 positions,
-                self._window_starts_upload
+                getattr(self, "_window_starts_upload", None)
                 if envs.TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS
                 else None,
             )
-        offload_engram = self._has_cpu_offloaded_engram()
-        if offload_engram:
-            input_ids_prep = (
-                input_ids.to(torch.int64)
-                if self.use_native_mega_moe
-                and input_ids is not None
-                and input_ids.device.type == "cpu"
-                else input_ids
-            )
-            prepared_hashes, _ = self._prepare_engram(
-                input_ids_prep,
+        if not self._ced_enabled and not getattr(self, "_prefix_replay", False):
+            return self.full_stage(
+                input_ids,
                 positions,
+                intermediate_tensors,
+                inputs_embeds,
                 lookback_token_ids,
-                stage="encoder" if self._ced_enabled else "full",
             )
-            self._engram_prepared_outside_stage = True
-            self._stage_engram_hashes = self._hbm_stage_hashes(
-                prepared_hashes, input_ids
-            )
-        try:
-            if not self._ced_enabled and not getattr(self, "_prefix_replay", False):
+        if not self._ced_enabled:
+            # Full forward uses the same bounded-replay window upload.
+            # pyrefly: ignore[unbound-name]
+            with override_forward_context(encoder_context):
                 return self.full_stage(
                     input_ids,
                     positions,
                     intermediate_tensors,
                     inputs_embeds,
                     lookback_token_ids,
-                    engram_hashes=self._stage_engram_hashes,
                 )
-            if not self._ced_enabled:
-                # Full forward uses the same bounded-replay window upload.
-                # pyrefly: ignore[unbound-name]
-                with override_forward_context(encoder_context):
-                    return self.full_stage(
-                        input_ids,
-                        positions,
-                        intermediate_tensors,
-                        inputs_embeds,
-                        lookback_token_ids,
-                        engram_hashes=self._stage_engram_hashes,
-                    )
-            # CED/replay locals are initialized before Engram preparation.
-            # pyrefly: ignore[unbound-name]
-            with override_forward_context(encoder_context):
-                if getattr(self, "_engram_split_layer", None) is None:
-                    encoded = self.encoder_stage(
-                        input_ids,
-                        positions,
-                        intermediate_tensors,
-                        inputs_embeds,
-                        lookback_token_ids,
-                        engram_hashes=self._stage_engram_hashes,
-                    )
-                else:
-                    encoded = self._forward_split_encoder(
-                        input_ids,
-                        positions,
-                        intermediate_tensors,
-                        inputs_embeds,
-                        lookback_token_ids,
-                    )
-            self._record_engram_consumers(self.start_layer, self._ced_boundary, encoded)
-        finally:
-            self._engram_prepared_outside_stage = False
-            self._gathered_engram_hashes = None
-            self._pending_engram_hashes = None
-            self._stage_engram_hashes = None
+        # pyrefly: ignore[unbound-name]
+        with override_forward_context(encoder_context):
+            encoded = self.encoder_stage(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+            )
         # Match the runner's convention for compiled backends that wrap the
         # model result in a single-element output list.
         if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
@@ -1092,87 +683,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
         return _scatter_decoder_rows(output, indices, total_rows)
 
-    def _forward_split_encoder(
-        self,
-        input_ids,
-        positions,
-        intermediate_tensors,
-        inputs_embeds,
-        lookback_token_ids,
-    ):
-        """Enqueue each encoder segment before staging the next Engram layer.
-
-        Without an early split (no host-staged Engram before the tail split,
-        e.g. layer 1 served from HBM) the head runs straight to the tail split.
-        """
-        first_split = self._engram_first_split_layer
-        split = cast(int, self._engram_split_layer)
-        carry = self.encoder_head_stage(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-            engram_hashes=self._stage_engram_hashes,
-        )
-        synchronize_tensors(carry, wait=False)
-        self._record_engram_consumers(
-            self.start_layer, split if first_split is None else first_split, carry
-        )
-        if self._pending_engram_hashes is not None:
-            self._gathered_engram_hashes = self._gather_engram_hashes(
-                self._pending_engram_hashes
-            )
-            self._pending_engram_hashes = None
-        if first_split is not None:
-            self._stage_engram_layers(first_split, split, self._gathered_engram_hashes)
-            carry = self.encoder_middle_stage(input_ids, positions, *carry)
-            synchronize_tensors(carry, wait=False)
-            self._record_engram_consumers(first_split, split, carry)
-        hidden, residual, post_mix, res_mix, pre_mix = carry
-        self._stage_engram_layers(
-            split, self._ced_boundary, self._gathered_engram_hashes
-        )
-        output = self.encoder_tail_stage(
-            input_ids,
-            positions,
-            hidden,
-            residual,
-            post_mix,
-            res_mix,
-            pre_mix,
-        )
-        self._record_engram_consumers(split, self._ced_boundary, output)
-        return output
-
-    def _select_engram_first_split_layer(self) -> int | None:
-        """Split before the first host Engram when an earlier layer can run."""
-        if self._engram_split_layer is None:
-            return None
-        for i in range(self.start_layer, self._engram_split_layer):
-            if _stages_engram_on_host(self.layers[i]):
-                return i if i > self.start_layer else None
-        return None
-
-    def _select_engram_split_layer(self) -> int | None:
-        """The last host-offloaded Engram encoder layer, when splitting applies."""
-        if self.use_sequence_parallel and self._tp_size > 1:
-            # SP at TP1 (DP replicas) keeps every row on the rank.
-            logger.warning("Engram split encoder needs unsharded encoder rows; off")
-            return None
-        if any(
-            self.start_layer <= i <= self._ced_boundary
-            for i in getattr(self, "aux_hidden_state_layers", ())
-        ):
-            logger.warning("Engram split encoder: encoder aux hidden states; off")
-            return None
-        layers = [
-            i
-            for i in range(self.start_layer + 1, self._ced_boundary)
-            if _stages_engram_on_host(self.layers[i])
-        ]
-        return layers[-1] if layers else None
-
     def _stage_uses_sequence_parallel(self, stage: str) -> bool:
         # Under CED=1, encoder_stage (L0..L19) runs SP while decoder_stage
         # (L20..L39) runs TP on the bounded replay / decode rows.
@@ -1189,30 +699,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         lookback_token_ids: torch.Tensor | None = None,
         *,
         encoder_pre_mix: torch.Tensor | None = None,
-        encoder_carry: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         stage: str = "full",
-        engram_hashes: torch.Tensor | None = None,
     ) -> torch.Tensor | upstream.IntermediateTensors | tuple[torch.Tensor, ...]:
-        split = getattr(self, "_engram_split_layer", None)
         start_layer: int = self.start_layer
         end_layer: int = self.end_layer
         if stage == "decoder":
             start_layer = self._ced_boundary
         elif stage == "encoder":
             end_layer = self._ced_boundary
-        elif stage == "encoder_head":
-            assert split is not None
-            first_split = self._engram_first_split_layer
-            end_layer = first_split if first_split is not None else split
-        elif stage == "encoder_middle":
-            assert self._engram_first_split_layer is not None and split is not None
-            start_layer, end_layer = self._engram_first_split_layer, split
-        elif stage == "encoder_tail":
-            assert split is not None
-            start_layer, end_layer = split, self._ced_boundary
         stage_sp = self._stage_uses_sequence_parallel(stage)
-        carry_stage = stage in ("encoder_middle", "encoder_tail")
-        if stage == "decoder" or carry_stage:
+        if stage == "decoder":
             hidden_states = inputs_embeds
         elif upstream.get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1226,28 +722,25 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         if self.use_native_mega_moe:
             input_ids = input_ids.to(torch.int64)
 
-        skip_lookup = getattr(self, "_engram_prepared_outside_stage", False) or (
-            torch.compiler.is_compiling() and self._has_cpu_offloaded_engram()
-        )
-        stage_hashes = engram_hashes
         engram_hashes, engram_mask = self._prepare_engram(
             input_ids,
             positions,
             lookback_token_ids,
             stage=stage,
-            skip_lookup=skip_lookup,
         )
-        if stage_hashes is not None and engram_hashes is not None:
-            # TPU_DEEPSEEK_V41_ENGRAM_HBM: the real hashes, prepared outside
-            # the stage, feed the in-graph HBM lookup; host layers only read
-            # their token count.
-            engram_hashes = stage_hashes
+        host_engrams = (
+            (self._host_engrams or {})
+            if isinstance(self, DeepseekV41Model) and stage != "decoder"
+            else {}
+        )
+        gathered_hashes = (
+            gather_dp_engram_hashes(engram_hashes, self._engram_dp_size)
+            if host_engrams and engram_hashes is not None
+            else None
+        )
 
         full_num_tokens = positions.shape[0]
-        if stage_sp and carry_stage:
-            # The head already sharded the carry and the padding mask.
-            input_ids = upstream.sp_shard(input_ids)
-        elif stage_sp:
+        if stage_sp:
             # sp_padding_mask slices by the SP chunk under a size-oblivious
             # guard, which lets Dynamo assume chunk >= 2 and then refuse the
             # smallest token bucket at warmup. Guard chunk == 1 explicitly so
@@ -1269,9 +762,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             hidden_states = upstream.sp_shard(hidden_states)
             input_ids = upstream.sp_shard(input_ids)
 
-        residual, post_mix, res_mix = encoder_carry or (None, None, None)
+        residual, post_mix, res_mix = (None, None, None)
         pre_mix: torch.Tensor | None = encoder_pre_mix
-        if stage_sp and pre_mix is not None and not carry_stage:
+        if stage_sp and pre_mix is not None:
             # CED decoder replay: encoder rows arrive unsharded.
             pre_mix = upstream.sp_shard(pre_mix)
         if not upstream.get_pp_group().is_first_rank:
@@ -1286,11 +779,37 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             if stage_sp:
                 aux_hidden = upstream.sp_all_gather(aux_hidden)[:full_num_tokens]
             aux_hidden_by_layer[start_layer] = aux_hidden
+        h2d_at: dict[int, list[Engram]] = {}
+        if gathered_hashes is not None and isinstance(hidden_states, torch.Tensor):
+            for target_idx in sorted(host_engrams):
+                eng = host_engrams[target_idx]
+                hidden_states = eng.prefetch_host(
+                    gathered_hashes[:, eng.layer_hash_index],
+                    before=hidden_states,
+                )
+                if target_idx >= start_layer + 2:
+                    h2d_layer = min(target_idx - 1, start_layer + 2)
+                    h2d_at.setdefault(h2d_layer, []).append(eng)
+
         with stage_attention_cache_scope():
             for idx, layer in enumerate(
                 islice(self.layers, start_layer, end_layer),
                 start=start_layer,
             ):
+                if gathered_hashes is not None and isinstance(
+                    hidden_states, torch.Tensor
+                ):
+                    for eng in h2d_at.get(idx, ()):
+                        if eng.has_issued_host_prefetch:
+                            hidden_states = eng.prefetch_h2d(after=hidden_states)
+                    # Fallback if the L0.attn hook was skipped on L0 -> L1.
+                    early = host_engrams.get(idx)
+                    if (
+                        early is not None
+                        and idx == start_layer + 1
+                        and early.has_issued_host_prefetch
+                    ):
+                        hidden_states = early.prefetch_h2d(after=hidden_states)
                 (
                     hidden_states,
                     residual,
@@ -1319,12 +838,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                             :full_num_tokens
                         ]
                     aux_hidden_by_layer[idx] = previous_aux
-            if stage in ("encoder_head", "encoder_middle"):
-                # Hand the next stage the raw carry: its first layer applies
-                # this post fused with the Engram injection.
-                assert not aux_hidden_by_layer
-                assert isinstance(hidden_states, torch.Tensor)
-                return hidden_states, residual, post_mix, res_mix, pre_mix
+            dangling = [
+                idx
+                for idx, eng in host_engrams.items()
+                if eng.has_pending_host_prefetch
+            ]
+            if dangling:
+                raise RuntimeError(
+                    f"Unconsumed Host Engram prefetch states for layers {dangling}"
+                )
             if layer is not None:
                 # The last layer has no successor to fold its post into.
                 hidden_states = post(hidden_states, residual, post_mix, res_mix)
@@ -1337,7 +859,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         final_aux = upstream.sp_all_gather(final_aux)[:full_num_tokens]
                     aux_hidden_by_layer[self.end_layer] = final_aux
 
-            if stage in ("encoder", "encoder_tail"):
+            if stage == "encoder":
                 # Decoder Full-mode global KV depends only on the complete encoder
                 # output. Publish it before the host selects the SWA replay rows.
                 decoder = self.layers[self._ced_boundary]
@@ -1397,7 +919,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
 
     def __init__(self, *, vllm_config, prefix=""):
         self.prefix = prefix
-        self._raw_dma_enabled = engram_cpu_offload(vllm_config)
         # Read once outside traced code; regions consult it at trace time.
         decode_preparation.configure(envs.TPU_DEEPSEEK_V41_DECODE_FUSION)
         initialize_cache_ops()
@@ -1494,67 +1015,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     compile_tag="v41_decoder",
                 )
             self.decoder_stage._compile_prefix = "v41_decoder"
-            self._tp_size = vllm_config.parallel_config.tensor_parallel_size
-            self._engram_split_layer = self._select_engram_split_layer()
-            self._engram_first_split_layer = self._select_engram_first_split_layer()
-            split = self._engram_split_layer
-            first_split = self._engram_first_split_layer
-            if (
-                split is not None
-                and first_split is None
-                and _stages_engram_on_host(self.layers[self.start_layer])
-            ):
-                # The start layer stages host Engram rows, so no head can be
-                # enqueued ahead of that staging.
-                self._engram_split_layer = split = None
-            if split is not None:
-                assert (
-                    self.start_layer
-                    < (first_split if first_split is not None else split)
-                    <= split
-                    < self._ced_boundary
-                )
-            if split is not None and first_split is not None:
-                with set_model_tag("v41_encoder_middle"):
-                    self.encoder_middle_stage = DeepseekV41EncoderMiddleStage(
-                        owner=self,
-                        vllm_config=vllm_config,
-                        prefix=f"{prefix}.encoder_middle_stage",
-                        compile_tag="v41_encoder_middle",
-                    )
-                self.encoder_middle_stage._compile_prefix = "v41_encoder_middle"
-                logger.info(
-                    "Engram early split: head [%d, %d), middle [%d, %d)",
-                    self.start_layer,
-                    first_split,
-                    first_split,
-                    split,
-                )
-            if split is not None:
-                with set_model_tag("v41_encoder_head"):
-                    self.encoder_head_stage = DeepseekV41EncoderHeadStage(
-                        owner=self,
-                        vllm_config=vllm_config,
-                        prefix=f"{prefix}.encoder_head_stage",
-                        compile_tag="v41_encoder_head",
-                    )
-                self.encoder_head_stage._compile_prefix = "v41_encoder_head"
-                with set_model_tag("v41_encoder_tail"):
-                    self.encoder_tail_stage = DeepseekV41EncoderTailStage(
-                        owner=self,
-                        vllm_config=vllm_config,
-                        prefix=f"{prefix}.encoder_tail_stage",
-                        compile_tag="v41_encoder_tail",
-                    )
-                self.encoder_tail_stage._compile_prefix = "v41_encoder_tail"
-                logger.info(
-                    "Engram tail split: prefix layers [%d, %d), tail layers "
-                    "[%d, %d); tail Engram staging overlaps the prefix",
-                    self.start_layer,
-                    self._engram_split_layer,
-                    self._engram_split_layer,
-                    self._ced_boundary,
-                )
             logger.info(
                 "CED bounded replay enabled: encoder layers=%d, "
                 "decoder layers=%d, window=%d",
@@ -1574,11 +1034,20 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
     model_cls = DeepseekV41Model
 
     def load_weights(self, weights):
+        import gc
+
+        from vllm_torchtpu.worker.tpu_worker import _release_free_host_heap
+
         loaded = super().load_weights(weights)
-        # TPU_DEEPSEEK_V41_ENGRAM_HBM: place the host Engram head shards in HBM
-        # before the KV cache is sized from what remains.
-        for engram in self.model._hbm_engrams():
-            engram.upload_hbm_table()
+        # Reclaim transient Run:AI streamer host staging buffers across all 8
+        # local workers before allocating/binding HostRowChannel resources.
+        gc.collect()
+        _release_free_host_heap()
+        # Place HBM Engram copies / scale buffers on device and bind
+        # HostRowChannel pinned pages before the KV cache is sized.
+        cast(DeepseekV41Model, self.model).publish_engram_tables()
+        gc.collect()
+        _release_free_host_heap()
         return loaded
 
     def forward(self, *args, **kwargs):
@@ -1630,9 +1099,13 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
 
             install_lookback_fence()
         if engram_cpu_offload(vllm_config):
-            # Host-DRAM Engram tables: hash on the host from the runner's host
-            # inputs instead of copying device hashes back every step.
-            install_host_engram_inputs()
+            if getattr(parallel, "tensor_parallel_size", 1) != 1:
+                raise NotImplementedError(
+                    "V4.1 TPU Engram CPU offload requires TP1: Host channels "
+                    "exchange rows over the DP ICI mesh"
+                )
+            if vllm_config.engram_config is not None:
+                vllm_config.engram_config.dp_shared_memory = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         # TPU's existing FP8 linear adapter registers weight_scale_inv; the
         # NVIDIA MXFP8 adapter selected by upstream uses weight_scale instead.

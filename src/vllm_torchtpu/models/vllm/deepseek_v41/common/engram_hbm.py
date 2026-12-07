@@ -59,7 +59,7 @@ def _tp_size() -> int:
 
 def should_use_hbm_lookup(
     *,
-    staged_raw: torch.Tensor | None,
+    host_offload: bool,
     dp_size: int,
     layer_hash_index: int,
 ) -> bool:
@@ -83,8 +83,8 @@ def should_use_hbm_lookup(
     if mode == "off" or (mode == "first" and layer_hash_index != 0):
         return False
 
-    if staged_raw is None or staged_raw.device.type != "tpu":
-        reason = "Engram CPU offload with TPU staging is not active"
+    if not host_offload:
+        reason = "Engram CPU offload is not active"
     elif dp_size <= 1:
         reason = (
             "the host tables are not head-sharded across a node-local DP "
