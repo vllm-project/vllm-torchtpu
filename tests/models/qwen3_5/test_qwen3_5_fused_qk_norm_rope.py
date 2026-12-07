@@ -178,7 +178,7 @@ def _assert_matches_the_eager_path(got, want):
         assert diff.max().item() <= 4 * step, (name, diff.max().item(), step)
         # A flip needs a value within a few f32 units in the last place of a
         # bf16 tie (a few in 2**16 values) and moves at most 2 outputs: allow
-        # 1 element in 2048, and at least 2 flips.
+        # 1 element in 2048 (rounded down), and at least 4 elements (2 flips).
         changed = int((diff != 0).sum())
         assert changed <= max(4, b.numel() // 2048), (name, changed, b.numel())
 
