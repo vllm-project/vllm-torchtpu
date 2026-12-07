@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from jax.experimental.pallas import tpu as pltpu
 
@@ -234,7 +234,6 @@ DEFAULT_MAX_INSTANCES: int = 16
 DEFAULT_HBM_RESERVE_GB: float = 0.0
 DEFAULT_PREFILL_CHUNK: int = 2048
 EP_PAIR_RANKS: int = 2
-MIN_INSTANCES: int = 1
 MIN_DISAGG_INSTANCES: int = 2
 
 EXAMPLE_CONCURRENCIES: tuple[int, ...] = (1, 4, 8, 16, 32, 64, 128, 256)
@@ -245,6 +244,15 @@ EXAMPLE_SLO_TIERS: dict[str, tuple[float | None, float | None]] = {
 }
 
 # Versioned solve JSON payload and top-K diversity selection constants.
+type SloVerdict = Literal["ruled_out", "estimate_meets"]
+
+SLO_VERDICT_RULED_OUT: SloVerdict = "ruled_out"
+SLO_VERDICT_ESTIMATE_MEETS: SloVerdict = "estimate_meets"
+SLO_VERDICT_RANK: dict[str, int] = {
+    SLO_VERDICT_RULED_OUT: 0,
+    SLO_VERDICT_ESTIMATE_MEETS: 1,
+}
+
 SOLVE_SCHEMA: str = "vllm_torchtpu.roofline.solve/v2"
 CHIP_SPEC_SCHEMA: str = "vllm_torchtpu.roofline.chip_spec/v1"
 VALID_CHIP_PROVENANCE: frozenset[str] = frozenset(
@@ -253,7 +261,6 @@ VALID_CHIP_PROVENANCE: frozenset[str] = frozenset(
 MIN_TOP_LAYOUTS_FOR_FASTEST: int = 2
 MIN_TOP_LAYOUTS_FOR_BOUND_BEST: int = 3
 DEFAULT_TOP_K: int = 5
-MIN_TOP_K: int = 1
 
 # Self-contained HTML report constants.
 MAX_EMBEDDED_CANDIDATES: int = 200
@@ -386,7 +393,11 @@ STEP_FLOOR_CACHE_MAXSIZE: int = 32768
 UNIT_COLL_CACHE_MAXSIZE: int = 32768
 BLOCK_PARALLEL_ENABLED: int = 2
 
-# Informational warning emitted when closed-loop think_time_s is zero.
+# Informational warning emitted when closed-loop think_time_s is omitted or zero.
+UNKNOWN_THINK_TIME_WARNING: str = (
+    "Think time omitted: closed-loop concurrency throttling is not applied."
+)
+
 ZERO_THINK_TIME_WARNING: str = (
     "Closed-loop scenario evaluated with zero think time: decode residency "
     "matches concurrency up to the HBM capacity limit without client request pauses."
