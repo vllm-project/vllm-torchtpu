@@ -474,14 +474,11 @@ def test_admission_declines_hidden_not_multiple_of_q_block(monkeypatch, n_ranks,
     assert bridge._admit(runner, n_ranks) is None
 
 
-def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
-    """When build_ep_mesh() returns None at TP=1, arm_fused_moe_decode falls
-    back to build_single_rank_mesh() and uses mesh index 0."""
-    import vllm.distributed
-    from jax.sharding import Mesh
-    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+def _make_single_rank_fake_runner():
+    """Minimal VllmMoERunner stand-in for single-rank TP=1 arming tests."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 
-    class _FakeMoERunner(MoERunner):
+    class _FakeMoERunner(VllmMoERunner):
         @property
         def _quant_method(self):
             return self._qm
@@ -490,6 +487,7 @@ def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
             torch.nn.Module.__init__(self)
             base = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
             base.moe_config.moe_parallel_config.use_ep = False
+            base.moe_config.moe_parallel_config.pcp_size = 1
             base.moe_config.experts_per_token = 2
             self.moe_config = base.moe_config
             self._qm = base._quant_method
@@ -511,13 +509,22 @@ def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
         def _select_forward(self):
             return lambda *a, **k: None
 
+    return _FakeMoERunner()
+
+
+def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
+    """When build_ep_mesh() returns None at TP=1, arm_fused_moe_decode falls
+    back to build_single_rank_mesh() and uses mesh index 0."""
+    import vllm.distributed
+    from jax.sharding import Mesh
+
     class _Dev:
         id = 1
         process_index = 0
         device_kind = "TPU7x"
 
     fake_mesh = Mesh(np.array([_Dev()]), axis_names=(EP_AXIS_NAME,))
-    model = torch.nn.ModuleList([_FakeMoERunner()])
+    model = torch.nn.ModuleList([_make_single_rank_fake_runner()])
     monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
@@ -538,6 +545,48 @@ def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
     assert bridge._RANK_BUFFER_INDEX == 0
     assert bridge._RANK_BUFFER.tolist() == [[0, 0]]
     assert getattr(model[0]._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR) == "fake_op"
+
+
+def test_arm_fused_moe_decode_skips_when_single_rank_mesh_raises(monkeypatch, caplog):
+    """When build_single_rank_mesh() raises (e.g. global_device_id unavailable),
+    arm_fused_moe_decode catches it, logs 'not armed: no mesh', declines to arm,
+    and leaves ep_device_placement_key empty."""
+    import logging
+    from unittest.mock import Mock
+
+    from torch_tpu._internal.distributed import tpu_distributed
+    from vllm.distributed import parallel_state
+
+    import vllm_torchtpu.distributed.ep_mesh as ep_mesh
+
+    monkeypatch.setattr(ep_mesh, "_SINGLE_RANK_MESH_CACHE", {})
+    monkeypatch.setattr(ep_mesh, "_GATHERED_DEVICE_IDS", {})
+    monkeypatch.setattr(ep_mesh, "_PLACEMENT_KEY_READ", False)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_id",
+        Mock(side_effect=RuntimeError("PJRT not initialized")),
+    )
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
+    monkeypatch.setattr(bridge, "_check_same_arming_on_every_rank", lambda *a: None)
+
+    runner = _make_single_rank_fake_runner()
+    model = torch.nn.ModuleList([runner])
+    with caplog.at_level(logging.WARNING, logger=bridge.logger.name):
+        armed = bridge.arm_fused_moe_decode(model, "target model")
+
+    assert armed == 0
+    assert "Fused MoE decode kernel not armed: no mesh" in caplog.text
+    assert "PJRT not initialized" in caplog.text
+    assert ep_mesh.ep_device_placement_key() == ()
+    assert not hasattr(runner._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR)
 
 
 def test_shared_slice_declines_bias_and_reduce_results(monkeypatch):

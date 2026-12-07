@@ -369,28 +369,6 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     return mesh
 
 
-def _get_single_rank_device_id() -> int | None:
-    """Query TorchTPU's local global device id, or warn and return None.
-
-    Unlike `mesh_utils._get_tpu_global_device_id()`, this does not silently
-    fall back to 0: on an odd TPU v7x core, assuming device id 0 skips the
-    odd-core re-wrap and collides with even-core compile cache entries.
-    """
-    try:
-        from torch_tpu._internal.distributed import tpu_distributed
-
-        return int(tpu_distributed.global_device_id())
-    except Exception as exc:
-        logger.warning(
-            "build_single_rank_mesh: could not read "
-            "tpu_distributed.global_device_id() (%s); skipping single-rank "
-            "Pallas mesh to avoid odd-core device-id mismatch and cache "
-            "collisions",
-            exc,
-        )
-        return None
-
-
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     """A cached 1-device mesh over the local TPU at world_size 1, or None.
 
@@ -406,8 +384,9 @@ def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     device with `tpu_distributed.global_device_id()` so multiple independent
     TP=1 engines can share a multi-core TPU v7x host, and cache the resulting
     mesh so callers (such as target and draft models) share op entries. If
-    TorchTPU's device id cannot be queried, log a warning and return None
-    instead of falling back to 0.
+    `tpu_distributed.global_device_id()` fails, the exception propagates rather
+    than falling back to 0, so callers (such as `arm_fused_moe_decode()`) can
+    catch it and decline to arm without polluting placement keys or mesh caches.
     """
     if (
         not torch.distributed.is_available()
@@ -422,9 +401,9 @@ def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     if tp_size != 1:
         return None
 
-    dev_id = _get_single_rank_device_id()
-    if dev_id is None:
-        return None
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    dev_id = int(tpu_distributed.global_device_id())
 
     import numpy as np
     from jax.sharding import Mesh

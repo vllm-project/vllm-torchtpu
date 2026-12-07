@@ -382,6 +382,7 @@ def test_build_single_rank_mesh_aligns_device_id(monkeypatch, global_dev_id):
     differ, keeps the mesh as-is when they match, preserves process_index, and
     caches per (axis_name, dev0_id, dev_id, device_kind)."""
     from jax.sharding import Mesh
+    from torch_tpu._internal.distributed import tpu_distributed
     from torch_tpu._internal.pallas.pallas import _PallasDevice
 
     ranked_by_axis: dict[tuple[str, ...], Mesh] = {}
@@ -404,7 +405,7 @@ def test_build_single_rank_mesh_aligns_device_id(monkeypatch, global_dev_id):
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    monkeypatch.setattr(ep, "_get_single_rank_device_id", lambda: global_dev_id)
+    monkeypatch.setattr(tpu_distributed, "global_device_id", lambda: global_dev_id)
 
     mesh = ep.build_single_rank_mesh()
     assert mesh is not None
@@ -435,6 +436,7 @@ def test_build_single_rank_mesh_after_placement_key_raises(monkeypatch):
     """First single-rank mesh build after the compile cache key is read raises
     so an uncovered odd/even device id cannot silently pollute a shared cache."""
     from jax.sharding import Mesh
+    from torch_tpu._internal.distributed import tpu_distributed
     from torch_tpu._internal.pallas.pallas import _PallasDevice
 
     monkeypatch.setattr(
@@ -454,20 +456,17 @@ def test_build_single_rank_mesh_after_placement_key_raises(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    monkeypatch.setattr(ep, "_get_single_rank_device_id", lambda: 1)
+    monkeypatch.setattr(tpu_distributed, "global_device_id", lambda: 1)
 
     assert ep.ep_device_placement_key() == ()
     with pytest.raises(RuntimeError, match="after the compile cache key"):
         ep.build_single_rank_mesh()
 
 
-def test_build_single_rank_mesh_warns_and_skips_when_device_id_unavailable(
-    monkeypatch, caplog
-):
-    """If TorchTPU's global_device_id() fails, build_single_rank_mesh() warns
-    and returns None instead of silently falling back to device id 0."""
-    import logging
-
+def test_build_single_rank_mesh_propagates_device_id_error(monkeypatch):
+    """If TorchTPU's global_device_id() fails, build_single_rank_mesh() lets
+    the error propagate instead of silently falling back to device id 0, and
+    leaves placement keys and the mesh cache untouched."""
     from torch_tpu._internal.distributed import tpu_distributed
 
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
@@ -482,9 +481,8 @@ def test_build_single_rank_mesh_warns_and_skips_when_device_id_unavailable(
         Mock(side_effect=RuntimeError("PJRT not initialized")),
     )
 
-    with caplog.at_level(logging.WARNING, logger=ep.logger.name):
-        assert ep.build_single_rank_mesh() is None
-    assert "skipping single-rank Pallas mesh" in caplog.text
+    with pytest.raises(RuntimeError, match="PJRT not initialized"):
+        ep.build_single_rank_mesh()
     assert ep.ep_device_placement_key() == ()
     assert ep._SINGLE_RANK_MESH_CACHE == {}
 
