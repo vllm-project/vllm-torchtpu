@@ -36,6 +36,23 @@ import pytest
 import torch
 
 
+def _skip_for_tpu_generation(items):
+    """Skip the tests marked `tpu_unsupported` for the TPU generation of this
+    run (tests/tpu_generation.py)."""
+    from tests.tpu_generation import tpu_generation
+
+    generation = tpu_generation()
+    if generation is None:
+        return
+    for item in items:
+        for marker in item.iter_markers("tpu_unsupported"):
+            if generation in marker.args:
+                why = marker.kwargs.get("reason", "unsupported")
+                reason = f"not supported on TPU {generation}: {why}"
+                item.add_marker(pytest.mark.skip(reason=reason))
+                break
+
+
 def pytest_collection_modifyitems(items):
     """Run whole-slice worker-spawning tests before in-process TPU tests.
 
@@ -53,6 +70,7 @@ def pytest_collection_modifyitems(items):
     the planner's order. The sort is stable, so tests within a file keep
     their order.
     """
+    _skip_for_tpu_generation(items)
     items.sort(
         key=lambda item: (
             0 if item.get_closest_marker("spawns_tpu_workers") else 1,

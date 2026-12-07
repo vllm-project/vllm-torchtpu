@@ -46,6 +46,10 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.indexer import (
     word_scores as word_scores_mod,
 )
 
+pytestmark = pytest.mark.tpu_unsupported(
+    "v6e", reason="score_word_rows requires TPU7x"
+)
+
 
 @pytest.fixture(autouse=True)
 def _setup_tpu7x_abstract_mesh() -> Iterator[None]:

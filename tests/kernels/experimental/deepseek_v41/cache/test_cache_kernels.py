@@ -48,6 +48,10 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
     write_sub_rows,
 )
 
+pytestmark = pytest.mark.tpu_unsupported(
+    "v6e", reason="the DSv4.1 cache kernels require TPU7x (128 lanes)"
+)
+
 SCALE_GROUP_DIM = 64
 FP8_MIN_AMAX = 1e-4
 FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)

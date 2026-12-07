@@ -62,6 +62,10 @@ x-tests-plugin-defaults: &tests_plugin_defaults
 x-shape-single: &shape_single "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
 x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 
+# The generation's name, for the pod: tests/conftest.py skips the tests the
+# generation does not run (tests/tpu_generation.py).
+x-tpu-generation: &tpu_generation "${TPU_GENERATION:-v7x}"
+
 # The `if` of a step only v7x runs, so v6e's upload leaves it out (as in
 # pipeline_integration.yml). The omni steps use it: tests_omni targets TPU v7x
 # and is not qualified on v6e (32 GB of HBM a chip).
@@ -84,6 +88,7 @@ steps:
         parallelism: 3
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
@@ -97,6 +102,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         env:
           SHAPE: *shape_multi
+          TPU_GENERATION: *tpu_generation
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
@@ -114,6 +120,7 @@ steps:
         parallelism: 3
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
           # bktec splits over a plain `pytest --collect-only`, which does not
           # see the `-m` filter in test-cmd, so without this the nightly-only
           # cases are planned into shards carrying their long timings and then
@@ -133,6 +140,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         env:
           SHAPE: *shape_multi
+          TPU_GENERATION: *tpu_generation
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
@@ -153,6 +161,7 @@ steps:
         if: *pr_v7x_only
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
           DOCKER_IMAGE_SUFFIX: "-omni"
         commands:
           - &omni_test |
@@ -174,6 +183,7 @@ steps:
         parallelism: 3
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
           PYTEST_ADDOPTS: "-m 'not multichip'"
         plugins:
           - *kube_plugin
@@ -192,6 +202,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         env:
           SHAPE: *shape_multi
+          TPU_GENERATION: *tpu_generation
           # The DSv4 DSpark tests compile DeepSeek-V4 on eight ranks, and the
           # saved artifacts reach ~70 GB within minutes. On the pod's ephemeral
           # storage that gets the pod evicted, and the Job reruns the whole file
@@ -215,6 +226,7 @@ steps:
         parallelism: 3
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
@@ -228,6 +240,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         env:
           SHAPE: *shape_multi
+          TPU_GENERATION: *tpu_generation
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
@@ -243,6 +256,7 @@ steps:
         if: *nightly_v7x_only
         env:
           SHAPE: *shape_single
+          TPU_GENERATION: *tpu_generation
           DOCKER_IMAGE_SUFFIX: "-omni"
         commands:
           - *omni_test
@@ -262,6 +276,7 @@ steps:
         if: *nightly_v7x_only
         env:
           SHAPE: *shape_multi
+          TPU_GENERATION: *tpu_generation
           DOCKER_IMAGE_SUFFIX: "-omni"
         commands:
           - *omni_test

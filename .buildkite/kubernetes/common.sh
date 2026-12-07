@@ -113,6 +113,9 @@ FORWARD=(
   # Carries the -m filter into bktec's collection step; see the sharded steps
   # in pipeline_tests.yml.
   PYTEST_ADDOPTS
+  # The tests lane's generation; tests/conftest.py skips by it
+  # (tests/tpu_generation.py).
+  TPU_GENERATION
   # Unset on purpose: naming an unset variable is how the launcher is asked to
   # supply it from its env_secrets registry. HF_TOKEN is not here - every pod
   # inherits that one from the fleet pod defaults.

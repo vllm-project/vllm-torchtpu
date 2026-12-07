@@ -54,6 +54,11 @@ from vllm_torchtpu.layers.core.utils import (
     reorder_concatenated_tensor_for_sharding,
 )
 
+# _VALIDATED_PCP_RAGGED_EXCHANGE_CHIPS in gdn_attention.py.
+pytestmark = pytest.mark.tpu_unsupported(
+    "v6e", reason="the GDN PCP ragged exchange layout is not validated on v6e"
+)
+
 _GDN_PCP_NUMERICAL_CASES = (
     pytest.param(
         2, (20, 20, 24), 4, (0, 20, 40), None, id="pcp2-multi-request-padding"
