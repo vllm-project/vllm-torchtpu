@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     TPU_PP_LAZY_PUSH: bool = False
     TPU_PP_HANDOFF: str = "wave"
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_BUFFERED_EXTRA_STEPS: int | None = None
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
@@ -2236,6 +2237,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_PP_HANDOFF=buffered: the forwards a stage may queue for sending
     # to the next stage before end_forward waits for room.
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # With TPU_PP_HANDOFF=buffered: the steps the engine keeps in flight beyond
+    # the stage count (pp_engine.buffered_extra_steps), at least 1. Unset, half
+    # the stage count.
+    "TPU_PP_BUFFERED_EXTRA_STEPS": env_optional_int("TPU_PP_BUFFERED_EXTRA_STEPS"),
     # Pipeline parallelism with TPU_PP_HANDOFF=buffered: the engine drops
     # steps without tokens that carry nothing for the workers and, after one,
     # schedules again instead of waiting for its oldest step, so a finished
