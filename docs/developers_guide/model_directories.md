@@ -46,6 +46,11 @@ def register() -> None:
     MODELS_CONFIG_MAP["MyModelForCausalLM"] = TPUMyModelConfig
 ```
 
+`register()` does not add to the compile cache key. `register_compile_cache_key`
+(`compilation/tpu_compiler.py`) imports torch, `torch_tpu` and vLLM, so a model
+directory calls it from runner-side code that runs before the first compile,
+such as the runner's `__init__`.
+
 ## Imports
 
 Because `register()` runs in every process for every model:
