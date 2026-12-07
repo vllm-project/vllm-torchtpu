@@ -29,6 +29,7 @@ import random
 import pytest
 
 from vllm_torchtpu.runner import mk_tables as MT
+from vllm_torchtpu.runner import share_deal_fast as SDF
 from vllm_torchtpu.runner import share_order as SO
 
 SR_ROOT = os.environ.get("MK_SERVING_ROOFLINE") or os.environ.get("TPU_MK_PROGRAM_ROOT")
@@ -64,6 +65,12 @@ RECORDED = {
         [0, 4, 8, 12, 16],
     ),
 }
+
+
+@pytest.fixture(scope="module")
+def compiled():
+    """The compiled deal (share_deal_fast.warm, a few seconds once)."""
+    assert SDF.warm() and SDF.compiled()
 
 
 def _builder():
@@ -133,12 +140,67 @@ def test_the_builders_module_and_the_adapters_deal_equally():
     assert n > 1000
 
 
+@pytest.mark.skipif(
+    not SR_ROOT or not os.path.isfile(SR_FILE),
+    reason="no serving-roofline tree with share_order (MK_SERVING_ROOFLINE)",
+)
+def test_the_builders_module_and_the_compiled_deal_deal_equally(compiled):
+    """Ruling 521.2: the compiled deal (share_deal_fast) and the builder's
+    share_deal and deal, run from the builder's own file, give equal (order,
+    bounds) on every per-step live set, under 4 shares of 4 and 2 of 8."""
+    B = _builder()
+    n = 0
+    for ctx in _live_sets():
+        for kw in [KW, dict(KW, ireq=8, shares=2)]:
+            if len(ctx) > kw["ireq"] * kw["shares"]:
+                continue
+            for plus in (0, T):
+                keys = [c + plus for c in ctx]
+                owned = [B.owned_keys(k, kw["world"], kw["il"]) for k in keys]
+                want = B.share_deal(owned, kw["ireq"], kw["shares"])
+                assert SDF.share_deal(owned, kw["ireq"], kw["shares"]) == want
+                assert (
+                    SDF.deal_keys(keys, kw["world"], kw["il"], kw["ireq"], kw["shares"])
+                    == B.deal("group_extent", keys, **kw)
+                    == want
+                )
+                n += 1
+    assert n > 1000
+
+
+def test_the_compiled_deal_is_share_order_s(compiled):
+    """The compiled deal gives share_order.share_deal's (order, bounds) on
+    random live sets of 0 to 16 requests (served-like contexts, a request
+    near 1M, equal and zero keys) at shares of 4x4, 2x8, 8x2, 6x3, 16x1 and
+    3x5, and on the captures; empty steps and steps past the shares go to
+    share_order itself (its result, its refusal)."""
+    rng = random.Random(521)
+    n = 0
+    for ctx in _live_sets():
+        for _ in range(2):
+            if ctx and rng.random() < 0.3:
+                ctx = [rng.choice([84000, 86000, 120000, 0]) for _ in ctx]
+            owned = [SO.owned_keys(c, 4, 4) for c in ctx]
+            for ireq, S in ((4, 4), (8, 2), (2, 8), (3, 6), (1, 16), (5, 3)):
+                if len(owned) > ireq * S:
+                    continue
+                assert SDF.share_deal(owned, ireq, S) == SO.share_deal(owned, ireq, S)
+                n += 1
+    assert n > 5000
+    assert SDF.share_deal([], 4, 4) == ([], [0] * 5)
+    with pytest.raises(ValueError, match="17 live requests over 4 shares of 4"):
+        SDF.share_deal([1] * 17, 4, 4)
+    for live, ctx in CAPTURES.items():
+        assert SDF.deal_keys(ctx, 4, 4, 4, 4) == RECORDED[(live, "group_extent")]
+
+
 @pytest.mark.parametrize("own_scan", [True, False])
-def test_the_adapters_keys_are_the_builders(own_scan):
+def test_the_adapters_keys_are_the_builders(own_scan, compiled):
     """ShareScan.deal takes each request's scanned keys as the builder's
     decode_mla.share_deal does: the cached length where the index is written
     at the cuts (own_scan), else the sequence with the step's rows; the
-    engine hands it the scheduler's sequences (cached + T)."""
+    engine hands it the scheduler's sequences (cached + T). Compiled (the
+    fixture) and through share_order alike."""
     sc = MT.ShareScan(4, 2048, own_scan, T, 4, 4, "group_extent", 4)
     for live, ctx in CAPTURES.items():
         seqs = [c + T for c in ctx]

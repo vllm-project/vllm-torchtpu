@@ -106,6 +106,7 @@ from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import host_phases, step_record
 from vllm_torchtpu.runner import mk_tables as MT
+from vllm_torchtpu.runner import share_deal_fast as SDF
 from vllm_torchtpu.runner import share_order as SO
 
 logger = init_logger(__name__)
@@ -181,13 +182,16 @@ def batch_seqs(runner: Any, scheduler_output: Any) -> list[int] | None:
     cached = scheduler_output.scheduled_cached_reqs
     sched_computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
     ib = runner.input_batch
+    index, batch_computed = ib.req_id_to_index, ib.num_computed_tokens_cpu
     out: list[int | None] = [None] * len(ns)
     for req_id, n in ns.items():
-        i = ib.req_id_to_index[req_id]
+        i = index[req_id]
         if i >= len(out):
             return None
-        computed = int(ib.num_computed_tokens_cpu[i])
-        out[i] = int(sched_computed.get(req_id, computed)) + int(n)
+        computed = sched_computed.get(req_id)
+        if computed is None:
+            computed = batch_computed[i]
+        out[i] = int(computed) + int(n)
     if any(x is None for x in out):
         return None
     return [int(x) for x in out if x is not None]
@@ -646,8 +650,10 @@ class MkEngine:
     # Each share words gate read: {"b<rows>_<first|partial>": {gate, bounds}}.
     share_words: dict[str, dict] = {}
     # The engine's deal law (_share_law: the buckets' one rule, "mixed" on a
-    # test leg, None where no index splits).
+    # test leg, None where no index splits) and whether the deal runs
+    # compiled (share_deal_fast.warm).
     share_law: str | None = None
+    deal_compiled: bool = False
     # The last order computed, by (bucket, scan tiles), and the last order
     # operand laid on the device, by (bucket, order): a step whose tiles or
     # order repeat the last one's reuses them.
@@ -850,6 +856,16 @@ class MkEngine:
         self.words_due = {
             r: "first" for r, sc in self.share_scan.items() if sc.rule != SO.RULE
         }
+        if any(sc.rule == SO.RULE_GROUPS for sc in self.share_scan.values()):
+            # (the deal compiled here, at bind, and not on a step)
+            t0 = time.monotonic()
+            self.deal_compiled = SDF.warm()
+            if self.rank == 0:
+                logger.info(
+                    "Decode megakernel adapter: share deal %s in %.1f s",
+                    "compiled" if self.deal_compiled else "in Python (no numba)",
+                    time.monotonic() - t0,
+                )
         self.scratch = [
             torch.empty(shape, dtype=dtype, device=runner.device)
             for shape, dtype in self.op.scratch_specs(max(self.rows))
@@ -2209,6 +2225,7 @@ class MkEngine:
         return {
             "rule": groups,
             "law": self.share_law,
+            "compiled": self.deal_compiled,
             "host": (self.deal_time or DealTime()).record(),
             "share_words": self.share_words,
         }

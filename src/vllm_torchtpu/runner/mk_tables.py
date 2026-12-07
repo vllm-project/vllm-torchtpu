@@ -59,6 +59,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm_torchtpu.runner import share_deal_fast as SDF
 from vllm_torchtpu.runner import share_order as SO
 from vllm_torchtpu.runner.share_order import scan_tiles as scan_tiles
 from vllm_torchtpu.runner.share_order import share_bounds as share_bounds
@@ -665,15 +666,20 @@ class ShareScan:
         """The "group_extent" deal of the live requests (sequence lengths
         `seqs` in batch order) over the shares: (order, bounds), `order[k]`
         the batch index at slot k, share p holding slots bounds[p] ..
-        bounds[p + 1] - 1 (share_order.deal)."""
-        return SO.deal(
-            self.rule,
-            self.keys(seqs),
-            kg=self.kg,
-            world=self.world,
-            il=self.il,
-            ireq=self.ireq,
-            shares=self.shares,
+        bounds[p + 1] - 1 (share_order.deal; share_deal_fast.share_deal, the
+        same deal compiled, once warmed)."""
+        if self.rule != SO.RULE_GROUPS:
+            return SO.deal(
+                self.rule,
+                self.keys(seqs),
+                kg=self.kg,
+                world=self.world,
+                il=self.il,
+                ireq=self.ireq,
+                shares=self.shares,
+            )
+        return SDF.deal_keys(
+            self.keys(seqs), self.world, self.il, self.ireq, self.shares
         )
 
     def prefix_bounds(self, live: int) -> list[int]:
