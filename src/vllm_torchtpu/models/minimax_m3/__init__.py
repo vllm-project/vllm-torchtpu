@@ -20,6 +20,8 @@ and its config hook imports the experimental tier only when vLLM calls it. The
 registrations that need model code (quant config) run from that hook and as
 the runner's setup (`experimental.hooks.register_runtime`); DCP across KV
 heads is also registered here, framework-free, so the EngineCore sees it.
+`shared_features` turns on the default-off shared runner features the
+reference's env flags select.
 """
 
 ARCHITECTURES = (
@@ -102,3 +104,30 @@ def _make_hooks(runner):
     from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
 
     return MiniMaxM3Hooks(runner)
+
+
+def shared_features(vllm_config) -> dict:
+    """The default-off shared features (`vllm_torchtpu.model_features`) the
+    reference's env flags turn on, for the MiniMax M3 architectures only."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None or model_config.architecture not in ARCHITECTURES:
+        return {}
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    subst = bool(envs.TPU_SPEC_SUBST_EXTRACT_FUSION)
+    return {
+        "sampling_copies_whole": bool(envs.TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES),
+        "skip_device_sampling_metadata": bool(envs.TPU_SKIP_DEVICE_SAMPLING_METADATA),
+        "sampling_params_reuse": bool(envs.TPU_HOST_SAMPLING_PARAMS_REUSE),
+        "stage_timing_host_only": bool(envs.TPU_HOST_STAGE_TIMING_HOST_ONLY),
+        "block_table_upload_reuse": bool(envs.TPU_REUSE_UNCHANGED_BLOCK_TABLES),
+        "spec_tail_compiled": bool(envs.TPU_SPEC_GLUE_FUSION),
+        "subst_fresh_ids": subst,
+        "subst_extract_fused": subst,
+        "compact_new_req_tokens": bool(envs.TPU_COMPACT_NEW_REQ_TOKENS),
+        "compact_new_req_tokens_min": int(envs.TPU_COMPACT_NEW_REQ_TOKENS_MIN),
+        "release_jax_caches": bool(envs.TPU_RELEASE_JAX_CACHES),
+        "detok_prime_suffix": bool(envs.VLLM_TPU_DETOK_PRIME_SUFFIX),
+        "segment_tokenize": bool(envs.VLLM_TPU_SEGMENT_TOKENIZE),
+        "token_padding_reuse": bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
+    }
