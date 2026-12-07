@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
     TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
     TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: int = 0
+    TPU_MOE_DECODE_STREAM_FOLD_RAGGED: str = ""
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1621,6 +1622,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # raised). Same values. 0 (default) = off.
     "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE": env_nonnegative_int(
         "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE", 0
+    ),
+    # Exact sublane-tiled bucket list (comma/slash separated, e.g. "192")
+    # the route-plan fold takes as TPU_MOE_DECODE_STREAM_FOLD_SUBLANE does,
+    # without folding every smaller bucket (the bound folds 32-96 too, which
+    # lose in the program). Same values. Empty (default) = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_RAGGED": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_RAGGED", ""
     ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the

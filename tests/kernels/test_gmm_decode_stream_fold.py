@@ -284,6 +284,72 @@ def test_fused_moe_func_route_plan_fold_bitwise(
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("num_tokens,listed", [(192, (192,)), (192, (96, 192)), (96, (192,))])
+def test_fused_moe_func_fold_ragged_list(monkeypatch, num_tokens, listed):
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED: the listed sublane-tiled buckets
+    take the route-plan fold (same values as the route plan's one-hot path)
+    with no FOLD_SUBLANE bound; unlisted ones stay unfolded."""
+    import functools
+
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "768")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", True)
+    monkeypatch.setattr(M, "_FOLD_SUBLANE", 0)
+    interpret = jax.default_backend() != "tpu"
+    folds = []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=interpret)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: folds.append(1) or fold(*a, **k)
+    )
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_mlp",
+        functools.partial(S.gmm_decode_stream_mlp, interpret=interpret),
+    )
+    for name in ("fold_plan", "route_plan"):
+        monkeypatch.setattr(
+            mrp, name, functools.partial(getattr(mrp, name), interpret=interpret)
+        )
+    topk, ep = 4, 4
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(10)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    w[-num_tokens // 4 :] = 0  # padded tokens
+    hidden = jax.random.uniform(
+        jax.random.key(11), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run(ragged):
+        monkeypatch.setattr(M, "_FOLD_RAGGED", frozenset(ragged))
+        M.fused_moe_func.clear_cache()  # the flags are read at trace time
+        return M.fused_moe_func(
+            hidden, w1, w2, s1, s2, None, None,
+            jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+            experts_start=jnp.asarray(G, jnp.int32), topk=topk,
+            activation="swigluoai", use_ep=True, use_sparse_core=True,
+            onehot_moe_permute_threshold=2048, skip_padded_tokens=True,
+        )
+
+    want = np.asarray(run(()).astype(jnp.float32))
+    assert not folds
+    got = np.asarray(run(listed).astype(jnp.float32))
+    assert bool(folds) == (num_tokens in listed)
+    np.testing.assert_array_equal(got, want)
+
+
+def test_fold_ragged_env_parse():
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    assert M._parse_fold_ragged("") == frozenset()
+    assert M._parse_fold_ragged(None) == frozenset()
+    assert M._parse_fold_ragged("192") == {192}
+    assert M._parse_fold_ragged("96/192, 288") == {96, 192, 288}
+
+
 @pytest.mark.parametrize("num_tokens", [32, 96])
 def test_fused_moe_func_fold_sublane_matches_route_plan(monkeypatch, num_tokens):
     """TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: a sublane-tiled bucket that the
