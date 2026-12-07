@@ -756,15 +756,21 @@ class TestForwardPass:
                 weight_loader=_noop_weight_loader,
             )
 
-        # ModelOpt shares one global scale across the shards of a fused layer.
+        # The two shards are quantized separately, so their global scales
+        # differ. Each is loaded through the layer's scale loader with its
+        # merged-column shard index, as the model loader does.
         gen = torch.Generator().manual_seed(13)
-        global_scale = 0.03
+        global_scales = [0.03, 0.05]
         shards = [
-            _random_nvfp4_weight(gen, n, k, group_size, global_scale) for _ in range(2)
+            _random_nvfp4_weight(gen, n, k, group_size, scale)
+            for scale in global_scales
         ]
         layer.weight.data.copy_(torch.cat([w for w, _, _ in shards]).to(device))
         layer.weight_scale.data.copy_(torch.cat([s for _, s, _ in shards]).to(device))
-        layer.weight_scale_2.data.fill_(global_scale)
+        for shard_id, scale in enumerate(global_scales):
+            layer.weight_scale_2.weight_loader(
+                layer.weight_scale_2, torch.tensor(scale), shard_id
+            )
         # Only the NVFP4 shard has an input_scale in the checkpoint, so the
         # W4A16_NVFP4 shard's entry is never loaded.
         input_scale = layer.input_scale.data.cpu()

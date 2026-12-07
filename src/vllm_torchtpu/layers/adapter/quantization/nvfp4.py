@@ -608,6 +608,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         return fused_moe_gmm(**kwargs)
 
 
+# Slot of each QKVParallelLinear shard id in a per-shard scale parameter, as in
+# vLLM's PerTensorScaleParameter. Merged-column layers use integer shard ids.
+_QKV_SHARD_INDEX = {"q": 0, "k": 1, "v": 2}
+
+
 class _NullInputQuantKernel:
     """Placeholder kernel so upstream create_weights' expose_input_quant_key
     is a no-op. TPU NVFP4 is W4A16: activations are not pre-quantized, so the
@@ -714,13 +719,41 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         self.kernel = _NullInputQuantKernel()
 
-        # input_scale / weight_scale_2 are per-tensor (no output_dim); vLLM's
-        # fused QKV/MergedColumn stacked loader cannot place the per-projection
-        # scalars and asserts. Load them with a scalar filler (we collapse to a
-        # single global scale in process_weights_after_loading anyway).
-        def scalar_weight_loader(param, loaded_weight, *args, **kwargs):
+        # input_scale and weight_scale_2 hold one scalar per fused shard (q/k/v
+        # or gate/up). Not every linear layer's own loader can place a 0-d
+        # checkpoint scale, so this loader writes each scalar into its shard's
+        # slot directly. Shards of one fused layer may have different global
+        # scales, and process_weights_after_loading applies each to its rows.
+        def scalar_weight_loader(
+            param, loaded_weight, loaded_shard_id=None, *args, **kwargs
+        ):
             assert loaded_weight.numel() == 1
-            param.data.fill_(loaded_weight.item())
+            value = loaded_weight.item()
+            if loaded_shard_id is None:
+                # An unfused layer, or a fused layer stored fused on disk with
+                # one scale for all of its shards.
+                param.data.fill_(value)
+                return
+            shard_ids = (
+                loaded_shard_id
+                if isinstance(loaded_shard_id, tuple)
+                else (loaded_shard_id,)
+            )
+            for shard_id in shard_ids:
+                if isinstance(shard_id, str):
+                    if shard_id not in _QKV_SHARD_INDEX:
+                        raise ValueError(f"Unknown NVFP4 shard id: {shard_id!r}")
+                    slot = _QKV_SHARD_INDEX[shard_id]
+                elif type(shard_id) is int:
+                    slot = shard_id
+                else:
+                    raise ValueError(f"Invalid NVFP4 shard id: {shard_id!r}")
+                if not 0 <= slot < param.shape[0]:
+                    raise ValueError(
+                        f"NVFP4 shard id {shard_id!r} (slot {slot}) out of range "
+                        f"for {param.shape[0]} shards"
+                    )
+                param.data.narrow(0, slot, 1).fill_(value)
 
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
@@ -734,22 +767,41 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
         for name in ("input_scale", "weight_scale_2"):
             if hasattr(layer, name):
                 getattr(layer, name).weight_loader = scalar_weight_loader
+        # Upstream allocates weight_scale_2 uninitialized. NaN marks a shard
+        # whose global scale the checkpoint never supplied.
+        if hasattr(layer, "weight_scale_2"):
+            layer.weight_scale_2.data.fill_(float("nan"))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, LinearBase)
         layer = cast("TpuLinear", layer)
         # Fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
-        # weight_scale_2 is the per-tensor global, replicated across the fused
-        # output partitions; parallel q/k/v share one value. Assert agreement
-        # and take it.
-        global_scale = layer.weight_scale_2.data.flatten()
-        assert bool((global_scale == global_scale[0]).all()), (
-            "Fused NVFP4 projections must share one global scale."
-        )
-        global_scale = global_scale[0].to(torch.float32)
-        weight_scale = (
-            layer.weight_scale.data.to(torch.float32) * global_scale
-        )  # [N, K/group]
+        # weight_scale_2 has one global scale per fused shard. The kernel takes
+        # one FP32 scale per block, so each shard's rows are scaled by that
+        # shard's own global scale and the shards need not agree.
+        global_scale = layer.weight_scale_2.data.flatten().to(torch.float32)
+        if bool(torch.isnan(global_scale).any()):
+            raise ValueError(
+                "NVFP4 weight_scale_2 was not loaded for every fused shard of "
+                f"{getattr(layer, 'prefix', type(layer).__name__)!r}."
+            )
+        weight_scale = layer.weight_scale.data.to(torch.float32)  # [N, K/group]
+        if global_scale.numel() == 1:
+            weight_scale = weight_scale * global_scale
+        else:
+            shard_rows = layer.logical_widths
+            assert len(shard_rows) == global_scale.numel(), (
+                f"{global_scale.numel()} global scales for "
+                f"{len(shard_rows)} output partitions"
+            )
+            assert sum(shard_rows) == weight_scale.shape[0]
+            row_scale = torch.cat(
+                [
+                    global_scale[i : i + 1].expand(rows)
+                    for i, rows in enumerate(shard_rows)
+                ]
+            )  # [N]
+            weight_scale = weight_scale * row_scale.unsqueeze(1)
         # gmm_v2 rhs scale layout for a single group: [1, num_blocks, 1, N].
         scale_4d = fresh_buffer(
             _to_kernel_scale(weight_scale).unsqueeze(0)
