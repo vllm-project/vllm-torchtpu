@@ -285,6 +285,7 @@ def _build_op(
             onehot_scale_slab=envs.MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB,
             pair_kernel=envs.MOE_FUSED_EP_PUSH_PAIR_KERNEL,
             wide_pair_kernel=envs.MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL,
+            wide_pair_any_n=envs.MOE_FUSED_EP_PUSH_WIDE_PAIR_ANY_N,
             decode_combine=envs.MOE_FUSED_EP_PUSH_DECODE_COMBINE,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:

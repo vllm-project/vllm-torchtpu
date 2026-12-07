@@ -392,6 +392,7 @@ def fused_ep_moe_push(
     onehot_scale_slab=False,
     pair_kernel=False,
     wide_pair_kernel=False,
+    wide_pair_any_n=False,
     decode_combine=True,
     expert_slot=None,
     expert_load=None,
@@ -448,7 +449,8 @@ def fused_ep_moe_push(
     payload (plan_kernel.build_pair_tables), and `wide_pair_kernel` builds a
     larger step's per-pair tables (plan_kernel.build_pair_rows) and its local
     sort (plan_kernel.build_local_ranks, the exchange kernel copying rows by
-    its row map) in two kernels instead of ~60 XLA ops and an argsort, and
+    its row map) in two kernels instead of ~60 XLA ops and an argsort
+    (`wide_pair_any_n`: also at decode steps of partial [8, 128] tiles), and
     `decode_combine` combines a step of at most kernel.COMBINE_TOKENS tokens a
     shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
     default here, unlike the others: it was the only combine at those
@@ -587,7 +589,7 @@ def fused_ep_moe_push(
         wide_pair_kernel
         and exchange_tables
         and kernel_plan_tables
-        and wide_pair_tables_apply(t_local, topk, block)
+        and wide_pair_tables_apply(t_local, topk, block, any_n=wide_pair_any_n)
     )
     if ragged_stride % capacity != 0 or ragged_stride < stride_bound:
         raise ValueError(
@@ -1243,7 +1245,8 @@ def fused_ep_moe_push(
             table_kw = dict(
                 ep=ep,
                 width=layout[-1],
-                n_rows=tok.shape[0],
+                # The wide path's row map is padded past the n pairs.
+                n_rows=local_blocks.size,
                 count_at=layout[1],
                 e_total=e_total,
                 n_pre=n_pre,
@@ -1412,6 +1415,7 @@ def fused_ep_moe_push(
         bool(onehot_scale_slab),
         bool(pair_kernel),
         bool(wide_pair_kernel),
+        bool(wide_pair_any_n),
         bool(decode_combine),
     )
     returns_shared = has_shared and shared_output_scale is None

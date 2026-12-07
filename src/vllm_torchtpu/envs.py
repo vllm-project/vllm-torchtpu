@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB: bool = True
     MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
+    MOE_FUSED_EP_PUSH_WIDE_PAIR_ANY_N: bool = False
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
@@ -1152,6 +1153,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # from two kernels instead of ~60 XLA ops and an argsort.
     "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL": env_bool(
         "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL", default=True
+    ),
+    # With WIDE_PAIR_KERNEL: also serve steps of 129 to 16384 pairs that are not
+    # whole [8, 128] tiles (decode buckets), padding the last tile.
+    "MOE_FUSED_EP_PUSH_WIDE_PAIR_ANY_N": env_bool(
+        "MOE_FUSED_EP_PUSH_WIDE_PAIR_ANY_N", default=False
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: a step of at most 64 tokens a shard combines
     # its arrivals with the one-pass decode kernel instead of XLA's epilogue.

@@ -953,11 +953,16 @@ def build_pair_tables(
 WIDE_PAIRS_MAX = 1 << 14
 
 
-def wide_pair_tables_apply(t_local, topk, block):
+def wide_pair_tables_apply(t_local, topk, block, any_n=False):
     """Whether build_local_ranks / build_pair_rows serve this step: more
     routed pairs than build_pair_tables takes, at most WIDE_PAIRS_MAX, in
-    whole-lane routing blocks and whole [8, 128] tiles of pairs."""
+    whole-lane routing blocks and whole [8, 128] tiles of pairs; `any_n`
+    also admits a partial last tile and blocks narrower than a lane row."""
     n = t_local * topk
+    if any_n:
+        return LANES < n <= WIDE_PAIRS_MAX and (
+            block == 2 * LANES or LANES % block == 0
+        )
     return (
         LANES < n <= WIDE_PAIRS_MAX
         and block in (LANES, 2 * LANES)
@@ -991,13 +996,16 @@ def _lookup(table, idx):
 
 
 @functools.cache
-def _build_local_ranks(n, e_total, topk, block, interpret):
+def _build_local_ranks(n, e_total, topk, block, t_local, interpret):
+    # n: whole [8, 128] tiles of pairs, the real t_local * topk ones first and
+    # nowhere pairs after them (they rank after every real pair).
     i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
     nc = n // LANES  # 128-pair chunks, 8 to a tile
     ncp = _align(nc, LANES)
     kp = _align(e_total + 1, LANES)  # expert bins, nowhere (e_total) included
     cpb = block // LANES
-    t_local = n // topk
+    # A routing block narrower than a chunk lies inside one chunk.
+    narrow = block < LANES
 
     def kernel(pairs_ref, counts_o, seg_o, rowmap_o, words_o, hist_vm, carry_vm):
         sub = lax.broadcasted_iota(i32, (8, LANES), 0)
@@ -1064,31 +1072,47 @@ def _build_local_ranks(n, e_total, topk, block, interpret):
         earlier = lax.broadcasted_iota(i32, (LANES, LANES), 0) < lax.broadcasted_iota(
             i32, (LANES, LANES), 1
         )
+        if narrow:
+            blk = pow2_shift(block, "the routing block")
+            sq0 = lax.broadcasted_iota(i32, (LANES, LANES), 0) >> blk
+            sq1 = lax.broadcasted_iota(i32, (LANES, LANES), 1) >> blk
+            earlier_in_block = earlier & (sq0 == sq1)
 
         def place(i, carry):
             rows, e = experts(i)
             carry_rows = carry_vm[rows, :]
             e_t = _transpose(e)  # [pair, chunk]
             w = jnp.zeros((8, LANES), i32)
+            w_blk = jnp.zeros((8, LANES), i32)
             for j in range(8):
                 other = jnp.broadcast_to(e_t[:, j : j + 1], (LANES, LANES))
                 same = other == jnp.broadcast_to(e[j : j + 1], (LANES, LANES))
                 w_j = jnp.sum((same & earlier).astype(i32), 0, keepdims=True)
                 w = jnp.where(sub == j, w_j, w)
+                if narrow:
+                    b_j = jnp.sum(
+                        (same & earlier_in_block).astype(i32), 0, keepdims=True
+                    )
+                    w_blk = jnp.where(sub == j, b_j, w_blk)
             rank = _lookup_rows(carry_rows, e) + w
             # A pair routed nowhere keeps the plan's rank within its routing
-            # block: less the nowhere pairs before the block.
-            at_nowhere = _lookup_rows(carry_rows, jnp.full(e.shape, e_total, i32))
-            blk0 = jnp.take_along_axis(
-                at_nowhere, sub - sub % cpb, axis=0, mode="promise_in_bounds"
-            )
+            # block: less the nowhere pairs before the block (narrow blocks:
+            # the nowhere pairs before it in its block, all in its chunk).
+            if narrow:
+                in_block = w_blk
+            else:
+                at_nowhere = _lookup_rows(carry_rows, jnp.full(e.shape, e_total, i32))
+                blk0 = jnp.take_along_axis(
+                    at_nowhere, sub - sub % cpb, axis=0, mode="promise_in_bounds"
+                )
+                in_block = rank - blk0
             nowhere = e == e_total
             # p // topk in f32: |error| < n * 2**-23, far inside the 0.5 / topk
             # margin to the next integer.
             p = ((8 * i + sub) * LANES + lane).astype(f32) + 0.5
             src = jnp.where(nowhere, t_local - 1, (p * (1.0 / topk)).astype(i32))
             rowmap_o[rows, :] = (_lookup(seg, e) + rank) | (src << 16)
-            words_o[rows, :] = e | (jnp.where(nowhere, rank - blk0, rank) << 16)
+            words_o[rows, :] = e | (jnp.where(nowhere, in_block, rank) << 16)
             return carry
 
         lax.fori_loop(0, nc // 8, place, 0, unroll=True)
@@ -1117,28 +1141,50 @@ def build_local_ranks(local_pairs, *, e_total, topk, block, interpret=False):
     """This shard's routed pairs ranked in one kernel, for a step
     wide_pair_tables_apply admits. `local_pairs` [t_local * topk] are expert
     ids in [0, e_total], e_total routing nowhere. Returns (counts [e_total],
-    seg_start [e_total] (host.local_sort_tokens'), row_map [n], words [n]):
+    seg_start [e_total] (host.local_sort_tokens'), row_map [n padded to
+    whole 1024s], words [n]):
     row_map[p] = the expert-sorted row of pair p | its source token << 16,
     the token host.local_sort_tokens puts on that row (the exchange kernel's
     `scatter_rows` map), and words[p] = its expert | its rank << 16, the
     payload word build_pair_rows reads: the rank among this shard's earlier
     pairs on its expert or, routed nowhere, within its routing block."""
     n = local_pairs.shape[0]
+    # Whole [8, 128] tiles: the padding routes nowhere and ranks last, so the
+    # first n entries are unchanged. row_map keeps the padding (the exchange
+    # kernel copies only its first n rows); words are cut to n.
+    n_pad = _align(n, 8 * LANES)
+    pairs = jnp.pad(
+        local_pairs.astype(jnp.int32), (0, n_pad - n), constant_values=e_total
+    )
     counts, seg, row_map, words = _build_local_ranks(
-        n, e_total, topk, block, interpret
-    )(local_pairs.astype(jnp.int32).reshape(n // LANES, LANES))
-    return counts, seg, row_map.reshape(n), words.reshape(n)
+        n_pad, e_total, topk, block, n // topk, interpret
+    )(pairs.reshape(n_pad // LANES, LANES))
+    return counts, seg, row_map.reshape(n_pad), words.reshape(n_pad)[:n]
 
 
 @functools.cache
-def _build_pair_rows(ep, g, n, e_total, off_shard, shard_stride, interpret):
+def _build_pair_rows(
+    ep, g, n, e_total, off_shard, shard_stride, pay_rows, interpret
+):  # fmt: skip
     i32 = jnp.int32
-    nc = n // LANES
-    tiles = nc // 8
+    # The words fill nc payload rows; the tables are built in whole [8, 128]
+    # tiles (nc8 rows per source), the entries past the n-th cut afterwards.
+    nc = -(-n // LANES)
+    tiles = -(-nc // 8)
+    nc8 = 8 * tiles
+    # A payload shorter than whole tiles is copied to a tile-padded scratch.
+    staged = pay_rows < nc8
 
-    def kernel(me_sm, pay_vm, rb_ref, mb_ref, run_ref, pos_o, mir_o, slab_o):
+    def kernel(me_sm, pay_in, rb_ref, mb_ref, run_ref, pos_o, mir_o, slab_o,
+               *scratch):  # fmt: skip
         me = me_sm[0]
         rb, mb = rb_ref[...], mb_ref[...]
+        if staged:
+            (pay_vm,) = scratch
+            pay_vm[:, pl.ds(nc8 - 8, 8), :] = jnp.zeros((ep, 8, LANES), i32)
+            pay_vm[:, pl.ds(0, nc), :] = pay_in[:, pl.ds(0, nc), :]
+        else:
+            pay_vm = pay_in
 
         def local(i, carry):
             rows = pl.ds(pl.multiple_of(8 * i, 8), 8)
@@ -1162,7 +1208,7 @@ def _build_pair_rows(ep, g, n, e_total, off_shard, shard_stride, interpret):
                 loc = (w & 0xFFFF) - first
                 mine = (loc >= 0) & (loc < g)
                 got = _lookup(run[s : s + 1], jnp.where(mine, loc, 0)) + (w >> 16)
-                at = pl.ds(pl.multiple_of(s * nc + 8 * i, 8), 8)
+                at = pl.ds(pl.multiple_of(s * nc8 + 8 * i, 8), 8)
                 slab_o[at, :] = jnp.where(mine, got, off)
                 return carry
 
@@ -1175,12 +1221,13 @@ def _build_pair_rows(ep, g, n, e_total, off_shard, shard_stride, interpret):
             num_scalar_prefetch=1,
             in_specs=[vmem] * 4,
             out_specs=(vmem, vmem, vmem),
+            scratch_shapes=((pltpu.VMEM((ep, nc8, LANES), i32),) if staged else ()),
             grid=(),
         ),
         out_shape=(
-            jax.ShapeDtypeStruct((nc, LANES), i32),
-            jax.ShapeDtypeStruct((nc, LANES), i32),
-            jax.ShapeDtypeStruct((ep * nc, LANES), i32),
+            jax.ShapeDtypeStruct((nc8, LANES), i32),
+            jax.ShapeDtypeStruct((nc8, LANES), i32),
+            jax.ShapeDtypeStruct((ep * nc8, LANES), i32),
         ),
         interpret=interpret,
         name=f"moe_push_pair_rows_ep{ep}_n{n}",
@@ -1202,7 +1249,7 @@ def build_pair_rows(
     ke = _align(e_total, LANES)
     call = _build_pair_rows(
         ep, g, n, e_total, off_shard_slab_row(shard_stride, ep), shard_stride,
-        interpret,
+        exchange_out.shape[1], interpret,
     )  # fmt: skip
     pad = ((0, ke - e_total),)
     pos, mir, slab_row = call(
@@ -1212,4 +1259,7 @@ def build_pair_rows(
         jnp.pad(mirror_base.astype(jnp.int32), pad).reshape(1, ke),
         run_base.astype(jnp.int32),
     )
+    if pos.size != n:  # a partial last tile: keep each source's first n
+        pos, mir = pos.reshape(-1)[:n], mir.reshape(-1)[:n]
+        slab_row = slab_row.reshape(ep, -1)[:, :n]
     return pos.reshape(t_local, topk), mir.reshape(t_local, topk), slab_row.reshape(-1)
