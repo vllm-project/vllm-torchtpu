@@ -57,7 +57,6 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer as _SharedEagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
-    DraftColumns,
     _force_draft_tp1,
     dp_lockstep_num_reqs,
     iter_mtp_shared_heads,
@@ -411,11 +410,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
       eagle3/mtp head fully replicated on every TPU worker; target tp runs it
       sharded across the TP group.
     """
-
-    # `propose(return_device=True, return_columns=True)` on a single chunk
-    # returns the K draft columns unstacked (`DraftColumns`), which the
-    # runner's compiled async spec tail stacks inside its own program.
-    returns_draft_columns = True
 
     def __init__(
         self,
@@ -2021,8 +2015,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
         device_seed: torch.Tensor | None = None,
-        return_columns: bool = False,
-    ) -> list[list[int]] | torch.Tensor | DraftColumns:
+    ) -> list[list[int]] | torch.Tensor:
         """Generate K draft tokens per request via the eagle3 draft model.
 
         Args:
@@ -2044,8 +2037,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 from device instead of the host ``sampled_token_ids``.
             device_seed: prefill / non-spec step (sync and async) —
                 ``[total_reqs]`` device tensor of the just-sampled tokens.
-            return_columns: with return_device and a single chunk, return
-                the K token columns unstacked (`DraftColumns`).
 
         Returns (sync) a list of length num_reqs, each inner list holding K
         draft tokens; or (return_device) the ``[num_reqs, K]`` device tensor.
@@ -2385,8 +2376,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: a seed the step's propose did not
         # take must not pin its chunk's buffers past the step.
         self._verify_seeds.clear()
-        if return_device and return_columns and len(chunks) == 1:
-            return DraftColumns(tuple(draft_tokens_per_chunk[0]), chunks[0].num_reqs)
         # Assemble [total_num_reqs, K]. Each chunk's tokens are padded to p; slice
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
