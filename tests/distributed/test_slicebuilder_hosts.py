@@ -25,7 +25,7 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 
 @pytest.fixture(autouse=True)
 def _clean_lws_env(monkeypatch):
-    for key in ("LWS_LEADER_ADDRESS", "LWS_WORKER_INDEX"):
+    for key in ("LWS_LEADER_ADDRESS", "LWS_WORKER_INDEX", "TPU_SLICEBUILDER_HOST"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -122,6 +122,45 @@ def test_resolve_local_slicebuilder_host_uses_non_loopback_fqdn(monkeypatch):
         ),
     )
     assert sb.resolve_local_slicebuilder_host("2001:db8::9") == "tpu-host-0.internal"
+
+
+def test_resolve_local_slicebuilder_host_explicit_host_wins(monkeypatch):
+    # Exos form: the runner's own hostname resolves only on that runner, while
+    # each host's pod name is in the /etc/hosts every peer shares.
+    monkeypatch.setenv("TPU_SLICEBUILDER_HOST", "j-1-decode-1-0.j-1")
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "leader.svc.cluster.local")
+    monkeypatch.setenv("LWS_WORKER_INDEX", "0")
+    monkeypatch.setattr(socket, "getfqdn", lambda: "ti-vm-1.borgtask.google.com")
+    _fake_dns(
+        monkeypatch,
+        {
+            "j-1-decode-1-0.j-1": "2001:db8::21",
+            "leader.svc.cluster.local": "2001:db8::21",
+            "ti-vm-1.borgtask.google.com": "2001:db8::21",
+        },
+    )
+    assert sb.resolve_local_slicebuilder_host("2001:db8::21") == "j-1-decode-1-0.j-1"
+
+
+@pytest.mark.parametrize("explicit", ["j-1-decode-1-0.j-1", "localhost"])
+def test_resolve_local_slicebuilder_host_explicit_host_must_resolve(
+    monkeypatch, explicit
+):
+    monkeypatch.setenv("TPU_SLICEBUILDER_HOST", explicit)
+    monkeypatch.setattr(socket, "getfqdn", lambda: "ti-vm-1.borgtask.google.com")
+    _fake_dns(monkeypatch, {"ti-vm-1.borgtask.google.com": "2001:db8::21"})
+    with pytest.raises(ValueError, match="TPU_SLICEBUILDER_HOST"):
+        sb.resolve_local_slicebuilder_host("2001:db8::21")
+
+
+def test_resolve_local_slicebuilder_host_explicit_host_ignored_on_ipv4(monkeypatch):
+    monkeypatch.setenv("TPU_SLICEBUILDER_HOST", "j-1-decode-1-0.j-1")
+
+    def _fail_dns(*args, **kwargs):
+        raise AssertionError("IPv4 should not trigger DNS lookups")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_dns)
+    assert sb.resolve_local_slicebuilder_host("10.0.0.1") == "10.0.0.1"
 
 
 def test_resolve_local_slicebuilder_host_raises_when_unresolvable(monkeypatch):
@@ -243,6 +282,13 @@ def test_node_identity_probe_pickles_by_value_without_heavy_imports():
         "os.environ['LWS_WORKER_INDEX'] = '3'\n"
         "res = fn('10.0.0.9', '')\n"
         "assert res == (3, '10.0.0.9'), res\n"
+        "os.environ['TPU_SLICEBUILDER_HOST'] = 'localhost'\n"
+        "try:\n"
+        "    fn('2001:db8::9', '')\n"
+        "except ValueError as exc:\n"
+        "    assert 'TPU_SLICEBUILDER_HOST' in str(exc), exc\n"
+        "else:\n"
+        "    raise AssertionError('loopback TPU_SLICEBUILDER_HOST accepted')\n"
         "heavy = [m for m in sys.modules if any(k in m for k in "
         "('vllm', 'torch', 'libtpu', 'jax'))]\n"
         "assert not heavy, heavy\n"
