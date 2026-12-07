@@ -1529,13 +1529,16 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         )
         return page_table, cu_q_lens, jnp.int32(real), topk_idx, page_size, total_pages
 
-    def _live_fused_check(self, num_tokens, real, overflow, fault=None):
+    def _live_fused_check(
+        self, num_tokens, real, overflow, fault=None, cap=512, chunk=256, pps=256
+    ):
         rng = np.random.default_rng(7 * num_tokens + real + int(overflow))
         page_table, cu_q_lens, token_end, topk_idx, page_size, total_pages = (
-            self._live_fused_case(rng, num_tokens, real, overflow)
+            self._live_fused_case(rng, num_tokens, real, overflow, pps=pps)
         )
-        topk, cap, bz = 2048, 512, 16
-        chunk = min(256, num_tokens)
+        topk, bz = 2048, 16
+        nw = topk // cap
+        chunk = min(chunk, num_tokens)
         kw = dict(chunk_size=chunk, kernel_batch_size=bz, topk_cap=cap)
         kv = jnp.sum(topk_idx != -1, axis=-1)
         lw = sparse_mla.capped_live_windows(
@@ -1569,12 +1572,12 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.asarray(got_live), np.asarray(num_live))
         nc = num_tokens // chunk
         region = chunk * cap // 128
-        want = np.asarray(want).reshape(nc, 4 * region, 128)
+        want = np.asarray(want).reshape(nc, nw * region, 128)
         kv_np, te = np.asarray(kv), int(token_end)
         overflowed = 0
         for c in range(nc):
             got = np.asarray(rows[c])
-            self.assertEqual(got.shape, (4 * region, 128))
+            self.assertEqual(got.shape, (nw * region, 128))
             # The chunk's own window bound, as its gather reads it.
             grid = min(max(te - c * chunk, 0), chunk)
             grid = -(-grid // bz) * bz
@@ -1583,7 +1586,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 -(-np.maximum(kv_np[c * chunk : (c + 1) * chunk], 1) // cap),
                 1,
             )
-            cw = int(np.clip(tw.max(), 1, 4))
+            cw = int(np.clip(tw.max(), 1, nw))
             overflowed += cw > 1
             np.testing.assert_array_equal(
                 got[: cw * region], want[c, : cw * region], err_msg=f"chunk {c} cw {cw}"
@@ -1612,6 +1615,14 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         if jax.devices()[0].platform != "tpu":
             self.skipTest("Mosaic kernel requires a TPU")
         self._live_fused_check(*shape, overflow)
+
+    @parameterized.product(cap=(512, 1024), overflow=(False, True))
+    def test_capped_window_live_fused_dcp2_long_context(self, cap, overflow):
+        """DCP2 at 1M context: 2048 pages per sequence and 512-token chunks
+        overflow the old fixed 32 MiB scoped VMEM; the sized limit compiles."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Mosaic kernel requires a TPU")
+        self._live_fused_check(2048, 2040, overflow, cap=cap, chunk=512, pps=2048)
 
     def test_capped_window_live_fused_faults_caught(self):
         """Positive controls: each injected fault fails the bitwise check."""
