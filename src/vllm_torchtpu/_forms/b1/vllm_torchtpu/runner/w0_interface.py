@@ -124,6 +124,8 @@ FILLED_TABLES = (
     "gdn_ntiles",
     "gdn_req0",
     "gdn_nreq",
+    "live_rows",
+    "live_rows_d",
 )
 # Design 4.2's pad contracts and Compare's engine guarantees (cmp-w0iface 5).
 PAD_CONTRACTS = (

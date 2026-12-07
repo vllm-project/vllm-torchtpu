@@ -1831,3 +1831,186 @@ def test_real_chip_arm_needs_the_timeout_lane():
     wp.check_real_chip_arm(
         SimpleNamespace(timeout_lane=None), fake=False
     )  # no stored module
+
+
+# Live-row step tables (Flash Ruling 192 L894) -----------------------------------------
+
+# fb94c309c1179a0f77818144's sidecar on the share (cmp-w0timeout's store of
+# 1380ba5b9): live_rows in the static pack at (1024, 2), 256 on every rank.
+FB94_SIDECAR = (
+    "/home/benliangw_google_com/workspace/tmp/v2-compare/cmp-w0timeout/data/store/"
+    "fb94c309c1179a0f77818144.json"
+)
+# Its static layout's first ten tables, copied from that sidecar.
+FB94_STATIC_HEAD = {
+    "waves": (0, 2),
+    "wave_rows": (128, 2),
+    "layers": (256, 94),
+    "nlayers": (384, 2),
+    "shard_row0": (512, 2),
+    "ep_start": (640, 2),
+    "route_mode": (768, 2),
+    "dcp_pos": (896, 2),
+    "live_rows": (1024, 2),
+    "qsa_sink_on": (1152, 47),
+}
+
+
+@pytest.mark.parametrize("live", [33, 64])
+def test_live_rows_fill_is_the_count_fin_live_predicts(live):
+    """live_rows and live_rows_d at their [2] operands every step: Compare's
+    rule (StepServe.live_fill: word 0 the live requests x q, q 4 and 1, word
+    1 nought) at the step's live requests; the live mask live_rows gives is
+    the one FinLive predicts from the step's request ids, which the static
+    form's 256 rows meet only at 64 live requests."""
+    req = 64
+    valid = torch.zeros(req * W, dtype=torch.bool)
+    valid[: live * W] = True
+    t = w0_tables.fill_tables(
+        gdn_state_indices=[torch.arange(req, dtype=torch.int32)] * 2,
+        read_offsets=torch.zeros(req, dtype=torch.int32),
+        context_lens=torch.full((req,), 50),
+        positions=torch.arange(req * W),
+        valid_tokens=valid,
+        window=W,
+        requests=req,
+    )
+    slot = w0_interface.OperandSlot
+    dev = w0_interface.FILL_DEVICE
+    spec = SimpleNamespace(
+        operands=(
+            slot("live_rows", "table", (2,), torch.int32, dev),
+            slot("live_rows_d", "table", (2,), torch.int32, dev),
+        )
+    )
+    rows, reqs = w0_step.program_args(
+        spec, streams=None, tables=t, host={}, weights={}, ops=None
+    )
+    assert rows.tolist() == [live * W, 0] and reqs.tolist() == [live, 0]
+    assert rows.dtype == reqs.dtype == torch.int32
+    req_ids = [f"r{i}" for i in range(live)]
+    fin = np.zeros((req * W, 128), np.int32)
+    fin[:, 1] = np.arange(req * W) < int(rows[0])
+    assert w0_check.FinLive().mismatch(fin, len(req_ids) * W) is None
+    fin[:, 1] = 1
+    static = w0_check.FinLive().mismatch(fin, len(req_ids) * W)
+    assert (static is None) == (live == 64)
+
+
+def _program_of_sidecar(side, window=W):
+    """The engine's view of a stored module's tables from its sidecar: the
+    static layout, each step table of the call form with its filler as the
+    program decides it (``StepServeProgram.fill_of`` over the fill spec)."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    p = SimpleNamespace(fill=side["fill_spec"], fill_rules={})
+    p.layout = {n: tuple(v) for n, v in side["inputs"]["static_layout"].items()}
+    ops = tuple(
+        w0_interface.OperandSlot(
+            c["arg"],
+            "table",
+            tuple(c["shape"]),
+            wp.torch_dtype(c["dtype"]),
+            wp.StepServeProgram.fill_of(p, c["arg"]),
+        )
+        for c in side["inputs"]["call_form"]
+        if c["role"] == "table" and c["arg"] != "serve:static"
+    )
+    p.spec = SimpleNamespace(
+        operands=ops, binding=SimpleNamespace(window=window), export_key=side["key"]
+    )
+    return p
+
+
+def _moved(side):
+    """``side`` with live_rows a step table, as Compare's 6f0bc30bf lays it."""
+    import copy
+
+    side = copy.deepcopy(side)
+    del side["inputs"]["static_layout"]["live_rows"]
+    side["inputs"]["call_form"].append(
+        {"arg": "live_rows", "role": "table", "shape": [2], "dtype": "int32"}
+    )
+    side["fill_spec"]["tables"]["live_rows"] = {
+        "rule": "live_rows",
+        "q": 4,
+        "words": 2,
+        "dtype": "int32",
+    }
+    return side
+
+
+def _check_static_form_refused(side):
+    from vllm_torchtpu.runner import w0_program as wp
+
+    p = _program_of_sidecar(side)
+    assert p.layout["live_rows"] == (1024, 2)
+    assert not [o for o in p.spec.operands if o.name in wp.LIVE_STEP_TABLES]
+    with pytest.raises(wp.W0ProgramError) as e:
+        wp.check_live_tables(p, fake=False)
+    msg = str(e.value)
+    assert (
+        f"{side['key']}'s static pack carries live_rows (offset, words) (1024, 2)"
+        in msg
+    )
+    assert "no live-row table" in msg and "not bound" in msg
+    # Gate B's compile on the fake plugin goes on (logged).
+    wp.check_live_tables(p, fake=True)
+    q = _program_of_sidecar(_moved(side))
+    (o,) = [o for o in q.spec.operands if o.name == "live_rows"]
+    assert o.fill == w0_interface.FILL_DEVICE and o.name in w0_interface.FILLED_TABLES
+    wp.check_live_tables(q, fake=False)
+    with pytest.raises(wp.W0ProgramError, match="live_rows: 4 rows a request"):
+        wp.check_live_tables(_program_of_sidecar(_moved(side), window=3), fake=False)
+    other = _moved(side)
+    other["fill_spec"]["tables"]["live_rows"]["rule"] = "live_rows_v2"
+    with pytest.raises(wp.W0ProgramError, match="not the engine's device fill"):
+        wp.check_live_tables(_program_of_sidecar(other), fake=False)
+
+
+def test_static_live_rows_refused_at_bind_fb94c309_head():
+    """Flash Ruling 192 L894's planted control on fb94c309's static layout
+    head (copied): live_rows in the static pack and no live-row step table is
+    refused at bind on real chips by name; the form with live_rows a step
+    table under Compare's rule binds, the engine's device fill filling it."""
+    side = {
+        "key": "fb94c309c1179a0f77818144",
+        "inputs": {
+            "static_layout": {n: list(v) for n, v in FB94_STATIC_HEAD.items()},
+            "call_form": [
+                {
+                    "arg": "serve:static",
+                    "role": "table",
+                    "shape": [9088],
+                    "dtype": "int32",
+                },
+                {"arg": "gdn_nreq", "role": "table", "shape": [2], "dtype": "int32"},
+                {"arg": "qsa_req", "role": "table", "shape": [1024], "dtype": "int32"},
+            ],
+        },
+        "fill_spec": {
+            "q": 4,
+            "tables": {
+                "gdn_nreq": {"rule": "gdn_fill"},
+                "qsa_req": {"rule": "qsa_fill.fill", "kind": "t3"},
+            },
+        },
+    }
+    _check_static_form_refused(side)
+
+
+@pytest.mark.skipif(
+    not __import__("os").path.exists(FB94_SIDECAR),
+    reason="fb94c309's sidecar on the share",
+)
+def test_static_live_rows_refused_at_bind_fb94c309_sidecar():
+    """The same control on fb94c309's whole sidecar form as the store wrote
+    it (every static table, every step table of its call form, its fill
+    spec)."""
+    import json
+
+    with open(FB94_SIDECAR) as fh:
+        side = json.load(fh)
+    head = dict(list(side["inputs"]["static_layout"].items())[:10])
+    assert {n: tuple(v) for n, v in head.items()} == FB94_STATIC_HEAD
+    _check_static_form_refused(side)

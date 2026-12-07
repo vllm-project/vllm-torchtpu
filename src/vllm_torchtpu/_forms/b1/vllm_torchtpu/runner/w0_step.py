@@ -677,6 +677,8 @@ def _call_model_cls():
             gdn_nreq,
             gdn_req0,
             gdn_ntiles,
+            live_rows,
+            live_rows_d,
             plant,
             sink,
             host_pack=None,
@@ -691,6 +693,8 @@ def _call_model_cls():
                 "gdn_nreq": gdn_nreq,
                 "gdn_req0": gdn_req0,
                 "gdn_ntiles": gdn_ntiles,
+                "live_rows": live_rows,
+                "live_rows_d": live_rows_d,
             }
             return program_part(
                 self, self._w0, x, tables, plant, sink, host_pack, update_rows_
@@ -1298,9 +1302,14 @@ class W0:
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
-        from vllm_torchtpu.runner.w0_program import check_real_chip_arm, fake_plugin
+        from vllm_torchtpu.runner.w0_program import (
+            check_live_tables,
+            check_real_chip_arm,
+            fake_plugin,
+        )
 
         check_real_chip_arm(program, fake_plugin())
+        check_live_tables(program, fake_plugin())
         if self.watch.dead:
             raise RuntimeError(
                 f"{ENV}: a device error in an earlier W0 call: W0 is not armed again "
