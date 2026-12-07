@@ -83,7 +83,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -691,6 +691,45 @@ class RaidenOffloadingManager(OffloadingManager):
             ]
             if held:
                 self._store.release(held)
+
+    def refresh_resident(self, keys: Iterable[OffloadKey]) -> int:
+        """Move the host-pool copies of `keys` to the Most Recently Used end,
+        in the order given, and return how many whole keys were refreshed.
+
+        Lazy offload calls this for blocks HBM is about to evict while the
+        tier already holds them, which `prepare_evicting_store` skips. From
+        then on the tier's copy is the only one, but without a refresh it
+        keeps the LRU position of its first store, and `touch` never moves it
+        while HBM serves the prefix. A long-lived conversation's head is
+        stored first, so it would be the first of its chunks the tier evicts,
+        stranding the rest (a hit needs the prefix).
+
+        Pass keys in eviction order (the block HBM drops first, first): each
+        release lands at the Most Recently Used end, so the last key refreshed
+        ends up most recent. A finished request frees its tail block first,
+        so its head is refreshed last and outlives its tail, as in `touch`.
+
+        A key with a save in flight is skipped: the save puts it at the Most
+        Recently Used end anyway. Only host-pool entries are pinned and
+        released; peer (REMOTE) and storage-tier (SHARED_STORAGE) answers hold
+        no pin, as in `touch`.
+        """
+        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        whole_statuses = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        refreshed = 0
+        for key in keys:
+            if key in self._inflight_store_keys:
+                continue
+            sub_hashes = self._sub_hashes(key)
+            matches = self._store.lookup(sub_hashes)
+            held = [sub_hash for sub_hash, block in matches if block.status not in skip]
+            if held:
+                self._store.release(held)
+            if len(matches) == len(sub_hashes) and all(
+                block.status in whole_statuses for _, block in matches
+            ):
+                refreshed += 1
+        return refreshed
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
