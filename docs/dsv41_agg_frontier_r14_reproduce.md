@@ -12,8 +12,8 @@ How to reproduce every green-star point on `r14_cap300_measured.png`: DeepSeek-V
 |---|---|
 | vllm-torchtpu source (Forge r14 merge) | `gs://cloud-devkit/users/vdziuba/vllm-torchtpu-src/cmp-224b9482/r14-merge/src-2eec3ff9b26a.tar.gz` (md5 `GCq8Su6v7EELu7ANu81vJw==`, 2,044,530 bytes; last written 2026-12-03 09:09 UTC) |
 | Forge commit | `2eec3ff9b26aab18f4d3e80b05c008da1d82be83` (parent of the Forge r15 merge bundle) |
-| Forge branch (unconfirmed) | probably `forge/project_deepseek_v4.1_flash/campaign_dsv41_agentx_e2e_vdziuba.work/r14/merge`, inferred from the confirmed r15/r16 ref names |
-| GitHub snapshot branch | `vllm-project/vllm-torchtpu` @ `yangjieyj/dsv41-agg-frontier-r12`: r12 snapshot `22389232b6fc…`. The r14 snapshot commit has not been pushed yet; I'll add its SHA once it is |
+| Forge branch (confirmed from the r14 merge bundle) | `forge/project_deepseek_v4.1_flash/campaign_dsv41_agentx_e2e_vdziuba.work/r14/merge` → `2eec3ff9b26a…` (163 commits on `epic/dsv41` base `11edf50e2`; `src/` byte-identical to the tarball) |
+| **GitHub branch** | [`vllm-project/vllm-torchtpu` @ `yangjieyj/dsv41-agg-frontier-r14`](https://github.com/vllm-project/vllm-torchtpu/tree/yangjieyj/dsv41-agg-frontier-r14): full Forge history up to `2eec3ff9b26a`, plus one docs-only commit `85bf3667bebf` (this guide) |
 | Server image | `us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torchtpu@sha256:70abf13c08685c39daba66995abcdb7d6417f1b719d7e96d9eeeee435013408a` |
 | Bench image (official, Dec 3 `:latest`) | `us-central1-docker.pkg.dev/cloud-tpu-inference-test/inferencex/inferencex-agentx@sha256:fa6013c4f69212f2109824e5f871932df0fefc68d61d55b97b81e559c6d8f70d` |
 | Harness setting | `IDLE_GAP_CAP=300` (sets `AIPERF_TRACE_IDLE_GAP_CAP_SECONDS=300`) |
@@ -112,4 +112,6 @@ Expected run-to-run noise: about ±1.5% p90 and ±0.2% Mtok/$. Four repeat runs 
 - The client `agentx_client.sh` carries a coverage `sed` patch (0.95→0.80). Remove it and re-run.
 - Check our acceptance length (3.51) against the new upstream golden file `golden_al_distribution/deepseek-v4.1-flash__dspark__native__probabilistic-block.yaml` (InferenceX main, Dec 5).
 - The full eval suite and the aggregate-JSON metadata (hardware, image, model and spec-decoding fields) are still open.
-- c16 "~118% of GB200" is interpolated on a steep part of GB200's curve, and both c16 and c32 are single runs. Re-run before relying on them.
+- **What is measured vs derived.** Every TPU number in §2 (Mtok/$, p90, p50, TTFT) comes from a real 3600 s run, and the job ID is listed. GB200 numbers are the published official measurements. The only derived column is "vs GB200", a linear interpolation between GB200's two measured points that bracket our p90.
+- **Every TPU point is a single run (n=1).** Expected noise is about ±1.5% p90 (from 4 repeats of the earlier c16 config). Two configs have near-replicates: c16 Engram-all plus `FAST_CALL_PLAN` gave 87.8M @ 431.0 (j-2b243530), and c32 gave 193.4M @ 294.4 (j-93ea19b5). Re-run key points before relying on them.
+- c16's "~118%" sits on a steep part of GB200's curve (between its points at p90 268.8 and 444.4), so the percentage is sensitive to small p90 changes. Against GB200's measured point at p90 444.4 (57.0M), we're higher on throughput (87.8M) but a bit lower on p90 (427.5).
