@@ -43,15 +43,20 @@ Run `python -m vllm_torchtpu.megakernel.advisor --help` for the full flag list.
 | `--chip` | Target TPU (`tpu7x`, `v6e`, `auto`). |
 | `--act-dtype` / `--kv-dtype` / `--state-dtype` | Optional activation, KV cache, or recurrent state precision overrides (e.g. `bf16`, `fp8`, `fp32`). |
 | `--phase` / `--batch` / `--decoding-seqs` | Serving phase and active sequences per step (default: `1` prefill, `16` decode). |
-| `--isl` / `--osl` / `--context` | Input length (`4096` default), output length (`0` prefill, `1024` otherwise), and context length. |
-| `--spec-tokens` / `--layer-groups` | Speculative draft token count and comma-separated `layer_group` sizes. |
+| `--isl` / `--osl` / `--context` | Input length (`4096` default), output length (`0` prefill, `1024` otherwise), and context length (`>= --isl` when nonzero). |
+| `--prefix-hit-rate` / `--chunk-size` | Prefix KV cache hit fraction in `[0, 1)` and chunked prefill token budget per step. |
+| `--microbatches` / `--segment-layers` | Pipeline microbatches per step and layers per fused segment (`layer_group`). |
+| `--spec-tokens` / `--layer-groups` | Speculative draft token count (`verify` / `mixed`) and comma-separated `layer_group` sizes. |
 | `--output-tok-s` / `--mean-tpot-ms` | Derive active decoding sequences `B = output_tok_s * (mean_tpot_ms / 1000)`. |
 | `--tp` / `--ep` / `--dp` / `--pp` / `--dcp` / `--pcp` | Explicit 6-axis parallelism mesh degrees (`--tp` auto-selected if omitted). |
+| `--kv-split` / `--dma-buffers` / `--moe-mode` | KV head split factor, DMA staging buffer slots (`2` or `3`), and MoE dispatch mode (`masked_on_chip`, `grouped_on_chip`, `grouped_in_hbm`, `dense_mlp`). |
+| `--no-vmem-alias` / `--vmem-fit-headroom` / `--vmem-budget-mib` | Disable VMEM scratchpad aliasing, require core fit headroom, or override VMEM MiB budget. |
 | `--hbm-utilization-cap` | Serving HBM pool headroom fraction (`HBM_UTILIZATION_CAP = 0.92` default). Physical OOM (`hbm_fits=False`) triggers only above `1.00x` HBM; exceeding the pool cap sets `hbm_pool_overflow=True`. |
 | `--measurements` | Path to an `advisor.measurements.v1` JSON file, or `bundled`/`auto` for `tpu7x` priors. |
-| `--host-head-us` | Optional per-step host dispatch head `per_op=<us>,fused=<us>` (default: `per_op=0,fused=0`). |
-| `--per-op-step-us` / `--step-coverage` | Measured baseline `per_op` E2E step latency (`us`) and fused-eligible step fraction `(0, 1]`. |
-| `--max-rows-per-call` | Most decode or verify rows served per multi-layer fused call (`0` applies no per-call row cap; limited by VMEM, while core legality checks `CORE_LIMITS.max_batch_rows` and default bucket tops). |
+| `--op-overhead-us` / `--dispatch-regime` | Explicit per-op launch gap (`us`) and dispatch regime (`auto`, `compiled_xla`, `unfused_eager`, `zero_floor`). |
+| `--host-head-us` | Optional per-step host dispatch head `per_op=<us>,fused=<us>` (default: `per_op=0,fused=0`; applies once per E2E step even when `PP > 1`). |
+| `--per-op-step-us` / `--step-coverage` | Measured baseline `per_op` E2E pipeline step latency (`us`, full pipeline when `PP > 1`) and fused-eligible step fraction `(0, 1]`. |
+| `--max-rows-per-call` | Most decode or verify rows served per multi-layer fused call (`0` applies no per-call row cap; limited by scratchpad capacity, while core legality checks `CORE_LIMITS.max_batch_rows` and default bucket tops). |
 | `--objective` | Optimization objective (`step`, `throughput`, or `both`). |
 | `--regime-sweep` / `--no-deployment-preset` | Evaluate the canonical phase, context, and batch regime table (optionally ignoring presets). |
 | `--search-layer-groups` | Compare candidate `layer_group` partitions against `per_op`. |

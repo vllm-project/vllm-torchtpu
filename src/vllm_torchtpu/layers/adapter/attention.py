@@ -16,8 +16,8 @@ import dataclasses
 import functools
 import inspect
 import math
-from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, ClassVar, Literal, cast
 
 import jax
 import torch
@@ -52,8 +52,11 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.distributed.dcp import (
+    dcp_group_spans_kv_heads,
+    get_or_create_dcp_mesh,
+)
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
-from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
@@ -303,6 +306,7 @@ def _pallas_rpa_kernel_impl(
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     block_major: bool = False,
     subpage_split: int = 1,
+    chunk_prefill_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -377,6 +381,7 @@ def _pallas_rpa_kernel_impl(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         kv_layout=kv_layout,
+        chunk_prefill_size=chunk_prefill_size,
     )
     if len(pool_shape) == 4:
         # A 4-D pool is never block-major, so the ndim == 4 branch set this.
@@ -410,6 +415,7 @@ def _pallas_rpa_kernel_default(
     skip_kv_update: bool,
     use_causal_mask: bool = True,
     block_major: bool = False,
+    chunk_prefill_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Default Pallas RPA kernel entry — used by `PallasAttentionBackendImpl`.
 
@@ -437,6 +443,7 @@ def _pallas_rpa_kernel_default(
         soft_cap=soft_cap,
         use_causal_mask=use_causal_mask,
         block_major=block_major,
+        chunk_prefill_size=chunk_prefill_size,
     )
 
 
@@ -467,6 +474,7 @@ def _pallas_rpa_kernel_local(
     soft_cap: float | None = None,
     skip_kv_update: bool,
     use_causal_mask: bool = True,
+    chunk_prefill_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Local (non-shard_map) RPA entry for the tp=1 eagle3 draft.
 
@@ -497,6 +505,7 @@ def _pallas_rpa_kernel_local(
         shard=False,
         kv_block_cap=_DRAFT_KV_BLOCK_CAP,
         use_causal_mask=use_causal_mask,
+        chunk_prefill_size=chunk_prefill_size,
     )
 
 
@@ -942,6 +951,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
+    # speculative drafter whose forward holds exactly this many queries per
+    # request (DFlash: one draft block). None leaves the stage out of the
+    # kernel, and RPA v3 then skips requests routed to it.
+    chunk_prefill_size: int | None = None
 
     # Bundled (block-major) RPA kernel entry: accepts the full KV cache bundle
     # and a dynamic scalar layer_idx. Registered under a dedicated prefix to avoid
@@ -1062,6 +1076,36 @@ class PallasAttentionBackendImpl(AttentionImpl):
         cls._kernel_instance_counter += 1
         return kernel_instance_id
 
+    def _kernel_chunk_prefill_size(
+        self, use_pcp_streaming: bool, entry_params: Mapping[str, Any]
+    ) -> int | None:
+        """The chunk_prefill_size the layer-major kernel gets: only RPA v3
+        entries declare it (`entry_params` is the entry's signature)."""
+        # TODO: the hd64 kernel has a PREFILL stage too, but
+        # `sharded_ragged_paged_attention` does not pass chunk_prefill_size to
+        # it yet, so head_dim 64 layers get none.
+        if (
+            use_pcp_streaming
+            or self.head_size == 64
+            or "chunk_prefill_size" not in entry_params
+        ):
+            return None
+        return self.chunk_prefill_size
+
+    def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
+        """The stage of the built layer-major kernel that takes requests of
+        exactly `q_len` queries, or None if only MIXED does.
+
+        A request routed to a stage the kernel lacks is skipped silently, so
+        callers that route rows by stage must ask this. RPA v3 has a PREFILL
+        stage of `chunk_prefill_size` queries when that is set.
+        """
+        if self.rpa_kernel is None:
+            return None
+        entry_params = inspect.signature(self._kernel_entry).parameters
+        built = self._kernel_chunk_prefill_size(self._pcp_streaming, entry_params)
+        return "prefill" if built == q_len else None
+
     def _build_rpa_kernel(
         self,
         q_scale: float | None,
@@ -1097,10 +1141,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            # The requested size: the size the kernel gets follows from it, the
+            # entry, PCP streaming (both in this key) and per-layer constants.
+            self._kernel_entry,
+            self.chunk_prefill_size,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
             return existing
+        entry_params = inspect.signature(self._kernel_entry).parameters
+        chunk_prefill_size = self._kernel_chunk_prefill_size(
+            use_pcp_streaming, entry_params
+        )
 
         # Reuse an existing custom op if one with the same config already exists.
         # `_kernel_op_prefix` is included so subclasses (e.g. the batched RPA
@@ -1140,6 +1192,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
+            chunk_prefill_size,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1166,7 +1219,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
         else:
-            entry_params = inspect.signature(self._kernel_entry).parameters
             entry_kwargs: dict[str, Any] = {}
             if "kv_layout" in entry_params:
                 entry_kwargs["kv_layout"] = self.kv_layout
@@ -1180,6 +1232,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if chunk_prefill_size is not None:
+                entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
             if block_major:
                 if "block_major" not in entry_params:
                     raise NotImplementedError(
@@ -1342,6 +1396,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             unsupported_features.append("logits soft cap")
         if skip_kv_update:
             unsupported_features.append("skip_kv_update")
+        # The streaming kernel has no non-causal mode; it would run causal.
+        if not self.use_causal_mask:
+            unsupported_features.append("non-causal attention")
         if unsupported_features:
             raise NotImplementedError(
                 "PCP streaming attention does not support: "
@@ -1520,6 +1577,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
         )
         if dcp_configured:
+            # The DCP kernels take no causal flag, so a non-causal layer (e.g. a
+            # DFlash/DSpark draft layer) would run causal attention.
+            if not self.use_causal_mask:
+                raise NotImplementedError(
+                    "Decode context parallel attention does not support "
+                    "non-causal layers such as DFlash/DSpark draft layers; "
+                    "set decode_context_parallel_size to 1."
+                )
             # These backends allocate NHD even when the global layout is HND.
             # Passing HND to LONGCTX would reinterpret the physical KV pool.
             if self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE and (
@@ -1532,6 +1597,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             dcp_group = _get_dcp_group()
             if dcp_group is not None:
+                assert vllm_config is not None
+                if dcp_group_spans_kv_heads(vllm_config):
+                    # The stock DCP kernels keep one KV head per rank.
+                    raise NotImplementedError(
+                        "The DCP group spans KV heads for "
+                        f"{vllm_config.model_config.architectures}; a stock "
+                        "attention layer would read another KV head's keys. "
+                        "The model must run this layer with its own kernel."
+                    )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
@@ -1821,6 +1895,16 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
         # head_dim 64 is rerouted to the hd64 kernel.
         if spec is not None and self.head_size != 64:
             self.decode_query_size = spec.num_speculative_tokens + 1
+
+    def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
+        """Batched RPA's DECODE stage takes exactly `decode_query_size` queries
+        per request. The runner may rebind a replicated draft to the local RPA
+        v3 entry, which falls back to the base class."""
+        if self._kernel_entry is not _pallas_rpa_kernel_batched:
+            return super().fixed_length_stage(q_len)
+        if self.rpa_kernel is None or self.decode_query_size != q_len:
+            return None
+        return "decode"
 
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN_MLA)
