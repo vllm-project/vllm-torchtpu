@@ -193,14 +193,16 @@ def ref_ragged_paged_attention(
         if soft_cap is not None:
             attn = soft_cap * jnp.tanh(attn / soft_cap)
 
-        if use_causal_mask:
+        if use_causal_mask or sliding_window is not None:
             q_span = (kv_len - q_len) + jax.lax.broadcasted_iota(
                 jnp.int32, attn.shape, 1
             )
             kv_span = jax.lax.broadcasted_iota(jnp.int32, attn.shape, 2)
-            mask = q_span >= kv_span
+            mask = q_span >= kv_span if use_causal_mask else None
             if sliding_window is not None:
-                mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
+                swa_mask = q_span < kv_span + sliding_window
+                mask = swa_mask if mask is None else jnp.logical_and(mask, swa_mask)
+            assert mask is not None
             attn = jnp.where(mask, attn, mask_value)
         attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
 
@@ -303,6 +305,37 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
             *args,
             **kwargs,
         )
+
+
+def _select_span_int_dtype(
+    q_dtype,
+    max_kv_len: int,
+    sliding_window: int | None,
+    bkv_csz: int,
+    *,
+    tpu_version: int | None = None,
+):
+    """Choose int16 vs int32 for q/k/v span masking in RPA v3.
+
+    On TPU v6+, int16 saves VREG pressure for packed query dtypes (bf16/fp8),
+    but `effective_kv_len` (up to `max_kv_len`) and `k_span + sliding_window`
+    (up to `align_to(max_kv_len, bkv_csz) - 1 + (sliding_window or 0)`, since
+    `processed_kv_len + bkv_start` is a multiple of `bkv_csz` strictly below
+    `max_kv_len`) must stay within signed int16 (`<= 32767`). Otherwise, e.g.
+    with `sliding_window=32768` and `max_kv_len=8192`, `k_span + 32768` wraps
+    to negative int16 values and masks out the entire sequence. Real query rows
+    satisfy `q_span <= kv_len - 1 < max_kv_len`, and padded query rows beyond
+    `q_len` are excluded by `_send_bo` (`sz = min(bq_sz, q_end - q_len_start)`).
+    """
+    ver = get_tpu_version() if tpu_version is None else tpu_version
+    max_k_span = align_to(max_kv_len, bkv_csz) - 1 + (sliding_window or 0)
+    if (
+        get_dtype_packing(q_dtype) != 1
+        and ver >= 6
+        and max(max_kv_len, max_k_span) <= jnp.iinfo(jnp.int16).max
+    ):
+        return jnp.int16
+    return jnp.int32
 
 
 def _ragged_paged_attention_kernel_loop(
@@ -493,13 +526,12 @@ def _ragged_paged_attention_kernel_loop(
             s = soft_cap * jnp.tanh(s / soft_cap)
 
         max_kv_len = pages_per_seq * page_size
-        int_ty = jnp.int32
-        if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
-        ):
-            int_ty = jnp.int16
+        int_ty = _select_span_int_dtype(
+            q_dtype,
+            max_kv_len,
+            sliding_window,
+            bkv_csz,
+        )
         processed_q_len_int = processed_q_len.astype(int_ty)
         processed_kv_len_int = processed_kv_len.astype(int_ty)
         effective_kv_len_int = effective_kv_len.astype(int_ty)
