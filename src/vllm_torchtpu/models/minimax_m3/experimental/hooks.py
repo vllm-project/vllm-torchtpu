@@ -135,28 +135,6 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
             raise NotImplementedError(
                 "MiniMax M3 on TPU requires pipeline_parallel_size=1."
             )
-        _drop_token_buckets(vllm_config)
-
-
-def _drop_token_buckets(vllm_config: "VllmConfig") -> None:
-    """TPU_TOKEN_BUCKET_DROP: leave these sizes out of the default token
-    buckets (fewer backbone executables and less host memory; steps of that
-    size pad to the next bucket). The largest bucket (the token budget) is
-    always kept. Explicit compile sizes are left alone, as in the reference."""
-    from vllm_torchtpu.models.minimax_m3.experimental import envs
-
-    if not envs.TPU_TOKEN_BUCKET_DROP:
-        return
-    compilation_config = vllm_config.compilation_config
-    if compilation_config.compile_sizes is not None:
-        return
-    from vllm_torchtpu.platforms.tpu_platform import default_compile_sizes
-
-    paddings = default_compile_sizes(vllm_config)
-    drop = set(envs.TPU_TOKEN_BUCKET_DROP)
-    compilation_config.compile_sizes = [
-        p for p in paddings if p not in drop or p == paddings[-1]
-    ]
 
 
 def _verify_dcp(vllm_config: "VllmConfig", block_size: int) -> None:
