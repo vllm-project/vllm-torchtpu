@@ -225,6 +225,7 @@ def test_get_kv_cache_spec_sparse_mla(monkeypatch, layout):
     runner.shared_kv_cache_layers = {}
     runner.runner_only_attn_layers = set()
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.kv_cache_manager = KVCacheManager(runner)
     runner.get_kv_cache_spec = TPUModelRunner.get_kv_cache_spec.__get__(runner)
@@ -308,6 +309,7 @@ def _build_mock_cpu_runner(
     runner.runner_only_attn_layers = set()
     runner.enforce_eager = False
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0

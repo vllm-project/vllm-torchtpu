@@ -725,7 +725,11 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.model_runner = MagicMock(is_pooling_model=False)
     # No KV connector, no LoRA and no buffered hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=0,
     )
     return worker
 
@@ -766,7 +770,11 @@ def test_determine_available_memory_leaves_room_for_lora_slot_write(monkeypatch)
         peer=7 * utils.GBYTES,
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=utils.GBYTES, pp_handoff=0, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=utils.GBYTES,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -779,7 +787,11 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=0, lora_slot_write=0, pp_handoff=utils.GBYTES, routed_experts=0
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=utils.GBYTES,
+        routed_experts=0,
+        draft_step=0,
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
@@ -804,6 +816,7 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
         lora_slot_write=2 * utils.GBYTES,
         pp_handoff=0,
         routed_experts=0,
+        draft_step=0,
     )
 
     with pytest.raises(ValueError) as error:
@@ -813,6 +826,7 @@ def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
     assert "total_hbm_used_gb=18.0GiB" in message
     assert "lora_slot_write_hbm_gb=2.0GiB" in message
     assert "pp_handoff_hbm_reserve_gb=0.0GiB" in message
+    assert "draft_step_hbm_reserve_gb=0.0GiB" in message
     assert "by 1.0GiB" in message
     assert "--max-loras" in message
     assert "--max-num-seqs" not in message
@@ -836,6 +850,7 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
         lora_slot_write=0,
         pp_handoff=0,
         routed_experts=2 * utils.GBYTES,
+        draft_step=0,
     )
 
     with pytest.raises(ValueError) as error:
@@ -845,6 +860,53 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
     assert "routed_experts_hbm_reserve_gb=2.0GiB" in message
     assert "by 1.0GiB" in message
     assert "--max-num-batched-tokens or --max-num-seqs" in message
+
+
+def test_determine_available_memory_logs_and_reserves_draft_step(monkeypatch, caplog):
+    """The draft-step reserve is subtracted from available HBM and logged."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=utils.GBYTES,
+    )
+
+    with caplog.at_level("INFO"):
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert "draft_step_hbm_reserve_gb=1.0GiB" in caplog.text
+
+
+def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
+    """Only the draft-step reserve pushes the budget below zero."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_step=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "draft_step_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert "num_speculative_tokens" in message
 
 
 def test_shutdown_stops_the_routed_experts_connector():

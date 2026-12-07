@@ -237,6 +237,11 @@ from vllm_torchtpu.spec_decode.adaptive_verification import (
     StepCostTable,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash2 import (
+    DFLASH2_DRAFT_ARCHITECTURES,
+    UNSUPPORTED_DFLASH2_ARCHITECTURES,
+    DFlash2Proposer,
+)
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -727,6 +732,23 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
             f"{shapes}; the pipeline hand-off carries one per stage"
         )
     return next(iter(found.values()))
+
+
+def _dflash_proposer_cls(
+    architectures: list[str] | None,
+) -> type[DFlashProposer]:
+    """Select the proposer class for ``method == 'dflash'`` by architecture."""
+    archs = set(architectures or ())
+    if archs and archs <= DFLASH2_DRAFT_ARCHITECTURES:
+        return DFlash2Proposer
+    if archs & (DFLASH2_DRAFT_ARCHITECTURES | UNSUPPORTED_DFLASH2_ARCHITECTURES):
+        raise NotImplementedError(
+            "Unsupported DFlash2/candidate-head draft architectures on TPU: "
+            f"{sorted(archs)}; pass a single supported DFlash2 architecture from "
+            f"{sorted(DFLASH2_DRAFT_ARCHITECTURES)} or run without "
+            "--speculative-config."
+        )
+    return DFlashProposer
 
 
 # Recompilation-avoidance contract:
@@ -1579,7 +1601,9 @@ class TPUModelRunner(GPUModelRunner):
             if self.speculative_config.method == "ngram":
                 self.drafter = NgramProposer(self.vllm_config)
             elif self.speculative_config.method == "dflash":
-                self.drafter = DFlashProposer(self, self.vllm_config)
+                draft_cfg = self.speculative_config.draft_model_config
+                archs = draft_cfg.architectures if draft_cfg is not None else None
+                self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
             elif self.speculative_config.use_eagle():
@@ -6796,6 +6820,11 @@ class TPUModelRunner(GPUModelRunner):
                 max_forwards_per_step=cdiv(
                     self.max_num_reqs, self.num_reqs_max_model_len
                 ),
+            ),
+            draft_step=(
+                self.drafter.draft_step_hbm_bytes()
+                if isinstance(self.drafter, DFlash2Proposer)
+                else 0
             ),
         )
 
