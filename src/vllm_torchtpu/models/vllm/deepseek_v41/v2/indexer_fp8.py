@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import torch
 from jax.experimental import xla_metadata
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.deepseek_v41 import (
     indexer,
 )
@@ -32,6 +33,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
+    publication_keys_fit,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
     candidate_windows,
@@ -263,6 +265,14 @@ def _quantize_query(
 
     values, scales = rope_quant(q, positions, cos_sin, power_of_two=True)
     return values, weights.astype(jnp.float32) * scales
+
+
+# Publishing layers take their candidate block maxima from the scorer, which
+# holds every score in VMEM, instead of a TensorCore pass that reads the whole
+# score row back from HBM. The scorer also writes the masked S32 keys the
+# SparseCore publication top-k reads, in its row-major layout, and the serial
+# publishing path selects by folded block top-k over the fused maxima.
+_FUSED_BLOCK_MAXIMA = envs.TPU_DEEPSEEK_V41_INDEXER_FUSED_PUBLICATION
 
 
 def _write(
@@ -603,12 +613,42 @@ def _select_fp8_indexer_jax(
             maxima_block=select_block,
         )
     )
+    # Streaming scorers leave unscored tiles unwritten, which block maxima need.
+    fused_publish = (
+        _FUSED_BLOCK_MAXIMA
+        and stream_select
+        and publish_rows
+        and not (block_select or folded_select)
+    )
+    # The serial path never runs block top-k, so block_select and folded_select
+    # (decode-tile choices) must not turn its fused block maxima off.
+    serial_fused = _FUSED_BLOCK_MAXIMA and stream_select and publish_rows
+    serial_folded = serial_fused and block_topk.is_supported(
+        rows,
+        capacity,
+        topk,
+        2 * select_block,
+        given_maxima=True,
+        maxima_block=select_block,
+    )
+    # Keys replace the maxima for publication; block top-k still reads maxima.
+    publication_keys = serial_fused and publication_keys_fit(
+        capacity, layout.page_size, block_size
+    )
+    serial_outputs = "both" if serial_folded else "keys"
+    serial_outputs = serial_outputs if publication_keys else "maxima"
+    tile_outputs = "both" if publication_keys and folded_select else "maxima"
+    if publication_keys and fused_publish:
+        tile_outputs = "keys"
     pool = banks[0] if len(banks) == 1 else banks
 
-    def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
+    def score(
+        start, rows, inputs, *, pipelined, group=None, maxima=False, outputs="maxima"
+    ):
         """Scores of `rows` queries from `start`; decode tiles share the inputs.
 
-        `maxima` also returns the scores' block maxima for block top-k.
+        `maxima` also returns the scores' block maxima for block top-k, and/or
+        publication keys, per `outputs` (fp8_paged_mqa_logits block_outputs).
         """
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
@@ -641,6 +681,7 @@ def _select_fp8_indexer_jax(
             # The scorer holds every score; reducing them there saves block
             # top-k a SparseCore pass over the whole visible row.
             block_maxima=select_block if maxima else 0,
+            block_outputs=outputs,
         )
         if group is None:
             return scores
@@ -660,7 +701,18 @@ def _select_fp8_indexer_jax(
             start, output, published = jax.lax.optimization_barrier(
                 (jnp.int32(index * rows), output, published)
             )
-            scores = score(start, rows, sorted_inputs, pipelined=False)
+            scores = score(
+                start,
+                rows,
+                sorted_inputs,
+                pipelined=False,
+                maxima=serial_fused,
+                outputs=serial_outputs,
+            )
+            if serial_fused:
+                # (maxima), (keys) or (maxima, keys), per serial_outputs.
+                scores, maxima, *published_keys = scores
+                published_keys = published_keys or [maxima]
             row_lengths, row_candidates = (
                 jax.lax.dynamic_slice_in_dim(x, start, rows) for x in sorted_inputs[2:4]
             )
@@ -677,10 +729,38 @@ def _select_fp8_indexer_jax(
                     batch_max,
                 )
             else:
-                selected = select_topk(scores, valid_lengths=row_lengths)
+                if serial_folded:
+                    selected = block_topk.block_topk(
+                        scores,
+                        row_lengths,
+                        k=topk,
+                        block_size=2 * select_block,
+                        # pyrefly: ignore[unbound-name]
+                        maxima=maxima,
+                        maxima_block=select_block,
+                    )
+                else:
+                    selected = select_topk(scores, valid_lengths=row_lengths)
                 if publish_rows:
                     row_candidates = _publish_candidate_blocks(
-                        scores, row_lengths, candidates.shape[1], block_size, unordered
+                        scores,
+                        row_lengths,
+                        candidates.shape[1],
+                        block_size,
+                        unordered,
+                        block_scores=(
+                            # pyrefly: ignore[unbound-name]
+                            published_keys[0]
+                            if publication_keys
+                            else publication.visible_block_scores(
+                                # pyrefly: ignore[unbound-name]
+                                maxima,
+                                row_lengths,
+                                block_size=block_size,
+                            )
+                            if serial_fused
+                            else None
+                        ),
                     )
             output, published = (
                 jax.lax.dynamic_update_slice_in_dim(dst, src, start, axis=0)
@@ -699,7 +779,7 @@ def _select_fp8_indexer_jax(
             inputs[2], tile * chunk_rows, chunk_rows
         )
         if folded_select:
-            scores, maxima = scores
+            scores, maxima, *published_keys = scores
             selected = block_topk.block_topk(
                 scores,
                 row_lengths,
@@ -715,8 +795,12 @@ def _select_fp8_indexer_jax(
                 candidates.shape[1],
                 block_size,
                 unordered,
-                block_scores=publication.visible_block_scores(
-                    maxima, row_lengths, block_size=block_size
+                block_scores=(
+                    published_keys[0]
+                    if publication_keys
+                    else publication.visible_block_scores(
+                        maxima, row_lengths, block_size=block_size
+                    )
                 ),
                 scheduling_group_id=group,
             )
@@ -732,6 +816,9 @@ def _select_fp8_indexer_jax(
                 maxima=maxima,
                 scheduling_group_id=group,
             )
+        if fused_publish:
+            # With publication_keys, S32 publication keys in place of maxima.
+            scores, maxima = scores
         selected = select_topk(
             scores, valid_lengths=row_lengths, scheduling_group_id=group
         )
@@ -742,6 +829,19 @@ def _select_fp8_indexer_jax(
                 candidates.shape[1],
                 block_size,
                 unordered,
+                block_scores=(
+                    # pyrefly: ignore[unbound-name]
+                    maxima
+                    if publication_keys
+                    else publication.visible_block_scores(
+                        # pyrefly: ignore[unbound-name]
+                        maxima,
+                        row_lengths,
+                        block_size=block_size,
+                    )
+                    if fused_publish
+                    else None
+                ),
                 scheduling_group_id=group,
             )
         return selected
@@ -777,7 +877,8 @@ def _select_fp8_indexer_jax(
             inputs,
             pipelined=True,
             group=group,
-            maxima=block_select or folded_select,
+            maxima=block_select or folded_select or fused_publish,
+            outputs=tile_outputs,
         ),
         select,
         write,

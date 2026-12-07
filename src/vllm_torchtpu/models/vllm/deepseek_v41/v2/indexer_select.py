@@ -92,6 +92,8 @@ def _sparsecore_top_k(
     )
 
     if not supports_topk_width(k):
+        if scores.dtype != jnp.float32:  # S32 publication keys: FP32 bits
+            raise ValueError("Publication keys need a SparseCore top-k width")
         masked = jnp.where(
             jnp.arange(scores.shape[1]) < lengths[:, None], scores, -jnp.inf
         )
@@ -193,6 +195,9 @@ def _publish_candidate_blocks(
             scheduling_group_id,
         ).astype(jnp.int32)
     else:
+        # S32 publication keys are raw FP32 bits: only SparseCore ranks them.
+        if block_scores.dtype != jnp.float32:
+            raise ValueError("Publication keys need the SparseCore top-k shapes")
         values, ids = jax.lax.top_k(block_scores, cand_k)
         published = jnp.where(values > -jnp.inf, ids, -1).astype(jnp.int32)
     return jnp.pad(published, ((0, 0), (0, count - cand_k)), constant_values=-1)

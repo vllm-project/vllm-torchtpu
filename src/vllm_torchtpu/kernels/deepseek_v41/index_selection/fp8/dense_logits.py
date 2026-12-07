@@ -27,6 +27,11 @@ from .common import (
 )
 from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_tile
 
+# Resident K tiles load only the pages the query group's longest row reaches,
+# topping up for later groups, instead of whole tiles whose dead pages all read
+# the one null page.
+_LIVE_FILL = envs.TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES
+
 
 def _page_address(pages, layout, first_bank_rows):
     """The bank-local row << 2 and the bank bit of page IDs."""
@@ -62,16 +67,41 @@ def _pick(future, ends, values):
     return picked
 
 
+def publication_keys_fit(max_model_len: int, page_size: int, block: int) -> bool:
+    """Whether `block_outputs` with keys fits: whole key tiles, whose block
+    maxima fill whole lane rows."""
+    lanes = pltpu.get_tpu_info().num_lanes
+    key_tile = paged_mqa_key_tile(
+        max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    )
+    return max_model_len % key_tile == 0 and key_tile % (block * lanes) == 0
+
+
 class _DenseKernel:
     """Refs and static tiling of one call."""
 
     def __init__(
-        self, smem, inputs, refs, config, info, layout, reuse_keys, fill, block
+        self,
+        smem,
+        inputs,
+        refs,
+        config,
+        info,
+        layout,
+        reuse_keys,
+        fill,
+        block,
+        block_outputs,
     ):
         *outputs, scratch = refs
         self.out = outputs[0]
-        # Optional per-row maxima of each `block` keys, written beside scores.
-        self.block, self.maxima_out = block, outputs[1] if block else None
+        # Optional per-row maxima of each `block` keys, written beside scores,
+        # and/or their publication keys (see `publication_keys`).
+        self.block = block
+        with_maxima = block and block_outputs != "keys"
+        with_keys = block and block_outputs != "maxima"
+        self.maxima_out = outputs[1] if with_maxima else None
+        self.publication_out = outputs[-1] if with_keys else None
         self.offsets, self.lengths, query_start = smem
         self.config, self.layout, self.reuse_keys = config, layout, reuse_keys
         self.fill_unscored = fill
@@ -86,6 +116,8 @@ class _DenseKernel:
         )
         if block:
             self.maxima, self.maxima_sem = buffers[6], semaphores[5]
+        if with_keys:
+            self.publication, self.publication_sem = buffers[7], semaphores[6]
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
@@ -128,13 +160,35 @@ class _DenseKernel:
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
             src = self.scores.at[slot]
             _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
-            if self.block:
+            if self.maxima_out is not None:
                 src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
                 _dma_rows(src, src, sem, self.counts[slot], wait=True)
+            if self.publication_out is not None:
+                self.copy_publication(slot, self.counts[slot], wait=True)
         src = self.padding.at[pl.ds(0, 1)]
         dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
         row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
         lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
+
+    def copy_publication(self, slot, count, wait=False, tile=0, first_row=0):
+        """Copy (or await) a slot's keys of local rows below `count`: row i's G
+        lane rows from i * G are output row first_row + i's G at `tile`."""
+        src = self.publication.at[slot]
+        groups = self.key_tile // self.block // src.shape[-1]
+        # pyrefly: ignore[missing-attribute]
+        row_groups = self.publication_out.shape[0] // self.out.shape[0]
+        for local in range(self.q_tile):
+
+            @pl.when(local < count)
+            def copy(local=local):
+                source = src.at[pl.ds(local * groups, groups)]
+                start = (first_row + local) * row_groups + tile * groups
+                # pyrefly: ignore[missing-attribute]
+                dst = self.publication_out.at[pl.ds(start, groups)]
+                target = source if wait else dst
+                sem = self.publication_sem.at[slot, local]
+                dma = pltpu.make_async_copy(source, target, sem)
+                (dma.wait if wait else dma.start)()
 
     def mask_dead_pages(self, page_slot):
         """Point pages past the owner's longest row at distinct pages.
@@ -275,11 +329,39 @@ class _QueryBlock:
         src, sem = k.scores.at[slot], k.write_sem.at[slot]
         dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
         _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
-        if k.block:
+        if k.maxima_out is not None:
             blocks = k.key_tile // k.block
             src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
             dst = k.maxima_out.at[:, pl.ds(tile * blocks, blocks)]
             _dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
+        if k.publication_out is not None:
+            if not wait:
+                self.publication_keys(tile, slot)
+            count = self.query.count
+            k.copy_publication(slot, count, wait, tile, self.first_row)
+
+    def publication_keys(self, tile, slot):
+        """A tile's block maxima as the S32 keys SparseCore publication reads.
+
+        As publication.visible_block_scores, blocks past a row's length are -inf
+        and its newest visible block is +inf. Lane row g of local row i is
+        i * G + g, so each row's keys are contiguous: the HBM output's
+        [rows * blocks / 128, 128] tiles are then the row-major bytes.
+        """
+        k = self.k
+        lanes = k.publication.shape[-1]
+        blocks = k.key_tile // k.block
+        groups = blocks // lanes
+        lengths = jnp.clip(self.lengths_vector, 0, k.out.shape[1])
+        live = ((lengths + k.block - 1) // k.block)[:, None]
+        for g in range(groups):
+            ids = tile * blocks + g * lanes + jnp.arange(lanes)[None, :]
+            maxima = k.maxima[slot, :, pl.ds(g * lanes, lanes)]
+            visible = jnp.where(ids < live, maxima, -jnp.inf)
+            keys = jnp.where(ids == live - 1, jnp.inf, visible)
+            # Sublane-strided store: the whole vreg, no in-register relayout.
+            rows = pl.ds(g, k.q_tile, groups)
+            k.publication[slot, rows] = lax.bitcast_convert_type(keys, jnp.int32)
 
     def owner(self, future):
         """Request row and local tile of a future tile."""
@@ -311,6 +393,22 @@ class _QueryBlock:
         slot = self.key_slot(tile)
         self.k.load_pages(0, self.k.tile_pages, self.page_slot(tile), slot)
         self.k.wait_keys(slot)
+
+    def fill_live_keys(self, tile):
+        """Load the tile's pages from the resident count up to this group's need.
+
+        Pages past the need stay stale: every column they hold lies past each
+        row's length, so stores mask it to -inf.
+        """
+        k, slot, page_slot = self.k, self.key_slot(tile), self.page_slot(tile)
+        first = tile * k.tile_pages
+        have = jnp.clip(self.resident - first, 0, k.tile_pages)
+        need = jnp.clip(self.needed_pages - first, 0, k.tile_pages)
+        lax.fori_loop(have, need, lambda i, _: k.load_page(i, page_slot, slot), None)
+        # One wait per page copy: the semaphore counts bytes.
+        page = k.keys.at[slot, pl.ds(0, k.layout.page_rows)]
+        wait = pltpu.make_async_copy(page, page, k.read_sem.at[slot]).wait
+        lax.fori_loop(have, need, lambda i, _: wait(), None)
 
     def prefill(self, i):
         page_slot, key_slot = self.page_slot(i), self.key_slot(i)
@@ -429,7 +527,10 @@ class _QueryBlock:
             # Resident tiles still need their page table: stores read its
             # valid bits. Tile 0's was awaited before the queries were loaded.
             pl.when(tile > 0)(partial(self.load_table, tile, wait=True))
-            pl.when(tile >= self.resident)(partial(self.fill_keys, tile))
+            if _LIVE_FILL:
+                self.fill_live_keys(tile)
+            else:
+                pl.when(tile >= self.resident)(partial(self.fill_keys, tile))
             self.score_tile(tile, False)
         else:
             score = partial(self.score_tile, tile)
@@ -476,7 +577,10 @@ class _QueryBlock:
         if k.reuse_keys:
             pl.when(scored)(partial(self.load_table, 0, wait=True))
             owner, loaded = self.ready
+            # With _LIVE_FILL, `loaded` counts the request's resident pages.
             self.resident = jnp.where(owner == query.page_row, loaded, 0)
+            limit = jnp.minimum(self.maximum_length, k.out.shape[1])
+            self.needed_pages = pl.cdiv(limit, k.layout.page_size)
         else:
             for i in range(2):
                 needed = (i >= self.ready) & (i < self.total_tiles)
@@ -494,7 +598,8 @@ class _QueryBlock:
 
         ready = jnp.minimum(2, self.next_tiles + self.ahead_tiles)
         if k.reuse_keys:
-            loaded = jnp.maximum(self.resident, self.tile_count)
+            need = self.needed_pages if _LIVE_FILL else self.tile_count
+            loaded = jnp.maximum(self.resident, need)
             ready = tuple(
                 jnp.where(scored, new, old)
                 for new, old in zip((query.page_row, loaded), self.ready)
@@ -518,6 +623,7 @@ def _kernel(static, offsets, lengths, query_start, inputs, *refs):
         "reuse_keys",
         "fill_unscored",
         "block_maxima",
+        "block_outputs",
     )
 )
 def fp8_paged_mqa_logits(
@@ -537,7 +643,8 @@ def fp8_paged_mqa_logits(
     reuse_keys: bool = False,
     fill_unscored: bool = True,
     block_maxima: int = 0,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    block_outputs: str = "maxima",
+) -> jax.Array | tuple[jax.Array, ...]:
     """Return FP32 scores for the query window; invalid scored positions are -inf.
 
     Args:
@@ -564,6 +671,14 @@ def fp8_paged_mqa_logits(
             maxima of each row's `b`-key blocks of the scores, for a
             power-of-two `b` dividing 128; 0 returns the scores alone. Scored
             tiles hold them as the scores do; requires fill_unscored=False.
+        block_outputs: With `block_maxima`, "maxima" returns the maxima,
+            "keys" returns instead S32 [query rows, max_model_len / b]
+            publication keys, and "both" returns the maxima, then the keys.
+            Keys are publication.visible_block_scores of the maxima, bitcast
+            to S32, in the row-major bytes SparseCore top-k reads, so neither
+            a mask pass nor a relayout copy precedes it. Blocks of unscored
+            tiles stay unwritten (past every length). Needs
+            `publication_keys_fit`.
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
@@ -593,13 +708,22 @@ def fp8_paged_mqa_logits(
             "Block maxima need unfilled tiles and a power-of-two block size "
             f"dividing {PAGE_RECORDS}"
         )
+    keys = block and block_outputs != "maxima"
+    if block and (
+        block_outputs not in ("maxima", "keys", "both")
+        or keys
+        and not publication_keys_fit(max_model_len, layout.page_size, block)
+    ):
+        raise ValueError(f"Unsupported block outputs {block_outputs!r}")
     if tokens == 0 or width == 0:
         scores = jnp.empty((tokens, max_model_len), jnp.float32)
         if block:
-            maxima = jnp.empty((tokens, pl.cdiv(max_model_len, block)), jnp.float32)
-            return scores, maxima
+            blocks = (tokens, pl.cdiv(max_model_len, block))
+            maxima = (jnp.empty(blocks, jnp.float32),) * (block_outputs != "keys")
+            return scores, *maxima, *(jnp.empty(blocks, jnp.int32),) * bool(keys)
         return scores
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
+    lanes = info.num_lanes
     page_count = width // layout.page_size
     tile_pages = config.key_tile // layout.page_size
     page_ids = block_table[:, :page_count]
@@ -610,6 +734,7 @@ def fp8_paged_mqa_logits(
     table = table.reshape(page_ids.shape[0], -1, tile_pages)
     table = jnp.pad(table, ((0, 0), (0, 0), (0, page_count - tile_pages)))
     dma, key_rows = pltpu.SemaphoreType.DMA, tile_pages * layout.page_rows
+    groups = config.key_tile // block // lanes if keys else 0
     scratch = (
         (
             pltpu.VMEM((2 * tile, heads, dim), q.dtype),
@@ -623,22 +748,32 @@ def fp8_paged_mqa_logits(
             (pltpu.VMEM((4, tile, config.key_tile // block), jnp.float32),)
             if block
             else ()
-        ),
+        )
+        # Publication keys: local row i of a slot holds its G lane rows from i * G.
+        + ((pltpu.VMEM((4, tile * groups, lanes), jnp.int32),) if keys else ()),
         tuple(
             dma(s)
             for s in ((config.key_buffers,), (4, tile), (2,), (4,), (2,))
             + ((4, tile),) * bool(block)
+            + ((4, tile),) * bool(keys)
         ),
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
     reuse_keys = reuse_keys and width <= config.key_buffers * config.key_tile
-    kernel = partial(_kernel, (config, info, layout, reuse_keys, fill_unscored, block))
+    static = (config, info, layout, reuse_keys, fill_unscored, block, block_outputs)
+    kernel = partial(_kernel, static)
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     if block:
+        maxima_shape = jax.ShapeDtypeStruct((tokens, width // block), jnp.float32)
+        # Lane rows of 128 keys: (8, 128) tiles of them are linear bytes.
+        keys_shape = jax.ShapeDtypeStruct(
+            (tokens * width // block // lanes, lanes), jnp.int32
+        )
         out_shape = (
             out_shape,
-            jax.ShapeDtypeStruct((tokens, width // block), jnp.float32),
+            *(maxima_shape,) * (block_outputs != "keys"),
+            *(keys_shape,) * bool(keys),
         )
     result = pl.pallas_call(
         kernel,
@@ -647,7 +782,7 @@ def fp8_paged_mqa_logits(
             num_scalar_prefetch=3,
             grid=(1,),
             in_specs=((hbm, vmem, tuple(hbm for _ in banks), hbm),),
-            out_specs=(hbm, hbm) if block else hbm,
+            out_specs=(hbm,) * len(out_shape) if block else hbm,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -658,6 +793,11 @@ def fp8_paged_mqa_logits(
         name="fp8_paged_mqa_logits_dense",
     )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
     if block:
-        scores, maxima = result
-        return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
+        scores, *blocks = result
+        if keys:
+            # Width is max_model_len here: the reshape stays a bitcast.
+            blocks[-1] = blocks[-1].reshape(tokens, width // block)
+        if block_outputs != "keys":
+            blocks[0] = blocks[0][:, : pl.cdiv(max_model_len, block)]
+        return scores[:, :max_model_len], *blocks
     return result[:, :max_model_len]
