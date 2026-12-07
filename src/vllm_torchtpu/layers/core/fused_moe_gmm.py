@@ -1475,8 +1475,10 @@ def fused_moe_func(
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
     )
-    if fold is not None and x is not None:
+    if fold is not None and x is not None and fold[2] < num_tokens * topk:
         fold = None  # the bounded permute did not apply; nothing deferred
+    # (A ragged fold keeping every routed row in VMEM never reads x: the dense
+    # permute prepare_routed_gmm_inputs built is dead code.)
     if fold is not None:
         valid_count = (
             sorted_valid_count[0]
@@ -1623,6 +1625,19 @@ def _large_fold_rcap() -> int:
     return envs.TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP
 
 
+def _fold_ragged(num_tokens: int) -> bool:
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED: "" off; "1"/"on" any bucket in
+    whole 16-row tiles; else a comma/slash list of the buckets it applies to
+    (e.g. "192"). On, the fold also serves buckets that are not a multiple
+    of its gather tile (32-96 small-m plans, 160, 192, ...). Same values."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED or "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    return num_tokens in {int(x) for x in raw.replace("/", ",").split(",") if x.strip()}
+
+
 def _stream_fold_plan(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
     activation, rhs_quant_dtype, padded_hidden_size,
@@ -1641,6 +1656,8 @@ def _stream_fold_plan(
     stream = _decode_stream_spec()
     num_tokens, hidden_size = hidden_states.shape
     rows = num_tokens * topk
+    ragged = _fold_ragged(num_tokens)
+    bounded = _use_bounded_onehot(num_tokens, rows, hidden_states)
     if (
         stream is None
         or num_tokens > _fold_max_tokens()
@@ -1654,7 +1671,7 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        or not (bounded or ragged)
     ):
         return None
     chunk, slots, max_m = stream
@@ -1670,9 +1687,13 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, ragged=ragged,
     )
     if rcap is None:
+        return None
+    if not bounded and rcap < rows:
+        # No bounded one-hot kernels at this shape for the unfolded branch of
+        # the cond: fold only when every routed row stays in VMEM.
         return None
     if (num_tokens, rcap) not in _fold_logged:
         _fold_logged.add((num_tokens, rcap))
