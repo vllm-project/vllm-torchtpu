@@ -24,6 +24,9 @@ Program (``StackSpec.loop``):
   a loop over the ratio-2 groups (source layer 2/8/14 then a loop over its 5
   reuse layers, Engram at 14), L20 peeled, a loop over 21-23, a loop over the
   candidate indexer groups (24/28/32/36 then a loop over 3 reuse layers);
+  ``"grouped"`` keeps two copies: a loop over the leaders (L0, L1 and the
+  index layers, layer kind traced), each followed by a loop over its reuse
+  layers in one shared copy;
 * the final collapse with layer 39's FFN post and the model norm
   (``mhc.final``), the vocab-sharded head and the greedy token (``head.Head``).
 
@@ -123,7 +126,7 @@ SMEM_LIMIT = 1 << 20
 # What :func:`smem_plan` does not see: the compiler's own and the nested
 # calls' scopes and the output windows (tens of KiB).
 SMEM_RESERVE = 128 << 10
-LOOPS = ("traced", "segments")
+LOOPS = ("traced", "segments", "grouped")
 VERIFY_ROWS = 6  # DSpark verify: the bonus token and 5 drafts per request
 # Where the Engram rows live: "hbm" ([2, lines, 128] packed rows per rank) or
 # "host" (pinned host tiles, engram.HostTableSpec, staged through HBM).
@@ -370,15 +373,16 @@ VERIFY_RECIPES = {
         moe_prefetch=False,
         loop="segments",
     ),
-    # Traced: the segments program's spills do not fit VMEM at dp8 T96.
+    # Grouped: the segments program's spills do not fit VMEM at dp8 T96.
     96: dict(
         whole_attention=False,  # one-chunk rings exceed the VMEM limit
         qa_depth=2,
-        qb_depth=3,
+        qb_depth=2,  # 3 deep: the grouped program's spills exceed the limit
         wo_depth=2,
         moe_prefetch=False,
         moe_phase_scoped=True,
         moe_slots=8,  # EP
+        loop="grouped",
     ),
     # Full DP (``FULL_DP_MIN_ROWS``): the whole q_a|kv_a, q_b of all heads in
     # 1024 columns ``qb_depth`` deep, wo_b in 256 columns ``wo_depth`` deep.
@@ -569,8 +573,8 @@ class StackSpec:
             object.__setattr__(self, "run_layers", self.layers)
         if not 2 <= self.run_layers <= self.layers:
             raise ValueError("run_layers must be in 2..layers")
-        if self.loop == "segments" and self.run_layers != LAYERS:
-            raise ValueError("the segment program covers all 40 layers")
+        if self.loop in ("segments", "grouped") and self.run_layers != LAYERS:
+            raise ValueError(f"the {self.loop} program covers all 40 layers")
         if not self.loop and self.run_layers != LAYERS:
             object.__setattr__(self, "loop", "traced")
         if not self.experts_layout:
@@ -3126,6 +3130,25 @@ class Stack:
                     layers=tuple(s + k for s in consumers for k in range(1, 4)),
                 )
 
+    def layers_grouped(self) -> None:
+        """The leaders' copy (layer kind traced), each leader followed by its
+        reuse layers in the shared reuse copy."""
+        leaders = (0, 1, *INDEXER_LAYERS)
+        ends = (*leaders[1:], LAYERS)
+        reuse_layers = tuple(i for i in range(LAYERS) if i not in leaders)
+        reuse = dict(
+            first=False, engram_layer=False, compressor=False, indexer=False, kind=2
+        )
+
+        @pl.loop(0, len(leaders))
+        def _(i):
+            leader = _lookup(i, leaders)
+            self.layer(leader, **self._flags(leader))
+
+            @pl.loop(leader + 1, _lookup(i, ends))
+            def _(layer):
+                self.layer(layer, **reuse, layers=reuse_layers)
+
     # exit ------------------------------------------------------------------------
     def exit(self) -> None:
         spec, refs, w = self.spec, self.refs, self.w
@@ -3245,6 +3268,8 @@ class Stack:
         self.entry()
         if self.spec.loop == "traced":
             self.layers_traced()
+        elif self.spec.loop == "grouped":
+            self.layers_grouped()
         else:
             self.layers_segments()
         self.exit()

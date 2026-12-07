@@ -328,14 +328,17 @@ class MoESpec:
 
     @property
     def shared_down_spec(self) -> dense.DenseSpec:
+        """Whole-weight ring, or 2 deep under ``phase_scoped`` (its front
+        phase holds the ring beside the routed experts' slots)."""
         chunk = self.hidden // 4 if self.hidden % (4 * LANES) == 0 else self.hidden
+        chunks = self.hidden // chunk
         return dense.DenseSpec(
             rows=self.rows_p,
             k=self.shared_width,
             n=self.hidden,
             quant="reciprocal",
             chunk_columns=chunk,
-            depth=self.hidden // chunk,
+            depth=min(2, chunks) if self.phase_scoped else chunks,
         )
 
     @property

@@ -53,7 +53,7 @@ not measured.
 | 1 | 2.68 / 24.36 | 3.12 / 23.21 | – | – |
 | 4 | 5.76 / 22.47 | 6.18 / 22.44 | – | – |
 | 8 | 7.90 / 20.83 | 8.29 / 20.83 | – | – |
-| 16 | 13.14 / 24.76 | 13.84 / 24.99 | 4.32 / 16.78 | 4.71 / 16.80 |
+| 16 | 12.20 / 24.76 | 12.67 / 24.99 | 4.32 / 16.78 | 4.71 / 16.80 |
 | 32 | 16.55 / 28.71 | 17.98 / 29.15 | 6.57 / 20.04 | 7.42 / 20.34 |
 
 In the DSpark columns the megakernel accepts drafts at a fixed rate (3.51
@@ -74,10 +74,10 @@ at the concurrencies it reports. A dash means not measured.
 | Concurrency | Megakernel | Stock | GB200 |
 |---:|---:|---:|---:|
 | 4 | 76.8 @ 800 | 42.3 @ 131 | 68.5 @ 637 |
-| 8 | 122.2 @ 602 | 86.1 @ 113 | – |
+| 8 | 122.1 @ 615 | 86.1 @ 113 | – |
 | 10 | – | – | 139.5 @ 543 |
-| 12 | 158.3 @ 519 | 118.4 @ 113 | – |
-| 16 | 197.8 @ 432 | – | 189.7 @ 450 |
+| 12 | 158.7 @ 519 | 118.4 @ 113 | – |
+| 16 | 197.6 @ 438 | – | 189.7 @ 450 |
 
 ## Running it
 
@@ -309,7 +309,7 @@ known differences:
   FP32 in one fixed order, so every rank holds the same bits; that order need
   not be stock's.
 
-GSM8K accuracy (100 questions, real DSpark drafts) is 97-99 correct at 1-32
+GSM8K accuracy (100 questions, real DSpark drafts) is 98-99 correct at 1-32
 requests in flight; see [benchmarks.md](benchmarks.md).
 
 ## Limits

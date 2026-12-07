@@ -398,13 +398,13 @@ def test_full_dp_spec():
         assert not any(k.startswith("ar_") for k in persistent)
         assert stack.vmem_plan(spec)["peak"] <= stack.vmem_plan(spec)["budget"]
     assert stack.StackSpec(rows=96, group=6).attention_modes[0] == "dp8"
-    # The loop by recipe: segments except verify T96 and a prefix of the
+    # The loop by recipe: segments except verify T96 (grouped) and a prefix of the
     # layers (traced); an explicit loop wins.
     assert stack.StackSpec(rows=384, group=6).loop == "segments"
     assert stack.StackSpec(rows=384, group=6).row_spec.loop == "segments"
     assert stack.StackSpec(rows=384, group=6, run_layers=4).loop == "traced"
     assert stack.StackSpec(rows=384, group=6, loop="traced").loop == "traced"
-    assert stack.StackSpec(rows=96, group=6).loop == "traced"
+    assert stack.StackSpec(rows=96, group=6).loop == "grouped"
     assert stack.StackSpec(rows=8).loop == "segments"
     assert stack.StackSpec(rows=64, group=1).loop == "segments"
     assert stack.StackSpec(rows=48, group=6).loop == "segments"

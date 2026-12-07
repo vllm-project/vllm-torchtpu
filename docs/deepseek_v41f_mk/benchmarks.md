@@ -242,15 +242,15 @@ The stock results were measured on branch `epic/dsv41` at
 
 ### AgentX
 
-Each megakernel row is the mean of two one-hour runs. A dash means not
-measured.
+The megakernel rows at concurrency 8 to 16 are one one-hour run each; the
+concurrency-4 row is the mean of two. A dash means not measured.
 
 | Concurrency | Megakernel tok/s/chip | Megakernel p90 interactivity | Stock tok/s/chip | Stock p90 interactivity |
 |---:|---:|---:|---:|---:|
 | 4 | 76.8 | 800 | 42.3 | 131 |
-| 8 | 122.2 | 602 | 86.1 | 113 |
-| 12 | 158.3 | 519 | 118.4 | 113 |
-| 16 | 197.8 | 432 | – | – |
+| 8 | 122.1 | 615 | 86.1 | 113 |
+| 12 | 158.7 | 519 | 118.4 | 113 |
+| 16 | 197.6 | 438 | – | – |
 
 ### Decode step time, DSpark (ms)
 
@@ -267,7 +267,7 @@ The 8K and 128K entries read megakernel / stock; stock was not measured at
 | 6 | 6.95 | 7.23 | 7.85 |
 | 7 | 7.45 | 7.72 | 8.28 |
 | 8 | 7.90 / 20.83 | 8.29 / 20.83 | 8.90 |
-| 16 | 13.14 / 24.76 | 13.84 / 24.99 | 15.10 |
+| 16 | 12.20 / 24.76 | 12.67 / 24.99 | 14.05 |
 | 32 | 16.55 / 28.71 | 17.98 / 29.15 | 20.83 |
 
 ### Plain decode step time (ms)
@@ -291,4 +291,4 @@ Entries read megakernel / stock.
 
 | Requests in flight | 1 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|
-| Megakernel | 98 | 98 | 99 | 97 |
+| Megakernel | 98 | 98 | 99 | 98 |
