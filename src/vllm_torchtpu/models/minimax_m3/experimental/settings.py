@@ -28,11 +28,7 @@ setting. A setting not listed takes its parser default.
 
 from typing import overload
 
-# The served r5 values. Not here although the served config sets them: the
-# static expert permutation and the redundant experts
-# (TPU_MOE_EXPERT_PERMUTATION, VLLM_TPU_MOE_REDUNDANT_EXPERTS /
-# _PLACEMENT, TPU_MOE_REPLICA_ASSIGN_MOVES / _REFINE), which load through
-# a weight-loader hook main does not have yet (`expert_load`).
+# The served r5 values.
 SERVED: dict[str, str] = {
     "MOE_FUSED_EP_KERNEL_IMPL": "v2",
     "MOE_REQUANTIZE_BLOCK_SIZE": "128",
@@ -93,8 +89,10 @@ SERVED: dict[str, str] = {
     "TPU_MINIMAX_M3_SP_QRS": "1",
     "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": "4096",
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": "0",
+    "TPU_MOE_EXPERT_PERMUTATION": "builtin:minimax_m31_agentx_perm",
     "TPU_MOE_FLAT_ROUTING_MIN_TOKENS": "1024",
     "TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS": "1",
+    "TPU_MOE_REPLICA_ASSIGN_MOVES": "1",
     "TPU_MOE_ROUTER_TOPK": "rowmax",
     "TPU_MOE_ROUTER_TOPK_VALUES": "1",
     "TPU_MOE_SINGLE_SORT": "1",
@@ -129,6 +127,8 @@ SERVED: dict[str, str] = {
     "USE_MOE_FUSED_EP_KERNEL": "1",
     "USE_MOE_SPARSE_CORE": "1",
     "VLLM_TPU_DETOK_PRIME_SUFFIX": "1",
+    "VLLM_TPU_MOE_REDUNDANT_EXPERTS": "2",
+    "VLLM_TPU_MOE_REDUNDANT_PLACEMENT": "builtin:minimax_m31_agentx_perm_rx2",
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": "12",
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB": "16",
     "VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH": "1",
@@ -172,7 +172,10 @@ PROFILE_SETTINGS: dict[str, dict[str, str | None]] = {
         "TPU_MINIMAX_M3_SP_QRS": None,
         "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": None,
         "TPU_MOE_DENSE_FP4_MAX_TOKENS": "0",
+        "TPU_MOE_EXPERT_PERMUTATION": None,
         "TPU_MOE_NVFP4_SKIP_PADDED": "1",
+        "TPU_MOE_REPLICA_ASSIGN_MOVES": None,
+        "TPU_MOE_REPLICA_ASSIGN_REFINE": "16",
         "TPU_MOE_SKIP_PADDED_MIN_ROUTES": "2049",
         "TPU_MOE_TC_COMBINE_V2": None,
         "TPU_MOE_TP_DENSE_FP4_BD2": "1",
@@ -191,6 +194,8 @@ PROFILE_SETTINGS: dict[str, dict[str, str | None]] = {
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D": None,
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS": "64",
         "TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES": "589824",
+        "VLLM_TPU_MOE_REDUNDANT_EXPERTS": "8",
+        "VLLM_TPU_MOE_REDUNDANT_PLACEMENT": "builtin:minimax_m31_agentx",
         "VLLM_TPU_PREFILL_DECODE_CADENCE": None,
         "VLLM_TPU_PREFILL_SPACING_FRAC": None,
         "VLLM_TPU_PREFILL_SPACING_MIN_TOKENS": None,
