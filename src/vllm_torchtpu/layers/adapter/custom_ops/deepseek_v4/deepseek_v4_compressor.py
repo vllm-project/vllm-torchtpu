@@ -27,7 +27,6 @@ from vllm.models.deepseek_v4 import compressor as dsv4_compressor
 from vllm.models.deepseek_v4.compressor import CompressorStateCache, DeepseekCompressor
 from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
 
-from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
 )
@@ -685,7 +684,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
             torch.div(positions, self.compress_ratio, rounding_mode="floor")
             * self.compress_ratio
         )
-        cos_sin = rope_in_graph.cos_sin_at(rotary_emb, compressed_positions)
+        cos_sin = rotary_emb.cos_sin_cache.index_select(0, compressed_positions)
         operands = (
             hidden_states,
             self.fused_wkv_wgate.weight,

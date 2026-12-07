@@ -430,9 +430,19 @@ def test_transpose_wkv_wgate_allocates_fresh_buffer():
     assert compressor.fused_wkv_wgate.weight is w
 
 
-@pytest.mark.parametrize("compress_ratio", [1, 4, 16, 128])
+@pytest.mark.parametrize(
+    ("compress_ratio", "pos_list", "expected_pos_list"),
+    [
+        (1, [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5]),
+        (4, [0, 3, 4, 5, 7, 8, 11, 12], [0, 0, 4, 4, 4, 8, 8, 12]),
+        (128, [0, 127, 128, 129, 255, 256], [0, 0, 128, 128, 128, 256]),
+    ],
+)
 def test_compressor_forward_passes_compressed_per_token_cos_sin(
-    monkeypatch, compress_ratio: int
+    monkeypatch,
+    compress_ratio: int,
+    pos_list: list[int],
+    expected_pos_list: list[int],
 ):
     """Verify VllmDeepseekCompressor passes compressed per-token cos_sin."""
     compressor = VllmDeepseekCompressor.__new__(VllmDeepseekCompressor)
@@ -458,10 +468,10 @@ def test_compressor_forward_passes_compressed_per_token_cos_sin(
 
     monkeypatch.setattr(compressor, "_build_compressor_op", lambda: _fake_op)
 
-    num_tokens = 20
+    positions = torch.tensor(pos_list, dtype=torch.int32)
+    num_tokens = len(pos_list)
     rotary_dim = 8
     num_rows = max(64, 3 * compress_ratio)
-    positions = torch.arange(num_tokens, dtype=torch.int32) + max(0, compress_ratio - 4)
     inv_freq = tuple(
         float(x)
         for x in 1.0 / (10000.0 ** (torch.arange(0, rotary_dim, 2) / rotary_dim))
@@ -492,9 +502,8 @@ def test_compressor_forward_passes_compressed_per_token_cos_sin(
             hidden, positions, SimpleNamespace(cos_sin_cache=in_graph_cache)
         )
 
-    compressed_pos = (
-        torch.div(positions, compress_ratio, rounding_mode="floor") * compress_ratio
+    expected = tensor_cache.index_select(
+        0, torch.tensor(expected_pos_list, dtype=torch.int32)
     )
-    expected = tensor_cache.index_select(0, compressed_pos)
     assert torch.equal(captured[0], expected)
     assert torch.equal(captured[1], expected)

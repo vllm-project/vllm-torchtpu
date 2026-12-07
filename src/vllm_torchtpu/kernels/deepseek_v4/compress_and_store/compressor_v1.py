@@ -220,20 +220,16 @@ def prepare_boundary_batch(
     # 6. Scatter to output once
     def scatter(default_val, src):
         return (
-            jnp.full((output_size,), default_val, dtype=src.dtype)
+            jnp.full((output_size, *src.shape[1:]), default_val, dtype=src.dtype)
             .at[dest]
             .set(src, mode="drop")
         )
 
-    if cos_sin is not None:
-        packed_cos_sin = _pack_array(cos_sin, safe, valid[:, None], 0.0)
-        boundary_cos_sin = (
-            jnp.zeros((output_size, cos_sin.shape[1]), dtype=cos_sin.dtype)
-            .at[dest]
-            .set(packed_cos_sin, mode="drop")
-        )
-    else:
-        boundary_cos_sin = None
+    boundary_cos_sin = (
+        scatter(0.0, _pack_array(cos_sin, safe, valid[:, None], 0.0))
+        if cos_sin is not None
+        else None
+    )
 
     return (
         scatter(0, pos),
