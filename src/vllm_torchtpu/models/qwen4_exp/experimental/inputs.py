@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.forward_context import set_forward_context
 
-from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,

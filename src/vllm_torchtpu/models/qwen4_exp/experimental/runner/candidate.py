@@ -24,7 +24,7 @@ import functools
 
 import torch
 
-from vllm_torchtpu.compilation.direct_dispatch import tpu_compile as _tpu_compile
+from vllm_torchtpu.compilation.decorators import tpu_compile as _tpu_compile
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     candidate_verify_op,
 )
