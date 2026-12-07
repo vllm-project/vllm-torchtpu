@@ -173,6 +173,7 @@ def _make_precompile_proposer(
         most_model_len=None,
         max_num_blocks_per_req=4,
         num_tokens_paddings=num_tokens_paddings,
+        _is_dspark_pd_producer=False,
         _precompile_timed=mock.MagicMock(
             return_value=mock.MagicMock(
                 __enter__=mock.MagicMock(return_value=None),
