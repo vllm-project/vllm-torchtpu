@@ -74,7 +74,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.spec_decode.vocab_parallel_arg
     reduce_shard_argmax_pairs,
     shard_argmax_pair,
 )
-from vllm_torchtpu.spec_decode.dspark import DraftMarkovArgmax
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
@@ -418,9 +417,7 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         return context
 
 
-class MiniMaxM3DSparkForCausalLM(
-    DraftDcpAttentionProvider, DraftMarkovArgmax, Qwen3DSparkForCausalLM
-):
+class MiniMaxM3DSparkForCausalLM(DraftDcpAttentionProvider, Qwen3DSparkForCausalLM):
     """Registry entry for ``architectures=DSparkMiniMaxDraftModel``."""
 
     # Under DCP the draft's sliding-window KV is sharded over the group like
@@ -646,9 +643,10 @@ class MiniMaxM3DSparkForCausalLM(
         gathered = tensor_model_parallel_all_gather(pair, dim=-1)
         return reduce_shard_argmax_pairs(gathered, self.lm_head.tp_size)
 
-    # DraftMarkovArgmax (DSparkProposer hooks): the vocab-parallel greedy
-    # Markov argmax, the fused chain (TPU_DSPARK_MARKOV_KERNEL) and the
-    # anchor-only block embedding of the served reference.
+    # Draft-side Markov hooks for DSparkProposer (it does not call them yet):
+    # the vocab-parallel greedy Markov argmax, the fused chain
+    # (TPU_DSPARK_MARKOV_KERNEL) and the anchor-only block embedding of the
+    # served reference.
     def enable_markov_argmax(self) -> bool:
         return self.enable_vocab_parallel_markov_argmax()
 
