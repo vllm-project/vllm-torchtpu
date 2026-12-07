@@ -34,7 +34,9 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
    and the decode work list (`msa_attention_lse._work_list_kernel`) in VMEM,
    copied to SMEM;
 3. the sparse attention as `msa_attention_lse._kernel` itself (the served
-   kernel's body, called over every tile of the step at once);
+   kernel's body, called over every tile of the step at once), its first
+   groups' page copies started as soon as the work list is in SMEM, ahead
+   of the wait for the partner's query heads;
 4. a remote DMA of the partner's heads' partial and LSE into its VMEM, and
    the LSE merge (plus, 4-bit, the inverse rotation) of this rank's heads
    (`msa_dcp._merge_partials_kernel`'s arithmetic, in the same order).
@@ -243,6 +245,9 @@ _MUTATE_ES = False
 _MUTATE_PK = False
 # Tests: "rp" copies its window one table row past the start it records.
 _MUTATE_RP = False
+# Tests: False starts the attention's first page copies in its body, after
+# the wait for the partner's query heads (the order before `first_copies`).
+_EARLY_FIRST_COPIES = True
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
 
@@ -645,8 +650,6 @@ def _body(
         own_c = pltpu.make_async_copy(cand_ref, cand_all.at[me], in_sems.at[1])
         own_q.start()
         own_c.start()
-    if xin:
-        _wait(q_all.at[theirs], recv_sem.at[0])
     if xin and not given:
         _wait(cand_all.at[other], recv_sem.at[1])
     if async_in is not None:
@@ -710,6 +713,15 @@ def _body(
     attn_probe = frozenset(
         "k16:" + x for x in ("nop", "nopd", "nos") if x in probes
     )
+    # The first groups' page copies (and table rows) start now, as soon as
+    # the work list is in SMEM, and the partner's query heads are waited
+    # after them: their copy overlaps the merge, the work list and the first
+    # pages' (`pair` starts its own; the copy-free probes have none).
+    early_copies = (
+        _EARLY_FIRST_COPIES
+        and not pair
+        and not {"noattn", "nopd", "nos"} & probes
+    )
     on_write = None
     if (early_send or tile_send) and xout:
 
@@ -748,10 +760,9 @@ def _body(
         # tile's). The same per-tile copies run after the attention.
         attn_write = None
 
-    if "noattn" in probes:
-        part_o[...] = jnp.zeros_like(part_o)
-        part_lse[...] = jnp.zeros_like(part_lse)
-    else:
+    def attend(first_copies=""):
+        """The attention body; `first_copies` "start" only starts the first
+        groups' page copies (`msa_attention_lse._kernel`)."""
         msa_attention_lse._kernel(
             work.at[pl.ds(offsets[0], union_len)],
             work.at[pl.ds(offsets[1], max_groups)],
@@ -789,7 +800,18 @@ def _body(
             **({"on_write": attn_write} if tile_send else {}),
             **({"static_head": True} if static_head else {}),
             **({"rows_prefetched": rows_ahead} if rows_ahead is not None else {}),
+            **({"first_copies": first_copies} if first_copies else {}),
         )
+
+    if early_copies:
+        attend("start")
+    if xin:
+        _wait(q_all.at[theirs], recv_sem.at[0])
+    if "noattn" in probes:
+        part_o[...] = jnp.zeros_like(part_o)
+        part_lse[...] = jnp.zeros_like(part_lse)
+    else:
+        attend("started" if early_copies else "")
     if on_write is not None and attn_write is None:
         for t in range(tiles):
             send_tile(t)

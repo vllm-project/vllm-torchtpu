@@ -710,6 +710,7 @@ def _kernel(
     on_write=None,
     static_head: bool = False,
     rows_prefetched=None,
+    first_copies: str = "",
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -766,7 +767,14 @@ def _kernel(
 
     `static_head`: the cache rows hold one KV head, read as the static 0
     (each page copy is then the whole row width at a static offset, not a
-    window at a run-time one)."""
+    window at a run-time one).
+
+    `first_copies` (streamed pages without a page cache, not with `pair`):
+    "start" only starts the page copies of the call's first groups (those
+    the first group starts before its own wait, with their table rows) and
+    returns; "started": a call with "start" ran before this one, so the
+    first group does not start them. A caller then overlaps their latency
+    with its own work."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -1058,7 +1066,7 @@ def _kernel(
 
             jax.lax.fori_loop(0, count, wait, 0)
 
-        def stream():
+        def stream(start_only=False):
             if cached:
                 stream_cached()
                 return
@@ -1102,14 +1110,19 @@ def _kernel(
 
                 jax.lax.fori_loop(done, group_count, start1, 0)
 
-            @pl.when(w == 0)
-            def _first():
+            def first_groups():
                 if table_rows is not None:
                     take = copy_rows if rows_prefetched is None else adopt_rows
                     for d in range(row_slots):
                         pl.when(d < num_groups)(functools.partial(take, d))
                 for d in range(ring - 1):
                     pl.when(d < num_groups)(functools.partial(start_group, d, d))
+
+            if start_only:
+                first_groups()
+                return
+            if first_copies != "started":
+                pl.when(w == 0)(first_groups)
 
             @pl.when(w + ring - 1 < num_groups)
             def _next():
@@ -1130,6 +1143,9 @@ def _kernel(
                 n *= 2
 
         if not cached:
+            if mode == "start":
+                stream(start_only=True)
+                return None
             if mode == "full" and not (k16_nopd or k16_nos):  # `pair` kernels copy and wait outside
                 stream()
 
@@ -1949,6 +1965,13 @@ def _kernel(
         group(w)
         return carry
 
+    if first_copies not in ("", "start", "started"):
+        raise ValueError(f"first_copies {first_copies!r}: not '', 'start', 'started'")
+    if first_copies and (cached or pair or k16_nopd or k16_nos):
+        raise ValueError("first_copies needs streamed pages without a page cache")
+    if first_copies == "start":
+        group(0, mode="start")
+        return
     b = pl.program_id(0)
     # K19 "pr": cached 4-bit calls whose tiles hold one group each (block_q
     # 4) run them two at a time, both tiles' softmax in one body at the wider
