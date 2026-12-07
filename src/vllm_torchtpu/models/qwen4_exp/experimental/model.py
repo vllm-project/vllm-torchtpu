@@ -1182,6 +1182,8 @@ class Qwen4ExpBackbone(nn.Module):
                             compressed_block_table,
                         )
                     continue
+                # Megakernel steps are uniform verify windows (the driver's gate),
+                # so the PLE conv may take the bounded op (PLE_DECODE_BOUNDED).
                 hidden = layers[group[0]].apply_ple(
                     hidden,
                     ids64,
@@ -1191,6 +1193,7 @@ class Qwen4ExpBackbone(nn.Module):
                     context_lens,
                     ple_raw if group[0] == self.host_ple_index else None,
                     ple_combined_raw=combined.get(group[0]),
+                    uniform_windows=True,
                 )
                 hidden = segment_call.head(h, hidden)
         else:
@@ -1297,6 +1300,7 @@ class Qwen4ExpBackbone(nn.Module):
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         for h, group in enumerate(segment_call.head_groups):
+            # Uniform verify windows, as in `forward_segments`.
             hidden = layers[group[0]].apply_ple(
                 hidden,
                 ids64,
@@ -1306,6 +1310,7 @@ class Qwen4ExpBackbone(nn.Module):
                 context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
+                uniform_windows=True,
             )
             hidden = segment_call.head(h, hidden)
         hidden = whole(hidden, positions, query_start_loc, context_lens)
