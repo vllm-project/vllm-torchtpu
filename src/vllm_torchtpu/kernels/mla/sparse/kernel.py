@@ -1048,6 +1048,22 @@ def _capped_window_live_fused_kernel(
             wait_chunk(c - 1, 1 - slot)
 
 
+def _live_fused_vmem_limit(
+    chunk_size: int,
+    padded_pps: int,
+    row_stride: int,
+    chunk_rows: int,
+    topk_cap: int,
+    num_tokens: int,
+) -> int:
+    """Scoped VMEM for `prepare_capped_window_live_fused`: 32 MiB unless its blocks need more."""
+    blocks = 2 * 4 * (chunk_size * padded_pps + chunk_size * row_stride * 128 + num_tokens)
+    scratch = 4 * 128 * (2 * chunk_rows + topk_cap // 128 * chunk_size)
+    # 1.5x covers Mosaic's own temporaries (34.1 MiB compiled on a 26.4 MiB estimate).
+    need = (blocks + scratch) * 3 // 2
+    return min(max(32 * 1024 * 1024, need), DEFAULT_VMEM_LIMIT_BYTES)
+
+
 def prepare_capped_window_live_fused(
     topk_indices: jax.Array,  # i32[num_tokens, topk], -1 = empty slot
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -1158,7 +1174,9 @@ def prepare_capped_window_live_fused(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=_live_fused_vmem_limit(
+                chunk_size, padded_pps, row_stride, chunk_rows, topk_cap, num_tokens
+            ),
         ),
         name="capped_window_indices_live_fused",
     )(
