@@ -132,7 +132,6 @@ def test_send_request_to_prefill_drops_min_tokens(monkeypatch) -> None:
         "prompt": "hi",
         "max_tokens": 64,
         "min_tokens": 8,
-        "min_completion_tokens": 8,
         "stream": True,
     }
 
@@ -140,10 +139,8 @@ def test_send_request_to_prefill_drops_min_tokens(monkeypatch) -> None:
 
     assert sent["max_tokens"] == 1
     assert "min_tokens" not in sent
-    assert "min_completion_tokens" not in sent
-    # The decode request is built from the caller's dict, which keeps them.
+    # The decode request is built from the caller's dict, which keeps it.
     assert req_data["min_tokens"] == 8
-    assert req_data["min_completion_tokens"] == 8
     assert req_data["max_tokens"] == 64
 
 
