@@ -36,6 +36,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_torchtpu.compilation import decorators
 from vllm_torchtpu.compilation.direct_dispatch import tpu_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -1810,7 +1811,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one torch.compile region
         # keyed on input shape only (mirrors the target's compute_selected_logits).
@@ -1868,7 +1869,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return t
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_gather_carries(
         self,
         hidden: torch.Tensor,
@@ -1894,7 +1895,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_gather_positions(
         self, positions: torch.Tensor, indices: torch.Tensor
     ) -> torch.Tensor:
@@ -1931,7 +1932,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return positions_carry, token
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_rows_carry_and_token_compiled(
         self, positions: torch.Tensor, indices: torch.Tensor, last_hidden: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1947,7 +1948,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return self._draft_rows_carry_and_token_impl(positions, indices, last_hidden)
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_combine_hidden_states(
         self, aux0: torch.Tensor, aux1: torch.Tensor, aux2: torch.Tensor
     ) -> torch.Tensor:
@@ -1986,7 +1987,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
 
     @_static_shape_args
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @decorators.tpu_compile
     def _draft_seed_input_ids_compiled(
         self,
         input_ids: torch.Tensor,

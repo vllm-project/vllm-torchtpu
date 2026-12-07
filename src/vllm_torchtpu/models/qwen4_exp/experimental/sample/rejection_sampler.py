@@ -20,6 +20,7 @@ the candidate verify output assembly. Same code as the reference
 
 import torch
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     TEMPERATURE_EPS,
@@ -504,7 +505,7 @@ def assemble_rejection_output_dense(
     return torch.where(bonus_here, bonus_token_ids.to(torch.int32)[:, None], selected)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def candidate_rejection_output(
     accepted: torch.Tensor,
     recovered_token_ids: torch.Tensor,
