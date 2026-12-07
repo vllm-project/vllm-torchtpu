@@ -7,11 +7,16 @@ import pytest
 
 from vllm_torchtpu.core import producer_draft_cache as pdc
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
-from vllm_torchtpu.offload.raiden_store import AdmissionOp, FinishedJob
+from vllm_torchtpu.offload.raiden_store import (
+    AdmissionOp,
+    FinishedJob,
+    RaidenLoadStoreSpec,
+)
 from vllm_torchtpu.offload.tier_classes import (
     SERVED_CLASSES,
     SERVED_CLASSES_DRAFT_CACHE,
     TierClass,
+    TieredOffloadingManager,
     check_served_plan,
 )
 
@@ -108,7 +113,7 @@ def test_fixh_inflight_cut_stops_at_first_loading_key():
 
 
 def test_fixh_divert_draft_only_load_failure_and_report_target_failure():
-    class _FakeManager:
+    class _FakeManager(TieredOffloadingManager):
         def __init__(self, failed_groups: dict[int, frozenset[int]]):
             self._failed_groups = dict(failed_groups)
 
@@ -171,3 +176,163 @@ def test_fixh_divert_draft_only_load_failure_and_report_target_failure():
     assert sched._q38_is_failed_load(job_target) is True
     assert getattr(req_target, pdc.REQUEST_ATTR) == 256
     assert sched.__dict__["_q38_fixh_tel"]["failed_load_jobs"] == 1
+
+
+def test_first_allocation_hole_tier_window_stale_and_clip():
+    single_target = SimpleNamespace(block_size=16)
+    cached_tokens: list[int] = []
+    single_draft = SimpleNamespace(
+        block_size=16,
+        cache_blocks=lambda req, n, *a, **kw: cached_tokens.append(n),
+    )
+    state = pdc._State(gids=(1,), spec_groups=[])
+    pdc._clip_cache_blocks(single_draft, state.limits)
+    manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[single_target, single_draft]),
+        create_kv_cache_blocks=lambda blocks: SimpleNamespace(blocks=blocks),
+    )
+
+    # Hole (Dp=16 < Hp=48) with no external tokens -> clips cache_blocks to 16.
+    req = SimpleNamespace(request_id="r1", num_preemptions=0)
+    computed = SimpleNamespace(blocks=([0, 1, 2], [10]))
+    out = pdc._first_allocation(manager, state, req, 48, computed, 0)
+    assert len(out.blocks[1]) == 1
+    assert getattr(req, pdc.REQUEST_ATTR) == 16
+    assert state.limits["r1"] == 16
+    single_draft.cache_blocks(req, 64)
+    assert cached_tokens[-1] == 16
+
+    # Matching tier window extends Dp from 16 to 32 (capped at Hp=48).
+    req2 = SimpleNamespace(request_id="r2", num_preemptions=0, _q38_draft_tier=(16, 32))
+    pdc._first_allocation(
+        manager, state, req2, 16, SimpleNamespace(blocks=([0], [10])), 32
+    )
+    assert getattr(req2, pdc.REQUEST_ATTR) == 32
+    assert getattr(req2, pdc.TIER_ATTR) == (16, 32)
+    assert state.limits["r2"] == 32
+
+    # Stale tier window (tier[0]=0 != local dp=16) is ignored.
+    req3 = SimpleNamespace(request_id="r3", num_preemptions=0, _q38_draft_tier=(0, 48))
+    pdc._first_allocation(
+        manager, state, req3, 16, SimpleNamespace(blocks=([0], [10])), 32
+    )
+    assert getattr(req3, pdc.REQUEST_ATTR) == 16
+    assert getattr(req3, pdc.TIER_ATTR) == (16, 16)
+
+    # CAP_ATTR clips even below state.limits.
+    setattr(req2, pdc.CAP_ATTR, 8)
+    single_draft.cache_blocks(req2, 32)
+    assert cached_tokens[-1] == 8
+
+
+def test_prepare_load_e_merges_spec_fields_and_handles_draft_pin_drop():
+    class _StubManager:
+        def __init__(self, draft_pinned: bool):
+            self._draft_pinned = draft_pinned
+
+        def prepare_load(self, keys, ctx):
+            if "d0" in keys:
+                if not self._draft_pinned:
+                    return RaidenLoadStoreSpec(keys, pinned=False)
+                return RaidenLoadStoreSpec(
+                    keys,
+                    key_sources={"d0": ("host", 1)},
+                    host_block_ids=[200, 201],
+                )
+            return RaidenLoadStoreSpec(
+                keys,
+                key_sources={"t0": ("host", 1), "t1": ("remote", 1)},
+                host_block_ids=[10, 11, 20, 21],
+            )
+
+    req_status = SimpleNamespace(req_context=SimpleNamespace(req_id="r1"))
+
+    # Both pinned: merges key_sources and reassembles host_block_ids in order.
+    sched_ok = SimpleNamespace(
+        manager=_StubManager(draft_pinned=True),
+        __dict__={pdc._TIER_TEL: {"pin_drops": 0}},
+    )
+    req_ok = SimpleNamespace(request_id="r1", _q38_producer_draft_hit=64)
+    group_sizes, block_indices = [2, 1], [0, 0]
+    spec, keys, dst = pdc._prepare_load_e(
+        sched_ok,
+        req_ok,
+        req_status,
+        ["t0", "d0", "t1"],
+        [1, 2, 3],
+        group_sizes,
+        block_indices,
+        draft_key_pos=[1],
+        draft_block_pos=[1],
+        draft_group_pos=[(1, 4)],
+        d_start=32,
+        d_end=64,
+    )
+    assert spec.pinned is True
+    assert keys == ["t0", "d0", "t1"]
+    assert dst == [1, 2, 3]
+    assert spec.key_sources == {
+        "t0": ("host", 1),
+        "t1": ("remote", 1),
+        "d0": ("host", 1),
+    }
+    assert spec.host_block_ids == [10, 11, 200, 201, 20, 21]
+
+    # Draft pin drop: keeps target_spec (with key_sources + host_block_ids),
+    # drops draft keys/blocks, zeroes draft group size, lowers Dp.
+    sched_drop = SimpleNamespace(
+        manager=_StubManager(draft_pinned=False),
+        __dict__={pdc._TIER_TEL: {"pin_drops": 0}},
+    )
+    req_drop = SimpleNamespace(request_id="r1", _q38_producer_draft_hit=64)
+    group_sizes, block_indices = [2, 1], [0, 0]
+    spec2, keys2, dst2 = pdc._prepare_load_e(
+        sched_drop,
+        req_drop,
+        req_status,
+        ["t0", "d0", "t1"],
+        [1, 2, 3],
+        group_sizes,
+        block_indices,
+        draft_key_pos=[1],
+        draft_block_pos=[1],
+        draft_group_pos=[(1, 4)],
+        d_start=32,
+        d_end=64,
+    )
+    assert spec2.pinned is True
+    assert keys2 == ["t0", "t1"]
+    assert dst2 == [1, 3]
+    assert group_sizes == [2, 0]
+    assert block_indices == [0, 4]
+    assert spec2.key_sources == {"t0": ("host", 1), "t1": ("remote", 1)}
+    assert spec2.host_block_ids == [10, 11, 20, 21]
+    assert getattr(req_drop, pdc.REQUEST_ATTR) == 32
+    assert getattr(req_drop, pdc.CAP_ATTR) == 32
+
+
+def test_install_tier_refuses_staged_and_non_victim():
+    kv_cfg = SimpleNamespace(
+        kv_cache_groups=[
+            _group(_spec(True), ["model.layers.0.attn"]),
+            _group(_spec(True, pdc._BUCKET), ["mtp.layers.0.attn"]),
+        ]
+    )
+    group_cfgs = [
+        SimpleNamespace(
+            group_idx=0, sliding_window_size_in_chunks=None, is_eagle_group=False
+        ),
+        SimpleNamespace(
+            group_idx=1, sliding_window_size_in_chunks=None, is_eagle_group=False
+        ),
+    ]
+    sched = SimpleNamespace(
+        config=SimpleNamespace(
+            kv_group_configs=group_cfgs, supports_partial_tail=False
+        ),
+        _lookup_groups=(0, 1),
+        _victim=False,
+        _staged=object(),
+    )
+    with pytest.raises(ValueError, match="staged offload is enabled"):
+        pdc._install_tier(sched, kv_cfg)
