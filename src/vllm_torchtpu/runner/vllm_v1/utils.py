@@ -77,43 +77,43 @@ def reorder_batch_to_split_decodes_and_prefills(
         True if the batch was modified, False otherwise.
 
     """
-    num_reqs = len(input_batch.req_ids)
-    num_scheduled_tokens = [
-        scheduler_output.num_scheduled_tokens[id] for id in input_batch.req_ids
-    ]
-    num_scheduled_tokens_np = np.array(num_scheduled_tokens)
+    req_ids = input_batch.req_ids
+    num_reqs = len(req_ids)
+    if num_reqs == 0:
+        return False
+    sched = scheduler_output.num_scheduled_tokens
     num_computed_tokens_np = input_batch.num_computed_tokens_cpu[:num_reqs]
-    num_prompt_tokens_np = input_batch.num_prompt_tokens[:num_reqs]
+    nc_list = num_computed_tokens_np.tolist()
+    pr_list: list[int] | None = None
+    # Single-pass O(n) region classification; avoids 12 NumPy temporary
+    # array allocations on the common no-op steady-decode / MTP-verify path.
+    regions = [0] * num_reqs
+    prev_region = 0
+    needs_reorder = False
+    for i, req_id in enumerate(req_ids):
+        nc_i = nc_list[i]
+        if nc_i <= 0:
+            region = 3
+        elif sched[req_id] > decode_threshold:
+            region = 2
+        else:
+            if pr_list is None:
+                pr_list = input_batch.num_prompt_tokens[:num_reqs].tolist()
+            region = 1 if nc_i < pr_list[i] else 0
+        regions[i] = region
+        if region < prev_region:
+            needs_reorder = True
+        else:
+            prev_region = region
 
-    has_context = num_computed_tokens_np > 0
-    is_below_threshold = num_scheduled_tokens_np <= decode_threshold
-    done_prefilling = num_computed_tokens_np >= num_prompt_tokens_np
+    if not needs_reorder:
+        return False
 
-    # Mutually exclusive categories (exactly one True per request):
-    # 1. No context yet -> prefill
-    # 2. Has context, above threshold -> long_extend
-    # 3. Has context, below threshold, still prefilling -> short_extend
-    # 4. Has context, below threshold, done prefilling -> decode
-    is_pure_prefill = ~has_context
-    is_long_extend = has_context & ~is_below_threshold
-    is_short_extend = has_context & is_below_threshold & ~done_prefilling
-    is_decode = has_context & is_below_threshold & done_prefilling
-
-    # Desired order: decode → short_extend → long_extend → prefill
-    req_regions = np.zeros(num_reqs, dtype=np.int32)  # 0 = decode by default
-    req_regions[is_short_extend] = 1
-    req_regions[is_long_extend] = 2
-    req_regions[is_pure_prefill] = 3
-
-    num_decodes = int(is_decode.sum())
-    num_short_extends = int(is_short_extend.sum())
-    num_long_extends = int(is_long_extend.sum())
-    num_prefills = int(is_pure_prefill.sum())
-
-    target_regions = np.repeat(
-        [0, 1, 2, 3],
-        [num_decodes, num_short_extends, num_long_extends, num_prefills],
-    ).astype(np.int32)
+    req_regions = np.asarray(regions, dtype=np.int32)
+    counts = [0, 0, 0, 0]
+    for r in regions:
+        counts[r] += 1
+    target_regions = np.repeat([0, 1, 2, 3], counts).astype(np.int32)
 
     needs_swap = req_regions != target_regions
 

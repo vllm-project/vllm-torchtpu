@@ -181,19 +181,28 @@ def handoff_block_ids(
     if len(block_ids) != len(groups):
         raise ValueError("Handoff requires one block table per cache group")
     result = []
+    req_state = TransferExtent.REQUEST_STATE
     for index, (group, ids) in enumerate(zip(groups, block_ids)):
         if group.group_index != index:
             raise ValueError("Transfer groups must preserve scheduler group order")
-        expected = group.page_count(committed_tokens)
+        if committed_tokens > 0 and type(group) is TransferGroup:
+            expected = (
+                1
+                if group.extent is req_state
+                else (committed_tokens + group.block_size - 1) // group.block_size
+            )
+        else:
+            expected = group.page_count(committed_tokens)
         pages = tuple(ids)
         if len(pages) != expected:
             raise ValueError(
                 f"Group {index} needs {expected} pages for {committed_tokens} "
                 f"committed tokens, got {len(pages)}"
             )
-        if any(type(page) is not int or page <= 0 for page in pages):
-            raise ValueError(f"Group {index} contains a null or invalid block ID")
-        if len(set(pages)) != len(pages):
+        for page in pages:
+            if type(page) is not int or page <= 0:
+                raise ValueError(f"Group {index} contains a null or invalid block ID")
+        if len(pages) > 1 and len(set(pages)) != len(pages):
             raise ValueError(f"Group {index} repeats a physical page")
         result.append(pages)
     return tuple(result)

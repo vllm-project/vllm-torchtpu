@@ -35,7 +35,7 @@ from .tags import TAG_GDN_CONV, TAG_GDN_SSM
 _TPU_PHYSICAL_TOKEN_BYTES = 1024
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PoolByteSpan:
     """One byte copy between a registered source and destination block."""
 
@@ -52,7 +52,7 @@ class PoolByteSpan:
     dst_unit_ordinal: int | None = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PoolSpanRegistration:
     """One rank's byte declarations for one exact pool tag."""
 

@@ -48,6 +48,7 @@ Mechanism (engine-core process only; the scheduler and the block pool live there
 
 from __future__ import annotations
 
+import sys
 from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -65,7 +66,7 @@ def host_tier_policy() -> str:
     return str(tpu_envs.VLLM_TPU_OFFLOAD_TIER_POLICY).lower()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Victim:
     """A hashed block evicted for reuse: its ID (the store's source), primary hash,
     when it was freed."""
@@ -204,31 +205,64 @@ def select_victims(
     store blind). Extra
     hashes of a multi-hash block are counted, not stored (one source block per key).
     """
-    from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
-    from vllm.v1.kv_offload.base import make_offload_key
+    if not victims:
+        return [], Counter()
+
+    kv_mod = sys.modules.get("vllm.v1.core.kv_cache_utils")
+    if kv_mod is not None:
+        get_block_hash = kv_mod.get_block_hash
+        get_group_id = kv_mod.get_group_id
+    else:
+        from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
+    off_mod = sys.modules.get("vllm.v1.kv_offload.base")
+    if off_mod is not None:
+        make_offload_key = off_mod.make_offload_key
+    else:
+        from vllm.v1.kv_offload.base import make_offload_key
 
     keep: list[tuple[Any, int]] = []
+    keep_append = keep.append
     seen: set[Any] = set()
-    counts: Counter = Counter()
+    seen_add = seen.add
+    extra_hashes = 0
+    not_offloaded = 0
+    unstamped = 0
+    young = 0
+    duplicate = 0
     for v in victims:
-        counts["victim_seen"] += 1
-        counts["victim_extra_hashes"] += v.extra_hashes
-        group = get_group_id(v.block_hash)
+        eh = v.extra_hashes
+        if eh:
+            extra_hashes += eh
+        bh = v.block_hash
+        group = get_group_id(bh)
         if group not in offload_groups:
-            counts["victim_not_offloaded"] += 1
+            not_offloaded += 1
             continue
-        if v.freed_step is None:
-            counts["victim_unstamped"] += 1
+        fs = v.freed_step
+        if fs is None:
+            unstamped += 1
             continue
-        if step - v.freed_step < min_age:
-            counts["victim_young"] += 1
+        if step - fs < min_age:
+            young += 1
             continue
-        key = make_offload_key(get_block_hash(v.block_hash), group)
+        key = make_offload_key(get_block_hash(bh), group)
         if key in seen:
-            counts["victim_duplicate"] += 1
+            duplicate += 1
             continue
-        seen.add(key)
-        keep.append((key, v.block_id))
+        seen_add(key)
+        keep_append((key, v.block_id))
+
+    counts: Counter = Counter()
+    counts["victim_seen"] = len(victims)
+    counts["victim_extra_hashes"] = extra_hashes
+    if not_offloaded:
+        counts["victim_not_offloaded"] = not_offloaded
+    if unstamped:
+        counts["victim_unstamped"] = unstamped
+    if young:
+        counts["victim_young"] = young
+    if duplicate:
+        counts["victim_duplicate"] = duplicate
     return keep, counts
 
 

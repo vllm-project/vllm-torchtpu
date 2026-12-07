@@ -17,6 +17,7 @@ Native admission binds the loaded model identity and measured page layout.
 This connector does not borrow another model's native pool admission.
 """
 
+import functools
 import json
 import math
 import os
@@ -72,6 +73,7 @@ except ImportError:
 from . import (
     envs,
     land_pace,  # q38 SVGAP-3 LAND-PACE (VLLM_TPU_LAND_PACE, default off)
+    pd_route,
 )
 from .pd import (
     TransferExtent,
@@ -736,6 +738,77 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             # request by get_transfer_results instead.
             super().get_block_ids_with_load_errors()
             return set()
+
+
+@functools.lru_cache(maxsize=4096)
+def _unrouted_pool_spans(
+    num_pages: int,
+    size_bytes: int,
+    global_space: bool,
+    dst_unit_ordinal: int | None,
+) -> tuple[PoolByteSpan, ...]:
+    cls = PoolByteSpan
+    if global_space:
+        # The request-global destination space counts destination pages by
+        # their live bytes (the controller splits it, and checks
+        # dst_skip_bytes, in those units): a trimmed compressed-key page is
+        # 409,600 bytes there, not its 3.2 MB stride.
+        return tuple(
+            [
+                cls(
+                    index,
+                    0,
+                    0,
+                    index * size_bytes,
+                    size_bytes,
+                    0,
+                    0,
+                    1,
+                    dst_unit_ordinal,
+                )
+                for index in range(num_pages)
+            ]
+        )
+    return tuple(
+        [
+            cls(index, 0, index, 0, size_bytes, 0, 0, 1, dst_unit_ordinal)
+            for index in range(num_pages)
+        ]
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _routed_pool_spans(
+    kind: str,
+    num_tokens: int,
+    src_pages: int,
+    route: Any,
+) -> tuple[tuple[PoolByteSpan, ...], int]:
+    cached_fn = getattr(pd_route, "_producer_spans_cached", None)
+    if cached_fn is not None:
+        routed = cached_fn(kind, num_tokens, src_pages, route)
+        rb = pd_route.ROW_BYTES
+        if kind == "main":
+            total_bytes = route.tp * pd_route.main_rows(num_tokens, route) * rb
+        elif kind == "compressed":
+            total_bytes = src_pages * route.pairs_per_src_page * rb
+        elif kind == "gdn":
+            total_bytes = (route.ssm_rows_src + route.conv_rows_src) * rb
+        elif kind in ("ring", "ple"):
+            total_bytes = route.prefix_rows * rb
+        else:
+            total_bytes = sum(s[3] for s in routed)
+    else:
+        routed = pd_route.producer_spans(kind, num_tokens, src_pages, route)
+        total_bytes = sum(s[3] for s in routed)
+    cls = PoolByteSpan
+    spans = tuple(
+        [
+            cls(src, src_off, 0, dst_off, size, 0, 0, 1, unit)
+            for src, src_off, dst_off, size, unit in routed
+        ]
+    )
+    return spans, total_bytes
 
 
 class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
@@ -1410,11 +1483,23 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             return pages, self._routed_spans(
                 plan, pages, num_tokens, translate, compressed_bytes
             )
+        translated_by_group: dict[int, tuple[int, ...]] | None = (
+            {} if translate is not None else None
+        )
+        # A pipeline stage's pages go to every decode unit (a TP>1 decode
+        # repacks its slice); matching TP sends rank k to rank k.
+        dst_unit_ordinal = (
+            None if _engine_is_pipeline(self.vllm_config) else self.tp_rank
+        )
         spans = []
         for pool, group_index in plan.pool_groups():
-            ids = pages[group_index]
-            if translate is not None:
-                ids = translate(group_index, ids)
+            if translated_by_group is not None:
+                ids = translated_by_group.get(group_index)
+                if ids is None:
+                    ids = translate(group_index, pages[group_index])
+                    translated_by_group[group_index] = ids
+            else:
+                ids = pages[group_index]
             size_bytes = (
                 compressed_bytes
                 if trim_compressed and pool.layer_name.endswith(".compressed_k")
@@ -1424,34 +1509,15 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 clippable
                 and plan.groups[group_index].extent is TransferExtent.TOKEN_PAGES
             )
+            num_pages = len(ids)
             spans.append(
                 PoolSpanRegistration(
                     tag=pool.tag,
                     block_ids=ids,
-                    spans=tuple(
-                        PoolByteSpan(
-                            src_block_ordinal=index,
-                            src_offset_bytes=0,
-                            dst_block_index=0 if global_space else index,
-                            # The request-global destination space counts
-                            # destination pages by their live bytes (the
-                            # controller splits it, and checks dst_skip_bytes,
-                            # in those units): a trimmed compressed-key page
-                            # is 409,600 bytes there, not its 3.2 MB stride.
-                            dst_offset_bytes=(
-                                index * size_bytes if global_space else 0
-                            ),
-                            size_bytes=size_bytes,
-                            # A pipeline stage's pages go to every decode unit
-                            # (a TP>1 decode repacks its slice); matching TP
-                            # sends rank k to rank k.
-                            dst_unit_ordinal=None
-                            if _engine_is_pipeline(self.vllm_config)
-                            else self.tp_rank,
-                        )
-                        for index in range(len(ids))
+                    spans=_unrouted_pool_spans(
+                        num_pages, size_bytes, global_space, dst_unit_ordinal
                     ),
-                    declared_bytes=len(ids) * size_bytes,
+                    declared_bytes=num_pages * size_bytes,
                     dst_space_version=1 if global_space else 0,
                 )
             )
@@ -1460,9 +1526,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
     def _routed_spans(self, plan, pages, num_tokens, translate, compressed_bytes):
         """QWEN4_EXP_PD_ROUTED_DST: each destination rank's slice, at its
         compact rank-local offsets (pd_route; ``dst_space_version=1``)."""
-        from . import pd_route
-        from .pd_staging import owner_kind
-
         route = self._qwen_route
         if compressed_bytes is not None and compressed_bytes != (
             route.pairs_per_src_page * pd_route.ROW_BYTES
@@ -1470,30 +1533,37 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             raise ValueError(
                 "routed compressed keys need one pair row per 2*ratio tokens"
             )
+        translated_by_group: dict[int, tuple[int, ...]] | None = (
+            {} if translate is not None else None
+        )
+        nt = int(num_tokens)
         registrations = []
-        for pool, group_index in plan.pool_groups():
-            ids = pages[group_index]
-            if translate is not None:
-                ids = translate(group_index, ids)
-            kind = owner_kind(pool.layer_name)
-            routed = pd_route.producer_spans(kind, num_tokens, len(ids), route)
-            spans = tuple(
-                PoolByteSpan(
-                    src_block_ordinal=src,
-                    src_offset_bytes=src_off,
-                    dst_block_index=0,
-                    dst_offset_bytes=dst_off,
-                    size_bytes=size,
-                    dst_unit_ordinal=unit,
-                )
-                for src, src_off, dst_off, size, unit in routed
-            )
-            registrations.append(
-                PoolSpanRegistration(
+        append_reg = registrations.append
+        reg_cls = PoolSpanRegistration
+        req_spans: dict[tuple[str, int], tuple[tuple[PoolByteSpan, ...], int]] = {}
+        req_spans_get = req_spans.get
+        for pool, group_index, kind in plan.routed_pool_kinds():
+            if translated_by_group is not None:
+                ids = translated_by_group.get(group_index)
+                if ids is None:
+                    ids = translate(group_index, pages[group_index])
+                    translated_by_group[group_index] = ids
+            else:
+                ids = pages[group_index]
+            src_pages = 0 if kind in ("main", "gdn", "ring", "ple") else len(ids)
+            cache_k = (kind, src_pages)
+            cached_sd = req_spans_get(cache_k)
+            if cached_sd is None:
+                key_nt = 0 if kind in ("compressed", "gdn", "ring", "ple") else nt
+                cached_sd = _routed_pool_spans(kind, key_nt, src_pages, route)
+                req_spans[cache_k] = cached_sd
+            spans, declared_bytes = cached_sd
+            append_reg(
+                reg_cls(
                     tag=pool.tag,
                     block_ids=ids,
                     spans=spans,
-                    declared_bytes=sum(span.size_bytes for span in spans),
+                    declared_bytes=declared_bytes,
                     dst_space_version=1,
                 )
             )
@@ -1664,12 +1734,36 @@ def _owner_invariant_semantics(semantics: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _owner_kind(name: str) -> str:
+    if name.endswith(".compressed_k"):
+        return "compressed"
+    if name.endswith(".raw_ring"):
+        return "ring"
+    if name.endswith(".linear_attn"):
+        return "gdn"
+    if name.endswith(".ple"):
+        return "ple"
+    if name.endswith(".self_attn"):
+        return "main"
+    raise ValueError(f"Qwen PD staging has no repack for cache owner {name}")
+
+
 @dataclass(frozen=True)
 class QwenPagePlan:
     groups: tuple[TransferGroup, ...]
     manifest: PoolManifest
 
-    def pool_groups(self) -> tuple[tuple[PoolEntry, int], ...]:
+    def _plan_meta(
+        self,
+    ) -> tuple[
+        tuple[tuple[PoolEntry, int], ...],
+        tuple[int, ...],
+        tuple[tuple[int, int], ...],
+        tuple[tuple[int, ...], ...],
+    ]:
+        cached = self.__dict__.get("_plan_meta_cache")
+        if cached is not None:
+            return cached
         owners = {
             name: group.group_index
             for group in self.groups
@@ -1683,7 +1777,46 @@ class QwenPagePlan:
             or set(names) != set(owners)
         ):
             raise ValueError("Qwen PD page plan must cover every owner exactly once")
-        return tuple((pool, owners[pool.layer_name]) for pool in self.manifest.pools)
+        pg = tuple((pool, owners[pool.layer_name]) for pool in self.manifest.pools)
+        min_blocks: dict[int, int] = {}
+        by_carrier: dict[tuple[int, int], list[int]] = {}
+        used_groups: list[int] = []
+        seen_groups: set[int] = set()
+        for pool, group_index in pg:
+            if group_index not in seen_groups:
+                seen_groups.add(group_index)
+                used_groups.append(group_index)
+            prev_min = min_blocks.get(group_index)
+            if prev_min is None or pool.num_blocks < prev_min:
+                min_blocks[group_index] = pool.num_blocks
+            by_carrier.setdefault(
+                (pool.storage_index, pool.base_offset_bytes), []
+            ).append(group_index)
+        carrier_sigs = tuple(
+            sorted({tuple(sorted(gs)) for gs in by_carrier.values()})
+        )
+        meta = (
+            pg,
+            tuple(used_groups),
+            tuple(min_blocks.items()),
+            carrier_sigs,
+        )
+        object.__setattr__(self, "_plan_meta_cache", meta)
+        return meta
+
+    def pool_groups(self) -> tuple[tuple[PoolEntry, int], ...]:
+        return self._plan_meta()[0]
+
+    def routed_pool_kinds(self) -> tuple[tuple[PoolEntry, int, str], ...]:
+        cached = self.__dict__.get("_routed_kinds_cache")
+        if cached is not None:
+            return cached
+        kinds = tuple(
+            (pool, group_index, _owner_kind(pool.layer_name))
+            for pool, group_index in self.pool_groups()
+        )
+        object.__setattr__(self, "_routed_kinds_cache", kinds)
+        return kinds
 
     def request_pages(
         self,
@@ -1700,18 +1833,56 @@ class QwenPagePlan:
         pages = handoff_block_ids(
             self.groups, tables, committed_tokens=num_tokens, computed_tokens=num_tokens
         )
-        occupied: set[tuple[int, int, int]] = set()
-        for pool, group_index in self.pool_groups():
-            ids = pages[group_index]
-            if translate is not None:
-                ids = translate(group_index, ids)
-            for page in ids:
-                if page >= pool.num_blocks:
-                    raise ValueError("Qwen PD page is outside its native carrier")
-                key = (pool.storage_index, pool.base_offset_bytes, page)
-                if key in occupied:
-                    raise ValueError("Qwen PD groups overlap a physical carrier page")
-                occupied.add(key)
+        pg, used_groups, min_blocks, carrier_sigs = self._plan_meta()
+        if translate is None:
+            ids_by_group: tuple[tuple[int, ...], ...] | dict[int, tuple[int, ...]] = (
+                pages
+            )
+        else:
+            ids_by_group = {g: translate(g, pages[g]) for g in used_groups}
+
+        bad = False
+        for group_index, min_nb in min_blocks:
+            ids = ids_by_group[group_index]
+            if ids:
+                if len(ids) == 1:
+                    if ids[0] >= min_nb:
+                        bad = True
+                        break
+                elif max(ids) >= min_nb:
+                    bad = True
+                    break
+        if not bad:
+            for sig in carrier_sigs:
+                if len(sig) == 1:
+                    ids = ids_by_group[sig[0]]
+                    if len(ids) > 1 and len(set(ids)) != len(ids):
+                        bad = True
+                        break
+                else:
+                    seen: set[int] = set()
+                    total = 0
+                    for g in sig:
+                        ids = ids_by_group[g]
+                        total += len(ids)
+                        seen.update(ids)
+                    if len(seen) != total:
+                        bad = True
+                        break
+        if bad:
+            # Preserve exact per-pool error message precedence on fault inputs.
+            occupied: set[tuple[int, int, int]] = set()
+            for pool, group_index in pg:
+                ids = ids_by_group[group_index]
+                for page in ids:
+                    if page >= pool.num_blocks:
+                        raise ValueError("Qwen PD page is outside its native carrier")
+                    key = (pool.storage_index, pool.base_offset_bytes, page)
+                    if key in occupied:
+                        raise ValueError(
+                            "Qwen PD groups overlap a physical carrier page"
+                        )
+                    occupied.add(key)
         return pages
 
 

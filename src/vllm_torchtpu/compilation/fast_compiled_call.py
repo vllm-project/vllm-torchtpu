@@ -271,6 +271,11 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         defaults.update(fn.__kwdefaults__)
     freevars = code.co_freevars
     closure = fn.__closure__ or ()
+    simple_fixed = not has_varargs and not nkw and not freevars
+    _get_eval_frame_cb = _E.get_eval_frame_callback
+    _get_entry_count = _E._get_total_cache_entry_count
+    _get_cache_entries = _E._debug_get_cache_entry_list
+    _is_compiling = torch.compiler.is_compiling
     sig = inspect.signature(fn)
     region = getattr(compiled, "_isolate_recompiles_id", -1)
     if region is None:
@@ -334,11 +339,12 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
             f_locals = _f_locals_bind(args, kwargs)
             if f_locals is None:
                 return None
-        try:
-            for name, cell in zip(freevars, closure):
-                f_locals[name] = cell.cell_contents
-        except ValueError:  # an empty cell
-            return None
+        if freevars:
+            try:
+                for name, cell in zip(freevars, closure):
+                    f_locals[name] = cell.cell_contents
+            except ValueError:  # an empty cell
+                return None
         return f_locals
 
     def _clear() -> None:
@@ -485,35 +491,54 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
     def _select(args: tuple, kwargs: dict) -> tuple[Any, dict | None]:
         """(direct fn to run, or None; the call's locals if built)."""
         entries = st["entries"]
-        if not (
-            entries
-            and _E.get_eval_frame_callback() is None
-            and _ef._stance.stance == "default"
-            and not torch.compiler.is_compiling()
+        if not entries:
+            return None, None
+        if (
+            _get_eval_frame_cb() is not None
+            or _ef._stance.stance != "default"
+            or _is_compiling()
             # Same entry generation: no recompile, eviction or reset since
             # ``entries`` was built (a new entry always lands at the head).
-            and _entry_count(code) == st["count"]
-            and _head_code(code) is st["head"]
+            or _get_entry_count(code) != st["count"]
         ):
+            return None, None
+        cache_entries = _get_cache_entries(code)
+        if (cache_entries[0].code if cache_entries else None) is not st["head"]:
             return None, None
         memo_ok = bool(_MEMO_MODE)
         if memo_ok and st["memo"]:
             hit = _memo_lookup(args, kwargs)
             if hit is not None:
                 return hit, None
-        f_locals = _f_locals(args, kwargs)
-        if f_locals is None:
-            return None, None
-        for idx, (gm, direct, safe) in enumerate(entries):
-            if gm.check(f_locals):
-                if memo_ok:
+        if simple_fixed and len(args) == nargs and not kwargs:
+            f_locals: dict | None = dict(zip(arg_names, args))
+        else:
+            f_locals = _f_locals(args, kwargs)
+            if f_locals is None:
+                return None, None
+        gm0, direct0, safe0 = entries[0]
+        if gm0.check(f_locals):
+            if memo_ok:
+                if safe0:
                     _memo_valid()
-                    _memo_store(args, kwargs, direct, safe)
-                if idx:
+                    _memo_store(args, kwargs, direct0, safe0)
+                else:
+                    STATS["memo_unsafe"] += 1
+            return direct0, f_locals
+        if len(entries) > 1:
+            for idx in range(1, len(entries)):
+                gm, direct, safe = entries[idx]
+                if gm.check(f_locals):
+                    if memo_ok:
+                        if safe:
+                            _memo_valid()
+                            _memo_store(args, kwargs, direct, safe)
+                        else:
+                            STATS["memo_unsafe"] += 1
                     # Copy-on-write MRU update (no in-place mutation of a list
                     # another call may be iterating).
                     st["entries"] = [entries[idx]] + entries[:idx] + entries[idx + 1 :]
-                return direct, f_locals
+                    return direct, f_locals
         return None, f_locals
 
     @functools.wraps(fn)
@@ -532,7 +557,12 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
             logger.warning("D98 fast call: %s disabled", st["name"], exc_info=True)
             direct, f_locals = None, None
         if direct is not None:
-            return _fast(direct, args, kwargs)
+            STATS["fast"] += 1
+            st["fast"] += 1
+            if not st["logged"]:
+                st["logged"] = True
+                logger.info("D98 fast call: first direct dispatch of %s", st["name"])
+            return direct(*args, **kwargs)
         out = compiled(*args, **kwargs)
         STATS["slow"] += 1
         st["slow"] += 1

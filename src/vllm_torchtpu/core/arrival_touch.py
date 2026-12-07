@@ -250,9 +250,20 @@ def _find_offload_scheduler(connector: Any) -> Any | None:
 
 
 def _host_tier_keys_to_touch(
-    offload_sched: Any, request: Any, start_tokens: int, tier_tokens: int
+    offload_sched: Any,
+    request: Any,
+    start_tokens: int,
+    tier_tokens: int,
+    *,
+    tail_first: bool = False,
 ) -> list[Any]:
-    """Collect resident host-tier ``OffloadKey``s covering ``[start_tokens, end)``."""
+    """Collect resident host-tier ``OffloadKey``s covering ``[start_tokens, end)``.
+
+    When ``tail_first`` is enabled, non-windowed (attention) prefix chunks are
+    emitted tail-first across positions so earliest shared roots are refreshed
+    last (MRU), followed by windowed/state checkpoint groups very last so state
+    checkpoints do not age out ahead of the KV blocks that depend on them.
+    """
     from vllm.v1.kv_offload.base import make_offload_key
 
     hashes = getattr(request, "block_hashes", None)
@@ -262,6 +273,29 @@ def _host_tier_keys_to_touch(
     groups = offload_sched.config.kv_group_configs
     keys: list[Any] = []
     seen: set[Any] = set()
+    if not tail_first:
+        for group in groups:
+            tpc = group.tokens_per_chunk
+            step = group.hashes_per_chunk
+            if tpc <= 0 or step <= 0:
+                continue
+            max_chunks = len(hashes) // step
+            stop = min(end // tpc, max_chunks)
+            if group.sliding_window_size_in_chunks is None:
+                first = start_tokens // tpc
+            else:
+                first = max(stop - group.sliding_window_size_in_chunks, 0)
+            for chunk in range(first, stop):
+                key = make_offload_key(
+                    hashes[(chunk + 1) * step - 1], group.group_idx
+                )
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        return keys
+
+    attn_by_pos: dict[int, list[Any]] = {}
+    state_keys: list[Any] = []
     for group in groups:
         tpc = group.tokens_per_chunk
         step = group.hashes_per_chunk
@@ -271,13 +305,26 @@ def _host_tier_keys_to_touch(
         stop = min(end // tpc, max_chunks)
         if group.sliding_window_size_in_chunks is None:
             first = start_tokens // tpc
+            for chunk in range(first, stop):
+                key = make_offload_key(
+                    hashes[(chunk + 1) * step - 1], group.group_idx
+                )
+                attn_by_pos.setdefault(chunk, []).append(key)
         else:
             first = max(stop - group.sliding_window_size_in_chunks, 0)
-        for chunk in range(first, stop):
-            key = make_offload_key(hashes[(chunk + 1) * step - 1], group.group_idx)
+            for chunk in range(first, stop):
+                state_keys.append(
+                    make_offload_key(hashes[(chunk + 1) * step - 1], group.group_idx)
+                )
+    for chunk in sorted(attn_by_pos, reverse=True):
+        for key in attn_by_pos[chunk]:
             if key not in seen:
                 seen.add(key)
                 keys.append(key)
+    for key in state_keys:
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
     return keys
 
 
@@ -313,7 +360,10 @@ def touch_host_tier_prefix(
     if tier_tokens <= 0:
         return 0
 
-    keys = _host_tier_keys_to_touch(offload_sched, request, start, tier_tokens)
+    tail_first = callable(getattr(manager, "prepare_load", None))
+    keys = _host_tier_keys_to_touch(
+        offload_sched, request, start, tier_tokens, tail_first=tail_first
+    )
     if not keys:
         return 0
     from vllm.v1.kv_offload.base import ReqContext
