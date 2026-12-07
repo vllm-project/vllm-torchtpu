@@ -10015,10 +10015,17 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             cc.cache_dir = saved_cache_dir
 
+    @torch.no_grad()
     def profile_run(
         self,
         num_tokens: int,
     ) -> None:
+        """Compile and run the model at ``num_tokens`` to size HBM.
+
+        Runs under no_grad like execute_model and capture_model: Dynamo
+        guards on grad mode, and serving reuses the cache entries compiled
+        here.
+        """
         from vllm.compilation.wrapper import reset_compile_wrapper
 
         from vllm_torchtpu.layers.adapter.linear_common import (
