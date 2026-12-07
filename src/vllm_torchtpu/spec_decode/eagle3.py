@@ -318,6 +318,8 @@ class Eagle3Proposer:
       sharded across the TP group.
     """
 
+    _draft_asm: Any = None
+
     def __init__(
         self,
         runner: TPUModelRunner,
@@ -409,6 +411,15 @@ class Eagle3Proposer:
                 self._draft_asm = draft_one.DraftOne(self)
             else:
                 self._draft_asm = draft_asm.DraftAsm(self)
+        elif (
+            envs.VLLM_TPU_DRAFT_ASM_CARRY_LOOP
+            or envs.VLLM_TPU_DRAFT_ASM_ONE
+            or envs.VLLM_TPU_DRAFT_ASM_CAP
+        ):
+            logger.warning_once(
+                "VLLM_TPU_DRAFT_ASM_CARRY_LOOP / _ONE / _CAP require "
+                "VLLM_TPU_DRAFT_ASM_FOLD=1; ignoring Draft ASM stage flags."
+            )
 
     @property
     def advance_draft_positions(self) -> bool:
