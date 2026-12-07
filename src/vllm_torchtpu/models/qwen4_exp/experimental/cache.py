@@ -291,11 +291,15 @@ class Qwen4ExpCache:
         runner.kv_caches = list(self.owners.values())
         # QSA layers of each role share the native group's request table;
         # main and compressed remain independently addressed inputs.
+        stage = getattr(self.model.model, "stage", None)
+        stage_indices = (
+            range(len(self.model.model.layers)) if stage is None else stage
+        )
         for role in ("self_attn", "self_attn.compressed_k"):
             groups = {
                 self.group_ids[f"model.layers.{i}.{role}"]
-                for i, layer in enumerate(self.model.model.layers)
-                if layer.layer_type == "full_attention"
+                for i in stage_indices
+                if self.model.model.layers[i].layer_type == "full_attention"
             }
             assert len(groups) == 1, f"Qwen4Exp role {role} has inconsistent groups"
         logger.info(

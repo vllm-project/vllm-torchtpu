@@ -1077,6 +1077,11 @@ def _requantize_fp4(layer, mesh) -> None:
                 layer.w2_weight_scale_inv,
             ]
         )
+    from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
+
+    adaptive_moe.cache_channel_scales_2d(
+        layer, layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    )
 
 
 def arm_model(

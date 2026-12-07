@@ -43,6 +43,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import 
     replace_tiles,
     with_moe_tunables,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    moe_weight_dtypes,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
     make_flat_segment_step,
 )
@@ -482,8 +485,15 @@ def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     if B <= 16 and (max_groups > 32768 or REC == F32):
         nbe, nbd = ring_depths(B)
         drop = int(max_groups > 32768) + int(REC == F32)
-        return segment_tiles(B, rings=(nbe - drop, nbd))
-    return segment_tiles(B)
+        t = segment_tiles(B, rings=(nbe - drop, nbd))
+    else:
+        t = segment_tiles(B)
+    # Under QWEN4_EXP_MOE_FP4=1, e13/e2 scales add just over 73 KiB to B<=16
+    # scoped VMEM (62.52M vs 62.45M limit). Trimming one dense slot (2 MiB,
+    # exact in TILE_NUMERICS) restores VMEM headroom with no numerics impact.
+    if B <= 16 and "fp4" in (moe_weight_dtypes() or {}).values():
+        t = dataclasses.replace(t, nbd=max(4, t.nbd - 1))
+    return t
 
 
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:

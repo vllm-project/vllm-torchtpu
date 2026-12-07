@@ -1241,6 +1241,24 @@ def fused_moe_func(
     if w2_scale is not None and w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
+    if (
+        rhs_quant_dtype is None
+        and w1.dtype == jnp.float4_e2m1fn
+        and w2.dtype == jnp.float4_e2m1fn
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.ndim >= 3
+        and w2_scale.ndim >= 3
+        and w1_scale.shape[1] == 1
+        and w2_scale.shape[1] == 1
+        and w1.shape[1] >= 256
+    ):
+        # Per-channel FP4 experts (e.g. VLLM_TPU_FP4_DECODE_EXPERTS=1) run on
+        # the FP8 GMM path by widening exact E2M1 codes to E4M3 with matching
+        # per-channel scales, while leaving block-16/block-128 W4A16/W4A8 untouched.
+        w1 = w1.astype(jnp.float8_e4m3fn)
+        w2 = w2.astype(jnp.float8_e4m3fn)
+
     num_tokens, hidden_size = hidden_states.shape
 
     # NVFP4 weights arrive as native float4_e2m1fn in gmm_v2's K-major layout

@@ -78,6 +78,7 @@ FUSED_MOE_EP_OP_ATTR = "_qwen38_adaptive_moe_op"
 # SEQUENCE_PARALLEL_VARIANT_ATTR (see prebuild_sequence_parallel_variant).
 FUSED_MOE_EP_SP_OP_ATTR = "_qwen38_adaptive_moe_op_sp"
 SEQUENCE_PARALLEL_VARIANT_ATTR = "adaptive_moe_sequence_parallel_variant"
+_OP_WEIGHT_FORMAT_ATTR = "_adaptive_weight_format"
 _OPS: dict[tuple, torch.library.CustomOpDef] = {}
 _RANK_BUFFER: Any = None
 
@@ -334,14 +335,25 @@ def cache_channel_scales_2d(
     relayout both scales of every MoE layer on every forward. The load-time
     copies are registered as non-persistent buffers so the compiled graph takes
     them as inputs. The 4-D scales stay for every other consumer.
+
+    Also refreshes whenever either cached 2D buffer is already installed on
+    `layer`, so in-place per-channel FP4 requantization never leaves stale FP8
+    scales behind.
     """
-    if not envs.MOE_ADAPTIVE_2D_CHANNEL_SCALES:
+    has_cached = any(
+        getattr(layer, name, None) is not None for name in CHANNEL_SCALE_2D_ATTRS
+    )
+    if not envs.MOE_ADAPTIVE_2D_CHANNEL_SCALES and not has_cached:
         return False
     scales = [_squeeze_channel_scale_checked(s) for s in (w1_scale, w2_scale)]
     if any(s.ndim != 2 for s in scales):
         return False
     for name, s in zip(CHANNEL_SCALE_2D_ATTRS, scales):
-        layer.register_buffer(name, fresh_buffer(s), persistent=False)
+        s_buf = fresh_buffer(s)
+        if callable(getattr(layer, "register_buffer", None)):
+            layer.register_buffer(name, s_buf, persistent=False)
+        else:
+            setattr(layer, name, s_buf)
     return True
 
 
@@ -540,6 +552,15 @@ def _build_op(
         # schema `-> ((Tensor))`, and torch guard_ints every symbolic input dim
         # of an op with that schema, which specializes the model's dynamic token
         # count to whichever bucket compiled first.
+        if weight_format == "fp8":
+            # In-place per-channel FP4 requantization (VLLM_TPU_FP4_DECODE_EXPERTS=1)
+            # happens after prefill/sequence-parallel ops are built as `fp8`.
+            # Widen exact E2M1 codes to E4M3 so prefill uses the matching
+            # refreshed per-channel FP4 scales without hitting block-FP4 asserts.
+            if getattr(w1, "dtype", None) == jnp.float4_e2m1fn:
+                w1 = w1.astype(jnp.float8_e4m3fn)
+            if getattr(w2, "dtype", None) == jnp.float4_e2m1fn:
+                w2 = w2.astype(jnp.float8_e4m3fn)
         return adaptive_fused_moe(
             x,
             w1,
@@ -590,6 +611,7 @@ def _build_op(
         return torch.empty_like(x)
 
     op.register_fake(_fake)
+    setattr(op, _OP_WEIGHT_FORMAT_ATTR, weight_format)
     _OPS[key] = op
     return op
 
@@ -610,7 +632,13 @@ def run_adaptive_fused_moe(
     op = getattr(owner, attr, None)
     if op is None:
         raise RuntimeError("adaptive fused MoE was not prebuilt for this layer")
-    if w1.dtype == torch.float4_e2m1fn_x2:
+    op_weight_format = getattr(op, _OP_WEIGHT_FORMAT_ATTR, None)
+    use_block_scale = (
+        op_weight_format == "fp4"
+        if op_weight_format in ("fp4", "fp8")
+        else w1.dtype == torch.float4_e2m1fn_x2
+    )
+    if use_block_scale:
         # FP4 scales are already [E, K/block, N]. Even a single block must
         # retain its axis; the per-channel helper would incorrectly drop it.
         def block_scale(scale):
