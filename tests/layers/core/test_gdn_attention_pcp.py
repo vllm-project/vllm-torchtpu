@@ -510,6 +510,12 @@ def _require_tpu_devices(min_count, reason):
     devices = jax.local_devices()
     if len(devices) < min_count or devices[0].platform != "tpu":
         pytest.skip(reason)
+    # Every caller runs a PCP prefill entry point, and each of those raises on
+    # a chip outside the allowlist; the rejection itself is tested above.
+    try:
+        _validate_pcp_ragged_exchange_layout_support()
+    except NotImplementedError as exc:
+        pytest.skip(str(exc))
     return devices
 
 
