@@ -2414,7 +2414,7 @@ class W0:
         # The runner's spec warm-up logs a failed batch and goes on, so a step
         # model that raises would leave W0 armed with nothing compiled.
         if not any(not k.startswith("stock:") for k in counts):
-            raise RuntimeError(
+            self._refuse(
                 f"{ENV}: the warm-up ran no W0 program step ({counts}); the W0 "
                 "shadow lines and spec-decode warm-up errors above say why"
             )
@@ -2431,6 +2431,19 @@ class W0:
                 (limit - used) / 2**30,
             )
 
+    def _refuse(self, why: str) -> None:
+        """Refuses to arm W0 for serving; once W0 is disarmed it runs no
+        program step again in this process, so the refusal is logged and
+        stock serves (the server is not stopped for a program it never
+        calls)."""
+        if self.watch.disarmed is None:
+            raise RuntimeError(why)
+        logger.error(
+            "q38 W0 already disarmed: %s; not raised: %s; stock serves every step",
+            self.watch.disarmed,
+            why,
+        )
+
     def check_timeouts(self, when: str) -> None:
         """Refuses to arm when a warm-up program step read timed-out hand-off
         polls (Flash Ruling 190 L887). The warm-up's calls are clean (no plant,
@@ -2443,12 +2456,13 @@ class W0:
             return
         steps, last = self.watch.timeout_steps, self.watch.last_timeout
         if self._any_rank(steps > 0):
-            raise RuntimeError(
+            self._refuse(
                 f"{ENV}: timed-out hand-off polls {when}: {steps} program steps on "
                 f"this rank read meta[{lane}] non-zero (last {last}, counted since "
                 "bind; 0 steps here: another rank read them). The warm-up's calls "
                 "are clean, so W0 is not armed (Flash Ruling 190 L887)"
             )
+            return
         if self.tp is None or int(self.tp.rank_in_group) == 0:
             logger.info(
                 "q38 W0 timed-out polls since bind %s: meta[%d] reads %s",
@@ -2459,24 +2473,61 @@ class W0:
 
     def check_reset_flags(self, when: str) -> None:
         """Refuses to arm while a protocol-reset flag holds its bad start value
-        (Flash Ruling 167 L798: a 1 at a step's start halts a core). The flags
+        (Flash Ruling 167 L798: a 1 at a step's start halts a core): the flag's
+        protocol word where the sidecar names one, else any word. The flags
         are zeros at bind; this reads them where the program is armed for
-        serving, never a call."""
+        serving, never a call. Words at the bad value are named (the first
+        eight, their count, the flag's values by count); outside a named
+        protocol word they are logged, not refused."""
         flags = self.program.reset_flags
-        bad = []
-        for name, value in flags:
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        bad, stray = [], []
+        for name, value, word in flags:
             t = self.ops.scratch.get(name)
             if t is None:
-                raise RuntimeError(
+                self._refuse(
                     f"{ENV}: the program's reset flag {name} is not a scratch operand"
                 )
-            n = int((t == value).sum().item())
-            if n:
-                bad.append(f"{name}: {n} words at {value}")
+                return
+            flat = t.reshape(-1).cpu()
+            if word is not None and word >= flat.numel():
+                self._refuse(
+                    f"{ENV}: the program's reset flag {name} has {flat.numel()} "
+                    f"words, its protocol word is {word}"
+                )
+                return
+            at = torch.nonzero(flat == value).reshape(-1)
+            if not at.numel():
+                continue
+            vals, n = torch.unique(flat, return_counts=True)
+            what = (
+                f"{name}: {at.numel()} words at {value} (words {at[:8].tolist()}; "
+                f"values by count {dict(zip(vals.tolist()[:16], n.tolist()[:16]))})"
+            )
+            if word is None:
+                bad.append(what)
+            elif int(flat[word]) == value:
+                bad.append(f"{what}, its protocol word {word} among them")
+            else:
+                stray.append(f"{what}, its protocol word {word} at {int(flat[word])}")
+        if stray:
+            logger.warning(
+                "q38 W0 reset flags %s (rank %d): %s; outside the protocol word, not "
+                "refused",
+                when,
+                rank,
+                "; ".join(stray),
+            )
         if bad:
-            raise RuntimeError(f"{ENV}: reset flags {when}: " + "; ".join(bad))
-        if flags and (self.tp is None or int(self.tp.rank_in_group) == 0):
-            logger.info("q38 W0 reset flags %s: %s clear", when, [n for n, _ in flags])
+            self._refuse(f"{ENV}: reset flags {when}: " + "; ".join(bad))
+            return
+        if flags and rank == 0:
+            logger.info(
+                "q38 W0 reset flags %s: %s clear (at the protocol word where the "
+                "sidecar names one)",
+                when,
+                [f[0] for f in flags],
+            )
 
     def log_hash(self) -> None:
         import vllm.envs as venvs
