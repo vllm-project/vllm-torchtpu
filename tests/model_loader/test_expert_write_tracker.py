@@ -617,3 +617,65 @@ def test_early_moe_requant_enabled_matches_fp8_dtype_table(
 
     monkeypatch.setenv("VLLM_TPU_MOE_EARLY_REQUANT", "1")
     assert model_loader_patches._early_moe_requant_enabled() is True
+
+
+def test_early_requant_keeps_loader_for_late_non_local_experts(monkeypatch):
+    """vLLM's AutoWeightsLoader calls a module's load_weights once per run of
+    names sharing its prefix, so an interleaved lm_head rebuilds params_dict
+    from the requantized Parameters; another rank's expert scale arriving then
+    must take the upstream loader's non-local early return."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.model_loader import base_loader
+
+    from vllm_torchtpu import model_loader_patches
+
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("torch.float4_e2m1fn_x2 unavailable")
+
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", "512")
+    monkeypatch.delenv("VLLM_TPU_MOE_EARLY_REQUANT", raising=False)
+    monkeypatch.setattr(model_loader_patches, "_should_stage_device", lambda _dev: True)
+    monkeypatch.setattr(RoutedExperts, "weight_loader", RoutedExperts.weight_loader)
+    monkeypatch.setattr(
+        RoutedExperts, "_tpu_expert_staging_patch", False, raising=False
+    )
+    monkeypatch.setattr(
+        base_loader, "process_weights_after_loading", lambda *_a, **_kw: None
+    )
+    model_loader_patches.patch_moe_expert_write_staging()
+
+    layer = _build_fake_fp8_moe_layer(monkeypatch)
+    n = layer.num_experts
+    # Experts 0..n-1 are this rank's; n..2n-1 belong to another rank.
+    monkeypatch.setattr(
+        layer,
+        "_map_global_expert_id_to_local_expert_id",
+        lambda e: e if e < n else -1,
+    )
+    for name in (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale_inv",
+        "w2_weight_scale_inv",
+    ):
+        getattr(layer, name).weight_loader = layer.weight_loader
+    _stream_expert_shards_into_layer(layer, _make_random_moe_shards(seed=7))
+    assert getattr(layer, "_tpu_moe_weights_requanted", None) is not None
+
+    # A second load_weights pass: params_dict now holds the FP4 Parameters.
+    params_dict = dict(layer.named_parameters())
+    scale = params_dict["w13_weight_scale_inv"]
+    before = scale.detach().clone()
+    late = torch.ones(512 // 128, 512 // 128)
+    assert (
+        scale.weight_loader(
+            scale, late, "w1.weight_scale_inv", "w1", n, return_success=True
+        )
+        is False
+    )
+    assert torch.equal(scale.detach(), before)
+
+    # A local expert after the requant is an error, not a silent overwrite.
+    with pytest.raises(RuntimeError, match="arrived after its MoE layer"):
+        scale.weight_loader(scale, late, "w1.weight_scale_inv", "w1", 0)
