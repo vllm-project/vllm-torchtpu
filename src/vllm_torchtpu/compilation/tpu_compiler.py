@@ -552,6 +552,9 @@ _MK_COMPILE_ENV_IGNORED = {
     # The megakernel step program's share order: the program's own graph,
     # whose compile-cache folder carries it in its name (MkEngine._build).
     "TPU_MK_CUT_SHARE_ORDER",
+    # Whether a test leg's buckets may deal by different share rules: a bind
+    # check, host code.
+    "TPU_MK_CUT_SHARE_RULES_MIXED",
     # Per-step records (runner/step_record.py) and per-step host phase
     # logging (runner/host_phases.py), from host code.
     "VLLM_TPU_STEP_RECORD",

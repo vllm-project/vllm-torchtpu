@@ -66,7 +66,12 @@ request's index scan tiles), computed in `begin_step` from the scheduler's
 sequence lengths (alike on every rank) and handed to the program as an order
 operand: the program lays the step's tokens, positions and metadata in that
 order before the tables and puts its output rows back in batch order
-(`run_step`). Flags and read-backs name requests by batch index.
+(`run_step`). Flags and read-backs name requests by batch index. A key that
+deals by "group_extent" (mk_tables.ShareScan.deal: share p from a run-time
+first slot, by the index's group work) takes the deal and its share bounds in
+that operand; the deal is made again only when a request joins or finishes
+(`_step_deal`), and its host time a step is kept (`DealTime`, the
+"mk_share_deal" host phase).
 
 `alternate` arms two-step alternation probes (runner/mk_alternate.py): a
 megakernel verify step followed by a stock one on the same sequences, and the
@@ -99,8 +104,10 @@ import torch
 
 from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import host_phases, step_record
 from vllm_torchtpu.runner import mk_tables as MT
-from vllm_torchtpu.runner import step_record
+from vllm_torchtpu.runner import share_deal_fast as SDF
+from vllm_torchtpu.runner import share_order as SO
 
 logger = init_logger(__name__)
 
@@ -175,13 +182,16 @@ def batch_seqs(runner: Any, scheduler_output: Any) -> list[int] | None:
     cached = scheduler_output.scheduled_cached_reqs
     sched_computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
     ib = runner.input_batch
+    index, batch_computed = ib.req_id_to_index, ib.num_computed_tokens_cpu
     out: list[int | None] = [None] * len(ns)
     for req_id, n in ns.items():
-        i = ib.req_id_to_index[req_id]
+        i = index[req_id]
         if i >= len(out):
             return None
-        computed = int(ib.num_computed_tokens_cpu[i])
-        out[i] = int(sched_computed.get(req_id, computed)) + int(n)
+        computed = sched_computed.get(req_id)
+        if computed is None:
+            computed = batch_computed[i]
+        out[i] = int(computed) + int(n)
     if any(x is None for x in out):
         return None
     return [int(x) for x in out if x is not None]
@@ -461,7 +471,9 @@ def run_step(
     order operand (TPU_MK_CUT_SHARE_ORDER, mk_tables.order_operand) the
     step's tokens, positions and metadata are laid with the requests at their
     share-order slots before the tables, and the output rows put back in
-    batch order. With the step's `entry_test` (the row quarantine) layer 0's
+    batch order; an operand longer than the bucket's two request maps carries
+    the deal's share bounds after them (tables["share_bounds"]). With the
+    step's `entry_test` (the row quarantine) layer 0's
     rows go through mk_tables.entry_quarantine before the op and the step
     returns (rows, the entry mask in slot order); `stamp`, int32 [1], is the
     call's stamp, which the op's fill lays as tables["stamp"]."""
@@ -473,6 +485,11 @@ def run_step(
     tables = MT.fill_tables(
         seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
     )
+    R = step.rows // MT.ROWS_PER_REQ
+    if order is not None and order.shape[0] > 2 * R:
+        # (under "group_extent" the operand's tail: each share's first slot,
+        # then the live count, which the fill's shares read)
+        tables["share_bounds"] = order[2 * R :]
     if stamp is not None:
         tables["stamp"] = stamp
     if envs.TPU_MK_CUT_TABLE_CHECK:
@@ -503,12 +520,47 @@ class StepRead:
     """What a step's flag read keeps of its own step: its live rows, each
     scheduled request's id by its input batch index, layer 0's entry mask
     with its host copy and the call's stamp (None where the bucket has no row
-    quarantine)."""
+    quarantine), and the share deal's bounds under "group_extent"."""
 
     live_rows: int
     req_ids: dict[int, str]
     entry: tuple[torch.Tensor, torch.Tensor] | None = None
     stamp: int | None = None
+    bounds: list[int] | None = None
+
+
+@dataclasses.dataclass
+class DealTime:
+    """Host time the "group_extent" deal adds to the admitted steps (the
+    deal or its reuse in begin_step, and the order operand in the call): the
+    steps, the deals made (a request joined or finished), and the time in
+    ns, in all, of the steps that dealt, and the most of a step."""
+
+    steps: int = 0
+    deals: int = 0
+    ns: int = 0
+    deal_ns: int = 0
+    max_ns: int = 0
+
+    def add(self, ns: int, dealt: bool) -> None:
+        self.steps += 1
+        self.ns += ns
+        self.max_ns = max(self.max_ns, ns)
+        if dealt:
+            self.deals += 1
+            self.deal_ns += ns
+
+    def record(self) -> dict[str, Any]:
+        """The totals, with the mean host time a step in ms."""
+        return {
+            "steps": self.steps,
+            "deals": self.deals,
+            "mean_ms": round(self.ns / self.steps / 1e6, 4) if self.steps else None,
+            "deal_mean_ms": round(self.deal_ns / self.deals / 1e6, 4)
+            if self.deals
+            else None,
+            "max_ms": round(self.max_ns / 1e6, 4),
+        }
 
 
 def form_a_refusal(op: Any, page: int) -> str | None:
@@ -581,6 +633,27 @@ class MkEngine:
     order_on: bool = False
     share_scan: dict[int, MT.ShareScan] = {}
     _order: list[int] | None = None
+    # Under "group_extent": the admitted step's share bounds (each share's
+    # first slot, then the live count); the last deal, by (bucket, the live
+    # requests' ids), as the request id at each slot and the bounds, kept
+    # until a request joins or finishes; whether this step dealt, and the
+    # host time begin_step spent on the order; the share order's host time
+    # (DealTime); and each bucket whose share words are still to be read at
+    # an admitted step ("first", then "partial": the first step whose deal
+    # is not the live-prefix shares').
+    _bounds: list[int] | None = None
+    _deal_memo: tuple | None = None
+    _dealt: bool = False
+    _order_ns: int = 0
+    deal_time: DealTime | None = None
+    words_due: dict[int, str] = {}
+    # Each share words gate read: {"b<rows>_<first|partial>": {gate, bounds}}.
+    share_words: dict[str, dict] = {}
+    # The engine's deal law (_share_law: the buckets' one rule, "mixed" on a
+    # test leg, None where no index splits) and whether the deal runs
+    # compiled (share_deal_fast.warm).
+    share_law: str | None = None
+    deal_compiled: bool = False
     # The last order computed, by (bucket, scan tiles), and the last order
     # operand laid on the device, by (bucket, order): a step whose tiles or
     # order repeat the last one's reuses them.
@@ -680,6 +753,8 @@ class MkEngine:
         self._stamp_const: dict[torch.device, torch.Tensor] = {}
         self.order_on = bool(envs.TPU_MK_CUT_SHARE_ORDER)
         self.share_scan = {}
+        self.deal_time = DealTime()
+        self.words_due = {}
         # Admitted steps the order ran on, those it moved a request in, and
         # those whose requests were not the input batch's first ones (batch
         # order).
@@ -767,11 +842,30 @@ class MkEngine:
             if op.flags is not None and op.flags.counters is not None
         }
         self.share_scan = {}
-        if self.order_on:
-            for r, op in self.ops.items():
-                sc = MT.share_scan(op.spec) if op.spec is not None else None
-                if sc is not None:
-                    self.share_scan[r] = sc
+        scans = self._share_law()
+        for r, sc in scans.items():
+            if sc.rule != SO.RULE and not self.order_on:
+                # (the fill reads the deal's bounds from the order operand)
+                raise ValueError(
+                    f"b{r}: the key deals its requests over the index shares by "
+                    f"{sc.rule!r}, whose share bounds ride the order operand: "
+                    "TPU_MK_CUT_SHARE_ORDER=1"
+                )
+            if self.order_on:
+                self.share_scan[r] = sc
+        self.words_due = {
+            r: "first" for r, sc in self.share_scan.items() if sc.rule != SO.RULE
+        }
+        if any(sc.rule == SO.RULE_GROUPS for sc in self.share_scan.values()):
+            # (the deal compiled here, at bind, and not on a step)
+            t0 = time.monotonic()
+            self.deal_compiled = SDF.warm()
+            if self.rank == 0:
+                logger.info(
+                    "Decode megakernel adapter: share deal %s in %.1f s",
+                    "compiled" if self.deal_compiled else "in Python (no numba)",
+                    time.monotonic() - t0,
+                )
         self.scratch = [
             torch.empty(shape, dtype=dtype, device=runner.device)
             for shape, dtype in self.op.scratch_specs(max(self.rows))
@@ -892,6 +986,37 @@ class MkEngine:
             )
         return None
 
+    def _share_law(self) -> dict[int, MT.ShareScan]:
+        """Each bucket's index split whose index splits its requests over
+        share ranks (the deal its key records, CutOp's bind having written it
+        into the op's fill spec), with the engine's deal law: the one rule of
+        those buckets, logged as SHARE_RULES. Buckets that deal by different
+        rules are refused unless TPU_MK_CUT_SHARE_RULES_MIXED names the leg a
+        test leg (a leg of record has one deal law)."""
+        scans = {}
+        for r, op in self.ops.items():
+            sc = MT.share_scan(op.spec) if op.spec is not None else None
+            if sc is not None:
+                scans[r] = sc
+        rules = {f"b{r}": sc.rule for r, sc in sorted(scans.items())}
+        laws = sorted(set(rules.values()))
+        mixed = len(laws) > 1
+        self.share_law = laws[0] if len(laws) == 1 else ("mixed" if mixed else None)
+        if self.rank == 0 and scans:
+            logger.info(
+                "Decode megakernel adapter: SHARE_RULES law %s buckets %s%s",
+                self.share_law,
+                rules,
+                " (test leg, TPU_MK_CUT_SHARE_RULES_MIXED)" if mixed else "",
+            )
+        if mixed and not envs.TPU_MK_CUT_SHARE_RULES_MIXED:
+            raise ValueError(
+                f"decode megakernel: the buckets deal by different share rules "
+                f"{rules}; a leg of record has one deal law "
+                "(TPU_MK_CUT_SHARE_RULES_MIXED=1 names a test leg)"
+            )
+        return scans
+
     def _ordered(self, rows: int) -> bool:
         """Whether the bucket's step runs in the share order."""
         return rows in self.share_scan
@@ -906,9 +1031,11 @@ class MkEngine:
 
     def _prefix(self, rows: int) -> str:
         """The bucket's step model prefix, which names its compile-cache folder."""
-        # (the share order changes the program's graph: its folder is named
-        # apart)
-        order = "_order" if self._ordered(rows) else ""
+        # (the share order changes the program's graph, and the deal's bounds
+        # in its order operand change it again: each folder is named apart)
+        order = ""
+        if self._ordered(rows):
+            order = "_order" if self.share_scan[rows].rule == SO.RULE else "_deal"
         return f"glm_mk_{self.ops[rows].name}_b{rows}{order}"
 
     def _build(self, runner: Any, rows: int) -> torch.nn.Module:
@@ -1020,6 +1147,11 @@ class MkEngine:
                 if f.name != "member"
             },
             "share_order": self._ordered(rows),
+            **(
+                {"share_rule": self.share_scan[rows].rule}
+                if self._ordered(rows) and self.share_scan[rows].rule != SO.RULE
+                else {}
+            ),
             "entry_test": self._quar(rows),
             "table_check": envs.TPU_MK_CUT_TABLE_CHECK,
             "split_op": getattr(self.ops[rows], "split_op", None),
@@ -1136,6 +1268,8 @@ class MkEngine:
             self.attach_host_read(None)
         self._pending = None
         self._order = None
+        self._bounds = None
+        self._dealt = False
         self._step_reqs = len(scheduler_output.num_scheduled_tokens)
         if not self.enabled:
             d = MT.Decision(None, "off", "")
@@ -1160,7 +1294,14 @@ class MkEngine:
             self._pending = d.bucket
             self._pending_reqs = len(scheduler_output.num_scheduled_tokens)
             if self._ordered(d.bucket):
-                self._order = self._step_order(runner, scheduler_output, d.bucket)
+                t0 = time.perf_counter_ns()
+                if self.share_scan[d.bucket].rule == SO.RULE:
+                    self._order = self._step_order(runner, scheduler_output, d.bucket)
+                else:
+                    self._order, self._bounds = self._step_deal(
+                        runner, scheduler_output, d.bucket
+                    )
+                self._order_ns = time.perf_counter_ns() - t0
             step_record.code("admit")
             if self._quar(d.bucket):
                 ib = runner.input_batch
@@ -1203,9 +1344,66 @@ class MkEngine:
                 )
         return order
 
-    def _run(self, bucket, input_ids, positions, order) -> torch.Tensor:
+    def _step_deal(
+        self, runner: Any, scheduler_output: Any, bucket: int
+    ) -> tuple[list[int], list[int]]:
+        """The admitted step's (order, bounds) under "group_extent": the
+        deal of its live requests over the index shares (ShareScan.deal over
+        `batch_seqs`), made when the live requests are not the last deal's
+        (a request joined or finished) and otherwise the last deal's request
+        at each slot, mapped to this step's batch indices. Where the
+        scheduled requests are not the input batch's first ones, batch order
+        in the live-prefix shares."""
+        sc = self.share_scan[bucket]
+        ns = scheduler_output.num_scheduled_tokens
+        n = len(ns)
+        index = runner.input_batch.req_id_to_index
+        at = {r: int(index[r]) for r in ns}
+        self.order_counts["steps"] += 1
+        if any(i >= n for i in at.values()):
+            self.order_counts["unordered"] += 1
+            return list(range(n)), sc.prefix_bounds(n)
+        key = (bucket, frozenset(at))
+        memo = self._deal_memo
+        if memo is not None and memo[0] == key:
+            slot_ids, bounds = memo[1], memo[2]
+        else:
+            seqs = batch_seqs(runner, scheduler_output)
+            assert seqs is not None
+            order, bounds = sc.deal(seqs)
+            by_index = {i: r for r, i in at.items()}
+            slot_ids = [by_index[i] for i in order]
+            self._deal_memo = (key, slot_ids, bounds)
+            self._dealt = True
+        order = [at[r] for r in slot_ids]
+        if order != list(range(n)):
+            self.order_counts["moved"] += 1
+            if self.rank == 0 and self.order_counts["moved"] == 1:
+                logger.info(
+                    "Decode megakernel adapter: first step in the share deal "
+                    "(b%d, %s, %d requests): slots take %s, share bounds %s",
+                    bucket,
+                    sc.rule,
+                    n,
+                    order,
+                    bounds,
+                )
+        return order, list(bounds)
+
+    def _warm_bounds(self, bucket: int, md: Any) -> list[int] | None:
+        """The forced warm-up call's share bounds under "group_extent": its
+        verify requests (mk_alternate.warm_metadata: the bucket's request
+        slots, at most the metadata's) in the live-prefix shares."""
+        sc = self.share_scan.get(bucket)
+        if sc is None or sc.rule == SO.RULE:
+            return None
+        live = min(bucket // MT.ROWS_PER_REQ, int(md.seq_lens.shape[0]))
+        return sc.prefix_bounds(live)
+
+    def _run(self, bucket, input_ids, positions, order, bounds=None) -> torch.Tensor:
         """The bucket's step program on the step's rows; where the share order
-        applies, with the order operand of `order` (batch order for None)."""
+        applies, with the order operand of `order` (batch order for None)
+        and under "group_extent" the deal's `bounds` after it."""
         cr = self.counted.get(bucket)
         if cr is not None and cr.clear_due():
             # (the counts a check read, zeroed before this call on the step
@@ -1213,15 +1411,33 @@ class MkEngine:
             self.ops[bucket].clear_counters()
         args: list[torch.Tensor | None] = []
         if self._ordered(bucket):
-            key = (bucket, tuple(order or ()))
+            t0 = time.perf_counter_ns()
+            if self.share_scan[bucket].rule != SO.RULE and bounds is None:
+                raise ValueError(
+                    f"b{bucket}: a {self.share_scan[bucket].rule!r} step's call "
+                    "takes the deal's share bounds"
+                )
+            key = (
+                bucket,
+                tuple(order or ()),
+                None if bounds is None else tuple(bounds),
+            )
             memo = self._operand_memo
             if memo is not None and memo[0] == key:
                 dev = memo[1]
             else:
-                operand = MT.order_operand(order or [], bucket // MT.ROWS_PER_REQ)
+                operand = MT.order_operand(
+                    order or [], bucket // MT.ROWS_PER_REQ, bounds
+                )
                 dev = torch.from_numpy(operand).to(input_ids.device)
                 self._operand_memo = (key, dev)
             args.append(dev)
+            if self._force is None and bounds is not None:
+                ns = self._order_ns + time.perf_counter_ns() - t0
+                if self.deal_time is None:
+                    self.deal_time = DealTime()
+                self.deal_time.add(ns, self._dealt)
+                host_phases.nested("mk_share_deal", ns)
         self._stamp = None
         if self._quar(bucket):
             if self.quar_stage2:
@@ -1297,7 +1513,9 @@ class MkEngine:
             self._count("mk_probe", f"b{bucket}")
             return out
         if forced:
-            return self._run(bucket, input_ids, positions, None)
+            return self._run(
+                bucket, input_ids, positions, None, self._warm_bounds(bucket, md)
+            )
         out = self._mk_step(runner, bucket, input_ids, positions, md)
         self._count("mk", f"b{bucket}")
         self._count(f"mk_b{bucket}", "")
@@ -1454,6 +1672,57 @@ class MkEngine:
             ],
         }
 
+    def _words_arm(self, bucket: int, bounds: list[int] | None) -> str | None:
+        """Arms the op's read of the share words at the bucket's first
+        admitted step under "group_extent", and again at its first step
+        whose deal is not the live-prefix shares' (where a reader left on
+        p x ireq reads otherwise); which read this step makes, or None."""
+        due = self.words_due.get(bucket)
+        if due is None or bounds is None:
+            return None
+        if due == "partial" and bounds == self.share_scan[bucket].prefix_bounds(
+            bounds[-1]
+        ):
+            return None
+        self.ops[bucket].arm_share_words()
+        return due
+
+    def _words_gate(self, bucket: int, bounds: list[int] | None, which: str) -> None:
+        """The share words gate after an armed step (Ruling 511.2 (a)): each
+        rank reads the words the op took against what its share takes under
+        the step's deal, logs SHARE_WORDS_GATE (rank 0 every word, any rank
+        the words that differ) and, where a word differs on any rank, every
+        rank refuses the start."""
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        assert bounds is not None
+        synchronize_tensors(None)
+        ok, lines = self.ops[bucket].share_words_gate(bounds)
+        for line in lines:
+            if self.rank == 0 or "GATE" in line or line.endswith("DIFFER"):
+                (logger.info if ok else logger.warning)(
+                    "Decode megakernel adapter b%d (%s step): %s", bucket, which, line
+                )
+        everywhere = _all_ranks(ok)
+        partial = bounds != self.share_scan[bucket].prefix_bounds(bounds[-1])
+        due = {r: w for r, w in self.words_due.items() if r != bucket}
+        if which == "first" and not partial:
+            due[bucket] = "partial"
+        self.words_due = due
+        self.share_words = {
+            **self.share_words,
+            f"b{bucket}_{which}": {
+                "gate": "PASS" if everywhere else "REFUSED",
+                "bounds": list(bounds),
+            },
+        }
+        if not everywhere:
+            raise ValueError(
+                f"decode megakernel b{bucket}: the share words gate refused the "
+                f"{which} step's deal {bounds} (SHARE_WORDS_GATE on "
+                f"{'this rank' if not ok else 'another rank'})"
+            )
+
     def _mk_step(self, runner, bucket, input_ids, positions, md) -> torch.Tensor:
         """An admitted megakernel step, with the cut op's read-back around it
         while TPU_MK_CUT_READBACK steps are left."""
@@ -1461,10 +1730,14 @@ class MkEngine:
         below = frozenset(n for n in self.readback_below if live < n)
         at = live in self.readback_at or bool(below)
         order = self._order if self._ordered(bucket) else None
+        bounds = self._bounds if self._ordered(bucket) else None
+        words = self._words_arm(bucket, bounds)
         if self.readback_left <= 0 and not at:
             t_call = time.time_ns()
-            out = self._run(bucket, input_ids, positions, order)
+            out = self._run(bucket, input_ids, positions, order, bounds)
             t_ret = time.time_ns()
+            if words:
+                self._words_gate(bucket, bounds, words)
             t_done = None
             if envs.TPU_MK_CUT_HOLD_AFTER:
                 from vllm_torchtpu.utils import synchronize_tensors
@@ -1509,6 +1782,8 @@ class MkEngine:
             src, back = MT.order_rows(order, bucket)
             ids = input_ids[torch.from_numpy(src).to(input_ids.device)]
             rb["op_row"], rb["order"] = back, list(order)
+            if bounds is not None:
+                rb["share_bounds"] = list(bounds)
         rb["entry"] = op.entry_check(self.backbone, ids)
         expect = rb["entry"].pop("_expect", None)
         if expect is not None and not self._tapped:
@@ -1525,7 +1800,9 @@ class MkEngine:
             from vllm_torchtpu.runner import mk_capture
 
             mk_capture.readback_begin(runner, input_ids, positions)
-        out = self._run(bucket, input_ids, positions, order)
+        out = self._run(bucket, input_ids, positions, order, bounds)
+        if words:
+            self._words_gate(bucket, bounds, words)
         if self.flag_check:
             self._flags_take(bucket, order)
         if at:
@@ -1560,6 +1837,7 @@ class MkEngine:
             self._step_ids,
             None if entry is None else (entry, entry.to("cpu", non_blocking=True)),
             stamp,
+            self._bounds if order is not None else None,
         )
         self._flag_reads.append(
             (bucket, g, g.to("cpu", non_blocking=True), order, read)
@@ -1608,7 +1886,7 @@ class MkEngine:
         for bucket, _dev, host, order, read in reads:
             flags = self.ops[bucket].flags
             if flags.guard is not None:
-                self._guard_hits(bucket, flags, host.numpy(), order)
+                self._guard_hits(bucket, flags, host.numpy(), order, read.bounds)
             if flags.core is not None:
                 self._core_hits(bucket, flags, host.numpy())
             if flags.counters is not None:
@@ -1627,6 +1905,7 @@ class MkEngine:
                 entry=None if read.entry is None else read.entry[1].numpy(),
                 stamp=None if named is None else read.stamp,
                 quarantined=named,
+                bounds=read.bounds,
             )
             if named:
                 sink.quarantined.extend(self._quar_end(bucket, named, read.stamp))
@@ -1753,12 +2032,14 @@ class MkEngine:
         got = torch.cat(counts).cpu().tolist()
         return {k: int(n) for k, n in zip(keys, got) if n}
 
-    def _guard_hits(self, bucket: int, flags: Any, a: Any, order: Any) -> None:
+    def _guard_hits(
+        self, bucket: int, flags: Any, a: Any, order: Any, bounds: Any = None
+    ) -> None:
         """Counts the step's raised guard rows (every rank's, as every rank
         reads them) in `guard_hits`, and logs each on rank 0 as MK_GUARD: the
         request, its index row, its visible extent and its tiles' bound. The
         check after stops the step (MT.IndexGuardRaised)."""
-        hits = flags.guard_hits(a, order=order)
+        hits = flags.guard_hits(a, order=order, bounds=bounds)
         if not hits:
             return
         self.guard_hits += len(hits)
@@ -1925,7 +2206,29 @@ class MkEngine:
             totals = self.counter_totals()
             if totals is not None:
                 rec["round2"] = totals
+            deal = self._deal_status()
+            if deal:
+                rec["share_deal"] = deal
             logger.info("MK_COUNTS %s", json.dumps(rec, sort_keys=True))
+
+    def _deal_status(self) -> dict[str, Any]:
+        """Under "group_extent": each such bucket's rule and share ranks,
+        the share order's host time (DealTime) and the share words gates;
+        nothing where no bucket deals so."""
+        groups = {
+            str(r): [v.rule, v.shares]
+            for r, v in sorted(self.share_scan.items())
+            if v.rule != SO.RULE
+        }
+        if not groups:
+            return {}
+        return {
+            "rule": groups,
+            "law": self.share_law,
+            "compiled": self.deal_compiled,
+            "host": (self.deal_time or DealTime()).record(),
+            "share_words": self.share_words,
+        }
 
     def summary(self) -> str:
         c = {k: v for k, v in self.counts.items() if v}
@@ -2045,6 +2348,7 @@ class MkEngine:
                     str(r): v.own_scan for r, v in sorted(self.share_scan.items())
                 },
                 **self.order_counts,
+                **self._deal_status(),
             },
             "warm_shapes": {str(k): v for k, v in self.warm_shapes.items()},
             "geometry": dataclasses.asdict(self.geometry) if self.geometry else None,

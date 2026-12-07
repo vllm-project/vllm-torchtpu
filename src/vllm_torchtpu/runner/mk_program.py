@@ -57,6 +57,7 @@ from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import mk_alias
 from vllm_torchtpu.runner import mk_tables as MT
+from vllm_torchtpu.runner import share_order as SO
 
 logger = init_logger(__name__)
 
@@ -80,18 +81,29 @@ STEP_PACK = "tabpack:d"
 FLOAT_PACK = "tabpack:f"
 
 
-# The orders of a step's requests over the index shares this wrapper lays
-# (mk_tables.ShareScan), by the name the builder records in the export's
-# sidecar (serving-roofline bottomup/compose/share_order.py RULE).
-SHARE_RULES = ("scan_tiles",)
+# The deals of a step's requests over the index shares this wrapper's fill
+# lays (mk_tables.ShareScan), by the name the builder records in the export's
+# sidecar (serving-roofline bottomup/compose/share_order.py RULES). A bucket's
+# fill lays the rule its fill spec names ("share_rule", absent under
+# "scan_tiles"), and its bind takes only a key recording that rule.
+SHARE_RULES = SO.RULES
+
+
+def adapter_rule(spec: dict | None) -> str | None:
+    """The deal this wrapper's fill lays for the step of fill spec `spec`:
+    its "share_rule" (default "scan_tiles") where an index kind splits its
+    requests over share ranks, else None."""
+    sc = MT.share_scan(spec) if spec is not None else None
+    return None if sc is None else sc.rule
 
 
 def check_share_rule(rule: dict | None, spec: dict | None, rows: int) -> None:
-    """Refuses a step whose builder orders its requests over the index shares
-    by a rule this wrapper does not implement, or counts scan tiles at another
-    kg than the fill spec. `rule`: the builder's record (CutServe.share_rule:
-    {"rule", "kg"}, None where no kind splits its index's requests over share
-    ranks); `spec`: the op's fill spec."""
+    """Refuses a step whose builder deals its requests over the index shares
+    by a rule this wrapper does not implement or its fill does not lay, or
+    counts scan tiles at another kg than the fill spec. `rule`: the builder's
+    record (CutServe.share_rule: {"rule", "kg"}, under "group_extent" also
+    "group" and "readers"; None where no kind splits its index's requests
+    over share ranks); `spec`: the op's fill spec."""
     sc = MT.share_scan(spec) if spec is not None else None
     if rule is None:
         if sc is not None:
@@ -111,6 +123,81 @@ def check_share_rule(rule: dict | None, spec: dict | None, rows: int) -> None:
             f"{rule['kg']}, the fill spec at "
             f"{'no split' if sc is None else sc.kg}"
         )
+    if rule["rule"] != sc.rule:
+        raise ValueError(
+            f"cut step b{rows}: the builder records share rule {rule['rule']!r}, "
+            f"the fill spec lays {sc.rule!r}"
+        )
+    if rule["rule"] == SO.RULE_GROUPS:
+        if int(rule.get("group", 0)) != SO.GROUP_REQS:
+            raise ValueError(
+                f"cut step b{rows}: the builder's deal pairs {rule.get('group')} "
+                f"requests an 8-row group, this wrapper's {SO.GROUP_REQS}"
+            )
+        if not isinstance(rule.get("readers"), dict):
+            raise ValueError(
+                f"cut step b{rows}: the builder records no readers of the share "
+                "bounds (share_rule['readers'])"
+            )
+
+
+def share_positions(sv, spec: dict, ranks: int = 16) -> dict[str, list[int]]:
+    """Each split index kind's share on every rank (the fill spec's
+    share_pos), {} where no kind splits its requests over share ranks. Under
+    "group_extent" every rank's share is one of the deal's shares."""
+    sc = MT.share_scan(spec)
+    if sc is None:
+        return {}
+    split = [
+        c
+        for c, d in spec["dsa"].items()
+        if d.get("picks") and int(d["ireq"]) < int(spec["reqs"])
+    ]
+    specs = [sv.fill_spec(r) for r in range(ranks)]
+    out = {c: [int(f["dsa"][c]["share_pos"]) for f in specs] for c in split}
+    if sc.rule != SO.RULE:
+        for c, ps in out.items():
+            if sorted(set(ps)) != list(range(sc.shares)):
+                raise ValueError(
+                    f"{c}: the ranks' shares {sorted(set(ps))} are not the "
+                    f"deal's {sc.shares} shares"
+                )
+    return out
+
+
+def builder_share_words():
+    """The builder's rule for what each share reader takes under a deal
+    (serving-roofline bottomup/compose/decode_mla.py share_words)."""
+    return importlib.import_module("bottomup.compose.decode_mla").share_words
+
+
+def builder_share_order_file() -> str:
+    """The program root's rule file (serving-roofline
+    bottomup/compose/share_order.py, as the build imports it)."""
+    path = importlib.import_module("bottomup.compose.share_order").__file__
+    assert path is not None
+    return path
+
+
+def check_share_order_file(rows: int, rank: int) -> dict:
+    """Refuses a "group_extent" step whose builder deals by another rule
+    file than this wrapper's (runner/share_order.py against the program
+    root's, byte for byte): the host's deal and the build's are then one
+    implementation. Logs SHARE_ORDER sha256 read (the root's) / expected
+    (this wrapper's) on rank 0."""
+    with open(SO.__file__, "rb") as f:
+        want = hashlib.sha256(f.read()).hexdigest()
+    with open(builder_share_order_file(), "rb") as f:
+        got = hashlib.sha256(f.read()).hexdigest()
+    line = f"SHARE_ORDER sha256 read {got} expected {want}"
+    if rank == 0:
+        logger.info("cut step b%d: %s", rows, line)
+    if got != want:
+        raise ValueError(
+            f"cut step b{rows}: the program root deals by another share_order.py "
+            f"than this wrapper's ({line})"
+        )
+    return {"read": got, "expected": want}
 
 
 # The decode prologue's arithmetic forms (the input norm, the fp8 wire and the
@@ -363,13 +450,17 @@ def s1b_operands(
     world: int,
     il: int,
     d: dict,
+    bounds: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """A gathered kind's S1b operands for the step (serving-roofline
     decode_mla.s1b_operands): the member's page table [req_cap, pt_cap], the
     own table (word q T + j the owned index of request q's own position
     ctx[q] + j, -1 where another member owns it or past the live requests;
     word lim_off + q the owned positions before ctx[q]) and the live requests
-    in word 0 of 16."""
+    in word 0 of 16; where the kind's spec has run-time shares ("shares" S,
+    "bound0"), the step's `bounds` (each share's first slot, then the live
+    count) in words bound0 .. bound0 + S, where S1b finds a request's
+    selection rows."""
     i32 = torch.int32
     dev = ctx.device
     rq, pc, T = d["req_cap"], d["pt_cap"], d["T"]
@@ -399,8 +490,25 @@ def s1b_operands(
             torch.zeros((words - lim_off - rq,), dtype=i32, device=dev),
         ]
     )
-    nreq = torch.zeros((16,), dtype=i32, device=dev)
-    nreq[:1] = n_live.to(i32).reshape(1)
+    if "shares" not in d:
+        nreq = torch.zeros((16,), dtype=i32, device=dev)
+        nreq[:1] = n_live.to(i32).reshape(1)
+        return pt, own, nreq
+    S, b0 = int(d["shares"]), int(d["bound0"])
+    if bounds is None or bounds.shape[0] != S + 1:
+        raise ValueError(
+            f"S1b {d['nreq']}: {S} run-time shares take the step's {S + 1} bounds, "
+            f"got {None if bounds is None else tuple(bounds.shape)}"
+        )
+    assert b0 >= 1 and b0 + S + 1 <= 16, (b0, S)
+    nreq = torch.cat(
+        [
+            n_live.to(i32).reshape(1),
+            torch.zeros((b0 - 1,), dtype=i32, device=dev),
+            bounds.to(i32),
+            torch.zeros((16 - b0 - S - 1,), dtype=i32, device=dev),
+        ]
+    )
     return pt, own, nreq
 
 
@@ -567,6 +675,18 @@ def fill(
     # torch_tpu's graph lowering takes a 0-d operand of where/minimum as an
     # int64 scalar while the graph's metadata keeps int32.
     n_live = tables["live"][1:2].to(i32)
+    # Under "group_extent" each split kind's share takes the step's slots
+    # bounds[p] .. bounds[p + 1] - 1 (tables["share_bounds"], the order
+    # operand's tail: each share's first slot, then the live count); under
+    # "scan_tiles" share p takes the live requests p x ireq onward.
+    bounds = None
+    if spec.get("share_rule", SO.RULE) != SO.RULE:
+        if "share_bounds" not in tables:
+            raise ValueError(
+                f"share rule {spec['share_rule']!r}: the fill takes the step's "
+                "share bounds (tables['share_bounds']), and this step has none"
+            )
+        bounds = tables["share_bounds"].to(i32)
     out: dict[str, torch.Tensor] = {}
 
     def pad(name: str, v: torch.Tensor) -> torch.Tensor:
@@ -654,8 +774,15 @@ def fill(
         ireq, ct_cap, cap, kg = d["ireq"], d["ct_cap"], d["itiles_cap"], d["kg"]
         pieces = kg // d["cpage"]
         share_pos = rank[2 + k_dsa : 3 + k_dsa]
-        q0 = share_pos * ireq
-        nq = torch.clamp(n_live - q0, 0, ireq)
+        if bounds is not None and d["picks"] and ireq < spec["reqs"]:
+            nb = bounds.shape[0]
+            q0 = bounds[torch.clamp(share_pos, 0, nb - 2).long()]
+            nq = torch.clamp(
+                bounds[torch.clamp(share_pos + 1, 1, nb - 1).long()] - q0, 0, ireq
+            )
+        else:
+            q0 = share_pos * ireq
+            nq = torch.clamp(n_live - q0, 0, ireq)
         j = torch.arange(ireq, device=dev, dtype=i32)
         q = q0 + j
         valid = j < nq
@@ -767,7 +894,7 @@ def fill(
         out[f"{pi_}_trs"] = torch.where(inb, Sp, torch.zeros_like(Sp))
     for d in spec.get("s1b", {}).values():
         out[d["pt"]], out[d["own"]], out[d["nreq"]] = s1b_operands(
-            ctx, ptab, n_live, member=mem, world=world, il=il, d=d
+            ctx, ptab, n_live, member=mem, world=world, il=il, d=d, bounds=bounds
         )
     for name, d in spec.get("idst", {}).items():
         out[name] = index_dst(
@@ -1420,6 +1547,14 @@ class CutOp(ProgramOp):
     # Armed for one call by `arm_tap`: {"expect": the entry rows entry_rows
     # lays, by operand position (host arrays)}, then "before" and "after".
     tap: dict | None = None
+    # Under "group_extent": every split kind's share on every rank
+    # (share_positions); the step-table words the share bounds reach (the
+    # key's share_rule "readers"), each where the call takes it, {kind:
+    # [(reader record, operand position, word in that operand)]}; and, armed
+    # for one call by `arm_share_words`, the words that call took.
+    share_positions: dict[str, list[int]] = {}
+    share_readers: dict | None = None
+    words_tap: dict | None = None
     # the read-backs whose rows went to mk-rows-rank<RR>-<n>.npz (every rank,
     # or rank 0 alone with TPU_MK_READBACK_ROWS_ALL=0)
     rows_kept: int = 0
@@ -1615,6 +1750,7 @@ class CutOp(ProgramOp):
         if why:
             raise ValueError(f"{self.config_path}: the build: {why}")
         self.spec = spec
+        self.share_positions = share_positions(sv, spec)
         self._union_bind(sv, backbone)
         self._flag_readbacks(sv)
         tabs = dict(sv.static_tables(rank))
@@ -1636,6 +1772,13 @@ class CutOp(ProgramOp):
             and n != STEP_PACK
         }
         self.step_pack = self._step_pack_bind(lay, tabs, dev) if lay else None
+        # (every packed table's pack, offset and words: a share reader may sit in
+        # any pack the call takes, _share_words_bind)
+        self.pack_tables = (
+            {n: (p, int(off), int(ln)) for n, (p, off, ln) in lay["tables"].items()}
+            if lay
+            else {}
+        )
         # The build's values of the tables the fill lays in their place, beside
         # the fill spec's share, for the record against the per-step values.
         wst = sorted(n for n in tabs if WRAPPER_STEP_TABLE.match(n.split("#p")[0]))
@@ -2149,12 +2292,19 @@ class CutOp(ProgramOp):
                     f"guard rows {g_names}: the step returns them after {after}, "
                     "which this reader does not take from the flags output"
                 )
+            # (a split index's guard records its share's request: the reader
+            # names its slot from the rank's share, GuardFlags.hits)
+            g_shares = {
+                f"{spec['dsa'][c]['prefix_i']}_guard": (int(spec["dsa"][c]["ireq"]), ps)
+                for c, ps in self.share_positions.items()
+            }
             guard = MT.GuardFlags(
                 g_names,
                 self.guard_rb.get("flag_layers", {}),
                 self.guard_rb.get("words", {}),
                 spec["world"],
                 ranks=16,
+                shares={n: v for n, v in g_shares.items() if n in g_names},
             )
             pos = {r[0]: i for i, r in enumerate(self.roles)}
             missing = [n for n in g_names if n not in pos]
@@ -2415,6 +2565,7 @@ class CutOp(ProgramOp):
                 )
             )
         stored = self._lowered_step(sv, jit_fn, avals, donate)
+        self._share_words_bind(self.info.get("share_rule"))
         self.out_meta = [
             ((o.shape[0] // 16,) + tuple(o.shape[1:]), torch_dtype(o.dtype))
             for o in stored.out_avals
@@ -2493,6 +2644,8 @@ class CutOp(ProgramOp):
                 # donated pool's output must be the pool's own buffer (the
                 # module's alias entries), so set_ only refreshes the handle.
                 before = [xs[i].untyped_storage().data_ptr() for _, i in wb]
+                if me.words_tap is not None:
+                    me._share_words_read(xs)
                 if me.tap is not None:
                     me._tap_before(xs)
                 outs = list(callable_(*xs))
@@ -2556,6 +2709,8 @@ class CutOp(ProgramOp):
                     fresh.update(me._fresh_experts(xs, fresh_layers))
             if fresh:
                 xs = [fresh.get(i, x) for i, x in enumerate(xs)]
+            if me.words_tap is not None:
+                me._share_words_read(xs)
             if me.tap is not None:
                 me._tap_before(xs)
             pre = None
@@ -3230,6 +3385,25 @@ class CutOp(ProgramOp):
                 logger.info("%s", swallow_line(name, rec))
             logger.info("%s", mx.served_gate(rec, name)[1])
 
+    def _share_rule_line(self, rows, read, want, source) -> None:
+        """Logs SHARE_RULE read / expected at bind, every bucket: the deal the
+        key records (`read`: its sidecar's share_rule record, or the builder's
+        where the step is lowered here, which its sidecar then records)
+        against the one the bucket's fill spec names (`want`, adapter_rule;
+        None for both where the index takes every request), and refuses the
+        step where they differ. The bucket's fill then lays the key's rule:
+        it is written into the op's fill spec (the builder's spec names only
+        "group_extent"), and no env or default picks it."""
+        got = None if read is None else read.get("rule")
+        self.info["share_rule_bind"] = {"read": got, "expected": want, "from": source}
+        line = f"SHARE_RULE read {got} expected {want}"
+        if self.rank == 0:
+            logger.info("cut step b%d: %s (%s)", rows, line, source)
+        if got != want:
+            raise ValueError(f"cut step b{rows}: {line} ({source})")
+        if got is not None:
+            self.spec = {**self.spec, "share_rule": got}
+
     def _lowered_step(self, sv, jit_fn, avals, donate):
         """The step traced and lowered once, or loaded from the map's export
         folder when an earlier bind of the same step wrote it there."""
@@ -3296,6 +3470,9 @@ class CutOp(ProgramOp):
         self.info["parts_signed"] = "parts" in inputs
         check_share_rule(rule, self.spec, rows)
         self.info["share_rule"] = rule
+        want_rule = adapter_rule(self.spec)
+        if want_rule == SO.RULE_GROUPS:
+            check_share_order_file(rows, self.rank)
         self.info["arith_form"] = check_form(form, name, rows)
         want = expected_key(envs.TPU_MK_CUT_EXPECT_KEY, rows)
         if want is not None and name != want:
@@ -3320,6 +3497,7 @@ class CutOp(ProgramOp):
             self.export_meta = self.export_side = got[1]
             # The rule the stored step was lowered under, as its sidecar has it.
             side_rule = got[1].get("inputs", {}).get("share_rule")
+            self._share_rule_line(rows, side_rule, want_rule, "sidecar")
             if side_rule != rule:
                 raise ValueError(
                     f"cut step b{rows}: export {name}'s sidecar records share "
@@ -3338,6 +3516,7 @@ class CutOp(ProgramOp):
             if side_off:
                 self.info["side_effects"] = "off, checked when stored"
             return stored
+        self._share_rule_line(rows, rule, want_rule, "builder record")
         check = None
         if side_off:
             # Without side effects XLA may drop or reorder a kernel no output
@@ -3598,6 +3777,121 @@ class CutOp(ProgramOp):
                     )
                 )
         return out
+
+    def _share_words_bind(self, rule: dict | None) -> None:
+        """Places each reader of the share bounds (the key's share_rule
+        "readers" under "group_extent") among the call's operands: a table
+        of its own, or a member of a pack the call takes (the step pack, or
+        a static pack such as the one holding the picks extent tables) at its
+        offset there. A reader the call does not take, or a word past its
+        table, refuses the step."""
+        self.share_readers = None
+        if rule is None or rule.get("rule") != SO.RULE_GROUPS:
+            return
+        rows = self.spec["rows"]
+        pos = {r[0]: i for i, r in enumerate(self.roles)}
+        packed: dict[str, tuple[str, int, int]] = {}
+        if self.step_pack is not None and STEP_PACK in pos:
+            off = 0
+            for n, ln in self.step_pack["members"]:
+                packed[n] = (STEP_PACK, off, ln)
+                off += ln
+        for n, (p, off, ln) in (getattr(self, "pack_tables", None) or {}).items():
+            if n not in packed and p in pos:
+                packed[n] = (p, off, ln)
+        out: dict[str, list] = {}
+        bad = []
+        for c, recs in sorted(rule["readers"].items()):
+            if c not in self.share_positions:
+                raise ValueError(
+                    f"cut step b{rows}: share readers of kind {c}, which the fill "
+                    "spec does not split"
+                )
+            for r in recs:
+                t, w = r["table"], int(r["word"])
+                if t in packed and w < packed[t][2]:
+                    at = (pos[packed[t][0]], packed[t][1] + w)
+                elif t in pos and t not in packed and w < self._operand_words(pos[t]):
+                    at = (pos[t], w)
+                else:
+                    bad.append(f"{t}[{w}]")
+                    continue
+                out.setdefault(c, []).append((dict(r), *at))
+        if bad:
+            raise ValueError(
+                f"cut step b{rows}: share readers {bad} are no word of the "
+                "step's operands or its step pack"
+            )
+        self.share_readers = out
+        self._share_words_fn = builder_share_words()
+        self.info["share_readers"] = {c: len(v) for c, v in out.items()}
+
+    def _operand_words(self, i: int) -> int:
+        """Elements of the call's operand i on this rank."""
+        a = self.args[i]
+        return int(a.numel()) if a is not None else _numel(self.roles[i][3])
+
+    def arm_share_words(self) -> None:
+        """Arms the next call's read of every share reader's word as the op
+        takes it (`_share_words_read`), where the step lays the deal's
+        bounds."""
+        if self.share_readers:
+            self.words_tap = {}
+
+    def _share_words_read(self, xs: list[torch.Tensor]) -> None:
+        """Every share reader's word as the op takes it, before the first
+        part (host copies, one gather an operand)."""
+        tap = self.words_tap
+        if tap is None or "read" in tap or not self.share_readers:
+            return
+        want: dict[int, list[int]] = {}
+        for recs in self.share_readers.values():
+            for _r, i, k in recs:
+                want.setdefault(i, []).append(k)
+        got = {}
+        for i, ks in want.items():
+            idx = torch.tensor(ks, dtype=torch.long, device=xs[i].device)
+            vals = xs[i].reshape(-1)[idx].cpu().tolist()
+            got.update({(i, k): int(v) for k, v in zip(ks, vals)})
+        tap["read"] = got
+
+    def share_words_gate(self, bounds) -> tuple[bool, list[str]]:
+        """Each share reader's word the armed call took against what the
+        rank's share takes under the step's deal `bounds` (the builder's
+        decode_mla.share_words), as SHARE_WORDS lines (read / expected) and
+        one SHARE_WORDS_GATE line a kind; False where any differs or the
+        call read none. Disarms."""
+        tap, self.words_tap = self.words_tap, None
+        b = [int(x) for x in bounds]
+        if not self.share_readers:
+            return True, []
+        read = None if tap is None else tap.get("read")
+        if read is None:
+            return False, [
+                f"SHARE_WORDS_GATE rank {self.rank} REFUSED: the call read no "
+                f"share words (bounds={b})"
+            ]
+        ok, lines = True, []
+        T = int(self.spec["T"])
+        for c, recs in self.share_readers.items():
+            p = self.share_positions[c][self.rank]
+            want = self._share_words_fn([r for r, _i, _k in recs], b, p, T)
+            bad = 0
+            for r, i, k in recs:
+                t, w = r["table"], int(r["word"])
+                got, v = read[(i, k)], want[(t, w)]
+                bad += got != v
+                lines.append(
+                    f"SHARE_WORDS {c} rank {self.rank} share {p} {t}[{w}] read "
+                    f"{got} expected {v} {'ok' if got == v else 'DIFFER'}"
+                )
+            lines.append(
+                f"SHARE_WORDS_GATE {c} rank {self.rank} share {p} "
+                f"{'PASS' if not bad else 'REFUSED'} readers={len(recs)} "
+                f"differ={bad} bounds={b}"
+            )
+            ok = ok and not bad
+        return ok, lines
 
     def arm_tap(self, expect: dict) -> None:
         """Arms the next call's read of its entry operands (against `expect`,

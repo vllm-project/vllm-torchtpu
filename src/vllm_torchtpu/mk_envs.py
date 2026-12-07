@@ -225,6 +225,10 @@ if TYPE_CHECKING:
     # It changes the step program's graph only, which keeps its compile-cache
     # folder by name (MkEngine._build), so it stays out of the compile key.
     TPU_MK_CUT_SHARE_ORDER: bool = False
+    # A test leg whose buckets deal their requests over the index shares by
+    # different rules (the keys' share_rule): bound only with this set. A leg
+    # of record has one deal law, and its bind refuses buckets that differ.
+    TPU_MK_CUT_SHARE_RULES_MIXED: bool = False
     # Folder rank 0 dumps its XLA modules into ("": none), the modules whose
     # names TPU_MK_CUT_XLA_DUMP_RE matches; read before the first compile.
     TPU_MK_CUT_XLA_DUMP: str = ""
@@ -397,6 +401,9 @@ environment_variables: dict[str, Any] = {
     ),
     "TPU_MK_CUT_READBACK_AT": lambda: _live_counts("TPU_MK_CUT_READBACK_AT"),
     "TPU_MK_CUT_SHARE_ORDER": env_bool("TPU_MK_CUT_SHARE_ORDER", default=False),
+    "TPU_MK_CUT_SHARE_RULES_MIXED": env_bool(
+        "TPU_MK_CUT_SHARE_RULES_MIXED", default=False
+    ),
     "TPU_MK_CUT_XLA_DUMP": env_str("TPU_MK_CUT_XLA_DUMP", ""),
     "TPU_MK_CUT_DIGESTS": env_bool("TPU_MK_CUT_DIGESTS", default=True),
     "TPU_MK_CUT_DIGESTS_REF": env_str("TPU_MK_CUT_DIGESTS_REF", ""),

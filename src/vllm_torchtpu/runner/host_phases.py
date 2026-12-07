@@ -5,8 +5,10 @@
 ``begin_step()`` charges the time since the previous step's last mark to
 ``idle`` (engine core, IPC and scheduling between runner calls). Every N
 steps each rank logs p50 / p90 / mean microseconds per phase, so the ranks'
-host budgets can be compared without a profiler. A mark costs about a
-microsecond; with N=0 (the default) every call returns at once.
+host budgets can be compared without a profiler. ``nested(name, ns)`` records
+host time a caller measured inside a phase; it is logged after the phases,
+outside their total. A mark costs about a microsecond; with N=0 (the default)
+every call returns at once.
 """
 
 import time
@@ -23,6 +25,7 @@ _last: int | None = None
 # Called as hook(name, start_ns, end_ns) for every mark (host_admit_probe).
 _hook = None
 _samples: dict[str, list[int]] = {}
+_nested: dict[str, list[int]] = {}
 _steps = 0
 _rank = -1
 
@@ -67,6 +70,21 @@ def mark(name: str) -> None:
     _last = now
 
 
+def nested(name: str, ns: int) -> None:
+    """Records `ns` of host time spent inside the current phase as `name`."""
+    if not _EVERY:
+        return
+    _nested.setdefault(name, []).append(int(ns))
+
+
+def _stats(values: list[int]) -> str:
+    v = np.asarray(values, dtype=np.float64) / 1e3
+    return (
+        f"{np.percentile(v, 50):.0f}/{np.percentile(v, 90):.0f}/"
+        f"{float(v.sum()) / _EVERY:.0f}"
+    )
+
+
 def _report() -> None:
     parts = []
     total = 0.0
@@ -77,12 +95,15 @@ def _report() -> None:
         parts.append(
             f"{name}={np.percentile(v, 50):.0f}/{np.percentile(v, 90):.0f}/{mean:.0f}"
         )
+    within = " ".join(f"{n}={_stats(v)}" for n, v in _nested.items())
     logger.info(
         "HOSTPHASES rank=%d steps=%d per-step host us (p50/p90/mean-per-step) "
-        "total_mean=%.0f %s",
+        "total_mean=%.0f %s%s",
         _rank,
         _steps,
         total,
         " ".join(parts),
+        f" within: {within}" if within else "",
     )
     _samples.clear()
+    _nested.clear()

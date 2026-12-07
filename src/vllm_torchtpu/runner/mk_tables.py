@@ -31,7 +31,9 @@ Every shape is fixed by the bucket and the width cap, and rows past the live
 ones are padding: position 0, request -1, no page write.
 
 `share_order` (TPU_MK_CUT_SHARE_ORDER) is the order in which the cut step's
-index shares take a step's requests, balanced by index scan tiles; `permute_step`
+index shares take a step's requests, balanced by index scan tiles; under a key
+that deals by "group_extent", `ShareScan.deal` gives the order and each share's
+first slot (the bounds the order operand carries after its maps). `permute_step`
 lays the step's tokens, positions and metadata in that order before
 `fill_tables`, and `restore_rows` puts the op's output rows back in batch
 order.
@@ -56,6 +58,13 @@ from typing import Any
 
 import numpy as np
 import torch
+
+from vllm_torchtpu.runner import share_deal_fast as SDF
+from vllm_torchtpu.runner import share_order as SO
+from vllm_torchtpu.runner.share_order import scan_tiles as scan_tiles
+from vllm_torchtpu.runner.share_order import share_bounds as share_bounds
+from vllm_torchtpu.runner.share_order import share_caps as share_caps
+from vllm_torchtpu.runner.share_order import share_order as share_order
 
 # Rows a verify request carries: its last accepted token plus K = 3 drafts.
 ROWS_PER_REQ = 4
@@ -616,72 +625,13 @@ def check_counts(
 # ---------------------------------------------------------------- share order
 
 # The cut step splits its index's requests over the ranks that hold the same
-# keys: share p takes the live requests p x ireq onward, ireq at most
-# (mk_program.fill). `scan_tiles`, `share_caps` and `share_order` are a copy
-# of serving-roofline bottomup/compose/share_order.py, where the rule is
-# defined; tests/runner/test_mk_engine.py compares the two.
-
-
-def scan_tiles(keys: int, kg: int, world: int, il: int) -> int:
-    """A request's index scan tiles, the indexer's table rule (ceil(owned /
-    kg) a request, mk_program.fill's R_NITILES): of the `keys` positions its
-    scan streams, the most any member of a DCP group of `world` owns at `il`
-    positions a turn (member 0's), in tiles of `kg`. `keys` is the request's
-    cached length where the index is written at the cuts (the kind's
-    `own_scan`), else its sequence with the step's rows. A share's sum is the
-    tiles its busiest member scans, and every rank of the group gives the
-    same count."""
-    keys, il = int(keys), int(il)
-    cyc = max(1, int(world)) * il
-    owned = keys // cyc * il + min(keys % cyc, il)
-    return -(-owned // int(kg))
-
-
-def share_caps(live: int, ireq: int) -> list[int]:
-    """Each share's slots in the live prefix: share p holds live requests
-    p x ireq onward, at most ireq of them."""
-    if ireq <= 0:
-        raise ValueError(f"ireq {ireq}: a share takes at least one request")
-    return [
-        min(int(ireq), int(live) - p * int(ireq))
-        for p in range(-(-int(live) // int(ireq)))
-    ]
-
-
-def share_order(tiles: Sequence[int], ireq: int) -> list[int]:
-    """The live requests in the order the shares take them: `order[k]` is the
-    batch index of the request at slot k. `tiles`: each live request's index
-    scan tiles (`scan_tiles`), in batch order; `ireq`: the requests a share
-    takes.
-
-    The requests are taken by tiles, most first and stable, each into the
-    share with the fewest tiles so far that still has a slot in the live
-    prefix (the lowest such share on a tie). Requests of equal tiles then
-    take the slots given to their tile count in batch order, so a step whose
-    requests all scan equal tiles keeps its batch order."""
-    n, ireq = len(tiles), int(ireq)
-    tl = [int(x) for x in tiles]
-    caps = share_caps(n, ireq)
-    shares = range(len(caps))
-    work, used = [0] * len(caps), [0] * len(caps)
-    slot_tiles = [0] * n
-    for i in sorted(range(n), key=lambda i: (-tl[i], i)):
-        best = -1
-        for p in shares:
-            if used[p] < caps[p] and (best < 0 or work[p] < work[best]):
-                best = p
-        slot_tiles[best * ireq + used[best]] = tl[i]
-        used[best] += 1
-        work[best] += tl[i]
-    by_tiles: dict[int, list[int]] = {}
-    for i in range(n):
-        by_tiles.setdefault(tl[i], []).append(i)
-    taken = dict.fromkeys(by_tiles, 0)
-    order = []
-    for v in slot_tiles:
-        order.append(by_tiles[v][taken[v]])
-        taken[v] += 1
-    return order
+# keys. Under "scan_tiles" share p takes the live requests p x ireq onward,
+# ireq at most; under "group_extent" share p takes the slots bounds[p] ..
+# bounds[p + 1] - 1 of the live prefix, the bounds a run-time operand
+# (mk_program.fill). The rules are serving-roofline's
+# bottomup/compose/share_order.py, kept byte for byte as share_order.py
+# beside this file (tests/runner/test_mk_share_deal.py pins its sha256 and
+# CutOp.bind compares it with the program root's under "group_extent").
 
 
 @dataclasses.dataclass(frozen=True)
@@ -695,14 +645,47 @@ class ShareScan:
     T: int  # rows a request
     world: int  # DCP group size
     il: int  # positions a DCP member owns a turn
+    rule: str = SO.RULE  # the deal's rule (share_order.RULES)
+    shares: int = 0  # share ranks under "group_extent" (the bounds' words less 1)
+
+    def keys(self, seqs: Sequence[int]) -> list[int]:
+        """Each request's scanned positions from its sequence length (the
+        step's rows included): the cached length under own_scan, else the
+        sequence (share_order.scan_tiles' keys)."""
+        off = self.T if self.own_scan else 0
+        return [int(s) - off for s in seqs]
 
     def tiles(self, seqs: Sequence[int]) -> tuple[int, ...]:
         """Each request's scan tiles from its sequence length (the step's
         rows included), as mk_program.fill lists them on DCP member 0."""
-        off = self.T if self.own_scan else 0
         return tuple(
-            scan_tiles(int(s) - off, self.kg, self.world, self.il) for s in seqs
+            scan_tiles(k, self.kg, self.world, self.il) for k in self.keys(seqs)
         )
+
+    def deal(self, seqs: Sequence[int]) -> tuple[list[int], list[int]]:
+        """The "group_extent" deal of the live requests (sequence lengths
+        `seqs` in batch order) over the shares: (order, bounds), `order[k]`
+        the batch index at slot k, share p holding slots bounds[p] ..
+        bounds[p + 1] - 1 (share_order.deal; share_deal_fast.share_deal, the
+        same deal compiled, once warmed)."""
+        if self.rule != SO.RULE_GROUPS:
+            return SO.deal(
+                self.rule,
+                self.keys(seqs),
+                kg=self.kg,
+                world=self.world,
+                il=self.il,
+                ireq=self.ireq,
+                shares=self.shares,
+            )
+        return SDF.deal_keys(
+            self.keys(seqs), self.world, self.il, self.ireq, self.shares
+        )
+
+    def prefix_bounds(self, live: int) -> list[int]:
+        """The bounds of `live` requests in the live-prefix shares (share p
+        from slot p x ireq), the deal of a step left in batch order."""
+        return share_bounds(share_caps(live, self.ireq), self.shares)
 
 
 def share_scan(spec: dict) -> ShareScan | None:
@@ -710,7 +693,10 @@ def share_scan(spec: dict) -> ShareScan | None:
     it splits a step's requests over the ranks holding the same keys (a DSA
     kind with its picks gather and fewer requests a share than the step's),
     else None. One order serves every such kind, so they take the same
-    requests a share and count their tiles alike."""
+    requests a share and count their tiles alike. The rule is the spec's
+    "share_rule" (written only under "group_extent"), and its share ranks
+    those of S1b's run-time shares where the spec lays them, else the fewest
+    shares of ireq that hold the step's requests."""
     got = {
         (int(d["ireq"]), int(d["kg"]), bool(d.get("own_scan")))
         for d in (spec.get("dsa") or {}).values()
@@ -720,25 +706,60 @@ def share_scan(spec: dict) -> ShareScan | None:
         raise ValueError(
             f"index kinds split requests as (ireq, kg, own_scan) {sorted(got)}"
         )
+    rule = spec.get("share_rule", SO.RULE)
+    if rule not in SO.RULES:
+        raise ValueError(f"share rule {rule!r}: one of {list(SO.RULES)}")
     if not got:
+        if rule != SO.RULE:
+            raise ValueError(
+                f"share rule {rule!r} where no index kind splits its requests"
+            )
         return None
     ireq, kg, own_scan = got.pop()
+    shares = 0
+    if rule != SO.RULE:
+        s1b = {
+            int(d["shares"]) for d in (spec.get("s1b") or {}).values() if "shares" in d
+        }
+        if len(s1b) > 1:
+            raise ValueError(f"S1b kinds lay {sorted(s1b)} run-time shares")
+        shares = s1b.pop() if s1b else -(-int(spec["reqs"]) // ireq)
+        if shares * ireq < int(spec["reqs"]):
+            raise ValueError(
+                f"{shares} shares of {ireq} requests hold fewer than the step's "
+                f"{spec['reqs']}"
+            )
     return ShareScan(
-        ireq, kg, own_scan, int(spec["T"]), int(spec["world"]), int(spec["il"])
+        ireq,
+        kg,
+        own_scan,
+        int(spec["T"]),
+        int(spec["world"]),
+        int(spec["il"]),
+        rule,
+        shares,
     )
 
 
-def order_operand(order: Sequence[int], reqs: int) -> np.ndarray:
-    """The step's order operand, int32 [2 x reqs]: the batch request at each
-    slot (`order` for the live ones, the rest in place), then each batch
-    request's slot."""
+def order_operand(
+    order: Sequence[int], reqs: int, bounds: Sequence[int] | None = None
+) -> np.ndarray:
+    """The step's order operand, int32 [2 x reqs] (+ shares + 1): the batch
+    request at each slot (`order` for the live ones, the rest in place), then
+    each batch request's slot, then under "group_extent" the deal's `bounds`
+    (each share's first slot and the live count)."""
     src = [int(q) for q in order] + list(range(len(order), int(reqs)))
     if sorted(src) != list(range(int(reqs))):
         raise ValueError(f"order {list(order)}: not a permutation of the live requests")
     back = [0] * len(src)
     for k, q in enumerate(src):
         back[q] = k
-    return np.asarray(src + back, np.int32)
+    if bounds is None:
+        return np.asarray(src + back, np.int32)
+    b = [int(x) for x in bounds]
+    if b[0] != 0 or b[-1] != len(order) or any(x > y for x, y in zip(b, b[1:])):
+        raise ValueError(f"bounds {b}: not the shares of {len(order)} live requests")
+    return np.asarray(src + back + b, np.int32)
 
 
 def order_rows(
@@ -1222,10 +1243,19 @@ class GuardFlags:
         words: dict[str, int],
         members: int,
         ranks: int,
+        shares: dict[str, tuple[int, list[int]]] | None = None,
     ) -> None:
         missing = [w for w in GUARD_WORDS if w not in words]
         if missing:
             raise ValueError(f"guard rows name no place for words {missing}")
+        # The guards of a kind whose index splits its requests over share
+        # ranks: {guard: (ireq, each rank's share)}. Such a guard's request
+        # word is the share's request j, step slot bounds[p] + j (p x ireq + j
+        # under the live-prefix shares).
+        self.shares = {
+            str(n): (int(q), [int(x) for x in ps])
+            for n, (q, ps) in (shares or {}).items()
+        }
         self.names = [str(n) for n in names]
         self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
         self.words = {w: int(words[w]) for w in GUARD_WORDS}
@@ -1249,13 +1279,20 @@ class GuardFlags:
         return hit
 
     def hits(
-        self, rows, rank: int | None = None, order: Sequence[int] | None = None
+        self,
+        rows,
+        rank: int | None = None,
+        order: Sequence[int] | None = None,
+        bounds: Sequence[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Each raised guard row as a record: its kind, guard, layer and
         ordinal, rank and member, the requests past their tiles, the first
         one's slot (its batch index under the step's share order `order`),
         index row, visible extent, bound and context length. `rows` holds
-        every rank's rows in rank order, or with `rank` that rank's alone."""
+        every rank's rows in rank order, or with `rank` that rank's alone.
+        A guard of a split index (`shares`) records its share's request j:
+        its slot is the share's first slot (`bounds[p]`, the step's deal, or
+        p x ireq where None) plus j, and the record names the share and j."""
         a = np.asarray(rows)
         n, ranks = len(self.names), self.ranks if rank is None else 1
         if a.ndim != 2 or a.shape[0] != ranks * n or a.shape[1] < self.n_words:
@@ -1271,6 +1308,12 @@ class GuardFlags:
             o = int(a[i, j, w["ordinal"]])
             ls = self.layers[name]
             slot = int(a[i, j, w["req"]])
+            share = None
+            if name in self.shares and slot >= 0:
+                ireq, ps = self.shares[name]
+                sp = ps[p]
+                share = {"share": sp, "share_req": slot}
+                slot += int(bounds[sp]) if bounds is not None else sp * ireq
             req = slot
             if order is not None and 0 <= slot < len(order):
                 req = int(order[slot])
@@ -1290,19 +1333,26 @@ class GuardFlags:
                     "bound": int(a[i, j, w["bound"]]),
                     "ctx": int(a[i, j, w["ctx"]]),
                     "checks": [c for c, k in self.checks.items() if a[i, j, k] != 0],
+                    **(share or {}),
                 }
             )
         return out
 
     def faults(
-        self, rows, rank: int | None = None, order: Sequence[int] | None = None
+        self,
+        rows,
+        rank: int | None = None,
+        order: Sequence[int] | None = None,
+        bounds: Sequence[int] | None = None,
     ) -> list[str]:
         """Each raised guard row as a line (`hits`)."""
         out = []
-        for h in self.hits(rows, rank, order):
+        for h in self.hits(rows, rank, order, bounds):
             req = f"request {h['request']}"
             if order is not None:
                 req += f" (slot {h['slot']})"
+            if "share" in h:
+                req += f" (share {h['share']} request {h['share_req']})"
             out.append(
                 f"kind {h['kind']} layer {h['layer']} (ordinal {h['ordinal']}, "
                 f"{h['guard']}), rank {h['rank']} member {h['member']}: {req}, "
@@ -2090,12 +2140,18 @@ class StepFlags:
         return self._raised(a.reshape(self.ranks, self.rows, a.shape[-1]))
 
     def _faults(
-        self, flags, rank: int | None, order: Sequence[int] | None = None
+        self,
+        flags,
+        rank: int | None,
+        order: Sequence[int] | None = None,
+        bounds: Sequence[int] | None = None,
     ) -> tuple[list[str], list[str], list[str], list[str]]:
         u, o, g, c = self._split(flags, self.ranks if rank is None else 1)
         bad_u = self.union.faults(u, rank) if self.union is not None else []
         bad_o = self.own.faults(o, rank, order) if self.own is not None else []
-        bad_g = self.guard.faults(g, rank, order) if self.guard is not None else []
+        bad_g = (
+            self.guard.faults(g, rank, order, bounds) if self.guard is not None else []
+        )
         bad_c = self.core.faults(c, rank) if self.core is not None else []
         return bad_u, bad_o, bad_g, bad_c
 
@@ -2113,14 +2169,18 @@ class StepFlags:
         return bad_g + bad_u + bad_c + bad_o + bad_q
 
     def guard_hits(
-        self, flags, rank: int | None = None, order: Sequence[int] | None = None
+        self,
+        flags,
+        rank: int | None = None,
+        order: Sequence[int] | None = None,
+        bounds: Sequence[int] | None = None,
     ) -> list[dict[str, Any]]:
         """The raised guard rows as records (`GuardFlags.hits`): every rank's,
         or with `rank` that rank's alone."""
         if self.guard is None:
             return []
         g = self._split(flags, self.ranks if rank is None else 1)[2]
-        return self.guard.hits(g, rank, order)
+        return self.guard.hits(g, rank, order, bounds)
 
     def core_hits(self, flags, rank: int | None = None) -> list[dict[str, Any]]:
         """The raised core flags as records (`CoreFlags.hits`): every rank's,
@@ -2141,6 +2201,7 @@ class StepFlags:
         entry=None,
         stamp: int | None = None,
         quarantined: list[dict[str, Any]] | None = None,
+        bounds: Sequence[int] | None = None,
     ) -> str | None:
         """Raises IndexGuardRaised (a guard row raised: the step's tables are
         short for a request), else UnionOverflow (the union's rows raised),
@@ -2157,7 +2218,9 @@ class StepFlags:
         step's `stamp`: the quarantine rows are read under that stamp
         (QuarFlags.named), and requests they or the entry mask name are
         appended to it as QuarFlags.named's records instead of raising
-        RowQuarantined. Every other raise is unchanged."""
+        RowQuarantined. Every other raise is unchanged. `bounds`: the step's
+        share deal under "group_extent", by which a split index's guard names
+        its slot (GuardFlags.hits)."""
         a = np.asarray(flags)
         if a.ndim != 2 or a.shape[0] != self.ranks * self.rows:
             raise ValueError(
@@ -2176,7 +2239,7 @@ class StepFlags:
                 self.quar_rows(flags), live_rows, order, req_ids, entry, stamp
             )
         if self._raised_other(a) or defects or (named and quarantined is None):
-            bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order)
+            bad_u, bad_o, bad_g, bad_c = self._faults(flags, None, order, bounds)
             bad_q = QuarFlags.lines(named, order is not None)
             parts = (
                 ([_guard_message(bad_g, where)] if bad_g else [])

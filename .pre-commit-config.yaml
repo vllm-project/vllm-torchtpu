@@ -122,6 +122,8 @@ repos:
     args: [--fix]
     language: script
     types: [text]
+    # The megakernel builder's rule file, kept byte for byte (pyproject.toml).
+    exclude: ^src/vllm_torchtpu/runner/share_order\.py$
   - id: check-filenames
     name: Check for spaces in all filenames
     entry: bash
