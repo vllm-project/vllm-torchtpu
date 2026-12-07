@@ -1182,6 +1182,8 @@ class Qwen4ExpBackbone(nn.Module):
                             compressed_block_table,
                         )
                     continue
+                # Megakernel steps are uniform verify windows (the driver's gate),
+                # so the PLE conv may take the bounded op (PLE_DECODE_BOUNDED).
                 hidden = layers[group[0]].apply_ple(
                     hidden,
                     ids64,
@@ -1191,6 +1193,7 @@ class Qwen4ExpBackbone(nn.Module):
                     context_lens,
                     ple_raw if group[0] == self.host_ple_index else None,
                     ple_combined_raw=combined.get(group[0]),
+                    uniform_windows=True,
                 )
                 hidden = segment_call.head(h, hidden)
         else:
@@ -1297,6 +1300,7 @@ class Qwen4ExpBackbone(nn.Module):
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         for h, group in enumerate(segment_call.head_groups):
+            # Uniform verify windows, as in `forward_segments`.
             hidden = layers[group[0]].apply_ple(
                 hidden,
                 ids64,
@@ -1306,10 +1310,12 @@ class Qwen4ExpBackbone(nn.Module):
                 context_lens,
                 ple_raw if group[0] == self.host_ple_index else None,
                 ple_combined_raw=combined.get(group[0]),
+                uniform_windows=True,
             )
             hidden = segment_call.head(h, hidden)
         hidden = whole(hidden, positions, query_start_loc, context_lens)
-        if getattr(whole, "tail", False):  # VLLM_TPU_MK_WHOLE_L47: L47 ran in the call
+        if getattr(whole, "tail", False) or getattr(whole, "l47f", False):
+            # VLLM_TPU_MK_WHOLE_L47 / _WHOLE_L45 / _L47_FOLD: L47 ran in the call.
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
             mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
             if self.emit_mtp_hidden:
@@ -1320,21 +1326,38 @@ class Qwen4ExpBackbone(nn.Module):
             i for i, layer in enumerate(layers) if layer.layer_type == "full_attention"
         ]
         last = layers[qsa_layers[-1]]
-        metadata = QSAMetadata(
-            query_start_loc,
-            context_lens,
-            state_slots,
-            main_block_table,
-            compressed_block_table,
-        )
-        cap = getattr(segment_call, "attention_rows", 0)  # as forward_segments
-        in_kernel = bool(cap) and int(hidden.shape[0]) <= cap
-        block, _ = last.attn_hyper_connection.mix(hidden, small_rows=True)
-        if in_kernel:
-            attention = last.self_attn.select_for_kernel(block, positions64, metadata)
+        n_mk = getattr(segment_call, "n_seg", len(qsa_layers))
+        if len(qsa_layers) - 1 >= n_mk:
+            hidden = last(
+                hidden,
+                positions64,
+                ids64,
+                query_start_loc,
+                ngram_context,
+                state_slots,
+                context_lens,
+                valid_tokens,
+                main_block_table,
+                compressed_block_table,
+            )
         else:
-            attention = last.self_attn.attend(block, positions64, metadata)
-        hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
+            metadata = QSAMetadata(
+                query_start_loc,
+                context_lens,
+                state_slots,
+                main_block_table,
+                compressed_block_table,
+            )
+            cap = getattr(segment_call, "attention_rows", 0)  # as forward_segments
+            in_kernel = bool(cap) and int(hidden.shape[0]) <= cap
+            block, _ = last.attn_hyper_connection.mix(hidden, small_rows=True)
+            if in_kernel:
+                attention = last.self_attn.select_for_kernel(
+                    block, positions64, metadata
+                )
+            else:
+                attention = last.self_attn.attend(block, positions64, metadata)
+            hidden = segment_call(len(qsa_layers) - 1, hidden, attention)
         mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
         if (
             with_pre_last
