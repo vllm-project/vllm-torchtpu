@@ -964,6 +964,8 @@ class TPUWorker(WorkerBase):
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
+        if envs.VLLM_TPU_LOAD_GC_TRIM:
+            gc.collect()
         _release_free_host_heap()
         # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace

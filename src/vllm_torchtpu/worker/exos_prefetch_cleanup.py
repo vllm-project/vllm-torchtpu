@@ -70,6 +70,18 @@ def is_safe_exos_prefetch_dir(
     return _matches(norm, prefix) and _matches(real, real_prefix)
 
 
+def _read_mem_available_mb() -> float:
+    """Return host ``MemAvailable`` in MiB from ``/proc/meminfo`` (0.0 if unavailable)."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
 def release_free_host_heap() -> None:
     """Return freed Python/C++ allocator pages to the OS before KV host alloc."""
     gc.collect()
@@ -159,6 +171,15 @@ def cleanup_exos_prefetch_after_load(
     if active_barrier is not None:
         active_barrier()
 
+    mem_before_mb = _read_mem_available_mb() if local_rank == 0 else 0.0
+    if local_rank == 0:
+        logger.info(
+            "[exos-prefetch] pre-unlink MemAvailable=%.1f MiB (%.2f GiB) dir=%s",
+            mem_before_mb,
+            mem_before_mb / 1024.0,
+            prefetch_dir,
+        )
+
     removed = False
     if local_rank == 0:
         if os.path.isdir(prefetch_dir):
@@ -188,5 +209,15 @@ def cleanup_exos_prefetch_after_load(
         release_heap_fn()
     else:
         release_free_host_heap()
+
+    if local_rank == 0:
+        mem_after_mb = _read_mem_available_mb()
+        logger.info(
+            "[exos-prefetch] post-unlink MemAvailable=%.1f MiB (%.2f GiB, delta=%+.1f MiB) removed=%s",
+            mem_after_mb,
+            mem_after_mb / 1024.0,
+            mem_after_mb - mem_before_mb,
+            removed,
+        )
 
     return removed

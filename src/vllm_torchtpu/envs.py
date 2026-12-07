@@ -281,6 +281,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GC_GEN2_PERIOD_S: float = 0.0
     VLLM_TPU_GC_CENSUS: str = ""
     VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS: bool = False
+    VLLM_TPU_LOAD_GC_TRIM: bool = False
     VLLM_TPU_DRAFT_TOP_TOKENS: bool = False
     VLLM_TPU_VERIFY_FUSED: bool = False
     VLLM_TPU_DRAFT_SEED_FUSED: bool = False
@@ -1950,6 +1951,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS": env_bool(
         "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", default=False
     ),
+    # Run gc.collect() immediately before _release_free_host_heap() after
+    # load_model() so unreachable cyclic staging buffers return to the OS.
+    "VLLM_TPU_LOAD_GC_TRIM": env_bool("VLLM_TPU_LOAD_GC_TRIM", default=False),
     # Greedy draft tokens come from the vocabulary-parallel argmax
     # (runner/greedy_top_tokens.py) without gathering full draft logits.
     "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),

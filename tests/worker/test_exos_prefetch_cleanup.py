@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import sys
 import threading
@@ -265,3 +266,82 @@ def test_moe_decode_padding_mask_requires_skip_padded_tokens(monkeypatch):
 
         monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
         assert declined_fn() is None
+
+
+def test_exos_prefetch_logs_mem_available_before_and_after(
+    monkeypatch, tmp_path, caplog
+):
+    """Verify local_rank 0 logs MemAvailable at INFO level both before and after unlink."""
+    import logging
+    from vllm_torchtpu.worker import exos_prefetch_cleanup as epc
+
+    base_prefix = str(tmp_path / "exos-model-prefetch")
+    prefetch_dir = f"{base_prefix}-prefill"
+    os.makedirs(prefetch_dir, exist_ok=True)
+    with open(os.path.join(prefetch_dir, "shard.safetensors"), "wb") as f:
+        f.write(b"x" * 1024)
+
+    monkeypatch.setenv("VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD", "1")
+    monkeypatch.setenv("EXOS_MODEL_PREFETCH_DIR", prefetch_dir)
+    samples = iter([120000.0, 305600.0])
+    monkeypatch.setattr(epc, "_read_mem_available_mb", lambda: next(samples))
+
+    with caplog.at_level(logging.INFO, logger=epc.__name__):
+        removed = epc.cleanup_exos_prefetch_after_load(
+            local_rank=0,
+            use_dist_barrier=False,
+            release_heap_fn=lambda: None,
+            _allowed_prefix=base_prefix,
+        )
+
+    assert removed is True
+    msgs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "pre-unlink MemAvailable=120000.0 MiB" in msgs
+    assert "post-unlink MemAvailable=305600.0 MiB" in msgs
+    assert "delta=+185600.0 MiB" in msgs
+
+
+def test_load_gc_trim_default_off_and_dual_pd_connector(monkeypatch):
+    """Verify VLLM_TPU_LOAD_GC_TRIM default-OFF registration and dual pd_connector shim."""
+    monkeypatch.delenv("VLLM_TPU_LOAD_GC_TRIM", raising=False)
+    assert "VLLM_TPU_LOAD_GC_TRIM" in envs.environment_variables
+    assert envs.environment_variables["VLLM_TPU_LOAD_GC_TRIM"]() is False
+
+    worker_src = (REPO_ROOT / "src/vllm_torchtpu/worker/tpu_worker.py").read_text()
+    assert "if envs.VLLM_TPU_LOAD_GC_TRIM:" in worker_src
+
+    shim_path = (
+        REPO_ROOT / "src/vllm_torchtpu/models/vllm/qwen4_exp/pd_connector.py"
+    )
+    outer_path = REPO_ROOT / "src/vllm_torchtpu/models/qwen4_exp/pd_connector.py"
+    exp_path = (
+        REPO_ROOT
+        / "src/vllm_torchtpu/models/qwen4_exp/experimental/pd_connector.py"
+    )
+    assert shim_path.is_file() and outer_path.is_file() and exp_path.is_file()
+
+    fake_vllm_models = ModuleType("vllm_torchtpu.models.vllm")
+    fake_vllm_models.__path__ = [
+        str(REPO_ROOT / "src/vllm_torchtpu/models/vllm")
+    ]
+    fake_exp = ModuleType("vllm_torchtpu.models.qwen4_exp.experimental.pd_connector")
+    sentinel_cls = type("Qwen4ExpRaidenConnector", (), {})
+    fake_exp.Qwen4ExpRaidenConnector = sentinel_cls
+    fake_exp_pkg = ModuleType("vllm_torchtpu.models.qwen4_exp.experimental")
+    fake_exp_pkg.pd_connector = fake_exp
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.models.vllm", fake_vllm_models)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_torchtpu.models.qwen4_exp.experimental",
+        fake_exp_pkg,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_torchtpu.models.qwen4_exp.experimental.pd_connector",
+        fake_exp,
+    )
+    from vllm_torchtpu.models.vllm.qwen4_exp.pd_connector import (
+        Qwen4ExpRaidenConnector,
+    )
+
+    assert Qwen4ExpRaidenConnector is sentinel_cls

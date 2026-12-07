@@ -440,8 +440,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_GEN2_THRESHOLD",
     "VLLM_TPU_GC_GEN2_PERIOD_S",
     "VLLM_TPU_GC_CENSUS",
-    # Host-only weight-load knob: never affects compiled model graphs.
+    # Host-only weight-load and post-load tmpfs/heap cleanup knobs: never affect
+    # compiled model graphs.
     "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS",
+    "VLLM_TPU_LOAD_GC_TRIM",
+    "VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD",
     # Host-only spec-decode staging knob: never affects compiled model graphs.
     "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
     # Host-only VPS runtime, precompile-bound, PD prompt-tail, and prefix-cache

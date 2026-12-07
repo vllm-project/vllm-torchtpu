@@ -753,6 +753,8 @@ class TpuPlatform(Platform):
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
         "QWEN4_EXP_PACK_COMPRESSED_K_128",
+        "VLLM_TPU_LOAD_GC_TRIM",
+        "VLLM_TPU_UNLINK_EXOS_PREFETCH_AFTER_LOAD",
     ]
 
     @classmethod
