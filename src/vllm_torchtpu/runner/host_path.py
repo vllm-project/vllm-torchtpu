@@ -79,6 +79,58 @@ class GuardEvalSkipper:
             self.armed = False
             self._quiet = 0
 
+    def call(self, name: str, fn, *args):
+        """``fn(*args)`` for a compiled call that has no side effect before
+        Dynamo's cache lookup. A miss under the armed stance (a graph no
+        warm-up and no earlier step compiled) raises in the lookup, before
+        the program runs; then the stance is disarmed, the miss is logged
+        with what Dynamo guards on, and the same call runs again and compiles
+        the graph (the same values; the skipper re-arms after its quiet
+        steps). Every other error propagates."""
+        try:
+            return fn(*args)
+        except RuntimeError as e:
+            if not self.armed or SKIP_GUARD_MISS not in str(e):
+                raise
+            # The vLLM logger, so the line reaches the server log.
+            from vllm_torchtpu.logger import init_logger
+
+            init_logger(__name__).warning(
+                "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: %s missed every cache "
+                "entry under the armed stance; disarming and compiling it. "
+                "Call: %s",
+                name,
+                describe_call(args),
+            )
+            self.disarm()
+            return fn(*args)
+
+
+# The message Dynamo raises on a cache miss under skip_guard_eval_unsafe.
+SKIP_GUARD_MISS = "Recompilation triggered with skip_guard_eval_unsafe stance"
+
+
+def describe_call(args) -> str:
+    """What Dynamo guards on in a call: each tensor argument's shape, stride
+    and dtype, each other argument's value, and the global state (grad and
+    inference mode, intra-op threads, calling thread)."""
+    import threading
+
+    parts = []
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            parts.append(f"T{tuple(a.shape)}/{a.stride()}/{a.dtype}")
+        elif isinstance(a, (bool, int, float, str, type(None))):
+            parts.append(repr(a))
+        else:
+            parts.append(type(a).__name__)
+    return (
+        f"args=[{', '.join(parts)}] grad={torch.is_grad_enabled()} "
+        f"inference_mode={torch.is_inference_mode_enabled()} "
+        f"threads={torch.get_num_threads()} "
+        f"thread={threading.current_thread().name}"
+    )
+
 
 # --- TPU_HOST_KEEP_INPUT_MUTATIONS ------------------------------------------
 #
