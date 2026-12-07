@@ -115,6 +115,18 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     tile of several runs at its own width instead of the full one.
 #   (rls + one, 4-bit max-free, served-like unions of 9-35 pages a tile, kernel
 #   bench on one core: -0.3..-10% a call at T16..128.)
+#   qx: exchange order. The candidates' remote copy starts before the
+#     query heads' (the merge waits for the candidates, the attention for
+#     the queries), and the wait for the partner's query heads sits right
+#     before the attention body, so their copy runs under the merge and the
+#     work list. Issue / wait order only: bitwise.
+#   rk: the candidate merge ranks every real candidate at once
+#     (`msa_dcp._merge_kernel_rank_t`: independent compare-sums, not topk
+#     dependent max / min steps): `merge_candidates`' picks, ties and missing
+#     candidates included. Replaces `mt`'s merge when both are set.
+#   kr: the tiles' key rows by sublane-strided loads of each slot's rows,
+#     put side by side, instead of one single-row store per token row: the
+#     same [tiles, 8 * topk] rows. Bitwise.
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 #   pv1: the attention body's p @ v runs one dot a page, chained in the MXU
 #     result buffer (K16 "pv1": 16 fewer pops and adds a page). Not bitwise
@@ -130,7 +142,7 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
-    "one", "pv1", "g32",
+    "one", "pv1", "g32", "qx", "rk", "kr",
 )
 
 
@@ -241,6 +253,8 @@ _MUTATE_ES = False
 _MUTATE_PK = False
 # Tests: "rp" copies its window one table row past the start it records.
 _MUTATE_RP = False
+# Tests: "kr" gives each tile the key rows of the tile in the mirrored place.
+_MUTATE_KR = False
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
 
@@ -486,6 +500,9 @@ def _body(
     levers: frozenset = frozenset(),
     pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
     step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
+    exchange_late: bool = False,
+    merge_rank: bool = False,
+    key_rows_strided: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -564,7 +581,8 @@ def _body(
         q_all[theirs] = q_ref[...]
         if not given:
             cand_all[other] = cand_ref[...]
-    if xin:
+
+    def send_q():
         _remote(
             q_ref,
             q_all.at[peer_slot],
@@ -574,6 +592,9 @@ def _body(
             other,
             interpret,
         ).start()
+
+    if xin and not exchange_late:
+        send_q()
     if xin and not given:
         _remote(
             cand_ref,
@@ -584,6 +605,8 @@ def _body(
             other,
             interpret,
         ).start()
+    if xin and exchange_late:  # "qx": behind the candidates the merge waits for
+        send_q()
     if async_in is None:
         q_all[mine_heads] = q_ref[...]
         if not given:
@@ -594,7 +617,7 @@ def _body(
         own_c = pltpu.make_async_copy(cand_ref, cand_all.at[me], in_sems.at[1])
         own_q.start()
         own_c.start()
-    if xin:
+    if xin and not exchange_late:
         _wait(q_all.at[theirs], recv_sem.at[0])
     if xin and not given:
         _wait(cand_all.at[other], recv_sem.at[1])
@@ -611,7 +634,10 @@ def _body(
     elif "nomerge" in probes:
         sel_ref[...] = cand_all[me][:, topk:].astype(jnp.int32)
     else:
-        merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
+        if merge_rank:
+            merge = msa_dcp._merge_kernel_rank_t
+        else:
+            merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
         merge(cand_all, sel_ref, topk=topk)
     sel = sel_ref[...]
     if sel_out_ref is not None:
@@ -620,11 +646,25 @@ def _body(
     mine = (sel >= 0) & ((sel & 1) == me) & (base >= 0)
     keys = jnp.where(mine, base + (sel >> 1), -1)
     keys_ref[...] = keys
-    for t in range(num_tokens):
-        tile, slot = divmod(t, _BLOCK_Q)
-        rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
-            t : t + 1, :
-        ]
+    if key_rows_strided:
+        # "kr": each tile's keys on one row (slot-major): its slots' rows by
+        # sublane-strided loads, side by side.
+        key_rows = jnp.concatenate(
+            [
+                keys_ref[pl.ds(slot, tiles, stride=_BLOCK_Q), :]
+                for slot in range(_BLOCK_Q)
+            ],
+            axis=1,
+        )
+        if _MUTATE_KR:
+            key_rows = key_rows[::-1]
+        rows_ref[...] = key_rows
+    else:
+        for t in range(num_tokens):
+            tile, slot = divmod(t, _BLOCK_Q)
+            rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
+                t : t + 1, :
+            ]
     for _ in range(2 if "wl2" in probes else 1):
         for _ in range(2 if "wlk2" in probes else 1):
             msa_attention_lse._work_list_kernel(
@@ -648,6 +688,11 @@ def _body(
         )
         extra.start()
         extra.wait()
+
+    if xin and exchange_late:
+        # "qx": the partner's query heads are first read here; their copy
+        # ran under the merge and the work list.
+        _wait(q_all.at[theirs], recv_sem.at[0])
 
     _SC.enter("x_att")
     # 3. The served attention body over all the step's tiles in one grid step.
@@ -1129,6 +1174,9 @@ def fused_attend_and_merge(
             rows=stream_rows,
             pair=pair,
             merge_t="mt" in opt,
+            **({"exchange_late": True} if "qx" in opt else {}),
+            **({"merge_rank": True} if "rk" in opt else {}),
+            **({"key_rows_strided": True} if "kr" in opt else {}),
             **({"early_send": True} if "es" in opt else {}),
             **({"tile_send": True} if "et" in opt and "es" not in opt else {}),
             **({"static_head": True} if "sh" in opt else {}),

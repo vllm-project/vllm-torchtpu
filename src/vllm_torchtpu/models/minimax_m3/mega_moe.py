@@ -34,6 +34,30 @@ With TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS (the served split-e4m3 shared expert)
 the kernel still computes the shared expert on bf16 activations: at least the
 split's precision, not its bits.
 
+TPU_MINIMAX_M3_MEGA_MOE_OPTS: kernel options (OPTIONS), each the same bits:
+gate_pre casts the router weight under the first all-reduce; shot1 / shot2 run
+the first / second all-reduce as one round (measured slower, j-bc81d93d); hier
+runs both all-reduces in-kernel with the served two-level protocol on the
+served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
+bits as the served two-level kernel there, not the flat one); wdma fetches the router and
+shared-expert weights in-kernel at entry from HBM-pinned operands, under the
+barrier and the first all-reduce, instead of XLA's serial VMEM operand copies
+(c4 microbench j-7bc6a784: -1.4 / -2.3 / -2.0 us/layer at T8 / T16 / T24),
+wdma_bar / wdma_ar1 start those DMAs after the barrier / under the first
+all-reduce's first round instead (each waited right before its use);
+gate_bf16 registers a bf16 copy of the router weight on each armed layer that
+both the served router and the kernel read (persist_bf16_router). Call-overhead
+options (M1, same bits): norank takes the rank from the device id (no rank
+scalar-prefetch operand; the rank tensor stays in the op's operand list); sdb
+skips the default device barrier ahead of the call (the kernel's own barrier
+round still orders the ranks); dsc / dbc drop Mosaic's semaphore / bounds
+checks. qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
+whose next decoder layer also runs Kernel A, the call also applies that layer's
+residual add + input RMSNorm and its qkv projection, chunk by chunk under the
+second all-reduce's all-gather, and returns (next qkv, residual stream); the
+next layer's attention starts from that qkv (attention.forward's qkv hook) and
+the model loop takes the stream as the aux hidden state.
+
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
 all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
 two-level one, whose pair sums round twice: TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS); the routed experts
@@ -44,6 +68,7 @@ XLA's fusions (tests/kernels/experimental/test_mega_moe_kernel.py).
 """
 
 import contextlib
+import re
 from typing import Any
 
 import jax
@@ -58,6 +83,8 @@ logger = init_logger(__name__)
 
 MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 48)  # kernel.MAX_ROWS
 OP_ATTR = "_mega_moe_op"
+# qkvn: the armed layer whose Kernel A also runs the next layer's input norm + qkv projection, and that next layer.
+NEXT_ATTR = "_mega_moe_next"
 _OPS: dict = {}
 _N_IN = 18
 _START = 16  # operand index of the EP experts_start
@@ -107,28 +134,44 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics):
+def _jax_body(n, statics, hier=None, axis=None, qkvn=None):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
-    plus_one, gate_ek, topk, routed_scale, eps, bd2 = statics
+    plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
+    wdma_at = "ar1" if "wdma_ar1" in opts else "bar" if "wdma_bar" in opts else "entry"
+    kw = dict(wdma=bool({"wdma", "wdma_bar", "wdma_ar1"} & set(opts)), wdma_at=wdma_at,
+              gate_pre="gate_pre" in opts,
+              ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
+              rank_axis=axis if "norank" in opts else None,
+              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
-             rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
+             rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s, *nxt):
         del rx_table, w13, w2, w13s, w2s, start  # the served path's EP operands (graph input order)
         nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
         # is_padding is the step's whole mask buffer (`_padding`): its rows here.
         valid = jnp.logical_not(is_padding.reshape(-1)[:x_attn.shape[0]])
+        qkv_next = None
+        if qkvn is not None:
+            plus_one2, eps2 = qkvn
+            nw2, wq, sq = nxt
+            qkv_next = (nw2.astype(jnp.float32) + (1.0 if plus_one2 else 0.0), wq, sq, eps2)
+            # Trace time only (the path proof): the decode program carries the qkvn Kernel A at this size.
+            logger.warning("[mega-moe] qkvn traced: Kernel A runs the next layer's input norm + qkv projection "
+                           "(%d rows, qkv width %d)", x_attn.shape[0], wq.shape[1])
         # bd2 (TPU_MOE_TP_DENSE_FP4_BD2) is not binding here: Kernel A picks its expert body by shape
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, hier=hier, qkv_next=qkv_next, **kw)
 
     return body
 
 
-def _build_op(mesh, n: int, statics: tuple):
-    key = (id(mesh), n, statics)
+def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
+    """qkvn = (next norm weight needs + 1, next norm eps) or None: the op takes the next layer's input-norm weight,
+    qkv weight and qkv scale after the served operands and returns (next qkv, next residual)."""
+    key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]), qkvn)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -138,9 +181,11 @@ def _build_op(mesh, n: int, statics: tuple):
     spec = P(axis)
     # Every operand is this rank's tensor (sharded on axis 0) except the EP
     # start, a 0-d per-rank value the kernel never reads.
-    specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1))
-    body = _jax_body(n, statics)
+    specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1 + (3 if qkvn else 0)))
+    body = _jax_body(n, statics, hier, axis, qkvn)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
+    if qkvn is not None:
+        return _build_qkvn_op(mesh, key, sharded, specs, spec)
 
     # torch_tpu reads the operand types from these annotations.
     def fn(x_attn: jax.Array, residual: jax.Array, rank: jax.Array, norm_w: jax.Array, gate_w: jax.Array,
@@ -156,6 +201,58 @@ def _build_op(mesh, n: int, statics: tuple):
     op.register_fake(lambda x, r, *a: (torch.empty_like(x), torch.empty_like(r)))
     _OPS[key] = op
     return op
+
+
+def _build_qkvn_op(mesh, key, sharded, specs, spec):
+    from torch_tpu._internal import pallas
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x_attn: jax.Array, residual: jax.Array, rank: jax.Array, norm_w: jax.Array, gate_w: jax.Array,
+           gu_w: jax.Array, gu_s: jax.Array, dn_w: jax.Array, dn_s: jax.Array, bias: jax.Array,
+           is_padding: jax.Array, rx_table: jax.Array, w13: jax.Array, w2: jax.Array, w13s: jax.Array,
+           w2s: jax.Array, start: jax.Array, tpd_w: jax.Array, tpd_s: jax.Array, nw2: jax.Array, wq: jax.Array,
+           sq: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return sharded(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
+                       rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s, nw2, wq, sq)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(f"pallas::minimax_m3_mega_moe_qkvn_{len(_OPS)}", fn, mesh=mesh,
+                       input_partition_specs=specs, output_partition_specs=(spec, spec))
+    op.register_fake(lambda x, r, *a: (x.new_empty((x.shape[0], a[-2].shape[1])), torch.empty_like(r)))
+    _OPS[key] = op
+    return op
+
+
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "wdma_bar", "wdma_ar1", "hier", "gate_bf16", "norank", "sdb", "dsc",
+           "dbc", "qkvn")
+
+
+def persist_bf16_router(moe: Any) -> None:
+    """gate_bf16: register the bf16 copy of the router weight on the gate (moe.ROUTER_BF16). The layer's served
+    router (MiniMaxM3MoE._router_logits) and Kernel A both read it, so the two decode subgraphs keep the same
+    operand list; the served logits keep their bits (default-precision f32 matmul rounds the weight to bf16)."""
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    g = moe.gate.weight
+    moe.gate.register_buffer(ROUTER_BF16, g.detach().to(torch.bfloat16), persistent=False)
+
+
+def router_weight(moe: Any) -> torch.Tensor:
+    """The router operand Kernel A takes: the bf16 copy when gate_bf16 registered one, else the f32 weight."""
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    w16 = moe.gate._buffers.get(ROUTER_BF16)
+    return moe.gate.weight if w16 is None else w16
+
+
+def options() -> tuple[str, ...]:
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS ("," or "+" separated) as a sorted tuple; an unknown name raises."""
+    # "," or "+" separated ("+" fits inside a comma-separated env list such as a recipe's EXTRA_SERVER_ENV).
+    raw = [o.strip() for o in re.split(r"[,+]", envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS) if o.strip()]
+    bad = [o for o in raw if o not in OPTIONS and not (o.startswith("hier") and o[4:].isdigit())]
+    if bad:
+        raise ValueError(f"TPU_MINIMAX_M3_MEGA_MOE_OPTS: unknown {bad}; known {OPTIONS}")
+    return tuple(sorted(set(raw)))
 
 
 def arm(model: torch.nn.Module) -> int:
@@ -176,6 +273,19 @@ def arm(model: torch.nn.Module) -> int:
         logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS ignored: the Pallas TP all-reduce is not "
                        "armed on a rank-ordered mesh (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES)")
         return 0
+    # The served all-reduce's two-level range (TPU_TP_PALLAS_ALL_REDUCE_HIER_*): Kernel A runs the same protocol
+    # in-kernel there, so its all-reduces keep the served bits.
+    # Only with the "hier" / "hier<N>" option (hier<N>: from N padded rows, in the served mode or "full").
+    hier = None
+    opts = options()
+    hopt = [o for o in opts if o.startswith("hier")]
+    if hopt:
+        tab = pallas_all_reduce._hier_table(armed.mesh, tp.world_size, 0)
+        if tab is not None and hopt[0] == "hier" and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0:
+            hier = (tab, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE, max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, 1),
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS)
+        elif tab is not None and hopt[0] != "hier":
+            hier = (tab, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE or "full", int(hopt[0][4:]), 48)
     count, reasons = 0, {}
     for layer in model.modules():
         if not isinstance(layer, MiniMaxM3DecoderLayer):
@@ -190,12 +300,74 @@ def arm(model: torch.nn.Module) -> int:
         h = int(norm.weight.shape[0])
         statics = (getattr(norm, norm_hoist._WEIGHT, None) is None, int(g.shape[1]) == h,
                    int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
-                   float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2))
-        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
+                   float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2),
+                   options())
+        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics, hier)
+        layer.__dict__["_mega_moe_statics"] = statics
+        if "gate_bf16" in opts:
+            persist_bf16_router(moe)
         count += 1
-    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s", MAX_TOKENS,
-                   count, f" (not armed: {reasons})" if reasons else "")
+    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s%s (opts %s)",
+                   MAX_TOKENS, count, f" (not armed: {reasons})" if reasons else "",
+                   f" (two-level all-reduce {hier[1]} on {hier[2]}..{hier[3]} rows)" if hier else "",
+                   ",".join(options()) or "-")
+    if "qkvn" in opts:
+        _arm_qkvn(model, armed.mesh, tp.world_size, hier)
     return count
+
+
+def _qkvn_refusal(layer: Any, nxt: Any, hier) -> str | None:
+    """Why layer's Kernel A cannot also run nxt's input norm + qkv projection (None: it can)."""
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+
+    if OP_ATTR not in nxt.__dict__:
+        return "next layer has no Kernel A (last MoE layer or not armed)"
+    if hier is not None:
+        return "two-level all-reduce (qkvn overlaps the flat all-gather)"
+    if not isinstance(nxt.input_layernorm, GemmaRMSNorm):
+        return "next input norm is not a Gemma RMSNorm"
+    lin = nxt.self_attn.qkv_proj
+    w, s = lin.weight, getattr(lin, "weight_scale", None)
+    if w.dtype != torch.float8_e4m3fn or w.dim() != 2 or s is None or s.dim() != 1 or int(s.shape[0]) != int(
+            w.shape[1]) or getattr(lin, "bias", None) is not None:
+        return "next qkv_proj is not an e4m3 [H, N] per-channel linear"
+    if int(w.shape[0]) != int(layer.post_attention_layernorm.weight.shape[0]):
+        return "next qkv_proj contracts another width"
+    return None
+
+
+def _arm_qkvn(model: torch.nn.Module, mesh, n: int, hier) -> int:
+    """qkvn: every Kernel A layer whose next decoder layer also runs Kernel A takes that layer's input norm and qkv
+    projection into its epilogue (NEXT_ATTR); returns the count."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
+
+    count, reasons = 0, {}
+    for mod in model.modules():
+        layers = getattr(mod, "layers", None)
+        if not isinstance(layers, torch.nn.ModuleList):
+            continue
+        layers = [ly for ly in layers if isinstance(ly, MiniMaxM3DecoderLayer)]
+        for layer, nxt in zip(layers, layers[1:]):
+            if OP_ATTR not in layer.__dict__:
+                continue
+            why = _qkvn_refusal(layer, nxt, hier)
+            if why is not None:
+                reasons[why] = reasons.get(why, 0) + 1
+                continue
+            norm = nxt.input_layernorm
+            qkvn = (getattr(norm, norm_hoist._WEIGHT, None) is None, float(norm.variance_epsilon))
+            layer.__dict__[OP_ATTR] = _build_op(mesh, n, layer.__dict__["_mega_moe_statics"], None, qkvn)
+            layer.__dict__[NEXT_ATTR] = nxt
+            count += 1
+    logger.warning("[mega-moe] qkvn: Kernel A runs the next layer's input norm + qkv projection on %d layers%s",
+                   count, f" (not on: {reasons})" if reasons else "")
+    return count
+
+
+def folds_next_qkv(layer: Any, num_tokens: int) -> bool:
+    """Whether this layer's Kernel A step returns (next layer's qkv, residual stream) (qkvn); a shape guard."""
+    return NEXT_ATTR in layer.__dict__ and applies(layer, num_tokens)
 
 
 def applies(layer: Any, num_tokens: int) -> bool:
@@ -244,19 +416,24 @@ def _note_use(hidden_states: torch.Tensor) -> None:
         logger.info("[mega-moe] Kernel A in use: first eager call of a %d-token step (cap %d)", t, MAX_TOKENS)
 
 
-def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor,
-            index_reuse: dict | None) -> tuple[torch.Tensor, torch.Tensor]:
+def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | None, residual: torch.Tensor,
+            index_reuse: dict | None, qkv: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The decoder layer after its input norm, on a Kernel A step: attention
-    with the o_proj partial, then the op. Returns (MoE output, residual)."""
+    with the o_proj partial, then the op. Returns (MoE output, residual), or
+    (next layer's qkv, residual stream) when the layer folds the next input
+    norm + qkv projection (qkvn). ``qkv`` (hidden_states None): this layer's
+    qkv, computed by the previous layer's Kernel A."""
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.layers.adapter import moe_redundant
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
-    _note_use(hidden_states)
+    _note_use(hidden_states if qkv is None else qkv)
     with _o_proj_partial(layer):
-        if index_reuse is None:
+        if qkv is not None:
+            partial = layer.self_attn(positions, None, index_reuse, qkv=qkv)
+        elif index_reuse is None:
             partial = layer.self_attn(positions, hidden_states)
         else:
             partial = layer.self_attn(positions, hidden_states, index_reuse)
@@ -277,7 +454,15 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     start = getattr(routed, "_experts_start", None)
     if start is None:
         start = torch.zeros((), dtype=torch.int32, device=partial.device)
+    nxt_ops = ()
+    nxt = layer.__dict__.get(NEXT_ATTR)
+    if nxt is not None:
+        # The next layer's tensors in the order its served input norm + qkv_proj first read them.
+        nn2 = nxt.input_layernorm
+        nw2 = getattr(nn2, norm_hoist._WEIGHT, None)
+        lin = nxt.self_attn.qkv_proj
+        nxt_ops = (nn2.weight if nw2 is None else nw2, lin.weight, lin.weight_scale)
     return layer.__dict__[OP_ATTR](
-        partial, residual, rank, norm_w, moe.gate.weight, gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+        partial, residual, rank, norm_w, router_weight(moe), gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
         moe.e_score_correction_bias, is_padding, rx, routed.w13_weight, routed.w2_weight,
-        routed.w13_weight_scale, routed.w2_weight_scale, start, routed._tpd_w, routed._tpd_s)
+        routed.w13_weight_scale, routed.w2_weight_scale, start, routed._tpd_w, routed._tpd_s, *nxt_ops)

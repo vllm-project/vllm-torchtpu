@@ -34,6 +34,7 @@ import pytest
 import torch
 
 from tests.utils.placeholder_signature import assert_same_placeholders
+from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
 
 mega_moe = pytest.importorskip("vllm_torchtpu.models.minimax_m3.mega_moe")
 
@@ -135,7 +136,7 @@ def _set_mode(monkeypatch, mode):
     monkeypatch.setattr(moe_redundant, "MOVES", mode == "moves")
 
 
-def _check(token_padding, mode):
+def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False):
     import vllm.distributed
 
     from vllm_torchtpu.distributed import pallas_all_reduce
@@ -143,6 +144,13 @@ def _check(token_padding, mode):
     layer = _fake_layer()
     moe = layer.block_sparse_moe
     shared, routed = moe.shared_experts, moe.experts.routed_experts
+    if gate_bf16:
+        # TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16 at arm time: the served router
+        # (MiniMaxM3MoE._router_logits) reads the registered bf16 copy.
+        mega_moe.persist_bf16_router(moe)
+    served_gate = moe.gate._buffers[ROUTER_BF16] if gate_bf16 else moe.gate.weight
+    if kernel_reads_f32:  # negative control: Kernel A keeps the f32 weight
+        moe.gate._buffers.pop(ROUTER_BF16)
 
     def served(positions, x, residual):
         # The stock decoder: attention, then the norm, the router (gate
@@ -154,7 +162,7 @@ def _check(token_padding, mode):
             residual,
             rank,
             layer.post_attention_layernorm.weight,
-            moe.gate.weight,
+            served_gate,
             shared.gate_up_proj.weight,
             shared.gate_up_proj.weight_scale,
             shared.down_proj.weight,
@@ -215,3 +223,55 @@ def test_flat_table_under_moves_is_caught(padded_step, monkeypatch):
     monkeypatch.setattr(moe_redundant, "served_table", pre_fix)
     with pytest.raises(AssertionError, match="placeholder lists differ"):
         _check(padded_step, "moves")
+
+
+def test_gate_bf16_subgraph_inputs_match_the_served_path(padded_step, monkeypatch):
+    """gate_bf16: both branches read the same bf16 router copy, so the lists stay identical over the buckets."""
+    _set_mode(monkeypatch, "moves")
+    _check(padded_step, "moves", gate_bf16=True)
+
+
+def test_gate_bf16_kernel_on_f32_weight_is_caught(padded_step, monkeypatch):
+    """Negative control: the served router on the bf16 copy while Kernel A takes the f32 weight."""
+    _set_mode(monkeypatch, "moves")
+    with pytest.raises(AssertionError, match="placeholder lists differ"):
+        _check(padded_step, "moves", gate_bf16=True, kernel_reads_f32=True)
+
+
+def test_opts_flag_keeps_placeholders(padded_step, monkeypatch):
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS changes only the kernel's statics: the torch subgraph's inputs are the same
+    with it off and on."""
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+
+    _set_mode(monkeypatch, "moves")
+    layer = _fake_layer()
+
+    def kernel_a(positions, x, residual):
+        return mega_moe.forward(layer, positions, x, residual, None)
+
+    def make_args(t):
+        return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, H))
+
+    assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", monkeypatch,
+                                   num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2", "gate_bf16", "hier24+gate_bf16",
+                                                                     "gate_bf16+norank+dsc", "norank+sdb+dsc+dbc",
+                                                                     "gate_bf16+wdma_ar1", "gate_bf16+wdma_bar+norank+dsc",
+                                                                     "gate_bf16+wdma+norank+dsc"))
+
+
+def test_opts_parse(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "shot2, gate_pre,shot2", raising=False)
+    assert mega_moe.options() == ("gate_pre", "shot2")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "hier24+gate_bf16", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "hier24")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "hier24,gate_bf16+shot1", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "hier24", "shot1")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gate_bf16+norank+dsc", raising=False)
+    assert mega_moe.options() == ("dsc", "gate_bf16", "norank")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "wdma_ar1+gate_bf16", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "wdma_ar1")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gatepre", raising=False)
+    with pytest.raises(ValueError, match="unknown"):
+        mega_moe.options()

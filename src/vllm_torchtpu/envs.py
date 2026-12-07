@@ -173,7 +173,9 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: int = 0
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
+    TPU_MOE_TP_DENSE_FP4_LAYERS: str = ""
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
@@ -248,6 +250,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -1728,6 +1731,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scan + in-kernel one-hot) instead of the XLA one-hot, broadcast, sort
     # and count that ran before it. Same output bits.
     "TPU_MOE_TP_DENSE_FUSED_PROLOGUE": env_bool("TPU_MOE_TP_DENSE_FUSED_PROLOGUE"),
+    # With TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: "<start>:<end>" (end exclusive,
+    # decoder layer indices of the backbone) builds the TP-dense copy only for
+    # the MoE layers in that range; the others keep the EP path at every step
+    # (and so never run Kernel A, TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS). Each
+    # layer's copy costs one 1/ep slice of its routed experts per rank, so a
+    # range trades decode time on fewer layers for KV memory. "" = every layer.
+    "TPU_MOE_TP_DENSE_FP4_LAYERS": env_str("TPU_MOE_TP_DENSE_FP4_LAYERS", ""),
     # MiniMax-M3 MoE layers with the TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS):
     # steps of up to this many tokens (<= 32) run the post-attention block
     # (o_proj all-reduce, residual add + RMSNorm, router, shared expert, routed
@@ -1736,6 +1746,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", 0
     ),
+    # With TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: "," or "+" separated Kernel A options,
+    # all the same bits as the default ("" = none): gate_pre (router weight cast
+    # under the first all-reduce), shot1 / shot2 (first / second all-reduce as
+    # one round), wdma (router / shared weights fetched in-kernel at entry).
+    "TPU_MINIMAX_M3_MEGA_MOE_OPTS": lambda: os.getenv("TPU_MINIMAX_M3_MEGA_MOE_OPTS", ""),
     # With redundant experts: the same copy assignment from a leaner kernel
     # (copy table flattened with each copy's rank at load, no per-step init
     # input or table reshape, branch-free scalar loops). Same output.
@@ -2077,6 +2092,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole tensor when rows / tp is not a multiple of 8. Same values.
     "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
+    ),
+    # With TPU_SPEC_VERIFY_ROW_SPLIT_HEAD and the keyed real verify
+    # (TPU_SAMPLER_KEYED_RNG + TPU_SAMPLER_KEYED_ROW_SPLIT): the bonus rows
+    # split over the TP ranks too. They ride the target rows' all-to-all
+    # (no bonus all-gather, no [reqs, vocab] relayout), each rank samples its
+    # block of bonus rows on the same keyed uniforms, and the bonus tokens are
+    # all-gathered. Same tokens; padded_num_reqs must divide over the ranks.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
