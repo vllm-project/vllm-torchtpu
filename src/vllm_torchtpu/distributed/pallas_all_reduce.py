@@ -77,7 +77,7 @@ class _Armed:
     # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
     # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
-    # Small 32-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
+    # Small 32- or 16-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
     # stride (the DCP size) and the (gather, all-to-all) ops, or None.
@@ -681,19 +681,26 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
     g, rows = n // stride, 64
     a, b = divmod(mesh_index, stride)
     vals = np.arange(n * g * rows, dtype=np.float32).reshape(n, g, rows, 1)
+    vals16 = _bf16_selftest_values((n, g, rows, 2))
     members = [b + j * stride for j in range(g)]
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         gathered = ops[0](torch.from_numpy(vals[mesh_index, 0]).to(device), rank)
         exchanged = ops[1](torch.from_numpy(vals[mesh_index]).to(device), rank)
         gathered, exchanged = gathered.cpu().numpy(), exchanged.cpu().numpy()
+        gathered16 = ops[0](vals16[mesh_index, 0].to(device), rank).float().cpu()
+        exchanged16 = ops[1](vals16[mesh_index].to(device), rank).float().cpu()
     finally:
         faulthandler.cancel_dump_traceback_later()
     want_gather = np.concatenate([vals[m, 0] for m in members])
     want_exchange = np.stack([vals[m, a] for m in members]).reshape(exchanged.shape)
+    want_gather16 = torch.cat([vals16[m, 0] for m in members]).float()
+    want_exchange16 = torch.stack([vals16[m, a] for m in members]).float()
     return bool(
         np.array_equal(gathered, want_gather)
         and np.array_equal(exchanged, want_exchange)
+        and torch.equal(gathered16, want_gather16)
+        and torch.equal(exchanged16, want_exchange16.reshape(exchanged16.shape))
     )
 
 
@@ -756,17 +763,26 @@ def _qar_selftest(op, rank, n: int, hidden: int, device, rows: int) -> dict:
     return dict(rank=me, rel=rel, digest=digest)
 
 
+def _bf16_selftest_values(shape) -> torch.Tensor:
+    """Distinct-enough normal bf16 values (exact in f32) for the 16-bit cases."""
+    bits = np.random.default_rng(0).integers(0x3C00, 0x4800, size=shape, dtype=np.int16)
+    return torch.from_numpy(bits).view(torch.bfloat16)
+
+
 def _gather_selftest(op, rank: torch.Tensor, mesh_index: int, n: int, device) -> bool:
-    """Whether the gather op returns every rank's distinct rows in rank order."""
+    """Whether the gather op returns every rank's distinct rows in rank order,
+    for 32-bit and 16-bit tensors."""
     rows = 512
     want = np.arange(n * rows, dtype=np.float32).reshape(n * rows, 1)
+    want16 = _bf16_selftest_values((n * rows, 2))
+    mine = slice(mesh_index * rows, (mesh_index + 1) * rows)
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
-        mine = torch.from_numpy(want[mesh_index * rows : (mesh_index + 1) * rows])
-        got = op(mine.to(device), rank).cpu().numpy()
+        got = op(torch.from_numpy(want[mine]).to(device), rank).cpu().numpy()
+        got16 = op(want16[mine].to(device), rank).float().cpu()
     finally:
         faulthandler.cancel_dump_traceback_later()
-    return bool(np.array_equal(got, want))
+    return bool(np.array_equal(got, want)) and torch.equal(got16, want16.float())
 
 
 def _gather(obj) -> list:
@@ -1201,7 +1217,7 @@ _SMALL_GATHER_MAX_BYTES = 256 << 10
 
 
 def all_gather_small(ranks, x: torch.Tensor) -> torch.Tensor | None:
-    """The armed Pallas all-gather (rows, rank order) of a small 32-bit x
+    """The armed Pallas all-gather (rows, rank order) of a small 32- or 16-bit x
     over the group of `ranks`, or None when it is not armed for this group or
     tensor (the caller takes its usual all-gather)."""
     armed = _ARMED
@@ -1223,21 +1239,19 @@ def all_gather_small(ranks, x: torch.Tensor) -> torch.Tensor | None:
 def tp_all_gather(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     """`tensor_model_parallel_all_gather(x, dim)`, by the armed Pallas
     all-gather (`all_gather_small`, `TPU_TP_PALLAS_SMALL_ALL_GATHER`) when x
-    is a small 32- or 16-bit tensor (16-bit pairs of the last dim as words),
+    is a small 32- or 16-bit tensor (copied as it is: no packing of 16-bit
+    pairs into words, which cost XLA strided slices and a pack fusion),
     else vLLM's. The same concatenation in rank order. The size test picks
     the path per traced shape: call it from programs compiled per bucket
     (dynamic=False), not from the backbone's shared trace (shape_variants)."""
     from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
     gathered = None
-    words = x
-    if x.element_size() == 2 and x.shape[-1] % 2 == 0:
-        words = x.contiguous().view(torch.int32)
-    if _ARMED is not None and words.element_size() == 4:
-        gathered = all_gather_small(get_tp_group().ranks, words)
+    if _ARMED is not None:
+        gathered = all_gather_small(get_tp_group().ranks, x)
     if gathered is None:
         return tensor_model_parallel_all_gather(x, dim)
-    blocks = gathered.view(x.dtype).view(-1, *x.shape)  # [n, *x.shape]
+    blocks = gathered.view(-1, *x.shape)  # [n, *x.shape]
     dim = dim % x.dim()
     return torch.cat(blocks.unbind(0), dim=dim) if dim else blocks.flatten(0, 1)
 
@@ -1283,29 +1297,25 @@ def tp_group_exchange(
     sharing ``rank % stride`` (the members of the DCP groups at one DCP rank,
     when stride is the DCP size): `gather` gives every member's x as [g,
     *x.shape] in group order; else x [g, ...] sends block j to member j and
-    returns block j from member j. A small 32- or 16-bit x (16-bit pairs of
-    the last dim as words). None when no group op is armed for this stride or
-    x does not fit it (the caller takes its all-gather)."""
+    returns block j from member j. A small 32- or 16-bit x, copied as it is.
+    None when no group op is armed for this stride or x does not fit it (the
+    caller takes its all-gather)."""
     armed = _ARMED
     if armed is None or armed.group_ops is None or armed.group_stride != stride:
         return None
-    if x.element_size() == 2 and x.shape[-1] % 2 == 0:
-        words = x.contiguous().view(torch.int32)
-    else:
-        words = x
     g = len(armed.ranks) // stride
     if not gather and x.shape[0] != g:
         raise ValueError(f"tp_group_exchange: {x.shape[0]} blocks for a group of {g}")
-    numel = words.numel() if gather else words.numel() // g
+    numel = x.numel() if gather else x.numel() // g
     if (
-        kernel.gather_view(numel, words.element_size()) is None
-        or numel * words.element_size() > _SMALL_GATHER_MAX_BYTES
+        kernel.gather_view(numel, x.element_size()) is None
+        or numel * x.element_size() > _SMALL_GATHER_MAX_BYTES
     ):
         return None
-    out = armed.group_ops[0 if gather else 1](words.contiguous(), armed.rank)
+    out = armed.group_ops[0 if gather else 1](x.contiguous(), armed.rank)
     if gather:
-        return out.view(x.dtype).view(g, *x.shape)
-    return out.view(x.dtype).view(x.shape)
+        return out.view(g, *x.shape)
+    return out.view(x.shape)
 
 
 def reduce_body(armed: _Armed):

@@ -1451,7 +1451,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES", 0
     ),
     # With the Pallas TP all-reduce armed (rank-ordered mesh): all-gather
-    # small 32-bit tensors (an SP step's e4m3 row scales, the DSpark draft's
+    # small 32- or 16-bit tensors (an SP step's e4m3 row scales, the DSpark draft's
     # context fc columns, the row-split synthetic sampler's tokens, the MiniMax
     # M3 index-split decode exchanges) with one Pallas call
     # (kernels/collectives/tp_all_reduce.py `all_gather_small`) instead of
