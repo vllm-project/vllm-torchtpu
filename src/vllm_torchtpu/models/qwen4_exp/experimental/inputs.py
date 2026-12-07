@@ -25,6 +25,25 @@ import torch
 from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs as top_envs
+
+try:
+    from vllm_torchtpu.core import l6_ab as _l6_ab
+except ImportError:
+
+    class _NoOpL6Ab:
+        ACTIVE = False
+
+        @staticmethod
+        def on(lever: str) -> bool:
+            return False
+
+        @staticmethod
+        def note(*args: object, **kwargs: object) -> None:
+            return None
+
+    _l6_ab = _NoOpL6Ab()  # type: ignore[assignment]
+
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -38,6 +57,20 @@ from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch imp
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+
+try:
+    from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+except ImportError:
+
+    class _NoOpFskipState:
+        n: int = 0
+        carried: bool = False
+
+    class _NoOpL6Fskip:
+        S = _NoOpFskipState()
+
+    _l6_fskip = _NoOpL6Fskip()  # type: ignore[assignment]
+
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -421,6 +454,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             # Windowed n-gram context: prepare_inputs copies only the rows' windows.
             self.token_store = batch.token_ids_cpu_tensor
         else:
+            _l6_fskip.S.n += 1
             self.token_store = batch.token_ids_cpu_tensor.to(
                 self.runner.device, non_blocking=True
             )
@@ -502,6 +536,8 @@ class Qwen4ExpAdapter(ModelAdapter):
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
             and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
+            and getattr(top_envs, "VLLM_TPU_L6_ADAPT_CARRY", "").strip().lower()
+            in ("", "0", "off")
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
@@ -573,11 +609,27 @@ class Qwen4ExpAdapter(ModelAdapter):
 
     def _block_tables(self, snapshot, rows):
         attention = f"{self.attention_prefix}.self_attn"
-        return [
-            # Metadata uses the genuine native group table, never state slots.
-            snapshot.attention_metadata[name].block_tables.reshape(rows, -1)
+        # Metadata uses the genuine native group table, never state slots.
+        sources = [
+            snapshot.attention_metadata[name].block_tables
             for name in (self._main_owner(attention), self._compressed_owner(attention))
         ]
+        if not (_l6_ab.ACTIVE and _l6_ab.on("steady")):
+            return [table.reshape(rows, -1) for table in sources]
+        # q38 L6-STEADY: the same source tensors (a steady step reuses the last
+        # full walk's tables) give the same views; skip the two reshapes.
+        prev = self.__dict__.get("_l6_steady_tables")
+        if (
+            prev is not None
+            and prev[0] == rows
+            and prev[1] is sources[0]
+            and prev[2] is sources[1]
+        ):
+            _l6_ab.note("steady", "tbl_reuse")
+            return list(prev[3])
+        views = [table.reshape(rows, -1) for table in sources]
+        self._l6_steady_tables = (rows, sources[0], sources[1], tuple(views))
+        return views
 
     def _host_upload(self, array):
         """Upload a small host array, owned by the runner until a staging
@@ -599,6 +651,16 @@ class Qwen4ExpAdapter(ModelAdapter):
         """VLLM_TPU_QWEN4_FUSED_PREP: ``prepare_inputs`` with its device work in
         one compiled program (``fused_step_inputs``) fed by at most two uploads."""
         import numpy as np
+
+        try:
+            from vllm_torchtpu.runner import adapt_carry as _adapt_carry
+        except ImportError:
+            _adapt_carry = None  # type: ignore[assignment]
+
+        if _adapt_carry is not None and _adapt_carry.on():
+            adc_out = _adapt_carry.adapter_prepare(self, snapshot)
+            if adc_out is not None:
+                return adc_out
 
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx

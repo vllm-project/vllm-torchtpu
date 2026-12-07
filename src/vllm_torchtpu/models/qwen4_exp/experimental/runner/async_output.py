@@ -28,6 +28,19 @@ from dataclasses import dataclass
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
+try:
+    from vllm_torchtpu.core import l6_ab as _l6_ab
+except ImportError:
+
+    class _NoOpL6Ab:
+        ACTIVE = False
+
+        @staticmethod
+        def on(lever: str) -> bool:
+            return False
+
+    _l6_ab = _NoOpL6Ab()  # type: ignore[assignment]
+
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -113,6 +126,9 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
             ]
         copy_ready_event = torch.tpu.Event()
         copy_ready_event.record()
+        extra: dict[str, object] = {}
+        if _l6_ab.ACTIVE and _l6_ab.on("toklists"):
+            extra["l6_lists"] = True
         return cls(
             chunks_cpu=chunks_cpu,
             chunk_real_lens=chunk_real_lens,
@@ -121,6 +137,7 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
             pinned=pinned,
+            **extra,
         )
 
     @property
@@ -139,7 +156,11 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
 
 class QwenAsyncTPUModelRunnerOutput(AsyncTPUModelRunnerOutput):
     def _get_sampled_output(self) -> ModelRunnerOutput:
-        if self.copy_state is None or not envs.VLLM_TPU_HOST_TOKEN_LISTS:
+        if (
+            self.copy_state is None
+            or getattr(self.copy_state, "l6_lists", False)
+            or not envs.VLLM_TPU_HOST_TOKEN_LISTS
+        ):
             return super()._get_sampled_output()
 
         self.copy_state.wait()
