@@ -259,6 +259,7 @@ def test_precompile_subst_extract_fused_warms_two_index_tensors(monkeypatch):
         _is_async_drafter=True,
         _fast_token_substitution=True,
         max_num_reqs=4,
+        _async_spec_source_rows=lambda: 4,
         num_tokens_paddings=[4, 8, 16],
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
@@ -604,6 +605,8 @@ def _warmup_runner(max_num_reqs: int = 4):
         # Exact-count drafts (Eagle3 / MTP): `[num_reqs, K]` int32.
         drafter=SimpleNamespace(bucketed_drafts=False),
         max_num_reqs=max_num_reqs,
+        # One chunk per step: the parked source holds max_num_reqs rows.
+        _async_spec_source_rows=lambda: max_num_reqs,
         num_tokens_paddings=[4, 8, 16],
         check_recompilation=False,
         enforce_eager=False,
