@@ -24,6 +24,7 @@ from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
 from vllm_torchtpu.models.minimax_m3.experimental import runner as tpu_runner
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
 from vllm_torchtpu.models.minimax_m3.experimental.runner_ops import (
     SAMPLER_VARIANTS,
@@ -104,7 +105,7 @@ def _served_variant(runner, num_reqs: int) -> str:
 
 @pytest.mark.parametrize("defaults,expected", DEFAULTS)
 def test_auto_warms_the_variant_default_requests_pick(monkeypatch, defaults, expected):
-    monkeypatch.setenv(ENV, "auto")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "auto")
     assert default_sampler_variant(defaults, VOCAB, BLOCKS) == expected
     runner, hooks = _runner(defaults)
     # The runner's own per-step choice on a batch of default requests.
@@ -113,7 +114,7 @@ def test_auto_warms_the_variant_default_requests_pick(monkeypatch, defaults, exp
 
 
 def test_unset_warms_every_variant_in_the_old_order(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     runner, hooks = _runner({"temperature": 1.0, "top_p": 0.95})
     assert hooks.warm_sampler_variant_names(runner) == SAMPLER_VARIANTS
     assert hooks.warm_sampler_variants(runner) == [
@@ -131,13 +132,13 @@ def test_unset_warms_every_variant_in_the_old_order(monkeypatch):
 
 
 def test_explicit_list_and_unknown_name(monkeypatch):
-    monkeypatch.setenv(ENV, "no_topk_topp, top_p")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "no_topk_topp, top_p")
     runner, hooks = _runner({})
     assert hooks.warm_sampler_variants(runner) == [
         {"apply_topk_topp": False},
         {"apply_top_k": False},
     ]
-    monkeypatch.setenv(ENV, "top_p,bogus")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "top_p,bogus")
     with pytest.raises(ValueError, match="bogus"):
         runner, hooks = _runner({})
         hooks.warm_sampler_variant_names(runner)
@@ -159,10 +160,10 @@ def _warm_then_serve(monkeypatch, env, defaults, num_tokens=16, num_reqs=4):
     inputs built the way SpeculativeDecodingManager builds them. Returns the
     graphs each compiled, by function."""
     if env is None:
-        monkeypatch.delenv(ENV, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     else:
-        monkeypatch.setenv(ENV, env)
-    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_INGRAPH_RNG", "1")
+        monkeypatch.setitem(settings.ACTIVE, ENV, env)
+    monkeypatch.setitem(settings.ACTIVE, "TPU_SPEC_SYNTHETIC_INGRAPH_RNG", "1")
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     names = (
         "synthetic_verify_rows",

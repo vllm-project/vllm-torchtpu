@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_indexer
 
 ENV = "TPU_MINIMAX_M3_INDEXER_K20"
@@ -31,13 +31,13 @@ BQ = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
 
 
 def test_parse(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert envs.TPU_MINIMAX_M3_INDEXER_K20 == ""
     assert msa_indexer.k20_opt() == ()
-    monkeypatch.setenv(ENV, "ds+fb")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "ds+fb")
     assert msa_indexer.k20_opt() == ("ds", "fb")
     for bad in ("r4", "pp", "fast"):
-        monkeypatch.setenv(ENV, bad)
+        monkeypatch.setitem(settings.ACTIVE, ENV, bad)
         with pytest.raises(ValueError):
             msa_indexer.k20_opt()
 
@@ -60,10 +60,10 @@ def _run(monkeypatch, dcp, g, seed, base_env, env):
     out = []
     for e in (base_env, env):
         for k in (ENV, BQ):
-            monkeypatch.delenv(k, raising=False)
-        monkeypatch.setenv(OPT, "unpair+chunk16")
+            monkeypatch.delitem(settings.ACTIVE, k, raising=False)
+        monkeypatch.setitem(settings.ACTIVE, OPT, "unpair+chunk16")
         for k, v in e.items():
-            monkeypatch.setenv(k, v)
+            monkeypatch.setitem(settings.ACTIVE, k, v)
         jax.clear_caches()  # block_scores is jitted; the env is read at trace time
         out.append(t._full(layer, meta, dcp))
     (ref_caches, ref), (caches, cands) = out

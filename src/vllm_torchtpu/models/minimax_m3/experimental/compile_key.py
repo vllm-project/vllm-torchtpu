@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The experimental tier's part of the compile cache key: its sources and the
-served reference flags it reads (experimental envs) that can change a graph.
+served reference settings it reads (`settings`, parsed by `envs`) that can
+change a graph.
 Host-only flags are left out, as the served reference's compile key ignored
 them (its `_TPU_COMPILE_ENV_IGNORED`)."""
 
 from typing import Any
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 
 OWNER = "minimax_m3"
 PATHS = ("vllm_torchtpu/models/minimax_m3/experimental",)
@@ -50,13 +51,18 @@ IGNORED = frozenset(
 
 
 def env_factors(vllm_config: Any = None) -> dict[str, Any]:
-    """Every experimental env that can change a compiled graph, by value."""
+    """Every experimental setting that can change a compiled graph, by
+    value."""
     out: dict[str, Any] = {}
     for name in sorted(envs.environment_variables):
         if name in IGNORED:
             continue
         value = getattr(envs, name)
         out[name] = value if isinstance(value, (bool, int, float, str)) else repr(value)
+    # Settings the kernels parse themselves (`settings.get`), by string.
+    for name in sorted(set(settings.ACTIVE) - set(envs.environment_variables)):
+        if name not in IGNORED:
+            out[name] = settings.ACTIVE[name]
     return out
 
 

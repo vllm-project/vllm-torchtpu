@@ -46,6 +46,7 @@ from vllm_torchtpu.models.minimax_m3.experimental import (
 from vllm_torchtpu.models.minimax_m3.experimental import (  # noqa: E402
     envs,  # noqa: E402
     quant,
+    settings,  # noqa: E402
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.experimental import model as mm  # noqa: E402
@@ -739,7 +740,7 @@ def test_fits_sp_norm():
 # ------------------------------------------------------------- key off
 def test_env_defaults_off(monkeypatch):
     for key, default in _SP_ENV.items():
-        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, key, raising=False)
         assert envs.environment_variables[key]() == default, key
 
 

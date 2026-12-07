@@ -29,7 +29,6 @@ groups are lane-aligned either way and come out token-major.
 """
 
 import functools
-import os
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -39,6 +38,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     page_table as page_table_lib,
@@ -55,11 +55,7 @@ DEFAULT_LARGE_BLOCK_Q = 512
 # the per-step cost over more pages; the scores are bit-identical (each page
 # maximum is one dot, whatever the grid).
 LARGE_PAGES_PER_STEP_ENV = "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP"
-DEFAULT_PAGES_PER_STEP = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        LARGE_PAGES_PER_STEP_ENV, "32"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+DEFAULT_PAGES_PER_STEP = int(settings.get(LARGE_PAGES_PER_STEP_ENV, "32"))
 if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
     raise ValueError(
         f"{LARGE_PAGES_PER_STEP_ENV} must be a positive multiple of 32, got "
@@ -104,12 +100,7 @@ _FP8_Q_MAX = 256.0
 
 
 def fp8_queries_enabled() -> bool:
-    return (
-        os.environ.get(  # experimental-env-read: served reference flags
-            INDEXER_V2_ENV, "0"
-        )  # experimental-env-read: served reference flags  # noqa: E501
-        == "1"  # experimental-env-read: served reference flags  # noqa: E501
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    return settings.get(INDEXER_V2_ENV, "0") == "1"
 
 
 if DEFAULT_PAGES_PER_STEP != 32:

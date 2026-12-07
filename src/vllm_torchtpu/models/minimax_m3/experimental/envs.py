@@ -11,22 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The served reference config's environment variables that experimental
-code reads (moved code keeps its env reads: same names, parsers and defaults).
+"""The served reference config's flags that experimental code reads, parsed
+from the tier's settings (`settings`), not from the environment.
 
 Generated from the reference ``vllm_torchtpu/envs.py``: same names, parsers and
 defaults, read lazily on attribute access like the shared ``envs`` module.
+Kernels that parse a setting themselves read it with `settings.get`.
 """
 
 import math
-import os
 import sys
 from collections.abc import Callable
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 logger = init_logger(__name__)
+
+_setting = settings.get
 
 
 def env_with_choices(
@@ -49,7 +52,7 @@ def env_with_choices(
     """
 
     def _get_validated_env() -> str | None:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None:
             return default
 
@@ -88,7 +91,7 @@ def env_bool(env_name: str, default: bool = False) -> Callable[[], bool]:
     """
 
     def _get_bool_env() -> bool:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None or value.strip() == "":
             return default
 
@@ -111,7 +114,7 @@ def env_int(env_name: str, default: int) -> Callable[[], int]:
     falling back, for the same reason as ``env_bool``."""
 
     def _get_int_env() -> int:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None or value.strip() == "":
             return default
         try:
@@ -151,7 +154,7 @@ def env_float(env_name: str, default: float) -> Callable[[], float]:
     """Float knob with a default. An unparseable value raises."""
 
     def _get_float_env() -> float:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None or value.strip() == "":
             return default
         try:
@@ -185,7 +188,7 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
     def _get_str_env() -> str:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None:
             return default
         return value.strip()
@@ -201,7 +204,7 @@ def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
     parse_bool = env_bool(env_name)
 
     def _get_optional_bool_env() -> bool | None:
-        if not os.getenv(env_name):  # experimental-env-read: served reference flags
+        if not _setting(env_name):
             return None
         return parse_bool()
 
@@ -215,7 +218,7 @@ def env_nonnegative_int_or_auto(env_name: str) -> Callable[[], int | None]:
     parse_int = env_nonnegative_int(env_name, 0)
 
     def _get_nonnegative_int_or_auto_env() -> int | None:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None or value.strip().lower() in ("", "auto"):
             return None
         return parse_int()
@@ -231,7 +234,7 @@ def env_optional_int(env_name: str) -> Callable[[], int | None]:
     """
 
     def _get_optional_int_env() -> int | None:
-        value = os.getenv(env_name)  # experimental-env-read: served reference flags
+        value = _setting(env_name)
         if value is None or value == "":
             return None
         return int(value)
@@ -261,8 +264,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_KERNEL_IMPL", None, ["v2", "adaptive"]
     ),
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE"))  # experimental-env-read: served reference flags  # noqa: E501
-    is not None  # experimental-env-read: served reference flags
+    if (block_size := _setting("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
     "RAGGED_GATHER_REDUCE_VERSION": env_with_choices(
@@ -383,7 +385,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT", ""
     ),
-    "TPU_MINIMAX_M3_INDEX_FOLD_OPT": lambda: os.getenv(  # experimental-env-read: served reference flags  # noqa: E501
+    "TPU_MINIMAX_M3_INDEX_FOLD_OPT": lambda: _setting(
         "TPU_MINIMAX_M3_INDEX_FOLD_OPT", ""
     ),
     "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q": env_nonnegative_int(
@@ -617,11 +619,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_TOKEN_BUCKET_DROP": lambda: [
         int(v)
-        for v in os.getenv(  # experimental-env-read: served reference flags
-            "TPU_TOKEN_BUCKET_DROP", ""
-        )
-        .replace(":", ",")
-        .split(",")
+        for v in _setting("TPU_TOKEN_BUCKET_DROP", "").replace(":", ",").split(",")
         if v.strip()
     ],
     "TPU_TP_AR_QDQ_MIN_TOKENS": env_int("TPU_TP_AR_QDQ_MIN_TOKENS", 0),
@@ -664,9 +662,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
-    "USE_MOE_SPARSE_CORE": lambda: bool(
-        int(os.getenv("USE_MOE_SPARSE_CORE") or "1")  # experimental-env-read: served reference flags  # noqa: E501
-    ),  # experimental-env-read: served reference flags
+    "USE_MOE_SPARSE_CORE": lambda: bool(int(_setting("USE_MOE_SPARSE_CORE") or "1")),
     "VLLM_TPU_EVICT_DECODE_FIRST": env_bool("VLLM_TPU_EVICT_DECODE_FIRST"),
     "VLLM_TPU_EVICT_PROTECTED_FRAC": env_nonnegative_float(
         "VLLM_TPU_EVICT_PROTECTED_FRAC", 0.3

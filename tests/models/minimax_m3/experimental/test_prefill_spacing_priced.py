@@ -13,6 +13,7 @@ import pytest
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.prefill_spacing_scheduler import (
     _DECODE,
     _FIT_BINS,
@@ -145,7 +146,7 @@ def test_new_envs_default_off(monkeypatch):
         "VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON",
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S",
     ):
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
     assert envs.VLLM_TPU_PREFILL_TPOT_PRICED is False
     assert envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S == 0.0

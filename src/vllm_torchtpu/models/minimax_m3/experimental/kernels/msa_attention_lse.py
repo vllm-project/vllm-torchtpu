@@ -22,7 +22,6 @@ output; the work list, page unpacking and masking are shared with it.
 import functools
 import logging
 import math
-import os
 import re
 import types
 
@@ -32,6 +31,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
     msa_fp4,
@@ -54,24 +54,17 @@ _STEP_WIDTHS = (4, 8, 16, 24, 32, 48)
 # instead of the full 16: a quarter fewer score columns for those groups.
 PREFILL_STEP_WIDTHS = (
     (4, 8, 12)
-    if os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_WIDTH12", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    == "1"  # experimental-env-read: served reference flags  # noqa: E501
+    if settings.get("TPU_MINIMAX_M3_MSA_PREFILL_WIDTH12", "0") == "1"
     else _STEP_WIDTHS
 )
 # TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS=<w,w,...> (e.g. "2,4,6,8,12"; "/" also
 # separates, for env lists that are themselves comma-separated) sets the
 # prefill step widths outright (below 16, ascending); unset keeps the above.
-if os.environ.get(  # experimental-env-read: served reference flags
-    "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"
-):  # experimental-env-read: served reference flags  # noqa: E501
+if settings.get("TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"):
     PREFILL_STEP_WIDTHS = tuple(
         sorted(
             int(w)
-            for w in os.environ[  # experimental-env-read: served reference flags
-                "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"
-            ]  # experimental-env-read: served reference flags  # noqa: E501
+            for w in settings.ACTIVE["TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"]
             .replace("/", ",")
             .split(",")
         )
@@ -82,30 +75,21 @@ if os.environ.get(  # experimental-env-read: served reference flags
 # (`_page_cache`). A call with more distinct pages, or a tile union over
 # `PAGE_CACHE_TILE_PAGES`, streams per group as before, in the same kernel.
 PREFILL_PAGE_CACHE_SLOTS = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    or 0  # experimental-env-read: served reference flags  # noqa: E501
+    settings.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE", "0") or 0
 )
 # Tile unions past this many pages make a call stream (only this many entries of
 # each union are sorted). At DCP 2 a 16-token tile's union is ~20 pages and ~5%
 # of tiles pass 32, so nearly every 2,048-token call has one:
 # TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES=64 keeps those calls cached.
 PAGE_CACHE_TILE_PAGES = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES", "32"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    or 32  # experimental-env-read: served reference flags  # noqa: E501
+    settings.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES", "32") or 32
 )
 # With TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16=1 (and a page cache), the
 # cached 4-bit pages are unpacked to bf16 once, after the cache fill, into a
 # second VMEM cache (64 KB a slot), so a group reads bf16 rows instead of
 # unpacking each page again for every tile that holds it (~17 tiles a page).
 PREFILL_PAGE_CACHE_BF16 = (
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    == "1"  # experimental-env-read: served reference flags  # noqa: E501
+    settings.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_BF16", "0") == "1"
 )
 # With TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT=<n> (1 = off), prefill-sized calls
 # run each group's scores, softmax and p @ v in `n` independent parts of the
@@ -115,27 +99,14 @@ PREFILL_PAGE_CACHE_BF16 = (
 # tile 8 tokens instead of 16: half the rows a group, each over a smaller page
 # union. Not bitwise: a row's scores then sit in other columns of the step, so
 # sums over them may round in another order.
-PREFILL_BLOCK_Q = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    or 0  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+PREFILL_BLOCK_Q = int(settings.get("TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q", "0") or 0)
 # TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP=<n> (default 16): pages a prefill
 # group holds (a tile's union runs in ceil(union / n) groups). Not bitwise
 # when it changes how a tile's pages split into groups.
 PREFILL_PAGES_PER_STEP = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    or 0  # experimental-env-read: served reference flags  # noqa: E501
+    settings.get("TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP", "0") or 0
 )
-PREFILL_ROW_SPLIT = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    or 1  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+PREFILL_ROW_SPLIT = int(settings.get("TPU_MINIMAX_M3_MSA_PREFILL_ROW_SPLIT", "1") or 1)
 if PREFILL_PAGE_CACHE_SLOTS:
     logger.info(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE=%d: 4-bit MSA prefill attention "
@@ -175,9 +146,7 @@ if PREFILL_ROW_SPLIT != 1:
         PREFILL_ROW_SPLIT,
         PREFILL_ROW_SPLIT,
     )
-if os.environ.get(  # experimental-env-read: served reference flags
-    "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"
-):  # experimental-env-read: served reference flags  # noqa: E501
+if settings.get("TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS"):
     logger.info(
         "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS: MSA prefill attention step widths %s.",
         PREFILL_STEP_WIDTHS,
@@ -437,9 +406,7 @@ def k1_levers(spec: str | None = None) -> frozenset:
     """TPU_MINIMAX_M3_MSA_PREFILL_K1 (or `spec`; read when a program is
     traced): empty when unset or "0", else ``{"k1", <levers>}``."""
     if spec is None:
-        spec = os.environ.get(  # experimental-env-read: served reference flags
-            K1_ENV, "0"
-        )  # experimental-env-read: served reference flags  # noqa: E501
+        spec = settings.get(K1_ENV, "0")
     spec = spec.strip()
     if spec in ("", "0"):
         return frozenset()
@@ -498,9 +465,7 @@ def k16_levers(spec: str | None = None) -> frozenset:
     """TPU_MINIMAX_M3_MSA_PREFILL_K16 (or `spec`; read when a program is
     traced): empty when unset or "0", else ``{"k16", "k16:<lever>"...}``."""
     if spec is None:
-        spec = os.environ.get(  # experimental-env-read: served reference flags
-            K16_ENV, "0"
-        )  # experimental-env-read: served reference flags  # noqa: E501
+        spec = settings.get(K16_ENV, "0")
     spec = spec.strip()
     if spec in ("", "0"):
         return frozenset()
@@ -2840,9 +2805,7 @@ def k19_levers(spec: str | None = None) -> frozenset:
     """TPU_MINIMAX_M3_MSA_PREFILL_K19 (or `spec`; read when a program is
     traced): empty when unset or "0", else ``{"k19", "k19:<lever>"...}``."""
     if spec is None:
-        spec = os.environ.get(  # experimental-env-read: served reference flags
-            K19_ENV, "0"
-        )  # experimental-env-read: served reference flags  # noqa: E501
+        spec = settings.get(K19_ENV, "0")
     spec = spec.strip()
     if spec in ("", "0"):
         return frozenset()
@@ -3153,17 +3116,12 @@ def _packed_plan(
 
 def _env_flag(name: str) -> bool:
     """A default-off switch, read when the calling program is traced."""
-    return (
-        os.environ.get(name, "0")  # experimental-env-read: served reference flags
-        .strip()
-        .lower()  # experimental-env-read: served reference flags  # noqa: E501
-        in (  # experimental-env-read: served reference flags  # noqa: E501
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    return settings.get(name, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 _PROVEN: set[str] = set()
@@ -3188,9 +3146,7 @@ def decode_opt() -> dict:
     `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
     group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
     one-group tiles two at a time (`_pair_loop`). Empty = off (the defaults)."""
-    spec = os.environ.get(  # experimental-env-read: served reference flags
-        DECODE_OPT_ENV, ""
-    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
+    spec = settings.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
         key, _, val = item.partition("=")
@@ -3211,9 +3167,7 @@ def decode_opt() -> dict:
 
 def decode_pair() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair``."""
-    spec = os.environ.get(  # experimental-env-read: served reference flags
-        DECODE_OPT_ENV, ""
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    spec = settings.get(DECODE_OPT_ENV, "")
     return "pair" in (x.strip() for x in spec.replace("+", ",").split(","))
 
 

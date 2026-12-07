@@ -26,6 +26,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa,
     msa_attention_lse,
@@ -97,9 +98,9 @@ def test_load_in_kernel_smem():
 
 def test_prefetch_respects_flag_and_pool(monkeypatch):
     table = jnp.arange(8, dtype=jnp.int32)
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert pt.prefetch(table, 100).dtype == jnp.int32
-    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
     # Tables that fit SMEM as int32 stay int32.
     assert pt.prefetch(table, 100).dtype == jnp.int32
     big = jnp.zeros(pt.INT32_MAX_BYTES // 4 + 2, jnp.int32)
@@ -170,9 +171,9 @@ def test_attention_same_bits(monkeypatch, heads, reqs, fp4, envs, kw):
         ("work", (msa_attention_lse.WORK_LIST_KERNEL_ENV, "1")),
     ):
         if name in envs:
-            monkeypatch.setenv(*env)
+            monkeypatch.setitem(settings.ACTIVE, *env)
         else:
-            monkeypatch.delenv(env[0], raising=False)
+            monkeypatch.delitem(settings.ACTIVE, env[0], raising=False)
 
     def run(t):
         jax.clear_caches()
@@ -235,11 +236,11 @@ def test_indexer_same_bits(monkeypatch, spec, pps):
     """The served decode indexer (kernel v3, 4-bit folded cache): packing
     happens inside `block_scores` from the flag."""
     args, cu = _index_case(3, CTX, 6, pps)
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
     monkeypatch.setattr(pt, "INT32_MAX_BYTES", 0)  # pack the small table
 
     def run(flag, lower=False):
-        monkeypatch.setenv(ENV, flag)
+        monkeypatch.setitem(settings.ACTIVE, ENV, flag)
         jax.clear_caches()
         f = jax.jit(
             functools.partial(

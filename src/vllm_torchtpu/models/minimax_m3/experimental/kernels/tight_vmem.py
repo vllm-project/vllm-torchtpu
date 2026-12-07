@@ -27,38 +27,32 @@ so the kernel body, tiling and results are unchanged.
 """
 
 import dataclasses
-import os
 from typing import Any
 
 import jax
 from jax.experimental import pallas as pl
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 logger = init_logger(__name__)
 
 _MIB = 1 << 20
 _CANDIDATES = tuple(
     int(v) * _MIB
-    for v in os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52"
-    ).split(  # experimental-env-read: served reference flags  # noqa: E501
-        ","
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    for v in settings.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52").split(",")
     if v
 )
 _picked: dict[Any, int] = {}
 
 
 def _enabled() -> bool:
-    return os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_TIGHT_VMEM", "0"
-    ) not in (  # experimental-env-read: served reference flags  # noqa: E501
+    return settings.get("TPU_TIGHT_VMEM", "0") not in (
         "",
         "0",
         "false",
         "False",
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    )
 
 
 def _aval(a):

@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse as lse_mod,
 )
@@ -139,7 +140,7 @@ def prefill_config(monkeypatch):
     monkeypatch.setattr(lse_mod, "PAGE_CACHE_TILE_PAGES", 64)
     monkeypatch.setattr(lse_mod, "MAX_FREE", True)
     monkeypatch.setattr(lse_mod, "MAX_FREE_BF16_QUERIES", True)
-    monkeypatch.delenv(lse_mod.ADAPTIVE_ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, raising=False)
     # Several grid steps (chunks) at test sizes.
     monkeypatch.setattr(msa_prefill_pairs, "CHUNK_TOKENS", 128)
     return monkeypatch
@@ -154,7 +155,7 @@ def test_pairs_match_reference_and_tile_kernel(
     x = _inputs(num_heads, num_tokens, seed=num_heads)
     jax.clear_caches()
     tile_out, tile_lse = _attend(x, q_head_major)
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    prefill_config.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
     jax.clear_caches()
     out, lse = _attend(x, q_head_major)
     ref_out, ref_lse = _reference(x)
@@ -175,7 +176,7 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     jax.clear_caches()
     tile_out, tile_lse = _attend(x)
     # Fewer distinct pages per 16-token tile than the threshold: the tiles run.
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1000")
+    prefill_config.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1000")
     jax.clear_caches()
     out, lse = _attend(x)
     np.testing.assert_array_equal(out, tile_out)
@@ -209,7 +210,9 @@ def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
         jnp.asarray(x["pos"] % S + 1, jnp.int32),
         x["block_tables"][0],
     )
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold)
+    prefill_config.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold
+    )
     jax.clear_caches()
     out, lse = msa_dcp_heads.pairs_or_tiles(
         attend, *args, sm_scale=D**-0.5, scale_cache=x["sc"], interpret=True
@@ -248,7 +251,7 @@ def test_pairs_need_max_free(prefill_config):
     prefill_config.setattr(lse_mod, "MAX_FREE_BF16_QUERIES", False)
     jax.clear_caches()
     tile_out, tile_lse = _attend(x)
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    prefill_config.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
     jax.clear_caches()  # the dispatch reads its state when the program is traced
     out, lse = _attend(x)
     np.testing.assert_array_equal(out, tile_out)

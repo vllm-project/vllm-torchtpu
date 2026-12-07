@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from tests.models.minimax_m3.experimental import test_msa_index_reuse_fake_tracing as ft
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 pytest.importorskip("torch_tpu")
 
@@ -52,7 +53,7 @@ def build():
             return ft._KEEP[key]
         shape = LAYOUTS[name]
         dcp_mod.get_dcp_group = lambda: ft._Group(shape["dcp"])
-        mp.setenv(ENV, "1" if hm else "0")
+        mp.setitem(settings.ACTIVE, ENV, "1" if hm else "0")
         try:
             op = msa_ops.get_msa_dcp_op(
                 _SCALES[name, hm],

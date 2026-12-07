@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa, msa_fp4, msa_write
 
 PAGE, D, PAGES = 128, 128, 64
@@ -100,7 +101,7 @@ def test_write_fp4_matches_reference(monkeypatch, in_kernel, q_lens, num_tokens)
     k = jnp.asarray(rng.standard_normal((num_tokens, 1, D)), jnp.bfloat16)
     v = jnp.asarray(rng.standard_normal((num_tokens, 1, D)), jnp.bfloat16)
     ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
-    monkeypatch.setenv(ENV, in_kernel)
+    monkeypatch.setitem(settings.ACTIVE, ENV, in_kernel)
     got = msa.write_fp4(
         kv, idx, sc, k, v, ik, pages, pos, max_num_seqs=32, interpret=True
     )

@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp, msa_fp4
 
 ENV = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
@@ -60,10 +61,10 @@ def _trace(num_tokens, dcp, g):
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
 @pytest.mark.parametrize("num_tokens", [4096, 8192])
 def test_served_prefill_traces(dcp, g, num_tokens, monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     ref = _trace(num_tokens, dcp, g)
     for wide in ("1024", "2048"):
-        monkeypatch.setenv(ENV, wide)
+        monkeypatch.setitem(settings.ACTIVE, ENV, wide)
         out = _trace(num_tokens, dcp, g)
         assert jax.tree_util.tree_map(lambda a: (a.shape, a.dtype), out) == (
             jax.tree_util.tree_map(lambda a: (a.shape, a.dtype), ref)
@@ -78,6 +79,6 @@ def test_dcp_op_fake_symbolic(monkeypatch):
         test_kv4_shared_scales_fake_tracing as f,
     )
 
-    monkeypatch.setenv(ENV, "1024")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1024")
     for name in sorted(f.SHAPES):
         f.test_dcp_op_shared_page_symbolic(name)

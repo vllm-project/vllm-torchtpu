@@ -42,8 +42,3 @@ known-first-party = ["vllm_torchtpu"]
 "moe_tp_dense.py" = ["E501", "E741"]
 "ops/qk_norm_rope.py" = ["T201"]
 "quant.py" = ["E501"]
-
-[format]
-# Reformatting would move the `experimental-env-read` markers off the lines
-# that read the environment (tests/models/test_experimental_contract.py).
-exclude = ["envs.py", "kernels/megablox/gmm_v2.py"]

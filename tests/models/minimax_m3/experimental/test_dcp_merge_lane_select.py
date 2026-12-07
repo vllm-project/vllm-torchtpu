@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp
 
 ENV = "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT"
@@ -56,9 +57,9 @@ def test_lane_select_matches_default(monkeypatch, rows, ties, missing):
         ties,
         missing,
     )
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     ref = np.asarray(jax.jit(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
-    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
     got = np.asarray(jax.jit(msa_dcp.merge_candidates, static_argnums=1)(c, topk))
     np.testing.assert_array_equal(got, ref)
     assert ref.shape == (rows, topk)
@@ -67,7 +68,7 @@ def test_lane_select_matches_default(monkeypatch, rows, ties, missing):
 def test_flag_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert envs.TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT is False
-    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
     assert envs.TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT is True

@@ -40,7 +40,6 @@ L2 per call against an f64 sum (bf16 all-reduce: 0.17%).
 """
 
 import functools
-import os
 from collections.abc import Callable, Sequence
 
 import jax
@@ -49,6 +48,8 @@ import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 BF16, F32, I8 = jnp.bfloat16, jnp.float32, jnp.int8
 COLLECTIVE_ID = 3  # tp_all_reduce uses 0
@@ -676,18 +677,10 @@ def _put_body(q_cw, s_cw, q_cc, s_cc, f_cw, f_cc):
 # Row parts of the fused call (TPU_TP_QAR_PARTS, default 2). Parts are
 # interleaved through every leg, so with more parts less of the first d2d
 # reduce-scatter and of the last d2d all-gather stays exposed.
-_PARTS = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_TP_QAR_PARTS", "2"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+_PARTS = int(settings.get("TPU_TP_QAR_PARTS", "2"))
 # Buckets below TPU_TP_QAR_PARTS_MIN_ROWS rows keep the 2-part kernel
 # (default 0 = every bucket uses TPU_TP_QAR_PARTS).
-_PARTS_MIN_ROWS = int(
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_TP_QAR_PARTS_MIN_ROWS", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+_PARTS_MIN_ROWS = int(settings.get("TPU_TP_QAR_PARTS_MIN_ROWS", "0"))
 _INTERPRET = None  # tests: pltpu.InterpretParams() runs the fused call on CPU
 
 

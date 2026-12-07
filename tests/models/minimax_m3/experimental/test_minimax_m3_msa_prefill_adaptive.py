@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse as lse_mod,
 )
@@ -109,7 +110,7 @@ def prefill_config(monkeypatch):
     # `msa_attention.PREFILL_BLOCK_Q_4BIT`), so the wide pick differs.
     monkeypatch.setattr(lse_mod, "PREFILL_BLOCK_Q", 16)
     monkeypatch.setattr(lse_mod, "PAGE_CACHE_TILE_PAGES", 64)
-    monkeypatch.delenv(lse_mod.ADAPTIVE_ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, raising=False)
     return monkeypatch
 
 
@@ -145,7 +146,7 @@ def test_adaptive_gives_the_picked_configuration(prefill_config, num_heads):
     prefill_config.setattr(lse_mod, "PREFILL_BLOCK_Q", 16)
     prefill_config.setattr(lse_mod, "PAGE_CACHE_TILE_PAGES", 64)
 
-    prefill_config.setenv(lse_mod.ADAPTIVE_ENV, "28:8:32")
+    prefill_config.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "28:8:32")
     ran = _record_runs(prefill_config)
     jax.clear_caches()
     got = [_attend(narrow), _attend(wide)]
@@ -165,9 +166,9 @@ def test_adaptive_off_runs_one_configuration(prefill_config):
 
 
 def test_adaptive_spec_parsing(monkeypatch):
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8:64")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8:64")
     assert lse_mod.adaptive_prefill() == (30, dict(block_q=8, page_cache_tile_pages=64))
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8:64:64:48.2.4.32")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8:64:64:48.2.4.32")
     assert lse_mod.adaptive_prefill() == (
         30,
         dict(
@@ -177,15 +178,17 @@ def test_adaptive_spec_parsing(monkeypatch):
             step_widths=(2, 4, 32, 48),
         ),
     )
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "")
     assert lse_mod.adaptive_prefill() is None
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8")
     with pytest.raises(ValueError):
         lse_mod.adaptive_prefill()
 
 
 def test_adaptive_tiers_parsing(monkeypatch):
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8:64:48:2.4.40;50:8:64:64:2.56")
+    monkeypatch.setitem(
+        settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8:64:48:2.4.40;50:8:64:64:2.56"
+    )
     assert lse_mod.adaptive_tiers() == [
         (
             30,
@@ -217,12 +220,12 @@ def test_adaptive_tiers_parsing(monkeypatch):
             step_widths=(2, 4, 40),
         ),
     )
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8:64;x60:8:64:64")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8:64;x60:8:64:64")
     assert [(t, s) for t, _, s in lse_mod.adaptive_tiers()] == [
         (30, "mean"),
         (60, "max"),
     ]
-    monkeypatch.setenv(lse_mod.ADAPTIVE_ENV, "30:8:64;20:8:64:64")
+    monkeypatch.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "30:8:64;20:8:64:64")
     with pytest.raises(ValueError):
         lse_mod.adaptive_tiers()
 
@@ -272,7 +275,7 @@ def test_adaptive_three_tiers_give_the_picked_configuration(prefill_config):
     wide = _inputs(1, union=40, seed=2)
     jax.clear_caches()
     base = [_attend(x) for x in (narrow, mid, wide)]
-    prefill_config.setenv(lse_mod.ADAPTIVE_ENV, "20:8:32;30:8:48:32")
+    prefill_config.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "20:8:32;30:8:48:32")
     ran = _record_runs(prefill_config)
     jax.clear_caches()
     got = [_attend(x) for x in (narrow, mid, wide)]
@@ -300,7 +303,7 @@ def test_adaptive_tiers_dispatch_with_two_branch_conds(prefill_config):
     # A switch over three or more kernels stops the served compiler from
     # sharing the attention code across layers; tiers nest two-branch conds.
     args = _inputs(1, union=28, seed=3)
-    prefill_config.setenv(lse_mod.ADAPTIVE_ENV, "20:8:32;x30:8:48:32")
+    prefill_config.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, "20:8:32;x30:8:48:32")
     jax.clear_caches()
     jaxpr = jax.make_jaxpr(
         lambda *a: msa_dcp.msa_attend_dcp(

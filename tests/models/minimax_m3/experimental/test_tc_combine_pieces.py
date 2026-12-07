@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs, fused_moe_gmm
+from vllm_torchtpu.models.minimax_m3.experimental import envs, fused_moe_gmm, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.megablox import (
     tc_combine as K,
 )
@@ -121,7 +121,7 @@ def test_combine_pieces_gate(monkeypatch):
 
 
 def test_env_default(monkeypatch):
-    monkeypatch.delenv("TPU_MOE_TC_COMBINE_PIECES", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_MOE_TC_COMBINE_PIECES", raising=False)
     assert envs.environment_variables["TPU_MOE_TC_COMBINE_PIECES"]() == 1
 
 

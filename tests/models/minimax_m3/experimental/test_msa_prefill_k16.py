@@ -30,6 +30,7 @@ from tests.models.minimax_m3.experimental.test_msa_prefill_k1 import (  # noqa: 
     oracle,
     run,
 )
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_attention_lse
 
 ENV = msa_attention_lse.K16_ENV
@@ -39,15 +40,15 @@ ENV = msa_attention_lse.K16_ENV
 def served(monkeypatch):
     monkeypatch.setattr(msa_attention_lse, "MAX_FREE", True)
     monkeypatch.setattr(msa_attention_lse, "MXU_MASK", True)
-    monkeypatch.setenv(msa_attention_lse.K1_ENV, "1")
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.K1_ENV, "1")
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     jax.clear_caches()
 
     def set_k16(spec):
         if spec is None:
-            monkeypatch.delenv(ENV, raising=False)
+            monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
         else:
-            monkeypatch.setenv(ENV, spec)
+            monkeypatch.setitem(settings.ACTIVE, ENV, spec)
         jax.clear_caches()
 
     yield set_k16
@@ -55,7 +56,7 @@ def served(monkeypatch):
 
 
 def test_levers_parse(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert msa_attention_lse.k16_levers() == frozenset()
     assert msa_attention_lse.k16_levers("0") == frozenset()
     assert msa_attention_lse.k16_levers("1") == {
@@ -103,19 +104,21 @@ def test_one_multi_group_bitwise(served):
 def test_hp_widths(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_heads
 
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024")
-    monkeypatch.setenv(msa_attention_lse.K1_ENV, "1")
-    monkeypatch.setenv(ENV, "rls+one+w4")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024"
+    )
+    monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.K1_ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "rls+one+w4")
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"] == tuple(
         range(4, 64, 4)
     )
-    monkeypatch.setenv(ENV, "rls")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "rls")
     assert (
         msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"]
         == msa_attention_lse.K1_HP_WIDTHS
     )
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["page_cache_slots"] == 1024
-    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["page_cache_slots"] == 2560
 
 

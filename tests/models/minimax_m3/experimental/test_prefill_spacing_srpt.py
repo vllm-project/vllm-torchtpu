@@ -34,7 +34,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
@@ -73,9 +73,13 @@ def _build(
     max_num_batched_tokens: int = 64,
     long_prefill_token_threshold: int = 0,
 ):
-    monkeypatch.setenv("VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
-    monkeypatch.setenv("VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", str(aging))
-    monkeypatch.setenv("VLLM_TPU_PREFILL_SPACING_FRAC", str(spacing_frac))
+    monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", str(aging)
+    )
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_SPACING_FRAC", str(spacing_frac)
+    )
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=max_num_seqs,
@@ -135,7 +139,7 @@ def _req(rid: str, num_tokens: int, hasher, seed: int, arrival: float) -> Reques
 
 def test_envs_default_off_and_skip_compile_cache(monkeypatch):
     for k in ("VLLM_TPU_PREFILL_SRPT", "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S"):
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
         assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_PREFILL_SRPT is False
     assert envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S == 256.0

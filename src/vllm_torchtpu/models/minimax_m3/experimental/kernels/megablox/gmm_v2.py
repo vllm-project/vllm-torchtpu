@@ -15,7 +15,6 @@
 import dataclasses
 import functools
 import math
-import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any, cast
@@ -26,7 +25,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import tight_vmem
 
 # Util.
@@ -1112,14 +1111,10 @@ def inner_kernel(
             k1_idx = sum((m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1])
         else:
             k1_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
-        if (
-            os.environ.get("TPU_GMM_V2_K1_PROBE") == "dummy"  # experimental-env-read: served reference flags  # noqa: E501
-        ):  # experimental-env-read: served reference flags  # noqa: E501
+        if settings.get("TPU_GMM_V2_K1_PROBE") == "dummy":
             # Diagnostic: one extra never-taken branch with no body.
             k1_branches.append(lambda: None)
-        elif (
-            os.environ.get("TPU_GMM_V2_K1_PROBE") == "dupe"  # experimental-env-read: served reference flags  # noqa: E501
-        ):  # experimental-env-read: served reference flags  # noqa: E501
+        elif settings.get("TPU_GMM_V2_K1_PROBE") == "dupe":
             # Diagnostic: one extra never-taken full-size body.
             k1_branches.append(
                 functools.partial(
@@ -1192,9 +1187,7 @@ _K1_BODY_ENV = "TPU_GMM_V2_K1_BODY"
 
 @functools.cache
 def _k1_body_env() -> str | None:
-    raw = (
-        os.environ.get(_K1_BODY_ENV, "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    raw = settings.get(_K1_BODY_ENV, "").strip().lower()
     if raw in ("", "0", "off"):
         return None
     if raw not in ("single", "hoist", "roll", "chunk") and not (
@@ -1210,9 +1203,7 @@ def _k1_body_env() -> str | None:
 def _pipe_buckets_env() -> dict[int, int | None] | None:
     """TPU_GMM_V2_K1_PIPE_BUCKETS=b[:iters],...: buckets that take the chunk
     mode, optionally with their own pipe iteration count."""
-    raw = os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_GMM_V2_K1_PIPE_BUCKETS", ""
-    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = settings.get("TPU_GMM_V2_K1_PIPE_BUCKETS", "").strip()
     if not raw:
         return None
     out: dict[int, int | None] = {}
@@ -1784,9 +1775,7 @@ def _tile_env() -> tuple[
     tuple[int, tuple[int, ...], int | None] | None, tuple[int, int, int] | None
 ]:
     prefill = decode_w13 = None
-    raw = os.environ.get(  # experimental-env-read: served reference flags
-        _PREFILL_TILES_ENV, ""
-    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = settings.get(_PREFILL_TILES_ENV, "").strip()
     if raw:
         spec, _, max_m = raw.partition("@")
         tm, _, bks = spec.partition(":")
@@ -1799,9 +1788,7 @@ def _tile_env() -> tuple[
                 f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m"
             )
         prefill = (int(tm), buckets, int(max_m) if max_m else None)
-    raw = os.environ.get(  # experimental-env-read: served reference flags
-        _DECODE_W13_ENV, ""
-    ).strip()  # experimental-env-read: served reference flags  # noqa: E501
+    raw = settings.get(_DECODE_W13_ENV, "").strip()
     if raw:
         parts = [int(x) for x in raw.split(":")]
         decode_w13 = (parts[0], *(parts[1:] + [3, 3])[:2])
@@ -1819,7 +1806,7 @@ def _log_tile_env_once(name: str, dims: Dimensions, tiles: TileSizes) -> None:
     args = (
         "gmm_v2 tile override %s=%s applied (size_m=%d k=%d n=%d): %s",
         name,
-        os.environ.get(name),  # experimental-env-read: served reference flags
+        settings.get(name),
         dims.size_m,
         dims.size_k,
         dims.size_n,
@@ -2645,9 +2632,7 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
     args = (
         "TPU_GMM_V2_DECODE_STREAM=%s on: gmm_v2_mlp size_m=%d runs the streamed "
         "decode MLP kernel (chunk rows %d, slots %d, max size_m %d)",
-        os.environ.get(  # experimental-env-read: served reference flags
-            "TPU_GMM_V2_DECODE_STREAM"
-        ),  # experimental-env-read: served reference flags  # noqa: E501
+        settings.get("TPU_GMM_V2_DECODE_STREAM"),
         size_m,
         chunk,
         slots,

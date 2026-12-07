@@ -21,15 +21,18 @@ import numpy as np
 import pytest
 
 from tests.models.minimax_m3.experimental import test_msa_index_reuse as reuse_t
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp
 
 
 def test_env_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv("TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", raising=False
+    )
     assert envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR is False
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", "1")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR", "1")
     assert envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR is True
 
 

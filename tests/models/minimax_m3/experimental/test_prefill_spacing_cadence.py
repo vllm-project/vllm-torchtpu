@@ -19,7 +19,7 @@ from tests.models.minimax_m3.experimental.test_prefill_spacing_srpt import (  # 
     model_config,
 )
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 
 _KEYS = (
     "VLLM_TPU_PREFILL_DECODE_CADENCE",
@@ -42,10 +42,18 @@ def _sched(
     spacing_frac=0.0,
     **kw,
 ):
-    monkeypatch.setenv("VLLM_TPU_PREFILL_DECODE_CADENCE", str(cadence))
-    monkeypatch.setenv("VLLM_TPU_PREFILL_COALESCE_TOKENS", str(coalesce))
-    monkeypatch.setenv("VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", str(coalesce_wait))
-    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S", str(max_wait))
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_DECODE_CADENCE", str(cadence)
+    )
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_COALESCE_TOKENS", str(coalesce)
+    )
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", str(coalesce_wait)
+    )
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S", str(max_wait)
+    )
     kw.setdefault("max_num_batched_tokens", 64)
     return _build(
         model_config,
@@ -81,7 +89,7 @@ def _with_decoder(model_config, monkeypatch, clock, **kw):
 
 def test_envs_default_off_and_skip_compile_cache(monkeypatch):
     for k in _KEYS:
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
         assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_PREFILL_DECODE_CADENCE == 0
     assert envs.VLLM_TPU_PREFILL_COALESCE_TOKENS == 0
@@ -134,7 +142,7 @@ def test_key_off_identity(model_config, monkeypatch, clock):
     """Off (cadence 0, coalescing 0): the hold is never consulted and the other
     knobs do not matter; the schedule equals the defaults' schedule."""
     for k in _KEYS:
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
     s, h = _build(
         model_config,
         monkeypatch,

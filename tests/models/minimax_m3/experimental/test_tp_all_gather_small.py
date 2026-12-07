@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
     tp_all_reduce as kernel,  # noqa: E402,
 )
@@ -142,5 +143,7 @@ def test_tp_all_gather_matches_concat(armed, monkeypatch):
 def test_flag_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv("TPU_TP_PALLAS_SMALL_ALL_GATHER", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_TP_PALLAS_SMALL_ALL_GATHER", raising=False
+    )
     assert envs.TPU_TP_PALLAS_SMALL_ALL_GATHER is False

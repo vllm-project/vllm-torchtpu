@@ -33,13 +33,14 @@ TPU_MOE_TC_COMBINE_V2; `tc_combine` is the default one. Same results.
 """
 
 import functools
-import os
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 # Rows per DMA unit: one sublane tile of packed bf16.
 TILE_ROWS = 16
@@ -54,12 +55,7 @@ _SHARED_N_CHUNK = 256
 _FUSED_MAX_CHUNKS = 2
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
-_SHARED_EARLY = (
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MOE_TC_COMBINE_SHARED_EARLY", "0"
-    )
-    == "1"
-)
+_SHARED_EARLY = settings.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
 # Shared down weights the kernel takes as they are and converts in VMEM.
 _FP8_WEIGHTS = (jnp.float8_e4m3fn, jnp.float8_e5m2)
 # VMEM limit when the shared expert's down weight is resident.

@@ -31,6 +31,10 @@ change any supported configuration):
   default profile is the proven-best served recipe, so `vllm serve` needs no
   extra flags; `--additional-config '{"model_plan": {"profile": "<name>"}}'`
   picks another profile.
+- `experimental/settings.py`, `envs.py`: the tier's settings (the served
+  reference config's flag names, parsed by `envs`). No environment variable
+  is read: the defaults are the served r5 values, and a profile changes
+  some (`settings.PROFILE_SETTINGS`).
 - `experimental/validation/`: serving configs and the default plan snapshot.
 
 Shared-core hooks it uses: `register_tpu_quant_config`, `TpuOwnedKVCache`,
@@ -39,13 +43,15 @@ attributes `model_all_reduce` / `spec_verify_sampler`.
 
 ## Serving (Experimental)
 
-TP8 with expert parallelism, the DSpark draft and `--kv-cache-dtype fp8`:
+TP8 with expert parallelism and the DSpark draft, as the served AgentX
+configs run it:
 
-- c4 / c16: `--decode-context-parallel-size 2`, default profile `agentx`
-  (fp8 MSA caches).
-- c32 / c48 / c64: `--decode-context-parallel-size 4` with KV offload and
-  `--additional-config '{"model_plan": {"profile": "agentx-int4"}}'`: 4-bit
-  MSA caches with per-token-head scales; the draft's KV stays fp8.
+- c32 (r5): `--decode-context-parallel-size 2`, `--kv-cache-dtype
+  int4_per_token_head`, KV offload; the default profile `agentx` (its
+  settings are `settings.SERVED`).
+- c4: the same without KV offload and
+  `--additional-config '{"model_plan": {"profile": "agentx-c4"}}'`.
+- `agentx-int4` keeps 4-bit MSA caches under `--kv-cache-dtype fp8`.
 
 Tests: `tests/models/minimax_m3/experimental/` (microbenchmarks under
 `benchmarks/`).
