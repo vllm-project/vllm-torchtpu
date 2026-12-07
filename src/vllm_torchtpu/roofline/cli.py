@@ -31,6 +31,7 @@ from .chips import (
     override_chip_ici_bw,
 )
 from .constants import (
+    BITS_PER_BYTE,
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     EXAMPLE_CONCURRENCIES,
@@ -241,7 +242,9 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
     _add_dtype_override_args(parser)
     parser.add_argument(
+        "--ici-bw-gbytes-per-s",
         "--ici-bw-gbps",
+        dest="ici_bw_gbps",
         type=float,
         default=None,
         help="Override per-TensorCore ICI bandwidth in GB/s.",
@@ -395,10 +398,26 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
     )
     _add_dtype_override_args(parser)
     parser.add_argument(
+        "--ici-bw-gbytes-per-s",
         "--ici-bw-gbps",
+        dest="ici_bw_gbps",
         type=float,
         default=None,
         help="Override per-TensorCore ICI bandwidth in GB/s.",
+    )
+    parser.add_argument(
+        "--dcn-gbit-per-s",
+        "--dcn-gbps",
+        dest="dcn_gbps",
+        type=float,
+        default=None,
+        help="Override per-chip DCN bandwidth in Gbit/s.",
+    )
+    parser.add_argument(
+        "--kv-offload-gb",
+        type=float,
+        default=None,
+        help="Host DRAM KV cache offloading capacity per instance in GiB.",
     )
     parser.add_argument(
         "--hbm-reserve-gb",
@@ -641,6 +660,7 @@ def _resolve_scenario(
                 prefill_chunk=args.max_num_batched_tokens,
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
+                kv_offload_gb=vars(args).get("kv_offload_gb"),
             ),
         )
     if (
@@ -671,6 +691,7 @@ def _resolve_scenario(
         ),
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
+        kv_offload_gb=vars(args).get("kv_offload_gb") or 0.0,
     )
 
 
@@ -1080,7 +1101,16 @@ def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
 def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
     """Apply explicit CLI bandwidth overrides to a ChipSpec."""
     if args.ici_bw_gbps is not None:
-        return override_chip_ici_bw(chip, args.ici_bw_gbps * UNIT_GIGA)
+        chip = override_chip_ici_bw(chip, args.ici_bw_gbps * UNIT_GIGA)
+    dcn_gbps = vars(args).get("dcn_gbps")
+    if dcn_gbps is not None:
+        _require_positive_finite("--dcn-gbit-per-s", dcn_gbps)
+        chip = replace(
+            chip,
+            dcn_bw=(dcn_gbps * UNIT_GIGA) / BITS_PER_BYTE,
+            dcn_host_gbit_per_s=dcn_gbps * float(max(1, chip.chips_per_host)),
+            dcn_bw_overridden=True,
+        )
     return chip
 
 

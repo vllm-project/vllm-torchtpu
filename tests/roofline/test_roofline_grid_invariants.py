@@ -70,6 +70,12 @@ from vllm_torchtpu.roofline.modules import (
     pass_costs,
     resolve_mtp_dtypes,
 )
+from vllm_torchtpu.roofline.partition import (
+    PpStageOptions,
+    pp_stage_breakdowns,
+    pp_stage_kv_parts,
+    pp_stage_per_stage_breakdowns,
+)
 from vllm_torchtpu.roofline.solver import (
     _candidate_prefill_parallels,
     _eval_cached_step_floor,
@@ -2025,18 +2031,54 @@ def test_mixed_point_reports_operating_batch() -> None:
             moe="ep" if p.ep > 1 else "tp_slice",
             moe_dispatch=p.moe_dispatch,
         )
-        w_base_b = hbm_footprint_per_core_bytes(
-            bundle.geometry, bundle.dtypes, par, SeqKvLayout(0, 0), chip=_TPU_CHIP
-        )
-        b_kv, fixed_kv = kv_bytes_per_core_parts(
-            bundle.geometry,
-            bundle.dtypes,
-            par,
-            ctx_full,
-            physical=False,
-            include_mtp_kv=plan.spec_k > 0,
-            chip=_TPU_CHIP,
-        )
+        include_mtp_kv = plan.spec_k > 0
+        if p.pp > 1:
+            pp_part = p.pp_layer_partition
+            if pp_part is None:
+                even_cap = max(1, math.ceil(bundle.geometry.num_layers / p.pp))
+                pp_part, _, _, _ = pp_stage_breakdowns(
+                    bundle.geometry,
+                    bundle.dtypes,
+                    par,
+                    (ctx_full, 1),
+                    options=PpStageOptions(
+                        max_stage_layers=even_cap, include_mtp_kv=include_mtp_kv
+                    ),
+                    chip=_TPU_CHIP,
+                )
+            per_stage = pp_stage_per_stage_breakdowns(
+                bundle.geometry,
+                bundle.dtypes,
+                par,
+                (ctx_full, 1),
+                pp_part,
+                options=PpStageOptions(include_mtp_kv=include_mtp_kv),
+                chip=_TPU_CHIP,
+            )
+            w_base_b = max(stage.weights for stage in per_stage)
+            state_per_seq_b = max(stage.state for stage in per_stage)
+            b_kv, fixed_kv = pp_stage_kv_parts(
+                bundle.geometry,
+                bundle.dtypes,
+                par,
+                (pp_part, ctx_full),
+                include_mtp_kv=include_mtp_kv,
+                chip=_TPU_CHIP,
+            )
+        else:
+            w_base_b = hbm_footprint_per_core_bytes(
+                bundle.geometry, bundle.dtypes, par, SeqKvLayout(0, 0), chip=_TPU_CHIP
+            )
+            state_per_seq_b = None
+            b_kv, fixed_kv = kv_bytes_per_core_parts(
+                bundle.geometry,
+                bundle.dtypes,
+                par,
+                ctx_full,
+                physical=False,
+                include_mtp_kv=include_mtp_kv,
+                chip=_TPU_CHIP,
+            )
         fit = KvFitInput(
             working_set_batch=max(
                 1, math.ceil(scenario.concurrencies[0] / max(1, p.dp))
@@ -2049,6 +2091,7 @@ def test_mixed_point_reports_operating_batch() -> None:
             prefix_hit_rate=scenario.prefix_hit_rate,
             kv_working_set_turns=scenario.kv_working_set_turns,
             fixed_kv_per_seq_bytes=fixed_kv,
+            state_per_seq_bytes=state_per_seq_b,
         )
         cap_op, hit_op = kv_capacity_and_hit_rate(
             bundle.geometry, bundle.dtypes, par, pt.operating_batch, fit, chip=_TPU_CHIP

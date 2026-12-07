@@ -44,6 +44,8 @@ from .schema import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+type _PoolAxisKey = tuple[str, int, int, int, int, int, int, int]
+
 _REF_AXIS_MAP: Final[dict[str, str]] = {
     "TP": "tp",
     "DP": "dp",
@@ -623,9 +625,6 @@ def _candidate_matches_layout(
             return False
         return _pool_matches_axes(candidate.prefill_pool, parsed_layout["prefill"])
     return candidate.prefill_pool is None
-
-
-type _PoolAxisKey = tuple[str, int, int, int, int, int, int, int]
 
 
 def _pool_axis_key(pool: PoolMeshPlan | None) -> _PoolAxisKey | None:

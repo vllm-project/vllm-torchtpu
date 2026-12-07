@@ -73,6 +73,7 @@ from vllm_torchtpu.roofline.constants import (
     SLO_VERDICT_ESTIMATE_MEETS,
     SLO_VERDICT_RANK,
     SLO_VERDICT_RULED_OUT,
+    UNIT_MILLIS_PER_SECOND,
     UNKNOWN_THINK_TIME_WARNING,
 )
 from vllm_torchtpu.roofline.memory import (
@@ -95,7 +96,10 @@ from vllm_torchtpu.roofline.step import _draft_geom_for_spec
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from vllm_torchtpu.roofline.chips import ChipSpec, SliceTopology
     from vllm_torchtpu.roofline.geometry import ModelGeometry
+    from vllm_torchtpu.roofline.modules import Dtypes
+    from vllm_torchtpu.roofline.schema import ServingPlan
 
 _MIN_EP_RANKS = 2
 _PP_BATCH_CAP_CHECK_TOP_K = 3
@@ -756,6 +760,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     bundle = load_locked_bundle(fixture_name)
     geometry, dtypes = bundle.geometry, bundle.dtypes
     chip = CHIPS["tpu7x"]
+    unbounded_dcn_chip = replace(chip, dcn_bw=1.0e15)
     topology = TOPOLOGIES["2x2x1"]
     pref_dp1 = Parallel(tp=2, dp=1)
     pref_dp2 = Parallel(tp=2, dp=2)
@@ -773,7 +778,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     capacity_dp1 = pool_capacity_bound(
         geometry,
         dtypes,
-        chip,
+        unbounded_dcn_chip,
         scenario,
         prefill_par=pref_dp1,
         prefill_topo=topology,
@@ -784,6 +789,19 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
         replica_batch_cap=16,
     )
     capacity_dp2 = pool_capacity_bound(
+        geometry,
+        dtypes,
+        unbounded_dcn_chip,
+        scenario,
+        prefill_par=pref_dp2,
+        prefill_topo=topology,
+        decode_par=dec_par,
+        decode_topo=topology,
+        prefill_instances=1,
+        decode_instances=1,
+        replica_batch_cap=16,
+    )
+    default_dp2 = pool_capacity_bound(
         geometry,
         dtypes,
         chip,
@@ -813,6 +831,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     assert math.isfinite(capacity_dp1)
     assert capacity_dp1 >= batched_rate * (1.0 - 1e-5)
     assert capacity_dp2 == pytest.approx(2.0 * capacity_dp1, rel=1e-6)
+    assert default_dp2 <= capacity_dp2 + _EPS_TPUT
 
 
 @pytest.mark.parametrize("fixture_name", LOCKED_FIXTURE_FILES)
@@ -1160,6 +1179,107 @@ def test_physics_min_step_pruning_and_invariants_across_all_4_basis_fixtures(
     )
 
 
+def _check_disagg_pp_part_invariants(
+    models: tuple[tuple[ModelGeometry, Dtypes], ...],
+    chip_base: ChipSpec,
+) -> None:
+    """Verify disagg PP partition candidates match pp_part-aware solver bounds."""
+    disagg_scen = TrafficScenario(
+        name="prop-disagg-pp-part",
+        isl=4096,
+        osl=256,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8, 64),
+        kv_working_set_turns=1.0,
+    )
+    pp_candidates_checked = 0
+    for geometry, dtypes in models:
+        disagg_plan = solve_serving_plan(
+            geometry,
+            dtypes,
+            chip_base,
+            disagg_scen,
+            SolveOptions(
+                mode="disagg",
+                max_chips=16,
+                topologies=(TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
+                include_pairs=True,
+            ),
+        )
+        for point in disagg_plan.candidates:
+            pre_pool = point.prefill_pool
+            if pre_pool is None or pre_pool.pp <= 1:
+                continue
+            pp_candidates_checked += 1
+            pre_topo = TOPOLOGIES[pre_pool.topology]
+            dec_topo = TOPOLOGIES[point.decode_pool.topology]
+            pre_par = pool_to_parallel(pre_pool)
+            dec_par = pool_to_parallel(point.decode_pool)
+            pre_pp_part = pre_pool.pp_layer_partition
+            b_cap = point.decode_pool.resident_batch_cap
+            assert b_cap is not None
+            assert b_cap >= 1
+            pre_ttft_ms = bound_ttft_ms(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                decode_topo=dec_topo,
+                spec_k=disagg_plan.spec_k,
+                pp_part=pre_pp_part,
+                activation_model=disagg_plan.activation_model,
+            )
+            assert point.bound_ttft_ms == pytest.approx(pre_ttft_ms, rel=_MATCH_REL_TOL)
+            assert point.bound_ttft_ms <= point.envelope_ttft_ms + _EPS_MS
+            rate_bound = request_rate_bound(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                decode_par=dec_par,
+                decode_topo=dec_topo,
+                replica_batch_cap=b_cap,
+                concurrency=point.concurrency,
+                prefill_instances=pre_pool.instances,
+                decode_instances=point.decode_pool.instances,
+                spec_k=disagg_plan.spec_k,
+                activation_model=disagg_plan.activation_model,
+                pp_part=pre_pp_part,
+            )
+            expected_floor = floor_throughput_per_chip(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                decode_par=dec_par,
+                decode_topo=dec_topo,
+                replica_batch_cap=b_cap,
+                concurrency=point.concurrency,
+                prefill_instances=pre_pool.instances,
+                decode_instances=point.decode_pool.instances,
+                spec_k=disagg_plan.spec_k,
+                activation_model=disagg_plan.activation_model,
+                total_chips=point.total_chips,
+                pp_part=pre_pp_part,
+            )
+            assert expected_floor <= point.floor_throughput_per_chip + _EPS_TPUT
+            x_rate = (
+                point.token_throughput_per_chip
+                * float(point.total_chips)
+                / float(disagg_scen.isl + disagg_scen.osl)
+            )
+            assert x_rate <= rate_bound + _EPS_TPUT
+    assert pp_candidates_checked >= 1
+
+
 def test_bound_ordering_holds_over_generated_inputs() -> None:
     """Verify deterministic step-ordering and strict-bucket bounds across configs."""
     cfgs = tuple(load_locked_config(fname) for fname in LOCKED_FIXTURE_FILES)
@@ -1222,6 +1342,7 @@ def test_bound_ordering_holds_over_generated_inputs() -> None:
         assert (
             max(hbm_s, mm_s, vec_s, coll_s) <= floor_result.resource_bound_s + _EPS_TOL
         )
+    _check_disagg_pp_part_invariants(models, chip_base)
 
 
 @pytest.mark.parametrize(
@@ -1723,3 +1844,344 @@ def test_osl_one_verdict_ignores_tpot_slo_across_mixed_and_disagg() -> None:
         )
         assert UNKNOWN_THINK_TIME_WARNING not in plan_no_think.warnings
         assert not any("tpot_slo_ms" in w for w in plan_no_think.warnings)
+
+
+def test_disagg_ttft_bound_and_rate_ceiling_include_dcn_transfer() -> None:
+    """Disagg TTFT bounds, envelopes, and closed-loop rate ceilings price DCN xfer."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip_base = CHIPS["tpu7x"]
+    one_gbps_bytes = 1.0e9 / 8.0
+    slow_dcn_chip = replace(chip_base, dcn_bw=one_gbps_bytes)
+    topo = TOPOLOGIES["2x2x1"]
+    par = Parallel(
+        tp=8,
+        dp=1,
+        pp=1,
+        ep=8,
+        moe="ep",
+        ranks_per_chip=topo.cores_per_chip,
+    )
+    scen_uncached = TrafficScenario(
+        name="dcn-floor-uncached",
+        isl=8192,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    pref_only_ttft_ms = bound_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_dcn_chip,
+        scen_uncached,
+        prefill_par=par,
+        prefill_topo=topo,
+    )
+    disagg_ttft_ms = bound_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_dcn_chip,
+        scen_uncached,
+        prefill_par=par,
+        prefill_topo=topo,
+        decode_topo=topo,
+    )
+    disagg_env_ms = envelope_ttft_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_dcn_chip,
+        scen_uncached,
+        prefill_par=par,
+        prefill_topo=topo,
+        decode_topo=topo,
+    )
+    wire_bd = hbm_breakdown_per_core_bytes(
+        bundle.geometry,
+        bundle.dtypes,
+        Parallel(tp=1, pp=1, ranks_per_chip=slow_dcn_chip.cores_per_chip),
+        SeqKvLayout(
+            1, scen_uncached.isl, physical_kv_layout=False, include_mtp_kv=False
+        ),
+        chip=slow_dcn_chip,
+    )
+    expected_xfer_ms = (
+        (wire_bd.kv + wire_bd.state)
+        / (float(topo.num_chips) * slow_dcn_chip.dcn_bw)
+        * UNIT_MILLIS_PER_SECOND
+    )
+    assert disagg_ttft_ms == pytest.approx(
+        pref_only_ttft_ms + expected_xfer_ms, rel=1e-6
+    )
+    assert disagg_env_ms >= disagg_ttft_ms - _EPS_MS
+
+    rate_bound = request_rate_bound(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_dcn_chip,
+        scen_uncached,
+        prefill_par=par,
+        prefill_topo=topo,
+        decode_par=par,
+        decode_topo=topo,
+        replica_batch_cap=1,
+        concurrency=1,
+    )
+    dec_b1_ms = bound_tpot_ms(
+        bundle.geometry,
+        bundle.dtypes,
+        slow_dcn_chip,
+        scen_uncached,
+        decode_par=par,
+        decode_topo=topo,
+        replica_batch_cap=1,
+        concurrency=1,
+    )
+    dec_cycle_s = float(scen_uncached.osl - 1) * dec_b1_ms / UNIT_MILLIS_PER_SECOND
+    expected_closed_loop_qps = 1.0 / (
+        disagg_ttft_ms / UNIT_MILLIS_PER_SECOND + dec_cycle_s
+    )
+    assert rate_bound == pytest.approx(expected_closed_loop_qps, rel=1e-6)
+    assert rate_bound < 1.0 / (expected_xfer_ms / UNIT_MILLIS_PER_SECOND)
+
+    for hit_rate in (0.0, 1.0):
+        scen_case = replace(
+            scen_uncached,
+            name=f"dcn-floor-hit-{hit_rate:.1f}",
+            prefix_hit_rate=hit_rate,
+        )
+        plan = solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            slow_dcn_chip,
+            scen_case,
+            SolveOptions(
+                mode="disagg",
+                max_chips=8,
+                topologies=(topo,),
+                prefill_topology="2x2x1",
+                decode_topology="2x2x1",
+                pd_ratio=(1, 1),
+                include_pairs=True,
+            ),
+        )
+        assert plan.candidates
+        for pt in plan.candidates:
+            assert pt.bound_ttft_ms <= pt.est_ttft_ms + _EPS_MS
+            assert pt.bound_tpot_ms <= pt.est_tpot_ms + _EPS_MS
+        exact_pt = next(
+            pt
+            for pt in plan.candidates
+            if pt.prefill_pool is not None
+            and pt.prefill_pool.dp == 1
+            and pt.decode_pool.dp == 1
+        )
+        exact_pref_pool = exact_pt.prefill_pool
+        assert exact_pref_pool is not None
+        if hit_rate == 1.0:
+            pref_only_hit1 = bound_ttft_ms(
+                bundle.geometry,
+                bundle.dtypes,
+                slow_dcn_chip,
+                scen_case,
+                prefill_par=pool_to_parallel(exact_pref_pool),
+                prefill_topo=topo,
+                decode_topo=topo,
+                pp_part=exact_pref_pool.pp_layer_partition,
+                spec_k=plan.spec_k,
+            )
+            assert exact_pt.bound_ttft_ms == pytest.approx(pref_only_hit1, rel=1e-6)
+        else:
+            assert exact_pt.bound_ttft_ms > pref_only_ttft_ms + 0.5 * expected_xfer_ms
+
+
+def _setup_compact_qwen_slow_dcn_case() -> tuple[
+    ModelGeometry,
+    Dtypes,
+    SliceTopology,
+    ChipSpec,
+    TrafficScenario,
+    ServingPlan,
+    float,
+]:
+    """Build compact hybrid Qwen slow-DCN plan and raw KV/state wire bytes."""
+    raw_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    raw_text = raw_cfg["text_config"]
+    assert isinstance(raw_text, dict)
+    compact_text = dict(raw_text)
+    compact_text.pop("full_attention_interval", None)
+    compact_text["num_hidden_layers"] = 4
+    compact_text["layer_types"] = [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    ]
+    compact_cfg = {**raw_cfg, "text_config": compact_text}
+    geometry = from_hf_config(compact_cfg)
+    dtypes = dtypes_from_hf_config(compact_cfg)
+    topo = TOPOLOGIES["2x2x1"]
+    slow_dcn_chip = replace(CHIPS["tpu7x"], dcn_bw=1.0e9)
+    scen = TrafficScenario(
+        name="dcn-dp-replica-chips",
+        isl=8192,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    plan = solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_dcn_chip,
+        scen,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            prefill_topology="2x2x1",
+            decode_topology="2x2x1",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    wire_bd = hbm_breakdown_per_core_bytes(
+        geometry,
+        dtypes,
+        Parallel(tp=1, pp=1, ranks_per_chip=slow_dcn_chip.cores_per_chip),
+        SeqKvLayout(1, scen.isl, physical_kv_layout=False, include_mtp_kv=False),
+        chip=slow_dcn_chip,
+    )
+    return geometry, dtypes, topo, slow_dcn_chip, scen, plan, wire_bd.kv + wire_bd.state
+
+
+def test_disagg_est_dcn_latency_uses_replica_chips_and_slice_bound() -> None:
+    """Est DCN uses whole replica chips; L1 bounds and pooled DCN use slice BW."""
+    geometry, dtypes, topo, slow_dcn_chip, scen, plan, wire_bytes = (
+        _setup_compact_qwen_slow_dcn_case()
+    )
+    assert plan.candidates
+
+    def find_dp_pair(dp_size: int) -> ParetoPoint:
+        """Return matching 1P+1D candidate with given symmetric DP on P and D."""
+        for candidate in plan.candidates:
+            pre = candidate.prefill_pool
+            dec = candidate.decode_pool
+            if (
+                pre is not None
+                and pre.dp == dp_size
+                and pre.pp == 1
+                and pre.pcp == 1
+                and dec.dp == dp_size
+                and dec.pp == 1
+                and dec.pcp == 1
+            ):
+                return candidate
+        msg = f"Expected candidate with dp={dp_size}"
+        raise AssertionError(msg)
+
+    pt_dp1 = find_dp_pair(1)
+    pt_dp2 = find_dp_pair(2)
+    pt_dp8 = find_dp_pair(8)
+
+    # DP=8 uses ceil(0.5)=1 replica chip; DP=2 uses 2; DP=1 uses 4.
+    xfer_dp8_ms = (wire_bytes / (1.0 * slow_dcn_chip.dcn_bw)) * UNIT_MILLIS_PER_SECOND
+    xfer_dp2_ms = (wire_bytes / (2.0 * slow_dcn_chip.dcn_bw)) * UNIT_MILLIS_PER_SECOND
+    xfer_dp1_ms = (wire_bytes / (4.0 * slow_dcn_chip.dcn_bw)) * UNIT_MILLIS_PER_SECOND
+    assert xfer_dp8_ms > xfer_dp2_ms > xfer_dp1_ms
+
+    # Compare slow DCN vs fast DCN delta per DP since prefill serial varies with TP.
+    fast_dcn_chip = replace(slow_dcn_chip, dcn_bw=1.0e15)
+    fast_plan = solve_serving_plan(
+        geometry,
+        dtypes,
+        fast_dcn_chip,
+        scen,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            prefill_topology="2x2x1",
+            decode_topology="2x2x1",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+
+    def match_fast(pt: ParetoPoint) -> ParetoPoint:
+        """Find matching fast-DCN candidate for the same P and D parallel shapes."""
+        pre = pt.prefill_pool
+        assert pre is not None
+        dec = pt.decode_pool
+        return next(
+            cand
+            for cand in fast_plan.candidates
+            if cand.prefill_pool is not None
+            and cand.prefill_pool.tp == pre.tp
+            and cand.prefill_pool.dp == pre.dp
+            and cand.prefill_pool.ep == pre.ep
+            and cand.decode_pool.tp == dec.tp
+            and cand.decode_pool.dp == dec.dp
+            and cand.decode_pool.ep == dec.ep
+        )
+
+    fast_dp1 = match_fast(pt_dp1)
+    fast_dp2 = match_fast(pt_dp2)
+    fast_dp8 = match_fast(pt_dp8)
+
+    assert (pt_dp8.est_ttft_ms - fast_dp8.est_ttft_ms) == pytest.approx(
+        xfer_dp8_ms, rel=1e-5
+    )
+    assert (pt_dp2.est_ttft_ms - fast_dp2.est_ttft_ms) == pytest.approx(
+        xfer_dp2_ms, rel=1e-5
+    )
+    assert (pt_dp1.est_ttft_ms - fast_dp1.est_ttft_ms) == pytest.approx(
+        xfer_dp1_ms, rel=1e-5
+    )
+
+    # L1 bound TTFT uses full slice BW (4 chips) regardless of DP replica chip count.
+    assert (pt_dp8.bound_ttft_ms - fast_dp8.bound_ttft_ms) == pytest.approx(
+        xfer_dp1_ms, rel=1e-5
+    )
+    assert (pt_dp2.bound_ttft_ms - fast_dp2.bound_ttft_ms) == pytest.approx(
+        xfer_dp1_ms, rel=1e-5
+    )
+    for pt in (pt_dp1, pt_dp2, pt_dp8):
+        assert pt.bound_ttft_ms <= pt.est_ttft_ms + _EPS_MS
+
+    # Pooled DCN capacity on DP=8 scales across slice NICs, not 1 replica chip.
+    scen_pool = replace(scen, osl=1, name="dcn-pool-cap")
+    pre_dp8 = pt_dp8.prefill_pool
+    assert pre_dp8 is not None
+    cap_1p1d = pool_capacity_bound(
+        geometry,
+        dtypes,
+        slow_dcn_chip,
+        scen_pool,
+        prefill_par=pool_to_parallel(pre_dp8),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(pt_dp8.decode_pool),
+        decode_topo=topo,
+        prefill_instances=1,
+        decode_instances=1,
+        replica_batch_cap=1,
+    )
+    cap_2p2d = pool_capacity_bound(
+        geometry,
+        dtypes,
+        slow_dcn_chip,
+        scen_pool,
+        prefill_par=pool_to_parallel(pre_dp8),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(pt_dp8.decode_pool),
+        decode_topo=topo,
+        prefill_instances=2,
+        decode_instances=2,
+        replica_batch_cap=1,
+    )
+    slice_xfer_s = wire_bytes / (float(topo.num_chips) * slow_dcn_chip.dcn_bw)
+    assert cap_1p1d == pytest.approx(1.0 / slice_xfer_s, rel=1e-5)
+    assert cap_2p2d == pytest.approx(2.0 / slice_xfer_s, rel=1e-5)

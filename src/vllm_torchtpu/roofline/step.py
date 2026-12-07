@@ -1270,6 +1270,49 @@ def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
     )
 
 
+def build_spec_draft_modules(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    spec: SpecShape,
+    options: FloorOptions | None = None,
+) -> tuple[ModuleCost, ...]:
+    """Build scaled MTP draft-pass and projection modules for ``spec.spec_k`` steps."""
+    if spec.spec_k <= 0:
+        return ()
+    opts = options or FloorOptions()
+    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    draft_geom = _draft_geom_for_spec(geometry)
+    draft_shape = StepShape(
+        batch=spec.batch,
+        rows_per_seq=1,
+        context=spec.context,
+        state_writes=1,
+        shared_prefix_tokens=spec.shared_prefix_tokens,
+    )
+    draft_parallel = replace(parallel, pp=1)
+    draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
+    one_draft = pass_costs(
+        draft_geom,
+        draft_parallel,
+        draft_shape,
+        draft_dtypes,
+        mxu_m_tile=chip.mxu_m_tile,
+        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
+        activation_model=opts.activation_model,
+        fp8_to_bf16_ratio=fp8_ratio,
+        chip=chip,
+    )
+    draft_mods = [_scale_draft_module(module, spec.spec_k) for module in one_draft]
+    draft_mods.append(
+        _draft_fc_module(
+            geometry, parallel, (spec.batch, spec.spec_k), draft_dtypes, chip=chip
+        )
+    )
+    return tuple(draft_mods)
+
+
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
 def spec_cycle_floor(
     geometry: ModelGeometry,
@@ -1311,35 +1354,7 @@ def spec_cycle_floor(
             parallel=parallel,
         )
 
-    draft_geom = _draft_geom_for_spec(geometry)
-    draft_shape = StepShape(
-        batch=spec.batch,
-        rows_per_seq=1,
-        context=spec.context,
-        state_writes=1,
-        shared_prefix_tokens=spec.shared_prefix_tokens,
-    )
-    draft_parallel = replace(parallel, pp=1)
-    draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
-    one_draft = pass_costs(
-        draft_geom,
-        draft_parallel,
-        draft_shape,
-        draft_dtypes,
-        mxu_m_tile=chip.mxu_m_tile,
-        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-        activation_model=opts.activation_model,
-        fp8_to_bf16_ratio=fp8_ratio,
-        chip=chip,
-    )
-
-    verify_mods.extend(_scale_draft_module(module, spec.spec_k) for module in one_draft)
-    verify_mods.append(
-        _draft_fc_module(
-            geometry, parallel, (spec.batch, spec.spec_k), draft_dtypes, chip=chip
-        )
-    )
+    verify_mods.extend(build_spec_draft_modules(geometry, chip, parallel, spec, opts))
     return combine_modules(
         tuple(verify_mods),
         chip,
