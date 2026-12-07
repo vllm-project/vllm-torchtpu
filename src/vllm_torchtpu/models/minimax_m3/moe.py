@@ -29,6 +29,12 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute
 
+# A bf16 copy of the router weight, registered on the gate by
+# models/minimax_m3/mega_moe.py (TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16) on the
+# layers Kernel A runs on, so both of the layer's decode subgraphs read the same
+# tensor.
+ROUTER_BF16 = "_router_w_bf16"
+
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
 
@@ -194,7 +200,7 @@ class MiniMaxM3MoE(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
                 rows = (q8, row_scale)
         if router_logits is None:
-            router_logits, _ = self.gate(hidden_states)
+            router_logits = self._router_logits(hidden_states)
         if self._shared_in_combine(hidden_states.shape[0]):
             return self._forward_shared_in_combine(hidden_states, router_logits, rows)
         if rows is None:
@@ -207,6 +213,16 @@ class MiniMaxM3MoE(nn.Module):
         finally:
             self.shared_experts.__dict__.pop("_e4m3_rows", None)
 
+    def _router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """f32 router logits. With the bf16 router copy (ROUTER_BF16) the f32
+        matmul reads it widened to f32: a TPU f32 matmul at default precision
+        rounds both operands to bf16 (torch_tpu precision docs), so these are
+        the bits of the f32 weight's GateLinear (tier 6: x in f32, F.linear)."""
+        w16 = self.gate._buffers.get(ROUTER_BF16)
+        if w16 is None:
+            return self.gate(x)[0]
+        return torch.nn.functional.linear(x.to(torch.float32), w16.to(torch.float32))
+
     def _join_pieces(
         self, pieces: list[Rows]
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor]:
@@ -218,7 +234,7 @@ class MiniMaxM3MoE(nn.Module):
         as one block). This is the hook where the whole MoE sees the pieces:
         an op that wants them separately can take ``pieces`` here."""
         rows_bf16 = [_dequant(p) for p in pieces]
-        router_logits = torch.cat([self.gate(x)[0] for x in rows_bf16])
+        router_logits = torch.cat([self._router_logits(x) for x in rows_bf16])
         hidden_states = torch.cat(rows_bf16)
         rows = None
         if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED and isinstance(pieces[0], tuple):
