@@ -13,12 +13,11 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_PT16: 16-bit SMEM page tables (`kernels/page_table.py`)
 give the int32 tables' bits in the MSA attention (decode, pair, one-call,
-page-cache prefill) and indexer kernels (Pallas interpret mode); the SMEM
-budget doubles max_num_seqs for MiniMax M3 only; and the packed tables
-lower for tpu7x at the 1M served shapes that the int32 ones overflow."""
+page-cache prefill) and indexer kernels (Pallas interpret mode), and the
+packed tables lower for tpu7x at the 1M served shapes that the int32 ones
+overflow."""
 
 import functools
-import types
 
 import jax
 import jax.numpy as jnp
@@ -261,46 +260,3 @@ def test_indexer_same_bits(monkeypatch, spec, pps):
         assert np.isfinite(b).all()
         np.testing.assert_array_equal(g, b)
     assert "ui32" in run("1", lower=True) and run("1", True) != run("0", True)
-
-
-def _config(arch, max_num_seqs, mml, dcp):
-    return types.SimpleNamespace(
-        parallel_config=types.SimpleNamespace(
-            prefill_context_parallel_size=1, decode_context_parallel_size=dcp
-        ),
-        scheduler_config=types.SimpleNamespace(max_num_seqs=max_num_seqs),
-        model_config=types.SimpleNamespace(max_model_len=mml, architectures=[arch]),
-    )
-
-
-@pytest.mark.parametrize(
-    "arch,flag,seqs,dcp,page",
-    [
-        ("MiniMaxM3SparseForCausalLM", "0", 32, 2, 128),
-        ("MiniMaxM3SparseForCausalLM", "0", 48, 2, 256),
-        ("MiniMaxM3SparseForCausalLM", "1", 48, 2, 128),
-        ("MiniMaxM3SparseForCausalLM", "1", 64, 2, 128),
-        ("MiniMaxM3SparseForCausalLM", "1", 80, 2, 256),
-        ("MiniMaxM3SparseForCausalLM", "0", 96, 4, 256),
-        ("MiniMaxM3SparseForCausalLM", "1", 96, 4, 128),
-        ("MiniMaxM3SparseForCausalLM", "1", 128, 4, 128),
-        ("MiniMaxM3SparseForConditionalGeneration", "1", 128, 4, 128),
-        ("Qwen3ForCausalLM", "1", 48, 2, 256),
-    ],
-)
-def test_min_page_size_budget(monkeypatch, arch, flag, seqs, dcp, page):
-    from vllm_torchtpu.layers.adapter.attention import (
-        PallasAttentionBackend,
-        get_tpu_min_page_size,
-        page_table_entry_bytes,
-    )
-
-    monkeypatch.setenv(ENV, flag)
-    cfg = _config(arch, seqs, 1 << 20, dcp)
-    assert get_tpu_min_page_size(cfg) == page
-    # The runner's per-step row cap (`num_reqs_max_model_len`) agrees.
-    pages = (1 << 20) // dcp // 128
-    cap = PallasAttentionBackend.get_max_num_seqs_for_pages(
-        pages, page_table_entry_bytes(cfg)
-    )
-    assert (cap >= seqs) == (page == 128)
