@@ -1601,6 +1601,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
     ),
+    # TPU_MOE_DECODE_STREAM_FOLD_COMBINE also on decode buckets that are not
+    # a multiple of the fold's 128-row hidden-state gather tile (192, 288,
+    # 320, ...; any T in whole 16-row tiles): the last gather tile is shorter
+    # and the routing tables are padded to whole lanes (pad rows match no
+    # slot). "1"/"on" = every such bucket; a comma/slash list = only those
+    # (e.g. "192"). Same values as unfolded. Empty = off (those buckets run
+    # unfolded).
+    "TPU_MOE_DECODE_STREAM_FOLD_RAGGED": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_RAGGED", ""
+    ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the
     # prologue, "mask" zeroes the unwritten routed-buffer blocks there so the
