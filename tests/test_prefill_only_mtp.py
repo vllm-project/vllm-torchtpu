@@ -375,6 +375,34 @@ def test_the_chunk_scheduler_keeps_its_own_split(tiny_model, monkeypatch):
     assert scheduler._mamba_split is False
 
 
+class _OwnSplitScheduler(Scheduler):
+    """A scheduler with its own split, which it turns on after
+    ``Scheduler.__init__`` returns, as the chunk scheduler does."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.split_calls: list[tuple[str, int]] = []
+        self.need_mamba_block_aligned_split = True
+
+    def _mamba_block_aligned_split(self, request, num_new_tokens, *args) -> int:
+        self.split_calls.append((request.request_id, num_new_tokens))
+        return num_new_tokens
+
+
+def test_a_scheduler_with_its_own_split_keeps_it(tiny_model):
+    # No Mamba layers, so vLLM leaves its split off; the subclass turns it on
+    # itself. The cut must not shadow the override.
+    scheduler = _scheduler(_OwnSplitScheduler, _config(tiny_model, pp=2))
+    assert scheduler.has_mamba_layers is False
+    assert "_mamba_block_aligned_split" not in scheduler.__dict__
+    scheduled, spec = _last_prompt_token_step(scheduler)
+    # Its split ran on every chunk, the padded row included. The class owns
+    # its split, so it also owns the padding.
+    assert scheduler.split_calls == [("seed", 48), ("last", 2)]
+    assert scheduled == {"last": 2}
+    assert spec == {"last": [-1]}
+
+
 def test_the_cut_still_runs_vllms_mamba_split(tiny_model):
     # A hybrid model's scheduler aligns prefill chunks with vLLM's split
     # ("align" Mamba cache); the cut must keep calling it.

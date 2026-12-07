@@ -31,10 +31,12 @@ it. The request is scheduled as its one prompt token with no draft rows.
 Nothing else changes: a prefill chunk never has more new tokens than prompt
 left, and a request past its prompt is passed through untouched.
 
-``TpuPipelineChunkScheduler`` is left alone. It routes every request through
-the split itself and records the Mamba flag after ``Scheduler.__init__``
-returns, so forcing the flag from inside ``Scheduler.__init__`` would change
-its split. It gets the same cut inside its own split from #3974.
+A scheduler class that overrides ``_mamba_block_aligned_split`` is left
+alone. Installing the cut from inside ``Scheduler.__init__`` would shadow
+that override on the instance, and a subclass that turns the split on after
+``Scheduler.__init__`` returns would then never reach it.
+``TpuPipelineChunkScheduler`` is such a class; it gets the same cut inside
+its own split from #3974.
 """
 
 from collections.abc import Callable
@@ -43,10 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_torchtpu.core.pp_chunk_scheduler import (
-    TpuPipelineChunkScheduler,
-    _prefill_end,
-)
+from vllm_torchtpu.core.pp_chunk_scheduler import _prefill_end
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -111,7 +110,8 @@ def install_prompt_end_cut(scheduler: Scheduler) -> None:
 
 
 def patch_prompt_end_cut() -> None:
-    """Install the cut on every scheduler a prefill-only MTP engine builds."""
+    """Install the cut on every scheduler a prefill-only MTP engine builds,
+    unless its class has its own ``_mamba_block_aligned_split``."""
     if Scheduler.__dict__.get("_tpu_prompt_end_cut_patch", False):
         return
     original_init = Scheduler.__init__
@@ -119,8 +119,10 @@ def patch_prompt_end_cut() -> None:
     @wraps(original_init)
     def init(self: Scheduler, vllm_config: "VllmConfig", *args, **kwargs) -> None:
         original_init(self, vllm_config, *args, **kwargs)
-        if prefill_only_mtp(vllm_config) and not isinstance(
-            self, TpuPipelineChunkScheduler
+        if (
+            prefill_only_mtp(vllm_config)
+            and type(self)._mamba_block_aligned_split
+            is Scheduler._mamba_block_aligned_split
         ):
             install_prompt_end_cut(self)
             logger.info(
