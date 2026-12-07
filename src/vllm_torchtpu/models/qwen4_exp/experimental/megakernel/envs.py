@@ -273,6 +273,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HXG_PLE_ONE": env_with_choices(
         "VLLM_TPU_HXG_PLE_ONE", "0", ["0", "1"]
     ),
+    # HXSMALL (GLUE_TRIM, LEAN_DRAFT, VERIFY_FUSE, AR0ST, RUNNER_HOIST; default "0",
+    # hashed). See `hxsmall.py`.
+    "VLLM_TPU_HXS_GLUE_TRIM": env_with_choices(
+        "VLLM_TPU_HXS_GLUE_TRIM", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_HXS_LEAN_DRAFT": env_with_choices(
+        "VLLM_TPU_HXS_LEAN_DRAFT", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_HXS_VERIFY_FUSE": env_with_choices(
+        "VLLM_TPU_HXS_VERIFY_FUSE", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_HXS_AR0ST": env_with_choices("VLLM_TPU_HXS_AR0ST", "0", ["0", "1"]),
+    "VLLM_TPU_HXS_RUNNER_HOIST": env_with_choices(
+        "VLLM_TPU_HXS_RUNNER_HOIST", "0", ["0", "1"]
+    ),
     "VLLM_TPU_MK_HC_MOE_FUSED": env_bool("VLLM_TPU_MK_HC_MOE_FUSED"),
     "VLLM_TPU_MK_MOE_E7": env_bool("VLLM_TPU_MK_MOE_E7"),
     "VLLM_TPU_MK_MOE_AR2D": env_bool("VLLM_TPU_MK_MOE_AR2D"),
