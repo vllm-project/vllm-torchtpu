@@ -74,11 +74,35 @@ def test_group_gather(interpret, stride, shape, dtype):
 
 
 @pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("shape", [(96, 1, 128), (24, 128), (5, 3)])
+def test_group_gather_bf16(interpret, stride, shape):
+    """16-bit blocks travel in their own dtype, bit for bit (finite values:
+    interpret mode may canonicalize NaN payloads)."""
+    g = N // stride
+    vals = np.random.default_rng(stride).standard_normal((N, *shape), np.float32)
+    xs = jax.numpy.asarray(vals).astype(jax.numpy.bfloat16)
+    bits = np.asarray(jax.lax.bitcast_convert_type(xs, jax.numpy.uint16))
+    out = _run(xs.reshape(N * shape[0], *shape[1:]), stride, True)
+    assert out.dtype == jax.numpy.bfloat16
+    out = jax.lax.bitcast_convert_type(jax.numpy.asarray(out), jax.numpy.uint16)
+    out = np.asarray(out).reshape(N, g * shape[0], *shape[1:])
+    for r in range(N):
+        members = [r % stride + j * stride for j in range(g)]
+        want = np.concatenate([bits[m] for m in members])
+        np.testing.assert_array_equal(out[r], want)
+
+
+@pytest.mark.parametrize("stride", [2, 4])
 @pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32)])
-def test_group_all_to_all(interpret, stride, shape):
+@pytest.mark.parametrize("dtype", [np.int32, "bf16"])
+def test_group_all_to_all(interpret, stride, shape, dtype):
     g = N // stride
     xs = np.arange(N * g * np.prod(shape), dtype=np.int32).reshape(N, g, *shape)
+    if dtype == "bf16":  # integers below 256: exact in bf16
+        xs = jax.numpy.asarray(xs % 251).astype(jax.numpy.bfloat16)
     out = _run(xs.reshape(N * g, *shape), stride, False).reshape(N, g, *shape)
+    xs = np.asarray(xs, np.float32) if dtype == "bf16" else xs
+    out = np.asarray(out, np.float32) if dtype == "bf16" else out
     for r in range(N):
         a, b = divmod(r, stride)
         for j in range(g):
