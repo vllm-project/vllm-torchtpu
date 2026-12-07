@@ -279,9 +279,11 @@ def _worker_compile_or_warm_up_model() -> Any:
         "CompilationTimes": lambda **kw: SimpleNamespace(**kw),
         "CacheArtifactManager": SimpleNamespace(clear=lambda: None),
         "set_torch_threads_for_runtime": lambda: None,
+        "_drop_traced_module_refs": lambda: None,
         "freeze_gc_heap": lambda: None,
         "maybe_attach_gc_debug_callback": lambda: None,
         "_release_free_host_heap": lambda: None,
+        "cpu_pinning": SimpleNamespace(enabled=lambda _cfg: False),
     }
     exec(compile(fn_src, str(path), "exec"), ns)
     return ns["compile_or_warm_up_model"]
@@ -306,6 +308,7 @@ def test_worker_warmup_calls_on_warmup_done_after_capture_model(
         model_runner=runner,
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=None,
+        vllm_config=SimpleNamespace(additional_config={}),
     )
 
     _worker_compile_or_warm_up_model()(worker)
