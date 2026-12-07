@@ -46,10 +46,10 @@ Key components and mechanisms:
 
 - Directory as the single source of truth: `prepare_store` probes Raiden per
   key to decide what to offer, so a key displaced from the LRU is re-offered
-  on its next appearance. Displacements are also reported back: the manager
-  registers an eviction callback with the store and turns host LRU evictions
-  into `OffloadingEvent`s, which the connector surfaces as `BlockRemoved`
-  KV cache events.
+  on its next appearance. Host residency transitions are also reported back:
+  the manager turns completed local host saves and host LRU evictions into
+  ordered `OffloadingEvent`s, which the connector surfaces as `BlockStored`
+  and `BlockRemoved` KV cache events.
 
 - Fault tolerance and recovery: Failed saves retry once. Timed-out drains
   poison in-flight jobs to prevent committing torn bytes from reused blocks.
@@ -85,9 +85,10 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import (
@@ -331,10 +332,12 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
         keys: list[OffloadKey],
         pinned: bool = True,
         key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+        req_context: ReqContext | None = None,
     ):
         self.keys = keys
         self.pinned = pinned
         self.key_sources = key_sources or {}
+        self.req_context = req_context
 
     def __repr__(self) -> str:
         return (
@@ -392,6 +395,18 @@ class Admission:
     # retry exactly this subset), and launch failures pre-fill the batch.
     failed_sub_hashes: list[bytes] = field(default_factory=list)
     retries_left: int = 0
+    # Stores only: sub-hashes classified as REMOTE (peer-resident) by the
+    # post-admission probe; a key containing one is not locally host-resident.
+    remote_preexisting_sub_hashes: set[bytes] = field(default_factory=set)
+    # Stores only: originating request context for self-describing KV events.
+    req_context: ReqContext | None = None
+
+
+class _QueuedEvent(NamedTuple):
+    key: OffloadKey
+    removed: bool
+    metadata_only: bool = False
+    req_context: ReqContext | None = None
 
 
 @dataclass
@@ -448,6 +463,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
+        enable_events: bool = False,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -551,20 +567,26 @@ class RaidenOffloadingManager(OffloadingManager):
         self._block_id_cls = store_types.RaidenBlockId
         self._raiden_id = self._store.raiden_id
 
-        # Eviction tracking and callback registration with host LRU cache.
+        # Host KV cache event tracking (stores + LRU evictions).
         self._eviction_lock = threading.Lock()
-        self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
-        self._evicted_keys_queue: list[OffloadKey] = []
+        self._event_queue: list[_QueuedEvent] = []
+        # In-flight saved keys -> evicted before _finalize(), and keys currently
+        # announced as locally host-resident (BlockStored sent without a
+        # matching BlockRemoved yet). `_announced_keys` also deduplicates
+        # multi-sub-block evictions. All guarded by _eviction_lock.
+        self._saving_keys: dict[OffloadKey, bool] = {}
+        self._announced_keys: set[OffloadKey] = set()
         # `set_eviction_callback` landed in a recent Raiden wheel; on older
-        # wheels the manager still works, it just never reports removals.
-        # Say so rather than silently dropping BlockRemoved events.
+        # wheels emit neither stores nor removals so router/tracker state never
+        # leaks unmatched stores.
         self._supports_eviction_callback = hasattr(self._store, "set_eviction_callback")
-        if self._supports_eviction_callback:
+        self._events_enabled = enable_events and self._supports_eviction_callback
+        if self._events_enabled:
             self._store.set_eviction_callback(self._on_eviction)
-        else:
+        elif enable_events:
             logger.warning(
-                "Raiden store predates set_eviction_callback(); host LRU "
-                "evictions will not be reported as KV cache events."
+                "Raiden store predates set_eviction_callback(); host KV cache "
+                "events will not be reported."
             )
 
         # The connector's only cache-state bookkeeping, and it is
@@ -654,9 +676,9 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def _newly_inserted_sub_hashes(
         self, sub_hashes: list[bytes], device_ids: list[int]
-    ) -> list[bytes] | None:
-        """Return the sub-hashes this admission itself inserted — the ones a
-        DMA save must copy to host.
+    ) -> tuple[list[bytes] | None, set[bytes]]:
+        """Return `(to_save, remote_sub_hashes)`, or `(None, failed_sub_hashes)`
+        on a broken invariant.
 
         Called immediately after `insert` pinned the whole batch,
         `sub_hashes[i]` having been admitted with device block `device_ids[i]`.
@@ -667,9 +689,12 @@ class RaidenOffloadingManager(OffloadingManager):
         - HOST / HOST_AND_HBM: already host-resident and now pinned in place;
           handing it to save() would trip Raiden's HBM gate and get the whole
           batch rejected.
-        - REMOTE: the bytes live on a peer; nothing to transfer locally.
+        - REMOTE: the bytes live on a peer; nothing to transfer locally, and
+          recorded in `remote_sub_hashes` so event reporting does not mistake
+          the key for locally host-resident.
 
-        Returns None when a sub-hash is missing, or sits in a state none of
+        Returns None (with every sub-hash not confirmed HOST/HOST_AND_HBM) when
+        a sub-hash is missing, or sits in a state none of
         the above covers: an HBM entry bound to a device block this job never
         supplied. That entry is the residue of an earlier save that failed and
         exhausted its retries — the store has no removal API, so a dead device
@@ -683,6 +708,20 @@ class RaidenOffloadingManager(OffloadingManager):
         # The admission already holds one pin per sub-hash, and that is the
         # pin the save spends; this only needs to read their status.
         matched = self._probe(sub_hashes)
+        host_statuses = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+
+        def _non_host_sub_hashes() -> set[bytes]:
+            # _probe() stops at the first host miss (or falls through to
+            # storage), so probe individually on this cold error path to keep
+            # intact HOST/HOST_AND_HBM siblings announced.
+            return {
+                sh
+                for sh in sub_hashes
+                if not (
+                    (hit := self._probe([sh])) and hit[0][1].status in host_statuses
+                )
+            }
+
         if len(matched) < len(sub_hashes):
             logger.error(
                 "TPURaidenOffloadingConnector: admitted sub-hash vanished under "
@@ -690,15 +729,15 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
                 len(sub_hashes),
             )
-            return None
+            return None, _non_host_sub_hashes()
         to_save: list[bytes] = []
+        remote_sub_hashes: set[bytes] = set()
         for i, (sub_hash, block) in enumerate(matched):
             status = block.status
-            if status in (
-                self._block_status.HOST,
-                self._block_status.HOST_AND_HBM,
-                self._block_status.REMOTE,
-            ):
+            if status in host_statuses:
+                continue
+            if status == self._block_status.REMOTE:
+                remote_sub_hashes.add(sub_hash)
                 continue
             if (
                 status == self._block_status.HBM
@@ -714,8 +753,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 block.device_block_id,
                 device_ids[i],
             )
-            return None
-        return to_save
+            return None, _non_host_sub_hashes()
+        return to_save, remote_sub_hashes
 
     # -- OffloadingManager contract --------------------------------------
 
@@ -969,7 +1008,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._inflight_store_keys.update(keys_to_store)
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,
-            store_spec=RaidenLoadStoreSpec(keys_to_store),
+            store_spec=RaidenLoadStoreSpec(keys_to_store, req_context=req_context),
             evicted_keys=[],
         )
 
@@ -999,31 +1038,65 @@ class RaidenOffloadingManager(OffloadingManager):
                 parsed = self._sub_hash_to_offload_key(sub_hash)
                 if parsed is None:
                     continue
-                key, sub_idx = parsed
-                sub_indices = self._evicted_sub_hashes.setdefault(key, set())
-                if not sub_indices:
-                    # Report eviction on the first sub-block loss: the logical
-                    # block is no longer intact or retrievable from host cache.
-                    self._evicted_keys_queue.append(key)
-                sub_indices.add(sub_idx)
-                if len(sub_indices) >= self._device_block_size_factor:
-                    self._evicted_sub_hashes.pop(key, None)
+                key, _ = parsed
+                if key in self._saving_keys:
+                    self._saving_keys[key] = True
+                if key in self._announced_keys:
+                    # Report eviction on the first sub-block loss of an
+                    # announced key; discarding it deduplicates remaining
+                    # sub-blocks and keeps store/remove counts 1-to-1.
+                    self._announced_keys.discard(key)
+                    self._event_queue.append(_QueuedEvent(key, removed=True))
+
+    def _enqueue_metadata_cleanup(self, keys: Collection[OffloadKey]) -> None:
+        """Drop OffloadingEventsTracker metadata for keys that did not store."""
+        if not (self._events_enabled and keys):
+            return
+        with self._eviction_lock:
+            for key in keys:
+                self._event_queue.append(
+                    _QueuedEvent(key, removed=True, metadata_only=True)
+                )
 
     def take_events(self) -> list[OffloadingEvent]:
+        if not self._events_enabled:
+            return []
         with self._eviction_lock:
-            if not self._evicted_keys_queue:
+            if not self._event_queue:
                 return []
-            evicted = list(self._evicted_keys_queue)
-            self._evicted_keys_queue.clear()
+            # Filter metadata-only cleanups at drain time (matching upstream
+            # CPUOffloadingManager) so a failed/cancelled store cannot wipe
+            # metadata for a key that is already announced or re-offered.
+            drained = [
+                ev
+                for ev in self._event_queue
+                if not (
+                    ev.metadata_only
+                    and (
+                        ev.key in self._inflight_store_keys
+                        or ev.key in self._announced_keys
+                    )
+                )
+            ]
+            self._event_queue.clear()
 
-        return [
-            OffloadingEvent(
-                keys=evicted,
-                medium=Medium.CPU,
-                removed=True,
-                locality=Locality.LOCAL,
+        events: list[OffloadingEvent] = []
+        for (removed, metadata_only, _), group in itertools.groupby(
+            drained, key=lambda ev: (ev.removed, ev.metadata_only, id(ev.req_context))
+        ):
+            items = list(group)
+            events.append(
+                OffloadingEvent(
+                    keys=[ev.key for ev in items],
+                    medium=Medium.CPU,
+                    removed=removed,
+                    locality=Locality.LOCAL,
+                    removal_expected=not removed,
+                    metadata_only=metadata_only,
+                    req_context=items[0].req_context,
+                )
             )
-        ]
+        return events
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Remote slices stashed by lookup() are consumed by prepare_load()
@@ -1053,7 +1126,7 @@ class RaidenOffloadingManager(OffloadingManager):
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
         # must not fire into a half-torn-down manager while jobs drain.
-        if self._supports_eviction_callback:
+        if self._events_enabled:
             self._store.set_eviction_callback(None)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
@@ -1061,7 +1134,11 @@ class RaidenOffloadingManager(OffloadingManager):
     # -- job submission bridge (called by the connector scheduler) --------
 
     def submit_store_job(
-        self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
+        self,
+        job_id: int,
+        keys: list[OffloadKey],
+        device_block_ids: list[int],
+        req_context: ReqContext | None = None,
     ) -> None:
         """Admit and launch a store job after all worker ranks acknowledge
         the save fence.
@@ -1086,6 +1163,7 @@ class RaidenOffloadingManager(OffloadingManager):
         }
         if held_keys:
             self._inflight_store_keys.difference_update(held_keys)
+            self._enqueue_metadata_cleanup(held_keys)
             kept = [
                 (key, block_id)
                 for key, block_id in zip(keys, device_block_ids)
@@ -1098,9 +1176,6 @@ class RaidenOffloadingManager(OffloadingManager):
                     FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
                 )
                 return
-        with self._eviction_lock:
-            for key in keys:
-                self._evicted_sub_hashes.pop(key, None)
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
@@ -1121,16 +1196,20 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(sub_hashes),
             )
             self._inflight_store_keys.difference_update(keys)
+            self._enqueue_metadata_cleanup(keys)
             self._finished.append(
                 FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=False)
             )
             return
-        to_save = self._newly_inserted_sub_hashes(sub_hashes, device_ids)
+        to_save, other_sub_hashes = self._newly_inserted_sub_hashes(
+            sub_hashes, device_ids
+        )
         if to_save is None:
             # Broken invariant: unwind the admission and fail the job; the
             # blocks recompute and the key is re-offered on its next miss.
             self._store.release(sub_hashes)
             self._inflight_store_keys.difference_update(keys)
+            self._record_store_events(keys, failed_sub_hashes=other_sub_hashes)
             self._finished.append(
                 FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=False)
             )
@@ -1140,10 +1219,17 @@ class RaidenOffloadingManager(OffloadingManager):
             # without issuing redundant DMA transfers.
             self._store.release(sub_hashes)
             self._inflight_store_keys.difference_update(keys)
+            self._enqueue_metadata_cleanup(keys)
             self._finished.append(
                 FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
             )
             return
+        if self._events_enabled:
+            to_save_set = set(to_save)
+            with self._eviction_lock:
+                for key in keys:
+                    if any(sh in to_save_set for sh in self._sub_hashes(key)):
+                        self._saving_keys[key] = False
         if not self._store.save(to_save):
             # Synchronous launch failure: finalize immediately to revert the
             # admitted entries.
@@ -1173,6 +1259,8 @@ class RaidenOffloadingManager(OffloadingManager):
             pending=set(to_save),
             saved_sub_hashes=to_save,
             retries_left=_SAVE_RETRIES,
+            remote_preexisting_sub_hashes=other_sub_hashes,
+            req_context=req_context,
         )
         self._admissions[job_id] = admission
         for sub_hash in to_save:
@@ -1313,6 +1401,7 @@ class RaidenOffloadingManager(OffloadingManager):
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
         self._inflight_store_keys.difference_update(keys)
+        self._enqueue_metadata_cleanup(keys)
 
     def is_job_launched(self, job_id: int) -> bool:
         """Whether a job has been admitted+launched and is not yet terminal."""
@@ -1338,6 +1427,17 @@ class RaidenOffloadingManager(OffloadingManager):
             self._store.release(held)
         if admission.op == AdmissionOp.STORE:
             self._inflight_store_keys.difference_update(admission.keys)
+            self._record_store_events(
+                admission.keys,
+                failed_sub_hashes=set(
+                    admission.saved_sub_hashes
+                    if admission.poisoned
+                    else admission.failed_sub_hashes
+                ),
+                consumed_sub_hashes=admission.consumed_sub_hashes,
+                remote_sub_hashes=admission.remote_preexisting_sub_hashes,
+                req_context=admission.req_context,
+            )
             self._finished.append(
                 FinishedJob(
                     job_id=admission.job_id, op=AdmissionOp.STORE, success=success
@@ -1357,6 +1457,46 @@ class RaidenOffloadingManager(OffloadingManager):
                     ),
                 )
             )
+
+    def _record_store_events(
+        self,
+        keys: Sequence[OffloadKey],
+        *,
+        failed_sub_hashes: AbstractSet[bytes],
+        consumed_sub_hashes: AbstractSet[bytes] = frozenset(),
+        remote_sub_hashes: AbstractSet[bytes] = frozenset(),
+        req_context: ReqContext | None = None,
+    ) -> None:
+        if not self._events_enabled:
+            return
+        with self._eviction_lock:
+            for key in keys:
+                evicted_early = self._saving_keys.pop(key, False)
+                key_sub_hashes = self._sub_hashes(key)
+                if any(sh in failed_sub_hashes for sh in key_sub_hashes):
+                    if key in self._announced_keys:
+                        # Previously announced candidate was overwritten on
+                        # re-admission and its re-save failed/poisoned.
+                        self._announced_keys.discard(key)
+                        self._event_queue.append(_QueuedEvent(key, removed=True))
+                    else:
+                        self._event_queue.append(
+                            _QueuedEvent(key, removed=True, metadata_only=True)
+                        )
+                elif (
+                    not evicted_early
+                    and any(sh in consumed_sub_hashes for sh in key_sub_hashes)
+                    and not any(sh in remote_sub_hashes for sh in key_sub_hashes)
+                ):
+                    if key not in self._announced_keys:
+                        self._announced_keys.add(key)
+                        self._event_queue.append(
+                            _QueuedEvent(key, removed=False, req_context=req_context)
+                        )
+                elif key not in self._announced_keys:
+                    self._event_queue.append(
+                        _QueuedEvent(key, removed=True, metadata_only=True)
+                    )
 
     def _mark_unloadable(self, admission: Admission) -> None:
         """Stop offering this load's failed keys to the request that owns it.
@@ -3009,6 +3149,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
+                enable_events=self.kv_events_config.enable_kv_cache_events,
             )
         return self._manager
 

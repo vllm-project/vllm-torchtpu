@@ -68,15 +68,22 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     Locality,
     LookupResult,
     Medium,
+    OffloadingEvent,
+    OffloadingKVEventsConfig,
     OffloadKey,
     ReqContext,
     make_offload_key,
 )
+from vllm.v1.outputs import KVConnectorOutput
 
 
 def _key(n: int) -> bytes:
@@ -90,6 +97,52 @@ def _group_key(n: int, group_idx: int) -> OffloadKey:
 
 def _ctx(req_id: str = "req") -> ReqContext:
     return ReqContext(req_id=req_id)
+
+
+def _stored(keys) -> OffloadingEvent:
+    return OffloadingEvent(
+        keys=list(keys),
+        medium=Medium.CPU,
+        removed=False,
+        locality=Locality.LOCAL,
+        removal_expected=True,
+    )
+
+
+def _removed(keys) -> OffloadingEvent:
+    return OffloadingEvent(
+        keys=list(keys),
+        medium=Medium.CPU,
+        removed=True,
+        locality=Locality.LOCAL,
+    )
+
+
+def _cleanup(keys) -> OffloadingEvent:
+    return OffloadingEvent(
+        keys=list(keys),
+        medium=Medium.CPU,
+        removed=True,
+        locality=Locality.LOCAL,
+        metadata_only=True,
+    )
+
+
+def _store_keys(
+    manager,
+    store,
+    keys: list[OffloadKey],
+    device_blocks: list[int],
+    *,
+    job_id: int = 1,
+    req_context: ReqContext | None = None,
+) -> list:
+    manager.prepare_store(keys, req_context or _ctx())
+    manager.submit_store_job(job_id, keys, device_blocks, req_context=req_context)
+    to_save = list(store._saving)
+    if to_save:
+        store.complete_save(to_save)
+    return manager.poll_finished_jobs()
 
 
 class FakeBlockStatus(enum.Enum):
@@ -426,7 +479,13 @@ class FakeKVCacheStore:
 
 
 def make_manager(
-    store, *, device_block_size_factor=4, num_blocks=8, world_size=2, **kwargs
+    store,
+    *,
+    device_block_size_factor=4,
+    num_blocks=8,
+    world_size=2,
+    enable_events=True,
+    **kwargs,
 ):
     from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
 
@@ -437,6 +496,7 @@ def make_manager(
         world_size=world_size,
         raiden_controller_port=0,
         raiden_job_name="test",
+        enable_events=enable_events,
         store=store,
         store_types=FAKE_STORE_TYPES,
         **kwargs,
@@ -591,6 +651,8 @@ class TestEvictionEvents(unittest.TestCase):
     def test_eviction_emits_event_on_first_sub_hash_and_deduplicates(self):
         key1 = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
         sub_hashes1 = self.manager._sub_hashes(key1)
+        _store_keys(self.manager, self.store, [key1], [10], job_id=1)
+        self.manager.take_events()
 
         # Evict first sub-block of key1
         self.store.simulate_evict([sub_hashes1[0]])
@@ -613,6 +675,8 @@ class TestEvictionEvents(unittest.TestCase):
         key2 = OffloadKey(_key(2) + (0).to_bytes(4, "big"))
         sh1 = self.manager._sub_hashes(key1)
         sh2 = self.manager._sub_hashes(key2)
+        _store_keys(self.manager, self.store, [key1, key2], [10, 11], job_id=1)
+        self.manager.take_events()
 
         # Evict all sub-blocks of both keys in one call
         self.store.simulate_evict(sh1 + sh2)
@@ -624,20 +688,22 @@ class TestEvictionEvents(unittest.TestCase):
     def test_eviction_cleared_on_re_store(self):
         key1 = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
         sh1 = self.manager._sub_hashes(key1)
+        _store_keys(self.manager, self.store, [key1], [10], job_id=1)
+        self.manager.take_events()
 
         # Partially evict sub-block 0
+        self.store.entries.pop(sh1[0], None)
         self.store.simulate_evict([sh1[0]])
-        events = self.manager.take_events()
-        self.assertEqual(len(events), 1)
+        self.assertEqual(self.manager.take_events(), [_removed([key1])])
 
-        # Re-store key1
-        self.manager.submit_store_job(1, [key1], [10])
+        # Re-store key1 (re-saves the evicted sub-block)
+        _store_keys(self.manager, self.store, [key1], [10], job_id=2)
+        self.manager.take_events()
 
         # Key can be evicted and reported again in the future
+        self.store.entries.pop(sh1[0], None)
         self.store.simulate_evict([sh1[0]])
-        events2 = self.manager.take_events()
-        self.assertEqual(len(events2), 1)
-        self.assertEqual(events2[0].keys, [key1])
+        self.assertEqual(self.manager.take_events(), [_removed([key1])])
 
     def test_eviction_ignores_unparseable_hashes(self):
         # The host cache is shared, so the callback also sees hashes this
@@ -654,17 +720,514 @@ class TestEvictionEvents(unittest.TestCase):
 
     def test_manager_tolerates_store_without_eviction_callback(self):
         # Older Raiden wheels predate set_eviction_callback(); the manager
-        # must still build and simply report no events.
+        # must still build and emit neither store nor removal events.
         class _LegacyStore(FakeKVCacheStore):
             def __getattribute__(self, name):
                 if name == "set_eviction_callback":
                     raise AttributeError(name)
                 return super().__getattribute__(name)
 
-        manager = make_manager(_LegacyStore(), device_block_size_factor=4)
+        store = _LegacyStore()
+        manager = make_manager(store, device_block_size_factor=4)
         self.assertFalse(manager._supports_eviction_callback)
+        _store_keys(manager, store, [_group_key(0, 0)], [10])
         self.assertEqual(manager.take_events(), [])
         manager.shutdown()
+
+
+class TestStoreEvents(unittest.TestCase):
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store, device_block_size_factor=4)
+        self._job_id = 0
+
+    def _next_job_id(self) -> int:
+        self._job_id += 1
+        return self._job_id
+
+    def _store(self, keys, blocks, *, req_context=None):
+        return _store_keys(
+            self.manager,
+            self.store,
+            keys,
+            blocks,
+            job_id=self._next_job_id(),
+            req_context=req_context,
+        )
+
+    def test_store_success_req_context_and_retry(self):
+        k0, k1, k2 = _group_key(0, 0), _group_key(1, 0), _group_key(2, 0)
+        ctx0, ctx1 = _ctx("r0"), _ctx("r1")
+        self._store([k0], [10], req_context=ctx0)
+        events = self.manager.take_events()
+        self.assertEqual(events, [_stored([k0])])
+        # OffloadingEvent.req_context has compare=False; verify identity directly.
+        self.assertEqual([e.req_context for e in events], [ctx0])
+        self.assertEqual(self.manager.take_events(), [])
+
+        # Distinct req_contexts stay split so each carries its own metadata.
+        self._store([k1], [11], req_context=ctx0)
+        self._store([k2], [12], req_context=ctx1)
+        events2 = self.manager.take_events()
+        self.assertEqual(events2, [_stored([k1]), _stored([k2])])
+        self.assertEqual([e.req_context for e in events2], [ctx0, ctx1])
+
+        # Retry: attempt 1 fails one sub-block, attempt 2 succeeds -> emits once.
+        k3 = _group_key(3, 0)
+        sh3 = self.manager._sub_hashes(k3)
+        self.manager.prepare_store([k3], ctx0)
+        self.manager.submit_store_job(self._next_job_id(), [k3], [13], req_context=ctx0)
+        self.store.complete_save(sh3[:3], success=True)
+        self.store.complete_save(sh3[3:], success=False)
+        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(self.manager.take_events(), [])
+        self.store.complete_save(sh3[3:], success=True)
+        self.assertTrue(self.manager.poll_finished_jobs()[0].success)
+        events3 = self.manager.take_events()
+        self.assertEqual(events3, [_stored([k3])])
+        self.assertEqual([e.req_context for e in events3], [ctx0])
+
+    def test_non_landing_stores_emit_cleanup_only(self):
+        k0 = _group_key(0, 0)
+        for case in (
+            "cancelled",
+            "insert_fail",
+            "sync_save_fail",
+            "retry_exhausted",
+            "foreign_hbm",
+            "remote_mixed",
+            "remote_all_not_to_save",
+            "held_full_strip",
+        ):
+            with self.subTest(case=case):
+                store = FakeKVCacheStore()
+                mgr = make_manager(store, device_block_size_factor=4)
+                sh0 = mgr._sub_hashes(k0)
+                if case == "cancelled":
+                    mgr.prepare_store([k0], _ctx())
+                    mgr.on_store_job_cancelled([k0])
+                elif case == "insert_fail":
+                    store.fail_insert = True
+                    _store_keys(mgr, store, [k0], [10])
+                elif case == "sync_save_fail":
+                    store.fail_save = True
+                    _store_keys(mgr, store, [k0], [10])
+                elif case == "retry_exhausted":
+                    mgr.prepare_store([k0], _ctx())
+                    mgr.submit_store_job(1, [k0], [10])
+                    store.complete_save(sh0, success=False)
+                    mgr.poll_finished_jobs()
+                    store.complete_save(sh0, success=False)
+                    mgr.poll_finished_jobs()
+                elif case == "foreign_hbm":
+                    store.entries[sh0[0]] = _Entry(
+                        FakeBlockStatus.HBM, device_block_id=999
+                    )
+                    _store_keys(mgr, store, [k0], [10])
+                elif case == "remote_mixed":
+                    store.entries[sh0[0]] = _Entry(FakeBlockStatus.REMOTE)
+                    _store_keys(mgr, store, [k0], [10])
+                elif case == "remote_all_not_to_save":
+                    for sh in sh0:
+                        store.entries[sh] = _Entry(FakeBlockStatus.REMOTE)
+                    mgr.submit_store_job(1, [k0], [10])
+                    mgr.poll_finished_jobs()
+                elif case == "held_full_strip":
+                    seed_host_entries(store, k0)
+                    mgr.prepare_load([k0], _ctx("load"))
+                    mgr.submit_load_job(99, [k0], [20], "load")
+                    mgr.submit_store_job(1, [k0], [10])
+                    mgr.poll_finished_jobs()
+
+                self.assertEqual(mgr.take_events(), [_cleanup([k0])])
+                # Unannounced keys must never emit orphan BlockRemoved later.
+                store.simulate_evict(sh0)
+                self.assertEqual(mgr.take_events(), [])
+
+        # Re-offering a cancelled key before drain filters the stale cleanup.
+        store_reoffer = FakeKVCacheStore()
+        mgr_reoffer = make_manager(store_reoffer, device_block_size_factor=4)
+        mgr_reoffer.prepare_store([k0], _ctx())
+        mgr_reoffer.on_store_job_cancelled([k0])
+        mgr_reoffer.prepare_store([k0], _ctx())
+        self.assertEqual(mgr_reoffer.take_events(), [])
+
+    def test_partial_batch_mixed_host_and_held_strip(self):
+        k0, k1 = _group_key(0, 0), _group_key(1, 0)
+        sh0, sh1 = self.manager._sub_hashes(k0), self.manager._sub_hashes(k1)
+        self.manager.prepare_store([k0, k1], _ctx())
+        self.manager.submit_store_job(self._next_job_id(), [k0, k1], [10, 11])
+        self.store.complete_save(sh0 + sh1[:2], success=True)
+        self.store.complete_save(sh1[2:], success=False)
+        self.manager.poll_finished_jobs()
+        self.store.complete_save(sh1[2:], success=False)
+        self.assertFalse(self.manager.poll_finished_jobs()[0].success)
+        self.assertEqual(self.manager.take_events(), [_stored([k0]), _cleanup([k1])])
+        # Evicting landed sub-blocks of failed k1 emits zero orphan BlockRemoved.
+        self.store.simulate_evict(sh1[:2])
+        self.assertEqual(self.manager.take_events(), [])
+
+        # Mixed pre-existing HOST (2) + newly saved HBM (2) emits BlockStored.
+        k2 = _group_key(2, 0)
+        for sh in self.manager._sub_hashes(k2)[:2]:
+            self.store.entries[sh] = _Entry(status=FakeBlockStatus.HOST)
+        self._store([k2], [12])
+        self.assertEqual(self.manager.take_events(), [_stored([k2])])
+
+        # Pre-existing 100%-HOST announced k0 in mixed batch [k0, k3] neither
+        # double-emits BlockStored nor enqueues spurious cleanup.
+        k3 = _group_key(3, 0)
+        self.manager.submit_store_job(self._next_job_id(), [k0, k3], [10, 13])
+        self.store.complete_save(self.manager._sub_hashes(k3))
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self.manager.take_events(), [_stored([k3])])
+
+        # not to_save on already-announced k0 emits nothing.
+        self.manager.submit_store_job(self._next_job_id(), [k0], [10])
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self.manager.take_events(), [])
+
+        # Partial held_keys strip: held k_held cleans up, k4 stores normally.
+        k_held, k4 = _group_key(4, 0), _group_key(5, 0)
+        seed_host_entries(self.store, k_held)
+        self.manager.prepare_load([k_held], _ctx("load"))
+        self.manager.submit_load_job(self._next_job_id(), [k_held], [20], "load")
+        self.manager.prepare_store([k4], _ctx())
+        self.manager.submit_store_job(self._next_job_id(), [k_held, k4], [14, 15])
+        self.store.complete_save(self.manager._sub_hashes(k4))
+        self.manager.poll_finished_jobs()
+        self.assertEqual(
+            self.manager.take_events(), [_cleanup([k_held]), _stored([k4])]
+        )
+
+    def test_poisoned_drain_and_foreign_hbm_preserve_preexisting_host(self):
+        k_host, k_new, k_bad = _group_key(0, 0), _group_key(1, 0), _group_key(2, 0)
+        self._store([k_host], [10])
+        self.manager.take_events()
+
+        # Poisoned [k_host, k_new]: no BlockStored(k_new), no BlockRemoved(k_host).
+        job_id = self._next_job_id()
+        self.manager.submit_store_job(job_id, [k_host, k_new], [10, 11])
+        with patch("vllm_torchtpu.offload.raiden_store._DRAIN_TIMEOUT_S", 0.0):
+            self.manager.drain_jobs({job_id})
+        self.store.complete_save(self.manager._sub_hashes(k_new), success=True)
+        self.assertFalse(self.manager.poll_finished_jobs()[0].success)
+        self.assertEqual(self.manager.take_events(), [_cleanup([k_new])])
+
+        # Foreign HBM sibling [k_bad, k_host]: k_host remains intact and announced.
+        self.store.entries[self.manager._sub_hashes(k_bad)[0]] = _Entry(
+            status=FakeBlockStatus.HBM, device_block_id=999
+        )
+        self.manager.submit_store_job(self._next_job_id(), [k_bad, k_host], [12, 10])
+        self.assertFalse(self.manager.poll_finished_jobs()[0].success)
+        self.assertEqual(self.manager.take_events(), [_cleanup([k_bad])])
+
+        # Vanished sub-hash before k_host: prefix probe truncates at k_vanished,
+        # but k_host after it must stay intact and announced.
+        k_vanished = _group_key(3, 0)
+        sh_vanished = self.manager._sub_hashes(k_vanished)[0]
+        orig_insert = self.store.insert
+
+        def _insert_dropping_vanished(block_hashes, slices, on_host):
+            ok = orig_insert(block_hashes, slices, on_host)
+            self.store.entries.pop(sh_vanished, None)
+            return ok
+
+        with patch.object(self.store, "insert", side_effect=_insert_dropping_vanished):
+            self.manager.submit_store_job(
+                self._next_job_id(), [k_vanished, k_host], [13, 10]
+            )
+        self.assertFalse(self.manager.poll_finished_jobs()[0].success)
+        self.assertEqual(self.manager.take_events(), [_cleanup([k_vanished])])
+
+        # Unannounced k_new emits nothing; healthy k_host still emits BlockRemoved.
+        self.store.simulate_evict(self.manager._sub_hashes(k_new))
+        self.assertEqual(self.manager.take_events(), [])
+        self.store.simulate_evict([self.manager._sub_hashes(k_host)[0]])
+        self.assertEqual(self.manager.take_events(), [_removed([k_host])])
+
+    def test_interleaved_store_evict_restore_preserves_order_and_coalesces(self):
+        k0, k1, k2 = _group_key(0, 0), _group_key(1, 0), _group_key(2, 0)
+        self._store([k0, k1], [10, 11])
+        for sh in self.manager._sub_hashes(k0):
+            self.store.entries.pop(sh, None)
+        self.store.simulate_evict([self.manager._sub_hashes(k0)[0]])
+        self._store([k0], [10])
+        self._store([k2], [12])
+        self.store.simulate_evict([self.manager._sub_hashes(k1)[0]])
+
+        self.assertEqual(
+            self.manager.take_events(),
+            [_stored([k0, k1]), _removed([k0]), _stored([k0, k2]), _removed([k1])],
+        )
+
+    def test_early_eviction_before_finalize_suppresses_store(self):
+        k0 = _group_key(0, 0)
+        for name, factor, evict_count, via_retry in (
+            ("factor4_partial", 4, 1, False),
+            ("factor4_all", 4, 4, False),
+            ("factor1", 1, 1, False),
+            ("retry_window", 4, 1, True),
+        ):
+            with self.subTest(name=name):
+                store = FakeKVCacheStore()
+                mgr = make_manager(store, device_block_size_factor=factor)
+                sh0 = mgr._sub_hashes(k0)
+                mgr.prepare_store([k0], _ctx())
+                mgr.submit_store_job(1, [k0], [10])
+                if via_retry:
+                    store.complete_save(sh0[:2], success=True)
+                    store.complete_save(sh0[2:], success=False)
+                    self.assertEqual(mgr.poll_finished_jobs(), [])
+                    store.simulate_evict(sh0[:evict_count])
+                    store.complete_save(sh0[2:], success=True)
+                else:
+                    store.complete_save(sh0)
+                    store.simulate_evict(sh0[:evict_count])
+                self.assertTrue(mgr.poll_finished_jobs()[0].success)
+                self.assertEqual(mgr.take_events(), [_cleanup([k0])])
+                if evict_count < factor:
+                    store.simulate_evict(sh0[evict_count:])
+                    self.assertEqual(mgr.take_events(), [])
+
+    def test_candidate_readmission_dedup_and_failed_resave(self):
+        # Successful re-save of a displaced announced candidate does not double-emit.
+        k0 = _group_key(0, 0)
+        self._store([k0], [10])
+        self.manager.take_events()
+        displace_entries(self.store, k0)
+        self._store([k0], [10])
+        self.assertEqual(self.manager.take_events(), [])
+        self.store.simulate_evict([self.manager._sub_hashes(k0)[0]])
+        self.assertEqual(self.manager.take_events(), [_removed([k0])])
+
+        # Failed re-save of a displaced announced candidate emits one BlockRemoved.
+        for mode in ("async_fail", "sync_save_fail", "drain_poisoned", "foreign_hbm"):
+            with self.subTest(mode=mode):
+                store = FakeKVCacheStore()
+                mgr = make_manager(store, device_block_size_factor=4)
+                sh0 = mgr._sub_hashes(k0)
+                _store_keys(mgr, store, [k0], [10], job_id=1)
+                mgr.take_events()
+                displace_entries(store, k0)
+
+                if mode == "async_fail":
+                    mgr.prepare_store([k0], _ctx())
+                    mgr.submit_store_job(2, [k0], [10])
+                    store.complete_save(sh0[:2], success=True)
+                    store.complete_save(sh0[2:], success=False)
+                    mgr.poll_finished_jobs()
+                    store.complete_save(sh0[2:], success=False)
+                    mgr.poll_finished_jobs()
+                    expected = [_removed([k0])]
+                elif mode == "sync_save_fail":
+                    store.fail_save = True
+                    _store_keys(mgr, store, [k0], [10], job_id=2)
+                    expected = [_removed([k0])]
+                elif mode == "drain_poisoned":
+                    mgr.prepare_store([k0], _ctx())
+                    mgr.submit_store_job(2, [k0], [10])
+                    with patch(
+                        "vllm_torchtpu.offload.raiden_store._DRAIN_TIMEOUT_S", 0.0
+                    ):
+                        mgr.drain_jobs({2})
+                    store.complete_save(sh0, success=True)
+                    mgr.poll_finished_jobs()
+                    expected = [_removed([k0])]
+                else:  # foreign_hbm sibling
+                    k_bad = _group_key(1, 0)
+                    store.entries[mgr._sub_hashes(k_bad)[0]] = _Entry(
+                        FakeBlockStatus.HBM, device_block_id=999
+                    )
+                    mgr.prepare_store([k0, k_bad], _ctx())
+                    mgr.submit_store_job(2, [k0, k_bad], [10, 11])
+                    mgr.poll_finished_jobs()
+                    expected = [_removed([k0]), _cleanup([k_bad])]
+
+                self.assertEqual(mgr.take_events(), expected)
+                # Subsequent eviction of any landed sub-blocks must not double-remove.
+                store.simulate_evict(sh0)
+                self.assertEqual(mgr.take_events(), [])
+
+    def test_enable_events_gating_and_spec_forwarding(self):
+        from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+
+        # Direct constructor defaults enable_events=False (inert unless opted in).
+        store_default = FakeKVCacheStore()
+        mgr_default = RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=32,
+            offload_logical_blocks_capacity=8,
+            device_block_size_factor=4,
+            world_size=2,
+            raiden_controller_port=0,
+            raiden_job_name="test",
+            store=store_default,
+            store_types=FAKE_STORE_TYPES,
+        )
+        self.assertIsNone(store_default.eviction_callback)
+        self.assertEqual(store_default.calls_named("set_eviction_callback"), [])
+        k0 = _group_key(0, 0)
+        _store_keys(mgr_default, store_default, [k0], [10])
+        store_default.simulate_evict(mgr_default._sub_hashes(k0))
+        self.assertEqual(mgr_default.take_events(), [])
+        mgr_default.shutdown()
+        self.assertEqual(store_default.calls_named("set_eviction_callback"), [])
+
+        for enabled in (True, False):
+            spec = _build_spec({}, enable_kv_cache_events=enabled)
+            mgr_kwargs, _ = _get_manager_and_worker(spec)
+            self.assertIs(mgr_kwargs["enable_events"], enabled)
+
+    def _make_event_scheduler(
+        self, *, self_describing: bool = True, block_size: int = 16
+    ):
+        store = FakeKVCacheStore()
+        mgr = make_manager(store, device_block_size_factor=4)
+        sched = _make_real_scheduler(
+            mgr,
+            block_size=block_size,
+            kv_events_config=OffloadingKVEventsConfig(
+                enable_kv_cache_events=True, self_describing_kv_events=self_describing
+            ),
+        )
+        return store, mgr, sched
+
+    def _schedule_prefill_store(
+        self, sched, req, block_ids: list[int], num_tokens: int
+    ):
+        sched.on_new_request(req)
+        sched.get_num_new_matched_tokens(req, 0)
+        sched.update_state_after_alloc(
+            req, KVCacheBlocks(blocks=([KVCacheBlock(bid) for bid in block_ids],)), 0
+        )
+        out = SchedulerOutput.make_empty()
+        out.scheduled_new_reqs = [
+            SimpleNamespace(req_id=req.request_id, block_ids=(block_ids,))
+        ]
+        out.num_scheduled_tokens = {req.request_id: num_tokens}
+        return sched.build_connector_meta(out)
+
+    def _complete_fenced_store(self, sched, store, fence_job_ids: set[int]) -> None:
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingWorkerMetadata,
+        )
+
+        sched.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                    fenced_jobs=dict.fromkeys(fence_job_ids, 2)
+                )
+            )
+        )
+        store.complete_save(list(store._saving))
+        sched.build_connector_meta(SchedulerOutput.make_empty())
+
+    def test_scheduler_fenced_store_events(self):
+        block_size = 16
+        for self_describing in (True, False):
+            with self.subTest(self_describing=self_describing):
+                store, _, sched = self._make_event_scheduler(
+                    self_describing=self_describing, block_size=block_size
+                )
+                req = _make_hashed_request("req1", 2 * block_size + 1, block_size)
+                meta = self._schedule_prefill_store(
+                    sched, req, [10, 11, 12], 2 * block_size
+                )
+                self.assertEqual(list(sched.take_events()), [])
+
+                self._complete_fenced_store(sched, store, meta.fence_job_ids)
+                events = list(sched.take_events())
+                self.assertEqual(len(events), 2)
+                for ev in events:
+                    self.assertIsInstance(ev, BlockStored)
+                    self.assertEqual(
+                        (ev.medium, ev.locality, ev.group_idx), ("CPU", "LOCAL", 0)
+                    )
+                if self_describing:
+                    self.assertEqual(events[0].block_size, block_size)
+                    self.assertEqual(events[0].token_ids, list(range(block_size)))
+                    self.assertIsNone(events[0].parent_block_hash)
+                    self.assertEqual(
+                        events[1].token_ids, list(range(block_size, 2 * block_size))
+                    )
+                    self.assertIsNotNone(events[1].parent_block_hash)
+                else:
+                    self.assertEqual(
+                        [(e.block_size, e.token_ids) for e in events],
+                        [(0, []), (0, [])],
+                    )
+
+    def test_scheduler_remove_and_restore_preserves_metadata(self):
+        block_size = 16
+        for cross_step in (False, True):
+            with self.subTest(cross_step=cross_step):
+                store, mgr, sched = self._make_event_scheduler(block_size=block_size)
+                req1 = _make_hashed_request("req1", block_size + 1, block_size)
+                k0 = make_offload_key(req1.block_hashes[0], 0)
+                meta1 = self._schedule_prefill_store(sched, req1, [10, 11], block_size)
+                self._complete_fenced_store(sched, store, meta1.fence_job_ids)
+                self.assertEqual(len(list(sched.take_events())), 1)
+
+                # Evict k0 before req2 re-stores it.
+                for sh in mgr._sub_hashes(k0):
+                    store.entries.pop(sh, None)
+                store.simulate_evict([mgr._sub_hashes(k0)[0]])
+
+                req2 = _make_hashed_request("req2", block_size + 1, block_size)
+                meta2 = self._schedule_prefill_store(sched, req2, [20, 21], block_size)
+                if cross_step:
+                    # Draining BlockRemoved while req2 is parked pops metadata;
+                    # req_context on BlockStored must rebuild it on next step.
+                    drained = list(sched.take_events())
+                    self.assertEqual([type(e) for e in drained], [BlockRemoved])
+
+                self._complete_fenced_store(sched, store, meta2.fence_job_ids)
+                events = list(sched.take_events())
+                expected_types = (
+                    [BlockStored] if cross_step else [BlockRemoved, BlockStored]
+                )
+                self.assertEqual([type(e) for e in events], expected_types)
+                stored = events[-1]
+                self.assertEqual(stored.block_size, block_size)
+                self.assertEqual(stored.token_ids, list(range(block_size)))
+
+                # Subsequent eviction still emits BlockRemoved using retained metadata.
+                self.assertIn(k0, sched._events_tracker._pending_event_metadata)
+                store.simulate_evict([mgr._sub_hashes(k0)[0]])
+                evict_events = list(sched.take_events())
+                self.assertEqual([type(e) for e in evict_events], [BlockRemoved])
+                self.assertNotIn(k0, sched._events_tracker._pending_event_metadata)
+
+    def test_scheduler_cancelled_store_cleans_metadata_without_wiping_reoffer(self):
+        block_size = 16
+        store, _, sched = self._make_event_scheduler(block_size=block_size)
+
+        # Cancelled store frees pending metadata with zero public events.
+        req1 = _make_hashed_request("req1", block_size + 1, block_size)
+        k0 = make_offload_key(req1.block_hashes[0], 0)
+        self._schedule_prefill_store(sched, req1, [10, 11], block_size)
+        cancel1 = SchedulerOutput.make_empty()
+        cancel1.preempted_req_ids = {req1.request_id}
+        sched.build_connector_meta(cancel1)
+        self.assertEqual(list(sched.take_events()), [])
+        self.assertNotIn(k0, sched._events_tracker._pending_event_metadata)
+
+        # Cancelled store + re-offer before take_events() keeps retry metadata.
+        req2 = _make_hashed_request("req2", block_size + 1, block_size)
+        self._schedule_prefill_store(sched, req2, [20, 21], block_size)
+        cancel2 = SchedulerOutput.make_empty()
+        cancel2.preempted_req_ids = {req2.request_id}
+        sched.build_connector_meta(cancel2)
+
+        req3 = _make_hashed_request("req3", block_size + 1, block_size)
+        meta3 = self._schedule_prefill_store(sched, req3, [30, 31], block_size)
+        self.assertEqual(list(sched.take_events()), [])
+        self.assertIn(k0, sched._events_tracker._pending_event_metadata)
+        self._complete_fenced_store(sched, store, meta3.fence_job_ids)
+        events = list(sched.take_events())
+        self.assertEqual([type(e) for e in events], [BlockStored])
+        self.assertEqual(events[0].block_size, block_size)
+        self.assertEqual(events[0].token_ids, list(range(block_size)))
 
 
 class TestLookup(unittest.TestCase):
@@ -3870,6 +4433,7 @@ def _build_spec(
     tokens_per_block=64,
     patch_geometry=True,
     speculative_config=None,
+    enable_kv_cache_events=False,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3887,7 +4451,7 @@ def _build_spec(
         )
     config = SimpleNamespace(
         extra_config={"cpu_bytes_to_use": 1 << 20, **extra_config},
-        enable_kv_cache_events=False,
+        enable_kv_cache_events=enable_kv_cache_events,
         groups=groups
         or [SimpleNamespace(group_id=0, tokens_per_block=tokens_per_block)],
         cache=SimpleNamespace(tokens_per_hash=tokens_per_block, blocks_per_chunk=1),
@@ -3902,7 +4466,7 @@ def _build_spec(
         engine_id="engine",
     )
     vllm_config = MagicMock()
-    vllm_config.kv_events_config.enable_kv_cache_events = False
+    vllm_config.kv_events_config.enable_kv_cache_events = enable_kv_cache_events
     vllm_config.model_config.is_hybrid = False
     vllm_config.model_config.model = "org/model"
     vllm_config.model_config.revision = None
@@ -4995,7 +5559,13 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
 
 
-def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
+def _make_scheduler_args(
+    manager,
+    *,
+    block_size: int = 16,
+    hybrid: bool = False,
+    kv_events_config=None,
+):
     """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
     with a Mamba group as well if `hybrid`."""
     import torch
@@ -5046,7 +5616,8 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_hash=block_size,
         offload_prompt_only=False,
         extra_config={},
-        kv_events_config=OffloadingKVEventsConfig(
+        kv_events_config=kv_events_config
+        or OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
         get_manager=lambda: manager,
@@ -5062,11 +5633,22 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
     return spec, vllm_config, kv_cache_config
 
 
-def _make_real_scheduler(manager, *, block_size: int = 16, hybrid: bool = False):
+def _make_real_scheduler(
+    manager,
+    *,
+    block_size: int = 16,
+    hybrid: bool = False,
+    kv_events_config=None,
+):
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
     return TPURaidenOffloadingScheduler(
-        *_make_scheduler_args(manager, block_size=block_size, hybrid=hybrid)
+        *_make_scheduler_args(
+            manager,
+            block_size=block_size,
+            hybrid=hybrid,
+            kv_events_config=kv_events_config,
+        )
     )
 
 

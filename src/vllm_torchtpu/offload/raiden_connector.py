@@ -91,6 +91,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    ReqContext,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -208,6 +209,7 @@ class _ParkedStore:
 
     keys: list[OffloadKey]
     device_block_ids: list[int]
+    req_context: ReqContext | None = None
     acks: int = 0
 
 
@@ -300,7 +302,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 len(dst_spec.keys),
             )
             self._fence_pending[job_id] = _ParkedStore(
-                keys=dst_spec.keys, device_block_ids=device_block_ids
+                keys=dst_spec.keys,
+                device_block_ids=device_block_ids,
+                req_context=dst_spec.req_context,
             )
             new_fence_ids.add(job_id)
 
@@ -383,7 +387,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if parked.acks == self.config.num_workers:
                     del self._fence_pending[job_id]
                     self._raiden_manager.submit_store_job(
-                        job_id, parked.keys, parked.device_block_ids
+                        job_id,
+                        parked.keys,
+                        parked.device_block_ids,
+                        req_context=parked.req_context,
                     )
         super().update_connector_output(connector_output)
 
