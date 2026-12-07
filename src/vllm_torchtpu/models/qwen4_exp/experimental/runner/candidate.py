@@ -34,7 +34,6 @@ from vllm_torchtpu.models.qwen4_exp.experimental.sample.rejection_sampler import
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _static_shape_args as static_shape_args,
 )
-from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 
 
 def _candidate_uniforms_count(
@@ -195,38 +194,6 @@ def _candidate_verify_program(vocab_size: int, synthetic: bool):
     return static_shape_args(_tpu_compile(_candidate_verify_fn(vocab_size, synthetic)))
 
 
-def _update_read_offsets_impl(
-    read_offsets: torch.Tensor,
-    groups: list[torch.Tensor],
-    next_tokens: torch.Tensor,
-    num_reqs: torch.Tensor,
-) -> torch.Tensor:
-    """Post-verify read-offset scatter for every mamba group in one program
-    (same code as the runner's `_update_read_offsets_impl` in #2605, which is
-    not on main). Each of `groups` is a [width] slot tensor; `next_tokens` the
-    rejection sampler output ([>= num_reqs, K+1], INVALID_TOKEN_ID-padded);
-    `num_reqs` a 0-d tensor, so it enters as a value, not a shape. Rows past it
-    take offset 0 (their slots are the null block). Counts, offsets and the
-    slot indices stay int32: int64 compiles to paired 32-bit ops on the TPU.
-    Returns the offsets, one per batch position."""
-    width = groups[0].shape[0]
-    rows = next_tokens.shape[0]
-    if rows >= width:
-        next_tokens = next_tokens[:width]
-    else:
-        next_tokens = torch.nn.functional.pad(
-            next_tokens, (0, 0, 0, width - rows), value=INVALID_TOKEN_ID
-        )
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32)
-    valid = (
-        torch.arange(width, dtype=torch.int32, device=read_offsets.device) < num_reqs
-    )
-    offsets = torch.where(valid, (num_valid - 1).clamp(min=0), 0).to(read_offsets.dtype)
-    indices = torch.cat(groups, dim=0) if len(groups) > 1 else groups[0]
-    read_offsets.index_put_((indices,), offsets.repeat(len(groups)))
-    return offsets
-
-
 @functools.cache
 def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
     """`_candidate_verify_fn` with its neighbours in one program (same ops):
@@ -242,6 +209,7 @@ def _candidate_verify_fused_program(vocab_size: int, synthetic: bool):
     from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
         _async_seed_inputs_impl,
     )
+    from vllm_torchtpu.runner.tpu_runner import _update_read_offsets_impl
 
     verify = _candidate_verify_fn(vocab_size, synthetic)
 
