@@ -5314,13 +5314,7 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_loads[destination_req_id] = uuid
             self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
             self._stage3_submitted_load_metas[destination_req_id] = req_meta
-            now_mono = time.perf_counter()
-            self._stage3_load_start_times[destination_req_id] = now_mono
-            load_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
-            if load_timeout_s > 0:
-                self._stage3_load_deadlines[destination_req_id] = (
-                    now_mono + load_timeout_s
-                )
+            self._stage3_load_start_times[destination_req_id] = time.perf_counter()
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             batched = admission is not None and destination_req_id in admission
@@ -5443,7 +5437,7 @@ class TPURaidenConnectorWorker:
                         error_text,
                     )
                     continue
-                self._stage3_controller_accepted.add(destination_req_id)
+                self._mark_stage3_load_accepted(destination_req_id)
                 logger.info(
                     "%s",
                     json.dumps(
@@ -6011,7 +6005,7 @@ class TPURaidenConnectorWorker:
                 exc,
             )
             return
-        self._stage3_controller_accepted.add(destination_req_id)
+        self._mark_stage3_load_accepted(destination_req_id)
         logger.info(
             "%s",
             json.dumps(
@@ -6097,12 +6091,19 @@ class TPURaidenConnectorWorker:
             self._stage3_inflight_submits.remove(req_id)
             if state == "failed":
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
-            else:
+            elif state == "uncertain":
                 self._stage3_controller_accepted.add(req_id)
-                if state == "uncertain":
-                    self._stage3_pending_controller_failures[req_id] = (
-                        time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
-                    )
+                self._stage3_pending_controller_failures[req_id] = (
+                    time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+                )
+            else:
+                self._mark_stage3_load_accepted(req_id)
+
+    def _mark_stage3_load_accepted(self, req_id: str) -> None:
+        self._stage3_controller_accepted.add(req_id)
+        load_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+        if load_timeout_s > 0:
+            self._stage3_load_deadlines[req_id] = time.perf_counter() + load_timeout_s
 
     def _stage3_fast_admit_enabled(self) -> bool:
         """Whether to use a single MIN all-reduce for ``adm.all_staged``."""
