@@ -276,6 +276,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # eviction knobs; none of them alter compiled XLA program semantics.
     "VLLM_TPU_VPS_WARM_DRAWS",
     "VLLM_TPU_VPS_STATS_EVERY",
+    # Seeded sampling (runner/seedfix.py): admission of seeded requests and an
+    # eager overlay of their rows on shared uniform draws; no traced code reads it.
+    "VLLM_TPU_SEEDED_SAMPLING",
     "VLLM_TPU_VFY_WARM_ALIAS",
     "VLLM_TPU_L4_SAMP_FB_ORDER",
     "VLLM_TPU_L4_SAMP_SNAP",
