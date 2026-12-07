@@ -142,7 +142,14 @@ def bootstrap(monkeypatch):
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("base_port", [None, "8500"])
-def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
+@pytest.mark.parametrize(
+    "cpu_timeout, rendezvous_timeout",
+    [(None, timedelta(seconds=300)), (timedelta(hours=3), timedelta(hours=3))],
+    ids=["default", "cpu-timeout"],
+)
+def test_mp_bootstrap_and_reentry(
+    monkeypatch, bootstrap, rank, base_port, cpu_timeout, rendezvous_timeout
+):
     rendezvous, topology = bootstrap
     if base_port is not None:
         monkeypatch.setenv("TORCH_TPU_BASE_PORT", base_port)
@@ -152,7 +159,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         local_world_size=4,
         master_addr="10.0.0.1",
         master_port=9000,
-        cpu_distributed_timeout=None,
+        cpu_distributed_timeout=cpu_timeout,
     )
     mp.prepare_mp_multihost_env(config)
     rendezvous.assert_called_once_with(
@@ -161,7 +168,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_nnodes",
-        timeout=timedelta(seconds=300),
+        timeout=rendezvous_timeout,
     )
     topology.assert_called_once_with(8)
     ports = "8500,8501,8502,8503" if base_port else "8070,8071,8072,8073"
@@ -271,8 +278,6 @@ def test_failed_bootstrap_can_retry(bootstrap):
     ],
 )
 def test_local_tpu_worker_count(tp_size, dp_size, dp_local, nnodes, expected):
-    from vllm.config import ParallelConfig
-
     pc = ParallelConfig(
         tensor_parallel_size=tp_size,
         data_parallel_size=dp_size,
