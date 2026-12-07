@@ -408,6 +408,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
+    TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3238,6 +3239,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same candidates bit for bit. 0 (default): `local_candidates`.
     "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS", 0
+    ),
+    # With TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: run the slot lists only
+    # when some live row's position is at least this many tokens (else
+    # `local_candidates`, picked at run time by a lax.cond); the slot lists
+    # lose a few us/layer on short contexts. 0 (default): always.
+    "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX": env_nonnegative_int(
+        "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX", 0
     ),
 }
 

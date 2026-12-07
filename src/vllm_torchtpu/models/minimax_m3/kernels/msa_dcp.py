@@ -1064,16 +1064,36 @@ def prefill_slot_candidates(
     return picked_scores.T[:num_tokens], picked_blocks.T[:num_tokens]
 
 
-def _prefill_candidates(scores, pos, *, depth, live_rows=None, **kw):
+def _prefill_candidates(scores, pos, *, depth, min_ctx=0, live_rows=None, **kw):
     """`local_candidates`, or `prefill_slot_candidates` for transposed
-    class scores it takes."""
-    if scores.ndim == 2 and prefill_slot_candidates_supported(
-        scores.shape[0], kw["topk"], depth
+    class scores it takes. With ``min_ctx`` the slot kernel runs only when
+    a live row's position reaches it (``lax.cond``; both pick the same
+    candidates bit for bit, the slot lists win on long contexts only)."""
+    if not (
+        scores.ndim == 2
+        and prefill_slot_candidates_supported(scores.shape[0], kw["topk"], depth)
     ):
-        return prefill_slot_candidates(
-            scores, pos, depth=depth, live_rows=live_rows, **kw
+        return local_candidates(scores, pos, live_rows=live_rows, **kw)
+
+    def slot(s, p, lr):
+        return prefill_slot_candidates(s, p, depth=depth, live_rows=lr, **kw)
+
+    if min_ctx <= 0:
+        return slot(scores, pos, live_rows)
+
+    def base(s, p, lr):
+        return local_candidates(s, p, live_rows=lr, **kw)
+
+    live = pos
+    if live_rows is not None:
+        live = jnp.where(jnp.arange(pos.shape[0]) < live_rows, pos, -1)
+    long_ctx = jnp.max(live) >= min_ctx
+    if live_rows is None:
+        return jax.lax.cond(
+            long_ctx, lambda s, p: slot(s, p, None), lambda s, p: base(s, p, None),
+            scores, pos,
         )
-    return local_candidates(scores, pos, live_rows=live_rows, **kw)
+    return jax.lax.cond(long_ctx, slot, base, scores, pos, live_rows)
 
 
 def pack_candidates(scores: jax.Array, blocks: jax.Array) -> jax.Array:
@@ -1560,7 +1580,10 @@ def candidates_dcp(
         prefill_depth = envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS
         if prefill_depth:
             candidates = functools.partial(
-                _prefill_candidates, depth=prefill_depth, **candidates.keywords
+                _prefill_candidates,
+                depth=prefill_depth,
+                min_ctx=envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX,
+                **candidates.keywords,
             )
         packed = _class_candidates(
             index_q,

@@ -55,6 +55,7 @@ def _parse():
     )
     p.add_argument("--dcp", type=int, default=4)
     p.add_argument("--depth", type=int, default=6)
+    p.add_argument("--min-ctx", type=int, default=0)
     p.add_argument("--max-seqs", type=int, default=64)
     p.add_argument("--max-len", type=int, default=1 << 20)
     p.add_argument("--topk", type=int, default=16)
@@ -191,8 +192,10 @@ def main():
         for arm in ("off", "on"):
             if arm == "on":
                 os.environ[ENV] = str(args.depth)
+                os.environ[ENV + "_MIN_CTX"] = str(args.min_ctx)
             else:
                 os.environ.pop(ENV, None)
+                os.environ.pop(ENV + "_MIN_CTX", None)
             for L in (1, args.layers):
                 fn = program(args, L, interpret)  # a new trace per arm (env at trace)
                 res[(arm, L)] = timed(fn, make_args, args.iters)
