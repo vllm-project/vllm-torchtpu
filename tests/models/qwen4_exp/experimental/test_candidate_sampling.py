@@ -595,6 +595,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
     `hidden[indices]` (VLLM_TPU_CANDIDATE_VERIFY_LOGITS) and leaves the read
     offsets as `_update_read_offsets_impl` does (VLLM_TPU_CANDIDATE_VERIFY_RO)."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
+    from vllm_torchtpu.runner import tpu_runner as qr
 
     next_tokens = torch.tensor(
         [[5, 6, -1, -1], [7, -1, -1, -1], [1, 2, 3, 4]], dtype=torch.int32
@@ -637,7 +638,7 @@ def test_candidate_verify_fused_program_folds_neighbours(monkeypatch):
         assert out is next_tokens
         assert torch.equal(seen[-1], hidden[indices.long()] @ weight.T)
         # This directory's scatter also returns the per-row offsets.
-        want_offsets = tr._update_read_offsets_impl(want, groups, next_tokens, num_reqs)
+        want_offsets = qr._update_read_offsets_impl(want, groups, next_tokens, num_reqs)
         assert torch.equal(got, want)
         assert torch.equal(offsets, want_offsets)
         assert got.tolist() == [0, 0, 0, 1, 9, 9, 1, 9]
