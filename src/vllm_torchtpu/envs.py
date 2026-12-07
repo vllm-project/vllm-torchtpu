@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS: str = ""
     VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC: bool = False
     VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = False
+    VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS: str = ""
     VLLM_TPU_MK_GDN_REC_BATCHED: bool = False
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
     VLLM_TPU_DIRECT_DISPATCH: bool = False
@@ -1540,6 +1541,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
     # (`Qwen38PoolGDN.state_prefetch`, T10 port; default off). Exact: scheduling only.
     "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool("VLLM_TPU_MK_GDN_STATE_PREFETCH"),
+    # Per row bucket ("4,8" or "4;8"): GDN state prefetch only in the listed whole-step
+    # buckets; overrides VLLM_TPU_MK_GDN_STATE_PREFETCH when set (exact).
+    "VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS": env_str(
+        "VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS", ""
+    ),
     # Megakernel GDN recurrence (`recurrence.rec_batched`, T10 port; default off): q/k L2
     # norms of all rows before the row loop, verify rows request-interleaved, each head's
     # update in vregs, gated RMS norm after the loop. Exact: same per-element math.

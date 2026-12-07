@@ -333,6 +333,18 @@ def skip_idle_on(B: int | None) -> bool:
     return B is not None and str(B) in bucket_entries(raw)
 
 
+def gdn_prefetch_on(B: int | None) -> bool:
+    """`gdn_prefetch` of the `B`-row main kernel: VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS="4,8"
+    (or "4;8") when set (only the listed buckets; none without a bucket), else
+    VLLM_TPU_MK_GDN_STATE_PREFETCH. Exact either way. The prefetch buffers do not fit the
+    scoped VMEM of the unsharded-main-KV tiles from b16 up, so those concurrencies list
+    their small buckets only."""
+    raw = envs.VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS
+    if not raw:
+        return bool(envs.VLLM_TPU_MK_GDN_STATE_PREFETCH)
+    return B is not None and str(B) in bucket_entries(raw)
+
+
 def union_split_for(B: int | None) -> int:
     """Union-split ways of the `B`-row main kernel: VLLM_TPU_MK_QSA_UNION_SPLIT (2 or 4; 0 =
     off), only in the buckets VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS lists when that is set (none
@@ -650,7 +662,7 @@ def build_wholestep_call(
                 **({"export_ids": True} if export_ids else {}),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-            gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
+            gdn_prefetch=gdn_prefetch_on(B),
         )
 
     export_main = export and not tail

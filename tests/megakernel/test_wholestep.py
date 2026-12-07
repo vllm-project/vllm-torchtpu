@@ -1910,6 +1910,24 @@ def test_skip_idle_buckets_env(monkeypatch):
     assert wc.skip_idle_on(16) and not wc.skip_idle_on(48)
 
 
+def test_gdn_prefetch_buckets_env(monkeypatch):
+    """VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS: unset -> VLLM_TPU_MK_GDN_STATE_PREFETCH
+    (global); set -> only the listed buckets ("," or ";"), overriding the global flag."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+
+    monkeypatch.delenv("VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS", raising=False)
+    monkeypatch.delenv("VLLM_TPU_MK_GDN_STATE_PREFETCH", raising=False)
+    assert not any(wc.gdn_prefetch_on(b) for b in (4, 16, None))
+    monkeypatch.setenv("VLLM_TPU_MK_GDN_STATE_PREFETCH", "1")
+    assert all(wc.gdn_prefetch_on(b) for b in (4, 16, None))
+    for raw in ("4,8", "4;8"):
+        monkeypatch.setenv("VLLM_TPU_MK_GDN_STATE_PREFETCH_BUCKETS", raw)
+        assert wc.gdn_prefetch_on(4) and wc.gdn_prefetch_on(8)
+        assert not any(wc.gdn_prefetch_on(b) for b in (16, 32, 64, None))
+    monkeypatch.delenv("VLLM_TPU_MK_GDN_STATE_PREFETCH")
+    assert wc.gdn_prefetch_on(4) and not wc.gdn_prefetch_on(16)
+
+
 def test_skip_idle_buckets_keeps_nvis_balance_bit_identical(monkeypatch):
     """c32 served form: SKIP_IDLE_BUCKETS="16;32" + NVIS_BALANCE_BUCKETS="48;64" at b48 gives
     no skip_idle and nvis_balance on, so the kernel (main-call geometry, 4 request slots, R = 2,
