@@ -207,12 +207,31 @@ if not _user_has_flag("--xla_tpu_use_dynamic_smem_negotiation"):
 # offloaded to SparseCore. The chip family is detected from
 # TPU_ACCELERATOR_TYPE / GCE metadata and mapped to a VMEM constant above;
 # each flag is added only if the user hasn't supplied it explicitly.
+_SC_AR_FLAG = "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes"
+_SC_HIER_AR_FLAG = "--xla_tpu_enable_sparse_core_hierarchical_all_reduce"
+
+# TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES: all-reduces of at least this many
+# bytes per device run on SparseCore with its hierarchical algorithm. On a
+# tpu7x 2x2x1 host that beats the TensorCore all-reduce from about 6 MiB per
+# device ([1024, 4096] bf16: 108 -> 97 us; [2048, 4096]: 225 -> 168 us) and
+# loses below 4 MiB. It sums in a different order than the TensorCore
+# all-reduce, so outputs change at bf16 rounding level. It takes the place of
+# the all-reduce half of the SC-offload threshold below.
+_sc_hier_ar_bytes = envs.TPU_SC_HIERARCHICAL_ALL_REDUCE_MIN_BYTES
+if _sc_hier_ar_bytes > 0:
+    if not _user_has_flag(_SC_AR_FLAG):
+        _libtpu_extra_args.append(f"{_SC_AR_FLAG}={_sc_hier_ar_bytes}")
+    if not _user_has_flag(_SC_HIER_AR_FLAG):
+        _libtpu_extra_args.append(f"{_SC_HIER_AR_FLAG}=true")
+
 _sc_offload_bytes = _resolve_sc_offload_threshold_bytes()
 if _sc_offload_bytes is not None:
     for _flag_name in (
-        "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes",
+        _SC_AR_FLAG,
         "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes",
     ):
+        if _flag_name == _SC_AR_FLAG and _sc_hier_ar_bytes > 0:
+            continue
         if not _user_has_flag(_flag_name):
             _libtpu_extra_args.append(f"{_flag_name}={_sc_offload_bytes}")
 
