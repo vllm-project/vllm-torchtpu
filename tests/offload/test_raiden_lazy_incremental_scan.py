@@ -336,6 +336,32 @@ def test_period_follows_the_runway():
     assert idle.period == rc._INCREMENTAL_MAX_PERIOD
 
 
+@pytest.mark.parametrize("first", [1, 100])
+@pytest.mark.parametrize("window", [4524, 50_000])
+def test_period_survives_a_long_allocation_lull(first, window):
+    # After a lull the average decays toward 0 without reaching it, so
+    # window / average overflows to inf; inf // 4 is nan in Python, and the
+    # old int() raised ValueError (seen in a serving run on 2026-12-07).
+    inc = rc._IncrementalScan()
+    inc.note_allocations(first)
+    overflowed = 0  # calls in the old crash state: average > 0, window / average == inf
+    for _ in range(10_000):
+        inc.note_allocations(0)
+        a = inc.alloc_per_step
+        overflowed += bool(a and window / a == float("inf"))
+        inc.set_period(window)
+        assert 1 <= inc.period <= rc._INCREMENTAL_MAX_PERIOD
+    assert overflowed > 0  # the lull reached the state that crashed
+    assert inc.runway == float("inf")
+    assert inc.period == rc._INCREMENTAL_MAX_PERIOD
+    for _ in range(100):  # allocations resume: the average and the period follow again
+        inc.note_allocations(72)
+    inc.set_period(
+        4448
+    )  # runway about 61.8 steps, as in test_period_follows_the_runway
+    assert inc.period == 15
+
+
 def test_rolling_reprobe_covers_every_cached_key_within_the_period():
     inc = rc._IncrementalScan()
     keys = [b"k%03d" % i for i in range(100)]
