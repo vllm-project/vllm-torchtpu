@@ -210,7 +210,7 @@ def serving_spec(
     tables, the stock GMM experts in place (EP) or the expert-TP blobs, the
     serving shard placement, the bound pool, the recipe's loop (all 40
     layers: the segments loop, static layer kinds, except at verify T96,
-    where its spill slots do not fit VMEM), the indexer
+    where its spill slots do not fit VMEM and the grouped loop runs), the indexer
     policy of the step's context class (``long_context``); above 48
     rows (expert-TP: 32) the attention projections stream in chunks (the one-chunk form
     leaves no VMEM for the EP MoE scope next to the host-Engram windows).
