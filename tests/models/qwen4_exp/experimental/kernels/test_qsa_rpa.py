@@ -369,3 +369,60 @@ def test_prefix_slice_helpers_match_the_row_gathers(cap):
         np.testing.assert_array_equal(
             qsa_rpa._pad_rows(d, 64), d[np.minimum(r, cap - 1)]
         )
+
+
+def test_union_walk_applies_requires_24_q_2_kv_heads(monkeypatch):
+    """union_walk_prefill uses static HLO constants (24, 2) and must fall back at TP>1."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import qsa_union_dense
+
+    cache = jax.ShapeDtypeStruct((1, 128, 1, 4, 256), jnp.float8_e4m3fn)
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_UNION_WALK", "64")
+
+    q24 = jax.ShapeDtypeStruct((1024, 24, 256), jnp.bfloat16)
+    assert qsa_rpa._union_walk_applies(q24, cache, kv_heads=2, ratio=4) is True
+    for q_heads, kv_heads in ((12, 1), (6, 1), (3, 1), (24, 1), (12, 2)):
+        q = jax.ShapeDtypeStruct((1024, q_heads, 256), jnp.bfloat16)
+        assert (
+            qsa_rpa._union_walk_applies(q, cache, kv_heads=kv_heads, ratio=4) is False
+        )
+    assert (
+        qsa_rpa._union_walk_applies(q24, cache, kv_heads=2, ratio=4, dcp=4) is False
+    )
+    assert (
+        qsa_rpa._union_walk_applies(q24, cache, kv_heads=2, ratio=4, return_lse=True)
+        is False
+    )
+
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_UNION_WALK", "0")
+    assert qsa_rpa._union_walk_applies(q24, cache, kv_heads=2, ratio=4) is False
+
+    monkeypatch.setenv("VLLM_TPU_QSA_PREFILL_UNION_WALK", "64")
+    calls: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(
+        qsa_union_dense,
+        "union_walk_prefill",
+        lambda q, *a, kv_heads, **kw: calls.append(("union", q.shape[1], kv_heads))
+        or ("union", cache),
+    )
+    monkeypatch.setattr(
+        qsa_rpa,
+        "block_sparse_prefill",
+        lambda q, *a, kv_heads, **kw: calls.append(("sparse", q.shape[1], kv_heads))
+        or ("sparse", cache),
+    )
+    gate24 = jax.ShapeDtypeStruct((1024, 24, 256), jnp.bfloat16)
+    qsa_rpa._prefill_attention(
+        q24, gate24, None, None, None, cache, None, kv_heads=2, ratio=4
+    )
+    for q_heads, kv_heads in ((12, 1), (6, 1), (3, 1)):
+        q = jax.ShapeDtypeStruct((1024, q_heads, 256), jnp.bfloat16)
+        gate = jax.ShapeDtypeStruct((1024, q_heads, 256), jnp.bfloat16)
+        qsa_rpa._prefill_attention(
+            q, gate, None, None, None, cache, None, kv_heads=kv_heads, ratio=4
+        )
+    assert calls == [
+        ("union", 24, 2),
+        ("sparse", 12, 1),
+        ("sparse", 6, 1),
+        ("sparse", 3, 1),
+    ]
