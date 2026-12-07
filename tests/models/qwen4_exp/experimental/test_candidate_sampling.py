@@ -746,12 +746,12 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
         (True, tpu_buffer, None, None),
         (True, tpu_buffer, groups_, (tpu_buffer, groups_, 2)),
     ]
-    from vllm_torchtpu import model_features
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
 
     monkeypatch.setattr(
-        model_features,
+        main_features,
         "_current",
-        model_features.SharedFeatures(fused_read_offset_update=True),
+        main_features.SharedFeatures(fused_read_offset_update=True),
     )
     for flag, buffer, groups, expected in cases:
         set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_RO=flag)
@@ -1057,7 +1057,7 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
     """The candidate verify's sampling parameters: the requests' values, and
     top_k 1 (not the shared helper's 0) on the padding rows; with the memo on,
     unchanged requests get the previous tensors back."""
-    from vllm_torchtpu import model_features
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner import main_features
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
         RunnerSteps,
     )
@@ -1080,9 +1080,9 @@ def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
     cpu = torch.device("cpu")
     for memo in (False, True):
         monkeypatch.setattr(
-            model_features,
+            main_features,
             "_current",
-            model_features.SharedFeatures(sampling_params_memo=memo),
+            main_features.SharedFeatures(sampling_params_memo=memo),
         )
         t, k, p = RunnerSteps._candidate_sampling_params(
             steps, 0, 2, 4, torch.float32, cpu
