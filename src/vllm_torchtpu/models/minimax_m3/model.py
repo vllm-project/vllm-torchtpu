@@ -130,6 +130,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         step's shared selection dict (`MiniMaxM3SparseAttention.forward`);
         ``attn_rs`` (large steps, TPU_MINIMAX_M3_SP_MODE=attn) reduce-scatters
         the attention output instead of all-reducing it."""
+        num_tokens = hidden_states.shape[0]
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -142,12 +143,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm.weight,
                 self.input_layernorm.variance_epsilon,
             )
+        elif (
+            not attn_rs
+            and not mega_moe.applies(self, num_tokens)
+            and quant.widen_norm_applies(self.self_attn.qkv_proj, num_tokens)
+        ):
+            # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
+            hidden_states, residual = quant.add_norm_deferred(
+                hidden_states, residual, self.input_layernorm
+            )
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
-        if mega_moe.applies(self, hidden_states.shape[0]):
+        if mega_moe.applies(self, num_tokens):
             # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
             # MoE output in one kernel.
             return mega_moe.forward(

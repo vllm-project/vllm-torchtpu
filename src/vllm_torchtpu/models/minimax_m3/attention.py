@@ -42,7 +42,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -551,6 +551,9 @@ class MiniMaxM3SparseAttention(nn.Module):
     def _qkv(
         self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ) -> torch.Tensor:
+        if isinstance(hidden_states, quant.NormedRows):
+            method = self.qkv_proj.quant_method
+            return method.apply_normed_rows(self.qkv_proj, hidden_states)
         if isinstance(hidden_states, tuple):
             e4m3_apply = getattr(self.qkv_proj.quant_method, "apply_e4m3_rows", None)
             if e4m3_apply is None:
