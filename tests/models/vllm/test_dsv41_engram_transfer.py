@@ -36,6 +36,23 @@ def load_nodes(path, names, namespace):
 @pytest.fixture
 def transport():
     events = []
+    loaded = {}
+
+    def physical_words(values, value):
+        """``values`` laid out as the device layout ``value`` stores them."""
+        physical, permutation, padded = loaded["_hash_layout"](
+            tuple(values.shape), value
+        )
+        logical = torch.full(padded, -1, dtype=torch.int32)
+        logical[tuple(slice(0, size) for size in values.shape)] = values
+        inverse = sorted(range(len(permutation)), key=permutation.__getitem__)
+        permuted = [physical[dim] for dim in permutation]
+        return logical.view(permuted).permute(inverse).contiguous().flatten()
+
+    def logical_values(words, shape, value):
+        physical, permutation, padded = loaded["_hash_layout"](shape, value)
+        tiles = words[: math.prod(physical)].view(physical).permute(permutation)
+        return tiles.reshape(padded)[tuple(slice(0, size) for size in shape)]
 
     class HostBuffer:
         def __init__(self, size):
@@ -61,27 +78,36 @@ def transport():
                 if isinstance(self.device, torch.Tensor)
                 else self.device.data
             )
-            if source.ndim == 3:
-                self.host.view(torch.int32).view(source.shape[0], 2, 128)[
-                    :, : source.shape[1], : source.shape[2]
-                ].copy_(source)
-            else:
+            if source.ndim == 1:
                 self.host[: source.numel() * 4].copy_(source.view(torch.uint8))
+            else:
+                words = physical_words(
+                    source, layout.get_device_layout_if_materialized(source)
+                )
+                self.host.view(torch.int32)[: words.numel()].copy_(words)
 
         def h2d_async(self):
             events.append("upload-start")
 
             def wait():
                 events.append("upload-done")
-                self.device.copy_(
-                    self.host[: self.device.numel() * 4].view(torch.int32)
-                )
+                if self.device.ndim == 1:
+                    words = self.host[: self.device.numel() * 4].view(torch.int32)
+                else:
+                    words = logical_values(
+                        self.host.view(torch.int32),
+                        tuple(self.device.shape),
+                        layout.get_device_layout_if_materialized(self.device),
+                    )
+                self.device.copy_(words)
 
             return types.SimpleNamespace(wait=wait)
 
+    # 1-D: linear; 2-D upload slots and 3-D hashes: row-major [2, 128] tiles.
+    layouts = {1: ([0], [[4]], 32), 2: ([1, 0], [[2, 128]], 32)}
     layout = types.SimpleNamespace(
-        get_device_layout_if_materialized=lambda tensor: (
-            ([0], [[4]], 32) if len(tensor.shape) == 1 else ([2, 1, 0], [[2, 128]], 32)
+        get_device_layout_if_materialized=lambda tensor: layouts.get(
+            len(tensor.shape), ([2, 1, 0], [[2, 128]], 32)
         )
     )
     sync = types.SimpleNamespace(
@@ -90,7 +116,6 @@ def transport():
     module = load_nodes(
         SOURCE / "common/host_transfer.py",
         {
-            "_physical_words",
             "_host_words",
             "_hash_layout",
             "PreparedEngramUpload",
@@ -117,12 +142,13 @@ def transport():
         return original_host_words(buffer, num_words)
 
     original_host_words.__globals__["_host_words"] = host_words
+    loaded["_hash_layout"] = module._hash_layout
     return module, events, layout
 
 
 def test_host_and_device_overwrite_wait_for_different_lifetimes(transport):
     module, events, _ = transport
-    slot = module.PreparedEngramUpload(5, torch.device("cpu"))
+    slot = module.PreparedEngramUpload((5,), torch.device("cpu"))
     events.clear()
     slot.acquire().fill_(17)
     slot.start()
@@ -144,7 +170,7 @@ def test_host_and_device_overwrite_wait_for_different_lifetimes(transport):
 
 def test_failed_dma_preserves_pending_handle(transport):
     module, _, _ = transport
-    slot = module.PreparedEngramUpload(4, torch.device("cpu"))
+    slot = module.PreparedEngramUpload((4,), torch.device("cpu"))
 
     def fail():
         raise RuntimeError("DMA failed")
@@ -158,7 +184,7 @@ def test_failed_dma_preserves_pending_handle(transport):
 
 def test_model_records_device_consumers_before_slot_reuse(transport):
     module, events, _ = transport
-    slot = module.PreparedEngramUpload(4, torch.device("cpu"))
+    slot = module.PreparedEngramUpload((4,), torch.device("cpu"))
     slot.acquire().fill_(17)
     slot.start()
     slot.activate()
@@ -210,7 +236,34 @@ def test_raw_layout_rejects_unverified_storage(transport, value):
     module, _, layout = transport
     layout.get_device_layout_if_materialized = lambda _: value
     with pytest.raises((RuntimeError, NotImplementedError)):
-        module._physical_words(torch.zeros(5, dtype=torch.int32))
+        module.PreparedEngramUpload((5,), torch.device("cpu"))
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 16])
+def test_tiled_slot_uploads_logical_words(transport, tokens):
+    # A [tokens, words] slot is stored in [2, 128] tiles: the host writes words
+    # in logical order and start() places them, so the device holds exactly
+    # the logical rows; the tiles' padding never reaches it.
+    module, events, _ = transport
+    shape = (tokens, 200)
+    slot = module.PreparedEngramUpload(shape, torch.device("cpu"))
+    assert slot.device.shape == shape
+    assert slot.host_buffer.size_bytes == (-(-tokens // 2) * 2) * 256 * 4
+    for step in range(3):
+        expected = torch.arange(math.prod(shape), dtype=torch.int32) * 3 + step
+        slot.acquire().copy_(expected)
+        slot.start()
+        slot.activate()
+        assert torch.equal(slot.device.flatten(), expected)
+        slot.record_consumers([slot.device])
+        events.clear()
+
+
+def test_tiled_slot_rejects_a_layout_it_cannot_place(transport):
+    module, _, layout = transport
+    layout.get_device_layout_if_materialized = lambda _: ([1, 0], [[2, 128], [4]], 32)
+    with pytest.raises(NotImplementedError):
+        module.PreparedEngramUpload((3, 200), torch.device("cpu"))
 
 
 def test_download_reuses_host_storage_but_rebinds_each_device_producer(transport):
