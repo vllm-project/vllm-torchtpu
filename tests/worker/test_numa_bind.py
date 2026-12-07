@@ -75,7 +75,7 @@ _NODE1_SET = set(range(56, 112)) | set(range(168, 224))
 
 def test_unrestricted_worker_gets_the_whole_node():
     applied = _bind(inherited=range(224))
-    assert applied == [set(range(56, 112)) | set(range(168, 224))]
+    assert applied == [_NODE1_SET]
 
 
 def test_launcher_reservation_is_kept_by_intersection():
@@ -231,6 +231,8 @@ def test_bind_is_off_by_default(section):
     [
         (1, None, 4),  # one engine: its local ranks
         (2, 2, 8),  # two host-local DP engines share the host's chips
+        # DP4 over two hosts: this host runs two of the four DP engines.
+        (4, 2, 8),
         (4, None, 16),  # DP size stands in for an unset local DP size
     ],
 )
