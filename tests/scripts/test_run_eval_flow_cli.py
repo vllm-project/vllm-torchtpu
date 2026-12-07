@@ -406,6 +406,10 @@ class _Flow:
         log = self._stub_logs / f"{client}.args"
         return log.read_text().splitlines() if log.exists() else []
 
+    def clear_argv(self, client: str) -> None:
+        """Clears recorded arguments for ``client`` between calls in one test."""
+        (self._stub_logs / f"{client}.args").unlink(missing_ok=True)
+
     def values(self, client: str, flag: str) -> list[str]:
         """Each value ``client`` was given for ``flag``, in call order."""
         argv = self.argv(client)
@@ -1857,6 +1861,7 @@ def test_advisory_roofline_emits_table_with_baseline_and_never_gates_ratio(flow)
     assert expected_header in proc.stdout
     assert expected_row in proc.stdout
     perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "PASS: all gated metrics within tolerance." in perf_log
     assert expected_header in perf_log
     assert expected_row in perf_log
 
@@ -1940,7 +1945,7 @@ def test_unmodeled_config_with_roofline_targets_does_not_fail(
 
 
 def test_roofline_flags_use_config_name_and_stay_advisory(flow):
-    """Passes --roofline-targets and --config-name, never --min-roofline-ratio."""
+    """Runs baseline and advisory roofline as separate check_regression.py calls."""
     flow.write_config("fixture-variant", _FIXTURE_CONFIG_BODY)
     baseline = flow.write_perf_baseline(config=_FIXTURE_CONFIG)
     targets = flow.write_roofline_targets(_sample_roofline_targets())
@@ -1962,15 +1967,18 @@ def test_roofline_flags_use_config_name_and_stay_advisory(flow):
         str(flow.results_dir),
         "--baseline",
         baseline,
+        "--mode",
+        "perf",
+        "--results-dir",
+        str(flow.results_dir),
         "--roofline-targets",
         targets,
         "--config-name",
         _FIXTURE_CONFIG,
     ]
-    assert "--min-roofline-ratio" not in flow.argv("check_regression")
 
     # Verify --config-name follows --config rather than --baseline-config.
-    (flow._stub_logs / "check_regression.args").unlink()
+    flow.clear_argv("check_regression")
     proc2 = flow.run_unchecked(
         "--skip-db-upload",
         *flow.host_args,
@@ -2002,3 +2010,93 @@ def test_perf_baseline_regression_still_fails_with_advisory_roofline(flow):
     assert proc.returncode == 1, proc.stdout
     assert "::error::Perf regression check failed!" in proc.stdout
     assert "5.00% | ADVISORY |" in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "FAILED: 1 metric(s) regressed" in perf_log
+    assert "5.00% | ADVISORY |" in perf_log
+
+
+_BROKEN_ROOFLINE_TARGETS = [
+    pytest.param(
+        {
+            "schema_version": 1,
+            "targets": {
+                _FIXTURE_CONFIG: {
+                    "cells": {
+                        _ROOFLINE_CELL: {
+                            "output_token_throughput_per_chip": 1000.0,
+                            "status": "ok",
+                        }
+                    }
+                }
+            },
+        },
+        id="missing_num_chips",
+    ),
+    pytest.param(
+        {"schema_version": 1, "targets": "not-an-object"},
+        id="schema_error",
+    ),
+]
+
+
+@pytest.mark.parametrize("broken_targets", _BROKEN_ROOFLINE_TARGETS)
+def test_broken_roofline_targets_does_not_skip_or_fail_passing_baseline(
+    flow, broken_targets
+):
+    """A broken roofline_targets.json warns without failing a passing baseline gate."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(broken_targets)
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "PASS: all gated metrics within tolerance." in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+    assert "::error::" not in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "PASS: all gated metrics within tolerance." in perf_log
+
+
+@pytest.mark.parametrize("broken_targets", _BROKEN_ROOFLINE_TARGETS)
+def test_broken_roofline_targets_preserves_failing_baseline_gate(flow, broken_targets):
+    """A broken roofline_targets.json still fails exit 1 when the baseline regresses."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(broken_targets)
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 200.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 1, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::error::Perf regression check failed!" in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+
+
+def test_advisory_roofline_without_baseline_warns_when_results_missing(flow):
+    """Missing bench_serve results under advisory-only roofline warn and exit 0."""
+    flow.stub_python_script("upload_results")
+    flow.write_roofline_targets(_sample_roofline_targets())
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::warning::No perf baseline for v7x" in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+    assert "::error::" not in proc.stdout

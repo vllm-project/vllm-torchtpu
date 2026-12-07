@@ -719,27 +719,27 @@ fail=0
 # ========================================================
 if [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$PERF_BASELINE" ]; then
     echo "=== Checking Perf Regression ==="
-    PERF_CHECK_ARGS=(
-      --mode perf
-      --tolerance "$PERF_TOLERANCE"
-      --results-dir "$RESULTS_DIR"
-      --baseline "$PERF_BASELINE"
-    )
-    if [ -f "$ROOFLINE_TARGETS" ]; then
-        PERF_CHECK_ARGS+=(
-          --roofline-targets "$ROOFLINE_TARGETS"
-          --config-name "$CONFIG_NAME"
-        )
-    fi
     python3 scripts/vllm/benchmarking/check_regression.py \
-      "${PERF_CHECK_ARGS[@]}" 2>&1 | tee "$PERF_LOG" || { echo "::error::Perf regression check failed! See logs above for details."; fail=1; }
-elif [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$ROOFLINE_TARGETS" ]; then
+      --mode perf \
+      --tolerance "$PERF_TOLERANCE" \
+      --results-dir "$RESULTS_DIR" \
+      --baseline "$PERF_BASELINE" 2>&1 | tee "$PERF_LOG" || { echo "::error::Perf regression check failed! See logs above for details."; fail=1; }
+fi
+
+# Run advisory roofline reporting in a separate call so a targets schema error
+# or missing chip count never skips the baseline gate or fails the step.
+if [ "$SKIP_PERF_CHECK" = "0" ] && [ -f "$ROOFLINE_TARGETS" ]; then
     echo "=== Checking Advisory Roofline ==="
+    if [ -f "$PERF_BASELINE" ]; then
+        tee_args=(-a "$PERF_LOG")
+    else
+        tee_args=("$PERF_LOG")
+    fi
     python3 scripts/vllm/benchmarking/check_regression.py \
       --mode perf \
       --results-dir "$RESULTS_DIR" \
       --roofline-targets "$ROOFLINE_TARGETS" \
-      --config-name "$CONFIG_NAME" 2>&1 | tee "$PERF_LOG" || echo "::warning::Advisory roofline check exited non-zero; not failing the step."
+      --config-name "$CONFIG_NAME" 2>&1 | tee "${tee_args[@]}" || echo "::warning::Advisory roofline check exited non-zero; not failing the step."
 fi
 
 # ========================================================
