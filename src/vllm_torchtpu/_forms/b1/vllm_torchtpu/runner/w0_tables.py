@@ -27,8 +27,20 @@ Tables (names as Compare's laid list where it has them, cmp-w0iface 2.5):
     gdn_req0    int32[1]      0 (one wave)
     gdn_ntiles  int32[1]      the core's tiles: ceil(live / rpt) rounded up
                               to a multiple of ``period``
+    live_rows   int32[1]      the live rows at the main pass's shape: live x
+                              window
+    live_rows_d int32[1]      the live rows at a draft pass's shape (one row
+                              a request): live
 
-The last three and ``gdn_page`` / ``gdn_unf`` are Compare's GDN step tables
+``live_rows`` and ``live_rows_d`` are Compare's ``decode.LIVE_ROWS`` /
+``LIVE_ROWS_D`` under ``live_reqs``, which the program's pad-row zeroing
+(``pad_rows_post``) and ex.fin's live mask read. ``live_rows`` is the count
+the engine's ex.fin prediction (w0_check ``FinLive``) takes, ``len(req_ids)
+x window``: on a step the program runs every request has ``window`` rows
+and ``valid_tokens`` marks rows below ``query_start_loc[-1]``, so ``live``
+is ``len(req_ids)``.
+
+The GDN count tables and ``gdn_page`` / ``gdn_unf`` are Compare's GDN step tables
 (``step_serve.gdn_fill``, the host's ``decode.gdn_served_tables`` rule);
 the program takes ``gdn_page`` layer-major and every table padded with
 zeros to its operand's length (``fit``). ``ordered`` refuses a table nobody
@@ -92,6 +104,8 @@ def fill_tables(
         "gdn_nreq": live,
         "gdn_req0": torch.zeros_like(live),
         "gdn_ntiles": (tiles + period - 1) // period * period,
+        "live_rows": live * window,
+        "live_rows_d": live,
     }
 
 
@@ -149,6 +163,8 @@ FILL_ORDER = (
     "gdn_nreq",
     "gdn_req0",
     "gdn_ntiles",
+    "live_rows",
+    "live_rows_d",
 )
 
 

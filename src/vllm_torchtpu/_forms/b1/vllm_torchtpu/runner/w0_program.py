@@ -80,9 +80,16 @@ from vllm_torchtpu.runner import w0_interface as wi
 logger = init_logger(__name__)
 
 GDN_STEP_TABLES = ("gdn_ntiles", "gdn_req0", "gdn_nreq", "gdn_unf", "gdn_page")
+# Compare's live-row tables under live_reqs (decode.LIVE_ROWS, LIVE_ROWS_D),
+# which its pad-row zeroing and ex.fin's live mask read, with the fill rule
+# Compare's fill spec names for each (StepServe.live_rows_rules: word 0 the
+# live requests x its "q", from 6f0bc30bf). The engine's device fill makes
+# them every step (w0_tables.fill_tables: live x window, and live).
+LIVE_STEP_TABLES = ("live_rows", "live_rows_d")
+LIVE_RULES = {"live_rows": "live_rows", "live_rows_d": "live_reqs"}
 # Fill rules of Compare's fill spec the engine's device fill implements
 # (runner/w0_tables.py); every other per-step operand is host-filled.
-DEVICE_RULES = ("gdn_fill",)
+DEVICE_RULES = ("gdn_fill", *LIVE_RULES.values())
 ROW_OUTPUTS = {
     "out.streams": "out_streams",
     "out.mixed": "out_mixed",
@@ -724,14 +731,16 @@ class StepServeProgram:
     def fill_of(self, name: str) -> str:
         """Who fills per-step operand ``name``: the engine's device fill where
         Compare's fill spec names a rule it implements (``DEVICE_RULES``; the
-        GDN tables where a spec names none), else the program's host builder.
-        Every rule is kept in ``fill_rules``."""
+        GDN and live-row tables where a spec names none), else the program's
+        host builder. Every rule is kept in ``fill_rules``."""
         entry = (self.fill.get("tables") or {}).get(name) or (
             self.fill.get("operands") or {}
         ).get(name)
         rule = entry.get("rule") if entry else None
         self.fill_rules[name] = rule
-        if rule in DEVICE_RULES or (rule is None and name in GDN_STEP_TABLES):
+        if rule in DEVICE_RULES or (
+            rule is None and name in GDN_STEP_TABLES + LIVE_STEP_TABLES
+        ):
             return wi.FILL_DEVICE
         return wi.FILL_HOST
 
@@ -1271,6 +1280,61 @@ def check_real_chip_arm(program, fake: bool) -> None:
             '{"form": "timeout_lane", "lane": n}): not armed on real chips (Flash '
             "Ruling 173 L824)"
         )
+
+
+def check_live_tables(program, fake: bool) -> None:
+    """Refuses to bind a program whose static pack carries a live-row table
+    (Flash Ruling 192 L894): the pack is uploaded once at bind, so every step
+    would read the live count the program was built at, and at fewer live
+    requests the pad rows stay unzeroed and ex.fin's live mask marks them
+    live. Under the fake plugin (gate B's compile) that is logged, not
+    refused. A live-row step table must be the engine's device fill under its
+    rule (``LIVE_RULES``), at rows a request equal to what the fill writes:
+    the engine's window for ``live_rows``, 1 for ``live_rows_d``."""
+    spec = program.spec
+    # A stored or built program's layout is {table: (offset, words)}; the test
+    # double's is a tuple of packed entries.
+    layout = getattr(program, "layout", None) or ()
+    names = {e if isinstance(e, str) else e.name for e in layout}
+    step = [
+        o for o in spec.operands if o.role == "table" and o.name in LIVE_STEP_TABLES
+    ]
+    fill = getattr(program, "fill", None) or {}
+    bad = []
+    for o in step:
+        entry = (fill.get("tables") or {}).get(o.name) or {}
+        rule = entry.get("rule")
+        want = spec.binding.window if o.name == "live_rows" else 1
+        q = entry.get("q", fill.get("q") if o.name == "live_rows" else 1)
+        if o.fill != wi.FILL_DEVICE or rule not in (None, LIVE_RULES[o.name]):
+            bad.append(
+                f"{o.name}: fill {o.fill!r} under rule {rule!r}, not the engine's "
+                f"device fill (rule {LIVE_RULES[o.name]!r})"
+            )
+        elif q is not None and int(q) != want:
+            bad.append(
+                f"{o.name}: {q} rows a request in the fill spec, the fill's {want}"
+            )
+    if bad:
+        raise W0ProgramError("W0 live-row step tables: " + "; ".join(bad))
+    static = sorted(names & set(LIVE_STEP_TABLES))
+    if not static:
+        return
+    where = [
+        f"{n} (offset, words) {tuple(layout[n])}" if isinstance(layout, dict) else n
+        for n in static
+    ]
+    why = (
+        f"the program {spec.export_key}'s static pack carries {', '.join(where)} "
+        "(uploaded once at bind), and its step tables hold "
+        f"{[o.name for o in step] or 'no live-row table'}"
+    )
+    if not fake:
+        raise W0ProgramError(
+            f"{why}: not bound, a step at fewer live requests than the build's "
+            "would read the build's live rows (Flash Ruling 192 L894)"
+        )
+    logger.warning("q38 W0 %s; the fake plugin's compile goes on", why)
 
 
 def reset_flags_of(spec: list | None) -> tuple[tuple[str, int], ...]:
