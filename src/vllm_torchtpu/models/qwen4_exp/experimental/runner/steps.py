@@ -39,7 +39,7 @@ from vllm.distributed import get_pcp_group
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_torchtpu.compilation import decorators
+from vllm_torchtpu.compilation import direct_dispatch
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
@@ -686,7 +686,7 @@ class RunnerSteps(ModelHooks):
         assert head is not None
         return head.quant_method.apply(head, hidden_states, bias=None)
 
-    @decorators.tpu_compile
+    @direct_dispatch.tpu_compile
     def compute_selected_local_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:

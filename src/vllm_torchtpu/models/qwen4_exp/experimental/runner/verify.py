@@ -22,7 +22,7 @@ import math
 
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile as _tpu_compile
+from vllm_torchtpu.compilation.direct_dispatch import tpu_compile as _tpu_compile
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS,
     apply_top_k_top_p,
