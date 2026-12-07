@@ -125,6 +125,43 @@ def test_fold_matches_unfolded(
         assert not out.any()
 
 
+@pytest.mark.parametrize(
+    "num_tokens,share,rcap,nan_row",
+    [
+        (96, 0.2, 384, 7),  # one token block shorter than the stage (mcap 112)
+        (48, 0.3, 256, None),  # routed rows rounded up to a 128-row block
+        (32, 0.2, 128, None),
+        (160, 0.15, 640, 150),  # a full token block (128) and a 32-token one
+    ],
+)
+def test_fold_sublane_tokens_match_unfolded(num_tokens, share, rcap, nan_row):
+    """TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: token counts that are multiples of
+    16 but not of 128 (and not of the entry cap) give the unfolded values,
+    with the row table as moe_route_plan.fold_plan pads it (whole lanes, -1)."""
+    topk = 4
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, topk, 11, share)
+    hidden = jax.random.uniform(
+        jax.random.key(5), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    if nan_row is not None:
+        hidden = hidden.at[nan_row, 3].set(jnp.nan)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, 3)
+    lanes = -(-num_tokens // 128) * 128
+    rev_t = np.full((topk, lanes), -1, np.int32)
+    rev_t[:, :num_tokens] = revert.reshape(num_tokens, topk).T
+    assert S.fold_rcap(num_tokens, topk, K, F, K, CHUNK, 3, sublane=True) == rcap
+    w1, w2, s1, s2 = wts
+    for rt in (jnp.asarray(rev_t), jnp.asarray(revert)):  # padded, and flat
+        out = S.gmm_decode_stream_fold(
+            hidden, rt, jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+            w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+            fuse_act="swigluoai", chunk_rows=CHUNK, slots=3, rcap=rcap,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(np.asarray(out.astype(jnp.float32)), ref)
+
+
 def test_fold_rcap():
     # All routed rows when they fit, else a power-of-two cap of 128 rows.
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3) == 512
@@ -244,6 +281,62 @@ def test_fused_moe_func_route_plan_fold_bitwise(
     assert not plans
     got = np.asarray(run(True).astype(jnp.float32))
     assert plans, "fold_plan did not run"
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("num_tokens", [32, 96])
+def test_fused_moe_func_fold_sublane_matches_route_plan(monkeypatch, num_tokens):
+    """TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: a sublane-tiled bucket that the
+    route plan's dense one-hot path serves (permute, grouped MLP, combine over
+    every routed slot) gets the same values from the route-plan fold."""
+    import functools
+
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "512")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", True)
+    interpret = jax.default_backend() != "tpu"
+    folds = []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=interpret)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: folds.append(1) or fold(*a, **k)
+    )
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_mlp",
+        functools.partial(S.gmm_decode_stream_mlp, interpret=interpret),
+    )
+    for name in ("fold_plan", "route_plan"):
+        monkeypatch.setattr(
+            mrp, name, functools.partial(getattr(mrp, name), interpret=interpret)
+        )
+    topk, ep = 4, 4
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(9)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    w[-num_tokens // 4 :] = 0  # padded tokens
+    hidden = jax.random.uniform(
+        jax.random.key(8), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run(sublane):
+        monkeypatch.setattr(M, "_FOLD_SUBLANE", num_tokens if sublane else 0)
+        M.fused_moe_func.clear_cache()  # the flags are read at trace time
+        return M.fused_moe_func(
+            hidden, w1, w2, s1, s2, None, None,
+            jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+            experts_start=jnp.asarray(G, jnp.int32), topk=topk,
+            activation="swigluoai", use_ep=True, use_sparse_core=True,
+            onehot_moe_permute_threshold=2048, skip_padded_tokens=True,
+        )
+
+    want = np.asarray(run(False).astype(jnp.float32))
+    assert not folds
+    got = np.asarray(run(True).astype(jnp.float32))
+    assert folds, "the folded kernel did not run"
     np.testing.assert_array_equal(got, want)
 
 

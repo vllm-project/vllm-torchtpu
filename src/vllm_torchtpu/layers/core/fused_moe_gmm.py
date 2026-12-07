@@ -149,6 +149,9 @@ if _VALID_COUNT_FROM_SORT:
     )
 # Fixed at import: the EP one-hot decode routing metadata from one kernel.
 _ROUTE_PLAN_KERNEL = envs.TPU_MOE_ROUTE_PLAN_KERNEL
+# Fixed at import: the route-plan fold also takes sublane-tiled token counts
+# up to this many tokens (0 = off).
+_FOLD_SUBLANE = envs.TPU_MOE_DECODE_STREAM_FOLD_SUBLANE if _ROUTE_PLAN_KERNEL else 0
 if _ROUTE_PLAN_KERNEL:
     logger.warning(
         "TPU_MOE_ROUTE_PLAN_KERNEL=1 on: EP one-hot MoE routing metadata from "
@@ -1403,12 +1406,19 @@ def fused_moe_func(
         topk_ids = ids_flat.reshape(num_tokens, topk)
         topk_weights = weights_flat.reshape(num_tokens, topk)
 
+    fold_sublane = (
+        0 < num_tokens <= _FOLD_SUBLANE
+        and num_tokens % 128  # whole-lane buckets take the fold as before
+        and experts_start is not None
+        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0], sublane=True)
+    )
     fold = (
         _stream_fold_plan(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights,
             topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype,
             padded_hidden_size=padded_hidden_size,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            sublane=fold_sublane,
             tc_shared=shared is not None and _tc_shared_applies(
                 num_tokens, padded_hidden_size, topk, w1.shape[0],
                 hidden_states.dtype, shared[0].shape[1], shared[1].dtype, use_ep=use_ep,
@@ -1425,7 +1435,9 @@ def fused_moe_func(
         _ROUTE_PLAN_KERNEL
         and fold is not None
         and experts_start is not None
-        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0])
+        and moe_route_plan.fold_supported(
+            num_tokens, topk, w1.shape[0], sublane=fold_sublane
+        )
     ):
         out = _route_plan_fold_moe(
             fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
@@ -1687,12 +1699,15 @@ def _large_fold_rcap() -> int:
 def _stream_fold_plan(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
     activation, rhs_quant_dtype, padded_hidden_size,
-    onehot_moe_permute_threshold, tc_shared,
+    onehot_moe_permute_threshold, tc_shared, sublane=False,
 ) -> tuple[int, int, int] | None:
     """(chunk rows, slots, routed-row cap) when TPU_MOE_DECODE_STREAM_FOLD_COMBINE
     folds this EP one-hot step's bounded permute and combine into the streamed
     decode MLP kernel, else None. Static: the step must otherwise run the
-    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine."""
+    bounded one-hot permute, gmm_decode_stream_mlp and the bounded combine,
+    or, with ``sublane`` (TPU_MOE_DECODE_STREAM_FOLD_SUBLANE, the route-plan
+    fold, whose unfolded branch needs no bounded kernel), the route plan's
+    one-hot permute and combine at a sublane-tiled token count."""
     max_rcap = _fold_spec()
     if max_rcap is None:
         return None
@@ -1715,7 +1730,7 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        or not (sublane or _use_bounded_onehot(num_tokens, rows, hidden_states))
     ):
         return None
     chunk, slots, max_m = stream
@@ -1731,7 +1746,7 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, sublane=sublane,
     )
     if rcap is None:
         return None

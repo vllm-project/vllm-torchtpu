@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
     TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MOE_DECODE_STREAM_FOLD_SUBLANE: int = 0
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1300,7 +1301,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # counting sort, valid count and one-hot builds as separate XLA ops. With
     # TPU_MOE_DECODE_STREAM_FOLD_COMBINE it also builds the folded kernel's
     # metadata (moe_route_plan.fold_plan, whole-lane buckets up to 512
-    # tokens). Same values. Default off.
+    # tokens, and sublane-tiled ones with TPU_MOE_DECODE_STREAM_FOLD_SUBLANE).
+    # Same values. Default off.
     "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
@@ -1578,6 +1580,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
+    ),
+    # With TPU_MOE_DECODE_STREAM_FOLD_COMBINE and TPU_MOE_ROUTE_PLAN_KERNEL:
+    # the fold also takes decode buckets of up to this many tokens whose token
+    # count is a multiple of 16 but not of 128 (32-96, 160-224, 288-480
+    # tokens), which otherwise run the dense one-hot permute and combine over
+    # every routed slot or the bounded kernels with XLA routing metadata
+    # (buckets past 256 tokens also need TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
+    # raised). Same values. 0 (default) = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE": env_nonnegative_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_SUBLANE", 0
     ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the

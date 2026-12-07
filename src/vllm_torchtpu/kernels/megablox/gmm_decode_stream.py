@@ -150,11 +150,12 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
 class _Fold(NamedTuple):
     vc_ref: object  # SMEM int32[1]: valid routed rows (the expert-sorted prefix)
     hid_hbm: object  # HBM [T, K1] bf16 hidden states
-    rev_ref: object  # VMEM int32[topk, T]: routed row of each (token, k)
-    wt_ref: object  # VMEM [topk, T] out dtype: routing weights, 0 if not local
+    # rev_ref / wt_ref lanes: T rounded up to whole lanes (-1 rows, 0 weights past T)
+    rev_ref: object  # VMEM int32[topk, Tl]: routed row of each (token, k)
+    wt_ref: object  # VMEM [topk, Tl] out dtype: routing weights, 0 if not local
     buf_ref: object  # VMEM [K1 / chunk, rcap + MCAP, chunk]: lhs rows, then out rows
     comb_ref: object  # VMEM [T, rcap] out dtype: combine matrix
-    ost_ref: object  # VMEM [2, T, ACT] out dtype: output column stage
+    ost_ref: object  # VMEM [2, T, cols] out dtype: the combine's output column stage
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
@@ -478,13 +479,20 @@ def _stream(
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
 
 
+def _fold_block_rows(fold: _Fold, stage, t0: int) -> int:
+    """Tokens of the hidden-state block at t0: TB (the stage's rows), fewer in
+    the last block of a token count that is not a multiple of TB."""
+    return min(stage.shape[1], fold.hid_hbm.shape[0] - t0)
+
+
 def _fold_hidden_copies(fold: _Fold, stage, sem, chunk: int, t0: int):
     """Hidden rows [t0, t0 + TB) into `stage`, one k-slice per copy."""
-    c1, tb_rows, _ = stage.shape
+    c1 = stage.shape[0]
+    tb = _fold_block_rows(fold, stage, t0)
     return [
         pltpu.make_async_copy(
-            fold.hid_hbm.at[pl.ds(t0, tb_rows), pl.ds(i * chunk, chunk)],
-            stage.at[i],
+            fold.hid_hbm.at[pl.ds(t0, tb), pl.ds(i * chunk, chunk)],
+            stage.at[i, pl.ds(0, tb)],
             sem,
         )
         for i in range(c1)
@@ -501,18 +509,22 @@ def _fold_caps(rcap: int) -> list[int]:
 
 
 def _fold_comb_build(fold: _Fold, cap: int) -> None:
-    """comb[:, :cap] = the bounded combine's one-hot matrix (weights)."""
-    topk, num_tokens = fold.rev_ref.shape
+    """comb[:, :cap] = the bounded combine's one-hot matrix (weights). The
+    routes' lanes may run past the token count to whole lanes (no row there)."""
+    topk, lanes = fold.rev_ref.shape
+    num_tokens = fold.comb_ref.shape[0]
     for s0 in range(0, cap, _SLOT_BLOCK):
-        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + s0
-        comb_t = jnp.zeros((_SLOT_BLOCK, num_tokens), jnp.float32)
+        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, lanes), 0) + s0
+        comb_t = jnp.zeros((_SLOT_BLOCK, lanes), jnp.float32)
         for k in range(topk):
             comb_t += jnp.where(
                 fold.rev_ref[k : k + 1, :] == slots_,
                 fold.wt_ref[k : k + 1, :].astype(jnp.float32),
                 0.0,
             )
-        fold.comb_ref[:, s0 : s0 + _SLOT_BLOCK] = comb_t.T.astype(fold.comb_ref.dtype)
+        fold.comb_ref[:, s0 : s0 + _SLOT_BLOCK] = comb_t.T[:num_tokens].astype(
+            fold.comb_ref.dtype
+        )
 
 
 def _fold_prep(fold: _Fold, gathered: bool) -> None:
@@ -553,10 +565,12 @@ def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
     ([K1 / chunk, TB, chunk], h's slot, free until the first gate_up ends)
     TB tokens at a time; the weight chunks already in flight overlap it."""
     buf = fold.buf_ref
-    topk, num_tokens = fold.rev_ref.shape
+    topk = fold.rev_ref.shape[0]
+    num_tokens = fold.hid_hbm.shape[0]
     c1, tb_rows, _ = stage.shape
     valid = jnp.clip(fold.vc_ref[0], 0, fold.rcap)
     for t0 in range(0, num_tokens, tb_rows):
+        tb = _fold_block_rows(fold, stage, t0)
         copies = _fold_hidden_copies(fold, stage, sem, chunk, t0)
         if t0 or "hid" not in fold.overlap:
             for cp in copies:
@@ -565,21 +579,23 @@ def _fold_gather(fold: _Fold, stage, sem, chunk: int) -> None:
             cp.wait()
         for i in range(c1):
             # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
-            v = stage[i]
-            stage[i] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
-        rev = fold.rev_ref[:, t0 : t0 + tb_rows]
+            v = stage[i, 0:tb, :]
+            stage[i, 0:tb, :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
+        rev = fold.rev_ref[:, t0 : t0 + tb]
 
-        def block(b, carry, t0=t0, rev=rev):
+        def block(b, carry, t0=t0, tb=tb, rev=rev):
             s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
-            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tb_rows), 0) + s0
-            onehot = jnp.zeros((_SLOT_BLOCK, tb_rows), jnp.float32)
+            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tb), 0) + s0
+            onehot = jnp.zeros((_SLOT_BLOCK, tb), jnp.float32)
             for k in range(topk):
                 onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
             hit = jnp.max(onehot, axis=1, keepdims=True) > 0
             onehot = onehot.astype(stage.dtype)
             for i in range(c1):
                 idx = (i, pl.ds(s0, _SLOT_BLOCK), slice(None))
-                g = jnp.dot(onehot, stage[i], preferred_element_type=jnp.float32)
+                g = jnp.dot(
+                    onehot, stage[i, 0:tb, :], preferred_element_type=jnp.float32
+                )
                 g = g.astype(buf.dtype)
                 buf[idx] = g if t0 == 0 else jnp.where(hit, g, buf[idx])
             return carry
@@ -592,7 +608,6 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int) -> None:
     bounded_onehot_combine computes it (same one-hot matrix, same contraction
     length, f32 accumulation), from the routed rows in VMEM."""
     buf, comb, ost = fold.buf_ref, fold.comb_ref, fold.ost_ref
-    topk, num_tokens = fold.rev_ref.shape
     n = out_hbm.shape[1]
     valid = fold.vc_ref[0]
     caps = _fold_caps(fold.rcap)
@@ -740,16 +755,24 @@ def fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB) -> i
     return x + acc + buf + comb + ost + w + s
 
 
-def fold_rcap(num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0) -> int | None:
+def fold_rcap(
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, sublane=False
+) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
     bounded combine's slot caps, so its contraction length is kept); a step
     with more valid rows takes the unfolded path. None if 128 rows do not fit
-    or the shapes do not suit the fold."""
+    or the shapes do not suit the fold. ``sublane``: token counts that are
+    whole bf16 sublane tiles, with the routed rows rounded up to a 128-row
+    slot block (rows past T * topk are never valid)."""
     size_m = num_tokens * topk
     buckets, _ = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    if num_tokens % mcap or size_m % _SLOT_BLOCK or n != k1:
+    if sublane:
+        if num_tokens % _SUB or n != k1:
+            return None
+        size_m = pl.cdiv(size_m, _SLOT_BLOCK) * _SLOT_BLOCK
+    elif num_tokens % mcap or size_m % _SLOT_BLOCK or n != k1:
         return None
     try:
         capacity = pltpu.get_tpu_info().vmem_capacity_bytes
@@ -810,7 +833,8 @@ def gmm_decode_stream_fold(
     f = rhs2.shape[1]
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    assert num_tokens % mcap == 0 and rcap % _SLOT_BLOCK == 0 and rcap <= size_m
+    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
+    assert rcap <= pl.cdiv(size_m, _SLOT_BLOCK) * _SLOT_BLOCK
     max_ent = g + pl.cdiv(size_m, _SUB)
     dtype = hidden.dtype
     cols = math.gcd(chunk_rows, _ACT_COLS)
@@ -836,10 +860,21 @@ def gmm_decode_stream_fold(
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     if argsort_revert_indices.ndim == 2:
-        assert argsort_revert_indices.shape == (topk, num_tokens)
+        # [topk, T], or its lanes padded past T with -1 (moe_route_plan.fold_plan)
+        assert argsort_revert_indices.shape[0] == topk
+        assert argsort_revert_indices.shape[1] >= num_tokens
         revert_t = argsort_revert_indices
     else:
         revert_t = argsort_revert_indices.reshape(num_tokens, topk).T
+    # The routes' lanes run to whole lanes: -1 rows and zero weights past T.
+    lanes = pl.cdiv(revert_t.shape[1], 128) * 128
+    if revert_t.shape[1] != lanes:
+        revert_t = jnp.pad(
+            revert_t, ((0, 0), (0, lanes - revert_t.shape[1])), constant_values=-1
+        )
+    weights_t = weights.T.astype(dtype)
+    if lanes != num_tokens:
+        weights_t = jnp.pad(weights_t, ((0, 0), (0, lanes - num_tokens)))
     return call(
         kernel,
         **extra,
@@ -881,7 +916,7 @@ def gmm_decode_stream_fold(
         valid_count.astype(jnp.int32),
         hidden,
         revert_t,
-        weights.T.astype(dtype),
+        weights_t,
         rhs1,
         rhs1_scale.astype(jnp.float32),
         rhs2,
