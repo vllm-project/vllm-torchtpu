@@ -263,11 +263,9 @@ def skip_expert_tensor(name: str, expert_id: int) -> bool | None:
 
 
 def write_tracking() -> bool:
-    """Whether the expert write hook (model_loader_patches) records writes;
-    without it ``install`` cannot see them and skips the check."""
-    from vllm_torchtpu import model_loader_patches
-
-    return bool(model_loader_patches.EXPERT_WRITE_HOOK)
+    """Whether an expert write hook records writes; without one ``install``
+    cannot see them and skips the check. The weight loader has none yet."""
+    return False
 
 
 def note_write(layer: Any, expert_id: int, weight_name: str, shard_id: Any) -> None:

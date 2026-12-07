@@ -89,14 +89,6 @@ def _setup(monkeypatch, table):
     )
     monkeypatch.setattr(mp, "write_tracking", lambda: True)
     monkeypatch.setattr(rx, "ENABLED", False)
-    # The policy MiniMax registers with the shared loader when a permutation
-    # is set (experimental.expert_load).
-    from vllm_torchtpu import model_loader_patches as mlp
-    from vllm_torchtpu.models.minimax_m3.experimental import expert_load
-
-    monkeypatch.setattr(
-        mlp, "_EXPERT_LOAD_POLICY", expert_load.MiniMaxExpertLoadPolicy()
-    )
 
 
 def _ep_moe(x, ids, w, w1_local, w2_local, starts):
@@ -275,51 +267,6 @@ def test_install_raises_when_permuted_experts_were_filtered(monkeypatch):
     )
     mp.install(layer)
     assert mp.summary()["checked_experts"] == local
-
-
-def test_per_layer_filter_streams_exactly_the_permuted_local_experts(monkeypatch):
-    from vllm_torchtpu import model_loader_patches as mlp
-
-    num_logical, ep, rank = 32, 4, 2
-    local = num_logical // ep
-    lo = rank * local
-    p0, p1 = _perm(num_logical, 7), _perm(num_logical, 8)
-    _setup(monkeypatch, {"moe0": p0, "moe2": p1})
-    a = _FakeExperts(num_logical, ep, rank, "model.layers.3.block_sparse_moe.experts")
-    b = _FakeExperts(num_logical, ep, rank, "model.layers.4.block_sparse_moe.experts")
-    c = _FakeExperts(num_logical, ep, rank, "model.layers.5.block_sparse_moe.experts")
-    assert mp.prepare(a) and not mp.prepare(b) and mp.prepare(c)
-    model = torch.nn.Module()
-    model.a, model.b, model.c = a, b, c
-    mine0 = {e for e, p in enumerate(p0) if lo <= p < lo + local}
-    mine2 = {e for e, p in enumerate(p1) if lo <= p < lo + local}
-    linear = set(range(lo, lo + local))
-    union = mine0 | mine2 | linear
-    assert mp.widen_local_expert_ids(set(linear)) == union
-    assert mp.widen_local_expert_ids(None) is None
-
-    def kept(layer_idx):
-        return {
-            e
-            for e in range(num_logical)
-            if not mlp._should_skip(
-                f"language_model.model.layers.{layer_idx}.block_sparse_moe.experts.{e}.w1.weight",
-                union,
-            )
-        }
-
-    # Outside a permuted model's load the union filter applies.
-    assert kept(3) == union
-    with mp.loading(model):
-        assert kept(3) == mine0
-        assert kept(4) == linear  # layer without a table stays linear
-        assert kept(5) == mine2
-        assert kept(9) == union  # unknown layer: the caller's filter
-        assert not mlp._should_skip("model.layers.3.self_attn.q_proj.weight", union)
-    assert kept(5) == union
-    # A model without permuted layers (the draft) never gets the per-layer filter.
-    with mp.loading(torch.nn.Module()):
-        assert kept(3) == union
 
 
 def test_launcher_filter_is_widened(monkeypatch):
