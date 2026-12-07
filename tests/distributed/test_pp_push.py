@@ -290,3 +290,24 @@ def test_each_executor_pushes_for_its_own_pipeline_size(monkeypatch, queue):
     assert four.execute_model(_step(16, 1)) == ("forward", 1)
     assert [c[0] for c in four.calls] == ["pp_settle"]
     assert queue(1, 1).kwargs["max_chunks"] == 24
+
+
+def test_a_call_outside_a_step_settles_the_burst_first(monkeypatch, queue):
+    # /start_profile mid-burst: the profile reply queues behind the steps in
+    # flight, which reach the last stage only once the burst is settled.
+    executor = _install_on_fake_executor(monkeypatch, stages=4)
+    executor.execute_model(_step(16, 1), non_block=True)
+    executor.execute_model(_step(16, 2), non_block=True)
+    executor.collective_rpc("profile", args=(True, None))
+    assert [c[0] for c in executor.calls] == ["pp_settle", "profile"]
+    assert not executor._tpu_wave_state.open
+    # nothing in flight: no second settle
+    executor.collective_rpc("profile", args=(False, None))
+    assert [c[0] for c in executor.calls] == ["pp_settle", "profile", "profile"]
+
+
+def test_a_two_stage_pipeline_never_settles_for_a_call(monkeypatch, queue):
+    executor = _install_on_fake_executor(monkeypatch, stages=2)
+    executor.execute_model(_step(16, 1), non_block=True)
+    executor.collective_rpc("profile", args=(True, None))
+    assert [c[0] for c in executor.calls] == ["profile"]

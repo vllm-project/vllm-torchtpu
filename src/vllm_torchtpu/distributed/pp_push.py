@@ -53,6 +53,10 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+# Executor calls that belong to a step; any other call settles first.
+_STEP_METHODS = frozenset({"execute_model", "sample_tokens", "pp_push", "pp_settle"})
+
+
 class _WaveState:
     """One executor's count of the steps it dispatched to the pipeline."""
 
@@ -277,6 +281,7 @@ def patch_executor_for_pp_wave(vllm_config: Any) -> None:
         return
     orig_execute = MultiprocExecutor.execute_model
     orig_sample = MultiprocExecutor.sample_tokens
+    orig_rpc = MultiprocExecutor.collective_rpc
 
     def execute_model(self, scheduler_output, non_block=False):
         state = wave_state(self)
@@ -297,8 +302,20 @@ def patch_executor_for_pp_wave(vllm_config: Any) -> None:
         future = _PushFuture(inner, self, state, state.last_step, state.real_steps)
         return future if non_block else future.result()
 
+    def collective_rpc(self, method, *args, **kwargs):
+        # Settle the burst first, or the reply waits behind steps the last stage never finishes.
+        state = getattr(self, "_tpu_wave_state", None)
+        if (
+            state is not None
+            and state.stages > 2
+            and not (isinstance(method, str) and method in _STEP_METHODS)
+        ):
+            state.settle(self)
+        return orig_rpc(self, method, *args, **kwargs)
+
     MultiprocExecutor.execute_model = execute_model
     MultiprocExecutor.sample_tokens = sample_tokens
+    MultiprocExecutor.collective_rpc = collective_rpc
     MultiprocExecutor._tpu_pp_wave_patch = True
     logger.info(
         "PP wave: engine push and settle installed, message ring %d chunks",

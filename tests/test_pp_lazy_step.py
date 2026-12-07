@@ -404,11 +404,13 @@ def test_a_blocking_call_settles_and_reads_every_step(monkeypatch, clock):
     assert stepper.ratio == 1.0
 
 
-def test_executors_without_lazy_pushes_call_through(monkeypatch):
+def test_executors_without_lazy_pushes_settle_but_do_not_mark(monkeypatch):
+    # The wave patch settles an open burst before any non-step call either
+    # way; only the lazy patch marks futures as last-stage replies.
     executor = _executor(monkeypatch)
     pp_push.wave_state(executor).open = True
     future = executor.collective_rpc("profile", non_block=True)
-    assert executor.calls == ["profile"]
+    assert executor.calls == ["pp_settle", "profile"]
     assert not getattr(future, "_tpu_last_stage_reply", False)
 
 
