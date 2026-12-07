@@ -1020,11 +1020,12 @@ META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane")
 # is the live row count).
 FIN_LIVE_KEY = "fin_live"
 # The sidecar's protocol-reset flags (Flash Ruling 167 L798): [{"operand":
-# name, "bad": value[, "word": index]}], scratch operands that carry a value
-# from one call to the next by design (the hand-off flags); a flag holding its
-# bad value when the program is armed would halt a core. "word" names the one
-# word the protocol polls (the rest of the operand may hold stale lines); with
-# it only that word is refused at its bad value, without it every word is. The
+# name, "bad": value[, "word": index][, "polled_words": [index, ...]]}],
+# scratch operands that carry a value from one call to the next by design (the
+# hand-off flags); a flag holding its bad value when the program is armed would
+# halt a core. "polled_words" (else "word") names the words a poll reads (the
+# rest of the operand may hold stale lines); with them only those words are
+# refused at the bad value, without them every word is. The
 # engine zeroes them at bind and refuses to arm while one holds its bad value;
 # it neither checks them a call nor saves them on a shadow step.
 RESET_FLAGS_KEY = "reset_flags"
@@ -1339,17 +1340,26 @@ def check_live_tables(program, fake: bool) -> None:
     logger.warning("q38 W0 %s; the fake plugin's compile goes on", why)
 
 
-def reset_flags_of(spec: list | None) -> tuple[tuple[str, int, int | None], ...]:
-    """The sidecar's protocol-reset flags as (operand, bad start value,
-    protocol word or None for every word)."""
+def reset_flags_of(
+    spec: list | None,
+) -> tuple[tuple[str, int, tuple[int, ...] | None], ...]:
+    """The sidecar's protocol-reset flags as (operand, bad start value, the
+    words a poll reads or None for every word): an entry's "polled_words",
+    else its "word" alone."""
     out = []
     for f in spec or ():
         if not isinstance(f, dict) or "operand" not in f or "bad" not in f:
             raise W0ProgramError(f"the sidecar's {RESET_FLAGS_KEY} entry {f!r}")
-        word = f.get("word")
-        if word is not None and (not isinstance(word, int) or word < 0):
+        words = f.get("polled_words")
+        if words is None and f.get("word") is not None:
+            words = [f["word"]]
+        if words is not None and (
+            not words or any(not isinstance(w, int) or w < 0 for w in words)
+        ):
             raise W0ProgramError(f"the sidecar's {RESET_FLAGS_KEY} entry {f!r}")
-        out.append((str(f["operand"]), int(f["bad"]), word))
+        out.append(
+            (str(f["operand"]), int(f["bad"]), None if words is None else tuple(words))
+        )
     return tuple(out)
 
 

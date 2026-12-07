@@ -2527,15 +2527,15 @@ class W0:
     def check_reset_flags(self, when: str) -> None:
         """Refuses to arm while a protocol-reset flag holds its bad start value
         (Flash Ruling 167 L798: a 1 at a step's start halts a core): the flag's
-        protocol word where the sidecar names one, else any word. The flags
+        polled words where the sidecar names them, else any word. The flags
         are zeros at bind; this reads them where the program is armed for
         serving, never a call. Words at the bad value are named (the first
-        eight, their count, the flag's values by count); outside a named
-        protocol word they are logged, not refused."""
+        eight, their count, the flag's values by count); outside named polled
+        words they are logged, not refused."""
         flags = self.program.reset_flags
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
         bad, stray = [], []
-        for name, value, word in flags:
+        for name, value, words in flags:
             t = self.ops.scratch.get(name)
             if t is None:
                 self._refuse(
@@ -2544,11 +2544,11 @@ class W0:
                 )
                 return
             flat = t.reshape(-1).cpu()
-            if word is not None and word >= flat.numel():
+            if words is not None and max(words) >= flat.numel():
                 self._refuse(
                     "reset_flag",
                     f"{ENV}: the program's reset flag {name} has {flat.numel()} "
-                    f"words, its protocol word is {word}",
+                    f"words, its polled words are {list(words)}",
                 )
                 return
             at = torch.nonzero(flat == value).reshape(-1)
@@ -2559,15 +2559,17 @@ class W0:
                 f"{name}: {at.numel()} words at {value} (words {at[:8].tolist()}; "
                 f"values by count {dict(zip(vals.tolist()[:16], n.tolist()[:16]))})"
             )
-            if word is None:
+            if words is None:
                 bad.append(what)
-            elif int(flat[word]) == value:
-                bad.append(f"{what}, its protocol word {word} among them")
+                continue
+            held = [int(flat[w]) for w in words]
+            if value in held:
+                bad.append(f"{what}, its polled words {list(words)} at {held}")
             else:
-                stray.append(f"{what}, its protocol word {word} at {int(flat[word])}")
+                stray.append(f"{what}, its polled words {list(words)} at {held}")
         if stray:
             logger.warning(
-                "q38 W0 reset flags %s (rank %d): %s; outside the protocol word, not "
+                "q38 W0 reset flags %s (rank %d): %s; outside the polled words, not "
                 "refused",
                 when,
                 rank,
@@ -2578,8 +2580,8 @@ class W0:
             return
         if flags and rank == 0:
             logger.info(
-                "q38 W0 reset flags %s: %s clear (at the protocol word where the "
-                "sidecar names one)",
+                "q38 W0 reset flags %s: %s clear (at the polled words where the "
+                "sidecar names them)",
                 when,
                 [f[0] for f in flags],
             )
