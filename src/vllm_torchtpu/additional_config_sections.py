@@ -17,10 +17,11 @@ vLLM hands ``additional_config`` to the platform untouched, so a section whose
 reader is not in the tree is silently ignored, and a deployment that sets one
 runs without it. For the namespaces this package owns, every ``tpu_*`` key and
 the model folders' sections (``qwen3_5``), ``check`` fails instead: each change
-that adds a section adds its key to ``KNOWN_SECTIONS``. Keys outside those
-namespaces (``abort_on_preemption``, ``raiden_pd_send_completion``,
-``megakernel``, the ``phased_profiler_*`` keys, or another plugin's) are not
-checked.
+that adds a section defines its key here, lists it in ``KNOWN_SECTIONS``, and
+imports the key where it reads the section. Keys outside those namespaces
+(``abort_on_preemption``, ``raiden_pd_send_completion``, ``megakernel``, the
+``phased_profiler_*`` keys, or another plugin's) are not checked. This module
+imports only the standard library, so any module can import it.
 
 ``TpuPlatform.check_and_update_config`` calls ``check`` for every engine,
 whatever its model, so a key missing from the list fails on every model.
@@ -31,21 +32,52 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-# Each entry names the module that parses the section.
+# The key of each section, defined once here and imported by the modules that
+# read it. The comment on each names the module that parses the section.
+# keep-sorted start
+# Sequence parallelism for dense tensor-parallel decoder layers (wired for dense
+# per-channel or per-tensor FP8 Gemma 4), off by default: read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
+# models/vllm/gemma4_patch.py.
+DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# moe_reference_parity.py
+SILU_BF16_KEY = "tpu_moe_silu_bf16"
+# layers/adapter/attention.py
+SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
+# moe_reference_parity.py
+TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
+# compilation/tpu_compiler.py
+TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
+# model_loader_patches.py: the automatic per-rank Run:AI streamer cap, which
+# check_and_update_config sets for the load-time FileStreamer patch, so a second
+# check_and_update_config pass finds it in the config.
+TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY = "tpu_auto_runai_memory_limit"
+# compilation/compile_options.py
+TPU_COMPILE_KEY = "tpu_compile"
+# worker/cpu_pinning.py
+TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
+# layers/adapter/quantization/online_fp8.py
+TPU_ONLINE_FP8_KEY = "tpu_online_fp8"
+# rope_in_graph_flag.py
+TPU_ROPE_IN_GRAPH_KEY = "tpu_rope_in_graph"
+# runner/distributed_sampling.py
+VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
+# keep-sorted end
+
 KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
-        "tpu_artifact_store",  # compilation/tpu_compiler.py
-        "tpu_auto_runai_memory_limit",  # model_loader_patches.py (set by the platform)
-        "tpu_compile",  # compilation/compile_options.py
-        "tpu_cpu_pinning",  # worker/cpu_pinning.py
-        "tpu_dense_sequence_parallel",  # additional_config_flags.py
-        "tpu_moe_silu_bf16",  # moe_reference_parity.py
-        "tpu_moe_topk_weights_float32",  # moe_reference_parity.py
-        "tpu_online_fp8",  # layers/adapter/quantization/online_fp8.py
-        "tpu_rope_in_graph",  # rope_in_graph_flag.py
-        "tpu_sparse_mla_sc_gather_ring",  # layers/adapter/attention.py
-        "tpu_vocab_parallel_sampling",  # runner/utils.py
+        DENSE_SEQUENCE_PARALLEL_KEY,
+        SILU_BF16_KEY,
+        SPARSE_MLA_SC_GATHER_RING_KEY,
+        TOPK_WEIGHTS_FLOAT32_KEY,
+        TPU_ARTIFACT_STORE_KEY,
+        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+        TPU_COMPILE_KEY,
+        TPU_CPU_PINNING_KEY,
+        TPU_ONLINE_FP8_KEY,
+        TPU_ROPE_IN_GRAPH_KEY,
+        VOCAB_PARALLEL_SAMPLING_KEY,
         # keep-sorted end
     }
 )

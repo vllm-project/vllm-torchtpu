@@ -1145,7 +1145,7 @@ class TpuPlatform(Platform):
         # Likewise for a non-bool in-graph RoPE or dense SP value.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         additional_config_flags.additional_config_bool(
-            vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+            vllm_config, additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY
         )
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
@@ -2004,7 +2004,7 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        vllm_config, additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY
     ):
         return
     if vllm_config.model_config is None:

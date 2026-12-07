@@ -30,9 +30,8 @@ from vllm_torchtpu import additional_config_sections as sections
 PACKAGE = pathlib.Path(vllm_torchtpu.__file__).parent
 
 
-def _code_strings(source: str) -> set[str]:
+def _code_strings(tree: ast.Module) -> set[str]:
     """The string literals in a module's code, without its docstrings."""
-    tree = ast.parse(source)
     docstrings = {
         id(node.body[0].value)
         for node in ast.walk(tree)
@@ -52,11 +51,30 @@ def _code_strings(source: str) -> set[str]:
     }
 
 
+def _registry_keys(tree: ast.Module) -> set[str]:
+    """The keys a module takes from the registry's constants, by
+    `from ...additional_config_sections import NAME` or
+    `additional_config_sections.NAME`."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == sections.__name__:
+            names.update(alias.name for alias in node.names)
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "additional_config_sections"
+        ):
+            names.add(node.attr)
+    values = (getattr(sections, name, None) for name in names)
+    return {value for value in values if isinstance(value, str)}
+
+
 @dataclasses.dataclass(frozen=True)
 class _Module:
     path: str  # relative to the package
     text: str
     strings: set[str]  # _code_strings of the module
+    registry_keys: set[str]  # _registry_keys of the module
 
 
 @pytest.fixture(scope="module")
@@ -68,18 +86,24 @@ def package_modules() -> list[_Module]:
         if path.name == "additional_config_sections.py":
             continue
         text = path.read_text()
+        tree = ast.parse(text)
         modules.append(
-            _Module(str(path.relative_to(PACKAGE)), text, _code_strings(text))
+            _Module(
+                path.relative_to(PACKAGE).as_posix(),
+                text,
+                _code_strings(tree),
+                _registry_keys(tree),
+            )
         )
     return modules
 
 
 @pytest.mark.parametrize("section", sorted(sections.KNOWN_SECTIONS))
 def test_every_known_section_has_a_reader(section, package_modules):
-    """A listed section must be named in the code of some module of the
-    package (a docstring or comment does not count), or the list would accept
-    a key that changes nothing."""
-    readers = [m.path for m in package_modules if section in m.strings]
+    """Some module of the package must import a listed section's key (a
+    docstring or comment does not count), or the list would accept a key that
+    changes nothing."""
+    readers = [m.path for m in package_modules if section in m.registry_keys]
     assert readers, f"no module of the package reads {section!r}"
 
 
@@ -96,14 +120,16 @@ NOT_SECTIONS = frozenset(
 
 
 def test_every_tpu_key_a_reader_names_is_listed(package_modules):
-    """A module that reads additional_config and names a tpu_* key in its code
-    must find that key in KNOWN_SECTIONS. The platform refuses an unlisted key
-    on every model, so a reader added without its entry fails here first."""
+    """A tpu_* key that a module takes from the registry, or that a module
+    which reads additional_config names in its code, must be in
+    KNOWN_SECTIONS. The platform refuses an unlisted key on every model, so a
+    reader added without its entry fails here first."""
     missing = {}
     for module in package_modules:
-        if "additional_config" not in module.text:
-            continue
-        for value in module.strings:
+        named = set(module.registry_keys)
+        if "additional_config" in module.text:
+            named |= module.strings
+        for value in named:
             if (
                 re.fullmatch(r"tpu_[a-z0-9_]+", value)
                 and value not in sections.KNOWN_SECTIONS
@@ -111,6 +137,28 @@ def test_every_tpu_key_a_reader_names_is_listed(package_modules):
             ):
                 missing.setdefault(value, []).append(module.path)
     assert not missing, f"tpu_* keys read but not in KNOWN_SECTIONS: {missing}"
+
+
+# Listed keys that a module spells in its code for something other than the
+# section.
+NOT_SECTION_READS = frozenset(
+    {
+        # The artifact store's directory name.
+        ("compilation/tpu_compiler.py", "tpu_artifact_store"),
+    }
+)
+
+
+def test_each_listed_key_is_spelled_only_in_the_registry(package_modules):
+    """Modules import a listed key's constant from additional_config_sections
+    instead of spelling the string again, so each key is defined once."""
+    spelled = sorted(
+        (module.path, value)
+        for module in package_modules
+        for value in module.strings & sections.KNOWN_SECTIONS
+        if (module.path, value) not in NOT_SECTION_READS
+    )
+    assert not spelled, f"import these keys from the registry instead: {spelled}"
 
 
 @pytest.mark.parametrize(

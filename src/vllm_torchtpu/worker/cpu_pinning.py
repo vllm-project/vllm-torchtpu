@@ -47,6 +47,7 @@ import glob
 import os
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm_torchtpu.additional_config_sections import TPU_CPU_PINNING_KEY as KEY
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -141,9 +142,6 @@ def pin_all_threads(cpus: set[int]) -> int:
 # `--additional-config` key: pin each worker near its chip after warmup.
 # Pinning does not change any compiled graph, so the key is left out of the
 # compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
-KEY = "tpu_cpu_pinning"
-
-
 def enabled(vllm_config: "VllmConfig") -> bool:
     """The `KEY` setting (default False); a non-bool value raises."""
     additional_config = cast("dict[str, Any]", vllm_config.additional_config)

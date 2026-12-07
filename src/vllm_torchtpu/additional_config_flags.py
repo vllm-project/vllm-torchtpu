@@ -22,10 +22,6 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-# Sequence parallelism for dense tensor-parallel decoder layers (wired for
-# dense per-channel or per-tensor FP8 Gemma 4). Off by default.
-DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
-
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
     """Returns `additional_config[key]` (default `False`); a non-bool raises."""

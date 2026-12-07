@@ -28,9 +28,13 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
+from vllm_torchtpu.additional_config_sections import (
+    TPU_ARTIFACT_STORE_KEY,
+    TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+    TPU_CPU_PINNING_KEY,
+    VOCAB_PARALLEL_SAMPLING_KEY,
+)
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
-from vllm_torchtpu.worker import cpu_pinning
 
 logger = init_logger(__name__)
 
@@ -56,12 +60,6 @@ HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
 PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
 PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
-# Sampling-only setting: changes standalone sampling subgraphs outside the
-# backbone forward graph, so toggling it keeps the backbone compile cache.
-VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
-# Where compiled buckets are looked up (the TPU artifact store, see
-# TpuCompilerAdaptor._store_path), not what is compiled.
-TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
 # standalone sampling subgraphs, or startup host-side loading and do not
@@ -78,9 +76,14 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PEER_REPLAY_RUN_ID_KEY,
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+        # Sampling-only setting: changes standalone sampling subgraphs outside
+        # the backbone forward graph, so toggling it keeps the backbone compile
+        # cache.
         VOCAB_PARALLEL_SAMPLING_KEY,
+        # Where compiled buckets are looked up (the TPU artifact store, see
+        # TpuCompilerAdaptor._store_path), not what is compiled.
         TPU_ARTIFACT_STORE_KEY,
-        cpu_pinning.KEY,
+        TPU_CPU_PINNING_KEY,
     }
 )
 

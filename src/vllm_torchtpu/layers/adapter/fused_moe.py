@@ -23,6 +23,7 @@ from torch_tpu._internal import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.additional_config_sections import SILU_BF16_KEY
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_to_native_fp4_kmajor,
@@ -31,10 +32,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     unpack_fp4_to_e2m1,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.moe_reference_parity import (
-    SILU_BF16_KEY,
-    get_moe_reference_parity,
-)
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 
 logger = init_logger(__name__)
 
