@@ -11,16 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""HF config for Ai2's OLMo 3.5 hybrid KDA / attention / latent-MoE models.
+"""HF configs for Ai2's OLMo 3.5 hybrid KDA / attention / latent-MoE models.
 
-transformers has no class for this architecture yet. The fields mirror the
-MaxText `decoder_block: olmoe3` configs; the defaults are OLMo 3.5 Small
-(72.6B total, 4.1B active).
+transformers has no class for this architecture yet. `Olmo35Config`'s fields
+mirror the MaxText `decoder_block: olmoe3` configs; its defaults are OLMo 3.5
+Small (72.6B total, 4.1B active). `Olmo3MoeConfig` reads Ai2's release format
+(`model_type: olmo3moe`) into the same fields.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, Any
 
 from transformers import PretrainedConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
@@ -131,33 +133,214 @@ class Olmo35Config(PretrainedConfig):
         self.tie_word_embeddings = tie_word_embeddings
 
 
-def register_olmo35_config() -> bool:
-    """Make `AutoConfig` (and so vLLM) resolve `model_type: olmo35`.
+# Defaults of Ai2's `Olmo3MoeConfig` (`configuration_olmo3moe.py`, shipped with
+# the release checkpoint) for the fields `Olmo3MoeConfig` reads, so a field a
+# config.json leaves out means what it means to Ai2's code.
+_AI2_DEFAULTS: dict[str, Any] = {
+    "vocab_size": 50304,
+    "hidden_size": 4096,
+    "attention_hidden_size": 4096,
+    "head_dim": None,
+    "dense_mlp_intermediate_size": 11008,
+    "moe_intermediate_size": 2048,
+    "shared_expert_intermediate_size": 2048,
+    "n_routed_experts": 64,
+    "num_experts_per_tok": 4,
+    "original_num_experts_per_tok": None,
+    "num_hidden_layers": 32,
+    "num_attention_heads": 32,
+    "num_key_value_heads": None,
+    "hidden_act": "silu",
+    "restore_weight_scale": True,
+    "max_position_embeddings": 2048,
+    "rms_norm_eps": 1e-5,
+    "scalable_softmax": False,
+    "linear_num_key_heads": None,
+    "linear_num_value_heads": None,
+    "linear_key_head_dim": None,
+    "linear_value_head_dim": None,
+    "linear_conv_kernel_dim": 4,
+    "linear_allow_neg_eigval": False,
+    "linear_norm_eps": 1e-5,
+    "latent_moe_dim": None,
+    "layer_types": None,
+    "dense_layers_indices": None,
+    "embed_scale": 1.0,
+}
 
-    Runs for every model at plugin load, so a clash (e.g. a transformers
-    release that ships its own `olmo35` config) logs and skips instead of
-    failing every model. The OLMo 3.5 model itself then refuses a config that
-    is not `Olmo35Config` (`model._config`). Returns whether ours is in place.
+# Ai2 settings the TPU model implements one way only:
+# name -> (Ai2's default, the value the TPU model implements).
+_AI2_FIXED: dict[str, tuple[Any, Any]] = {
+    "gating_function": ("softmax", "softmax"),
+    "normalize_expert_weights": (1.0, 1.0),
+    "use_rope": (True, False),
+    "attention_gate_type": (None, "elementwise"),
+    "attention_bias": (False, False),
+    "use_head_qk_norm": (False, True),
+    "qk_norm_per_head_gains": (False, True),
+    "use_peri_ln": (False, True),
+    "embed_norm": (False, True),
+    "latent_moe_bias": (False, False),
+    "latent_moe_up_proj_input_norm": (False, False),
+}
+
+# Fields Ai2's defaults leave unset that the TPU model needs.
+_AI2_REQUIRED = (
+    "layer_types",
+    "latent_moe_dim",
+    "shared_expert_intermediate_size",
+    "linear_num_key_heads",
+    "linear_key_head_dim",
+    "linear_value_head_dim",
+)
+
+
+class Olmo3MoeConfig(Olmo35Config):
+    """Ai2's release config for OLMo 3.5 (`model_type: olmo3moe`).
+
+    Reads the fields of Ai2's `Olmo3MoeConfig`, which the checkpoint ships as
+    remote code, into `Olmo35Config`'s, so the checkpoint loads without
+    `--trust-remote-code`. Raises `ValueError` for settings the TPU model
+    does not implement (sliding-window or RoPE attention, sigmoid routing,
+    non-latent MoE, ...). Fields that only change training or the reference
+    implementation's rounding (`moe_use_core_numerics`, `emo_*`,
+    `global_load_balancing`, `attention_gate_full_precision`) are kept as
+    attributes and not used.
     """
+
+    model_type = "olmo3moe"
+    # Ai2's defaults alternate sliding-window and full attention, which this
+    # class rejects, so transformers must not build a default instance to diff
+    # against in `to_diff_dict()`.
+    has_no_defaults_at_init = True
+
+    def __init__(self, **kwargs) -> None:
+        values = {name: kwargs.pop(name, d) for name, d in _AI2_DEFAULTS.items()}
+        for name, (default, supported) in _AI2_FIXED.items():
+            value = kwargs.get(name, default)
+            if value != supported:
+                raise ValueError(
+                    f"OLMo 3.5 on TPU needs {name}={supported!r}; got {value!r}"
+                )
+        for name in _AI2_REQUIRED:
+            if values[name] is None:
+                raise ValueError(f"OLMo 3.5 on TPU needs {name} set")
+        if "sliding_attention" in values["layer_types"]:
+            raise ValueError(
+                "OLMo 3.5 on TPU has no sliding-window attention layers; "
+                f"got layer_types {values['layer_types']}"
+            )
+        # Applies only to sliding_attention layers, rejected above. vLLM would
+        # read it as a window for every attention layer.
+        kwargs.pop("sliding_window", None)
+        key_heads = values["linear_num_key_heads"]
+        value_heads = values["linear_num_value_heads"]
+        if value_heads is not None and value_heads != key_heads:
+            raise ValueError(
+                "OLMo 3.5 on TPU needs as many KDA value heads as key heads; got "
+                f"linear_num_key_heads={key_heads}, "
+                f"linear_num_value_heads={value_heads}"
+            )
+        dense_layers = values["dense_layers_indices"]
+        if dense_layers is None:
+            dense_layers = [0]
+        if list(dense_layers) != list(range(len(dense_layers))):
+            raise ValueError(
+                "OLMo 3.5 on TPU needs the dense layers to be the first ones; "
+                f"got dense_layers_indices={dense_layers}"
+            )
+        if not math.isclose(values["embed_scale"], math.sqrt(values["hidden_size"])):
+            raise ValueError(
+                "OLMo 3.5 on TPU scales the embedding by sqrt(hidden_size) = "
+                f"{math.sqrt(values['hidden_size'])}; got embed_scale="
+                f"{values['embed_scale']}"
+            )
+        top_k = values["num_experts_per_tok"]
+        original_top_k = values["original_num_experts_per_tok"]
+        if original_top_k is not None and original_top_k != top_k:
+            raise ValueError(
+                "OLMo 3.5 on TPU does not rescale routing weights for a changed "
+                f"top-k; got original_num_experts_per_tok={original_top_k}, "
+                f"num_experts_per_tok={top_k}"
+            )
+        num_heads = values["num_attention_heads"]
+        head_dim = values["head_dim"]
+        if head_dim is None:
+            head_dim = values["attention_hidden_size"] // num_heads
+        kv_heads = values["num_key_value_heads"]
+        super().__init__(
+            vocab_size=values["vocab_size"],
+            hidden_size=values["hidden_size"],
+            num_hidden_layers=values["num_hidden_layers"],
+            num_attention_heads=num_heads,
+            num_key_value_heads=num_heads if kv_heads is None else kv_heads,
+            head_dim=head_dim,
+            use_scalable_softmax=values["scalable_softmax"],
+            linear_num_heads=key_heads,
+            linear_key_head_dim=values["linear_key_head_dim"],
+            linear_value_head_dim=values["linear_value_head_dim"],
+            linear_conv_kernel_dim=values["linear_conv_kernel_dim"],
+            # Ai2's linear_allow_neg_eigval doubles sigmoid(beta).
+            linear_beta_scale=2.0 if values["linear_allow_neg_eigval"] else 1.0,
+            linear_norm_eps=values["linear_norm_eps"],
+            intermediate_size=values["dense_mlp_intermediate_size"],
+            first_k_dense_replace=len(dense_layers),
+            shared_expert_intermediate_size=values["shared_expert_intermediate_size"],
+            moe_intermediate_size=values["moe_intermediate_size"],
+            moe_latent_size=values["latent_moe_dim"],
+            num_experts=values["n_routed_experts"],
+            num_experts_per_tok=top_k,
+            # The top-k softmax weights are L1-normalized
+            # (normalize_expert_weights=1.0), then multiplied by top_k when
+            # restore_weight_scale is set.
+            routed_scaling_factor=float(top_k)
+            if values["restore_weight_scale"]
+            else 1.0,
+            hidden_act=values["hidden_act"],
+            rms_norm_eps=values["rms_norm_eps"],
+            max_position_embeddings=values["max_position_embeddings"],
+            layer_types=values["layer_types"],
+            **kwargs,
+        )
+
+
+def _register_config(config_class: type[Olmo35Config]) -> bool:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     try:
-        registered = CONFIG_MAPPING[Olmo35Config.model_type]
+        registered = CONFIG_MAPPING[config_class.model_type]
     except KeyError:
-        AutoConfig.register(Olmo35Config.model_type, Olmo35Config)
+        AutoConfig.register(config_class.model_type, config_class)
         return True
-    if registered is Olmo35Config:
+    if registered is config_class:
         # `register_models()` can run more than once per process.
         return True
     logger.warning(
-        "model_type %r is already registered to %s.%s; not registering the "
-        "TPU Olmo35Config.",
-        Olmo35Config.model_type,
+        "model_type %r is already registered to %s.%s; not registering the TPU %s.",
+        config_class.model_type,
         registered.__module__,
         registered.__qualname__,
+        config_class.__qualname__,
     )
     return False
+
+
+def register_olmo35_config() -> bool:
+    """Make `AutoConfig` (and so vLLM) resolve `model_type: olmo35` and Ai2's
+    `model_type: olmo3moe`.
+
+    A registered class that is not from transformers wins over the
+    checkpoint's `auto_map` even with `--trust-remote-code`, so Ai2's
+    remote-code config is never used.
+
+    Runs for every model at plugin load, so a clash (e.g. a transformers
+    release that ships its own `olmo35` or `olmo3moe` config) logs and skips
+    instead of failing every model. The OLMo 3.5 model itself then refuses a
+    config that is not an `Olmo35Config` (`model._config`). Returns whether
+    both of ours are in place.
+    """
+    return all([_register_config(Olmo35Config), _register_config(Olmo3MoeConfig)])
 
 
 class TPUOlmo35Config(VerifyAndUpdateConfig):
