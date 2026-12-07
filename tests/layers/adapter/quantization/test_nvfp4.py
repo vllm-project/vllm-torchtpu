@@ -109,7 +109,9 @@ def make_nvfp4_scale_layer(shard_ids: tuple = (), N: int = 32) -> LinearBase:
         "vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.create_weights",
         mock_base_create_weights,
     ):
-        method.create_weights(layer, 64, [N] * num_shards, 64, N, torch.bfloat16)
+        method.create_weights(
+            layer, 64, [N] * num_shards, 64, N * num_shards, torch.bfloat16
+        )
     return layer
 
 
@@ -312,6 +314,8 @@ class TestNvfp4LinearMethod:
 
         assert hasattr(layer.input_scale, "weight_loader")
         assert hasattr(layer.weight_scale_2, "weight_loader")
+        # vLLM's layerwise reload wrapper reads weight_loader.__name__.
+        assert isinstance(layer.weight_scale_2.weight_loader.__name__, str)
         # An unloaded global scale is marked with NaN.
         assert torch.isnan(layer.weight_scale_2).all()
 
@@ -370,12 +374,13 @@ class TestNvfp4LinearMethod:
             ((0, 1), 2),
             ((0, 1), True),
             ((0, 1), "v"),
+            ((0, 1), ()),
             (("q", "k", "v"), 0),
         ],
     )
     def test_scalar_loader_rejects_unknown_shard_id(self, shard_ids, bad_shard_id):
         param = make_nvfp4_scale_layer(shard_ids).weight_scale_2
-        with pytest.raises(ValueError, match="unknown shard id"):
+        with pytest.raises(ValueError, match="shard id"):
             param.weight_loader(param, torch.tensor(1.0), bad_shard_id)
 
     @pytest.mark.parametrize(
@@ -439,7 +444,7 @@ class TestNvfp4LinearMethod:
         )
         method = VllmNvfp4LinearMethod(MagicMock(group_size=16), MagicMock())
 
-        with pytest.raises(ValueError, match="was not loaded for every fused shard"):
+        with pytest.raises(ValueError, match="was not loaded for every shard"):
             method.process_weights_after_loading(layer)
 
     @pytest.mark.parametrize(

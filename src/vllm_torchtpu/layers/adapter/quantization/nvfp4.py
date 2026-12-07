@@ -41,7 +41,6 @@ Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -643,6 +642,11 @@ def _nvfp4_scalar_weight_loader(
     shard_ids = (
         loaded_shard_id if isinstance(loaded_shard_id, tuple) else (loaded_shard_id,)
     )
+    if not shard_ids:
+        raise ValueError(
+            f"NVFP4 scale has empty shard id tuple; "
+            f"{type(layer).__name__} has shard ids {shard_names}."
+        )
     for shard_id in shard_ids:
         # bool is an int subclass, so True would otherwise match shard 1.
         if isinstance(shard_id, bool) or shard_id not in shard_names:
@@ -761,7 +765,18 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         # Shards of one fused layer may have different global scales;
         # process_weights_after_loading applies each to its own rows.
-        scalar_weight_loader = functools.partial(_nvfp4_scalar_weight_loader, layer)
+        # Use a named function rather than functools.partial: vLLM's layerwise
+        # reload wrapper reads weight_loader.__name__.
+        def scalar_weight_loader(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            loaded_shard_id: str | int | tuple[str | int, ...] | None = None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            _nvfp4_scalar_weight_loader(
+                layer, param, loaded_weight, loaded_shard_id, *args, **kwargs
+            )
 
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
@@ -790,7 +805,7 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
         global_scale = layer.weight_scale_2.data.flatten().to(torch.float32)
         if bool(torch.isnan(global_scale).any()):
             raise ValueError(
-                "NVFP4 weight_scale_2 was not loaded for every fused shard of "
+                "NVFP4 weight_scale_2 was not loaded for every shard of "
                 f"{getattr(layer, 'prefix', type(layer).__name__)!r}."
             )
         weight_scale = layer.weight_scale.data.to(torch.float32)  # [N, K/group]
