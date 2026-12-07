@@ -83,3 +83,33 @@ def test_qk_norm_table_matches_inline(cpu_config):
     given = norm_rope_heads(None, pos, heads, kv_heads, dim, norms, rope, op, table)
     assert inline.dtype == torch.float32 and inline.shape == (heads + 2 * kv_heads + 1, dim)
     assert torch.equal(inline, table) and given is table
+
+
+def _draft_like(hidden, seed):
+    """Stand-in for MiniMaxM3DSparkForCausalLM: the hook only reads `.model`."""
+    root = nn.Module()
+    root.norm = _norm(hidden, seed)
+    return types.SimpleNamespace(model=root)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_dspark_draft_post_load_hook_hoists_norms(cpu_config, monkeypatch, enabled):
+    """The DSpark draft's process_weights_after_loading hoists its Gemma
+    RMSNorms with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST (same bits as the per-call
+    form) and leaves them alone without it."""
+    import vllm_torchtpu.envs as envs
+    import vllm_torchtpu.layers.adapter.ir_ops  # noqa: F401  (TPU provider)
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+    from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkForCausalLM
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", enabled)
+    hidden = 256
+    ref = _norm(hidden, 7)
+    draft = _draft_like(hidden, 7)
+    MiniMaxM3DSparkForCausalLM.process_weights_after_loading(draft)
+
+    hoisted = getattr(draft.model.norm, norm_hoist._WEIGHT, None)
+    assert (hoisted is not None) is enabled
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(96, hidden, generator=g).to(torch.bfloat16) * 3
+    assert torch.equal(ref(x).view(torch.int16), draft.model.norm(x).view(torch.int16))
