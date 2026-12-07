@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
+    TPU_MOE_REPLICA_MOVES_REFINE: int = 0
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -1709,6 +1710,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # has at least two experts fewer (kernels/moe_replica_assign.py
     # replica_moves). Per-step cost scales with the experts, not the routes.
     "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
+    # With TPU_MOE_REPLICA_ASSIGN_MOVES: after the walk, up to this many rounds
+    # that move experts along a chain of copies (up to 3 copies long) from the
+    # busiest rank to a rank with at least two experts fewer
+    # (kernels/moe_replica_assign.py _moves_refine). Changes which rank
+    # computes an expert, not the math. 0 (default) = the walk only.
+    "TPU_MOE_REPLICA_MOVES_REFINE": env_nonnegative_int(
+        "TPU_MOE_REPLICA_MOVES_REFINE", 0
+    ),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as
