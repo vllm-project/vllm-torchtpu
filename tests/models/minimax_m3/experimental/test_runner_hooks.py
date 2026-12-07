@@ -17,6 +17,7 @@ warm-up runs in `precompile`."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_torchtpu.models.minimax_m3.experimental import envs
@@ -150,7 +151,55 @@ def test_on_load_installs_the_reference_rejection_sampler(monkeypatch):
         device="cpu",
         model=None,
         _is_async_drafter=False,
+        _pp_is_last=True,
+        vllm_config=_plan_config(),
     )
     hooks.on_load(runner)
     assert isinstance(runner.rejection_sampler, mm_runner._TopKRejectionSampler)
     assert created == [hooks]
+    # The default plan's spec_verify slot: the fused verify.
+    from vllm_torchtpu.models.minimax_m3.experimental.spec_verify import (
+        FusedSpecVerify,
+    )
+
+    assert isinstance(hooks.spec_verify, FusedSpecVerify)
+
+
+def _plan_config():
+    """A vllm_config the default plan resolves on (TP8 EP, DSpark)."""
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            enable_expert_parallel=True,
+        ),
+        speculative_config=SimpleNamespace(method="dspark"),
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        additional_config={},
+    )
+
+
+@pytest.mark.parametrize("pp_is_last,spec", [(False, True), (True, False)])
+def test_on_load_keeps_the_runner_verify_off_the_last_stage_or_without_spec(
+    monkeypatch, pp_is_last, spec
+):
+    """Not the last PP stage, or no speculative decoding: no fused verify."""
+    from vllm_torchtpu.models.minimax_m3.experimental import canonical_buffers
+
+    monkeypatch.setattr(canonical_buffers, "canonicalize", lambda model, name: None)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOP_P_KERNEL", False, raising=False)
+    monkeypatch.setattr(envs, "TPU_DRAFT_DCP_PAIR_MERGE", False, raising=False)
+    monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_ROW_SPLIT", False, raising=False)
+    hooks = MiniMaxM3Hooks()
+    runner = SimpleNamespace(
+        rejection_sampler=None,
+        speculative_config=SimpleNamespace() if spec else None,
+        device="cpu",
+        model=None,
+        _is_async_drafter=False,
+        _pp_is_last=pp_is_last,
+        vllm_config=_plan_config(),
+    )
+    hooks.on_load(runner)
+    assert hooks.spec_verify is None
