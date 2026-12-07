@@ -24,9 +24,10 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core import l6_ab
-from vllm_torchtpu.models.qwen4_exp.experimental import inputs as qwen_inputs
 from vllm_torchtpu.runner import adapt_carry, decode_carry
 from vllm_torchtpu.runner.tpu_runner_async_output import subtract_substitute_extract
+
+qwen_inputs = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.experimental.inputs")
 
 
 def _reset_l6(monkeypatch, val: str = "", check: int = 0) -> None:

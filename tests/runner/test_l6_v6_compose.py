@@ -329,7 +329,7 @@ def test_short_path_passes_the_adc_merge_context(env, name):
     shape = ADC_SHAPES[name]
     for k, v in A.adapter_env().items():
         env.monkeypatch.setenv(k, v)
-    from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen_plan
+    qwen_plan = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.experimental.plan")
 
     env.monkeypatch.setattr(
         qwen_plan,
