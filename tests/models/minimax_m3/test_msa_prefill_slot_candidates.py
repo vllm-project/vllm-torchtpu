@@ -327,3 +327,34 @@ def test_ctx_gate_is_bitwise_either_way(min_ctx):
     _, base = _both(scores, pos, 6, init_blocks=1, local_blocks=2, rank=1, dcp=4)
     got = _gated(scores, pos, min_ctx)
     np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+
+
+def test_path_proof_log_once_per_traced_shape(monkeypatch):
+    """Served runs prove the path from the log: one
+    ``[prefill-slot-cand] on`` line per traced shape, none on a cache hit."""
+    calls = []
+
+    class _Log:
+        def warning_once(self, msg, *args):
+            calls.append(msg % args)
+
+    monkeypatch.setattr(msa_dcp, "init_logger", lambda name: _Log())
+    kw = dict(
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        init_blocks=1,
+        local_blocks=2,
+        rank=0,
+        dcp=4,
+        depth=6,
+        interpret=True,
+    )
+    for rows in (136, 136, 152):  # 160 columns: a width no other test traces
+        scores, pos = _inputs(rows, 160, dcp=4, seed=rows)
+        msa_dcp.prefill_slot_candidates(
+            jnp.asarray(np.ascontiguousarray(scores.T)), jnp.asarray(pos), **kw
+        )
+    assert calls == [
+        "[prefill-slot-cand] on: depth=6 cols=160 rows=136 dcp=4",
+        "[prefill-slot-cand] on: depth=6 cols=160 rows=152 dcp=4",
+    ]
