@@ -308,6 +308,8 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
             )
             draft_lengths = torch.zeros(rows, dtype=torch.int32).to(runner.device)
             if bucketed:
+                # Only a drafter sets bucketed_drafts.
+                assert drafter is not None
                 # The drafter's argmax output at its own row bucket.
                 drafts_list = [
                     torch.zeros((draft_rows, k), dtype=torch.int64).to(runner.device)
