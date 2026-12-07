@@ -28,29 +28,15 @@ import glob
 import os
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.worker.cpu_pinning import _TPU_PCI_VENDOR, _read, node_cpus
 
 logger = init_logger(__name__)
 
+# The sysfs reader, the TPU vendor ID and the node CPU lookup are
+# tpu_cpu_pinning's (worker/cpu_pinning.py), so both read the host one way.
 _PCI_DEVICES = "/sys/bus/pci/devices"
-_GOOGLE_VENDOR_ID = "0x1ae0"
 # PCI class prefix of the TPU accelerator function.
 _TPU_CLASS_PREFIX = "0xff00"
-
-
-def parse_cpulist(text: str) -> list[int]:
-    """Parse a sysfs cpulist: "0-3,8,10-11" -> [0, 1, 2, 3, 8, 10, 11]."""
-    cpus: list[int] = []
-    for part in text.strip().split(","):
-        if not part:
-            continue
-        lo, _, hi = part.partition("-")
-        cpus.extend(range(int(lo), int(hi or lo) + 1))
-    return cpus
-
-
-def _read(path: str) -> str:
-    with open(path) as f:
-        return f.read().strip()
 
 
 def tpu_pci_devices() -> list[str]:
@@ -64,7 +50,7 @@ def tpu_pci_devices() -> list[str]:
             pci_class = _read(os.path.join(path, "class"))
         except OSError:
             continue
-        if vendor == _GOOGLE_VENDOR_ID and pci_class.startswith(_TPU_CLASS_PREFIX):
+        if vendor == _TPU_PCI_VENDOR and pci_class.startswith(_TPU_CLASS_PREFIX):
             devices.append(os.path.basename(path))
     return sorted(devices)
 
@@ -133,11 +119,8 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
         )
         return
     try:
-        node_cpus = set(
-            parse_cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
-        )
         inherited = os.sched_getaffinity(0)
-        cpus = node_cpus & inherited
+        cpus = node_cpus(node) & inherited
         if cpus:
             os.sched_setaffinity(0, cpus)
         else:
@@ -152,7 +135,7 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
                 len(inherited),
             )
             cpus = inherited
-    except OSError as e:
+    except (OSError, ValueError) as e:
         logger.warning(
             "NUMA bind: chip %d (%s) node %d: CPU set not applied (%s)",
             chip,

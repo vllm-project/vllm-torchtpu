@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
-from vllm_torchtpu.worker import numa_bind, worker_options
+from vllm_torchtpu.worker import cpu_pinning, numa_bind, worker_options
 
 _NODE1_CPUS = "56-111,168-223"
 
@@ -37,7 +37,8 @@ def _bind(inherited, node=1, node_cpulist=_NODE1_CPUS, cdll=None):
     with (
         patch.object(numa_bind, "tpu_pci_devices", return_value=["0000:c0"]),
         patch.object(numa_bind, "pci_numa_node", return_value=node),
-        patch.object(numa_bind, "_read", side_effect=fake_read),
+        # The node's CPUs come from tpu_cpu_pinning's lookup.
+        patch.object(cpu_pinning, "_read", side_effect=fake_read),
         patch("os.sched_getaffinity", return_value=set(inherited)),
         patch("os.sched_setaffinity", side_effect=lambda _, c: applied.append(c)),
         patch("ctypes.CDLL", side_effect=cdll or OSError("no libnuma")),
@@ -128,6 +129,29 @@ def test_without_numa_support_the_memory_policy_is_left_alone():
     log.warning.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "cpulist", [OSError("no such node"), "56-x"], ids=["unreadable", "malformed"]
+)
+def test_node_cpus_that_cannot_be_read_leave_placement_unchanged(cpulist):
+    """tpu_cpu_pinning's node lookup raises OSError for a missing file and
+    ValueError for text it cannot parse; either way the bind warns and leaves
+    both the CPU set and the memory policy as they were."""
+    cdll, opened, _ = _libnuma()
+    with (
+        patch.object(numa_bind, "tpu_pci_devices", return_value=["0000:c0"]),
+        patch.object(numa_bind, "pci_numa_node", return_value=1),
+        patch.object(cpu_pinning, "_read", side_effect=[cpulist]),
+        patch("os.sched_getaffinity", return_value=set(range(224))),
+        patch("os.sched_setaffinity") as setaffinity,
+        patch("ctypes.CDLL", side_effect=cdll),
+        patch.object(numa_bind, "logger") as log,
+    ):
+        numa_bind.bind_to_chip_numa_node(0, 1)
+    setaffinity.assert_not_called()
+    assert opened == []
+    log.warning.assert_called_once()
+
+
 def test_chip_without_numa_node_is_left_alone():
     with (
         patch.object(numa_bind, "tpu_pci_devices", return_value=["0000:c0"]),
@@ -201,10 +225,6 @@ def test_chip_lookup_orders_tpu_functions_by_pci_address(tmp_path):
         assert numa_bind.pci_numa_node("0000:c0:00.0") == 1
         assert numa_bind.pci_numa_node("0000:d0:00.0") is None
         assert numa_bind.pci_numa_node("0000:ff:00.0") is None
-
-
-def test_parse_cpulist():
-    assert numa_bind.parse_cpulist("0-3,8,10-11\n") == [0, 1, 2, 3, 8, 10, 11]
 
 
 def _worker(section, *, local_world_size=4, dp_local=None):
