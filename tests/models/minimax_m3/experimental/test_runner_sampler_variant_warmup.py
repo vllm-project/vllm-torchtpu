@@ -209,7 +209,7 @@ def _warm_then_serve(monkeypatch, env, defaults, num_tokens=16, num_reqs=4):
                 synthetic_verify=None,
                 synthetic_row_rank=None,
             )
-            runner._padded_sampling_params = lambda s, e, n, dtype, device: (
+            runner._build_padded_sampling_params = lambda s, e, rows, **kw: (
                 torch.ones((num_reqs, 1), dtype=torch.float32),
                 torch.zeros((num_reqs, 1), dtype=torch.int32),
                 torch.full((num_reqs, 1), 0.95, dtype=torch.float32),
