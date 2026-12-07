@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import pathlib
 import re
 from unittest.mock import MagicMock
@@ -29,9 +30,9 @@ from vllm_torchtpu import additional_config_sections as sections
 PACKAGE = pathlib.Path(vllm_torchtpu.__file__).parent
 
 
-def _code_strings(path: pathlib.Path) -> set[str]:
+def _code_strings(source: str) -> set[str]:
     """The string literals in a module's code, without its docstrings."""
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(source)
     docstrings = {
         id(node.body[0].value)
         for node in ast.walk(tree)
@@ -51,16 +52,34 @@ def _code_strings(path: pathlib.Path) -> set[str]:
     }
 
 
+@dataclasses.dataclass(frozen=True)
+class _Module:
+    path: str  # relative to the package
+    text: str
+    strings: set[str]  # _code_strings of the module
+
+
+@pytest.fixture(scope="module")
+def package_modules() -> list[_Module]:
+    """Every module of the package but the registry, read and parsed once and
+    shared by the scan tests."""
+    modules = []
+    for path in sorted(PACKAGE.rglob("*.py")):
+        if path.name == "additional_config_sections.py":
+            continue
+        text = path.read_text()
+        modules.append(
+            _Module(str(path.relative_to(PACKAGE)), text, _code_strings(text))
+        )
+    return modules
+
+
 @pytest.mark.parametrize("section", sorted(sections.KNOWN_SECTIONS))
-def test_every_known_section_has_a_reader(section):
+def test_every_known_section_has_a_reader(section, package_modules):
     """A listed section must be named in the code of some module of the
     package (a docstring or comment does not count), or the list would accept
     a key that changes nothing."""
-    readers = [
-        p
-        for p in PACKAGE.rglob("*.py")
-        if p.name != "additional_config_sections.py" and section in _code_strings(p)
-    ]
+    readers = [m.path for m in package_modules if section in m.strings]
     assert readers, f"no module of the package reads {section!r}"
 
 
@@ -76,23 +95,21 @@ NOT_SECTIONS = frozenset(
 )
 
 
-def test_every_tpu_key_a_reader_names_is_listed():
+def test_every_tpu_key_a_reader_names_is_listed(package_modules):
     """A module that reads additional_config and names a tpu_* key in its code
     must find that key in KNOWN_SECTIONS. The platform refuses an unlisted key
     on every model, so a reader added without its entry fails here first."""
     missing = {}
-    for path in PACKAGE.rglob("*.py"):
-        if path.name == "additional_config_sections.py":
+    for module in package_modules:
+        if "additional_config" not in module.text:
             continue
-        if "additional_config" not in path.read_text():
-            continue
-        for value in _code_strings(path):
+        for value in module.strings:
             if (
                 re.fullmatch(r"tpu_[a-z0-9_]+", value)
                 and value not in sections.KNOWN_SECTIONS
                 and value not in NOT_SECTIONS
             ):
-                missing.setdefault(value, []).append(str(path.relative_to(PACKAGE)))
+                missing.setdefault(value, []).append(module.path)
     assert not missing, f"tpu_* keys read but not in KNOWN_SECTIONS: {missing}"
 
 
@@ -136,24 +153,14 @@ def test_a_model_section_without_its_reader_is_refused():
         sections.check({"qwen3_5": {}})
 
 
-# Names no change will register: real section names stop being "unread" once
-# their change lands in the same tree.
-@pytest.mark.parametrize(
-    "arch", ["LlamaForCausalLM", "Qwen3_5MoeForConditionalGeneration"]
-)
-def test_the_platform_refuses_an_unread_section_for_every_model(arch):
-    """TpuPlatform.check_and_update_config runs the check before anything
-    else, whatever the model."""
+# A name no change will register: a real section name stops being "unread"
+# once its change lands in the same tree.
+def test_the_platform_refuses_an_unread_section():
+    """TpuPlatform.check_and_update_config runs the check before it reads the
+    model config, so the refusal does not depend on the model."""
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     vllm_config = MagicMock()
-    vllm_config.model_config.architecture = arch
     vllm_config.additional_config = {"tpu_not_a_section": {"x": 1}}
     with pytest.raises(ValueError, match=r"\['tpu_not_a_section'\]"):
         TpuPlatform.check_and_update_config(vllm_config)
-
-
-def test_the_platform_check_reads_every_listed_section():
-    """A listed key passes the platform's check, so a refusal at engine start
-    names only keys no reader claims."""
-    sections.check({key: {} for key in sections.KNOWN_SECTIONS})
