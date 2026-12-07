@@ -10437,7 +10437,7 @@ class TPUModelRunner(GPUModelRunner):
             include_topk=True,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("gather_logprobs_for_token_ids")
     def gather_logprobs_for_token_ids(
         self,
         logits: torch.Tensor,
@@ -10454,7 +10454,7 @@ class TPUModelRunner(GPUModelRunner):
             valid_mask=valid_mask,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("gather_logprobs_with_token_ids")
     def gather_logprobs_with_token_ids(
         self,
         logits: torch.Tensor,
