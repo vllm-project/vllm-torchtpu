@@ -1084,6 +1084,96 @@ def dcp_small_chunk_gather_atoms(num_tokens: int) -> int:
     return 1
 
 
+_VALID_MIXED_GATHER_ATOMS = frozenset({1, 2, 4, 8, 16})
+
+
+def dcp_mixed_gather_atoms(num_tokens: int) -> int:
+    """TPU_DCP_MLA_MIXED_GATHER_ATOMS: atoms per batch of the native SparseCore
+    gather on mixed / prefill buckets (`num_tokens > FUSED_PREP_MAX_TOKENS`),
+    setting the 32-subcore owner-round granularity (`32 * atoms * 64` tokens).
+
+    Accepts a single divisor of 16 (`1, 2, 4, 8, 16`) applied to all mixed
+    buckets, per-bucket ``"T=<atoms>,..."`` entries (e.g. ``"48=4"``), or a
+    bare fallback combined with per-bucket overrides. Empty / unset keeps the
+    kernel default (16). Decode buckets (`<= FUSED_PREP_MAX_TOKENS`) keep 16
+    here and use `TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS`.
+    """
+    spec = envs.TPU_DCP_MLA_MIXED_GATHER_ATOMS.strip()
+    if not spec:
+        return 16
+    default_atoms: int | None = None
+    bucket_atoms: dict[int, int] = {}
+    for entry in filter(None, (e.strip() for e in spec.split(","))):
+        if "=" in entry:
+            tokens_s, _, atoms_s = entry.partition("=")
+            try:
+                tokens = int(tokens_s.strip())
+                atoms = int(atoms_s.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: invalid entry {entry!r}"
+                ) from exc
+            if (
+                tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+                or atoms not in _VALID_MIXED_GATHER_ATOMS
+            ):
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: {entry!r} needs mixed "
+                    f"bucket tokens > {sparse_mla_kernel.FUSED_PREP_MAX_TOKENS} "
+                    f"and atoms in {sorted(_VALID_MIXED_GATHER_ATOMS)}"
+                )
+            if tokens in bucket_atoms:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: duplicate bucket {tokens}"
+                )
+            if tokens % atoms:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: {entry!r} needs atoms "
+                    f"dividing the {tokens}-token bucket"
+                )
+            bucket_atoms[tokens] = atoms
+        else:
+            try:
+                atoms = int(entry)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: invalid entry {entry!r}"
+                ) from exc
+            if atoms not in _VALID_MIXED_GATHER_ATOMS:
+                raise ValueError(
+                    "TPU_DCP_MLA_MIXED_GATHER_ATOMS: atoms must be in "
+                    f"{sorted(_VALID_MIXED_GATHER_ATOMS)}, got {atoms}"
+                )
+            if default_atoms is not None:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: duplicate default {entry!r}"
+                )
+            default_atoms = atoms
+    if num_tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS:
+        return 16
+    resolved = bucket_atoms.get(
+        num_tokens, default_atoms if default_atoms is not None else 16
+    )
+    if num_tokens % resolved:
+        raise ValueError(
+            f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: resolved atoms={resolved} does "
+            f"not divide the {num_tokens}-token bucket"
+        )
+    return resolved
+
+
+def dcp_gather_early_dma(num_tokens: int) -> bool:
+    """Whether TPU_MLA_GATHER_EARLY_DMA applies to a DCP bucket of `num_tokens`
+    tokens (up to TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS, default 32 = fused-prep
+    decode buckets)."""
+    max_tokens = envs.TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS
+    if max_tokens < 0:
+        raise ValueError(
+            f"TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS must be >= 0, got {max_tokens}"
+        )
+    return bool(envs.TPU_MLA_GATHER_EARLY_DMA and 0 < num_tokens <= max_tokens)
+
+
 def _mixed_body_levers(value: str, kernel_v2: bool = False) -> tuple[str, ...]:
     """TPU_DCP_MLA_MIXED_BODY -> the live body's lever tuple ("1" = default set),
     plus the stage-A levers with TPU_DCP_MLA_MIXED_KERNEL_V2."""
@@ -1692,8 +1782,9 @@ def sparse_mla_attention_dcp(
             # Largest chunk (tokens) that takes the small-chunk path (16 =
             # kernel default).
             small_chunk_tokens=small_chunk_tokens,
+            sparsecore_atoms_per_batch=dcp_mixed_gather_atoms(topk_idx.shape[0]),
             small_chunk_gather_atoms=dcp_small_chunk_gather_atoms(topk_idx.shape[0]),
-            sparsecore_gather_early_dma=envs.TPU_MLA_GATHER_EARLY_DMA and decode_bucket,
+            sparsecore_gather_early_dma=dcp_gather_early_dma(topk_idx.shape[0]),
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,
