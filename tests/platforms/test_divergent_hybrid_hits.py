@@ -37,7 +37,7 @@ from vllm_torchtpu.core import divergent_hybrid_hits as dhh
 B = 16
 
 
-def _manager(num_attn_groups: int = 2) -> KVCacheManager:
+def _manager(num_attn_groups: int = 2, num_state_groups: int = 1) -> KVCacheManager:
     init_none_hash(sha256)
     attn = FullAttentionSpec(
         block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
@@ -49,9 +49,10 @@ def _manager(num_attn_groups: int = 2) -> KVCacheManager:
         mamba_cache_mode="align",
         page_size_padded=attn.page_size_bytes,
     )
-    groups = [KVCacheGroupSpec(["state"], state)] + [
-        KVCacheGroupSpec([f"attn_{i}"], attn) for i in range(num_attn_groups)
-    ]
+    groups = [
+        KVCacheGroupSpec([f"state_{i}" if i else "state"], state)
+        for i in range(num_state_groups)
+    ] + [KVCacheGroupSpec([f"attn_{i}"], attn) for i in range(num_attn_groups)]
     config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
@@ -197,3 +198,22 @@ def test_max_cache_hit_length_caps_divergent_hit(patched):
     assert hit_1 == B
     assert diverged_1 is False
     assert len(blocks_1.blocks[0]) == 1
+
+
+def test_multi_state_group_clears_all_state_groups_when_one_diverges(patched):
+    manager = _manager(num_attn_groups=2, num_state_groups=2)
+    req = _request("r1", list(range(4 * B + 1)))
+    # State group 0 aligns with hit=32, but state group 1 lags at 16.
+    _seed_group(manager, req, gid=0, num_blocks=2)
+    _seed_group(manager, req, gid=1, num_blocks=1)
+    _seed_group(manager, req, gid=2, num_blocks=3)
+    _seed_group(manager, req, gid=3, num_blocks=2)
+
+    blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(req)
+    assert hit == 2 * B
+    assert boundary == 0
+    assert diverged is True
+    assert len(blocks.blocks[0]) == 0
+    assert len(blocks.blocks[1]) == 0
+    assert len(blocks.blocks[2]) == 2
+    assert len(blocks.blocks[3]) == 2
