@@ -74,6 +74,11 @@ def _neighbor_and_chiplet_index():
 class WoAOFetchTest(parameterized.TestCase):
     @parameterized.parameters(8, 16, 24, 32, 64, 96, 128, 144, 256)
     def test_wo_a_o_fetch_matches_exchange_then_fused_op(self, num_tokens):
+        # One chip is a single device on v6e, so the pair mesh cannot be built.
+        if jax.device_count() < 2:
+            self.skipTest(
+                f"needs the 2 chiplets of one chip, got {jax.device_count()} device(s)"
+            )
         rng = np.random.default_rng(num_tokens)
         half = NUM_HEADS // 2
         groups = half // 8

@@ -382,7 +382,11 @@ def test_moe_gmm_non_ep_prefill_ragged_combine_matches_reference(
         use_sparse_core=True,
         onehot_moe_permute_threshold=512,
     )
-    assert calls == ([topk] if uses_v3 else [])
+    # moe_gmm selects the destination-major kernel only on a 16-lane
+    # SparseCore; other chips (v6e has 8 lanes) take the TensorCore combine.
+    sc_info = fused_moe_gmm.get_sparse_core_info()
+    has_16_lanes = sc_info is not None and sc_info.num_lanes == 16
+    assert calls == ([topk] if uses_v3 and has_16_lanes else [])
     assert actual.dtype == jnp.bfloat16
     assert np.isfinite(np.asarray(actual)).all()
     np.testing.assert_array_equal(actual, expected)
