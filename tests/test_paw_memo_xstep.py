@@ -21,6 +21,7 @@ clears and prefix-cache resets, and compares every memoized lookup with a fresh
 one."""
 
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -308,6 +309,34 @@ def test_memo_mismatch_turns_the_change_log_off(patched_pool):
     assert mgr.allocate_slots(late, late.num_tokens) is not None
     mgr.new_step_starts()
     assert prefix_change_log.LOG not in d
+
+
+def test_a_trimmed_change_log_keeps_memos_exact(monkeypatch):
+    """Past _MEMO_LOG_CAP entries the scheduler drops the older half of the
+    change log and raises its base to the last dropped epoch. A memo from
+    below the base may have lost the entries that changed its probes, so it
+    is refused; one at the base still has every later entry."""
+    monkeypatch.setattr(PrefixAwareScheduler, "_MEMO_LOG_CAP", 4)
+    pool = SimpleNamespace()
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    s.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    log = [(epoch, f"h{epoch}") for epoch in range(1, 5)]
+    pool.__dict__[prefix_change_log.LOG] = log
+    s._memo_trim_log()
+    assert len(log) == 4 and prefix_change_log.BASE not in pool.__dict__
+    log.append((5, "h5"))
+    s._memo_trim_log()
+    assert log == [(3, "h3"), (4, "h4"), (5, "h5")]
+    assert pool.__dict__[prefix_change_log.BASE] == 2
+
+    def memo(epoch, probes):
+        return (epoch, 0, None, 0, frozenset(probes), 0)
+
+    # Below the base: refused, though no kept entry names its probe.
+    assert not s._memo_still_exact(memo(1, {"x"}), 5)
+    # At the base: checked against every kept entry.
+    assert s._memo_still_exact(memo(2, {"x"}), 5)
+    assert not s._memo_still_exact(memo(2, {"h3"}), 5)
 
 
 def test_change_log_install_is_idempotent_over_the_same_step_patch(patched_pool):
