@@ -2665,6 +2665,62 @@ def test_default_runai_streamer_memory_limit_skips_when_unneeded_or_overridden(
     assert os.environ.get("RUNAI_STREAMER_MEMORY_LIMIT") == env_limit
 
 
+@pytest.mark.parametrize(
+    "multiport, tp_size, expected_limit",
+    [
+        # The four TP2 ranks of the server run 8 workers on this host.
+        (True, 2, 5 << 30),
+        # Four TP1 ranks: 4 workers, where one rank alone would count 1.
+        (True, 1, 10 << 30),
+        # Without the option the child is one host of a four-host DP
+        # deployment, and its own two workers are the host's only ones.
+        (False, 2, 20 << 30),
+    ],
+)
+@patch(
+    "vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env",
+    return_value=True,
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_default_runai_streamer_memory_limit_counts_every_multiport_dp_rank(
+    mock_prepare_env,
+    mock_apply_patches,
+    mock_multihost_dp,
+    runai_default_env,
+    monkeypatch,
+    multiport,
+    tp_size,
+    expected_limit,
+):
+    """Rank 3 of a --data-parallel-multi-port-external-lb server with
+    --data-parallel-size 4: its API server still has data_parallel_size_local
+    1 when the platform sets the default, but with
+    additional_config["tpu_multiport_dp"] the workers of all four ranks share
+    this host's 40 GiB budget."""
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "")
+    monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES")
+    with _device_left_unset():
+        vllm_config = VllmConfig(
+            load_config=LoadConfig(load_format="runai_streamer"),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=tp_size,
+                data_parallel_size=4,
+                data_parallel_size_local=1,
+                data_parallel_rank=3,
+                data_parallel_external_lb=True,
+            ),
+            additional_config=(
+                {"tpu_multiport_dp": {"enabled": True}} if multiport else {}
+            ),
+        )
+
+    assert vllm_config.parallel_config.data_parallel_size_local == 1
+    assert (
+        vllm_config.additional_config[TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY] == expected_limit
+    )
+
+
 @patch("vllm_torchtpu.patch_registry.apply")
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
