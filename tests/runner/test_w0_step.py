@@ -1144,6 +1144,116 @@ def test_plant_tables_traces_in_one_graph():
             assert torch.equal(got[k], want[k]), (kind, k)
 
 
+def _zero_d_integer_arithmetic(fn, *args) -> list[str]:
+    """The aten arithmetic calls in ``fn``'s graph whose result is a 0-d
+    integer tensor."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    arith = {"add", "sub", "rsub", "mul", "floor_divide", "div", "remainder", "fmod"}
+    found = []
+    for n in make_fx(fn)(*args).graph.nodes:
+        v = n.meta.get("val")
+        if (
+            n.op == "call_function"
+            and str(n.target).split(".")[1] in arith
+            and isinstance(v, torch.Tensor)
+            and v.dim() == 0
+            and not v.dtype.is_floating_point
+            and v.dtype != torch.bool
+        ):
+            found.append(str(n.target))
+    return found
+
+
+def test_step_tables_have_no_zero_d_integer_arithmetic():
+    """torch_tpu lowers integer arithmetic between a 0-d tensor and a Python
+    number to i64 while torch types the result int32 (resource gate B
+    j-13aef01c: gdn_ntiles, derived from the live count, reached the program
+    call as tensor<2xi64>, "'func.call' op operand type mismatch", and the
+    traversal's inliner failed). The device fill, the plants and the entry
+    rows have none; the check flags a planted one."""
+
+    def step(valid, pages, read, ctx, pos, plant, x):
+        t = w0_tables.fill_tables(
+            gdn_state_indices=[pages, pages],
+            read_offsets=read,
+            context_lens=ctx,
+            positions=pos,
+            valid_tokens=valid,
+            window=4,
+            requests=8,
+            rpt=8,
+            period=2,
+        )
+        t = w0_tables.plant_tables(t, plant, 4)
+        rows = w0_tables.entry_rows(x, t["live"], 4, plant)
+        return [w0_tables.fit(v, max(2, v.numel())) for v in t.values()] + [rows]
+
+    args = (
+        torch.ones(32, dtype=torch.bool),
+        torch.arange(8, dtype=torch.int32),
+        torch.zeros(16, dtype=torch.int32),
+        torch.full((8,), 50, dtype=torch.int32),
+        torch.arange(32, dtype=torch.int64),
+        _plant(w0_tables.PLANT_OPERAND, req=1, layer=1, other=2),
+        torch.ones(32, 6, dtype=torch.bfloat16),
+    )
+    assert _zero_d_integer_arithmetic(step, *args) == []
+    got = step(*args)
+    assert got[0].tolist() == [8, 0]  # live
+    assert got[-1][4].tolist() == [-1.0] * 6  # request 1's first row negated
+
+    def planted(valid):
+        return (valid.to(torch.int32).sum(dtype=torch.int32) // 4).reshape(1)
+
+    assert _zero_d_integer_arithmetic(planted, args[0])
+
+
+def test_check_operands_names_each_operand_unlike_the_signature():
+    """An operand whose dtype or static dimension differs from the program's
+    signature is refused by name; a symbolic dimension is not compared, and
+    an expert the entry reshapes is compared by leading dimension and
+    element count."""
+    S = w0_interface.OperandSlot
+    spec = SimpleNamespace(
+        operands=(
+            S("gdn_ntiles", "table", (2,), torch.int32),
+            S("in.streams", "rows", (8, 4), torch.bfloat16),
+            S("w1", "expert", (), None),
+            S("w2", "expert", (), None),
+        )
+    )
+    shapes = {"w1": ((2, 6), "float32"), "w2": ((2, 3, 2), "float32")}
+    program = SimpleNamespace(
+        spec=spec, reshapes={"w2": (2, 3, 2)}, kernel_shape=lambda o: shapes[o.name]
+    )
+    good = [
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(8, 4, dtype=torch.bfloat16),
+        torch.zeros(2, 6),
+        torch.zeros(2, 6),
+    ]
+    w0_step.check_operands(program, good)
+    bad = list(good)
+    bad[0] = torch.zeros(2, dtype=torch.int64)
+    bad[3] = torch.zeros(2, 5)
+    with pytest.raises(RuntimeError) as e:
+        w0_step.check_operands(program, bad)
+    msg = str(e.value)
+    assert "2 operands" in msg and "gdn_ntiles (table)" in msg and "w2 (expert)" in msg
+    assert "in.streams" not in msg
+    with pytest.raises(RuntimeError, match="3 operands for the program's 4"):
+        w0_step.check_operands(program, good[:3])
+
+    # The rows' leading dimension is symbolic in the step model's capture.
+    def call(streams):
+        w0_step.check_operands(program, [good[0], streams, good[2], good[3]])
+        return streams + 1
+
+    fn = torch.compile(call, fullgraph=True, backend="eager", dynamic=True)
+    assert fn(torch.zeros(8, 4, dtype=torch.bfloat16)).shape == (8, 4)
+
+
 def test_gdn_spans_and_untouched_sample():
     pages = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
     assert w0_step.gdn_spans(pages, torch.tensor([2])).tolist() == [5, 6, -1, 8, 9, -1]

@@ -47,7 +47,11 @@ import torch
 
 def live_count(valid_tokens: torch.Tensor, window: int) -> torch.Tensor:
     """int32[1]: live requests of a uniform step."""
-    return (valid_tokens.to(torch.int32).sum(dtype=torch.int32) // window).reshape(1)
+    # Divided as a one-element tensor: torch_tpu lowers integer arithmetic
+    # between a 0-d tensor and a Python number to i64 while torch types it
+    # int32, and a table derived from it then fails the program call's operand
+    # type check (the traversal's inliner, resource gate B j-13aef01c).
+    return valid_tokens.to(torch.int32).sum(dtype=torch.int32).reshape(1) // window
 
 
 def fill_tables(
@@ -107,7 +111,7 @@ def entry_rows(
     row negated."""
     rows = torch.arange(x.shape[0], dtype=torch.int32, device=x.device)[:, None]
     x = torch.where(rows < live * window, x, torch.zeros_like(x))
-    hit = (plant[0] == PLANT_OPERAND) & (rows == plant[1] * window)
+    hit = (plant[0] == PLANT_OPERAND) & (rows == plant[1:2] * window)
     return torch.where(hit, -x, x)
 
 

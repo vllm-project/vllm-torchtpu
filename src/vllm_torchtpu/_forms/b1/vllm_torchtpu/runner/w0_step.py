@@ -515,6 +515,7 @@ def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
         weights={n: getattr(module, a) for n, a in module.w0_names.items()},
         ops=w0.ops,
     )
+    check_operands(w0.program, args)
     got = outputs_by_role(w0.program.spec, w0.program_op(args))
     rows = got["sink"][: x.shape[0]]
     update_rows_(sink, rows)
@@ -783,6 +784,59 @@ def program_args(spec, *, streams, tables, host, weights, ops) -> list[torch.Ten
         else:
             args.append(ops.scratch[o.name])
     return args
+
+
+def check_operands(program, args: Sequence[torch.Tensor]) -> None:
+    """Refuses an operand list unlike the program's signature in count, dtype
+    or a static dimension, naming each operand: at the program call a
+    mismatch shows only as the traversal's "failed to inline functions in
+    MLIR module". A dimension counts as different only when it is known to
+    differ without a guard, so a symbolic one adds none to the capture; an
+    expert the entry reshapes is compared by its leading dimension and
+    element count."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    from vllm_torchtpu.runner.w0_program import torch_dtype
+
+    def differs(a, b) -> bool:
+        return statically_known_true(a != b)
+
+    def count(dims):
+        n = 1
+        for d in dims:
+            n = n * d
+        return n
+
+    spec = program.spec
+    if len(args) != len(spec.operands):
+        raise RuntimeError(
+            f"{ENV}: {len(args)} operands for the program's {len(spec.operands)}"
+        )
+    reshaped = getattr(program, "reshapes", {})
+    bad = []
+    for o, t in zip(spec.operands, args):
+        if o.shape:
+            shape, dtype = tuple(o.shape), o.dtype
+        else:
+            shape, name = program.kernel_shape(o)
+            shape, dtype = tuple(shape), torch_dtype(name)
+        dims = tuple(t.shape)
+        if o.name in reshaped:
+            wrong = differs(dims[0], shape[0]) or differs(count(dims), count(shape))
+        else:
+            wrong = len(dims) != len(shape) or any(
+                differs(d, w) for d, w in zip(dims, shape)
+            )
+        if t.dtype != dtype or wrong:
+            bad.append(
+                f"{o.name} ({o.role}): {list(dims)} {t.dtype}, the program takes "
+                f"{list(shape)} {dtype}"
+            )
+    if bad:
+        raise RuntimeError(
+            f"{ENV}: {len(bad)} operands unlike the program's signature: "
+            + "; ".join(bad)
+        )
 
 
 def outputs_by_role(spec, outs) -> dict[str, Any]:
