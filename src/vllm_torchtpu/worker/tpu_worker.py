@@ -534,6 +534,13 @@ class TPUWorker(WorkerBase):
             logger.info(msg)
             return kv_cache_memory_bytes
 
+        if getattr(self, "speculative_config", None) is not None:
+            # profile_run compiles the model and sampler programs whose Dynamo
+            # cache entries serving reuses. Dynamo guards on torch's thread
+            # count (GLOBAL_STATE num_threads), so compile them under the
+            # serving count too, as compile_or_warm_up_model does; else
+            # serving misses those entries and recompiles.
+            set_torch_threads_for_runtime()
         # VLLM directive of the percentage of HBM memory the model executor can use
         self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
