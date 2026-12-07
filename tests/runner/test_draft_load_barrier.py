@@ -16,23 +16,24 @@ model load, with vLLM's CPU distributed timeout when it is set, and the CPU
 collective timeout reaches the world group from the same vLLM option. Every
 pipeline stage joins it, not only the last one, which hosts the draft."""
 
-import ast
-import inspect
 import multiprocessing
+import os
 import socket
-import textwrap
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 import torch.distributed as dist
 from vllm.config import ParallelConfig
 
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import tpu_worker
+from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 
 def _run_barrier(world_size, timeout):
@@ -76,22 +77,87 @@ def test_the_world_group_gets_the_cpu_timeout_only_when_set(seconds):
     assert tpu_worker._world_group_init_kwargs(config) == expected
 
 
-def test_init_device_hands_the_timeout_to_the_world_group():
-    """init_device passes the helper's arguments to init_distributed_environment;
-    without them the world TCPStore keeps torch's 30 min default. The world
+def _world_group_init(seconds):
+    """Run TPUWorker.init_device on CPU for a one-rank engine whose
+    --cpu-distributed-timeout-seconds is `seconds`. Returns the keyword
+    arguments of its init_distributed_environment call, and whether the
+    worker's vLLM config was the current one during that call."""
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.parallel_config = ParallelConfig(
+        tensor_parallel_size=1,
+        numa_bind=False,
+        cpu_distributed_timeout_seconds=seconds,
+    )
+    worker.rank = 0
+    worker.local_rank = 0
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+
+    current = []
+    calls = []
+
+    @contextmanager
+    def set_current_vllm_config(vllm_config):
+        current.append(vllm_config)
+        try:
+            yield
+        finally:
+            current.pop()
+
+    def init_distributed_environment(**kwargs):
+        calls.append((kwargs, current == [worker.vllm_config]))
+
+    backend = MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo"))
+    with (
+        patch.dict(os.environ),
+        patch("vllm.platforms.current_platform", backend),
+        patch.object(tpu_worker, "set_current_vllm_config", set_current_vllm_config),
+        patch.object(
+            tpu_worker, "init_distributed_environment", init_distributed_environment
+        ),
+        patch.object(
+            tpu_worker, "pcp_topology_order", side_effect=lambda *_, **__: nullcontext()
+        ),
+        patch.object(tpu_worker, "ensure_model_parallel_initialized"),
+        patch.object(
+            tpu_worker,
+            "get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch.object(tpu_worker, "TPUModelRunner"),
+        patch.object(tpu_worker.vllm_utils, "report_usage_stats"),
+    ):
+        for key in (
+            "DEBUG_TPU_LOCAL_RANK_OFFSET",
+            "LOCAL_WORLD_SIZE",
+            "TPU_LOCAL_RANK_OFFSET",
+            "TPU_MULTIHOST_BACKEND",
+            "TPU_VISIBLE_DEVICE_PATHS",
+            "VLLM_TPU_DEVICE_ORDER",
+        ):
+            os.environ.pop(key, None)
+        worker.init_device()
+    (call,) = calls
+    return call
+
+
+@pytest.mark.parametrize("seconds", [None, 10800])
+def test_init_device_hands_the_timeout_to_the_world_group(seconds):
+    """init_device passes vLLM's CPU timeout to init_distributed_environment,
+    with the worker's vLLM config current, and no timeout when the option is
+    unset, so the world TCPStore keeps torch's 30 min default. The world
     group's gloo cpu_group takes its timeout from the vLLM config either way
     (the two-rank test below)."""
-    source = textwrap.dedent(inspect.getsource(tpu_worker.TPUWorker.init_device))
-    calls = [
-        node
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "init_distributed_environment"
-    ]
-    assert len(calls) == 1
-    unpacked = [ast.unparse(kw.value) for kw in calls[0].keywords if kw.arg is None]
-    assert unpacked == ["_world_group_init_kwargs(self.parallel_config)"]
+    kwargs, config_current = _world_group_init(seconds)
+    if seconds is None:
+        assert "timeout" not in kwargs
+    else:
+        assert kwargs["timeout"] == timedelta(seconds=seconds)
+    assert kwargs["backend"] == "gloo"
+    assert config_current
 
 
 class _Spec:
@@ -139,30 +205,98 @@ def test_no_draft_load_barrier_without_a_hidden_state_drafter(method):
     assert hosts_draft == [False] * 8
 
 
-def test_load_model_reaches_the_barrier_outside_the_drafter_branch():
-    """load_model must reach the barrier on every rank: not inside the
-    `if self._is_async_drafter:` branch, which only the last stage takes."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TPUModelRunner.load_model)))
-    parents = {
-        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
-    }
-    names = {"_draft_load_barrier", "_maybe_draft_load_barrier"}
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr in names
-    ]
-    assert calls, "load_model no longer reaches the draft load barrier"
-    for call in calls:
-        node = call
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, ast.If):
-                assert "_is_async_drafter" not in ast.unparse(node.test), (
-                    "the draft load barrier is gated on this stage hosting a draft"
-                )
+class _AfterTheDrafter(Exception):
+    """Raised by load_model's first call after the drafter block."""
+
+
+def _load_model_steps(monkeypatch, method, pp_is_last):
+    """Run TPUModelRunner.load_model on CPU for one stage of a two-stage
+    pipeline, with a stub model loader, until the first call after the
+    drafter block. Returns the order of the target load, the draft load
+    barrier and the draft load. The runner's own drafter predicates decide
+    which stage hosts the draft."""
+    steps = []
+    real_device = torch.device
+    # CPU-only CI runs without torch_tpu registering the "tpu" device backend.
+    monkeypatch.setattr(
+        torch,
+        "device",
+        lambda dev, *args, **kwargs: (
+            real_device("cpu") if dev == "tpu" else real_device(dev, *args, **kwargs)
+        ),
+    )
+
+    def load_target(**_):
+        steps.append("target load")
+        return torch.nn.Linear(1, 1)
+
+    def after_the_drafter(_vllm_config):
+        raise _AfterTheDrafter
+
+    loader = SimpleNamespace(load_model=load_target)
+    monkeypatch.setattr(tpu_runner, "get_tpu_quantization_config", lambda _: None)
+    monkeypatch.setattr(tpu_runner, "get_model_loader", lambda _: loader)
+    monkeypatch.setattr(
+        tpu_runner, "set_vllm_model_wrapper_context", lambda **_: nullcontext()
+    )
+    monkeypatch.setattr(
+        tpu_runner, "set_current_vllm_config", lambda *_, **__: nullcontext()
+    )
+    monkeypatch.setattr(
+        tpu_runner.moe_skip_policy, "bf16_policy_scope", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(tpu_runner.expert_placement, "reset_model_state", lambda: None)
+    monkeypatch.setattr(tpu_runner, "validate_online_fp8", lambda *_: None)
+    monkeypatch.setattr(
+        tpu_runner.dp_vocab_parallel, "check_layers_sharded_over_dp", lambda _: False
+    )
+    monkeypatch.setattr(
+        tpu_runner.rope_in_graph_flag, "in_graph_enabled", after_the_drafter
+    )
+
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.device_config = SimpleNamespace(device=None)
+    runner.vllm_config = SimpleNamespace(
+        device_config=None, quant_config=None, additional_config={}
+    )
+    runner.model_config = SimpleNamespace(quantization=None)
+    runner.load_config = None
+    runner.mesh = None
+    runner.lora_config = None
+    runner.is_pooling_model = False
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=2)
+    runner.speculative_config = None if method is None else _Spec(method)
+    runner._pp_is_last = pp_is_last
+    runner.drafter = SimpleNamespace()
+    runner._get_sampling_generator = lambda: None
+    runner._resolve_bf16_moe_skip_policy = lambda: None
+    runner._prompt_logprobs_unsupported_reason = lambda: None
+    runner._draft_load_barrier = lambda: steps.append("barrier")
+    runner._load_async_drafter = lambda: steps.append("draft load")
+    runner._relayout_tables = lambda _model: None
+    with pytest.raises(_AfterTheDrafter):
+        TPUModelRunner.load_model(runner)
+    return steps
+
+
+@pytest.mark.parametrize("method", ["mtp", "dflash"])
+@pytest.mark.parametrize("pp_is_last", [False, True], ids=["first", "last"])
+def test_load_model_meets_at_the_barrier_on_every_stage_before_the_draft_load(
+    monkeypatch, method, pp_is_last
+):
+    """Every stage reaches the barrier after its target load, the stage that
+    hosts no draft included: a world-group barrier that only the last stage
+    entered would wait for stages that never arrive. The last stage reaches it
+    before the draft load, whose group creation is what the barrier aligns."""
+    steps = _load_model_steps(monkeypatch, method, pp_is_last)
+    assert steps == ["target load", "barrier"] + (["draft load"] if pp_is_last else [])
+
+
+@pytest.mark.parametrize("method", [None, "ngram"])
+def test_load_model_skips_the_barrier_without_a_hidden_state_drafter(
+    monkeypatch, method
+):
+    assert _load_model_steps(monkeypatch, method, pp_is_last=True) == ["target load"]
 
 
 # The failure the barrier fixes, on two gloo ranks. torch_tpu's new_group,
