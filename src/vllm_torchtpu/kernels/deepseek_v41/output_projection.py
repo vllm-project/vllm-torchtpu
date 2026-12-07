@@ -615,6 +615,14 @@ PAIR_WINDOW_CHUNKS = 4
 PAIR_COLLECTIVE_ID = 3
 
 
+def pair_head_columns(half: int, features: int = 8192, groups: int = 8):
+    """(first, last) wo_a columns of ``fused_output_projection_pair``'s
+    ``wa_head`` for the core of ``half``."""
+    width = features // groups
+    first = half * (groups // 2) * width
+    return first, first + width
+
+
 def is_pair_supported(
     x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
 ) -> bool:
@@ -622,9 +630,16 @@ def is_pair_supported(
     return x.shape[0] <= PAIR_MAX_ROWS and is_supported(x, wa, sa, wb, sb)
 
 
-def _pair_kernel(
+def _pair_kernel(ids, x, *refs, staged):
+    # ``staged``: the first wo_a group comes in as a VMEM operand after x.
+    wa_head, refs = (refs[0], refs[1:]) if staged else (None, refs)
+    _pair_body(ids, x, wa_head, *refs)
+
+
+def _pair_body(
     ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
     x,  # HBM [T, 64, 512] bf16, this core's rows
+    wa_head,  # VMEM [4096, width] fp8: this half's first wo_a group, or None
     wa,  # HBM [4096, 8192] fp8
     sa,  # HBM [1, 8192] f32
     wb,  # HBM [8192, 5120] fp8
@@ -750,7 +765,9 @@ def _pair_kernel(
         _mxu_matmul(
             accs,
             lambda r, k: qa[slot, r, k],
-            lambda k, c: wab[wslot, k, c],
+            (lambda k, c: wa_head[k, c])
+            if (wa_head is not None and j == 0)
+            else (lambda k, c: wab[wslot, k, c]),
             wab.shape[1] // MXU_TILE,
             epilogue,
             quant,
@@ -774,12 +791,15 @@ def _pair_kernel(
         pl.semaphore_signal(barrier, 1, **peer)
         sa_copy.start()
         x_copy(0).start()
-        wa_copy(0, 0).start()
+        if wa_head is None:
+            wa_copy(0, 0).start()
         for j in range(1, groups):
             x_copy(j).start()
         sb_copy.start()
-        for j in range(1, group_depth):
-            wa_copy(j, j).start(priority=WEIGHT_PRIORITY)
+        # With group 0 staged, its ring slot is free: groups 1 .. depth start
+        # at entry, and group depth's refill after group 0 is not needed.
+        for j in range(1, group_depth + int(wa_head is not None)):
+            wa_copy(j, j % group_depth).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if span > tokens:
             for h in range(2):
@@ -793,12 +813,13 @@ def _pair_kernel(
         sa_copy.wait()
 
     with jax.named_scope("op_a_first"):
-        wa_copy(0, 0).wait()
+        if wa_head is None:
+            wa_copy(0, 0).wait()
         project_a(0, 0, 0)
         y_send(0).start()
         wait_rows(1)
         quantize_a(1, 1)
-    if group_depth < groups:
+    if group_depth < groups and wa_head is None:
         wa_copy(group_depth, 0).start(priority=WEIGHT_PRIORITY)
     issue_b(0)
 
@@ -904,12 +925,15 @@ def fused_output_projection_pair(
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
     ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
+    wa_head: jax.Array | None = None,  # [4096, 1024] fp8 (pair_head_columns)
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
     rows: each takes half of the wo_a groups and half of wo_b's columns for
     both cores' rows. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights."""
+    indexes; the two cores of a pair hold the same weights. ``wa_head``, if
+    given, is this core's half's first wo_a group, read from VMEM (XLA copies
+    it in ahead of the call) instead of streamed."""
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
@@ -930,12 +954,21 @@ def fused_output_projection_pair(
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     group_depth = min(GROUP_DEPTH, groups)
+    staged = wa_head is not None
+    # The staged group's ring slot takes group depth's copy at entry.
+    assert group_depth < groups or not staged
+    assert not staged or (
+        wa_head.shape == (reduction, width) and wa_head.dtype == wa.dtype
+    ), "wa_head must be pair_head_columns of this half"
+    head_args = (wa_head,) if staged else ()
     return pl.pallas_call(
-        _pair_kernel,
+        functools.partial(_pair_kernel, staged=staged),
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
+            in_specs=[pl.BlockSpec(memory_space=hbm)]
+            + [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(head_args)
+            + [pl.BlockSpec(memory_space=hbm)] * (len(inputs) - 1),
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
                 pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
@@ -967,4 +1000,4 @@ def fused_output_projection_pair(
             vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES,
         ),
         name="fused_output_projection_pair",
-    )(ids.astype(jnp.int32).reshape(2), *inputs)[:tokens]
+    )(ids.astype(jnp.int32).reshape(2), inputs[0], *head_args, *inputs[1:])[:tokens]

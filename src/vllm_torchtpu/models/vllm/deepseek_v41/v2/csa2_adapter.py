@@ -739,6 +739,7 @@ def _project_out_pairs(
     wb: jax.Array,
     sb: jax.Array,
     ids: jax.Array,
+    wa_head: jax.Array | None,
 ) -> jax.Array:
     # One EP rank's ``_project_out``; in decode-sized steps the work is split
     # with the chip-mate ``ids`` names. Every rank runs the same token bucket
@@ -746,7 +747,7 @@ def _project_out_pairs(
     sa, sb = sa.reshape(-1), sb.reshape(-1)
     if output_projection.is_pair_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection_pair(
-            output, wa, sa, wb, sb, ids.reshape(-1)
+            output, wa, sa, wb, sb, ids.reshape(-1), wa_head
         )
     return _project_out(output, wa, sa, wb, sb)
 
@@ -1252,11 +1253,13 @@ def chip_pair_ids() -> tuple[int, int]:
 # would re-register the same op name while serving.
 @functools.cache
 def build_project_out_pairs():
-    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2]) ->
-    project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
+    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2], wa_head)
+    -> project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
     splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
-    ``ids`` is the rank's ``chip_pair_ids``. Every EP rank calls it in the
-    same order. Build it outside a trace: it builds the EP mesh."""
+    ``ids`` is the rank's ``chip_pair_ids``; ``wa_head`` is its half's first
+    wo_a group (``output_projection.pair_head_columns``), which the split
+    kernel reads from VMEM. Every EP rank calls it in the same order. Build it
+    outside a trace: it builds the EP mesh."""
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import jax_op
 
@@ -1265,7 +1268,7 @@ def build_project_out_pairs():
     mesh, groups = ep_mesh_and_chip_groups()
     axis = mesh.axis_names[0]
     rows, rows3 = P(axis, None), P(axis, None, None)
-    specs = (rows3,) + (rows,) * 5
+    specs = (rows3,) + (rows,) * 6
 
     # jax_op reads the annotations.
     def project(
@@ -1275,6 +1278,7 @@ def build_project_out_pairs():
         wb: jax.Array,
         sb: jax.Array,
         ids: jax.Array,
+        wa_head: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
             _project_out_pairs,
@@ -1282,7 +1286,7 @@ def build_project_out_pairs():
             in_specs=specs,
             out_specs=rows,
             check_vma=False,
-        )(output, wa, sa, wb, sb, ids)
+        )(output, wa, sa, wb, sb, ids, wa_head)
 
     op = jax_op(
         "pallas::dsv41v2_csa2_project_out_pairs",
@@ -1292,7 +1296,7 @@ def build_project_out_pairs():
         output_partition_specs=rows,
     )
     op.register_fake(
-        lambda x, wa, sa, wb, sb, ids: x.new_empty((x.shape[0], wb.shape[1]))
+        lambda x, wa, sa, wb, sb, ids, wa_head: x.new_empty((x.shape[0], wb.shape[1]))
     )
     logger.info("[DSV41] Output projection split over chip pairs %s", groups)
     return op

@@ -552,7 +552,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention output projection: each runs half of the wo_a groups and half
     # of wo_b's columns for both cores' rows, so a core streams half of the
     # weights (fused_output_projection_pair). Same outputs as the replicated
-    # projection; no extra HBM. Every rank must run the same token bucket.
+    # projection. Each paired layer keeps a 4 MB copy of its half's first wo_a
+    # group, which the kernel reads from VMEM. Every rank must run the same
+    # token bucket.
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),

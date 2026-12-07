@@ -22,6 +22,7 @@ from vllm.models.deepseek_v41 import attention as upstream
 from vllm.models.deepseek_v41 import compressor as compressor_upstream
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
+from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.mla import paged_swa
 from vllm_torchtpu.layers.adapter.linear_common import (
@@ -2245,6 +2246,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._assert_o_proj_supported()
         tp_size = get_tensor_model_parallel_world_size()
         self._q_projection_rope_op = None
+        if self._oproj_pairs_op is not None:
+            self._stage_oproj_head()
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
@@ -2320,6 +2323,20 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self.register_buffer("_oproj_pair_ids", ids, persistent=False)
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+        self._stage_oproj_head()
+
+    def _stage_oproj_head(self) -> None:
+        """The paired output projection's ``wa_head``: a copy of this core's
+        half's first wo_a group, rebuilt whenever wo_a is (re)loaded or
+        paired."""
+        half = csa2_adapter.chip_pair_ids()[1]
+        first, last = output_projection.pair_head_columns(
+            half, self.wo_a.weight.shape[1]
+        )
+        head = self.wo_a.weight[:, first:last].contiguous()
+        if head.device.type == "tpu":
+            synchronize_tensors([head])
+        self.register_buffer("_wo_a_head", head, persistent=False)
 
     def pair_q_projection(self) -> None:
         """Split decode steps' fused Q-B projection with the chip-mate
@@ -2434,6 +2451,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.wo_b.weight,
                     self.wo_b.weight_scale.reshape(1, -1),
                     self._oproj_pair_ids,
+                    self._wo_a_head,
                 )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(
