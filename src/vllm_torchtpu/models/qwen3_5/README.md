@@ -74,8 +74,12 @@ vLLM's path unless the setting is `true`.
   `ops/fused_qk_norm_rope.py`), in every attention layer including the MTP
   draft's.
 - **Numerics:** the normed q and k are rounded to the activation dtype and
-  rotated in f32, as main's eager norm and TPU rope do. On the host, the
-  fused projection equals the eager one bit for bit.
+  rotated in f32, as main's eager norm and TPU rope do. On the host, v and
+  the gate equal the eager path's bit for bit; q and k may differ in at most
+  1 element in 2,048 (at least 4), each by at most 4 bf16 steps of the
+  tensor's largest magnitude. The kernel's f32 norm (XLA:CPU) and torch's
+  differ in the last few bits, so a value next to a bf16 rounding tie can
+  round one step apart on the two paths.
 - **When a layer keeps the eager path:** the attention has no output gate,
   the rope is not NeoX style, the rope cache is narrower than the rotary
   dims, the rotary width is odd, the head dim is not a multiple of 128, or
