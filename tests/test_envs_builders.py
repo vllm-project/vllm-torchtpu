@@ -301,34 +301,15 @@ def test_tpu_kv_reshard_transport_rejects_non_raiden(monkeypatch, raw):
         _ = envs.TPU_KV_RESHARD_TRANSPORT
 
 
-@pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", "on", " On "])
-def test_env_override_does_not_premap_host_buffer_for_raiden_cache_manager(
-    monkeypatch, raw
-):
-    """Raiden XlaHostMemoryAllocator directly DMA-maps its own host buffers on
-    libtpu >= 0.0.47, so TPU_USE_RAIDEN_KV_CACHE_MANAGER no longer defaults
-    TPU_PREMAPPED_BUFFER_SIZE to 16 GiB/worker."""
-    from vllm_torchtpu import env_override
-
-    monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
-    monkeypatch.delitem(
-        vars(envs), "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", raising=False
-    )
-    env_mock = {
-        "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES": "0",
-        "TPU_USE_RAIDEN_KV_CACHE_MANAGER": raw,
-    }
-    with patch.dict(os.environ, env_mock, clear=True):
-        importlib.reload(env_override)
-        assert "TPU_PREMAPPED_BUFFER_SIZE" not in os.environ
-
-
-@pytest.mark.parametrize("raw", [None, "0", "false", ""])
-def test_env_override_skips_premapped_buffer_without_raiden_cache_manager(
-    monkeypatch, raw
-):
-    """TPU_KV_RESHARD_TRANSPORT=raiden alone (its default) no longer enables the
-    premapped pool, so single-host engines keep torch_tpu's default."""
+@pytest.mark.parametrize(
+    "raw",
+    ["1", "true", "TRUE", "yes", "on", " On ", "0", "false", "", None],
+)
+def test_env_override_leaves_premapped_buffer_size_unset(monkeypatch, raw):
+    """env_override leaves TPU_PREMAPPED_BUFFER_SIZE unset across all
+    TPU_USE_RAIDEN_KV_CACHE_MANAGER spellings because Raiden's
+    XlaHostMemoryAllocator directly DMA-maps its host buffers via
+    PJRT_Client_DmaMap()."""
     from vllm_torchtpu import env_override
 
     monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)

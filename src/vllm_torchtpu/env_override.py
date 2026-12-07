@@ -75,7 +75,7 @@ os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 # enabled. With recent tpu-sync-torch builds on libtpu >= 0.0.47, Raiden's
 # XlaHostMemoryAllocator::Allocate() directly calls mmap() +
 # MADV_POPULATE_WRITE + PJRT_Client_DmaMap() for every host staging buffer and
-# bypasses PremappedMemoryManager. Explicit user overrides are still preserved.
+# bypasses PremappedMemoryManager.
 
 
 # Per-tensor-core VMEM capacity by TPU family (used to set the SC-offload

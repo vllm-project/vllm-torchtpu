@@ -107,14 +107,13 @@ def get_stage3_test_registration_delay_s() -> float:
 def get_raiden_pool_staging_leases() -> int:
     """Concurrent pool-reshard transfers to provision bounded host staging for.
 
-    The Raiden pool-reshard path used to shadow each rank's whole device KV
-    pool in host memory; with an auto-sized pool that shadow (~25-30 GB/rank)
-    overflows libtpu's 16 GiB premapped pool and D2H/H2D silently fall back to
-    the staged-copy slow path (2-4x slower transfers, see
-    RESHARD_BOUNDED_STAGING_DESIGN.md). With N > 0 the connector asks tpu-sync
-    for a bounded staging arena per KV storage of N x the distinct blocks one
-    transfer touches on that storage (pages per max-length request plus one
-    state block per GDN group sharing it), leased per transfer. 0 keeps the
+    Raiden's pool-reshard path allocates DMA-mapped host staging arenas
+    directly via ``PJRT_Client_DmaMap()``. Shadowing an entire auto-sized
+    device KV pool in host memory consumes ~25-30 GB of pinned host DRAM per
+    rank. With N > 0, the connector asks tpu-sync for a bounded staging arena
+    per KV storage sized to N x the distinct blocks one transfer touches on
+    that storage (pages per max-length request plus one state block per GDN
+    group sharing it), leased per transfer to cap host DRAM usage. 0 keeps the
     full host mirror.
     """
     return envs.TPU_RAIDEN_POOL_STAGING_LEASES
