@@ -1026,6 +1026,34 @@ def cat_aligned(parts, columns: int = 1, tile: int = REPACK_TILE) -> np.ndarray:
     return out
 
 
+def _compressed_slot_grid(layout, dst_block: int, ratio: int) -> tuple[int, int, int]:
+    """Return ``(member_rows, physical_slots, halves)`` for ``layout``."""
+    member_rows = dst_block // (2 * ratio)
+    physical_slots = dst_block // member_rows if member_rows > 0 else 0
+    width = int(getattr(layout, "compressed_width", 0) or 0)
+    halves = 1
+    if (
+        physical_slots > 0
+        and layout.compressed_slots > physical_slots
+        and width >= 256
+        and width % 128 == 0
+    ):
+        candidate_halves = width // 128
+        flag_on = False
+        if layout.compressed_slots != physical_slots * candidate_halves:
+            try:
+                from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+                flag_on = bool(envs.QWEN4_EXP_PACK_COMPRESSED_K_128)
+            except ImportError:
+                flag_on = False
+        if flag_on or layout.compressed_slots == physical_slots * candidate_halves:
+            halves = candidate_halves
+    if physical_slots <= 0 or layout.compressed_slots > physical_slots * halves:
+        raise ValueError("Packed compressed members overflow the page")
+    return member_rows, physical_slots, halves
+
+
 def compressed_destinations(
     layout, dst_owner: dict[str, int], dst_block: int, ratio: int
 ) -> dict[str, tuple[int, int]]:
@@ -1034,21 +1062,76 @@ def compressed_destinations(
     Unpacked, every owner has its own group at offset 0. Packed
     (``layout.compressed_slots`` > 1), member ``s`` of a group named after
     its first member stores its ``dst_block // (2 * ratio)`` pair rows at
-    kernel pages ``[s * main_kernel_pages, (s + 1) * main_kernel_pages)``,
-    i.e. rows ``[s * member_rows, (s + 1) * member_rows)`` of the page.
+    row slot ``s % physical_slots`` (rows ``[row_slot * member_rows,
+    (row_slot + 1) * member_rows)`` of the page), using lane half
+    ``s // physical_slots`` when ``QWEN4_EXP_PACK_COMPRESSED_K_128`` is on.
     """
-    member_rows = dst_block // (2 * ratio)
     out: dict[str, tuple[int, int]] = {}
     if layout.compressed_owners:
-        if member_rows * layout.compressed_slots > dst_block:
-            raise ValueError("Packed compressed members overflow the page")
+        member_rows, physical_slots, halves = _compressed_slot_grid(
+            layout, dst_block, ratio
+        )
+        max_slots = physical_slots * halves
         for prefix, owner, slot in layout.compressed_owners:
-            out[prefix + ".compressed_k"] = (dst_owner[owner], slot * member_rows)
+            if slot < 0 or slot >= max_slots:
+                raise ValueError("Packed compressed members overflow the page")
+            row_slot = slot % physical_slots
+            out[prefix + ".compressed_k"] = (dst_owner[owner], row_slot * member_rows)
     else:
         for name, gi in dst_owner.items():
             if owner_kind(name) == "compressed":
                 out[name] = (gi, 0)
     return out
+
+
+def compressed_lane_halves(layout, dst_block: int, ratio: int) -> dict[str, int]:
+    """Each compressed-key owner's 128-lane half (0 or 1) under
+    ``QWEN4_EXP_PACK_COMPRESSED_K_128``; empty when compressed rows are whole.
+    """
+    if not getattr(layout, "compressed_owners", ()):
+        return {}
+    _, physical_slots, halves = _compressed_slot_grid(layout, dst_block, ratio)
+    if halves <= 1:
+        return {}
+    return {
+        prefix + ".compressed_k": int(slot) // physical_slots
+        for prefix, _, slot in layout.compressed_owners
+    }
+
+
+def compressed_slot_pairs(
+    dst_compressed: dict, halves: dict[str, int]
+) -> tuple[tuple[tuple[object, int], str | None, str | None], ...]:
+    """Group staged 128-lane compressed-key members by shared ``(group, offset)``
+    into ``((group, offset), half0_owner | None, half1_owner | None)``."""
+    if not halves:
+        return ()
+    by_dest: dict[tuple[object, int], list[str | None]] = {}
+    for name, dest in dst_compressed.items():
+        half = int(halves.get(name, 0))
+        if half not in (0, 1):
+            raise ValueError(f"compressed-key {name} has invalid lane half {half}")
+        pair = by_dest.setdefault(dest, [None, None])
+        if pair[half] is not None:
+            raise ValueError(
+                f"compressed-key destination {dest} has duplicate half {half}: "
+                f"{pair[half]} and {name}"
+            )
+        pair[half] = name
+    return tuple((dest, pair[0], pair[1]) for dest, pair in by_dest.items())
+
+
+def copy_whole_sources(src, columns: int) -> np.ndarray:
+    """Wrap whole-row copy staging indices ``src`` for ``copy_src``.
+
+    ``columns == 1``: 1-D ``[n]`` unchanged. ``columns == 2`` (128-lane packed
+    compressed keys): ``[n, 2]`` with column 1 = ``-1``, marking a whole-row
+    256-lane copy (ring, PLE, or main-KV draft-gap zero-fill).
+    """
+    arr = np.asarray(src, dtype=np.int64)
+    if columns <= 1:
+        return arr
+    return np.stack([arr, np.full(len(arr), -1, dtype=np.int64)], axis=1)
 
 
 def main_pairs(layout) -> dict[str, tuple[str, ...]]:
@@ -1661,8 +1744,27 @@ def make_repack(
             # Main KV: the rank's head pair to slot 0, the other slots zero.
             pair = gather_u8(main_src)[:, 2 * kv_head : 2 * kv_head + 2]
             main = jnp.concatenate([pair, jnp.zeros_like(pair)], axis=1)
-        # Compressed keys, rings + tags, PLE state: bytes unchanged.
-        copies = gather_u8(copy_src)
+        # Compressed keys, rings + tags, PLE state: bytes unchanged (1-D
+        # copy_src), or 128-lane half-row merge under
+        # QWEN4_EXP_PACK_COMPRESSED_K_128 (2-D copy_src [n, 2]: column 1 >= 0
+        # places half-1's staging lanes [0, 128) into pool lanes [128, 256);
+        # column 1 < 0 preserves all 256 lanes of column 0 for ring/PLE/zeros).
+        if copy_src.ndim == 2:
+            nc = copy_src.shape[0]
+            half_lanes = ROW_LANES // 2
+            s0 = copy_src[:, 0]
+            s1 = copy_src[:, 1]
+            whole = s1 < 0
+            gathered = gather_u8(jnp.concatenate([s0, jnp.maximum(s1, 0)]))
+            r0, r1 = gathered[:nc], gathered[nc:]
+            hi = jnp.where(
+                whole[:, None, None],
+                r0[:, :, half_lanes:],
+                r1[:, :, :half_lanes],
+            )
+            copies = jnp.concatenate([r0[:, :, :half_lanes], hi], axis=2)
+        else:
+            copies = gather_u8(copy_src)
         if has_gdn and compact_gdn is not None:
             s, d = src_gdn, dst_gdn
             stage_rows, _ = compact_gdn
@@ -2564,9 +2666,33 @@ class _DraftGap:
         if name.startswith("mtp."):
             self.landed += int(rows)
 
-    def emit(self, copy_s, copy_d) -> None:
+    def mask_half(
+        self, name: str, s: np.ndarray, d: np.ndarray, tokens
+    ) -> np.ndarray:
+        """Zero-fill ``s`` (to staging null row 0) for draft-gap tokens when
+        ``name`` shares a 128-lane packed compressed row with a partner."""
+        if not name.startswith("mtp."):
+            return s
+        if self.end <= 0:
+            self.landed += len(d)
+            return s
+        t = tokens()
+        if len(t) != len(d):
+            raise AssertionError(
+                f"draft gap of {name}: {len(t)} tokens for {len(d)} rows"
+            )
+        below = t < self.end
+        if self.start > 0:
+            kept = below & (t < self.start)
+            self.cached += int(kept.sum())
+            below = below & (t >= self.start)
+        self.zeroed += int(below.sum())
+        self.landed += int(len(d) - below.sum())
+        return np.where(below, 0, s)
+
+    def emit(self, copy_s, copy_d, columns: int = 1) -> None:
         for d in self.zero_rows:
-            copy_s.append(np.zeros(len(d), dtype=np.int64))
+            copy_s.append(copy_whole_sources(np.zeros(len(d), dtype=np.int64), columns))
             copy_d.append(d)
 
 
@@ -2603,6 +2729,10 @@ class StagedConsumer:
     # QWEN4_EXP_PACK_MAIN_KV: main-KV owner -> its members in head-slot order
     # (layout.main_owners), set by __init__; unpaired without it.
     _main_pairs: "dict[str, tuple[str, ...]]" = types.MappingProxyType({})
+    # QWEN4_EXP_PACK_COMPRESSED_K_128: compressed-key owner -> lane half (0/1)
+    # and shared-row pairs, set by __init__; empty without 128-lane packing.
+    _compressed_halves: "dict[str, int]" = types.MappingProxyType({})
+    _compressed_pairs: "tuple[tuple[tuple[object, int], str | None, str | None], ...]" = ()
     # QWEN4_EXP_PD_REPACK_L2, set by __init__; off for shells unless set.
     _repack_l2 = False
     _op_l2 = None
@@ -2765,6 +2895,9 @@ class StagedConsumer:
         self._dst_compressed = compressed_destinations(
             decode_layout, self._dst_owner, self.dst_block, self.ratio
         )
+        raw_halves = compressed_lane_halves(
+            decode_layout, self.dst_block, self.ratio
+        )
         # Main KV under VLLM_TPU_QSA_MAIN_KV_DCP (the draft's with
         # VLLM_TPU_QSA_MTP_KV_DCP) and compressed keys under
         # VLLM_TPU_QSA_COMPRESSED_DCP: each rank lands only the rows it owns.
@@ -2807,6 +2940,12 @@ class StagedConsumer:
         self._dst_compressed = {
             n: v for n, v in self._dst_compressed.items() if n not in missing
         }
+        self._compressed_halves = {
+            n: h for n, h in raw_halves.items() if n in self._dst_compressed
+        }
+        self._compressed_pairs = compressed_slot_pairs(
+            self._dst_compressed, self._compressed_halves
+        )
         # A speculative state table holds the committed state, then K
         # speculative checkpoints; the connector hands the repack only the
         # committed entry (_Stage3TransferGroup.transfer_pages).
@@ -3301,6 +3440,29 @@ class StagedConsumer:
         shape; else 1."""
         return 2 if self._main_pairs else 1
 
+    def _compressed_slot_pairs(self):
+        pairs = self._compressed_pairs
+        if pairs or not self._compressed_halves:
+            return pairs
+        return compressed_slot_pairs(self._dst_compressed, self._compressed_halves)
+
+    def _copy_columns(self) -> int:
+        """Source columns of ``copy_src``: 2 under 128-lane compressed packing, else 1."""
+        return 2 if self._compressed_halves else 1
+
+    def _pair_split_rank(self, m0: str | None, m1: str | None) -> "RankSlice | None":
+        if (
+            m0 is not None
+            and m1 is not None
+            and (m0 in self._dcp_owners) != (m1 in self._dcp_owners)
+        ):
+            raise ValueError(
+                f"128-lane compressed pair ({m0}, {m1}) disagrees on DCP split"
+            )
+        lead = m0 if m0 is not None else m1
+        assert lead is not None
+        return self._split_rank(lead)
+
     def indices(
         self,
         src_pages,
@@ -3337,30 +3499,70 @@ class StagedConsumer:
             draft_zero_until if draft_zero_until > skip_tokens else 0,
             draft_cached_until,
         )
-        for name, (gi, offset) in self._dst_compressed.items():
-            split = self._split_rank(name)
-            s, d = compressed_rows_np(
-                num_tokens,
-                self.ratio,
-                src_pages[name],
-                self.src_block,
-                dst_tables[gi],
-                self.dst_block,
-                start=skip_tokens,
-                src_first=first[self._src_owner[name]],
-                dst_offset=offset,
-                rank=split,
-            )
-            s, d = gap.split(
-                name,
-                s,
-                d,
-                lambda split=split: pair_tokens_np(
-                    num_tokens, self.ratio, skip_tokens, self.dst_block, split
-                ),
-            )
-            copy_s.append(s)
-            copy_d.append(d)
+        copy_cols = self._copy_columns()
+        if copy_cols == 1:
+            for name, (gi, offset) in self._dst_compressed.items():
+                split = self._split_rank(name)
+                s, d = compressed_rows_np(
+                    num_tokens,
+                    self.ratio,
+                    src_pages[name],
+                    self.src_block,
+                    dst_tables[gi],
+                    self.dst_block,
+                    start=skip_tokens,
+                    src_first=first[self._src_owner[name]],
+                    dst_offset=offset,
+                    rank=split,
+                )
+                s, d = gap.split(
+                    name,
+                    s,
+                    d,
+                    lambda split=split: pair_tokens_np(
+                        num_tokens, self.ratio, skip_tokens, self.dst_block, split
+                    ),
+                )
+                copy_s.append(s)
+                copy_d.append(d)
+        else:
+            for (gi, offset), m0, m1 in self._compressed_slot_pairs():
+                split = self._pair_split_rank(m0, m1)
+
+                def pair_toks(split=split):
+                    return pair_tokens_np(
+                        num_tokens, self.ratio, skip_tokens, self.dst_block, split
+                    )
+
+                d = compressed_dst_np(
+                    num_tokens,
+                    self.ratio,
+                    dst_tables[gi],
+                    self.dst_block,
+                    start=skip_tokens,
+                    dst_offset=offset,
+                    rank=split,
+                )
+                cols = []
+                for member in (m0, m1):
+                    if member is None:
+                        cols.append(np.zeros(len(d), dtype=np.int64))
+                        continue
+                    sm, _ = compressed_rows_np(
+                        num_tokens,
+                        self.ratio,
+                        src_pages[member],
+                        self.src_block,
+                        dst_tables[gi],
+                        self.dst_block,
+                        start=skip_tokens,
+                        src_first=first[self._src_owner[member]],
+                        dst_offset=offset,
+                        rank=split,
+                    )
+                    cols.append(gap.mask_half(member, sm, d, pair_toks))
+                copy_s.append(np.stack(cols, axis=1))
+                copy_d.append(d)
         for name, gi in self._dst_owner.items():
             kind = owner_kind(name)
             if kind == "compressed":
@@ -3403,20 +3605,20 @@ class StagedConsumer:
                     self.dst_block,
                     min(self.src_block, self.dst_block),
                 )
-                copy_s.append(np.asarray(s, dtype=np.int64))
+                copy_s.append(copy_whole_sources(s, copy_cols))
                 copy_d.append(np.asarray(d, dtype=np.int64))
                 gap.count(name, len(d))
         for name in self._gdn_names:
             gdn_s.append(src_pages[name][0])
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
-        gap.emit(copy_s, copy_d)
+        gap.emit(copy_s, copy_d, copy_cols)
         self.last_draft_rows = (gap.landed, gap.zeroed)
         self.last_draft_cached = gap.cached
 
         return (
             _cat(main_s, self._main_columns()),
             _cat(main_d),
-            _cat(copy_s),
+            _cat(copy_s, copy_cols),
             _cat(copy_d),
             np.asarray(gdn_s, dtype=np.int64),
             np.asarray(gdn_d, dtype=np.int64),
@@ -3450,35 +3652,70 @@ class StagedConsumer:
             draft_cached_until,
         )
 
-        for name, (gi, offset) in self._dst_compressed.items():
-            # Split keys (VLLM_TPU_QSA_COMPRESSED_DCP): every rank receives every
-            # pair and lands the ones it owns.
-            split = self._split_rank(name)
+        copy_cols = self._copy_columns()
+        if copy_cols == 1:
+            for name, (gi, offset) in self._dst_compressed.items():
+                # Split keys (VLLM_TPU_QSA_COMPRESSED_DCP): every rank receives every
+                # pair and lands the ones it owns.
+                split = self._split_rank(name)
 
-            def pairs(split=split):
-                return pair_tokens_np(
-                    num_tokens, self.ratio, skip_tokens, self.dst_block, split
+                def pairs(split=split):
+                    return pair_tokens_np(
+                        num_tokens, self.ratio, skip_tokens, self.dst_block, split
+                    )
+
+                d = compressed_dst_np(
+                    num_tokens,
+                    self.ratio,
+                    dst_tables[gi],
+                    self.dst_block,
+                    skip_tokens,
+                    offset,
+                    rank=split,
                 )
+                s = pd_route.compressed_src_rows(
+                    num_tokens,
+                    skip_tokens,
+                    src_pages[name],
+                    g,
+                    rank=None if split is None else rank.tp_rank,
+                )
+                s, d = gap.split(name, s, d, pairs)
+                copy_s.append(s)
+                copy_d.append(d)
+        else:
+            for (gi, offset), m0, m1 in self._compressed_slot_pairs():
+                split = self._pair_split_rank(m0, m1)
 
-            d = compressed_dst_np(
-                num_tokens,
-                self.ratio,
-                dst_tables[gi],
-                self.dst_block,
-                skip_tokens,
-                offset,
-                rank=split,
-            )
-            s = pd_route.compressed_src_rows(
-                num_tokens,
-                skip_tokens,
-                src_pages[name],
-                g,
-                rank=None if split is None else rank.tp_rank,
-            )
-            s, d = gap.split(name, s, d, pairs)
-            copy_s.append(s)
-            copy_d.append(d)
+                def pairs(split=split):
+                    return pair_tokens_np(
+                        num_tokens, self.ratio, skip_tokens, self.dst_block, split
+                    )
+
+                d = compressed_dst_np(
+                    num_tokens,
+                    self.ratio,
+                    dst_tables[gi],
+                    self.dst_block,
+                    skip_tokens,
+                    offset,
+                    rank=split,
+                )
+                cols = []
+                for member in (m0, m1):
+                    if member is None:
+                        cols.append(np.zeros(len(d), dtype=np.int64))
+                        continue
+                    sm = pd_route.compressed_src_rows(
+                        num_tokens,
+                        skip_tokens,
+                        src_pages[member],
+                        g,
+                        rank=None if split is None else rank.tp_rank,
+                    )
+                    cols.append(gap.mask_half(member, sm, d, pairs))
+                copy_s.append(np.stack(cols, axis=1))
+                copy_d.append(d)
         for name, gi in self._dst_owner.items():
             kind = owner_kind(name)
             if kind == "compressed":
@@ -3503,7 +3740,9 @@ class StagedConsumer:
                 main_d.append(d)
             elif kind in ("ring", "ple"):
                 entry = dst[self._state_entry] if kind == "ple" else dst[0]
-                copy_s.append(pd_route.prefix_src_rows(src_pages[name], g))
+                copy_s.append(
+                    copy_whole_sources(pd_route.prefix_src_rows(src_pages[name], g), copy_cols)
+                )
                 copy_d.append(
                     entry * self.dst_block + np.arange(g.prefix_rows, dtype=np.int64)
                 )
@@ -3512,14 +3751,14 @@ class StagedConsumer:
         for name in self._gdn_names:
             gdn_s.append(list(src_pages[name][:n_gdn]))
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
-        gap.emit(copy_s, copy_d)
+        gap.emit(copy_s, copy_d, copy_cols)
         self.last_draft_rows = (gap.landed, gap.zeroed)
         self.last_draft_cached = gap.cached
 
         return (
             _cat(main_s, self._main_columns()),
             _cat(main_d),
-            _cat(copy_s),
+            _cat(copy_s, copy_cols),
             _cat(copy_d),
             np.asarray(gdn_s, dtype=np.int64).reshape(-1, n_gdn),
             np.asarray(gdn_d, dtype=np.int64),
@@ -3615,16 +3854,33 @@ class StagedConsumer:
         def pages(values):
             return np.asarray(values, dtype=np.int64)
 
-        for name, (gi, offset) in self._dst_compressed.items():
-            split = self._split_rank(name)
-            t, q, r = pairs(split)
-            d = pages(dst_tables[gi])[q] * block + offset + r
-            sq, sr = pair_src(split)
-            s, d = gap.split(
-                name, pages(src_pages[name])[sq] * stage + sr, d, lambda t=t: t
-            )
-            copy_s.append(s)
-            copy_d.append(d)
+        copy_cols = self._copy_columns()
+        if copy_cols == 1:
+            for name, (gi, offset) in self._dst_compressed.items():
+                split = self._split_rank(name)
+                t, q, r = pairs(split)
+                d = pages(dst_tables[gi])[q] * block + offset + r
+                sq, sr = pair_src(split)
+                s, d = gap.split(
+                    name, pages(src_pages[name])[sq] * stage + sr, d, lambda t=t: t
+                )
+                copy_s.append(s)
+                copy_d.append(d)
+        else:
+            for (gi, offset), m0, m1 in self._compressed_slot_pairs():
+                split = self._pair_split_rank(m0, m1)
+                t, q, r = pairs(split)
+                d = pages(dst_tables[gi])[q] * block + offset + r
+                sq, sr = pair_src(split)
+                cols = []
+                for member in (m0, m1):
+                    if member is None:
+                        cols.append(np.zeros(len(d), dtype=np.int64))
+                        continue
+                    sm = pages(src_pages[member])[sq] * stage + sr
+                    cols.append(gap.mask_half(member, sm, d, lambda t=t: t))
+                copy_s.append(np.stack(cols, axis=1))
+                copy_d.append(d)
         columns = self._main_columns()
         prefix = None
         for name, gi in self._dst_owner.items():
@@ -3652,20 +3908,22 @@ class StagedConsumer:
                     prefix = (ar, ar // stage, ar % stage)
                 ar, pq, pr = prefix
                 entry = dst[self._state_entry] if kind == "ple" else dst[0]
-                copy_s.append(pages(src_pages[name])[pq] * stage + pr)
+                copy_s.append(
+                    copy_whole_sources(pages(src_pages[name])[pq] * stage + pr, copy_cols)
+                )
                 copy_d.append(entry * block + ar)
                 gap.count(name, g.prefix_rows)
         n_gdn = g.gdn_rows // g.stage_rows
         for name in self._gdn_names:
             gdn_s.append(list(src_pages[name][:n_gdn]))
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
-        gap.emit(copy_s, copy_d)
+        gap.emit(copy_s, copy_d, copy_cols)
         self.last_draft_rows = (gap.landed, gap.zeroed)
         self.last_draft_cached = gap.cached
         return (
             cat_aligned(main_s, columns),
             cat_aligned(main_d),
-            cat_aligned(copy_s),
+            cat_aligned(copy_s, copy_cols),
             cat_aligned(copy_d),
             np.asarray(gdn_s, dtype=np.int64).reshape(-1, n_gdn),
             np.asarray(gdn_d, dtype=np.int64),
@@ -3682,8 +3940,9 @@ class StagedConsumer:
         programs on every rank. No collective: the repack has none."""
         main, copied, gdn = self._repack_shape
         empty = np.zeros(0, dtype=np.int64)
-        # The served main-KV source shape: [rows, 2] when main KV is paired.
+        # The served source shapes: [rows, 2] when main KV or compressed keys pair.
         main_src = _cat([], self._main_columns())
+        copy_src = _cat([], self._copy_columns())
         gdn_src = empty
         if self.route is not None:
             pages = self.route.gdn_rows // self.route.stage_rows
@@ -3691,7 +3950,7 @@ class StagedConsumer:
         null = repack_chunks(
             main_src,
             empty,
-            empty,
+            copy_src,
             empty,
             gdn_src,
             empty,
@@ -3835,6 +4094,10 @@ class StagedConsumer:
             or self.rank.kv_head > 1
         ):
             why.append("needs [K0 V0 K1 V1] rows (2 KV heads)")
+        if self._compressed_halves:
+            why.append(
+                "128-lane packed compressed keys (QWEN4_EXP_PACK_COMPRESSED_K_128)"
+            )
         return why
 
     def _l2_plan(
@@ -4127,7 +4390,9 @@ class StagedConsumer:
         if not verify_split_keys_enabled():
             return False
         if not (
-            self._dcp_owners.intersection(self._dst_compressed) or self._main_pairs
+            self._dcp_owners.intersection(self._dst_compressed)
+            or self._compressed_halves
+            or self._main_pairs
         ):
             return False
         seen = self.__dict__.setdefault(
@@ -4152,16 +4417,22 @@ class StagedConsumer:
         names = [
             n
             for n in self._dst_compressed
-            if n in self._dcp_owners and not n.startswith("mtp.")
+            if (n in self._dcp_owners or n in self._compressed_halves)
+            and not n.startswith("mtp.")
         ]
         if len(names) > VERIFY_OWNERS:
             names = [names[0], names[len(names) // 2], names[-1]]
-        span, b, d = 2 * self.ratio, self.dst_block, self.rank.main_dcp
+        span, b = 2 * self.ratio, self.dst_block
         pairs = math.ceil(math.ceil(num_tokens / self.ratio) / 2)
         t = np.arange(skip // span, pairs, dtype=np.int64) * span
-        own = (t // b) % d == self.rank.tp_rank % d
         out = []
         for name in names:
+            d_comp = self.rank.main_dcp if name in self._dcp_owners else 1
+            own = (
+                (t // b) % d_comp == self.rank.tp_rank % d_comp
+                if d_comp > 1
+                else np.ones(len(t), dtype=bool)
+            )
             gi, offset = self._dst_compressed[name]
             if self.route is not None:
                 src = pd_route.compressed_src_rows(
@@ -4175,7 +4446,7 @@ class StagedConsumer:
                     + (t % self.src_block) // span
                 )
             table = np.asarray(dst_tables[gi], dtype=np.int64)
-            dst = table[t[own] // (d * b)] * b + offset + (t[own] % b) // span
+            dst = table[t[own] // (d_comp * b)] * b + offset + (t[own] % b) // span
             out.append((name, src[own], dst))
         return out
 
@@ -4213,10 +4484,32 @@ class StagedConsumer:
         import hashlib
 
         n = int(sum(len(r[1]) for r in rows))  # = len(src)
-        row = ROW_SUBLANES * ROW_LANES
-        flat_p, flat_s = pool.reshape(n, row), stage.reshape(n, row)
-        bad = (flat_p != flat_s).any(axis=1)
         bounds = np.cumsum([0] + [len(r[1]) for r in rows])
+        if self._compressed_halves:
+            half_lanes = ROW_LANES // 2
+            half_bytes = ROW_SUBLANES * half_lanes
+            if n == 0:
+                pool_cmp = stage_cmp = np.zeros(
+                    (0, ROW_SUBLANES, half_lanes), dtype=pool.dtype
+                )
+            else:
+                pool_parts = []
+                for (name, _, _), lo, hi in zip(rows, bounds, bounds[1:]):
+                    half = int(self._compressed_halves.get(name, 0))
+                    lane_lo = half * half_lanes
+                    pool_parts.append(pool[lo:hi, :, lane_lo : lane_lo + half_lanes])
+                pool_cmp = np.ascontiguousarray(np.concatenate(pool_parts, axis=0))
+                stage_cmp = np.ascontiguousarray(stage[:, :, :half_lanes])
+            flat_p = pool_cmp.reshape(n, half_bytes)
+            flat_s = stage_cmp.reshape(n, half_bytes)
+            pool_digest = hashlib.sha256(pool_cmp.tobytes()).hexdigest()[:16]
+            staging_digest = hashlib.sha256(stage_cmp.tobytes()).hexdigest()[:16]
+        else:
+            row = ROW_SUBLANES * ROW_LANES
+            flat_p, flat_s = pool.reshape(n, row), stage.reshape(n, row)
+            pool_digest = hashlib.sha256(pool.tobytes()).hexdigest()[:16]
+            staging_digest = hashlib.sha256(stage.tobytes()).hexdigest()[:16]
+        bad = (flat_p != flat_s).any(axis=1)
         by_owner = {
             name: int(bad[lo:hi].sum())
             for (name, _, _), lo, hi in zip(rows, bounds, bounds[1:])
@@ -4229,8 +4522,8 @@ class StagedConsumer:
             control_equal=int((flat_p[:-1] == flat_s[1:]).all(axis=1).sum())
             if n > 1
             else 0,
-            pool_digest=hashlib.sha256(pool.tobytes()).hexdigest()[:16],
-            staging_digest=hashlib.sha256(stage.tobytes()).hexdigest()[:16],
+            pool_digest=pool_digest,
+            staging_digest=staging_digest,
         )
         total = self.__dict__.setdefault(
             "_verify_total", dict(checks=0, pairs=0, mismatched=0)
@@ -4501,6 +4794,8 @@ class StagedConsumer:
             # Distinct op name so graph-keyed compile caches never mix
             # concatenated and per-segment fold scatter programs.
             name = name + "_fold"
+        if self._copy_columns() > 1:
+            name = name + "_ck128"
 
         def checked_fn(
             pool,

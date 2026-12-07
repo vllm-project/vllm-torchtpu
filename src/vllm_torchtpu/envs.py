@@ -407,6 +407,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_AB_CONFIRM: int = 16
     VLLM_TPU_L6_AB_DIR: str = ""
     VLLM_TPU_L6_CHECK_STEPS: int = 0
+    VLLM_TPU_GDN_DIRECT_SOLVE: bool = False
+    VLLM_TPU_QSA_PREFILL_ALIGN_DMA: bool = False
     QWEN4_EXP_PACK_COMPRESSED_K_128: bool = False
 
 
@@ -2427,6 +2429,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 256-lane compressed-key pool row (default off).
     "QWEN4_EXP_PACK_COMPRESSED_K_128": env_bool(
         "QWEN4_EXP_PACK_COMPRESSED_K_128", default=False
+    ),
+    # Direct WY triangular solve in GDN prefill kernel (default off).
+    "VLLM_TPU_GDN_DIRECT_SOLVE": env_bool("VLLM_TPU_GDN_DIRECT_SOLVE", default=False),
+    # Align DMA tile loads in QSA prefill kernel (default off).
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": env_bool(
+        "VLLM_TPU_QSA_PREFILL_ALIGN_DMA", default=False
     ),
 }
 
