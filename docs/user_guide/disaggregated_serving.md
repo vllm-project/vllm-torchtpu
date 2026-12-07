@@ -130,6 +130,33 @@ python examples/disagg/toy_proxy_server.py \
   --decoder-ports 9400
 ```
 
+### Trace a Stage-3 handoff
+
+Configure vLLM's `--otlp-traces-endpoint` on the decode engine. The example
+proxy forwards incoming W3C `traceparent` and `tracestate` headers to both
+roles. Other routers should forward these headers on the decode request.
+The scheduler passes those headers and the admission timestamp to receiving
+workers. Each worker exports spans through vLLM's OpenTelemetry provider.
+
+| Span or event | Boundary |
+| --- | --- |
+| `raiden.stage3.handoff` | Starts when the decode scheduler accepts the remote KV parameters. Ends when this worker resolves the load, including time waiting for allocation, submission, and terminal polling. |
+| `raiden.stage3.submit` | Child span around one call to the source controller's `start_transfer`, including failed calls. `raiden.attempt` starts at 1 and increments on retries. Only workers issuing the RPC emit it. |
+| `raiden.stage3.receive` | Event on the handoff when the worker observes a native receive terminal. It can precede the controller reply. |
+
+Use `gen_ai.request.id` for the decode-local request, `raiden.source_request_id`
+for the prefill request, and `raiden.transfer_uuid` to join the transfer to
+connector logs. Group observations by `raiden.tp_rank` and `raiden.transport`.
+`raiden.outcome` distinguishes `received`, `load_failed`, `receive_failed`
+and `controller_timeout`. Failed handoffs carry an OpenTelemetry error status.
+Full local cache hits and release-only cleanup do not pull KV and produce no
+handoff span. Without a decode OTLP endpoint, handoff tracing is disabled.
+
+To see both roles in one trace, configure a traces endpoint on prefill as well
+and forward the same sampled trace context on both requests. Without a valid
+parent, each receiving worker starts a new trace.
+Cross-host interval comparisons require synchronized clocks.
+
 ---
 
 ## 3. Decode Capacity Preemption & Error Contract

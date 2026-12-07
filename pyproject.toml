@@ -302,6 +302,7 @@ ignore-missing-imports = [
     "jax", "jax.*",
     "jaxlib", "jaxlib.*",
     "numpy", "numpy.*",
+    "opentelemetry", "opentelemetry.*",
     "packaging", "packaging.*",
     "pathwaysutils", "pathwaysutils.*",
     "portpicker", "portpicker.*",
