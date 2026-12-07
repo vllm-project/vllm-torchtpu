@@ -706,8 +706,8 @@ class RaidenWorkerSync:
         )
         for v, expected_ptr in zip(self.variables, self._bound_ptrs, strict=True):
             tensor_ptr = v.tensor.data_ptr()
-            # A staged fp4 parameter is replaced by `finalize_staged` after
-            # every h2d; Raiden owns only its staging buffer.
+            # Raiden owns only a staged fp4 parameter's staging buffer;
+            # `finalize_staged` copies it into the parameter.
             live_obj = None if v.staged_fp4 else params_by_name.get(v.name)
             live_ptr = (
                 (
@@ -759,10 +759,10 @@ class RaidenWorkerSync:
         """Install the staged fp4 bytes into their parameters.
 
         Runs after the h2d wait and device sync, and again from
-        `finish_weight_update`, before serving resumes. Each parameter gets a
-        fresh `float4_e2m1fn_x2` tensor: torch_tpu cannot copy into an fp4
-        tensor in place. The staging buffers Raiden writes do not move, so the
-        binding stays valid.
+        `finish_weight_update`, before serving resumes. The staging bytes are
+        converted to `float4_e2m1fn_x2` and copied into each parameter in
+        place, so parameters keep their storage. The staging buffers Raiden
+        writes do not move, so the binding stays valid.
 
         Raiden writes the staging buffers out of band, so after installing,
         the parameter bytes are compared with the staging bytes on device; a
@@ -877,8 +877,17 @@ class RaidenWorkerSync:
                         f"{v.name}: staged fp4 {tuple(new.shape)} {new.dtype} != "
                         f"parameter {tuple(param.shape)} {param.dtype}."
                     )
-                param.data = new
-                updated.append(new)
+                # In place: the parameter keeps its storage, so nothing that
+                # holds it (or its device buffer) can go stale, and no
+                # parameter-sized buffers are freed and reused every round.
+                ptr = param.data_ptr()
+                if param.device.type == "tpu":
+                    param.data.copy_(new)
+                else:  # CPU has no fp4 copy kernel; same bytes via uint8.
+                    param.data.view(torch.uint8).copy_(new.view(torch.uint8))
+                if param.data_ptr() != ptr:
+                    raise RuntimeError(f"{v.name}: in-place fp4 install moved storage.")
+                updated.append(param.data)
         if any(t.device.type == "tpu" for t in updated):
             from vllm_torchtpu.utils import synchronize_tensors
 
