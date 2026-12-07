@@ -3967,6 +3967,93 @@ def test_the_bind_refuses_a_root_dealing_by_another_rule_file(
     assert any("SHARE_RULE read scan_tiles expected scan_tiles" in x for x in lines)
 
 
+def test_the_bind_writes_the_keys_rule_into_the_fill_spec(
+    tmp_path, monkeypatch, built_for_xla
+):
+    """Ruling 521.1 (a): the bucket's fill lays the rule its key records (its
+    sidecar's), written into the op's fill spec at bind, the builder's spec
+    naming only "group_extent"; every bucket logs SHARE_RULE read / expected,
+    a bucket whose index takes every request as None / None."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    raw = _p1_spec(0, "scan_tiles")
+    assert "share_rule" not in raw
+    op, _got, lines = _p1_bind(tmp_path, monkeypatch, P0_RECORD, P0_RECORD, raw)
+    assert op.spec["share_rule"] == "scan_tiles" and "share_rule" not in raw
+    assert MT.share_scan(op.spec).rule == "scan_tiles"
+    op, _got, lines = _p1_bind(tmp_path, monkeypatch, P1_RECORD, P1_RECORD, _p1_spec(0))
+    assert op.spec["share_rule"] == "group_extent"
+    unsplit = _front_spec(0, "prefix_2")
+    for d in unsplit["dsa"].values():
+        d["ireq"], d["share_pos"] = 16, 0
+    op, _got, lines = _p1_bind(tmp_path, monkeypatch, None, None, unsplit)
+    assert "share_rule" not in op.spec
+    assert any("SHARE_RULE read None expected None (sidecar)" in x for x in lines)
+    assert MP.adapter_rule(op.spec) is None
+
+
+def _law_engine(rules):
+    """An engine whose buckets' ops carry fill specs of `rules` ({rows:
+    rule}, None: an index that takes every request)."""
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.rank, eng.ops = 0, {}
+    for rows, rule in rules.items():
+        spec = _p1_spec(0, rule or "scan_tiles")
+        spec["share_rule"] = rule or "scan_tiles"
+        if rule is None:
+            for d in spec["dsa"].values():
+                d["ireq"] = 16
+            del spec["share_rule"]
+        eng.ops[rows] = types.SimpleNamespace(spec=spec)
+    return eng
+
+
+def test_buckets_of_different_share_rules_are_refused_on_a_leg_of_record(
+    monkeypatch,
+):
+    """Ruling 521.1 (b): an engine whose buckets deal by different rules is
+    refused at bind unless TPU_MK_CUT_SHARE_RULES_MIXED names the leg a test
+    leg; one rule (with unsplit buckets beside it) is the engine's deal law,
+    logged as SHARE_RULES and carried in MK_COUNTS share_deal."""
+    lines = []
+    monkeypatch.setattr(
+        mk_engine,
+        "logger",
+        types.SimpleNamespace(info=lambda f, *a: lines.append(f % a)),
+    )
+    monkeypatch.delenv("TPU_MK_CUT_SHARE_RULES_MIXED", raising=False)
+    mixed = _law_engine({64: "group_extent", 32: "scan_tiles"})
+    with pytest.raises(ValueError, match="a leg of record has one deal law"):
+        mixed._share_law()
+    assert mixed.share_law == "mixed"
+    assert (
+        "SHARE_RULES law mixed buckets {'b32': 'scan_tiles', 'b64': 'group_extent'}"
+        in (lines[-1])
+    )
+    monkeypatch.setenv("TPU_MK_CUT_SHARE_RULES_MIXED", "1")
+    assert sorted(mixed._share_law()) == [32, 64] and mixed.share_law == "mixed"
+    assert "(test leg, TPU_MK_CUT_SHARE_RULES_MIXED)" in lines[-1]
+    monkeypatch.delenv("TPU_MK_CUT_SHARE_RULES_MIXED")
+    one = _law_engine({64: "group_extent", 32: "group_extent", 16: None})
+    assert sorted(one._share_law()) == [32, 64] and one.share_law == "group_extent"
+    one.share_scan = {64: _p1_scan()}
+    assert one._deal_status()["law"] == "group_extent"
+    assert _law_engine({16: None})._share_law() == {}
+
+
+def test_a_group_extent_buckets_compile_cache_folder_is_named_apart():
+    """The deal's bounds change the step program's graph: a group_extent
+    bucket's step model (and compile-cache folder) is named apart from a
+    scan_tiles bucket's under the share order, and from an unordered one."""
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    op = types.SimpleNamespace(name="cut")
+    eng.ops = {64: op, 32: op, 16: op}
+    eng.share_scan = {64: _p1_scan(), 32: MT.ShareScan(4, 2048, True, 4, 4, 4)}
+    assert eng._prefix(64) == "glm_mk_cut_b64_deal"
+    assert eng._prefix(32) == "glm_mk_cut_b32_order"
+    assert eng._prefix(16) == "glm_mk_cut_b16"
+
+
 def test_share_positions_are_the_deals_shares():
     """Each split kind's share on every rank, from the fill specs; under
     "group_extent" the ranks hold exactly the deal's shares."""

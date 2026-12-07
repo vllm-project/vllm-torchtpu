@@ -645,6 +645,9 @@ class MkEngine:
     words_due: dict[int, str] = {}
     # Each share words gate read: {"b<rows>_<first|partial>": {gate, bounds}}.
     share_words: dict[str, dict] = {}
+    # The engine's deal law (_share_law: the buckets' one rule, "mixed" on a
+    # test leg, None where no index splits).
+    share_law: str | None = None
     # The last order computed, by (bucket, scan tiles), and the last order
     # operand laid on the device, by (bucket, order): a step whose tiles or
     # order repeat the last one's reuses them.
@@ -833,16 +836,16 @@ class MkEngine:
             if op.flags is not None and op.flags.counters is not None
         }
         self.share_scan = {}
-        for r, op in self.ops.items():
-            sc = MT.share_scan(op.spec) if op.spec is not None else None
-            if sc is not None and sc.rule != SO.RULE and not self.order_on:
+        scans = self._share_law()
+        for r, sc in scans.items():
+            if sc.rule != SO.RULE and not self.order_on:
                 # (the fill reads the deal's bounds from the order operand)
                 raise ValueError(
                     f"b{r}: the key deals its requests over the index shares by "
                     f"{sc.rule!r}, whose share bounds ride the order operand: "
                     "TPU_MK_CUT_SHARE_ORDER=1"
                 )
-            if sc is not None and self.order_on:
+            if self.order_on:
                 self.share_scan[r] = sc
         self.words_due = {
             r: "first" for r, sc in self.share_scan.items() if sc.rule != SO.RULE
@@ -967,6 +970,37 @@ class MkEngine:
             )
         return None
 
+    def _share_law(self) -> dict[int, MT.ShareScan]:
+        """Each bucket's index split whose index splits its requests over
+        share ranks (the deal its key records, CutOp's bind having written it
+        into the op's fill spec), with the engine's deal law: the one rule of
+        those buckets, logged as SHARE_RULES. Buckets that deal by different
+        rules are refused unless TPU_MK_CUT_SHARE_RULES_MIXED names the leg a
+        test leg (a leg of record has one deal law)."""
+        scans = {}
+        for r, op in self.ops.items():
+            sc = MT.share_scan(op.spec) if op.spec is not None else None
+            if sc is not None:
+                scans[r] = sc
+        rules = {f"b{r}": sc.rule for r, sc in sorted(scans.items())}
+        laws = sorted(set(rules.values()))
+        mixed = len(laws) > 1
+        self.share_law = laws[0] if len(laws) == 1 else ("mixed" if mixed else None)
+        if self.rank == 0 and scans:
+            logger.info(
+                "Decode megakernel adapter: SHARE_RULES law %s buckets %s%s",
+                self.share_law,
+                rules,
+                " (test leg, TPU_MK_CUT_SHARE_RULES_MIXED)" if mixed else "",
+            )
+        if mixed and not envs.TPU_MK_CUT_SHARE_RULES_MIXED:
+            raise ValueError(
+                f"decode megakernel: the buckets deal by different share rules "
+                f"{rules}; a leg of record has one deal law "
+                "(TPU_MK_CUT_SHARE_RULES_MIXED=1 names a test leg)"
+            )
+        return scans
+
     def _ordered(self, rows: int) -> bool:
         """Whether the bucket's step runs in the share order."""
         return rows in self.share_scan
@@ -981,9 +1015,11 @@ class MkEngine:
 
     def _prefix(self, rows: int) -> str:
         """The bucket's step model prefix, which names its compile-cache folder."""
-        # (the share order changes the program's graph: its folder is named
-        # apart)
-        order = "_order" if self._ordered(rows) else ""
+        # (the share order changes the program's graph, and the deal's bounds
+        # in its order operand change it again: each folder is named apart)
+        order = ""
+        if self._ordered(rows):
+            order = "_order" if self.share_scan[rows].rule == SO.RULE else "_deal"
         return f"glm_mk_{self.ops[rows].name}_b{rows}{order}"
 
     def _build(self, runner: Any, rows: int) -> torch.nn.Module:
@@ -2172,6 +2208,7 @@ class MkEngine:
             return {}
         return {
             "rule": groups,
+            "law": self.share_law,
             "host": (self.deal_time or DealTime()).record(),
             "share_words": self.share_words,
         }

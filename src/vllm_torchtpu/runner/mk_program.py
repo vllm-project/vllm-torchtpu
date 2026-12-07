@@ -3379,20 +3379,23 @@ class CutOp(ProgramOp):
             logger.info("%s", mx.served_gate(rec, name)[1])
 
     def _share_rule_line(self, rows, read, want, source) -> None:
-        """Logs SHARE_RULE read / expected at bind: the deal the key records
-        (`read`: its sidecar's share_rule record, or the builder's where the
-        step is lowered here) against the one this bucket's fill lays
-        (`want`, adapter_rule), and refuses the step where they differ. A
-        step whose index takes every request has neither and logs nothing."""
+        """Logs SHARE_RULE read / expected at bind, every bucket: the deal the
+        key records (`read`: its sidecar's share_rule record, or the builder's
+        where the step is lowered here, which its sidecar then records)
+        against the one the bucket's fill spec names (`want`, adapter_rule;
+        None for both where the index takes every request), and refuses the
+        step where they differ. The bucket's fill then lays the key's rule:
+        it is written into the op's fill spec (the builder's spec names only
+        "group_extent"), and no env or default picks it."""
         got = None if read is None else read.get("rule")
         self.info["share_rule_bind"] = {"read": got, "expected": want, "from": source}
-        if got is None and want is None:
-            return
         line = f"SHARE_RULE read {got} expected {want}"
         if self.rank == 0:
             logger.info("cut step b%d: %s (%s)", rows, line, source)
         if got != want:
             raise ValueError(f"cut step b{rows}: {line} ({source})")
+        if got is not None:
+            self.spec = {**self.spec, "share_rule": got}
 
     def _lowered_step(self, sv, jit_fn, avals, donate):
         """The step traced and lowered once, or loaded from the map's export
