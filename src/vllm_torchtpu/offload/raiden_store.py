@@ -120,6 +120,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
@@ -3013,12 +3014,25 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
+        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
+        # block moves as one DMA of a staging row instead of one per array.
+        self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Host bytes one block takes over all ranks. With staging rows every
+        # rank registers its host blocks at the tile-padded row size
+        # (`_init_staging`), so the budget is spent at that size: a 17408-byte
+        # payload takes a 20480-byte row. The per-rank payload is the mean
+        # over the ranks, which is every rank's under tensor parallelism.
+        host_bytes_per_block = bytes_per_block_all_ranks
+        if self.staging_blocks:
+            host_bytes_per_block = self.world_size * padded_row_bytes(
+                -(-bytes_per_block_all_ranks // self.world_size)
+            )
         self.offload_logical_blocks_capacity = int(
-            int(cpu_bytes_to_use) // bytes_per_block_all_ranks
+            int(cpu_bytes_to_use) // host_bytes_per_block
         )
         assert self.offload_logical_blocks_capacity > 0, (
             "TPURaidenOffloadingConnector: cpu_bytes_to_use too small for even one "
-            f"offloaded block ({bytes_per_block_all_ranks} bytes)"
+            f"offloaded block ({host_bytes_per_block} bytes)"
         )
         self.kernel_physical_blocks_capacity = (
             self.offload_logical_blocks_capacity * self.device_block_size_factor
@@ -3038,9 +3052,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
 
-        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
-        # block moves as one DMA of a staging row instead of one per array.
-        self.staging_blocks = parse_staging_blocks(self.extra_config)
         if self.staging_blocks:
             if not is_multi_shapes_geometry(per_block_shape):
                 raise ValueError(

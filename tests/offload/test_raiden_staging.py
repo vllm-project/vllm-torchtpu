@@ -991,6 +991,34 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "multi-shape"):
             base._build_spec({"staging_blocks": 8})
 
+    def test_staged_host_capacity_counts_the_padded_rows(self):
+        # 17408 payload bytes per rank take a 20480-byte staging row, and each
+        # rank registers its host blocks at the row size.
+        from vllm_torchtpu.offload import raiden_store as store
+
+        budget = 4 * 20480 * 10
+        with (
+            patch.object(
+                store,
+                "resolve_kernel_geometry",
+                return_value=(64, {(1, 17408)}, {torch.uint8}, 64),
+            ),
+            patch.object(store, "resolve_block_major_contract", return_value=None),
+            patch.object(store, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(store, "derive_offload_namespace", return_value=b"\0" * 16),
+        ):
+
+            def capacity(extra):
+                spec = base._build_spec(
+                    {"cpu_bytes_to_use": budget, **extra},
+                    worker_kv_bytes_per_block=17408,
+                    patch_geometry=False,
+                )
+                return spec.offload_logical_blocks_capacity
+
+            self.assertEqual(capacity({}), budget // (4 * 17408))
+            self.assertEqual(capacity({"staging_blocks": 8}), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
