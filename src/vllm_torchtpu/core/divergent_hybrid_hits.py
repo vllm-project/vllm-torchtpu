@@ -122,8 +122,13 @@ def divergent_local_hit(manager, request, max_cache_hit_length: int | None = Non
             0,
             False,
         )
+    diverged = any(
+        per_group[gid] != hit
+        for gid, group in enumerate(config.kv_cache_groups)
+        if group.kv_cache_spec.prefix_cacheable
+        and isinstance(group.kv_cache_spec, MambaSpec)
+    )
     blocks = []
-    diverged = False
     managers = coordinator.single_type_managers
     for gid, group in enumerate(config.kv_cache_groups):
         group_blocks = list(computed[gid])
@@ -131,10 +136,9 @@ def divergent_local_hit(manager, request, max_cache_hit_length: int | None = Non
         if not spec.prefix_cacheable:
             group_blocks = []
         elif isinstance(spec, MambaSpec):
-            if per_group[gid] != hit:
-                # No state saved at the boundary (or one past it): adopt none
-                # and let the load supply the committed state.
-                diverged = True
+            if diverged:
+                # Adopt no recurrent-state blocks unless every state group
+                # holds a state at the boundary; let the load supply them.
                 group_blocks = []
         else:
             del group_blocks[cdiv(hit, managers[gid].block_size) :]
