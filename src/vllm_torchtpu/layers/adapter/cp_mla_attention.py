@@ -33,6 +33,7 @@ Each DCP rank stores a shard of the KV cache, so it can only produce a
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import jax
@@ -44,7 +45,14 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
+from vllm_torchtpu.kernels.mla.project_uv import (
+    can_use_fused_project_uv,
+    fused_project_uv,
+)
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 if envs.TPU_DCP_MERGE_VSPACE_FUSED:
     # Registers the fused V-space operand ops at import, never in a trace.
@@ -87,6 +95,55 @@ def all_gather_q_nope_pe_heads(
     )
 
 
+_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool], Any] = {}
+
+
+def _register_project_uv_op(out_name: str, scaled: bool) -> None:
+    j_dtype = jnp.dtype(out_name)
+    t_dtype = getattr(torch, out_name)
+
+    if scaled:
+
+        def fn(
+            partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array
+        ) -> jax.Array:
+            return fused_project_uv(
+                partial, w_uv, w_uv_scale, out_dtype=j_dtype
+            )
+
+        def fake(
+            partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
+        ) -> torch.Tensor:
+            del w_uv_scale
+            t, h, _ = partial.shape
+            return torch.empty(
+                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
+            )
+
+    else:
+
+        def fn(partial: jax.Array, w_uv: jax.Array) -> jax.Array:
+            return fused_project_uv(partial, w_uv, None, out_dtype=j_dtype)
+
+        def fake(partial: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
+            t, h, _ = partial.shape
+            return torch.empty(
+                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
+            )
+
+    op_name = f"pallas::mla_project_uv_{out_name}" + (
+        "_scaled" if scaled else ""
+    )
+    op = pallas.jax_op(op_name, fn)
+    op.register_fake(fake)
+    _PROJECT_UV_OPS[(t_dtype, scaled)] = op
+
+
+for _uv_out_name in ("bfloat16", "float32"):
+    for _uv_scaled in (False, True):
+        _register_project_uv_op(_uv_out_name, _uv_scaled)
+
+
 def project_uv_heads(
     partial: torch.Tensor,
     w_uv: torch.Tensor,
@@ -99,6 +156,33 @@ def project_uv_heads(
     W_UV is linear and the merge weights are per (token, head), so projecting
     each partial before the merge gives the same result as projecting after.
     """
+    if (
+        envs.TPU_FUSED_PROJECT_UV
+        and partial.device.type == "tpu"
+        and partial.ndim == 3
+        and w_uv.ndim == 3
+        and partial.dtype == torch.bfloat16
+        and w_uv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and can_use_fused_project_uv(
+            partial.shape[0],
+            partial.shape[1],
+            partial.shape[2],
+            w_uv.shape[2],
+        )
+    ):
+        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None)]
+        p_c = partial if partial.is_contiguous() else partial.contiguous()
+        w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
+        if w_uv_scale is None:
+            return op(p_c, w_c)
+        s_c = (
+            w_uv_scale
+            if w_uv_scale.is_contiguous()
+            else w_uv_scale.contiguous()
+        )
+        return op(p_c, w_c, s_c)
+
     if out_dtype != torch.float32 and w_uv_scale is None:
         # One MXU pass that writes the narrow dtype directly.
         out = torch.bmm(partial.transpose(0, 1), w_uv.to(partial.dtype))
@@ -173,17 +257,37 @@ def merge_lse_partials_scatter_heads(
     # drafter never compares it.
     # A W_UV-projected f32 partial still crosses in the attention dtype.
     narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
+    combine_dtype = (wire_dtype or output.dtype) if narrow else output.dtype
+    if online_lse_combine_applies(
+        output.shape[0],
+        is_backbone,
+        num_heads=output.shape[1],
+        vdim=output.shape[2],
+        combine_dtype=combine_dtype,
+    ):
+        part_bf16 = (
+            output if output.dtype == torch.bfloat16 else output.to(torch.bfloat16)
+        )
+        merged = _retain_rank(
+            merge_lse_partials_online_combine(
+                part_bf16, lse, group, query_start_loc=query_start_loc
+            )
+        )
+        return merged.to(output.dtype)
+
     if (
         envs.TPU_DCP_LSE_MERGE_A2A
         and is_backbone
         and output.shape[0] <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
     ):
-        return merge_lse_partials_all_to_all(
-            output,
-            lse,
-            group,
-            send_dtype=wire_dtype if narrow else None,
-            query_start_loc=query_start_loc,
+        return _retain_rank(
+            merge_lse_partials_all_to_all(
+                output,
+                lse,
+                group,
+                send_dtype=wire_dtype if narrow else None,
+                query_start_loc=query_start_loc,
+            )
         )
 
     # The drafter cannot compare the token count in torch, but JAX exports
@@ -207,7 +311,14 @@ def merge_lse_partials_scatter_heads(
     return _retain_rank(cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype))
 
 
-def vspace_fused_applies(num_tokens: int, is_backbone: bool) -> bool:
+def vspace_fused_applies(
+    num_tokens: int,
+    is_backbone: bool,
+    *,
+    num_heads: int | None = None,
+    vdim: int = 128,
+    combine_dtype: torch.dtype | None = None,
+) -> bool:
     """TPU_DCP_MERGE_VSPACE_FUSED: whether this step's merge is
     the chunked reduce-scatter merge with the heads-major weighted operand,
     so the operand can be built in V space by `dcp_vspace` (#1935 trial 6's
@@ -220,6 +331,23 @@ def vspace_fused_applies(num_tokens: int, is_backbone: bool) -> bool:
         return False
     group = get_dcp_group()
     if group is None or int(group.world_size) == 1:
+        return False
+    eff_dtype = (
+        combine_dtype
+        if combine_dtype is not None
+        else (
+            torch.bfloat16
+            if (envs.TPU_DCP_RS_OUT_PRECISION and is_backbone)
+            else torch.float32
+        )
+    )
+    if online_lse_combine_applies(
+        num_tokens,
+        is_backbone,
+        num_heads=num_heads,
+        vdim=vdim,
+        combine_dtype=eff_dtype,
+    ):
         return False
     if (
         envs.TPU_DCP_LSE_MERGE_A2A
@@ -245,10 +373,217 @@ def merge_lse_partials_scatter_heads_vspace(
     narrow = envs.TPU_DCP_RS_OUT_PRECISION
     rs_dtype = (wire_dtype or output.dtype) if narrow else None
     chunks = _merge_chunks(output.shape[0])
+    tokens, heads, latent = output.shape
+    if output.dtype == torch.bfloat16 and lse_rs_applies(
+        tokens, chunks, heads, latent, w_uv.shape[-1], w_uv.element_size()
+    ):
+        return _retain_rank(_merge_lse_rs(output, lse, w_uv, w_uv_scale, chunks))
     merged = _merge_chunked(
         output, lse, group, chunks, rs_dtype=rs_dtype, vspace=(w_uv, w_uv_scale)
     )
     return _retain_rank(merged)
+
+
+# The log-sum-exp reduce-scatter ops over the DCP mesh (TPU_DCP_MERGE_LSE_RS),
+# keyed by whether W_UV has a scale; built at model build
+# (`prebuild_lse_reduce_scatter`), never inside a trace. Empty when the switch
+# is off or the mesh is not a 2x2x2 or 2x2x1 slice of 2-core chips.
+_LSE_RS_OPS: dict = {}
+_LSE_RS_WORLD = 0
+# Attention outputs each op takes; a bucket of fewer chunks repeats its last.
+_LSE_RS_O_PARTS = 4
+
+
+def lse_rs_applies(
+    num_tokens: int, chunks: int, heads: int, latent: int, vdim: int, w_bytes: int = 1
+) -> bool:
+    """TPU_DCP_MERGE_LSE_RS: whether this V-space bucket's merge runs as one
+    log-sum-exp reduce-scatter call. Fixed at trace time on the static bucket
+    size; only the backbone's buckets reach the V-space merge. The kernel
+    rounds every partial sum to bf16, as the reduce-scatter of
+    TPU_DCP_MERGE_RS_BF16=1 does, so it takes only that merge's place."""
+    from vllm_torchtpu.kernels.experimental import lse_reduce_scatter
+
+    cap = envs.TPU_DCP_MERGE_LSE_RS_MAX_TOKENS
+    if envs.TPU_DCP_MERGE_RS_BF16 != 1:
+        return False
+    if not _LSE_RS_OPS or (cap and num_tokens > cap):
+        return False
+    return (
+        heads % _LSE_RS_WORLD == 0
+        and chunks <= _LSE_RS_O_PARTS
+        and num_tokens % chunks == 0
+        and (num_tokens // chunks) % lse_reduce_scatter.CHUNK_TOKENS == 0
+        and lse_reduce_scatter.chunks_supports(
+            num_tokens, heads, latent, vdim, w_bytes, cores=_LSE_RS_WORLD
+        )
+    )
+
+
+def _merge_lse_rs(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_uv_scale: torch.Tensor | None,
+    chunks: int,
+) -> torch.Tensor:
+    """`merge_lse_partials_scatter_heads_vspace` by the log-sum-exp
+    reduce-scatter: it projects this rank's partial `[T, H, C]` through W_UV
+    for every head, unweighted, and merges the ranks' projections by their
+    log-sum-exps on the way. Takes the attention calls' `chunks` outputs as
+    separate operands. Returns `[T, H / world, V]` in `output.dtype`."""
+    heads, vdim = output.shape[1], w_uv.shape[-1]
+    span = output.shape[0] // chunks
+    parts = [output[c * span : (c + 1) * span] for c in range(chunks)]
+    parts += parts[-1:] * (_LSE_RS_O_PARTS - chunks)
+    args = (*parts, w_uv)
+    if w_uv_scale is not None:
+        scale = w_uv_scale.to(torch.float32).reshape(heads, -1).expand(heads, vdim)
+        args += (scale.contiguous(),)
+    op = _LSE_RS_OPS[w_uv_scale is not None]
+    merged = op(*args, lse.to(torch.float32).contiguous(), _DCP_RANK)
+    return merged.transpose(0, 1).to(output.dtype)
+
+
+def prebuild_lse_reduce_scatter(world: int) -> None:
+    """Build (register) the log-sum-exp reduce-scatter ops for a DCP group of
+    `world` ranks at model build, not inside a trace (TPU_DCP_MERGE_LSE_RS).
+    Collective: every rank reports its chip place. Leaves them unbuilt, with
+    the reason logged, when the DCP mesh is not a 2x2x2 or 2x2x1 slice of
+    2-core chips with one lane."""
+    global _DCP_RANK, _LSE_RS_WORLD
+    if _LSE_RS_WORLD:
+        return
+    _LSE_RS_WORLD = world
+    from vllm_torchtpu.distributed.dcp import (
+        DCP_LANE_AXIS_NAME,
+        dcp_rank_operand,
+        get_or_create_dcp_mesh,
+    )
+    from vllm_torchtpu.kernels.experimental import rotated_collectives
+    from vllm_torchtpu.logger import init_logger
+
+    logger = init_logger(__name__)
+    mesh = get_or_create_dcp_mesh()
+    try:
+        places = _dcp_chip_places(mesh)
+        rotated_collectives.Layout(places)
+        if mesh.shape.get(DCP_LANE_AXIS_NAME, 1) != 1:
+            raise ValueError(f"the DCP mesh {dict(mesh.shape)} has more than one lane")
+    except (RuntimeError, ValueError) as e:
+        logger.warning("TPU_DCP_MERGE_LSE_RS: %s; the lse all-gather merge", e)
+        return
+    _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
+    for scaled in (False, True):
+        _LSE_RS_OPS[scaled] = _build_lse_reduce_scatter(world, mesh, places, scaled)
+    logger.info(
+        "TPU_DCP_MERGE_LSE_RS: the V-space merge reduce-scatters with log-sum-exps "
+        "as rotated halving-doubling over %s",
+        places,
+    )
+
+
+def _dcp_chip_places(mesh) -> list:
+    """(chip coords, core on chip) per DCP rank, checked against the mesh's
+    devices in DCP order. Collective over the DCP group."""
+    import torch.distributed as dist
+
+    group = get_dcp_group()
+    assert group is not None
+    device = jax.local_devices()[0]
+    mine = dict(
+        rank=int(group.rank_in_group),
+        id=int(device.id),
+        coords=tuple(getattr(device, "coords", None) or ()),
+        core=getattr(device, "core_on_chip", None),
+    )
+    seen: list[Any] = [None] * int(group.world_size)
+    dist.all_gather_object(seen, mine, group=group.cpu_group)
+    seen = sorted(seen, key=lambda s: s["rank"])
+    ids = [int(d.id) for d in mesh.devices.reshape(-1)]
+    if [s["id"] for s in seen] != ids:
+        raise RuntimeError(
+            f"the DCP ranks' devices {seen} are not the DCP mesh's devices {ids}"
+        )
+    return [(s["coords"], s["core"]) for s in seen]
+
+
+def _o_parts_signature(rest: tuple[str, ...], annotation) -> inspect.Signature:
+    """The fixed signature (o0, ..., o3, *rest) of the op, every parameter
+    and the result of type `annotation`: a torch custom op takes no varargs."""
+    names = [f"o{a}" for a in range(_LSE_RS_O_PARTS)] + list(rest)
+    params = [
+        inspect.Parameter(
+            n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
+        )
+        for n in names
+    ]
+    return inspect.Signature(params, return_annotation=annotation)
+
+
+def _build_lse_reduce_scatter(world: int, mesh, places, scaled: bool):
+    import numpy as np
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
+    from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+    from vllm_torchtpu.kernels.experimental import rotated_collectives
+    from vllm_torchtpu.kernels.experimental.lse_reduce_scatter import (
+        lse_matmul_reduce_scatter_chunks,
+    )
+
+    o_parts = _LSE_RS_O_PARTS
+    table = np.asarray(rotated_collectives.peer_table(places, "reduce_scatter"))
+    other_ids = {a: 0 for a in mesh.axis_names if a != DCP_AXIS_NAME}
+    spec = P(DCP_AXIS_NAME)
+    weight_specs = (P(), P()) if scaled else (P(),)
+    specs = (spec,) * o_parts + weight_specs + (spec, spec)
+    rest = ("w", "scale", "lse", "rank") if scaled else ("w", "lse", "rank")
+
+    def body(*args):
+        o, (w, *rest_) = args[:o_parts], args[o_parts:]
+        scale, lse, rank = rest_ if scaled else (None, *rest_)
+        return lse_matmul_reduce_scatter_chunks(
+            o,
+            w,
+            scale,
+            lse,
+            rank,
+            jnp.asarray(table),
+            axis=DCP_AXIS_NAME,
+            other_ids=other_ids,
+            native_fp8_w=envs.TPU_LSE_RS_NATIVE_FP8_WEIGHT,
+        )
+
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=spec, check_vma=False
+    )
+
+    def fn(*args):
+        return sharded(*args)
+
+    def fake(*args):
+        o, w, lse = args[0], args[o_parts], args[-2]
+        return o.new_empty(
+            (o.shape[1] // _LSE_RS_WORLD, lse.shape[0], w.shape[-1]),
+            dtype=torch.bfloat16,
+        )
+
+    # The op registry types the torch schema from the signature, and a
+    # ``*args`` one carries no operand count.
+    # pyrefly: ignore[missing-attribute]
+    fn.__signature__ = _o_parts_signature(rest, jax.Array)
+    # pyrefly: ignore[missing-attribute]
+    fake.__signature__ = _o_parts_signature(rest, torch.Tensor)
+    variant = "scaled" if scaled else "plain"
+    return sharded_jax_op(
+        f"pallas::dcp_lse_matmul_reduce_scatter_{world}_{variant}_chunks",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=spec,
+        fake=fake,
+    )
 
 
 def _merge_chunks(num_tokens: int) -> int:
@@ -306,13 +641,14 @@ def _merge_chunked(
         # `cp_lse_ag_out_rs` op for op, except the scatter-sum's wire dtype
         # (RS_BF16) and/or the heads-major operand (WEIGHTED_HM).
         lse_f32 = lse.to(torch.float32)
+        gather_lse = _gather_lse_row_pairs if _lse_row_pairs(vspace) else _gather_lse
         pieces: list[torch.Tensor] = []
         for c in range(chunks):
             pieces.append(
                 _weighted_reduce_scatter(
                     output[c * step : (c + 1) * step],
                     lse_f32[c * step : (c + 1) * step],
-                    _gather_lse(lse_f32[c * step : (c + 1) * step], group),
+                    gather_lse(lse_f32[c * step : (c + 1) * step], group),
                     group,
                     rs_dtype,
                     vspace=vspace,
@@ -338,10 +674,31 @@ def _lse_gathered_once(num_tokens: int) -> bool:
     return bool(envs.TPU_DCP_MERGE_CHUNKED_LSE_AG) and (cap <= 0 or num_tokens <= cap)
 
 
+def _lse_row_pairs(vspace: Any) -> bool:
+    """Whether the V-space merge gathers its lse as row pairs
+    (TPU_DCP_MERGE_LSE_ROW_PAIRS)."""
+    return vspace is not None and bool(envs.TPU_DCP_MERGE_LSE_ROW_PAIRS)
+
+
 def _gather_lse(lse_f32: torch.Tensor, group: Any) -> torch.Tensor:
     """`[T, H]` f32 -> `[world, T, H]`: every rank's lse rows (the gather
     `cp_lse_ag_out_rs` runs)."""
     return group.all_gather(lse_f32.unsqueeze(0).contiguous(), dim=0)
+
+
+def _gather_lse_row_pairs(lse_f32: torch.Tensor, group: Any) -> torch.Tensor:
+    """`_gather_lse` with rows 2i and 2i + 1 sent side by side as
+    `[T / 2, 2H]`, so no lane of a 128-lane tile row is padding; the result
+    is the same."""
+    torch._check_not_implemented(
+        lse_f32.shape[0] % 2 == 0,
+        lambda: "TPU_DCP_MERGE_LSE_ROW_PAIRS gathers rows in pairs and needs "
+        "an even row count per merge chunk; turn it off for this bucket size",
+    )
+    heads = lse_f32.shape[1]
+    shard = lse_f32.reshape(-1, 2 * heads).contiguous()
+    gathered = group.all_gather(shard.unsqueeze(0), dim=0)
+    return gathered.reshape(gathered.shape[0], -1, heads)
 
 
 def _weighted_reduce_scatter(
@@ -494,6 +851,7 @@ def _merge_chunked_lse_gathered(
     """
     step = output.shape[0] // chunks
     lse_f32 = lse.to(torch.float32)
+    gather_lse = _gather_lse_row_pairs if _lse_row_pairs(vspace) else _gather_lse
     # No token-count test here: torch traces a compile range per graph, and a
     # comparison it cannot decide over the range specializes the graph
     # (ShapeSpecializationError on the mirror). MIN_TOKENS gates the kernel
@@ -502,11 +860,11 @@ def _merge_chunked_lse_gathered(
         # Chunk 0's rows alone, then the rest: chunk 0's reduce-scatter need
         # not wait for every chunk's lse (TPU_DCP_MLA_MERGE_PIECES=2). The
         # same rows, so the same gathered values.
-        head = _gather_lse(lse_f32[:step], group)
-        rest = _gather_lse(lse_f32[step:], group)
+        head = gather_lse(lse_f32[:step], group)
+        rest = gather_lse(lse_f32[step:], group)
         rows = [head] + [rest[:, (c - 1) * step : c * step] for c in range(1, chunks)]
     else:
-        gathered = _gather_lse(lse_f32, group)
+        gathered = gather_lse(lse_f32, group)
         rows = [gathered[:, c * step : (c + 1) * step] for c in range(chunks)]
     pieces: list[torch.Tensor] = []
     for c in range(chunks):
@@ -696,6 +1054,14 @@ def send_layout_applies(
     group = get_dcp_group()
     if group is None or int(group.world_size) == 1:
         return False
+    if online_lse_combine_applies(
+        num_tokens,
+        is_backbone,
+        num_heads=num_heads,
+        vdim=vdim,
+        combine_dtype=dtype,
+    ):
+        return False
     if not (
         envs.TPU_DCP_MLA_SEND_LAYOUT
         and envs.TPU_DCP_LSE_MERGE_A2A
@@ -746,6 +1112,7 @@ def merge_send_layout(
     world, block, vdim = send.shape
     local = (block - SEND_PAD_ROWS) // num_tokens
     rows = num_tokens * local
+    extra = 1 if 2 * rows <= vdim else 2
     # Padded with the real count, so the last entry is that count.
     real = query_start_loc[-1:].to(torch.int32)
     if send_small_a2a_applies(num_tokens):
@@ -768,7 +1135,7 @@ def merge_send_layout(
         prebuild_send_small(world)
         o_recv, l_recv = _SEND_SMALL_OPS[world](
             send.reshape(world * block, vdim).contiguous(),
-            1 + real * local,
+            extra + real * local,
             _DCP_RANK,
             dcp_lane_operand(),
         )
@@ -781,7 +1148,9 @@ def merge_send_layout(
         # the merge below is the incumbent's, on the same bits.
         prebuild_send_group(world, group_rows)
         o_recv, l_recv = _SEND_GROUP_OPS[(world, group_rows)](
-            send.reshape(world * block, vdim).contiguous(), 1 + real * local, _DCP_RANK
+            send.reshape(world * block, vdim).contiguous(),
+            extra + real * local,
+            _DCP_RANK,
         )
         o_recv = o_recv.reshape(world, num_tokens, local, vdim)
         l_recv = l_recv.reshape(world, num_tokens, local)
@@ -790,19 +1159,28 @@ def merge_send_layout(
         # The exchange and the unpack (row slices and bitcasts only: bits
         # move, nothing is computed) as one JAX op; the merge below is the
         # incumbent's, on the same partials and lse.
-        prebuild_send_unpack(world)
-        o_recv, l_recv = _SEND_UNPACK_OPS[world](
-            send.reshape(world * block, vdim).contiguous(), 1 + real * local, _DCP_RANK
+        unpack_key = world if extra == 1 else (world, extra)
+        prebuild_send_unpack(world, extra=extra)
+        o_recv, l_recv = _SEND_UNPACK_OPS[unpack_key](
+            send.reshape(world * block, vdim).contiguous(),
+            extra + real * local,
+            _DCP_RANK,
         )
         o_recv = o_recv.reshape(world, num_tokens, local, vdim)
         l_recv = l_recv.reshape(world, num_tokens, local)
         return _merge_received(o_recv, l_recv).to(torch.bfloat16)
-    recv = _ragged_all_to_all(send, 1 + real * local, group, skip=SEND_PAD_ROWS - 1)
+    recv = _ragged_all_to_all(
+        send, extra + real * local, group, skip=SEND_PAD_ROWS - extra
+    )
     o_recv = recv[:, SEND_PAD_ROWS:].reshape(world, num_tokens, local, vdim)
     o_recv = o_recv.view(torch.bfloat16)
-    l_recv_words = recv[:, SEND_PAD_ROWS - 1]
-    hi = l_recv_words[:, :rows].to(torch.int32)
-    lo = l_recv_words[:, rows : 2 * rows].to(torch.int32)
+    if extra == 1:
+        l_recv_words = recv[:, SEND_PAD_ROWS - 1]
+        hi = l_recv_words[:, :rows].to(torch.int32)
+        lo = l_recv_words[:, rows : 2 * rows].to(torch.int32)
+    else:
+        hi = recv[:, SEND_PAD_ROWS - 1, :rows].to(torch.int32)
+        lo = recv[:, SEND_PAD_ROWS - 2, :rows].to(torch.int32)
     l_recv = (
         ((hi << 16) | (lo & 0xFFFF))
         .view(torch.float32)
@@ -961,15 +1339,16 @@ def merge_received_jax(o, lse, variant: str = MERGE_JAX_VARIANTS[0]):
 _SEND_UNPACK_OPS: dict = {}
 
 
-def prebuild_send_unpack(world: int) -> None:
+def prebuild_send_unpack(world: int, extra: int = 1) -> None:
     """Build (register) the send-layout exchange + unpack op
     (`TPU_DCP_MLA_SEND_LAYOUT_UNPACK`) for a DCP group of `world` ranks."""
     global _DCP_RANK
-    if world not in _SEND_UNPACK_OPS:
+    key = world if extra == 1 else (world, extra)
+    if key not in _SEND_UNPACK_OPS:
         from vllm_torchtpu.distributed.dcp import dcp_rank_operand
 
         _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
-        _SEND_UNPACK_OPS[world] = _build_send_unpack(world)
+        _SEND_UNPACK_OPS[key] = _build_send_unpack(world, extra=extra)
 
 
 def _send_unpack_fake(x: torch.Tensor, rows: torch.Tensor, rank: torch.Tensor):
@@ -985,7 +1364,7 @@ def _send_unpack_fake(x: torch.Tensor, rows: torch.Tensor, rank: torch.Tensor):
     )
 
 
-def _build_send_unpack(world: int):
+def _build_send_unpack(world: int, extra: int = 1):
     import jax.numpy as jnp
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -997,7 +1376,7 @@ def _build_send_unpack(world: int):
     mesh = get_or_create_dcp_mesh()
     assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
     rank_spec = P(DCP_AXIS_NAME)
-    skip = SEND_PAD_ROWS - 1
+    skip = SEND_PAD_ROWS - extra
 
     def body(x, rows, rank):
         block = x.shape[0] // world
@@ -1016,9 +1395,13 @@ def _build_send_unpack(world: int):
         ).reshape(world, block, vdim)
         tl = block - SEND_PAD_ROWS
         o = lax.bitcast_convert_type(recv[:, SEND_PAD_ROWS:], jnp.bfloat16)
-        words = recv[:, SEND_PAD_ROWS - 1]
-        hi = words[:, :tl].astype(jnp.int32)
-        lo = words[:, tl : 2 * tl].astype(jnp.int32)
+        if 2 * tl <= vdim:
+            words = recv[:, SEND_PAD_ROWS - 1]
+            hi = words[:, :tl].astype(jnp.int32)
+            lo = words[:, tl : 2 * tl].astype(jnp.int32)
+        else:
+            hi = recv[:, SEND_PAD_ROWS - 1, :tl].astype(jnp.int32)
+            lo = recv[:, SEND_PAD_ROWS - 2, :tl].astype(jnp.int32)
         lse = lax.bitcast_convert_type((hi << 16) | (lo & 0xFFFF), jnp.float32)
         return o, lse
 
@@ -1033,8 +1416,13 @@ def _build_send_unpack(world: int):
             check_vma=False,
         )(x, rows, rank)
 
+    op_name = (
+        f"pallas::dcp_send_layout_unpack_{world}"
+        if extra == 1
+        else f"pallas::dcp_send_layout_unpack_{world}_e{extra}"
+    )
     return sharded_jax_op(
-        f"pallas::dcp_send_layout_unpack_{world}",
+        op_name,
         fn,
         mesh=mesh,
         input_partition_specs=(rank_spec, P(), rank_spec),
@@ -1199,21 +1587,23 @@ def send_small_unpack_local(
 
     block = x.shape[0] // world
     vdim = x.shape[1]
+    tl = block - SEND_PAD_ROWS
+    extra = 1 if 2 * tl <= vdim else 2
     live = {}
     if envs.TPU_DCP_MLA_SEND_SMALL_A2A_LIVE_ROWS:
-        live = dict(live_rows=jnp.reshape(rows, (1,)), live_row0=SEND_PAD_ROWS - 1)
+        live = dict(live_rows=jnp.reshape(rows, (1,)), live_row0=SEND_PAD_ROWS - extra)
     recv = small_all_to_all(
         x,
         num_cores=world,
         axis=axis_name,
-        row0=(SEND_PAD_ROWS - 1) // 8 * 8,
+        row0=(SEND_PAD_ROWS - extra) // 8 * 8,
         rank=jnp.reshape(rank, (1,)),
         lane_axis=lane_axis,
         lane=None if lane_axis is None else jnp.reshape(lane, (1,)),
         hbm_operand=envs.TPU_SMALL_COLL_HBM_OPERAND,
         **live,
     ).reshape(world, block, vdim)
-    return _mask_unpack(recv, rows, block - SEND_PAD_ROWS)
+    return _mask_unpack(recv, rows, tl)
 
 
 def _build_send_small(world: int):
@@ -1373,18 +1763,23 @@ def prebuild_send_group(world: int, group_rows: int) -> None:
 
 def _mask_unpack(recv, rows, tl: int):
     """`_build_send_unpack`'s unpack of received blocks `[world, block, V]`
-    with partial rows at or past `rows - 1` (the real ones) zeroed."""
+    with partial rows at or past `rows - extra` (the real ones) zeroed."""
     from vllm_torchtpu.kernels.mla.sparse.kernel import SEND_PAD_ROWS
 
     world, _, vdim = recv.shape
-    live = jnp.clip(rows[0] - 1, 0, tl).astype(jnp.int32)
+    extra = 1 if 2 * tl <= vdim else 2
+    live = jnp.clip(rows[0] - extra, 0, tl).astype(jnp.int32)
     row = jax.lax.broadcasted_iota(jnp.int32, (world, tl, vdim), 1)
     part = recv[:, SEND_PAD_ROWS:]
     part = jnp.where(row < live, part, jnp.zeros_like(part))
     o = jax.lax.bitcast_convert_type(part, jnp.bfloat16)
-    words = recv[:, SEND_PAD_ROWS - 1]
-    hi = words[:, :tl].astype(jnp.int32)
-    lo = words[:, tl : 2 * tl].astype(jnp.int32)
+    if extra == 1:
+        words = recv[:, SEND_PAD_ROWS - 1]
+        hi = words[:, :tl].astype(jnp.int32)
+        lo = words[:, tl : 2 * tl].astype(jnp.int32)
+    else:
+        hi = recv[:, SEND_PAD_ROWS - 1, :tl].astype(jnp.int32)
+        lo = recv[:, SEND_PAD_ROWS - 2, :tl].astype(jnp.int32)
     lse = jax.lax.bitcast_convert_type((hi << 16) | (lo & 0xFFFF), jnp.float32)
     return o, lse
 
@@ -1393,25 +1788,18 @@ def send_group_unpack_local(
     x, rows, rank, *, world: int, group_rows: int, axis_name: str
 ):
     """One rank's `TPU_DCP_MLA_SEND_GROUP_ROWS` exchange + unpack inside a
-    `shard_map` over the DCP axis: `_build_send_unpack`'s result, bit for bit.
-
-    `x` is this rank's int16 send buffer `[world * block, V]`, `rows` int32
-    `[1]` the row-ragged exchange's count `1 + real * local` from row
-    `SEND_PAD_ROWS - 1`, `rank` this rank's int32 `[1]` DCP index. The ragged
-    all-to-all moves whole `group_rows`-row groups `[first, last]` of each
-    block, `first` holding the lse word row and `last` the last real partial
-    row; on the (8,128)-tiled int16 buffer a group is one contiguous tile row,
-    so XLA exchanges it in place. The extra rows it carries (pad rows before
-    the lse row, padding tokens' partial rows) are never read or are zeroed."""
+    `shard_map` over the DCP axis: `_build_send_unpack`'s result, bit for bit."""
     from vllm_torchtpu.kernels.mla.sparse.kernel import SEND_PAD_ROWS
 
     g = group_rows
     block = x.shape[0] // world
     vdim = x.shape[1]
+    tl = block - SEND_PAD_ROWS
+    extra = 1 if 2 * tl <= vdim else 2
     gb = block // g
-    first = (SEND_PAD_ROWS - 1) // g
+    first = (SEND_PAD_ROWS - extra) // g
     me = rank[0].astype(jnp.int32)
-    end = SEND_PAD_ROWS - 1 + jnp.clip(rows[0], 0, block - SEND_PAD_ROWS + 1)
+    end = SEND_PAD_ROWS - extra + jnp.clip(rows[0], 0, block - SEND_PAD_ROWS + extra)
     n = jnp.clip((end + g - 1) // g - first, 0, gb - first).astype(jnp.int32)
     sizes = jnp.full((world,), n, jnp.int32)
     xg = x.reshape(world * gb, g, vdim)
@@ -1424,7 +1812,7 @@ def send_group_unpack_local(
         sizes,
         axis_name=axis_name,
     ).reshape(world, block, vdim)
-    return _mask_unpack(recv, rows, block - SEND_PAD_ROWS)
+    return _mask_unpack(recv, rows, tl)
 
 
 def _build_send_group(world: int, group_rows: int):
@@ -1564,6 +1952,9 @@ def sized_merge_local(
     a2a_max_tokens: int,
     axis_name: str,
     small: dict | None = None,
+    online_mode: str = "",
+    online_max_single_pass_tokens: int = 128,
+    online_fast_pairs: bool = False,
 ) -> jax.Array:
     """One rank's merge inside a `shard_map` over the DCP axis.
 
@@ -1572,6 +1963,11 @@ def sized_merge_local(
     block `[T, local, V]` in `o.dtype`. `T` is concrete here, so the exchange is
     chosen per bucket:
 
+    - `online_mode` armed and `16 <= T <= online_max_single_pass_tokens`
+      (`T % 16 == 0`, bf16): `dcp_online_lse_combine` Pallas kernel (replaces
+      XLA all-to-all / all-gather+reduce-scatter and multi-op small_a2a).
+    - `T <= small["max_tokens"]` (when `small` is armed, e.g. `T = 8` or `24`):
+      packed Pallas small all-to-all.
     - `T <= a2a_max_tokens`: head block `d` of the partial and lse goes to rank
       `d` in one packed all-to-all; each rank weights the received partials as
       the reduce-scatter merge would (same lse gather values, logsumexp, exp,
@@ -1590,6 +1986,46 @@ def sized_merge_local(
     tokens, heads, vdim = o.shape
     local = heads // world
     lse = lse.astype(jnp.float32)
+    if (
+        online_mode
+        and small is not None
+        and o.dtype == jnp.bfloat16
+        and tokens >= 16
+        and tokens % 16 == 0
+        and tokens <= online_max_single_pass_tokens
+    ):
+        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+            dcp_online_lse_combine,
+            online_lse_combine_supported,
+        )
+
+        if online_lse_combine_supported(
+            tokens,
+            heads,
+            world,
+            vdim,
+            mode=online_mode,
+            max_single_pass_tokens=online_max_single_pass_tokens,
+            fast_pairs=online_fast_pairs,
+        ):
+            return dcp_online_lse_combine(
+                o,
+                lse,
+                num_cores=world,
+                axis=axis_name,
+                mode=online_mode,
+                rank=jnp.reshape(small["rank"], (1,)),
+                lane_axis=small["lane_axis"],
+                lane=(
+                    None
+                    if small["lane_axis"] is None
+                    else jnp.reshape(small["lane"], (1,))
+                ),
+                live_tokens=None,
+                out_vmem=(tokens <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS),
+                max_single_pass_tokens=online_max_single_pass_tokens,
+                fast_pairs=online_fast_pairs,
+            )
     if tokens > a2a_max_tokens:
         lses = jax.lax.all_gather(lse, axis_name, axis=0)
         weighted = _rs_weighted(o, lse, lses)
@@ -1697,6 +2133,9 @@ def prebuild_sized_merge(world: int) -> None:
     # as data on every bucket (the small all-to-all addresses peers by them);
     # buckets above the small cap ignore them.
     from vllm_torchtpu.distributed.dcp import dcp_lane_operand, dcp_rank_operand
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        MAX_SINGLE_PASS_TOKENS,
+    )
 
     small_cap = int(envs.TPU_MTP_DCP_MERGE_SMALL_A2A_MAX_TOKENS)
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
@@ -1704,6 +2143,15 @@ def prebuild_sized_merge(world: int) -> None:
     lane_axis = lane_axes[0] if lane_axes else None
     rank_t = dcp_rank_operand(torch.device("tpu"))
     lane_t = dcp_lane_operand(torch.device("tpu"))
+    online_mode = ""
+    online_max_sp = (
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS or MAX_SINGLE_PASS_TOKENS
+    )
+    online_fast_pairs = False
+    if online_lse_combine_mode_requested():
+        online_mode = _resolve_online_combine_mode(mesh, get_dcp_group())
+        if online_mode == "pairs":
+            online_fast_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS)
 
     def body_small(o, lse, rank, lane):
         small = {
@@ -1719,6 +2167,9 @@ def prebuild_sized_merge(world: int) -> None:
             a2a_max_tokens=cap,
             axis_name=DCP_AXIS_NAME,
             small=small,
+            online_mode=online_mode,
+            online_max_single_pass_tokens=online_max_sp,
+            online_fast_pairs=online_fast_pairs,
         )
 
     def fn_small(
@@ -1745,3 +2196,337 @@ def prebuild_sized_merge(world: int) -> None:
         return op(output, lse, rank_t, lane_t)
 
     _SIZED_MERGE_OPS[world] = merge
+
+
+_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int], Any] = {}
+_DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
+
+
+def online_lse_combine_mode_requested() -> str:
+    """Normalized ``TPU_DCP_ONLINE_LSE_COMBINE`` mode, or ``""`` when off."""
+    raw = (envs.TPU_DCP_ONLINE_LSE_COMBINE or "").strip().lower()
+    if raw in ("", "0"):
+        return ""
+    if raw in ("1", "auto"):
+        return "auto"
+    if raw in ("pairs", "flat"):
+        return raw
+    raise ValueError(
+        f"Unsupported TPU_DCP_ONLINE_LSE_COMBINE={envs.TPU_DCP_ONLINE_LSE_COMBINE!r}; "
+        "expected '', '0', '1', 'auto', 'pairs', or 'flat'."
+    )
+
+
+def online_lse_combine_applies(
+    num_tokens: int,
+    is_backbone: bool,
+    *,
+    num_heads: int | None = None,
+    vdim: int = 512,
+    combine_dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Whether backbone ``merge_lse_partials_scatter_heads`` routes ``num_tokens``
+    through ``dcp_online_lse_combine`` at trace time.
+
+    ``num_tokens`` is symbolic under the dynamic-shape compile, so it is only
+    compared at bucket edges (see ``envs.bucket_gate_edge``) and tested for
+    16-row alignment; the geometry check takes no token count. A lower bound
+    such as ``T >= 16`` next to another gate's ``T <= 16`` would pin the traced
+    token count and fail the compile.
+    """
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        MAX_COMBINE_TOKENS,
+        TILE_ROWS,
+        online_lse_combine_geometry_supported,
+    )
+
+    req = online_lse_combine_mode_requested()
+    if not is_backbone or not req or combine_dtype != torch.bfloat16:
+        return False
+    group = get_dcp_group()
+    if group is None:
+        return False
+    world = int(group.world_size)
+    if world <= 1:
+        return False
+    # Exclude small decode buckets that stay on send_layout / fused small-A2A
+    # (including multi-step fused exchange up to TPU_MLA_FUSED_XCHG_MAX_TOKENS).
+    min_online_edge = envs.bucket_gate_edge(16)
+    if (
+        envs.TPU_MLA_FUSED_SMALL_A2A
+        and envs.TPU_MLA_FUSED_SMALL_A2A_MERGE
+        and envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS > min_online_edge
+    ):
+        from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
+
+        xchg_cap = min(
+            envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS,
+            envs.TPU_DCP_MLA_SEND_SMALL_A2A_MAX_TOKENS,
+            sparse_kernel.FUSED_PREP_MAX_TOKENS,
+        )
+        if xchg_cap > min_online_edge:
+            min_online_edge = xchg_cap
+    if num_tokens <= min_online_edge:
+        return False
+    if num_tokens > MAX_COMBINE_TOKENS or num_tokens % TILE_ROWS != 0:
+        return False
+    heads = int(num_heads) if num_heads is not None else 4 * world
+    check_mode = "pairs" if req == "pairs" else "flat"
+    return online_lse_combine_geometry_supported(heads, world, vdim, mode=check_mode)
+
+
+def _dcp_chip_pairs_ok(mesh: Any, group: Any | None = None) -> bool:
+    """Whether adjacent DCP ranks ``(2c, 2c + 1)`` share one physical TPU chip."""
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
+    from vllm_torchtpu.kernels.experimental.moe_tp_decode.all_reduce import (
+        check_chip_pairs,
+    )
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        mesh_has_chip_pairs,
+    )
+
+    ranks_key = tuple(int(r) for r in group.ranks) if group is not None else ()
+    cache_key = (id(mesh), ranks_key)
+    cached = _DCP_CHIP_PAIRS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    ok = mesh_has_chip_pairs(mesh, DCP_AXIS_NAME)
+    if (
+        not ok
+        and group is not None
+        and torch.distributed.is_initialized()
+        and group.cpu_group is not None
+    ):
+        local_devs = jax.local_devices()
+        local_dev = local_devs[0] if local_devs else None
+        coords = (
+            tuple(int(c) for c in local_dev.coords)
+            if local_dev is not None and local_dev.platform == "tpu"
+            else None
+        )
+        core = (
+            int(local_dev.core_on_chip)
+            if local_dev is not None and local_dev.platform == "tpu"
+            else -1
+        )
+        entry = (int(group.rank_in_group), coords, core)
+        gathered: list[Any] = [None] * int(group.world_size)
+        torch.distributed.all_gather_object(gathered, entry, group=group.cpu_group)
+        if all(item is not None and item[1] is not None for item in gathered):
+            ordered = sorted(gathered, key=lambda item: item[0])
+            places = [(c_xyz, c_id) for _, c_xyz, c_id in ordered]
+            try:
+                check_chip_pairs(places)
+                ok = True
+            except ValueError:
+                ok = False
+        if torch.distributed.get_world_size() > int(group.world_size):
+            all_lanes: list[Any] = [False] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(all_lanes, ok)
+            ok = all(bool(v) for v in all_lanes)
+
+    _DCP_CHIP_PAIRS_CACHE[cache_key] = ok
+    return ok
+
+
+def _resolve_online_combine_mode(mesh: Any, group: Any | None = None) -> str:
+    """Resolve ``'auto'`` / ``'pairs'`` / ``'flat'`` against the DCP mesh."""
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
+
+    req = online_lse_combine_mode_requested()
+    world = int(mesh.shape[DCP_AXIS_NAME])
+    pairs_ok = world >= 4 and world % 2 == 0 and _dcp_chip_pairs_ok(mesh, group)
+    if req == "auto":
+        return "pairs" if pairs_ok else "flat"
+    if req == "pairs":
+        if not pairs_ok:
+            raise ValueError(
+                f"TPU_DCP_ONLINE_LSE_COMBINE='pairs' requires even DCP world >= 4 "
+                f"with adjacent ranks sharing each TPU chip (world={world}); "
+                "use 'auto' or 'flat' on non-paired topologies."
+            )
+        return "pairs"
+    return "flat"
+
+
+def _ensure_online_lse_combine_op(
+    world: int,
+    *,
+    use_live: bool,
+    out_vmem: bool = True,
+    group: Any | None = None,
+):
+    global _DCP_RANK
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.distributed.dcp import (
+        DCP_AXIS_NAME,
+        DCP_LANE_AXIS_NAME,
+        dcp_rank_operand,
+        get_or_create_dcp_mesh,
+    )
+    from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        MAX_SINGLE_PASS_TOKENS,
+        dcp_online_lse_combine,
+        online_lse_combine_supported,
+    )
+
+    if group is None:
+        group = get_dcp_group()
+    mesh = get_or_create_dcp_mesh()
+    assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
+    mode = _resolve_online_combine_mode(mesh, group)
+    max_single_pass_tokens = (
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
+        or MAX_SINGLE_PASS_TOKENS
+    )
+    # The fast_pairs schedule exists only in pairs mode.
+    fast_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS)
+    if mode != "pairs":
+        fast_pairs = False
+
+    lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
+    assert len(lane_axes) <= 1, mesh.axis_names
+    lane_axis = lane_axes[0] if lane_axes else DCP_LANE_AXIS_NAME
+    if lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1:
+        raise NotImplementedError(
+            "TPU_DCP_ONLINE_LSE_COMBINE takes a DCP mesh of one lane, got "
+            f"{dict(mesh.shape)}"
+        )
+
+    if _DCP_RANK is None:
+        _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
+
+    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, fast_pairs)
+    cached = _ONLINE_COMBINE_OPS.get(key)
+    if cached is not None:
+        return cached
+
+    spec = P(DCP_AXIS_NAME)
+
+    def _run_combine(o, lse_in, rank, lane=None, live=None):
+        tokens, heads, vdim = o.shape
+        lse_f32 = lse_in.astype(jnp.float32)
+        if not online_lse_combine_supported(
+            tokens,
+            heads,
+            world,
+            vdim,
+            mode=mode,
+            max_single_pass_tokens=max_single_pass_tokens,
+            fast_pairs=fast_pairs,
+        ):
+            logger.warning_once(
+                "dcp_online_lse_combine unsupported at trace shape "
+                "(tokens=%d, heads=%d, world=%d, vdim=%d, mode=%s); "
+                "falling back to XLA all-gather + reduce-scatter.",
+                tokens,
+                heads,
+                world,
+                vdim,
+                mode,
+            )
+            lses = jax.lax.all_gather(lse_f32, DCP_AXIS_NAME, axis=0)
+            weighted = _rs_weighted(o, lse_f32, lses)
+            merged = jax.lax.psum_scatter(
+                weighted, DCP_AXIS_NAME, scatter_dimension=1, tiled=True
+            )
+            return merged.astype(o.dtype)
+        return dcp_online_lse_combine(
+            o,
+            lse_f32,
+            num_cores=world,
+            axis=DCP_AXIS_NAME,
+            mode=mode,
+            rank=jnp.reshape(rank, (1,)),
+            lane_axis=lane_axis if lane_axis in mesh.axis_names else None,
+            lane=None if lane is None else jnp.reshape(lane, (1,)),
+            live_tokens=None if live is None else jnp.reshape(live, (1,)),
+            out_vmem=out_vmem,
+            max_single_pass_tokens=max_single_pass_tokens,
+            fast_pairs=fast_pairs,
+        )
+
+    def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
+        tokens, heads, vdim = output.shape
+        return output.new_empty((tokens, heads // world, vdim))
+
+    op_tag = (
+        f"pallas::dcp_online_lse_combine_{mode}_{world}"
+        + ("_fp" if fast_pairs else "")
+        + ("_live" if use_live else "")
+        + ("_ov" if out_vmem else "")
+    )
+    if use_live:
+        in_specs = (spec, spec, P(), spec)
+
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            live: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, lv, rk: _run_combine(a, b, rk, live=lv),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, live, rank)
+
+    else:
+        in_specs = (spec, spec, spec)
+
+        def fn(o: jax.Array, lse_in: jax.Array, rank: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, rk: _run_combine(a, b, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, rank)
+
+    op = sharded_jax_op(
+        op_tag,
+        fn,
+        mesh=mesh,
+        input_partition_specs=in_specs,
+        output_partition_specs=spec,
+        fake=fake,
+    )
+    _ONLINE_COMBINE_OPS[key] = op
+    return op
+
+
+def prebuild_online_lse_combine(world: int) -> None:
+    """Register the online-LSE combine op for a DCP group of ``world`` ranks at
+    model build, outside any Dynamo trace."""
+    if world <= 1 or not online_lse_combine_mode_requested():
+        return
+    _ensure_online_lse_combine_op(world, use_live=True)
+
+
+def merge_lse_partials_online_combine(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    group: Any,
+    *,
+    query_start_loc: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Merge ``output`` ``[T, H, D]`` bf16 and ``lse`` ``[T, H]`` f32 across
+    ``group`` into ``[T, H // world, D]`` bf16 via ``dcp_online_lse_combine``."""
+    world = int(group.world_size)
+    use_live = query_start_loc is not None
+    op = _ensure_online_lse_combine_op(world, use_live=use_live, group=group)
+    part = output.contiguous()
+    lse_f32 = (
+        lse if lse.dtype == torch.float32 else lse.to(torch.float32)
+    ).contiguous()
+    args: list[Any] = [part, lse_f32]
+    if use_live:
+        assert query_start_loc is not None
+        args.append(query_start_loc[-1:].to(torch.int32))
+    args.append(_DCP_RANK)
+    return op(*args)

@@ -658,3 +658,49 @@ def test_fused_flag_defaults_on(monkeypatch):
     monkeypatch.delenv("TPU_FUSED_OPROJ_AR_WAVES", raising=False)
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR"]() is True
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR_WAVES"]() is True
+
+
+@pytest.mark.parametrize("k_tp8", [2048, 1536])
+def test_tp8_shapes_take_the_fused_kernel(fused, k_tp8):
+    layer = _RowParallel(k=k_tp8, n=N_OPROJ)
+    x = _block(16, hidden=k_tp8)
+    assert op.row_parallel_or(x, layer) is fused.return_value
+    (block, w, w_s, rank), _ = fused.call_args
+    torch.testing.assert_close(block, x, rtol=0, atol=0)
+    assert w is layer.weight and w_s is layer.weight_scale and rank is op._RANK
+    assert layer.calls == 0
+
+
+def test_uv_oproj_supports_unscaled_bf16_w_uv_only(armed, monkeypatch):
+    from types import SimpleNamespace
+
+    uv_unscaled = Mock(name="uv_mm_ar_op")
+    monkeypatch.setattr(op, "_UV_MM_AR_OP", uv_unscaled)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_MAX_ROWS", 96)
+
+    layer = _RowParallel(k=2048, n=N_OPROJ)
+    x_lat = _block(64, hidden=8 * 512)
+
+    # 1. Unscaled bfloat16 W_UV -> _UV_MM_AR_OP (5 operands)
+    attn_bf16 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256, dtype=torch.bfloat16),
+        W_UV_scale=None,
+    )
+    assert op.uv_oproj_fits(64, attn_bf16, layer)
+    assert op.uv_row_parallel(x_lat, attn_bf16, layer) is uv_unscaled.return_value
+    (lat_arg, wuv_arg, w_arg, ws_arg, rank_arg), _ = uv_unscaled.call_args
+    torch.testing.assert_close(lat_arg, x_lat, rtol=0, atol=0)
+    assert wuv_arg is attn_bf16.W_UV and w_arg is layer.weight
+    assert ws_arg is layer.weight_scale and rank_arg is op._RANK
+
+    # 2. Reject scaled and unscaled fp8 W_UV
+    scaled_fp8 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 1, 256, dtype=torch.bfloat16),
+    )
+    assert not op.uv_oproj_fits(64, scaled_fp8, layer)
+    unscaled_fp8 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=None,
+    )
+    assert not op.uv_oproj_fits(64, unscaled_fp8, layer)

@@ -378,6 +378,8 @@ class VocabParallelArgmax:
     tp_size: int
     # TPU_MTP_ONEHOT_AR: bool [tp], True at this rank (data, not a constant).
     slot: torch.Tensor | None = field(default=None, compare=False)
+    # Device int32 [2]: [num_org_local, org_vocab_start] for fused HBM local argmax.
+    local_argmax_meta: torch.Tensor | None = field(default=None, compare=False)
 
 
 def install_vocab_parallel_draft_argmax(
@@ -411,14 +413,28 @@ def install_vocab_parallel_draft_argmax(
     shard = heads[0].shard_indices
     lp._gather_logits = lambda logits: logits
     tp_size = int(heads[0].tp_size)
+    org_vocab_start = int(shard.org_vocab_start_index)
+    num_org_local = int(shard.org_vocab_end_index - shard.org_vocab_start_index)
+    head_weight = getattr(heads[0], "weight", None)
+    head_device = (
+        head_weight.device if isinstance(head_weight, torch.Tensor) else torch.device("cpu")
+    )
     slot = None
     if envs.TPU_MTP_ONEHOT_AR:
-        slot = rank_slot(int(heads[0].tp_rank), tp_size, heads[0].weight.device)
+        slot = rank_slot(int(heads[0].tp_rank), tp_size, head_device)
+    local_argmax_meta = (
+        torch.tensor([num_org_local, org_vocab_start], dtype=torch.int32).to(
+            head_device
+        )
+        if isinstance(head_weight, torch.Tensor) and head_device.type != "cpu"
+        else None
+    )
     return VocabParallelArgmax(
-        org_vocab_start=int(shard.org_vocab_start_index),
-        num_org_local=int(shard.org_vocab_end_index - shard.org_vocab_start_index),
+        org_vocab_start=org_vocab_start,
+        num_org_local=num_org_local,
         tp_size=tp_size,
         slot=slot,
+        local_argmax_meta=local_argmax_meta,
     )
 
 
@@ -431,9 +447,23 @@ def with_device_vocab_start(info: VocabParallelArgmax, device) -> VocabParallelA
     `slot`. Same ids either way.
     """
     if isinstance(info.org_vocab_start, torch.Tensor):
-        return info
-    start = torch.tensor(int(info.org_vocab_start), dtype=torch.int32).to(device)
-    return replace(info, org_vocab_start=start)
+        if info.local_argmax_meta is not None:
+            return info
+        start_val = int(info.org_vocab_start.item())
+        meta = torch.tensor(
+            [info.num_org_local, start_val], dtype=torch.int32
+        ).to(device)
+        return replace(info, local_argmax_meta=meta)
+    start_val = int(info.org_vocab_start)
+    start = torch.tensor(start_val, dtype=torch.int32).to(device)
+    meta = (
+        info.local_argmax_meta
+        if info.local_argmax_meta is not None
+        else torch.tensor([info.num_org_local, start_val], dtype=torch.int32).to(
+            device
+        )
+    )
+    return replace(info, org_vocab_start=start, local_argmax_meta=meta)
 
 
 def rank_slot(tp_rank: int, tp_size: int, device) -> torch.Tensor:
@@ -465,6 +495,104 @@ def onehot_all_gather(local: torch.Tensor, slot: torch.Tensor) -> torch.Tensor:
 _ONEHOT_ARGMAX_W = 128
 
 
+def _exchange_pair_tensor(
+    pair: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-gather per-rank `[rows, 2]` f32 `(local_max, global_id)` pairs and
+    pick the first maximal rank (lowest global id on ties)."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.layers.adapter import small_all_reduce_op
+
+    rows = pair.shape[0]
+
+    def _fallback(x: torch.Tensor) -> torch.Tensor:
+        return tensor_model_parallel_all_gather(x, dim=0).view(info.tp_size, rows, 2)
+
+    gathered = small_all_reduce_op.small_all_gather_pair_f32_or(
+        pair, info.tp_size, _fallback
+    )
+    best_rank = torch.argmax(gathered[..., 0], dim=0, keepdim=True)
+    best = torch.gather(gathered, 0, best_rank.unsqueeze(-1).expand(1, rows, 2))
+    return best[0, :, 0], best[0, :, 1].to(torch.int32)
+
+
+def _resolve_draft_hbm_local_argmax_target(
+    draft_model: torch.nn.Module,
+) -> tuple[torch.nn.Module, torch.nn.Module] | None:
+    """Resolve `(shared_head, head)` when `draft_model.compute_logits` applies a
+    single-layer MTP `shared_head` normalization followed by a bias-free bf16
+    `HbmLmHeadMethod` with `scale == 1.0` and no `soft_cap`."""
+    from vllm_torchtpu.layers.adapter import lm_head_hbm
+
+    lp = resolve_draft_logits_processor(draft_model)
+    if (
+        lp is None
+        or getattr(lp, "soft_cap", None) is not None
+        or getattr(lp, "logits_as_input", False)
+        or getattr(lp, "scale", 1.0) != 1.0
+        or getattr(lp, "head_dtype", None) not in (None, torch.bfloat16)
+    ):
+        return None
+    shared_heads = list(iter_mtp_shared_heads(draft_model))
+    if len(shared_heads) != 1:
+        return None
+    shared_head = shared_heads[0]
+    head = shared_head.head
+    if head is None:
+        return None
+    qm = getattr(head, "quant_method", None)
+    w = getattr(head, "weight", None)
+    if (
+        getattr(head, "bias", None) is not None
+        or not isinstance(qm, lm_head_hbm.HbmLmHeadMethod)
+        or getattr(qm, "_local_argmax_op", None) is None
+        or not isinstance(w, torch.Tensor)
+        or w.dtype != torch.bfloat16
+    ):
+        return None
+    return shared_head, head
+
+
+def draft_propose_token_vp(
+    draft_model: torch.nn.Module,
+    hidden: torch.Tensor,
+    info: Any,
+) -> torch.Tensor:
+    """Compute draft greedy token IDs over a vocab-parallel head.
+
+    When `lm_head_hbm` is armed on `draft_model`, runs the fused HBM-streaming
+    LM head + per-shard argmax kernel (`[rows, 2]` f32 output, skipping the
+    `[rows, V/tp]` logit materialization) and exchanges only the 2 f32 values
+    per row through one-shot VMEM `small_all_gather_vmem`. Falls back to
+    `vocab_parallel_argmax(draft_model.compute_logits(hidden), info)` otherwise.
+    """
+    if (
+        isinstance(info, VocabParallelArgmax)
+        and info.local_argmax_meta is not None
+        and hidden.dtype == torch.bfloat16
+        and hidden.device.type != "cpu"
+        and torch.compiler.is_compiling()
+    ):
+        resolved = _resolve_draft_hbm_local_argmax_target(draft_model)
+        if resolved is not None:
+            shared_head, head = resolved
+            if type(shared_head).forward is not torch.nn.Module.forward:
+                normed = shared_head(hidden)
+            elif getattr(shared_head, "norm", None) is not None:
+                normed = shared_head.norm(hidden)
+            else:
+                normed = hidden
+            if isinstance(normed, tuple):
+                normed = normed[0]
+            if normed.dtype == torch.bfloat16:
+                pair = head.quant_method.apply_local_argmax(
+                    head, normed, info.local_argmax_meta
+                )
+                return _exchange_pair_tensor(pair, info)[1]
+    return vocab_parallel_argmax(draft_model.compute_logits(hidden), info)
+
+
 def vocab_parallel_argmax(
     local_logits: torch.Tensor, info: VocabParallelArgmax
 ) -> torch.Tensor:
@@ -474,20 +602,16 @@ def vocab_parallel_argmax(
     local argmax is the first maximum within the shard, and the cross-rank
     argmax is the first maximal rank, i.e. the lowest global id.
     """
-    from vllm.distributed import tensor_model_parallel_all_gather
+    from vllm_torchtpu.layers.adapter import small_all_reduce_op
 
-    rows, width = local_logits.shape
-    if info.num_org_local < width:
-        pos = torch.arange(width, device=local_logits.device)
-        local_logits = torch.where(
-            pos < info.num_org_local,
-            local_logits,
-            torch.tensor(
-                float("-inf"), dtype=local_logits.dtype, device=local_logits.device
-            ),
-        )
-    local_idx = torch.argmax(local_logits, dim=-1, keepdim=True)
-    local_max = torch.gather(local_logits, -1, local_idx)
+    rows = local_logits.shape[0]
+    local_max, local_idx = _local_max(local_logits, info)
+    if (
+        small_all_reduce_op.small_all_gather_pair_f32_armed(info.tp_size)
+        and torch.compiler.is_compiling()
+        and local_logits.device.type != "cpu"
+    ):
+        return _exchange_max_pairs(local_max, local_idx, info)[1]
     if info.slot is not None and local_logits.dtype == torch.bfloat16:
         # bf16 holds every bf16 logit and every integer up to 256, so the id
         # rides as three base-256 digits (vocab < 2**24).
@@ -513,13 +637,46 @@ def vocab_parallel_argmax(
             .to(torch.int32)
         )
         return d[:, 0] * 65536 + d[:, 1] * 256 + d[:, 2]
+    return _exchange_max_pairs(local_max, local_idx, info)[1]
+
+
+def vocab_parallel_max_argmax(
+    local_values: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The full-vocab max (f32 [rows]) and its id (int32 [rows]) from this
+    rank's [rows, V/tp] f32 shard, by the f32 pair exchange of
+    `vocab_parallel_argmax`: ties go to the lowest global id."""
+    local_max, local_idx = _local_max(local_values, info)
+    return _exchange_max_pairs(local_max, local_idx, info)
+
+
+def _local_max(
+    local: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The first maximum of each row of a shard and its local index ([rows,
+    1] each); padding columns never win."""
+    width = local.shape[-1]
+    if info.num_org_local < width:
+        pos = torch.arange(width, device=local.device)
+        local = torch.where(
+            pos < info.num_org_local,
+            local,
+            torch.tensor(float("-inf"), dtype=local.dtype, device=local.device),
+        )
+    local_idx = torch.argmax(local, dim=-1, keepdim=True)
+    return torch.gather(local, -1, local_idx), local_idx
+
+
+def _exchange_max_pairs(
+    local_max: torch.Tensor, local_idx: torch.Tensor, info: VocabParallelArgmax
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-gathers each rank's (max, global id) of every row ([rows, 1] each)
+    and keeps the first maximal rank, which owns the lowest ids."""
     # f32 holds every vocab id exactly (< 2**24) and every bf16 logit.
     pair = torch.cat(
         [local_max.float(), (local_idx + info.org_vocab_start).float()], dim=-1
     )
-    gathered = tensor_model_parallel_all_gather(pair, dim=0).view(info.tp_size, rows, 2)
-    best_rank = torch.argmax(gathered[..., 0], dim=0, keepdim=True)
-    return torch.gather(gathered[..., 1], 0, best_rank).view(rows).to(torch.int32)
+    return _exchange_pair_tensor(pair, info)
 
 
 class ColumnParallelEhProj(torch.nn.Module):
@@ -560,18 +717,27 @@ class ColumnParallelEhProj(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from vllm.distributed import tensor_model_parallel_all_gather
 
+        from vllm_torchtpu.layers.adapter import small_all_reduce_op
+
         n = self.out_features // self.tp_size
         lead = x.shape[:-1]
         local = torch.nn.functional.linear(x, self.weight).reshape(-1, n)
         rows = local.shape[0]
-        if self.slot is not None:
-            return onehot_all_gather(local, self.slot).reshape(*lead, self.out_features)
-        gathered = tensor_model_parallel_all_gather(local, dim=0)
-        return (
-            gathered.view(self.tp_size, rows, n)
-            .permute(1, 0, 2)
-            .reshape(*lead, self.out_features)
+
+        def _fallback(block: torch.Tensor) -> torch.Tensor:
+            if self.slot is not None:
+                return onehot_all_gather(block, self.slot)
+            gathered = tensor_model_parallel_all_gather(block, dim=0)
+            return (
+                gathered.view(self.tp_size, rows, n)
+                .permute(1, 0, 2)
+                .reshape(rows, self.out_features)
+            )
+
+        out = small_all_reduce_op.small_all_gather_bf16_cols_or(
+            local, self.tp_size, _fallback
         )
+        return out.reshape(*lead, self.out_features)
 
 
 def shard_draft_eh_proj(

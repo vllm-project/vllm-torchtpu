@@ -254,6 +254,21 @@ class NativeScGatherTest(absltest.TestCase):
                     np.asarray(rope)[group_live], expected_rope[group_live]
                 )
 
+    def test_live_vec_geometry_steps_down_by_gcd(self):
+        atom = native_sc_gather.OCCURRENCES_PER_ATOM
+        topk = 2048
+        row_atoms = topk // atom
+        for tokens, want_apb in ((8, 8), (72, 8), (80, 16), (88, 8), (96, 16)):
+            out_size = tokens * topk
+            nc, nsc, apb, occ, nb = native_sc_gather.live_vec_geometry(out_size, 16)
+            self.assertEqual(apb, want_apb)
+            self.assertEqual(out_size % (nc * nsc * occ), 0)
+            self.assertEqual(row_atoms % apb, 0)
+            lanes = native_sc_gather.live_atom_lanes(
+                jnp.full((tokens,), row_atoms, jnp.int32), nb, apb, row_atoms
+            )
+            self.assertEqual(lanes.shape[0], nb)
+
 
 if __name__ == "__main__":
     absltest.main()

@@ -400,20 +400,78 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
     try:
         torch.set_num_threads(2)
         with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.CacheArtifactManager.clear"
+            ) as clear_cache,
+            patch(
+                "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"
+            ) as drop_refs,
             patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
             patch(
                 "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"
             ) as gc_debug,
+            patch(
+                "vllm_torchtpu.worker.tpu_worker._release_free_host_heap"
+            ) as release_heap,
         ):
             result = TPUWorker.compile_or_warm_up_model(worker)
+        clear_cache.assert_called_once_with()
+        drop_refs.assert_called_once_with()
         freeze.assert_called_once_with()
         gc_debug.assert_called_once_with()
+        release_heap.assert_called_once_with()
         assert warmup_threads == [2]
         assert torch.get_num_threads() == runtime_threads
         assert result.language_model == worker.compilation_config.compilation_time
         assert result.encoder == 0.0
     finally:
         torch.set_num_threads(previous_threads)
+
+
+def test_warmup_drops_traced_module_refs_before_freezing_heap():
+    calls = []
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.CacheArtifactManager.clear",
+            side_effect=lambda: calls.append("clear"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs",
+            side_effect=lambda: calls.append("drop"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.freeze_gc_heap",
+            side_effect=lambda: calls.append("freeze"),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: calls.append("release"),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert calls == ["clear", "drop", "freeze", "release"]
+
+
+def test_load_model_releases_free_host_heap():
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        model_runner=SimpleNamespace(load_model=MagicMock()),
+    )
+    with (
+        patch("vllm_torchtpu.patch_registry.apply"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap"
+        ) as release_heap,
+    ):
+        TPUWorker.load_model(worker)
+    worker.model_runner.load_model.assert_called_once_with()
+    release_heap.assert_called_once_with()
 
 
 def test_real_patch_entrypoints_in_spawned_processes():
