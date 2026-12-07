@@ -103,6 +103,7 @@ def _fake_template(mk_fake_template: str) -> None:
 _HASH_DEFS = (
     "_TPU_COMPILE_ENV_IGNORED",
     "_NATIVE_TPU_COMPILE_ENV_VARS",
+    "_VLLM_TPU_COMPILE_ENV_VARS",
     "_tpu_compile_env_factors",
     "compute_tpu_compilation_hash",
 )
@@ -147,6 +148,8 @@ def _compute_hash_fn() -> Any:
         "VllmConfig": Any,
         "ep_device_placement_key": lambda: None,
         "prefill_checkpoint_enabled": lambda _cfg: False,
+        "_model_env_factors": lambda _cfg: {},
+        "_source_root": lambda: path.resolve().parents[1],
     }
     for name in _HASH_DEFS:
         code = ast.get_source_segment(src, defs[name]) or ""
@@ -179,10 +182,13 @@ def test_stock_compile_hash_keys_the_megakernel_settings(
     plugin may change the stock model); a layout request adds its digest."""
     compute = _compute_hash_fn()
     base = compute(_vllm_config(None))
+    base_no_kv = compute(_vllm_config(None), include_kv=False)
+    assert base_no_kv != base
     # VLLM_TPU_MEGAKERNEL is one of the hashed env factors.
     monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "1")
     on = compute(_vllm_config(None))
     assert on != base
+    assert compute(_vllm_config(None), include_kv=False) != base_no_kv
     monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "mode=tp")
     assert compute(_vllm_config(None)) not in (base, on)
     monkeypatch.delenv("VLLM_TPU_MEGAKERNEL")
@@ -191,6 +197,7 @@ def test_stock_compile_hash_keys_the_megakernel_settings(
     shorthand_cfg = {"plugin": _SHORTHAND, "options": {"mode": "tp"}}
     for mk in (True, _SHORTHAND, shorthand_cfg):
         assert compute(_vllm_config(mk)) == base
+        assert compute(_vllm_config(mk), include_kv=False) == base_no_kv
     # A plugin with a cache-layout request keys its graphs by the request only.
     (tmp_path / "lay_mk_plugin.py").write_text(_LAYOUT_PLUGIN, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -198,8 +205,14 @@ def test_stock_compile_hash_keys_the_megakernel_settings(
     try:
         lay = compute(_vllm_config({"plugin": "lay_mk_plugin"}))
         assert lay != base
+        lay_no_kv = compute(_vllm_config({"plugin": "lay_mk_plugin"}), include_kv=False)
+        assert lay_no_kv != base_no_kv
         mk2 = {"plugin": "lay_mk_plugin", "options": {"n": 2}}
         assert compute(_vllm_config(mk2)) not in (base, lay)
+        assert compute(_vllm_config(mk2), include_kv=False) not in (
+            base_no_kv,
+            lay_no_kv,
+        )
     finally:
         sys.modules.pop("lay_mk_plugin", None)
 
