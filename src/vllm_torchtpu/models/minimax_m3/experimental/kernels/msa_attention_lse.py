@@ -2902,7 +2902,7 @@ def _plan_fits(num_tiles, block_q, topk, pages_per_step, cache_size, tile_pages)
         and (num_tiles * row) % 128 == 0
         and (tile_pages or PAGE_CACHE_TILE_PAGES) >= row
         and cache_size % 128 == 0
-        and 0 < cache_size
+        and cache_size > 0
     )
 
 

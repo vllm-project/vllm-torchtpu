@@ -35,16 +35,16 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import prefix_aware as pas
-from vllm_torchtpu.models.minimax_m3.experimental.prefix_aware import (
-    SiblingHoldScheduler,
-)
 from vllm_torchtpu.models.minimax_m3.experimental import envs
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
+from vllm_torchtpu.models.minimax_m3.experimental import prefix_aware as pas
 from vllm_torchtpu.models.minimax_m3.experimental.prefill_spacing_scheduler import (
     PrefillSpacingScheduler,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.prefix_aware import (
+    SiblingHoldScheduler,
 )
 
 BLOCK_SIZE = 16

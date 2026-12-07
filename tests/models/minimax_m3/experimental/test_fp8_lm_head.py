@@ -15,7 +15,6 @@
 the per-row quantization, the jax_op's fake under a symbolic row count and
 under Dynamo, and the method's apply/guards."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest

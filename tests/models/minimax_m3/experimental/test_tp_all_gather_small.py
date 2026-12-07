@@ -15,7 +15,6 @@
 mode over 8 CPU devices) and its dispatch."""
 
 import functools
-import os
 
 import numpy as np
 import pytest
