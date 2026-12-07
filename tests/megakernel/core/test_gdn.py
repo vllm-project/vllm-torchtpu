@@ -161,13 +161,51 @@ def test_gdn_module_declarations_bind_and_options():
     assert mod_sig.gate == "sigmoid"
 
 
+def test_gdn_module_state_dtype_option():
+    """`state_dtype` selects the recurrent state dtype: the state and output
+    decls, `recb` (via `GDNParams.rec_dtype`) and the cache decl follow it."""
+    cfg = {
+        "hidden_size": 256,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+    }
+    assert cdecl_dtype(GDNModule.bind("linear_attn").to_module(cfg)) == BF16
+    b = GDNModule.bind("linear_attn", state_dtype="float32")
+    assert b.options["state_dtype"] == "float32"
+    mod = b.to_module(cfg)
+    assert mod.options["state_dtype"] == "f32" and mod.rec_dtype() == F32
+    assert cdecl_dtype(mod) == F32
+    g = FakeGeometry(L=2, att_every=2, H=256)
+    for ver in (False, True):
+        ex = ExecSpec(B=4, T=2 if ver else 1, R=2, ctx=256, tiles=TINY_TILES)
+        f32 = GDNModule(geometry=g, state_dtype="f32")
+        bf16 = GDNModule(geometry=g)
+        for m, dt in ((f32, F32), (bf16, BF16)):
+            decls = {d.name: d for d in m.states(g, ex) + m.outputs(g, ex)}
+            rec_keys = [k for k in decls if k.startswith("rec")]
+            assert rec_keys and all(decls[k].dtype == dt for k in rec_keys)
+    with pytest.raises(MegakernelConfigError, match="state_dtype"):
+        GDNModule(state_dtype="fp16")
+
+
+def cdecl_dtype(mod: GDNModule):
+    return mod.cache_decl().rec_dtype
+
+
+@pytest.mark.parametrize("state_dtype", [None, "f32"], ids=["rec_bf16", "rec_f32"])
 @pytest.mark.parametrize(
     ("T", "B", "chunked"),
     [(1, 4, False), (4, 4, False), (4, 8, True)],
     ids=["decode_t1", "verify_t4_rec", "verify_t4_chunked"],
 )
-def test_gdn_emit_in_pallas_interpret_matches_reference(T: int, B: int, chunked: bool):
-    """`GDNModule.emit` in Pallas interpret mode matches `GDNModule.reference`."""
+def test_gdn_emit_in_pallas_interpret_matches_reference(
+    T: int, B: int, chunked: bool, state_dtype: str | None
+):
+    """`GDNModule.emit` in Pallas interpret mode matches `GDNModule.reference`,
+    with the recurrent state stored as bf16 (default) or f32."""
     tiles = dataclasses.replace(
         TINY_TILES, bank=256 << 10, wide_rows=4 if chunked else 16
     ).with_modules({"gdn": {"gdn_rows": 8, "gdn_bufs": 2 if chunked else 1}})
@@ -189,7 +227,8 @@ def test_gdn_emit_in_pallas_interpret_matches_reference(T: int, B: int, chunked:
         IS=128,
         moe_tp=True,
     )
-    gdn = GDNModule()
+    gdn = GDNModule(state_dtype=state_dtype)
+    rec_dt = F32 if state_dtype == "f32" else BF16
     mixer = SwitchSlot("mixer", branches=(gdn,), branch_counts=(1,))
     ms = ModelSpec(
         "gdn_exec", config=g, layer_type=LayerType("lt", slots=(mixer, FakeFFNModule()))
@@ -289,7 +328,8 @@ def test_gdn_emit_in_pallas_interpret_matches_reference(T: int, B: int, chunked:
 
     ST_in = {k: jnp.zeros(ssh[k][0], dtype=ssh[k][1]) for k in p.s_names}
     ST_in["conv"] = jax.random.normal(k_c, ssh["conv"][0], dtype=F32) * 0.3
-    ST_in["rec"] = jax.random.normal(k_r, ssh["rec"][0], dtype=BF16) * 0.3
+    assert jnp.dtype(ssh["rec"][1]) == jnp.dtype(rec_dt)
+    ST_in["rec"] = jax.random.normal(k_r, ssh["rec"][0], dtype=rec_dt) * 0.3
 
     outs = dict(
         zip(
@@ -349,6 +389,21 @@ def test_gdn_emit_in_pallas_interpret_matches_reference(T: int, B: int, chunked:
         rtol=2e-2,
         atol=2e-2,
     )
+    assert jnp.dtype(outs[rec_key].dtype) == jnp.dtype(rec_dt)
+    assert jnp.dtype(ref_out_st[rec_key].dtype) == jnp.dtype(rec_dt)
+    if rec_dt == F32:
+        # An f32 state is stored unrounded: it matches the f32 reference to f32
+        # accumulation-order differences (|state| ~ 0.3; a bf16 ULP there is
+        # ~1e-3), and is not bf16-representable.
+        rec_out = np.asarray(outs[rec_key][0], np.float32)
+        np.testing.assert_allclose(
+            rec_out,
+            np.asarray(ref_out_st[rec_key][0], np.float32),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        rounded = np.asarray(jnp.asarray(rec_out).astype(BF16).astype(F32))
+        assert np.mean(rec_out != rounded) > 0.5
     rec_in_cmp = (
         jnp.repeat(ST_in["rec"][0].reshape(ex.NS, 2, 128, 128), T, axis=0).reshape(
             -1, 128, 128

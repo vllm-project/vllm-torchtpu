@@ -47,6 +47,7 @@ def gdn_reference(
     packed_conv: bool = False,
     flat_rec: bool = False,
     gate: str | None = None,
+    rec_dtype: Any = BF16,
 ) -> tuple[jax.Array, dict[str, Any]]:
     """Pure-JAX multi-rank GDN forward for one linear-attention layer (`gdn_idx`).
 
@@ -60,6 +61,9 @@ def gdn_reference(
       `[R, (NGDN,) NS, 3, QKV]`.
     - `flat_rec`: when `True`, `rec` flattens `(NS, vh)` into `NS * vh`; when
       `False` (default), `rec` has separate `NS, vh` axes.
+    - `rec_dtype`: the recurrent state's storage dtype (bf16 default, or f32).
+      The update runs in f32 either way; the state is rounded to `rec_dtype`
+      after each token, as the kernel stores it.
     """
     R, B, T, NS = ex.R, ex.B, ex.T, ex.NS
     if packed_conv and T != 1:
@@ -142,7 +146,7 @@ def gdn_reference(
             if T == 1
             else jnp.zeros((R, NS, HR, QKV), dtype=F32)
         )
-        rec_out = jnp.zeros((R, B * vh, KD, VD), dtype=BF16)
+        rec_out = jnp.zeros((R, B * vh, KD, VD), dtype=rec_dtype)
 
     gdn_partials = []
     for r in range(R):
@@ -221,7 +225,7 @@ def gdn_reference(
             delta = (v - pred) * beta[:, None]
             st_cur = st_cur + kc_ * delta[:, None, :]
             out_b = round_bf16(jnp.sum(st_cur * qc, axis=1))
-            rec_prev = st_cur.astype(BF16)
+            rec_prev = st_cur.astype(rec_dtype)
             rec_r_list.append(rec_prev)
             val = out_b * lax.rsqrt(
                 jnp.mean(out_b * out_b, axis=-1, keepdims=True) + eps

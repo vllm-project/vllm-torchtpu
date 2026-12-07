@@ -24,8 +24,10 @@ Each of the `num_pools` pools (one per attention layer) has shape
    to `uint32` yields `(hd // 4, page_size)` u32 rows without lane transposes.
 2. **Recurrent checkpoint slots** (`pages_per_slot` consecutive pages per slot,
    for each of the `slots_per_pool` recurrent layers that share the pool):
-   - Pages `[0, rec_pages_per_slot)`: recurrent state `(vh, KD, VD)` bf16,
-     packed as u32 pairs (`rec_u32_rows` rows of `LANES` lanes).
+   - Pages `[0, rec_pages_per_slot)`: recurrent state `(vh, KD, VD)` in
+     `rec_dtype` (bf16 or f32) as u32 rows of `LANES` lanes (`rec_u32_rows`
+     per slot): bf16 rows pack in pairs per u32 row, f32 rows are one u32 row
+     each.
    - Page `rec_pages_per_slot` (`conv_page`): the causal-conv window
      `(conv_taps, QKV)` in `conv_dtype` (bf16 or f32), tap-major, as rows of
      `LANES` lanes (`conv_page_rows` rows per page: bf16 rows pack in pairs
@@ -70,7 +72,9 @@ LANES = 128
 # - `hd == 256`, `page_size == 128`, `kvh == 1`: KV page `(2, 64, 4, 128)` and
 #   one `(K, V)` head pair per rank and page.
 # - `rec_pages_per_slot == 4`, `conv_pages_per_slot == 1`: the only slot
-#   geometry exercised on TPU.
+#   geometry exercised on TPU for bf16 recurrent state. An f32 recurrent state
+#   takes twice the bytes, so it may also take 8 recurrent pages (e.g. Qwen3.5
+#   linear attention, `vh // R == 8` heads of `128 x 128`, needs 1024 u32 rows).
 # - `KD == VD == LANES`, `conv_taps == 3`: recurrent rows are one lane-row wide
 #   and the recurrent conv state shapes (`round_up(3 * B, 8)`, `round_up(3 + T, 8)`)
 #   hard-code the 3-tap window.
@@ -82,6 +86,10 @@ VALIDATED_CONV_PAGES_PER_SLOT = 1
 VALIDATED_CONV_TAPS = 3
 # Conv window storage dtypes the split pool I/O path implements.
 VALIDATED_CONV_DTYPES = (BF16, F32)
+# Recurrent state storage dtypes, and the recurrent pages per slot each is
+# validated for (an f32 state of 8 heads per rank needs 8 pages).
+VALIDATED_REC_DTYPES = (BF16, F32)
+VALIDATED_REC_PAGES_PER_SLOT_F32 = (VALIDATED_REC_PAGES_PER_SLOT, 8)
 
 
 @dataclass(frozen=True)
@@ -186,6 +194,15 @@ class PoolLayout:
         return self.rec_pages_per_slot * self.page_bytes // (4 * LANES)
 
     @property
+    def rec_itemsize(self) -> int:
+        return jnp.dtype(self.rec_dtype).itemsize
+
+    @property
+    def rec_per_u32(self) -> int:
+        """`rec_dtype` rows packed into one u32 row (2 bf16 / 1 f32)."""
+        return 4 // self.rec_itemsize
+
+    @property
     def conv_itemsize(self) -> int:
         return jnp.dtype(self.conv_dtype).itemsize
 
@@ -244,7 +261,7 @@ class PoolLayout:
 
     def ssm_u32_rows(self, R: int) -> int:
         """u32 rows of one sequence's per-rank recurrent state."""
-        return (self.vh_per_rank(R) * self.KD) // 2
+        return (self.vh_per_rank(R) * self.KD) // self.rec_per_u32
 
     def conv_rows(self, R: int) -> int:
         """`conv_dtype` rows of `LANES` lanes of one sequence's per-rank conv window."""
@@ -295,17 +312,30 @@ class PoolLayout:
             )
         if not self.has_recurrent:
             return
+        _need(
+            any(
+                jnp.dtype(self.rec_dtype) == jnp.dtype(d) for d in VALIDATED_REC_DTYPES
+            ),
+            "recurrent checkpoints are stored as bf16 or f32",
+        )
+        rec_pages_ok = (
+            VALIDATED_REC_PAGES_PER_SLOT_F32
+            if self.rec_itemsize == 4
+            else (VALIDATED_REC_PAGES_PER_SLOT,)
+        )
         rec_hint = (
-            "; per-rank recurrent state exceeds 4 pages, increase tensor-parallel R"
-            if self.rec_pages_per_slot > VALIDATED_REC_PAGES_PER_SLOT
+            f"; per-rank recurrent state exceeds {max(rec_pages_ok)} pages, "
+            "increase tensor-parallel R"
+            if self.rec_pages_per_slot > max(rec_pages_ok)
             else ""
         )
         _need(
-            self.rec_pages_per_slot == VALIDATED_REC_PAGES_PER_SLOT
+            self.rec_pages_per_slot in rec_pages_ok
             and self.conv_pages_per_slot == VALIDATED_CONV_PAGES_PER_SLOT,
             "pool kernels are only validated for "
-            f"{VALIDATED_REC_PAGES_PER_SLOT} recurrent + "
-            f"{VALIDATED_CONV_PAGES_PER_SLOT} conv page(s) per slot "
+            f"{' or '.join(map(str, rec_pages_ok))} recurrent + "
+            f"{VALIDATED_CONV_PAGES_PER_SLOT} conv page(s) per slot for "
+            f"{jnp.dtype(self.rec_dtype).name} recurrent state "
             f"(got rec_pages_per_slot={self.rec_pages_per_slot}, "
             f"conv_pages_per_slot={self.conv_pages_per_slot}{rec_hint})",
         )
@@ -316,10 +346,6 @@ class PoolLayout:
         _need(
             self.conv_taps == VALIDATED_CONV_TAPS,
             f"conv window must have {VALIDATED_CONV_TAPS} taps",
-        )
-        _need(
-            jnp.dtype(self.rec_dtype) == jnp.dtype(BF16),
-            "recurrent checkpoints are stored as bf16",
         )
         _need(
             any(
@@ -405,6 +431,8 @@ __all__ = [
     "VALIDATED_HD",
     "VALIDATED_KVH",
     "VALIDATED_PAGE_SIZE",
+    "VALIDATED_REC_DTYPES",
     "VALIDATED_REC_PAGES_PER_SLOT",
+    "VALIDATED_REC_PAGES_PER_SLOT_F32",
     "PoolLayout",
 ]

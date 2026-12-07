@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""f32 pooled GDN conv state: megakernel split pool I/O vs the stock v3 kernel.
+"""f32 pooled GDN conv state (with a bf16 or f32 recurrent state): megakernel
+split pool I/O vs the stock v3 kernel.
 
 The serving framework's stock GDN v3 kernel (`kernels.gdn.v3.wrapper.
 fused_conv1d_gdn`) owns the unified-pool state layout; the megakernel's split
@@ -37,12 +38,16 @@ the oracle instead of a hand-written layout:
   with 0xFFFFFFFF (f32 NaN) and must give the same bytes and a finite output;
   `test_pool_bytes_match_stock_state_utils` runs only the clean fill.
 
+Every test runs for both recurrent state dtypes the pool stores (`rec_dtype`
+fixture): bf16, and f32 (vLLM's `mamba_ssm_cache_dtype="float32"`, the stock
+kernel's default).
+
 Geometry: one Qwen3.5 TP=8 rank (2 K heads, 8 V heads, KD = VD = 128, so
-QKV = 1536), fp8 pages `(2, 64, 4, 128)` (64 KiB), and per slot 4 bf16
-recurrent pages plus 1 f32 conv page (a 640-token block). The stock kernel sees
-the pool the way the framework's pooled caller passes it in the HND layout
-(`_as_logical_block_pool`): `(num_pages // 5, 10, 64, 4, 128)`, one logical
-block per megakernel checkpoint slot.
+QKV = 1536), fp8 pages `(2, 64, 4, 128)` (64 KiB), and per slot the recurrent
+pages (4 bf16 / 8 f32) plus 1 f32 conv page (a 640- / 1152-token block). The
+stock kernel sees the pool the way the framework's pooled caller passes it in
+the HND layout (`_as_logical_block_pool`): `(num_pages // PPS, 2 * PPS, 64, 4,
+128)`, one logical block per megakernel checkpoint slot.
 
 The stock kernel runs in Pallas TPU interpret mode on CPU (`_stock_interpret`).
 JAX's interpreter resolves only `NDIndexer` ref transforms, but the kernel
@@ -91,10 +96,28 @@ N_KQ, N_V, D = 2, 8, 128
 DIM = 2 * N_KQ * D + N_V * D  # 1536
 KERNEL_SIZE = 4
 TAPS = KERNEL_SIZE - 1
-LAYOUT = PoolLayout(num_pools=1, slots_per_pool=1, kh=N_KQ, vh=N_V, conv_dtype=F32)
-PPS = LAYOUT.pages_per_slot  # 5
-PAGE_SHAPE = LAYOUT.kv_page_shape  # (2, 64, 4, 128)
 NUM_SLOTS = 12  # slot 0 is the null slot; the last slot's pages hold KV
+
+
+def _layout(rec_dtype: Any) -> PoolLayout:
+    """The pool layout for `rec_dtype` (4 bf16 / 8 f32 recurrent pages)."""
+    rec_pages = 4 * jnp.dtype(rec_dtype).itemsize // 2
+    return PoolLayout(
+        num_pools=1,
+        slots_per_pool=1,
+        kh=N_KQ,
+        vh=N_V,
+        rec_dtype=rec_dtype,
+        rec_pages_per_slot=rec_pages,
+        conv_dtype=F32,
+    )
+
+
+# Module geometry; `rec_dtype` (autouse) rebinds these per recurrent dtype.
+REC_DT: Any = jnp.bfloat16
+LAYOUT = _layout(REC_DT)
+PPS = LAYOUT.pages_per_slot  # 5 (bf16) / 9 (f32)
+PAGE_SHAPE = LAYOUT.kv_page_shape  # (2, 64, 4, 128)
 NUM_PAGES = NUM_SLOTS * PPS
 KV_PAGE = (NUM_SLOTS - 1) * PPS
 LIVE_ROWS = LAYOUT.conv_rows(1)  # 36
@@ -106,6 +129,27 @@ _TINY_TILES = Tiles(bank=512 << 10, nbd=10, nbe=6, ebank=256 << 10, vmem_mib=32)
 assert LAYOUT.qkv_per_rank(1) == DIM
 assert LIVE_ROWS == 36 and LAYOUT.conv_page_rows == 128
 assert PAGE_SHAPE == (2, 64, 4, 128) and PPS == 5
+assert _layout(jnp.float32).pages_per_slot == 9
+
+
+@pytest.fixture(
+    autouse=True, params=[jnp.bfloat16, jnp.float32], ids=["rec_bf16", "rec_f32"]
+)
+def rec_dtype(request, monkeypatch) -> Any:
+    """Run the test with the recurrent state stored as `request.param`."""
+    mod = sys.modules[__name__]
+    lay = _layout(request.param)
+    lay.validate()
+    pps = lay.pages_per_slot
+    for name, value in dict(
+        REC_DT=request.param,
+        LAYOUT=lay,
+        PPS=pps,
+        NUM_PAGES=NUM_SLOTS * pps,
+        KV_PAGE=(NUM_SLOTS - 1) * pps,
+    ).items():
+        monkeypatch.setattr(mod, name, value)
+    return request.param
 
 
 @pytest.fixture(autouse=True)
@@ -308,7 +352,7 @@ def _stock(
     sidx = jnp.asarray(table.ravel(), jnp.int32)
     if isinstance(states, jax.Array):
         kwargs.update(
-            recurrent_dtype=jnp.dtype(jnp.bfloat16), conv_dtype=jnp.dtype(jnp.float32)
+            recurrent_dtype=jnp.dtype(REC_DT), conv_dtype=jnp.dtype(jnp.float32)
         )
     with _stock_interpret():
         new_states, out = wrapper.fused_conv1d_gdn(
@@ -340,7 +384,7 @@ def _stock(
 def _dense_states(n: int) -> tuple[jax.Array, jax.Array]:
     return (
         jnp.zeros((n, TAPS, DIM), jnp.float32),
-        jnp.zeros((n, N_V, D, D), jnp.bfloat16),
+        jnp.zeros((n, N_V, D, D), REC_DT),
     )
 
 
@@ -404,7 +448,7 @@ def _mk_exec(num_seqs: int, T: int) -> ExecSpec:
 
 def _mk_read(raw: jax.Array, slots: Any, T: int = 1) -> tuple[np.ndarray, np.ndarray]:
     """Megakernel split gather of `slots`: conv `(n, TAPS, DIM)` f32, rec
-    `(n, N_V, D, D)` bf16. `T=1` takes the decode path (packed conv rows);
+    `(n, N_V, D, D)` `REC_DT`. `T=1` takes the decode path (packed conv rows);
     `T=4` the verify-window path (direct conv window rows)."""
     slots = np.asarray(slots).ravel()
     n = slots.size
@@ -454,9 +498,14 @@ def _assert_finite(x: Any, what: str) -> None:
 _STOCK_SLOTS = (3, 4)
 
 
-@functools.cache
 def _dense_reference() -> dict[str, Any]:
     """Stock prefill then decode on dense states (the oracle for the pool)."""
+    return _dense_reference_for(jnp.dtype(REC_DT).name)
+
+
+@functools.cache
+def _dense_reference_for(rec_dtype_name: str) -> dict[str, Any]:
+    del rec_dtype_name  # the cache key; `_stock` reads `REC_DT`
     n = len(_STOCK_SLOTS)
     ident = np.arange(n)
     states, out_pre = _stock(
@@ -518,7 +567,7 @@ def test_pool_bytes_match_stock_state_utils():
         split=PPS,
         recurrent_shape=(N_V, D, D),
         conv_shape=(TAPS, DIM),
-        recurrent_dtype=jnp.bfloat16,
+        recurrent_dtype=REC_DT,
     )
     _assert_bytes_equal(conv, ref["pre"][0], "stock-written conv via state utils")
     _assert_bytes_equal(rec, ref["pre"][1], "stock-written rec via state utils")
@@ -529,7 +578,7 @@ def test_pool_bytes_match_stock_state_utils():
         jnp.asarray(ref["dec"][0]),
         idx,
         split=PPS,
-        recurrent_dtype=jnp.bfloat16,
+        recurrent_dtype=REC_DT,
     )
     # `write_states` builds the pool on CPU and hands it back on
     # `jax.devices()[0]` (the TPU on a TPU host); keep the read on CPU.
@@ -545,7 +594,7 @@ def test_pool_bytes_match_stock_state_utils():
 def _mk_checkpoints(
     slots: np.ndarray, fill: int, seed: int
 ) -> tuple[jax.Array, np.ndarray, np.ndarray]:
-    """Megakernel-scatter random f32 conv / bf16 recurrent checkpoints into the
+    """Megakernel-scatter random f32 conv / `REC_DT` recurrent checkpoints into the
     `(NS, T)` `slots` of a garbage pool with stale conv rows set to `fill`.
 
     Returns `(raw pool, conv, rec)`: checkpoint `(s, t)` (row `s * T + t`) holds
@@ -564,7 +613,7 @@ def _mk_checkpoints(
         exp_conv = np.stack(
             [win[s, 1 + t : 1 + t + TAPS] for s in range(NS) for t in range(T)]
         )
-    rec = (jax.random.normal(k[1], (1, B * N_V, D, D)) * 0.1).astype(jnp.bfloat16)
+    rec = (jax.random.normal(k[1], (1, B * N_V, D, D)) * 0.1).astype(REC_DT)
     raw = _mk_write(_to_pool(_garbage_pool(seed)), slots, conv, rec)
     # The scatter rewrites whole conv pages, so stale rows are set after it.
     raw = _to_pool(_fill_stale_rows(_to_u8(raw), slots, fill))

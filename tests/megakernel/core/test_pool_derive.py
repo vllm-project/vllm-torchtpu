@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -147,6 +148,29 @@ def test_derive_recurrent_page_sizing_and_explicit_fields():
     assert custom.rec_dtype == F32 and custom.conv_dtype == F32
     assert custom.rec_pages_per_slot == 6 and custom.conv_pages_per_slot == 2
     assert custom.conv_taps == 4 and custom.page_size == 64 and custom.kvh == 2
+
+
+def test_derive_f32_recurrent_state_pages():
+    """An f32 `RecurrentCacheDecl` (e.g. `GDNModule(state_dtype="f32")`) sizes
+    twice the recurrent pages of bf16: Qwen3.5 at R=8 (8 value heads of
+    128 x 128 per rank) takes 8 pages, which `validate()` accepts for f32."""
+    from vllm_torchtpu.megakernel.core.modules.gdn.decls import gdn_cache_decl
+
+    kv = KVCacheDecl(hd=256)
+    geom = SimpleNamespace(KH=16, VH=64, KD=128, VD=128, conv_kernel=4)
+    assert gdn_cache_decl(geom).rec_dtype == BF16
+    rec_f32 = gdn_cache_decl(geom, "f32")
+    assert rec_f32.rec_dtype == F32
+    lay = derive_pool_layout([rec_f32] * 3 + [kv], R=8, conv_dtype=F32)
+    assert lay.rec_dtype == F32 and lay.rec_pages_per_slot == 8
+    assert lay.pages_per_slot == 9 and lay.ssm_u32_rows(8) == lay.rec_u32_rows
+    lay.validate()
+    bf16 = derive_pool_layout([gdn_cache_decl(geom), kv], R=8)
+    assert bf16.rec_pages_per_slot == 4 and bf16.ssm_u32_rows(8) == 512
+    # At R=16 an f32 state needs only the validated 4 pages.
+    assert derive_pool_layout([rec_f32, kv], R=16).rec_pages_per_slot == 4
+    with pytest.raises(MegakernelConfigError, match="state_dtype"):
+        gdn_cache_decl(geom, "fp16")
 
 
 def test_derive_rejects_invalid_declarations():

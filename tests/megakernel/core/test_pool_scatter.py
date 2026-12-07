@@ -111,7 +111,7 @@ def _random_states(lay: PoolLayout, ex: ExecSpec, seed: int) -> dict[str, jax.Ar
         st["conv"] = _bf16_f32(k[2], (R, ngdn, NS, lay.conv_taps, qkv))
         st["rec"] = (
             jax.random.normal(k[3], (R, ngdn, NS * vh, lay.KD, lay.VD)) * 0.1
-        ).astype(jnp.bfloat16)
+        ).astype(lay.rec_dtype)
     return st
 
 
@@ -177,7 +177,7 @@ def _check_scatter(
         )
         conv = _bf16_f32(k[2], conv_shape)
         rec = (jax.random.normal(k[3], (ngdn, B * vh, lay.KD, lay.VD)) * 0.1).astype(
-            jnp.bfloat16
+            lay.rec_dtype
         )
     out_r0 = pool.scatter_pool_states(
         lay,

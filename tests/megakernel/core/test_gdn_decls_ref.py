@@ -261,7 +261,7 @@ def test_gdn_decls_options_binding_and_hf_params():
     assert GDN_WEIGHT_NAMES == ("lin_in", "lin_out")
     assert "lin_q" in GDN_PARAM_NAMES and "conv" in GDN_PARAM_NAMES
     assert "H" in GDN_FIELD_ALIASES and "hidden" in GDN_GEOMETRY_FIELDS
-    assert set(GDN_OPTIONS.keys()) == {"gate", "weight_dtypes"}
+    assert set(GDN_OPTIONS.keys()) == {"gate", "weight_dtypes", "state_dtype"}
 
     validate_gdn_options(
         {"gate": "sigmoid", "weight_dtypes": {"lin_in": "bf16", "lin_out": "fp8"}}
@@ -270,6 +270,9 @@ def test_gdn_decls_options_binding_and_hf_params():
         validate_gdn_options({"gate": "bad"})
     with pytest.raises(MegakernelConfigError, match="weight_dtypes"):
         validate_gdn_options({"weight_dtypes": {"bad": "bf16"}})
+    validate_gdn_options({"state_dtype": "fp32"})
+    with pytest.raises(MegakernelConfigError, match="state_dtype"):
+        validate_gdn_options({"state_dtype": "fp16"})
 
     # bind(gate=...) routes gate as an option and validates at bind() time
     with pytest.raises(MegakernelConfigError, match="gate"):

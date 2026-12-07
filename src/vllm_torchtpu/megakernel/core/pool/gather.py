@@ -24,7 +24,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from ..exec_spec import ExecSpec
-from ..ops import BF16, F32, FP8, I32, U32, round_up
+from ..ops import F32, FP8, I32, U32, round_up
 from .backend import check_ckpt_bounds, kernel_debug_check, resolve_active_seqs
 from .checks import safe_page_base
 from .config import cache_exec
@@ -104,7 +104,8 @@ def gather_gdn_states(
     conv_shape = (ngdn, CR, QKV) if T == 1 else (ngdn, NS, HR, QKV)
     conv_dt = F32
     rec_shape = (ngdn, NS * vh, KD, VD)
-    rec_dt = BF16
+    # The pool stores the recurrent state as `layout.rec_dtype` (bf16 or f32).
+    rec_dt = layout.rec_dtype
 
     pps = layout.pages_per_slot
     rec_pages = layout.rec_pages_per_slot
@@ -114,7 +115,7 @@ def gather_gdn_states(
     # The pool stores the conv window as `layout.conv_dtype` (bf16 or f32).
     conv_store_dt = layout.conv_dtype
     conv_tile = layout.conv_tile  # sublane tile rows: 16 bf16 / 8 f32
-    ssm_u32_rows = (vh * KD) // 2
+    ssm_u32_rows = layout.ssm_u32_rows(ex.R)
     conv_rows = (taps * QKV) // LANES
     conv_rows_pad = layout.conv_rows_pad(ex.R)
     qkv_128 = QKV // LANES
@@ -131,7 +132,9 @@ def gather_gdn_states(
     roff_is_2d = read_offsets.ndim == 2
     n_pairs = NS // 2
 
-    coal_rec = NS * vh <= 128
+    # Coalesce the sub-layers' recurrent buffers under the same VMEM byte
+    # budget whatever the state dtype (128 bf16 head rows).
+    coal_rec = NS * vh * layout.rec_itemsize <= 256
     rec_coal = G_PER_ATT if coal_rec else 1
 
     scratch = {
@@ -218,7 +221,7 @@ def gather_gdn_states(
                     .bitcast(U32)
                     .reshape(rec_u32_cap, LANES)[:ssm_u32_rows, :]
                 )
-                s_km = pltpu.bitcast(u32_val, BF16).reshape(vh, KD, VD)
+                s_km = pltpu.bitcast(u32_val, rec_dt).reshape(vh, KD, VD)
                 rec_buf[r_slot, r_sub, pl.ds(h0, vh)] = s_km
 
                 if direct_conv:

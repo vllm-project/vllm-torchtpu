@@ -22,7 +22,7 @@ import jax.numpy as jnp
 
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec, NumericsClass, register_tunables
-from ...ops import F32, round_up
+from ...ops import BF16, F32, round_up
 from ...pool.config import cache_exec
 from .gate import validate_gdn_gate
 
@@ -78,6 +78,9 @@ class GDNParams:
     GDN_PAGES: int = 5
     SSM_U32_CAP: int = 512
     ssm_u32_rows: int = 0
+    # Recurrent state dtype in HBM / VMEM (`recb`): bf16 (default) or f32. The
+    # update itself always runs in f32.
+    rec_dtype: Any = BF16
     qkv_128: int = 0
     A_conv: int = 16
     conv8_rows: int = 0
@@ -156,6 +159,7 @@ def derive_params(
     gate: str | None = None,
     in_scaled: bool = True,
     out_scaled: bool = True,
+    rec_dtype: Any = BF16,
 ) -> GDNParams:
     """`GDNParams` for geometry `g` under `ex` and the module's tunables `tt`."""
     eff_gate = validate_gdn_gate(
@@ -234,13 +238,30 @@ def derive_params(
         )
 
     g_per_att = max(0, getattr(g, "att_every", 1) - 1)
-    ssm_u32_rows = (lay.vh * lay.KD) // 2
+    rec_isz = jnp.dtype(rec_dtype).itemsize
+    if rec_isz not in (2, 4):
+        raise MegakernelConfigError(
+            f"GDN recurrent state must be bf16 or f32, got {jnp.dtype(rec_dtype)}"
+        )
+    ssm_u32_rows = (lay.vh * lay.KD * rec_isz) // 4
+    if rec_isz == 4 and cache_exec(ex).FUSED:
+        # The fused pool I/O backend (`fused_io_hook`) stages bf16 states.
+        raise MegakernelConfigError(
+            "GDN f32 recurrent state is not implemented for fused pool I/O "
+            "(fused_pool_io=True); use the split or in-kernel gather path"
+        )
     REC_PAGES = max(4, (ssm_u32_rows + 127) // 128)
     GDN_PAGES = REC_PAGES + 1
     SSM_U32_CAP = REC_PAGES * 128
     pool_layout = None
     if cache_exec(ex).FUSED or GPR:
         pool_layout = checked_pool_layout(plan, ex, g_per_att, ssm_u32_rows, g)
+        if jnp.dtype(pool_layout.rec_dtype) != jnp.dtype(rec_dtype):
+            raise MegakernelConfigError(
+                f"GDN in-kernel pool I/O: the module's recurrent state is "
+                f"{jnp.dtype(rec_dtype)}, but the pool layout stores "
+                f"{jnp.dtype(pool_layout.rec_dtype)}"
+            )
         REC_PAGES = pool_layout.rec_pages_per_slot
         GDN_PAGES = pool_layout.pages_per_slot
         SSM_U32_CAP = pool_layout.rec_u32_rows
@@ -307,6 +328,7 @@ def derive_params(
         GDN_PAGES=GDN_PAGES,
         SSM_U32_CAP=SSM_U32_CAP,
         ssm_u32_rows=ssm_u32_rows,
+        rec_dtype=rec_dtype,
         qkv_128=qkv_128,
         A_conv=A_conv,
         conv8_rows=conv8_rows,

@@ -311,7 +311,7 @@ class _GprRecIn:
                 )
             u32 = jnp.where(has_gpr_input(ctx, gp, self.o, sq), u32, jnp.uint32(0))
             scr["recb"][s, pl.ds(n - n // T + q * vh, vh)] = pltpu.bitcast(
-                u32, BF16
+                u32, gp.rec_dtype
             ).reshape(vh, KD, VD)
 
 
@@ -372,7 +372,7 @@ def rec_in(ctx: Any, gp: GDNParams, o: Any) -> list[Any]:
 
 
 def gdn_init_logical_states(
-    key: Any, g: Any, ex: Any, n_layers: int, *, conv_taps: int
+    key: Any, g: Any, ex: Any, n_layers: int, *, conv_taps: int, rec_dtype: Any = BF16
 ) -> dict[str, Any]:
     """Initialize unfolded `[R, n_layers, ...]` GDN `conv` and `rec` states."""
     lay = gdn_lin_in_layout(g, ex)
@@ -386,7 +386,9 @@ def gdn_init_logical_states(
         ),
         "rec": (
             jax.random.normal(
-                k_rec, (ex.R, n_layers, ex.NS, lay.vh, lay.KD, lay.VD), dtype=BF16
+                k_rec,
+                (ex.R, n_layers, ex.NS, lay.vh, lay.KD, lay.VD),
+                dtype=rec_dtype,
             )
             * 0.05
         ),
@@ -394,7 +396,12 @@ def gdn_init_logical_states(
 
 
 def gdn_pack_logical_states(
-    logical_states: Mapping[str, Any], g: Any, ex: Any, *, conv_taps: int
+    logical_states: Mapping[str, Any],
+    g: Any,
+    ex: Any,
+    *,
+    conv_taps: int,
+    rec_dtype: Any = BF16,
 ) -> dict[str, Any]:
     """Pack unfolded GDN `conv` and `rec` states into rank-folded kernel layout."""
     if "conv" not in logical_states or "rec" not in logical_states:
@@ -426,7 +433,7 @@ def gdn_pack_logical_states(
         "conv": conv_p.astype(F32).reshape(
             (conv_p.shape[0] * conv_p.shape[1], *conv_p.shape[2:])
         ),
-        "rec": rec_p.astype(BF16).reshape(
+        "rec": rec_p.astype(rec_dtype).reshape(
             (rec_p.shape[0] * rec_p.shape[1], *rec_p.shape[2:])
         ),
     }

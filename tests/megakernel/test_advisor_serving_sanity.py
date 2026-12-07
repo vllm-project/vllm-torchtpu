@@ -118,9 +118,10 @@ def test_qwen35_default_decode_and_verify_recommend_whole_step_within_core_limit
     assert "hypothetical_best" not in serialized
 
 
-def test_qwen35_fp32_state_keeps_physics_winner_and_flags_core_blocker() -> None:
-    """Verify explicit FP32 state keeps whole_step physics winner and flags blocker."""
-    profile = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="fp32")
+def test_qwen35_fp32_state_is_within_core_limits() -> None:
+    """FP32 GDN state (vLLM's `mamba_ssm_cache_dtype="float32"`) is a core
+    recurrent state dtype: whole_step stays the physics winner and is core
+    ready. A state dtype the core does not store still flags the blocker."""
     workload = advisor.WorkloadSpec(
         phase="decode",
         batch=4,
@@ -128,23 +129,27 @@ def test_qwen35_fp32_state_keeps_physics_winner_and_flags_core_blocker() -> None
         tp=TP_EP_8,
         ep=TP_EP_8,
     )
+    profile = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="fp32")
     report = advisor.advise(profile, workload, "tpu7x")
     whole_step = _scope_by_name(report, "whole_step")
     per_op = _scope_by_name(report, "per_op")
     assert report.recommended_scope == "whole_step"
-    assert report.core_support == "outside_core_limits"
-    assert report.core_ready is False
-    assert report.core_ready_scope == "per_op"
-    assert "kv_or_state_dtype_not_in_core" in report.core_blockers
-    assert "outside_core_limits" in report.rationale
-    assert "kv_or_state_dtype_not_in_core" in report.rationale
+    assert report.core_support == "within_core_limits"
+    assert report.core_ready is True
+    assert report.core_ready_scope == "whole_step"
+    assert report.core_blockers == ()
     assert whole_step.step_bound_us < per_op.step_bound_us
     serialized = report.to_dict()
-    assert serialized["core_support"] == "outside_core_limits"
-    assert serialized["core_ready"] is False
-    assert serialized["core_ready_scope"] == "per_op"
-    assert serialized["core_blockers"] == ("kv_or_state_dtype_not_in_core",)
+    assert serialized["core_ready"] is True
     assert "hypothetical_best" not in serialized
+
+    fp16 = advisor.resolve_model_profile("qwen3.5-397b", state_dtype="fp16")
+    report = advisor.advise(fp16, workload, "tpu7x")
+    assert report.recommended_scope == "whole_step"
+    assert report.core_ready is False
+    assert report.core_ready_scope == "per_op"
+    assert report.core_blockers == ("kv_or_state_dtype_not_in_core",)
+    assert "kv_or_state_dtype_not_in_core" in report.rationale
 
 
 @pytest.mark.parametrize(

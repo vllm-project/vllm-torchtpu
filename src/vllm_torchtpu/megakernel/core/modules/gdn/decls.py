@@ -93,7 +93,37 @@ GDN_FIELD_ALIASES: dict[str, str] = {
     "linear_attn_gate_act": "gate",
 }
 
-GDN_OPTIONS: dict[str, Any] = {"gate": None, "weight_dtypes": None}
+GDN_OPTIONS: dict[str, Any] = {"gate": None, "weight_dtypes": None, "state_dtype": None}
+
+# Recurrent state storage dtypes `GDNModule(state_dtype=...)` accepts. The
+# update always runs in f32; "f32" also keeps the stored state in f32 (vLLM's
+# `mamba_ssm_cache_dtype="float32"`), "bf16" rounds it on every store.
+GDN_STATE_DTYPES: dict[str, Any] = {
+    "bf16": BF16,
+    "bfloat16": BF16,
+    "f32": F32,
+    "fp32": F32,
+    "float32": F32,
+}
+
+
+def gdn_state_dtype(state_dtype: Any) -> Any:
+    """`GDN_STATE_DTYPES` entry for `state_dtype` (`None` = bf16)."""
+    if state_dtype is None:
+        return BF16
+    key = str(state_dtype).strip().lower()
+    if key not in GDN_STATE_DTYPES:
+        raise MegakernelConfigError(
+            f"GDNModule state_dtype must be one of {sorted(GDN_STATE_DTYPES)}, "
+            f"got {state_dtype!r}"
+        )
+    return GDN_STATE_DTYPES[key]
+
+
+def gdn_state_dtype_name(state_dtype: Any) -> str:
+    """Canonical option value (`"bf16"` / `"f32"`) for `state_dtype`."""
+    return "f32" if gdn_state_dtype(state_dtype) == F32 else "bf16"
+
 
 GDN_GEOMETRY_METHODS: dict[str, Any] = {
     "kh": lambda g, R: gdn_lin_in_layout(g, R).kh,
@@ -122,6 +152,8 @@ def validate_gdn_options(options: Mapping[str, Any]) -> None:
     gate = options.get("gate")
     if gate is not None:
         validate_gdn_gate(gate)
+    if options.get("state_dtype") is not None:
+        gdn_state_dtype(options["state_dtype"])
     normalize_weight_dtypes(
         options.get("weight_dtypes"),
         GDN_WEIGHT_NAMES,
@@ -167,6 +199,8 @@ def resolve_gdn_binding(
         opts["weight_dtypes"] = normalize_weight_dtypes(
             opts["weight_dtypes"], GDN_WEIGHT_NAMES, "GDNModule", MegakernelConfigError
         )
+    if "state_dtype" in opts:
+        opts["state_dtype"] = gdn_state_dtype_name(opts["state_dtype"])
     vals.update(
         {
             "H": int(vals["hidden"]),
@@ -496,9 +530,11 @@ def gdn_hf_params(
     return apply_decl_overrides(decls, geom)
 
 
-def gdn_cache_decl(geom: Any) -> RecurrentCacheDecl:
-    """Return the `RecurrentCacheDecl` describing one GDN layer's slot geometry."""
+def gdn_cache_decl(geom: Any, state_dtype: Any = None) -> RecurrentCacheDecl:
+    """Return the `RecurrentCacheDecl` describing one GDN layer's slot geometry
+    (`state_dtype`: the recurrent state dtype, `None` = bf16)."""
     conv_k = _check_conv_kernel(int(getattr(geom, "conv_kernel", 4)))
     taps = int(getattr(geom, "conv_taps", conv_k - 1))
     kh, vh, kd, vd = int(geom.KH), int(geom.VH), int(geom.KD), int(geom.VD)
-    return RecurrentCacheDecl(kh, vh, kd, vd, BF16, None, taps, BF16, None)
+    rec_dt = gdn_state_dtype(state_dtype)
+    return RecurrentCacheDecl(kh, vh, kd, vd, rec_dt, None, taps, BF16, None)

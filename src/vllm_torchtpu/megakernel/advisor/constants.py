@@ -220,10 +220,14 @@ CORE_KV_DTYPE_ALIASES: Mapping[str, str] = {
     "fp8_e4m3fn": "float8_e4m3fn",
 }
 CORE_SUPPORTED_KV_DTYPES: frozenset[str] = frozenset(CORE_KV_DTYPE_ALIASES)
-# core/pool/layout.py and core/modules/gdn/decls.py store recurrent state in BF16.
+# core/pool/layout.py and core/modules/gdn store recurrent state in BF16 or F32
+# (`GDNModule(state_dtype=...)`, `PoolLayout.rec_dtype`).
 CORE_STATE_DTYPE_ALIASES: Mapping[str, str] = {
     "bf16": "bfloat16",
     "bfloat16": "bfloat16",
+    "fp32": "float32",
+    "f32": "float32",
+    "float32": "float32",
 }
 CORE_SUPPORTED_STATE_DTYPES: frozenset[str] = frozenset(CORE_STATE_DTYPE_ALIASES)
 # Match measured all-reduce latency within 1 octave [0.5x, 2.0x] of analytical bytes.
