@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L4 SEEDFIX (VLLM_TPU_SEEDED_SAMPLING, default on; host-only).
+"""Seeded sampling overlay (VLLM_TPU_SEEDED_SAMPLING, default off; host-only).
 
 Requests with their own ``SamplingParams.seed`` draw their sampling uniforms
 from their per-request generator (vLLM ``InputBatch.generators``: batch index
@@ -75,7 +75,7 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 SAMPLING_EPS = 1e-5  # tpu_runner / vp_sampler SAMPLING_EPS (vllm's)
-LOG_EVERY = 1000  # seeded steps between SEEDFIX count lines
+LOG_EVERY = 1000  # seeded steps between summary log lines
 _IDX_CACHE_MAX = 8192
 
 _counts = {
@@ -106,12 +106,6 @@ def _reset_for_tests() -> None:
     _logged_first = False
 
 
-def _note(runner: Any, site: str, key: tuple) -> None:
-    note = getattr(runner, "_eager_shape_note", None)
-    if note is not None:
-        note(site, key)
-
-
 def dev_index(
     runner: Any, start: int, length: int, device: torch.device
 ) -> torch.Tensor:
@@ -126,7 +120,6 @@ def dev_index(
     if t is None:
         if len(cache) >= _IDX_CACHE_MAX:
             cache.clear()
-        _note(runner, "seedfix_h2d", (length,))
         t = torch.arange(start, start + length, dtype=torch.int64).to(device)
         cache[key] = t
     return t
@@ -221,7 +214,7 @@ def build_plan(runner: Any, scheduler_output: Any) -> SeedPlan | None:
     if not _logged_first or _counts["steps"] % LOG_EVERY == 0:
         _logged_first = True
         logger.info(
-            "q38 SEEDFIX steps=%d rows=%d partial=%d rows_ovl=%d tgt_ovl=%d "
+            "Seeded sampling: steps=%d rows=%d partial=%d rows_ovl=%d tgt_ovl=%d "
             "fb_ovl=%d fb_tie_or_uncovered=%d width_skip=%d (V=%d K=%d W=%d)",
             _counts["steps"],
             _counts["rows"],
@@ -253,7 +246,6 @@ def overlay_rows(
         if src is None or src.shape[0] != u.shape[-1] or i - start >= u.shape[0]:
             _counts["width_skip"] += 1
             continue
-        _note(runner, "seedfix_rows", (tuple(u.shape), int(src.shape[0])))
         u.index_put_((dev_index(runner, i - start, 1, u.device),), src.view(1, -1))
         _counts["rows_ovl"] += 1
 
@@ -287,14 +279,12 @@ def overlay_targets(
         dev = accept_u.device if accept_u is not None else recover_u.device
         idx = dev_index(runner, t0, d, dev)
         if accept_u is not None:
-            _note(runner, "seedfix_acc", (tuple(accept_u.shape), d))
             accept_u.index_put_((idx,), p[1][:d])
         if recover_u is not None:
             src = p[4] if cand else p[2]
             if src is None or src.shape[1] != recover_u.shape[-1]:
                 _counts["width_skip"] += 1
             else:
-                _note(runner, "seedfix_rec", (tuple(recover_u.shape), d))
                 recover_u.index_put_((idx,), src[:d])
         _counts["tgt_ovl"] += 1
 
@@ -380,7 +370,6 @@ def overlay_fb(
             if slot >= fallback_rows:
                 _counts["fb_tie_or_uncovered"] += 1
                 continue
-            _note(runner, "seedfix_fb", (tuple(fb_u.shape),))
             if j is None:
                 src = p[0].view(1, -1)
             else:
@@ -428,7 +417,6 @@ def _warm_rows(runner: Any, b_pad: int, width: int) -> None:
     dev = runner.device
     u = torch.empty((b_pad, width), dtype=torch.float32, device=dev)
     src = torch.empty((width,), dtype=torch.float32, device=dev)
-    _note(runner, "seedfix_rows", ((b_pad, width), width))
     u.index_put_((dev_index(runner, 0, 1, dev),), src.view(1, -1))
 
 
@@ -445,9 +433,7 @@ def _warm_targets(runner: Any, t_pad: int, width: int, k: int) -> None:
     rec_src = torch.empty((k, width), dtype=torch.float32, device=dev)
     for d in range(1, min(k, t_pad) + 1):
         idx = dev_index(runner, 0, d, dev)
-        _note(runner, "seedfix_acc", ((t_pad,), d))
         acc.index_put_((idx,), acc_src[:d])
-        _note(runner, "seedfix_rec", ((t_pad, width), d))
         rec.index_put_((idx,), rec_src[:d])
 
 
@@ -462,7 +448,6 @@ def _warm_fb(runner: Any, f: int, vocab: int, k: int) -> None:
     bonus = torch.empty((vocab,), dtype=torch.float32, device=dev)
     rec = torch.empty((k, vocab), dtype=torch.float32, device=dev)
     idx = dev_index(runner, 0, 1, dev)
-    _note(runner, "seedfix_fb", ((f, vocab),))
     fb.index_put_((idx,), bonus.view(1, -1))
     fb.index_put_((idx,), torch.index_select(rec, 0, idx))
 

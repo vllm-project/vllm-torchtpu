@@ -232,7 +232,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
     VLLM_TPU_PD_PROMPT_TAIL: int = 0
     VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
-    # q38 L4 SEEDFIX: seeded requests sample from their per-request generators.
+    # Seeded sampling: seeded requests sample from their per-request generators.
     VLLM_TPU_SEEDED_SAMPLING: bool = False
 
 
@@ -1466,14 +1466,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT": env_bool(
         "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", default=False
     ),
-    # q38 L4 SEEDFIX (runner/seedfix.py; default off): a request with its own
+    # Seeded sampling (runner/seedfix.py; default off): a request with its own
     # SamplingParams.seed is admitted (tpu_platform.validate_request) and its
     # rows draw their uniforms from its per-request generator
     # (input_batch.generators), overwriting their slices of the shared draws,
-    # so its output is reproducible by seed; unseeded rows read the same
-    # uniforms as without it. Off: seeded requests are rejected at admission,
-    # as before. Host-only (eager overlay; no compiled program changes): in
-    # _TPU_COMPILE_ENV_IGNORED.
+    # so its output is reproducible by seed (except under
+    # VLLM_TPU_VPS_DRAWS=candidate, where exact-tie fallback rows read the
+    # shared uniform and in-range rows depend on verify route); unseeded rows
+    # read the same uniforms as without it. Off: seeded requests are rejected
+    # at admission, as before. Host-only (eager overlay; no compiled program
+    # changes): in _TPU_COMPILE_ENV_IGNORED.
     "VLLM_TPU_SEEDED_SAMPLING": env_bool("VLLM_TPU_SEEDED_SAMPLING", default=False),
 }
 
