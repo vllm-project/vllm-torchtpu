@@ -167,6 +167,7 @@ def _w0(mode="serve", schedule=None):
     w.verdicts = []
     w.hash_state = "one"
     w.tp = None
+    w.readbacks = {True: 0, False: 0}
     return w
 
 

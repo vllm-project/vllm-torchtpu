@@ -1174,6 +1174,8 @@ class W0:
         self.keys: KeySave | None = None
         self.mesh_order: tuple[int, ...] = ()
         self.watch = w0_check.StepWatch(dry_bound_ms=envs.VLLM_TPU_W0_DRY_BOUND_MS)
+        # Serving read-backs (gate 4) by verdict: {True: passed, False: failed}.
+        self.readbacks = {True: 0, False: 0}
         self.times = w0_check.ProgramTimes()
         # Roles of the step model's outputs past the rows and the sink.
         self.other_roles: list[str] = []
@@ -2046,6 +2048,11 @@ class W0:
             positions,
             kw["valid_tokens"],
         )
+        # Gate 4 on the shadow step: the sampled untouched pages (wholly past
+        # each live request's context) before the dry run and after the swap
+        # back, before stock runs; a page the program wrote outside its saved
+        # set is not swapped back and shows here.
+        rb_pages, rb_before = self._readback_before(kw)
         pages_h = pages.cpu().numpy()
         used = pages_h[pages_h >= 0]
         t_host = time.perf_counter_ns()
@@ -2138,6 +2145,7 @@ class W0:
         for part, pd, rd, *_ in key_dev:
             part.swap(self.pool, part.buf, pd, rd)
         synchronize_tensors([self.save_buf, self.pool])
+        self._readback_after(rb_pages, rb_before, d, f"shadow step {self.shadows}")
         t = time.perf_counter_ns()
         with (
             self._contexts(runner, STOCK_TAG),
@@ -2352,17 +2360,19 @@ class W0:
         pages = self.sample_program(table, kw["context_lens"], kw["valid_tokens"])
         return pages, self.checksum_program(self.pool, pages)
 
-    def _readback_after(self, pages, before, d: Pending) -> None:
+    def _readback_after(self, pages, before, d: Pending, where: str = "") -> None:
         after = self.checksum_program(self.pool, pages)
         ok, m = w0_check.readback_verdict(
             before.cpu().numpy(), after.cpu().numpy(), pages.cpu().numpy().tolist()
         )
+        if d.phase == "serving":
+            self.readbacks[ok] += 1
         if self.tp is None or int(self.tp.rank_in_group) == 0:
             logger.info(
-                "q38 W0 READBACK %s (%s, served step %d): %s",
+                "q38 W0 READBACK %s (%s, %s): %s",
                 "PASS" if ok else "FAIL",
                 d.phase,
-                self.served,
+                where or f"served step {self.served}",
                 m,
             )
 
@@ -2501,7 +2511,8 @@ class W0:
             "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
             "(fail %d, plant missed %d; the serving ones, the first of them the "
             "first compare that counts; warm-up shadow steps %d apart, their "
-            "compare not read); hash %s; steps dropping rows at a cap %d "
+            "compare not read); read-backs %d passed, %d failed; hash %s; steps "
+            "dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
             "refuses nothing); timed-out polls on %d; dry runs over the %s ms "
             "bound %d (wall ms p50 / p99 / max %s over %d); meta not live on %d; "
@@ -2516,6 +2527,8 @@ class W0:
             len(bad),
             len(missed),
             self.counts["warmup"].get("shadow", 0),
+            self.readbacks[True],
+            self.readbacks[False],
             self.hash_state,
             self.watch.overcap_steps,
             self.watch.refusal or "no cap form stated: lanes logged only",
