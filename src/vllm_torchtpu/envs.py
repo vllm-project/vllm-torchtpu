@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     TPU_DEFER_STEP: bool = False
     TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
     TPU_PREFIX_AWARE_SHORT_TOKENS: int = 0
+    TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -1957,6 +1958,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step // chunk * step limit (core/prefix_aware_scheduler.py).
     "TPU_PREFIX_AWARE_SHORT_TOKENS": lambda: int(
         os.getenv("TPU_PREFIX_AWARE_SHORT_TOKENS", "0")
+    ),
+    # PrefixAwareScheduler: a waiting prompt whose first uncached block a
+    # running prefill is still computing waits until that block is cached
+    # (core/prefix_aware_scheduler.py). A tradeoff: the held prompt is
+    # admitted later and computes no prefix its sibling computes. Exact; off
+    # admits it at once.
+    "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": env_bool(
+        "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX"
     ),
     # PrefixAwareScheduler with short prompts first: while a short prompt
     # waits or is in prefill, the oldest running long prefill gets only the

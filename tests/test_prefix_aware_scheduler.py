@@ -42,7 +42,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.platforms.same_step_prefix_hits_test_utils import apply_patch
@@ -94,6 +94,10 @@ def _make_scheduler(
     s.kv_holding_waiting = FCFSRequestQueue()
     s.policy = SchedulingPolicy.FCFS
     s.short_prompt_tokens = None
+    s.hold_shared_prefix = False
+    s._held = set()
+    s._held_last_step = set()
+    s._carriers = set()
     s.WINDOW = window
     s._paw_n = 0
     s._paw_cold_tokens = 0
@@ -530,11 +534,13 @@ def short_first_scheduler(
     compile_sizes: tuple[int, ...] = (16, CHUNK, 2 * CHUNK, BUDGET),
     num_blocks: int = 4000,
     take_oldest: bool = False,
+    hold: bool = False,
 ) -> PrefixAwareScheduler:
     monkeypatch.setenv(
         "TPU_PREFIX_AWARE_SHORT_PROMPTS",
         ("first-short-step" if short_step else "first") if on else "off",
     )
+    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1" if hold else "0")
     monkeypatch.setenv(
         "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1" if take_oldest else "0"
     )
@@ -916,3 +922,125 @@ def test_a_short_step_needs_a_compiled_size_below_the_full_step(
 ):
     with pytest.raises(NotImplementedError, match="compile_sizes"):
         short_first_scheduler(monkeypatch, short_step=True, compile_sizes=compile_sizes)
+
+
+# The shared-prefix hold (TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX): a waiting prompt
+# whose first uncached block a prefill has still to compute waits for it.
+
+
+def test_a_held_prompt_is_not_promoted():
+    """Warmest-first skips a prompt the hold keeps waiting, so the warmest
+    prompt the step can admit goes first."""
+    now = time.time()
+    first = _make_request("first", num_tokens=1000, arrival_time=now - 10)
+    held = _make_request("held", num_tokens=1000, arrival_time=now - 5)
+    warm = _make_request("warm", num_tokens=1000, arrival_time=now - 1)
+    s = _make_scheduler([first, held, warm], {"held": 900, "warm": 500})
+    s._held = {"held"}
+    s._promote_warmest(s.waiting)
+    assert [r.request_id for r in s.waiting] == ["warm", "first", "held"]
+
+
+def parent_and_child(scheduler):
+    """A running parent prefill and a waiting child that extends its prompt by
+    one block; alone, the parent takes the whole step."""
+    add(scheduler, "parent", 40 * BLOCK)
+    assert step(scheduler) == {"parent": 2 * CHUNK}
+    add(scheduler, "child", 41 * BLOCK)
+
+
+@pytest.mark.parametrize("short_first", [False, True])
+def test_a_prompt_sharing_a_running_prefix_waits_for_it(monkeypatch, short_first):
+    off = short_first_scheduler(monkeypatch, on=short_first, hold=False)
+    on = short_first_scheduler(monkeypatch, on=short_first, hold=True)
+    for scheduler in (off, on):
+        parent_and_child(scheduler)
+    assert step(off) == {"parent": CHUNK, "child": CHUNK}
+    assert step(on) == {"parent": CHUNK}
+    assert prefilled(off, "child") + CHUNK > BLOCK
+    assert prefilled(on, "child") == BLOCK
+
+
+@pytest.mark.parametrize("short_first", [False, True])
+def test_siblings_admitted_in_one_step_compute_their_prefix_once(
+    monkeypatch, short_first
+):
+    """vLLM admits both siblings in one pass, before either is running; the
+    later one waits for the blocks the first computes."""
+    computed = {}
+    for hold in (False, True):
+        scheduler = short_first_scheduler(monkeypatch, on=short_first, hold=hold)
+        add(scheduler, "first", 40 * BLOCK)
+        add(scheduler, "second", 41 * BLOCK)
+        scheduled = step(scheduler)
+        assert scheduled["first"] == CHUNK
+        assert ("second" in scheduled) is not hold
+        computed[hold] = scheduled.get("second", 0) + prefilled(scheduler, "second")
+    assert computed == {False: 41 * BLOCK, True: BLOCK}
+
+
+def test_a_held_sibling_computes_only_its_own_blocks(monkeypatch):
+    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "0")
+    off = run_engine(sibling_arrivals())
+    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1")
+    on = run_engine(sibling_arrivals())
+    assert off.computed["follower"] > 5 * BLOCK
+    assert on.computed["follower"] == 5 * BLOCK
+    assert on.computed["leader"] == off.computed["leader"]
+    assert on.reads_checked > 0
+
+
+@pytest.mark.parametrize("short_first", [False, True])
+@pytest.mark.parametrize("seed", range(8))
+def test_the_hold_keeps_every_read_correct_and_computes_less(
+    monkeypatch, seed, short_first
+):
+    """Every request finishes, every chunk reads blocks of its own prefix
+    written by an earlier step, and no prompt token is computed more often
+    than without the hold."""
+    off = short_first_scheduler(monkeypatch, on=short_first, budget=BUDGET)
+    run_off = run_engine(tree_arrivals(seed), scheduler=off)
+    on = short_first_scheduler(monkeypatch, on=short_first, budget=BUDGET, hold=True)
+    run_on = run_engine(tree_arrivals(seed), scheduler=on)
+    assert run_on.reads_checked > 0
+    assert sum(run_on.computed.values()) <= sum(run_off.computed.values())
+    assert not on._uncached_by_request
+
+
+def test_a_long_prefill_a_prompt_waits_for_keeps_its_full_chunk(monkeypatch):
+    """long2 is the prefill the child waits for, so a short prompt does not
+    take its chunk; without the hold it would."""
+    off = short_first_scheduler(monkeypatch)
+    on = short_first_scheduler(monkeypatch, hold=True)
+    for scheduler in (off, on):
+        two_long_prefills(scheduler)
+        add(scheduler, "child", 2000 + BLOCK, first_token=30_000)
+        add(scheduler, "short", 31, first_token=50_000)
+    assert step(off) == {"long1": CHUNK, "long2": CHUNK - 31, "short": 31}
+    assert step(on) == {"long1": CHUNK, "long2": CHUNK}
+
+
+@pytest.mark.parametrize(
+    "status, hit_limit, held",
+    [
+        (RequestStatus.WAITING, None, True),
+        (RequestStatus.PREEMPTED, None, False),
+        (RequestStatus.WAITING, 0, False),
+    ],
+)
+def test_only_a_new_prompt_that_reads_the_cache_waits(
+    monkeypatch, status, hit_limit, held
+):
+    scheduler = short_first_scheduler(monkeypatch, hold=True)
+    parent_and_child(scheduler)
+    child = scheduler.requests["child"]
+    child.status = status
+    child.prefix_cache_hit_limit = hit_limit
+    carrier = scheduler._carrier_of(child, list(scheduler.running))
+    assert carrier == ("parent" if held else None)
+
+
+def test_the_hold_needs_prefix_caching(monkeypatch):
+    monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1")
+    with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
+        make_scheduler(prefix_caching=False)

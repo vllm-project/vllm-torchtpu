@@ -24,6 +24,20 @@ prioritizes requests with the fewest uncached prompt tokens. It modifies only
 the admission ordering; memory management, eviction, and preemption policies
 remain untouched.
 
+vLLM looks up the prefix cache only when it admits a request, and a request
+cannot read a block hashed in the same step. Two requests that share a long
+prompt prefix and are admitted a few steps apart therefore compute the same
+chunks side by side: the later one reads only the blocks the first had cached
+when it was admitted. Agent workloads start sibling requests from one parent
+context seconds apart, so on a busy prefill each sibling computes the whole
+shared prefix again. With TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX set, a waiting
+prompt whose first uncached block is a block a running prefill (or one admitted
+earlier in the same step) has still to compute waits until that prefill has
+cached it, and with short prompts first that prefill keeps its full chunk. The
+held prompt then computes only the blocks past the shared prefix. A cached
+block holds the same KV the prompt would compute, so every token stays the
+same.
+
 A long prompt in mid-prefill counts as running, and vLLM schedules running
 requests before waiting ones, so its chunks fill the step and a short waiting
 prompt gets no tokens until that prefill ends. With
@@ -57,6 +71,7 @@ first token sooner. Its size is the smallest compiled step size
 
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
+    TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX=1 (optional)
     TPU_PREFIX_AWARE_SHORT_PROMPTS=first or first-short-step (optional)
     TPU_PREFIX_AWARE_SHORT_TOKENS=2048 (optional, with short prompts)
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK=1 (optional, with short prompts)
@@ -132,7 +147,18 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._short_step = False
         self._short_prompts_present = False
         self._skip_short_prompts = False
+        self.hold_shared_prefix = envs.TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX
+        # Waiting prompts the hold keeps out of this step (and those it kept
+        # out of the last one), and the prefills they wait for.
+        self._held: set[str] = set()
+        self._held_last_step: set[str] = set()
+        self._carriers: set[str] = set()
 
+        if self.hold_shared_prefix and not self.kv_cache_manager.enable_caching:
+            raise NotImplementedError(
+                "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX needs prefix caching; use "
+                "--enable-prefix-caching or unset it."
+            )
         if self.shorts_take_oldest_chunk and self.short_prompt_tokens is None:
             raise NotImplementedError(
                 "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK needs short prompts "
@@ -149,9 +175,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             )
 
         logger.info(
-            "PrefixAwareScheduler ACTIVE (window=%d, short prompts first: %s; "
-            "short step: %s; short prompts take the oldest long chunk: %s)",
+            "PrefixAwareScheduler ACTIVE (window=%d, hold shared prefix: %s, "
+            "short prompts first: %s; short step: %s; short prompts take the "
+            "oldest long chunk: %s)",
             self.WINDOW,
+            "on" if self.hold_shared_prefix else "off",
             "off"
             if self.short_prompt_tokens is None
             else f"at most {self.short_prompt_tokens} uncached tokens",
@@ -251,15 +279,101 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         return queue
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        if self.short_prompt_tokens is None:
-            # vLLM 0.34 calls no waiting-queue hook while it admits, so the
-            # warmest-first promotion runs once here, per step.
-            self._select_waiting_queue_for_scheduling()
-            return super().schedule(throttle_prefills)
-        self._forget_blocks_hashed_last_step()
-        output = self._schedule_short_prompts_first(throttle_prefills)
-        self._note_admitted_prompts(output)
+        if self.hold_shared_prefix:
+            self._forget_blocks_hashed_last_step()
+            self._hold_prompts_behind_running_prefixes()
+        try:
+            if self.short_prompt_tokens is None:
+                # vLLM 0.34 calls no waiting-queue hook while it admits, so the
+                # warmest-first promotion runs once here, per step.
+                self._select_waiting_queue_for_scheduling()
+                output = super().schedule(throttle_prefills)
+            else:
+                self._forget_blocks_hashed_last_step()
+                output = self._schedule_short_prompts_first(throttle_prefills)
+                self._note_admitted_prompts(output)
+        finally:
+            self._carriers.clear()
+        if self.hold_shared_prefix:
+            self._held_last_step = self._held
+            self._held = set()
+            if self.short_prompt_tokens is None:
+                self._forget_requests_that_left_waiting()
         return output
+
+    @staticmethod
+    def _computes_prompt(request: Request) -> bool:
+        """Whether the request has prompt blocks left that a step running now
+        or later writes. A prefill admitted earlier in this step counts: its
+        tokens join num_computed_tokens only after the step is scheduled."""
+        return request.num_computed_tokens < request.num_prompt_tokens
+
+    def _hold_prompts_behind_running_prefixes(self) -> None:
+        """Hold, for this step, every waiting prompt in the window whose first
+        uncached block a running prefill has still to compute, and mark those
+        prefills as carriers.
+
+        A prompt the hold lets go drops the cache hit looked up while it was
+        held, so the short-prompt count looks it up again with the blocks the
+        prefill has cached since."""
+        held: set[str] = set()
+        if self._pause_state == PauseState.UNPAUSED and self.waiting:
+            prefills = [r for r in self.running if self._computes_prompt(r)]
+            if prefills:
+                for request in islice(self.waiting, self.WINDOW):
+                    carrier = self._carrier_of(request, prefills)
+                    if carrier is not None:
+                        held.add(request.request_id)
+                        self._carriers.add(carrier)
+        for request_id in self._held_last_step - held:
+            self._uncached_by_request.pop(request_id, None)
+        self._held = held
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """Also skip, for this step, a prompt the hold keeps waiting, and one
+        whose first uncached block a prefill admitted earlier in this step has
+        to compute (vLLM admits it in the same pass, before either is
+        running)."""
+        if not super()._handle_blocked_waiting_request(request):
+            return False
+        if not self.hold_shared_prefix:
+            return True
+        if request.request_id in self._held:
+            return False
+        prefills = [r for r in self.running if self._computes_prompt(r)]
+        carrier = self._carrier_of(request, prefills) if prefills else None
+        if carrier is None:
+            return True
+        self._held.add(request.request_id)
+        self._carriers.add(carrier)
+        return False
+
+    def _carrier_of(self, request: Request, prefills: list[Request]) -> str | None:
+        """The prefill that has still to compute this waiting prompt's first
+        uncached block, a block a cache hit of the prompt can cover, or None.
+
+        The first uncached block is past both the prompt's cache hit and the
+        blocks the prefill has computed, so a hit that comes up short of the
+        cached blocks (the EAGLE/MTP drop of the last hit block) does not hold
+        the prompt behind blocks the prefill has already cached.
+        """
+        if (
+            request.status != RequestStatus.WAITING
+            or request.num_computed_tokens > 0
+            or not self.kv_cache_manager.prefix_cache_lookup_enabled(request)
+        ):
+            return None
+        block_size = self.hash_block_size
+        cached = (request.num_tokens - self._uncached_once(request)) // block_size
+        readable = (request.num_tokens - 1) // block_size
+        for prefill in prefills:
+            index = max(cached, prefill.num_computed_tokens // block_size)
+            if (
+                index < min(readable, len(prefill.block_hashes))
+                and prefill.block_hashes[index] == request.block_hashes[index]
+            ):
+                return prefill.request_id
+        return None
 
     def _forget_blocks_hashed_last_step(self) -> None:
         """Let this step's lookups hit the blocks the last step hashed.
@@ -403,9 +517,14 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
     def _keeps_full_chunk(self, request: Request) -> bool:
         """Whether this running long prefill keeps its full chunk beside short
-        prompts: the oldest long prefill does, unless short prompts take its
-        chunk too. In a short step every long prefill gives way."""
-        if self._short_step or self._short_prompts_present:
+        prompts: every prefill a held prompt waits for does, and so does the
+        oldest long prefill unless short prompts take its chunk too. In a
+        short step every long prefill gives way."""
+        if self._short_step:
+            return False
+        if request.request_id in self._carriers:
+            return True
+        if self._short_prompts_present:
             return False
         for r in self.running:
             if r.is_prefill_chunk and not self._is_short_prompt(r):
@@ -457,6 +576,8 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     def _is_admittable_waiting_request(self, request: Request) -> bool:
         """Whether ``Scheduler.schedule`` can admit ``request`` from a waiting
         queue in this step."""
+        if request.request_id in self._held:
+            return False
         if request.num_stale_output_tokens > 0 and not request.drop_stale_output:
             return False
         if request.status in ADMITTABLE_STATUSES:
@@ -519,16 +640,25 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._forget_requests_that_left_waiting()
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
-        """Promote the request with the fewest uncached tokens within WINDOW."""
+        """Promote the request with the fewest uncached tokens within WINDOW,
+        among those the shared-prefix hold lets in this step."""
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
             return
 
         window = list(islice(queue, self.WINDOW))
         head = window[0]
-        scored = [(self._rank_and_warmth(r), r) for r in window]
+        scored = [
+            (self._rank_and_warmth(r), r)
+            for r in window
+            if r.request_id not in self._held
+        ]
+        if not scored:
+            return
         (best_rank, best_warmth), best = min(scored, key=lambda t: t[0][0])
 
-        if best is not head and best_rank < scored[0][0][0]:
+        if best is not head and (
+            scored[0][1] is not head or best_rank < scored[0][0][0]
+        ):
             # Only FCFS reaches here (see the early return above).
             cast(FCFSRequestQueue, queue).remove(best)
             queue.prepend_request(best)
