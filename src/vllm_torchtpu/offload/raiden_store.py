@@ -248,6 +248,23 @@ def _dma_order(
     )
 
 
+def _copy_runs(host_ids: list[int], device_ids: list[int]) -> int:
+    """How many copies Raiden issues per KV array for these (host, device)
+    pairs, in this order: a new run starts wherever either side is not the
+    previous block plus one."""
+    runs = 0
+    prev: tuple[int, int] | None = None
+    for host, dev in zip(host_ids, device_ids):
+        if prev is None or host != prev[0] + 1 or dev != prev[1] + 1:
+            runs += 1
+        prev = (host, dev)
+    return runs
+
+
+# TPU_OFFLOAD_HOST_ORDER_DMA: seconds between the local-load copy-run lines.
+_LOAD_RUNS_LOG_INTERVAL_S = 30.0
+
+
 class AdmissionOp(enum.Enum):
     STORE = "store"
     LOAD = "load"
@@ -474,6 +491,11 @@ class RaidenOffloadingManager(OffloadingManager):
         # sub-hashes they asked about) for the same counters line.
         self.store_lookups = 0
         self.store_lookup_keys = 0
+        # TPU_OFFLOAD_HOST_ORDER_DMA: local loads, their sub-blocks, and the
+        # copy runs per KV array as submitted and as issued (`_copy_runs`),
+        # logged every _LOAD_RUNS_LOG_INTERVAL_S.
+        self._load_runs = {"loads": 0, "sub_blocks": 0, "runs": 0, "runs_submitted": 0}
+        self._load_runs_t = time.monotonic()
         self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
         self._evicted_keys_queue: list[OffloadKey] = []
         # Keys that lost any sub-hash since the last `take_lost_keys`, kept
@@ -1209,6 +1231,33 @@ class RaidenOffloadingManager(OffloadingManager):
 
     # -- job submission bridge (called by the connector scheduler) --------
 
+    def _note_load_runs(self, sub_blocks: int, runs: int, runs_submitted: int) -> None:
+        """Counts one ordered local load; logs and restarts the counts once
+        _LOAD_RUNS_LOG_INTERVAL_S has passed. Every rank issues the same copies:
+        all ranks load the same host and device block ids."""
+        counts = self._load_runs
+        counts["loads"] += 1
+        counts["sub_blocks"] += sub_blocks
+        counts["runs"] += runs
+        counts["runs_submitted"] += runs_submitted
+        now = time.monotonic()
+        if now - self._load_runs_t < _LOAD_RUNS_LOG_INTERVAL_S:
+            return
+        logger.info(
+            "TPURaidenOffloadingConnector: load copy runs | wall=%.1fs | loads=%d "
+            "sub_blocks=%d runs=%d runs_submitted=%d runs_per_sub_block=%.4f "
+            "submitted_per_sub_block=%.4f",
+            now - self._load_runs_t,
+            counts["loads"],
+            counts["sub_blocks"],
+            counts["runs"],
+            counts["runs_submitted"],
+            counts["runs"] / max(counts["sub_blocks"], 1),
+            counts["runs_submitted"] / max(counts["sub_blocks"], 1),
+        )
+        self._load_runs = dict.fromkeys(counts, 0)
+        self._load_runs_t = now
+
     def submit_store_job(
         self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
     ) -> None:
@@ -1367,8 +1416,14 @@ class RaidenOffloadingManager(OffloadingManager):
                 dst_device_ids_for_local.append(dev_id)
                 local_host_ids.append(host_block_ids[i] if host_block_ids else -1)
         if host_block_ids and len(host_block_ids) == len(sub_hashes) and local_hashes:
+            runs_submitted = _copy_runs(local_host_ids, dst_device_ids_for_local)
             local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
                 local_hashes, dst_device_ids_for_local, local_host_ids
+            )
+            self._note_load_runs(
+                len(local_hashes),
+                _copy_runs(local_host_ids, dst_device_ids_for_local),
+                runs_submitted,
             )
 
         def _fail_launch(

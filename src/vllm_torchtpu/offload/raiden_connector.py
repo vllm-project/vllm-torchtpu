@@ -130,6 +130,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     FinishedJob,
@@ -931,6 +932,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         if self._lazy is not None:
             self._lazy.gpu_block_pool = gpu_block_pool
+        # TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR > 1: the pool hands out fresh
+        # blocks as runs of consecutive ids (`contiguous_alloc`), so a load into
+        # them coalesces (TPU_OFFLOAD_HOST_ORDER_DMA). Under lazy offload the
+        # scan looks no deeper than the lazy window, so a block is never handed
+        # out before the lazy scan has seen it.
+        contiguous_alloc.install(
+            gpu_block_pool,
+            scan_factor=tpu_envs.TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR,
+            max_scan=(
+                self._lazy.window_blocks
+                if self._lazy is not None
+                else contiguous_alloc.DEFAULT_MAX_SCAN
+            ),
+        )
 
     def _touch(self, req_status: RequestOffloadState) -> None:
         """Under lazy offload, refresh only the chunks past the HBM hit.
