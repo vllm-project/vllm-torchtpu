@@ -595,6 +595,9 @@ class StepWatch:
     # applies no bound.
     dry_bound_ms: float | None = None
     dry_over_steps: int = 0
+    # Every serving shadow step's dry-run wall time, ms (Flash L871: logged as
+    # p50 / p99 / max).
+    dry_ms: list = dataclasses.field(default_factory=list)
     # A device error in a W0 call (Flash Ruling 167 L798): the program stays
     # disarmed for the life of the process and is never armed again.
     dead: bool = False
@@ -826,7 +829,15 @@ def one_executable(
 # Gate 5 -------------------------------------------------------------------------------
 
 
-def artifact_identity(path: str) -> str:
+def percentiles(ms: Sequence[float]) -> str:
+    """ "p50 / p99 / max" of ``ms``, "-" without samples."""
+    if not len(ms):
+        return "-"
+    v = np.asarray(ms, dtype=np.float64)
+    return " / ".join(f"{x:.1f}" for x in (*np.percentile(v, [50, 99]), v.max()))
+
+
+def artifact_identity(path: str) -> str | None:
     """A compiled artifact's identity across ranks: its key and the
     fingerprint of the graph it was built from (``TpuCompilationHandle``, the
     identity the engine requires before it replays another rank's
@@ -834,7 +845,7 @@ def artifact_identity(path: str) -> str:
     and a process counter, and its neighbours carry the rank's path and
     records (resource gate B j-314980ff: the executable bytes equal on all
     eight ranks, every file differing). The handle is read without loading
-    its executable onto the device."""
+    its executable onto the device. None without a fingerprint."""
     import pickle
 
     class _NoExecutable(pickle.Unpickler):
@@ -848,15 +859,20 @@ def artifact_identity(path: str) -> str:
     key = getattr(handle, "key", None)
     fingerprint = getattr(handle, "fingerprint", None)
     if fingerprint is None:
-        return f"{key}:no-fingerprint"
+        return None
     return f"{key}:{fingerprint}"
 
 
-def artifact_hash(root: str, rank: int, tag: str) -> tuple[str, int]:
-    """sha256 over the identities (``artifact_identity``) of the compiled
-    artifacts of model tag ``tag`` under vLLM's compile cache ``root`` for
-    TP rank ``rank`` (artifact names below the tag directory, sorted), and
-    the artifact count; ``("none", 0)`` without artifacts."""
+# An artifact without a graph fingerprint (saved with peer replay off,
+# TPU_PRECOMPILE_PEER_REPLAY): equal identities would prove nothing, so the
+# rank's hash is this and gate 5 reads unverified.
+UNFINGERPRINTED = "unfingerprinted"
+
+
+def artifact_files(root: str, rank: int, tag: str) -> list[tuple[str, str]]:
+    """(name below the tag directory, path) of each compiled artifact of model
+    tag ``tag`` under vLLM's compile cache ``root`` for TP rank ``rank``,
+    sorted."""
     dirs = sorted(glob.glob(os.path.join(root, "*", f"rank_{rank}_*", tag)))
     files: list[tuple[str, str]] = []
     for d in dirs:
@@ -865,22 +881,54 @@ def artifact_hash(root: str, rank: int, tag: str) -> tuple[str, int]:
                 if n.startswith("artifact_") and "." not in n:
                     full = os.path.join(base, n)
                     files.append((os.path.relpath(full, d), full))
+    return sorted(files)
+
+
+def artifact_hash(root: str, rank: int, tag: str) -> tuple[str, int]:
+    """sha256 over the identities (``artifact_identity``) of the rank's
+    compiled artifacts of ``tag`` and the artifact count; ``("none", 0)``
+    without artifacts, ``UNFINGERPRINTED`` when one has no fingerprint."""
+    files = artifact_files(root, rank, tag)
     if not files:
         return "none", 0
     h = hashlib.sha256()
-    for rel, full in sorted(files):
+    for rel, full in files:
+        ident = artifact_identity(full)
+        if ident is None:
+            return UNFINGERPRINTED, len(files)
         h.update(rel.encode())
-        h.update(artifact_identity(full).encode())
+        h.update(ident.encode())
     return h.hexdigest()[:16], len(files)
+
+
+def artifact_inodes(root: str, rank: int, tag: str) -> dict[str, str]:
+    """The file (device and inode) behind each of the rank's artifacts of
+    ``tag``: a rank that replayed a peer's artifact holds a hard link to that
+    peer's file."""
+    out = {}
+    for rel, full in artifact_files(root, rank, tag):
+        st = os.stat(full)
+        out[rel] = f"{st.st_dev}:{st.st_ino}"
+    return out
+
+
+def replay_count(per_rank: Sequence[dict[str, str]]) -> tuple[int, int]:
+    """(artifacts, compiles past the first) over the ranks' ``artifact_inodes``:
+    an artifact every rank links to one file was compiled once."""
+    files: dict[str, set[str]] = {}
+    for inodes in per_rank:
+        for rel, ino in inodes.items():
+            files.setdefault(rel, set()).add(ino)
+    return len(files), sum(len(v) - 1 for v in files.values())
 
 
 def hash_verdict(hashes: Sequence[str]) -> tuple[str, str]:
     """``("one", hash)`` when every rank holds the same artifact hash,
-    ``("unverified", "none")`` when no rank has an artifact, else
-    ``("differ", ...)``."""
+    ``("unverified", ...)`` when no rank has an artifact or the artifacts
+    carry no fingerprint, else ``("differ", ...)``."""
     distinct = sorted(set(hashes))
-    if distinct == ["none"]:
-        return "unverified", "none"
+    if distinct in (["none"], [UNFINGERPRINTED]):
+        return "unverified", distinct[0]
     if len(distinct) == 1:
         return "one", distinct[0]
     return "differ", ",".join(distinct)

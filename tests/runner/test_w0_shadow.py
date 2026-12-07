@@ -277,6 +277,22 @@ def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, cpu):
     assert torch.equal(w.sink[:T], f.sel) and (w.sink[T] == -1).all()
 
 
+def test_dry_run_over_the_bound_still_restores_stock_pages(monkeypatch, cpu):
+    """Flash L871: a serving dry run over the wall-time bound, with no device
+    error, still swaps the saved pages back before stock serves the step: the
+    pool ends as stock alone leaves it, stock's rows serve, and W0 is
+    disarmed after the step."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    w.watch.dry_bound_ms = 0.0
+    mixed_s, _ = _run(f, w, monkeypatch, cpu)
+    assert torch.equal(f.pool, f.stock_only())
+    want = f.x.reshape(T, 4, HIDDEN).mean(1) * f.valid[:, None]
+    assert torch.equal(mixed_s, want)
+    assert w.watch.dry_over_steps == 1 and len(w.watch.dry_ms) == 1
+    assert w.watch.disarmed.startswith("dry run of")
+
+
 def test_shadow_compares_the_returned_sink_rows(monkeypatch, cpu):
     """The compare takes the program's returned sink rows (the step's rows,
     pad rows included) against the rows stock wrote into the engine's sink,

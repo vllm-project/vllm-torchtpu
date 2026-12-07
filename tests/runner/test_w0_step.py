@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from torch import nn
 from vllm_torchtpu.runner.w0_check import Schedule
 
 from vllm_torchtpu.runner import w0_check, w0_interface, w0_step, w0_tables
@@ -1608,6 +1609,109 @@ def test_dry_run_over_its_bound_disarms_on_every_rank(monkeypatch):
     other._bound_dry_run(pend("serving"), {"dry": (0, 10 * ms)})
     assert other.watch.disarmed == "a dry run over its bound on another rank"
     assert other.watch.dry_over_steps == 0
+
+
+class _StepGraph(nn.Module):
+    """A step model holding its weights as parameters under names given in
+    some order (as ``_hold_weights`` names them), reading them in the
+    program's call order, with an optional constant baked into the code."""
+
+    def __init__(self, order, constant=None):
+        super().__init__()
+        self.names = {}
+        for i, name in enumerate(order):
+            setattr(self, f"w0_w{i}", nn.Parameter(torch.ones(2), requires_grad=False))
+            self.names[name] = f"w0_w{i}"
+        self.constant = constant
+
+    def forward(self, x):
+        out = [x * getattr(self, self.names[n]) for n in ("a", "b", "c")]
+        if self.constant is not None:
+            out.append(x + self.constant)
+        return out
+
+
+def _fingerprint(module):
+    from torch import fx
+
+    from vllm_torchtpu.compilation.tpu_compiler import _graph_fingerprint
+
+    return _graph_fingerprint(fx.symbolic_trace(module))
+
+
+def test_gate5_declines_w0_on_every_rank_when_a_rank_traces_another_graph(
+    tmp_path, monkeypatch
+):
+    """Flash L870's planted control: a rank whose step graph differs (its
+    weights named in another order, or a rank-dependent constant in the code)
+    has another graph fingerprint, gate 5 reads DIFFER from the ranks'
+    artifacts and every rank declines W0; the same graph on every rank reads
+    ONE."""
+    import pickle
+
+    import vllm.envs as venvs
+
+    base = _fingerprint(_StepGraph(("a", "b", "c")))
+    assert base == _fingerprint(_StepGraph(("a", "b", "c")))
+    shuffled = _fingerprint(_StepGraph(("b", "a", "c")))
+    constant = _fingerprint(_StepGraph(("a", "b", "c"), constant=3))
+    assert len({base, shuffled, constant}) == 3
+
+    def lay(root, prints):
+        for r, fp in enumerate(prints):
+            d = root / "torch_compile_cache" / "c0ffee" / f"rank_{r}_0" / w0_step.TAG
+            d.mkdir(parents=True)
+            handle = SimpleNamespace(
+                key="artifact_compile_range_256_256_subgraph_0", fingerprint=fp
+            )
+            (d / "artifact_compile_range_256_256_subgraph_0").write_bytes(
+                pickle.dumps(handle)
+            )
+
+    def run(root):
+        monkeypatch.setattr(venvs, "VLLM_CACHE_ROOT", str(root))
+        cache = str(root / "torch_compile_cache")
+        monkeypatch.setattr(
+            w0_check,
+            "gather_strings",
+            lambda value, group, world: (
+                [w0_check.artifact_hash(cache, r, w0_step.TAG)[0] for r in range(8)]
+                if not value.startswith("{")
+                else [value] * 8
+            ),
+        )
+        states = []
+        for r in range(8):
+            w = _w0("serve")
+            w.tp = SimpleNamespace(rank_in_group=r, cpu_group=None, world_size=8)
+            w.mesh_order = tuple(range(8))
+            w.program = SimpleNamespace(
+                spec=SimpleNamespace(
+                    rev="r",
+                    walk_snap=None,
+                    walked=lambda: False,
+                    package="p",
+                    export_key="k",
+                ),
+                rank_order=tuple(range(8)),
+            )
+            w.log_hash()
+            served, _ = _route(w)
+            states.append((w.hash_state, served, dict(w.counts["serving"])))
+        return states
+
+    for name, prints in (
+        ("shuffled", [base] * 7 + [shuffled]),
+        ("constant", [base] * 4 + [constant] * 4),
+    ):
+        root = tmp_path / name
+        lay(root, prints)
+        for state, served, counts in run(root):
+            assert state == "differ" and not served, name
+            assert counts == {"stock:hash_differ": 1}, name
+    root = tmp_path / "same"
+    lay(root, [base] * 8)
+    assert all(state == "one" for state, _, _ in run(root))
 
 
 def test_real_chip_arm_needs_the_timeout_lane():

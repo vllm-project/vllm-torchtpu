@@ -2237,6 +2237,7 @@ class W0:
             return
         keys = ("dry",) if "dry" in times else ("front", "call")
         ms = sum(times[k][1] - times[k][0] for k in keys) / 1e6
+        self.watch.dry_ms.append(ms)
         why = self.watch.dry_run(d.phase, self.shadows, ms)
         if why is not None:
             logger.warning("q38 W0 %s; W0 is disarmed", why)
@@ -2429,6 +2430,25 @@ class W0:
             logger.error(
                 "q38 W0: the ranks hold different step-model executables; W0 declined"
             )
+        # Flash L870: the ranks past the first replay its artifact (a hard link
+        # to its file), so the step model compiles once on the host.
+        import json
+
+        inodes = w0_check.gather_strings(
+            json.dumps(w0_check.artifact_inodes(root, rank, TAG)),
+            group=self.tp.cpu_group,
+            world=int(self.tp.world_size),
+        )
+        artifacts, extra = w0_check.replay_count([json.loads(v) for v in inodes])
+        if rank == 0:
+            logger.info(
+                "q38 W0 ARTIFACT REPLAY: %d %s artifacts over %d ranks; %d compiles "
+                "past the first (0: every rank links one compiled file)",
+                artifacts,
+                TAG,
+                len(inodes),
+                extra,
+            )
         if state == "unverified" and self.mode == "serve":
             self.hash_state = "differ"
             logger.error("q38 W0=serve: no compiled artifact to hash; W0 declined")
@@ -2447,8 +2467,8 @@ class W0:
             "compare not read); hash %s; steps dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
             "refuses nothing); timed-out polls on %d; dry runs over the %s ms "
-            "bound %d; meta not live on %d; ex.fin "
-            "not live on %d of %d "
+            "bound %d (wall ms p50 / p99 / max %s over %d); meta not live on %d; "
+            "ex.fin not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
             when,
@@ -2467,6 +2487,8 @@ class W0:
             self.watch.timeout_steps,
             self.watch.dry_bound_ms,
             self.watch.dry_over_steps,
+            w0_check.percentiles(self.watch.dry_ms),
+            len(self.watch.dry_ms),
             self.watch.meta_dead_steps,
             self.watch.fin_dead_steps,
             self.watch.fin_steps,

@@ -392,6 +392,23 @@ def test_artifact_hash_reads_each_artifact_key_and_graph_fingerprint(tmp_path):
     assert wc.artifact_hash(str(tmp_path), 0, "model_w0_stock") == ("none", 0)
 
 
+def test_unfingerprinted_artifacts_read_unverified_and_replays_are_counted(tmp_path):
+    """Artifacts saved without a graph fingerprint (peer replay off) cannot
+    show the ranks traced one graph: gate 5 reads unverified, never ONE.
+    Ranks linking one compiled file count no compile past the first."""
+    for r in range(2):
+        _artifacts(tmp_path, r, "model_w0", b"exe", fingerprint=None)
+    hashes = [wc.artifact_hash(str(tmp_path), r, "model_w0")[0] for r in range(2)]
+    assert hashes == [wc.UNFINGERPRINTED] * 2
+    assert wc.hash_verdict(hashes) == ("unverified", wc.UNFINGERPRINTED)
+    assert wc.hash_verdict([wc.UNFINGERPRINTED, "a1"])[0] == "differ"
+    one = {"artifact_x": "1:7"}
+    assert wc.replay_count([one] * 8) == (1, 0)
+    assert wc.replay_count([one] * 7 + [{"artifact_x": "1:9"}]) == (1, 1)
+    assert wc.percentiles([]) == "-"
+    assert wc.percentiles([10.0] * 99 + [400.0]).endswith("/ 400.0")
+
+
 def test_hash_verdict_and_logging_path(tmp_path):
     assert wc.hash_verdict(["a1"] * 8) == ("one", "a1")
     assert wc.hash_verdict(["none"] * 8) == ("unverified", "none")
