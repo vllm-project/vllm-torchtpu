@@ -291,6 +291,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Order of a request's newly allocated KV block ids only.
+    "VLLM_TPU_KV_ALLOC_ASCENDING",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
     # Order of the scheduler's waiting queue only.

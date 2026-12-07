@@ -345,6 +345,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_KV_ALLOC_ASCENDING: bool = False
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
@@ -2655,6 +2656,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # Engine core: hand each step's new KV blocks to a request in ascending id
+    # order, so pages freed together come back as runs a KV transfer moves in
+    # one DMA (core/ascending_block_alloc.py). Block placement only. Host-only.
+    "VLLM_TPU_KV_ALLOC_ASCENDING": env_bool(
+        "VLLM_TPU_KV_ALLOC_ASCENDING", default=False
     ),
     # Lazy KV offloading: also store a partly filled cached HBM block under
     # the hash of its valid tokens, and load it as a request's partial tail.

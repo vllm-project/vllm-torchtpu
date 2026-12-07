@@ -97,6 +97,10 @@ PATCHES = (
         "vllm_torchtpu.core.eagle_block_drop:patch_disable_eagle_block_drop",
         _ENGINE,
     ),
+    Patch(
+        "vllm_torchtpu.core.ascending_block_alloc:patch_ascending_block_alloc",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Host admission costs (inert unless their flags are on).
     Patch(

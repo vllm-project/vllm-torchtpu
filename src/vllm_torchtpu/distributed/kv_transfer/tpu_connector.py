@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core.ascending_block_alloc import ascending_runs
 from vllm_torchtpu.distributed.kv_transfer import kv_scatter
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
@@ -2091,16 +2092,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             skip_tokens=skip_tokens,
         )
         params["_remote_kv_processed"] = True
+        # destination_runs: runs of consecutive ascending page ids, which
+        # bounds how many DMAs per pool the receive's H2D is split into.
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
             "source_req_id=%s uuid=%d num_tokens=%d skip_tokens=%d "
-            "destination_pages=%d source_controller=%s",
+            "destination_pages=%d destination_runs=%d source_controller=%s",
             request.request_id,
             source_req_id,
             uuid,
             num_tokens,
             skip_tokens,
             len(local_block_ids),
+            ascending_runs(local_block_ids),
             src_controller_address,
         )
 
