@@ -69,7 +69,9 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import gc
 import time
+import traceback
 from collections.abc import Sequence
 from typing import Any
 
@@ -322,6 +324,16 @@ def layout_differences(live, stored) -> list[str]:
 
 def mode_and_schedule() -> tuple[str, Schedule]:
     return w0_check.parse_options(envs.VLLM_TPU_W0)
+
+
+def _rank(tp: Any) -> int:
+    """The TP rank for a log line (the process's global rank before the TP
+    group is read; -1 outside torch.distributed)."""
+    if tp is not None:
+        return int(tp.rank_in_group)
+    import torch.distributed as dist
+
+    return dist.get_rank() if dist.is_available() and dist.is_initialized() else -1
 
 
 def debug_hooks_on() -> list[str]:
@@ -1144,24 +1156,6 @@ class W0:
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
-        spec = runner.speculative_config
-        why = []
-        if envs.VLLM_TPU_W0_STANDIN:
-            why.append("VLLM_TPU_W0_STANDIN is set too")
-        if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != _K:
-            why.append(f"speculative config {spec!r}: needs MTP with K={_K}")
-        if int(runner.max_num_reqs) != _MAX_REQS:
-            why.append(f"max_num_reqs {runner.max_num_reqs} != {_MAX_REQS}")
-        if int(runner.max_num_tokens) != _MAX_TOKENS:
-            why.append(f"max_num_tokens {runner.max_num_tokens} != {_MAX_TOKENS}")
-        if runner._dp_lockstep_enabled():
-            why.append("DP lockstep (the token bucket hook is the DP bucket)")
-        if runner.parallel_config.pipeline_parallel_size != 1:
-            why.append("pipeline parallel")
-        if why:
-            raise RuntimeError(
-                f"{ENV}={envs.VLLM_TPU_W0!r} set but W0 cannot arm: {'; '.join(why)}"
-            )
         self.mode = mode
         self.schedule = schedule
         self.k = _K
@@ -1188,7 +1182,31 @@ class W0:
         # Roles of the step model's outputs past the rows and the sink.
         self.other_roles: list[str] = []
         self.program_steps = 0
+        # (phase, reason) once W0 failed before arm (Flash Ruling 194 L904):
+        # every hook is then inert and stock serves every step.
+        self.not_loaded: tuple[str, str] | None = None
         atexit.register(self.log_counts, "exit")
+        spec = runner.speculative_config
+        why = []
+        if envs.VLLM_TPU_W0_STANDIN:
+            why.append("VLLM_TPU_W0_STANDIN is set too")
+        if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != _K:
+            why.append(f"speculative config {spec!r}: needs MTP with K={_K}")
+        if int(runner.max_num_reqs) != _MAX_REQS:
+            why.append(f"max_num_reqs {runner.max_num_reqs} != {_MAX_REQS}")
+        if int(runner.max_num_tokens) != _MAX_TOKENS:
+            why.append(f"max_num_tokens {runner.max_num_tokens} != {_MAX_TOKENS}")
+        if runner._dp_lockstep_enabled():
+            why.append("DP lockstep (the token bucket hook is the DP bucket)")
+        if runner.parallel_config.pipeline_parallel_size != 1:
+            why.append("pipeline parallel")
+        if why:
+            msg = f"{ENV}={envs.VLLM_TPU_W0!r} set but W0 cannot arm: {'; '.join(why)}"
+            if self.schedule.strict:
+                raise RuntimeError(msg)
+            self._load_failed(
+                "init", msg, "W0 allocated nothing on the device", _rank(None)
+            )
 
     # Arming -------------------------------------------------------------------
 
@@ -1214,7 +1232,55 @@ class W0:
 
     def bind_and_warmup(self, runner: Any) -> None:
         """Program, operands, op, step model, stock program and the shadow
-        programs (capture_model, before the precompile)."""
+        programs (capture_model, before the precompile). A failure here, before
+        arm, leaves W0 not loaded and stock serving unless ``strict`` (Flash
+        Ruling 194 L904, ``_load_failed``)."""
+        if self.not_loaded is not None:
+            return
+        saved = dict(self.__dict__)
+        free_start = hbm_free(runner.device)
+        try:
+            self._bind_and_warmup(runner)
+            return
+        except Exception as e:
+            cls = self.__dict__.get("_load_phase", "bind")
+            tp = self.__dict__.get("tp")
+            if self.schedule.strict:
+                raise
+            why = f"{type(e).__name__}: {e}"
+            traceback.clear_frames(e.__traceback__)
+        # Every reference the bind took is dropped (the state before it put
+        # back) before the HBM is read, so what W0 still holds is stated.
+        self.__dict__.clear()
+        self.__dict__.update(saved)
+        self.tp = tp
+        gc.collect()
+        free_now = hbm_free(runner.device)
+        held = (
+            "HBM not reported"
+            if free_start is None or free_now is None
+            else f"W0 still holds {(free_start - free_now) / 2**30:.2f} GiB of HBM "
+            f"(free {free_start / 2**30:.2f} GiB before the bind, "
+            f"{free_now / 2**30:.2f} GiB now)"
+        )
+        self._load_failed(cls, why, held, _rank(tp))
+
+    def _load_failed(self, cls: str, why: str, held: str, rank: int) -> None:
+        """W0 not loaded (``cls`` the phase that failed): counted, logged once,
+        and inert for the process, so every step is stock's."""
+        self.not_loaded = (cls, why)
+        self.refusals[f"load:{cls}"] = self.refusals.get(f"load:{cls}", 0) + 1
+        self.watch.disarm_for(f"not loaded ({cls}): {why}")
+        self.active = False
+        logger.error(
+            "q38 W0 NOT LOADED (%s, rank %d): %s; stock serves every step; %s",
+            cls,
+            rank,
+            why,
+            held,
+        )
+
+    def _bind_and_warmup(self, runner: Any) -> None:
         from vllm.distributed import get_tp_group
 
         from vllm_torchtpu.distributed.ep_mesh import (
@@ -1225,7 +1291,9 @@ class W0:
         from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
         from vllm_torchtpu.runner import w0_interface, w0_operands
 
+        self._load_phase = "mesh"
         tp = get_tp_group()
+        self.tp = tp
         ep = get_ep_group()
         if ep is None or sorted(int(r) for r in ep.ranks) != sorted(
             int(r) for r in tp.ranks
@@ -1246,6 +1314,7 @@ class W0:
         self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
+        self._load_phase = "spec"
         backbone = runner.model.model
         layers = backbone.layers
         if layers[0].ple is not None or layers[FIRST_LAYER].ple is None:
@@ -1291,6 +1360,7 @@ class W0:
         geo = gdn_geometry(runner.vllm_config, int(tp.world_size), 1024)
         ssm_rows, conv_rows = int(geo.ssm_tokens), int(geo.conv_tokens)
         binding = self._binding(runner)
+        self._load_phase = "load"
         program = w0_interface.load_program(
             binding,
             page_rows=512,
@@ -1302,6 +1372,7 @@ class W0:
             mesh_order=self.mesh_order,
         )
         pspec = program.spec
+        self._load_phase = "mesh"
         check_mesh_order(self.mesh_order, program.rank_order)
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
@@ -1312,8 +1383,11 @@ class W0:
             fake_plugin,
         )
 
+        self._load_phase = "real_chip_arm"
         check_real_chip_arm(program, fake_plugin())
+        self._load_phase = "live_tables"
         check_live_tables(program, fake_plugin())
+        self._load_phase = "bind"
         if self.watch.dead:
             raise RuntimeError(
                 f"{ENV}: a device error in an earlier W0 call: W0 is not armed again "
@@ -1332,7 +1406,9 @@ class W0:
                 if diff
                 else "rank-to-device and mesh order equal",
             )
+        self._load_phase = "mesh"
         check_walk_order(self.mode, pspec.walk_order, self.mesh_order)
+        self._load_phase = "spec"
         gdn_class = check_spec(
             pspec,
             binding,
@@ -1348,6 +1424,7 @@ class W0:
 
         tensors = EngineTensors(runner.model, tp)
         free_before = hbm_free(device)
+        self._load_phase = "bind"
         self.ops = w0_operands.bind(
             program,
             runner.model,
@@ -2426,6 +2503,8 @@ class W0:
         """After the spec-decode warm-up: W0 on, E batches at every count from
         33 to 64 requests (a step model call and a shadow step at 256 rows,
         and the read-back), then the executable hash."""
+        if self.not_loaded is not None:
+            return
         from vllm_torchtpu.runner import tpu_runner as tr
 
         kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
@@ -2663,7 +2742,7 @@ class W0:
     # Counters -----------------------------------------------------------------------
 
     def log_counts(self, when: str) -> None:
-        if self.tp is None or int(self.tp.rank_in_group) != 0:
+        if _rank(self.tp) > 0:
             return
         bad = [v for v in self.verdicts if not v[1] and not v[2]]
         missed = [v for v in self.verdicts if v[1] and v[2]]
@@ -2679,7 +2758,7 @@ class W0:
             "ex.fin not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
-            "class %s (strict %d); disarmed %s",
+            "class %s (strict %d); not loaded %s; disarmed %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -2710,6 +2789,7 @@ class W0:
             self.watch.max_sorted,
             dict(sorted(self.refusals.items())),
             self.schedule.strict,
+            self.not_loaded,
             self.watch.disarmed,
         )
 
@@ -2723,9 +2803,24 @@ def _host(t: torch.Tensor, rows: int) -> np.ndarray:
 
 
 def maybe_create(runner: Any) -> W0 | None:
-    """W0 when the switch is set, else None; a set switch that cannot arm
-    raises."""
-    mode, _ = mode_and_schedule()
+    """W0 when the switch is set, else None. A set switch that cannot arm
+    gives a W0 that is not loaded (stock serves every step) unless ``strict``
+    raises; a switch that does not parse gives None unless it names
+    ``strict``."""
+    try:
+        mode, _ = mode_and_schedule()
+    except ValueError as e:
+        # The switch itself does not parse: strict only where it asks for it.
+        tokens = [p.strip() for p in envs.VLLM_TPU_W0.replace(";", ",").split(",")]
+        if any(t.startswith("strict") and t != "strict=0" for t in tokens):
+            raise
+        logger.error(
+            "q38 W0 NOT LOADED (init, rank %d): %s; stock serves every step; W0 "
+            "allocated nothing on the device",
+            _rank(None),
+            e,
+        )
+        return None
     if mode == "off":
         return None
     return W0(runner)

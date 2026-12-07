@@ -63,8 +63,15 @@ def test_switch_unset_creates_nothing(monkeypatch):
     assert w0_step.maybe_create(SimpleNamespace()) is None
 
 
-def test_switch_set_that_cannot_arm_raises(monkeypatch):
-    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "shadow", raising=False)
+def test_switch_set_that_cannot_arm_is_not_loaded_unless_strict(monkeypatch):
+    """Flash Ruling 194 L904: a set switch that cannot arm leaves W0 not loaded
+    (one NOT LOADED line, counted, every hook inert) and stock serving; under
+    strict it raises. A switch that does not parse gives no W0 unless it
+    names strict."""
+    errors = []
+    monkeypatch.setattr(
+        w0_step.logger, "error", lambda fmt, *a: errors.append(fmt % a), raising=False
+    )
     monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0_STANDIN", 0.0, raising=False)
     runner = SimpleNamespace(
         speculative_config=None,
@@ -73,8 +80,44 @@ def test_switch_set_that_cannot_arm_raises(monkeypatch):
         _dp_lockstep_enabled=lambda: False,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "shadow;strict", raising=False)
     with pytest.raises(RuntimeError, match="cannot arm"):
         w0_step.maybe_create(runner)
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "shadow", raising=False)
+    w = w0_step.maybe_create(runner)
+    assert w.not_loaded[0] == "init" and "cannot arm" in w.not_loaded[1]
+    assert w.refusals == {"load:init": 1}
+    (line,) = errors
+    assert line.startswith("q38 W0 NOT LOADED (init, rank -1): VLLM_TPU_W0='shadow'")
+    assert line.endswith("stock serves every step; W0 allocated nothing on the device")
+    _assert_inert(w)
+    errors.clear()
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "shadow;every=4", raising=False)
+    assert w0_step.maybe_create(runner) is None
+    assert errors[0].startswith("q38 W0 NOT LOADED (init, rank -1): VLLM_TPU_W0 option")
+    monkeypatch.setattr(
+        w0_step.envs, "VLLM_TPU_W0", "shadow;every=4;strict", raising=False
+    )
+    with pytest.raises(ValueError, match="option 'every=4'"):
+        w0_step.maybe_create(runner)
+
+
+def _assert_inert(w):
+    """A W0 that is not loaded leaves every step to stock: the guard decides
+    nothing (no bucket override, no pending step), try_forward runs stock, the
+    bind and the warm-up do nothing, and the runner's attributes are as they
+    were."""
+    r, sched = _runner(40)
+    before = dict(vars(r))
+    w.decide(r, sched, 1)
+    assert w.pending is None and r._dp_target_bucket is None and not r._w0_e_step
+    assert w.try_forward(r, torch.zeros(256), torch.zeros(256), None, None, {}) == (
+        False,
+        None,
+    )
+    w.bind_and_warmup(r)
+    w.warmup(r)
+    assert vars(r) == before
 
 
 def test_switch_is_ignored_by_the_compile_key():
@@ -176,6 +219,7 @@ def _w0(mode="serve", schedule=None):
     w.readbacks = {True: 0, False: 0}
     w.refusals = {}
     w.strict_error = None
+    w.not_loaded = None
     return w
 
 
@@ -2360,3 +2404,110 @@ def test_host_phases_of_the_step_reach_a_dry_run_over_its_bound(monkeypatch):
     )
     monkeypatch.setattr(hp, "_EVERY", 0)
     assert hp.step_phases() is None
+
+
+# Before arm (Flash Ruling 194 L904) ----------------------------------------------
+
+LOAD_PHASES = ("mesh", "spec", "load", "real_chip_arm", "live_tables", "bind")
+
+
+def test_bind_names_each_phase_before_arm():
+    """The bind marks each phase before arm, so a failure there is counted by
+    class: the TP / EP mesh and placement, the PLE / stage / sink / pool
+    checks, the program's load, the real-chip arm, the live tables, the mesh
+    order, the walk order, the spec, the operand bind and the programs."""
+    import inspect
+
+    src = inspect.getsource(w0_step.W0._bind_and_warmup)
+    for cls in LOAD_PHASES:
+        assert f'self._load_phase = "{cls}"' in src, cls
+
+
+@pytest.mark.parametrize("cls", LOAD_PHASES)
+def test_a_failure_before_arm_leaves_stock_serving(cls, monkeypatch):
+    """Flash Ruling 194 L904, each class before arm with strict off: W0 is not
+    loaded (one NOT LOADED line with the class and reason, counted), every
+    device tensor the bind took is released and the HBM W0 still holds is
+    stated, and every later step is stock's; under strict the failure
+    reaches the runner."""
+    import weakref
+
+    errors = []
+    monkeypatch.setattr(
+        w0_step.logger, "error", lambda fmt, *a: errors.append(fmt % a), raising=False
+    )
+    frees = iter([9 * 2**30, 9 * 2**30 - 2**29])
+    monkeypatch.setattr(w0_step, "hbm_free", lambda device: next(frees))
+    held = []
+
+    def failing(runner, w):
+        w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+        w._load_phase = cls
+        w.save_buf = torch.zeros(1024, dtype=torch.int32)
+        w.kv = SimpleNamespace(buf=torch.zeros(256))
+        held.extend([weakref.ref(w.save_buf), weakref.ref(w.kv.buf)])
+        raise RuntimeError(f"planted {cls} failure")
+
+    w = _w0("shadow")
+    w.not_loaded = None
+    w.kv = None
+    monkeypatch.setattr(w, "_bind_and_warmup", lambda runner: failing(runner, w))
+    w.bind_and_warmup(SimpleNamespace(device=torch.device("cpu")))
+    assert w.not_loaded == (cls, f"RuntimeError: planted {cls} failure")
+    assert w.refusals == {f"load:{cls}": 1}
+    assert all(ref() is None for ref in held)
+    assert "save_buf" not in vars(w) and w.kv is None and w.tp.rank_in_group == 3
+    (line,) = errors
+    assert line == (
+        f"q38 W0 NOT LOADED ({cls}, rank 3): RuntimeError: planted {cls} failure; "
+        "stock serves every step; W0 still holds 0.50 GiB of HBM (free 9.00 GiB "
+        "before the bind, 8.50 GiB now)"
+    )
+    _assert_inert(w)
+    s = _w0("shadow", Schedule(strict=1))
+    s.not_loaded = None
+    monkeypatch.setattr(s, "_bind_and_warmup", lambda runner: failing(runner, s))
+    frees = iter([0, 0])
+    with pytest.raises(RuntimeError, match=f"planted {cls} failure"):
+        s.bind_and_warmup(SimpleNamespace(device=torch.device("cpu")))
+    assert s.not_loaded is None
+
+
+def test_the_real_bind_failing_at_its_first_phase_is_not_loaded(monkeypatch):
+    """The bind itself, failing at the TP group (the mesh phase), with strict
+    off: not loaded, and stock serves."""
+    import vllm.distributed
+
+    def no_group():
+        raise RuntimeError("no TP group")
+
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", no_group)
+    monkeypatch.setattr(w0_step, "hbm_free", lambda device: None)
+    w = _w0("shadow")
+    w.not_loaded = None
+    w.bind_and_warmup(SimpleNamespace(device=torch.device("cpu")))
+    assert w.not_loaded == ("mesh", "RuntimeError: no TP group")
+    _assert_inert(w)
+
+
+def test_w0_settings_stay_out_of_the_stock_compile_key(monkeypatch):
+    """Flash Ruling 194 L904: a W0 that is not loaded compiles nothing of its
+    own and changes no stock program: the switch, its program, its root and
+    its bound are outside the compile key, so the stock programs' keys equal
+    the W0-off process's."""
+    from vllm_torchtpu.compilation.tpu_compiler import _tpu_compile_env_factors
+
+    names = (
+        "VLLM_TPU_W0",
+        "VLLM_TPU_W0_PROGRAM",
+        "TPU_MK_PROGRAM_ROOT",
+        "VLLM_TPU_W0_DRY_BOUND_MS",
+    )
+    for n in names:
+        monkeypatch.delenv(n, raising=False)
+    off = _tpu_compile_env_factors()
+    monkeypatch.setenv("VLLM_TPU_W0", "shadow;plant=33;strict")
+    monkeypatch.setenv("VLLM_TPU_W0_PROGRAM", "/root/w0root/w0-539dba72.json")
+    monkeypatch.setenv("TPU_MK_PROGRAM_ROOT", "/root/w0root")
+    monkeypatch.setenv("VLLM_TPU_W0_DRY_BOUND_MS", "500")
+    assert _tpu_compile_env_factors() == off
