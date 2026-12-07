@@ -1278,6 +1278,7 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             ),
         ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
     )
 
     with (
@@ -1418,6 +1419,7 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
             register_kv_connector_caches=register_kv_connector_caches,
         ),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        vllm_config=SimpleNamespace(additional_config={}),
     )
 
     with (
