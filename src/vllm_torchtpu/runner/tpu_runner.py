@@ -9865,11 +9865,13 @@ class TPUModelRunner(GPUModelRunner):
             else []
         )
         vllm_config = getattr(self, "vllm_config", None)
-        attention_groups = [
-            (gid, spec)
-            for gid, group, spec in all_attention_groups
-            if _group_uses_rpa_smem_page_table(vllm_config, group)
-        ]
+        attention_groups: list[tuple[int, KVCacheSpec]] = []
+        skipped_gids: list[int] = []
+        for gid, group, spec in all_attention_groups:
+            if _group_uses_rpa_smem_page_table(vllm_config, group):
+                attention_groups.append((gid, spec))
+            else:
+                skipped_gids.append(gid)
         all_opted_out = bool(all_attention_groups) and not attention_groups
         # Before the final cache groups exist, `max_num_blocks_per_req` is the
         # placeholder block table's width (synced in `__init__`). Re-derive it
@@ -9927,6 +9929,15 @@ class TPUModelRunner(GPUModelRunner):
             self.num_blocks_per_most_len_req = pages
         self._attention_capacity.clear()
         self._decode_device_cache_key = None
+        if skipped_gids:
+            logger.info_once(
+                "Skipped RPA SMEM request caps for KV-cache groups %s "
+                "(uses_rpa_smem_page_table=False); requests per forward: "
+                "%d (max_model_len), %s (most_model_len)",
+                tuple(skipped_gids),
+                self.num_reqs_max_model_len,
+                self.num_reqs_most_model_len,
+            )
 
     def may_reinitialize_input_batch(
         self,

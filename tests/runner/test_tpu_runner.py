@@ -362,15 +362,27 @@ def test_smem_caps_follow_widest_attention_group():
     assert runner.num_reqs_max_model_len == 32
 
 
-def test_smem_caps_skip_groups_whose_backend_opts_out():
+def test_smem_caps_skip_groups_whose_backend_opts_out(monkeypatch):
     class _NoRpaSmemBackend:
         uses_rpa_smem_page_table = False
 
     assert PallasAttentionBackend.uses_rpa_smem_page_table is True
     assert PallasMLAttentionBackend.uses_rpa_smem_page_table is True
 
+    logged: list[tuple[object, ...]] = []
+    orig_info_once = tpu_runner.logger.info_once
+
+    def _spy_info_once(msg, *args, **kwargs):
+        orig_info_once(msg, *args, **kwargs)
+        logged.append((msg, *args))
+
+    monkeypatch.setattr(tpu_runner.logger, "info_once", _spy_info_once)
+
     # 1. All attention groups opt out -> uncapped by SMEM page-table budget.
-    runner = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=65536)
+    # With kernel_page_size=16, the table width is 4104 (SMEM cap 31 < 64),
+    # whereas the fallback cdiv(65536, 384) is 171, so both all_opted_out
+    # and target_groups are exercised.
+    runner = _smem_runner(dcp_size=1, kernel_page_size=16, most_model_len=65536)
     runner.kv_cache_config.kv_cache_groups[0].layer_names = ["attn.0"]
     runner.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={"attn.0": attention_layer_mock(_NoRpaSmemBackend)}
@@ -378,9 +390,11 @@ def test_smem_caps_skip_groups_whose_backend_opts_out():
     runner._refresh_smem_request_caps()
     assert runner.num_reqs_max_model_len == 64
     assert runner.num_reqs_most_model_len == 64
-    assert runner.num_blocks_per_most_len_req == 171
+    assert runner.num_blocks_per_most_len_req == 4104
     assert runner._attention_capacity == {}
     assert runner._decode_device_cache_key is None
+    assert len(logged) == 1
+    assert logged[0][1:] == ((0,), 64, 64)
 
     # 2. Mixed groups (e.g., opt-out target + RPA drafter) -> cap only from RPA group.
     runner_mixed = _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=None)
@@ -402,9 +416,10 @@ def test_smem_caps_skip_groups_whose_backend_opts_out():
         }
     )
     runner_mixed._refresh_smem_request_caps()
-    assert runner_mixed.num_reqs_max_model_len == (
-        PallasAttentionBackend.get_max_num_seqs_for_pages(4096)
-    )
+    expected_mixed_cap = PallasAttentionBackend.get_max_num_seqs_for_pages(4096)
+    assert runner_mixed.num_reqs_max_model_len == expected_mixed_cap
+    assert len(logged) == 2
+    assert logged[1][1:] == ((0,), expected_mixed_cap, None)
 
     # 3. Single group mixing opt-out and RPA layers stays conservatively capped.
     runner_partial = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=None)
@@ -420,6 +435,7 @@ def test_smem_caps_skip_groups_whose_backend_opts_out():
     )
     runner_partial._refresh_smem_request_caps()
     assert runner_partial.num_reqs_max_model_len == 47
+    assert len(logged) == 2
 
 
 def test_smem_caps_refresh_after_placeholder_table_rebuild(monkeypatch):
