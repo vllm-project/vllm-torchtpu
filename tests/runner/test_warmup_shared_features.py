@@ -94,12 +94,13 @@ RUNNER_REGIONS = {
     "subst_prefix_compiled": spec_step_glue,
     "subst_prefix_extract_compiled": spec_step_glue,
     "spec_tail_compiled": spec_step_glue,
+    "spec_tail_columns_compiled": spec_step_glue,
 }
 
 
 def _region(name: str) -> direct_dispatch._CallTimeCompile:
     """The `tpu_compile` region behind a runner glue region (under
-    `static_shape_args` for three of them)."""
+    `static_shape_args` for four of them)."""
     region = getattr(RUNNER_REGIONS[name], name)
     if not isinstance(region, direct_dispatch._CallTimeCompile):
         region = region.__wrapped__
@@ -144,6 +145,15 @@ def _region_args(name: str, gen: torch.Generator, device) -> tuple:
             torch.int32,
             ints(8),
             ints(4, high=7),
+        )
+    if name == "spec_tail_columns_compiled":
+        return (
+            tokens(4, 3),
+            ints(4, high=3),
+            2,
+            16,
+            ints(4, high=100),
+            ints(4, high=100),
         )
     assert name == "spec_tail_compiled"
     return (tokens(4, 3), ints(4, 2, high=100), ints(4, high=3), 4, None, 16)

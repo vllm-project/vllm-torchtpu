@@ -216,6 +216,11 @@ class Eagle3Proposer:
       sharded across the TP group.
     """
 
+    # A subclass whose `propose(..., return_columns=True)` returns the K draft
+    # columns unstacked (`DraftColumns`) sets this; the runner's compiled spec
+    # tail then stacks them inside its own program.
+    returns_draft_columns: bool = False
+
     def __init__(
         self,
         runner: TPUModelRunner,
