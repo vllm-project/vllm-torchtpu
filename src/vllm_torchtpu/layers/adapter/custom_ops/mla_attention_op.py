@@ -70,6 +70,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk_dcp,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
+    chunk_scheduling_group_base,
+    layer_index_of,
     register_indexer_layer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -1394,6 +1396,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
+        # Per-layer chunked-pipeline group ids: a shared jax.jit trace would repeat them.
+        layer = layer_index_of(self.k_cache.prefix)
+        self._chunk_group_base = (
+            None if layer is None else chunk_scheduling_group_base(layer)
+        )
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
         self.topk_op = self._build_streamidx_op()
@@ -1594,6 +1601,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=self._chunk_group_base,
                 **overlap,
             )
             if qb_args:
@@ -1896,6 +1904,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 lane_split=lane_split,
                 lane_local=lane_local,
                 chunk_gather=chunk_gather,
+                scheduling_group_base=self._chunk_group_base,
                 **overlap,
             )
             if qb_overlap:
@@ -2349,6 +2358,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=self._chunk_group_base,
                 overlap_fn=qb_fn,
                 overlap_args=ov_args,
                 merge_overlap_fn=_absorb_fn,

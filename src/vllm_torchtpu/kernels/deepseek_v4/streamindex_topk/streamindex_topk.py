@@ -1439,6 +1439,7 @@ def _effective_row_lengths(
         "shared_meta",
         "dcp_axis_name",
         "overlap_fn",
+        "scheduling_group_base",
     ),
 )
 def streamindex_topk(
@@ -1478,6 +1479,7 @@ def streamindex_topk(
     dcp_axis_name: str | None = None,
     overlap_fn=None,
     overlap_args: tuple = (),
+    scheduling_group_base: int | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied | overlap_out])
     """StreamIndex Top-K retrieval.
 
@@ -2071,7 +2073,11 @@ def streamindex_topk(
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if num_chunks > 1:
+        if num_chunks > 1 and scheduling_group_base is not None:
+            if num_chunks - 1 > config.CHUNK_GROUP_STRIDE:
+                raise ValueError(f"{num_chunks} chunks exceed one layer's group ids")
+            group_base = scheduling_group_base
+        elif num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         chunk_starts = (
@@ -2302,6 +2308,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "scheduling_group_base",
     ),
 )
 def streamindex_topk_dcp(
@@ -2350,6 +2357,7 @@ def streamindex_topk_dcp(
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
+    scheduling_group_base: int | None = None,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2690,6 +2698,7 @@ def streamindex_topk_dcp(
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
             lane_gather_axis=lane_axis if chunk_gather else None,
+            scheduling_group_base=scheduling_group_base,
         )
         scores = None
         if pin:
