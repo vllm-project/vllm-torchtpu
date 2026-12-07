@@ -311,6 +311,12 @@ def thin_plan(split_exe: Any) -> Any:
     gm = d.get("_split_gm")
     if not isinstance(gm, torch.fx.GraphModule):
         return "no split GraphModule"
+    # split_module inside torch.compile produces a _LazyGraphModule whose
+    # _wrapped_call is not installed until its first recompile (reading gm.code
+    # below would materialize it too, after the check).
+    needs_recompile = getattr(gm, "_needs_recompile", None)
+    if callable(needs_recompile) and needs_recompile():
+        gm.real_recompile()  # type: ignore[attr-defined]
     # fx gives every GraphModule its own class whose __call__ goes through a class-level
     # _WrappedCall; with cls_call None that is nn.Module.__call__ -> forward (the
     # generated code).
