@@ -6077,6 +6077,7 @@ class TPUModelRunner(GPUModelRunner):
             self._log_spec_glue_once("TPU_SAMPLER_KEYED_ROW_SPLIT")
         return split
 
+    @torch.no_grad()
     @_pp_step
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
@@ -8920,8 +8921,14 @@ class TPUModelRunner(GPUModelRunner):
             sum(rows),
         )
 
+    @torch.no_grad()
     def capture_model(self) -> None:
-        """Precompile every torch.compile subgraph across all input buckets."""
+        """Precompile every torch.compile subgraph across all input buckets.
+
+        Runs under no_grad like `execute_model` and `sample_tokens`: Dynamo
+        guards on grad mode, so a program warmed with grad on misses its
+        cache entry when serving calls it under no_grad (and the reverse),
+        which recompiles mid-serving (fatal under skip_guard_eval)."""
         self._add_pipeline_chunk_buckets()
         if self.parallel_config.pipeline_parallel_size > 1 and self._pp_wave is None:
             self._pp_intermediate_tensors(1, zeros=True)
