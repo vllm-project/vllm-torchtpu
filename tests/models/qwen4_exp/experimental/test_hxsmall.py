@@ -68,3 +68,49 @@ def test_armed_line_reports_every_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "VLLM_TPU_HXS_AR0ST=1" in msg
     assert "VLLM_TPU_HXS_GLUE_TRIM=0" in msg
     assert "VLLM_TPU_HXS_VERIFY_FUSE=error(ValueError)" in msg
+
+
+def test_glue_trim_ring_tag_batch_pad_and_padded_wrappers(monkeypatch):
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    monkeypatch.delenv("VLLM_TPU_QSA_RING_DMA_BATCH", raising=False)
+    assert hxsmall.ring_tag_batch_pad(44) == 44
+    monkeypatch.setenv("VLLM_TPU_QSA_RING_DMA_BATCH", "32")
+    assert hxsmall.ring_tag_batch_pad(44) == 64
+    assert hxsmall.ring_tag_batch_pad(48) == 64
+    assert hxsmall.ring_tag_batch_pad(64) == 64
+
+    seen_read: list[int] = []
+    seen_write: list[tuple[int, int]] = []
+
+    def fake_read(pool, ids, re, te):
+        seen_read.append(int(ids.shape[0]))
+        return jnp.arange(ids.shape[0] * re).reshape(ids.shape[0], re), jnp.zeros(
+            (ids.shape[0], te), dtype=jnp.int32
+        )
+
+    def fake_write(pool, ring, tags, ids):
+        seen_write.append((int(ids.shape[0]), int(jnp.sum(ids[44:]))))
+        return pool
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state."
+        "read_ring_and_tags",
+        fake_read,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state."
+        "write_ring_and_tags",
+        fake_write,
+    )
+    ids = jnp.arange(1, 45, dtype=jnp.int32)
+    r, t = hxsmall.read_ring_and_tags_padded(None, ids, 8, 4)
+    assert seen_read == [64]
+    assert r.shape == (44, 8) and t.shape == (44, 4)
+    np.testing.assert_array_equal(np.asarray(r[0]), np.arange(8))
+
+    hxsmall.write_ring_and_tags_padded(None, r, t, ids)
+    assert seen_write == [(64, 0)]

@@ -33,6 +33,8 @@ A key is read when the program that uses it is traced. When a key engages,
 from __future__ import annotations
 
 import logging
+import math
+from typing import Any
 
 KEYS = (
     "VLLM_TPU_HXS_GLUE_TRIM",
@@ -85,3 +87,52 @@ def armed_line(tag: str) -> str:
     msg = f"{ARMED_PREFIX}(whole step {tag}): {' '.join(vals)}"
     logger.info(msg)
     return msg
+
+
+def ring_tag_batch_pad(count: int) -> int:
+    """Pad a ring-tag id vector length to a whole DMA batch when
+    ``VLLM_TPU_QSA_RING_DMA_BATCH`` is set; unchanged otherwise."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    override = envs.VLLM_TPU_QSA_RING_DMA_BATCH
+    if not override:
+        return count
+    b = 1 << (int(override).bit_length() - 1)
+    return int(math.ceil(count / b) * b)
+
+
+def read_ring_and_tags_padded(
+    pool: Any, ids: Any, ring_elements: int, tag_elements: int
+) -> tuple[Any, Any]:
+    """``qsa_state.read_ring_and_tags`` with ``ids`` zero-padded to whole DMA
+    batches and the padding rows cropped off (bit-identical)."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+        read_ring_and_tags,
+    )
+
+    n = int(ids.shape[0])
+    m = ring_tag_batch_pad(n)
+    if m != n:
+        ids = jnp.pad(ids, (0, m - n))
+    ring, tags = read_ring_and_tags(pool, ids, ring_elements, tag_elements)
+    return ring[:n], tags[:n]
+
+
+def write_ring_and_tags_padded(pool: Any, ring: Any, tags: Any, ids: Any) -> Any:
+    """``qsa_state.write_ring_and_tags`` with rows zero-padded to whole DMA
+    batches (padding id 0 writes nothing, so pool bytes are identical)."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+        write_ring_and_tags,
+    )
+
+    n = int(ids.shape[0])
+    m = ring_tag_batch_pad(n)
+    if m != n:
+        ids = jnp.pad(ids, (0, m - n))
+        ring = jnp.pad(ring, ((0, m - n), (0, 0)))
+        tags = jnp.pad(tags, ((0, m - n), (0, 0)))
+    return write_ring_and_tags(pool, ring, tags, ids)
