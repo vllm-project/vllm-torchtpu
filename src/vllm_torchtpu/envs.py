@@ -3247,7 +3247,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: run the slot lists only
     # when some live row's position is at least this many tokens (else
     # `local_candidates`, picked at run time by a lax.cond); the slot lists
-    # lose a few us/layer on short contexts. 0 (default): always.
+    # lose a few us/layer on short contexts. 0 (default): always. The cond
+    # itself costs 10-40 us/layer on TPU (more than it saves), so keep 0.
     "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX": env_nonnegative_int(
         "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX", 0
     ),
