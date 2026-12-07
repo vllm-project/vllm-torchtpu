@@ -236,6 +236,13 @@ def test_logprobs_lists_keeps_accepted_rows_in_request_order():
     assert out.slice_request(1, 2).logprob_token_ids[:, 0].tolist() == [4, 5]
     assert out.slice_request(3, 1).logprob_token_ids[:, 0].tolist() == [100]
 
+    trimmed = logprobs_lists(
+        [verify, no_drafts], gen_lens=[2, 2, 1, 1, 1], max_num_cols=1
+    )
+    assert trimmed.logprob_token_ids.shape == (7, 1)
+    assert trimmed.logprobs.shape == (7, 1)
+    assert trimmed.logprob_token_ids[:, 0].tolist() == [0, 1, 4, 5, 6, 100, 101]
+
 
 def test_get_output_attaches_spec_logprobs():
     copy_state = AsyncTPUCopyState(
@@ -318,6 +325,41 @@ def test_get_output_attaches_plain_logprobs():
     ).get_output()
     assert out.sampled_token_ids == [[7], [], [9]]
     _assert_same_logprobs_lists(out.logprobs, _blocking_logprobs_lists([(logprobs, 3)]))
+
+
+def test_from_device_chunks_forwards_logprobs_max_cols_to_get_output(monkeypatch):
+    class _FakeEvent:
+        def __init__(self):
+            self.recorded = 0
+            self.synchronized = 0
+
+        def record(self):
+            self.recorded += 1
+
+        def synchronize(self):
+            self.synchronized += 1
+
+    monkeypatch.setattr(torch, "tpu", SimpleNamespace(Event=_FakeEvent), raising=False)
+    logprobs = _bucketed_logprobs(8, 5, 1)
+    copy_state = AsyncTPUCopyState.from_device_chunks(
+        [torch.tensor([[7], [8], [9], [0], [0], [0], [0], [0]])],
+        [3],
+        logprobs=[LogprobsChunk(logprobs, np.arange(3))],
+        logprobs_max_cols=3,
+    )
+    assert copy_state.logprobs_max_cols == 3
+    out = AsyncTPUModelRunnerOutput(
+        model_runner_output=ModelRunnerOutput(
+            req_ids=["a", "b", "c"],
+            sampled_token_ids=[],
+            logprobs=None,
+        ),
+        copy_state=copy_state,
+        discard_sampled_tokens_req_indices=[],
+    ).get_output()
+    assert out.logprobs is not None
+    assert out.logprobs.logprob_token_ids.shape == (3, 3)
+    assert out.logprobs.logprobs.shape == (3, 3)
 
 
 @pytest.mark.parametrize(
