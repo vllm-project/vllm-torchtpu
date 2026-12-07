@@ -14,7 +14,6 @@
 """tc_combine_shared (shared-expert down_proj in the combine's output pass)
 against tc_combine + the unfused shared down_proj and add (interpret mode)."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest

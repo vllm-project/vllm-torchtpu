@@ -38,7 +38,7 @@ Error: ~0.5% rel L2 per call against an f64 sum (bf16: ~0.2%).
 """
 
 import functools
-from typing import Sequence
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp

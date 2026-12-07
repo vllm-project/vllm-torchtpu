@@ -13,7 +13,6 @@
 # limitations under the License.
 """TensorCore MoE slab combine vs the v3 combine arithmetic (interpret mode)."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest

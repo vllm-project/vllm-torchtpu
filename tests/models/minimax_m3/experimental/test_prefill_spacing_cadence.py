@@ -9,15 +9,15 @@ scheduler's wall clock is a fake, so waits are deterministic.
 """
 
 import pytest
+from vllm import SamplingParams
+from vllm.v1.request import Request
+
 from tests.models.minimax_m3.experimental.test_prefill_spacing_srpt import (  # noqa: F401
     T0,
     _build,
     clock,
     model_config,
 )
-from vllm import SamplingParams
-from vllm.v1.request import Request
-
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.models.minimax_m3.experimental import envs
 

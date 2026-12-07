@@ -41,7 +41,7 @@ L2 per call against an f64 sum (bf16 all-reduce: 0.17%).
 
 import functools
 import os
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
