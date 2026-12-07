@@ -39,6 +39,15 @@ of that engine's pending prompt tokens, as the backlog choice does for the
 requests it routes, so the requests after it see the same estimate whichever
 choice routed it.
 
+With VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD=1 too, a holder past
+LOAD_MARGIN is still kept while its pending prompt tokens exceed the least
+backlogged engine's by no more than the remembered prefix: another engine
+would compute that prefix again, so the holder starts the request no later.
+Request counts alone treat a mostly cached turn like a cold one, and under a
+burst they move long conversations off their cache. A request this choice
+routes then adds only the part of its prompt past the remembered prefix to
+that engine's pending prompt tokens.
+
 Run with one API server process (--api-server-count 1): each API server
 process has its own client and table, and the stock front end spreads a
 conversation's turns over all of them.
@@ -73,11 +82,16 @@ class PrefixTable:
 
     def deepest(self, hashes: list[int]) -> set[int] | None:
         """The engine indices of the deepest remembered boundary, or None."""
-        for h in reversed(hashes):
-            engines = self.engines.get(h)
+        return self.deepest_match(hashes)[1]
+
+    def deepest_match(self, hashes: list[int]) -> tuple[int, set[int] | None]:
+        """The number of chunks up to the deepest remembered boundary and its
+        engine indices, or (0, None)."""
+        for depth in range(len(hashes), 0, -1):
+            engines = self.engines.get(hashes[depth - 1])
             if engines:
-                return engines
-        return None
+                return depth, engines
+        return 0, None
 
     def remember(self, hashes: list[int], engine: int) -> None:
         for h in hashes:
@@ -102,7 +116,26 @@ def load_scores(client) -> list[float]:
     return scores
 
 
-def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
+def backlog_guard_choice(client, match: set[int], prefix_tokens: int) -> int | None:
+    """The holder in `match` with the fewest pending prompt tokens if those
+    exceed the least backlogged engine's by at most `prefix_tokens`, else
+    None. None without the backlog switch's pending counts."""
+    pending = client.__dict__.get("_lb_pending")
+    if not pending:
+        return None
+    holder = min(match, key=pending.__getitem__)
+    if pending[holder] - min(pending) <= prefix_tokens:
+        return holder
+    return None
+
+
+def make_router(
+    stock,
+    chunk_tokens: int,
+    load_margin: int,
+    capacity: int,
+    backlog_guard: bool = False,
+):
     """A get_core_engine_for_request that prefers the engine holding the
     prompt's deepest remembered prefix and otherwise calls `stock`."""
     from vllm_torchtpu.core import dp_prompt_backlog
@@ -122,13 +155,16 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
             table = self._prefix_table = PrefixTable(capacity)
 
         hashes = boundary_hashes(token_ids, chunk_tokens)
-        match = table.deepest(hashes)
+        depth, match = table.deepest_match(hashes)
+        prefix_tokens = depth * chunk_tokens
         chosen_index = None
         if match is not None and len(match) < len(self.core_engines):
             scores = load_scores(self)
             engine_index = min(match, key=scores.__getitem__)
             if scores[engine_index] - min(scores) <= load_margin:
                 chosen_index = engine_index
+            elif backlog_guard:
+                chosen_index = backlog_guard_choice(self, match, prefix_tokens)
 
         if chosen_index is None:
             chosen = stock(self, request)
@@ -138,7 +174,12 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
             self.lb_engines[chosen_index][0] += self.client_count
             self.reqs_in_flight[request.request_id] = chosen
             self.engine_inflight[chosen] += 1
-            dp_prompt_backlog.add_pending(self, chosen_index, len(token_ids))
+            # With the guard, the holder already caches the remembered prefix,
+            # so only the part past it counts as pending until it republishes.
+            pending_tokens = len(token_ids)
+            if backlog_guard:
+                pending_tokens = max(0, len(token_ids) - prefix_tokens)
+            dp_prompt_backlog.add_pending(self, chosen_index, pending_tokens)
 
         table.remember(hashes, chosen_index)
         return chosen
@@ -148,21 +189,24 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
     return get_core_engine_for_request
 
 
-def install(chunk_tokens: int, load_margin: int, capacity: int) -> None:
+def install(
+    chunk_tokens: int, load_margin: int, capacity: int, backlog_guard: bool = False
+) -> None:
     from vllm.v1.engine.core_client import DPLBAsyncMPClient
 
     stock = DPLBAsyncMPClient.get_core_engine_for_request
     if hasattr(stock, "stock"):
         return
     DPLBAsyncMPClient.get_core_engine_for_request = make_router(
-        stock, chunk_tokens, load_margin, capacity
+        stock, chunk_tokens, load_margin, capacity, backlog_guard
     )
     logger.info(
         "dp prefix affinity on: %d-token chunks, load margin %d requests, "
-        "table of %d prefixes",
+        "table of %d prefixes, backlog guard %s",
         chunk_tokens,
         load_margin,
         capacity,
+        "on" if backlog_guard else "off",
     )
 
 
@@ -174,4 +218,5 @@ def install_if_enabled() -> None:
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS,
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN,
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE,
+            envs.VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD,
         )
