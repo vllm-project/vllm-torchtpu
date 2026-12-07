@@ -1174,7 +1174,9 @@ class MkEngine:
             for b in rec["buckets"]:
                 b["front_settings"] = self._front_settings(runner, b["rows"])
             rec["front_settings"] = rec["buckets"][0]["front_settings"]
-            rec["front_not_traced"] = {n: getattr(envs, n) for n in MK_FRONT_NOT_TRACED}
+            rec["front_not_traced"] = {
+                n: _front_not_traced_value(n) for n in MK_FRONT_NOT_TRACED
+            }
             rec["flags_at_release"] = bool(envs.TPU_MK_CUT_FLAGS_AT_RELEASE)
             rec["libtpu"] = libtpu_identity(
                 os.environ.get("TPU_LOG_DIR", "/tmp/tpu_logs"),
@@ -2438,13 +2440,28 @@ IDENTITY_KINDS = {
     "entries only; init_args_sha: LIBTPU_INIT_ARGS as libtpu got it",
 }
 # Engine settings checked not to enter the front graph's trace (the DCP
-# identity is a transfer mode of the connector and the scheduler, the workers
-# keep every block; the step record is host code); logged beside
+# identity and the KV fold with its wire are transfer modes of the connector
+# and the scheduler, the workers keep every block and the fold's programs are
+# graphs of their own; the step record is host code); logged beside
 # front_settings so a record compares them too.
 MK_FRONT_NOT_TRACED = (
+    "TPU_RAIDEN_GLM_DCP_FOLD",
+    "TPU_RAIDEN_GLM_DCP_FOLD_WIRE",
     "TPU_RAIDEN_GLM_DCP_IDENTITY",
     "VLLM_TPU_STEP_RECORD",
 )
+
+
+def _front_not_traced_value(name: str) -> Any:
+    """A MK_FRONT_NOT_TRACED setting as its registry reads it: the fold's
+    switches from fold_envs, the rest from mk_envs."""
+    from vllm_torchtpu import fold_envs
+
+    if name in fold_envs.environment_variables:
+        return getattr(fold_envs, name)
+    return getattr(envs, name)
+
+
 # libtpu argv entries that differ by process or by run, not by program: the
 # slice builder's worker addresses and port, the metrics service's primary.
 _ARGV_PER_PROCESS = (

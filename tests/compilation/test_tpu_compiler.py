@@ -408,6 +408,50 @@ class TestTpuCompilerCache:
         ):
             assert placed("") == placed("/tmp/placement.json")
 
+    def test_fold_sources_and_switches_key_only_an_armed_start(self):
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+        fold_files = set(tpu_compiler._FOLD_RUNTIME_CACHE_KEY_PATHS)
+
+        def hashed() -> set[str]:
+            return {
+                path.relative_to(source_root).as_posix()
+                for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+            }
+
+        tools = {
+            "TPU_RAIDEN_GLM_DCP_FOLD_CHECK": "1",
+            "TPU_RAIDEN_GLM_DCP_FOLD_WIRE": "lane",
+        }
+        with patch.dict(os.environ, {"TPU_RAIDEN_GLM_DCP_FOLD": "0"}):
+            off = compute_tpu_compilation_hash(self._config())
+            assert not fold_files & hashed()
+        # A fold ratio of 1 is off, and the fold's other switches key nothing
+        # until the fold is set.
+        with patch.dict(os.environ, {"TPU_RAIDEN_GLM_DCP_FOLD": "1", **tools}):
+            assert compute_tpu_compilation_hash(self._config()) == off
+            assert not fold_files & hashed()
+        with patch.dict(os.environ, {"TPU_RAIDEN_GLM_DCP_FOLD": "4"}):
+            armed = compute_tpu_compilation_hash(self._config())
+            assert fold_files <= hashed()
+            assert tpu_compiler._fold_compile_env_factors() == {
+                "TPU_RAIDEN_GLM_DCP_FOLD": 4,
+            }
+        assert armed != off
+        # The transfer check and the wire form stay out of an armed key.
+        with patch.dict(
+            os.environ,
+            {
+                "TPU_RAIDEN_GLM_DCP_FOLD": "4",
+                "TPU_RAIDEN_GLM_DCP_FOLD_CHECK": "1",
+                "TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX": "10",
+                "TPU_RAIDEN_GLM_DCP_FOLD_WIRE": "lane",
+            },
+        ):
+            assert compute_tpu_compilation_hash(self._config()) == armed
+
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler
 
@@ -432,9 +476,11 @@ class TestTpuCompilerCache:
             if path in excluded_files or path.startswith(excluded_dirs)
         }
         # (the decode megakernel's sources are hashed only on a start that
-        # arms it: tests/runner/test_mk_engine.py)
+        # arms it: tests/runner/test_mk_engine.py; the GLM DCP fold's only on
+        # a start that sets it: test_fold_sources_and_switches_key_only_an_armed_start)
         mk_only = set(tpu_compiler._MK_RUNTIME_CACHE_KEY_PATHS)
-        assert custom_op_boundaries - omni_only - mk_only <= hashed
+        fold_only = set(tpu_compiler._FOLD_RUNTIME_CACHE_KEY_PATHS)
+        assert custom_op_boundaries - omni_only - mk_only - fold_only <= hashed
         assert not {
             path
             for path in hashed
