@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives.hierrs_tc import config as hrs_config
 from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch, kernel_stream
@@ -129,12 +130,24 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         if jax.device_count() < n:
             self.skipTest(f"Need {n} devices, got {jax.device_count()}")
 
+    def _requires_micro_batched_kernel(self):
+        # Config asserts the core count at trace time; the row-streaming kernel
+        # has no such requirement and keeps running.
+        self._requires_devices(8)
+        chip = pltpu.get_tpu_info().chip_version
+        cores_per_chip = chip.num_physical_tensor_cores_per_chip
+        if not hrs.supports_chip_topology(8 // cores_per_chip, cores_per_chip):
+            self.skipTest(
+                "The micro-batched kernel needs 4 chips of 2 TensorCores, got "
+                f"{8 // cores_per_chip} of {cores_per_chip} ({chip})"
+            )
+
     @parameterized.product(
         num_micro_batches=[1, 2, 4],
         hidden=[4096, 5120],
     )
     def test_correctness_bf16(self, num_micro_batches, hidden):
-        self._requires_devices(8)
+        self._requires_micro_batched_kernel()
         axis_name = "x"
         num_devices = jax.device_count()
         mesh = _make_mesh(num_devices, axis_name)
@@ -204,7 +217,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
     )
     def test_no_race_multi_micro_batch(self, num_micro_batches, wire):
         # The write-after-read races showed at 512 local rows, not at 128.
-        self._requires_devices(8)
+        self._requires_micro_batched_kernel()
         axis_name = "x"
         num_devices = jax.device_count()
         mesh = _make_mesh(num_devices, axis_name)
@@ -256,7 +269,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         )
 
     def _shard_on_8_devices(self, x):
-        self._requires_devices(8)
+        self._requires_micro_batched_kernel()
         mesh = _make_mesh(8, "x")
         in_specs = P("x", None)
         x_sharded = jax.device_put(x, jax.sharding.NamedSharding(mesh, in_specs))
@@ -369,7 +382,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         ("fp8", 2048, 4),
     )
     def test_no_race_under_inter_chip_skew(self, wire, local_rows, num_micro_batches):
-        self._requires_devices(8)
+        self._requires_micro_batched_kernel()
         axis_name, hidden, n = "x", 4096, 8
         mesh = _make_mesh(n, axis_name)
         in_specs = P(axis_name, None)
@@ -475,7 +488,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
     )
     def test_micro_batched_order_matches_reference(self, num_micro_batches, order):
         """Mesh index i gets the sum of row block order[i], with no input copy."""
-        self._requires_devices(8)
+        self._requires_micro_batched_kernel()
         axis_name, rows, hidden, n = "x", 1024, 4096, 8
         mesh = _make_mesh(n, axis_name)
         in_specs = P(axis_name, None)
@@ -522,6 +535,8 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
         """Mesh index i holds rank order[i]'s input and gets its block's sum."""
         self._requires_devices(8)
         rows, hidden = shape
+        if not dispatch.uses_stream(rows, hidden, jnp.dtype(jnp.bfloat16).itemsize):
+            self._requires_micro_batched_kernel()
         n, axis_name = 8, "x"
         mesh = _make_mesh(n, axis_name)
         sharding = jax.sharding.NamedSharding(mesh, P(axis_name, None))

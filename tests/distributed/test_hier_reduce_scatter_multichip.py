@@ -70,6 +70,10 @@ def _check(rank: int) -> dict:
 
     out: dict = {"armed": hrs.prebuild_hier_reduce_scatter()}
     if not out["armed"]:
+        from jax.experimental.pallas import tpu as pltpu
+
+        out["refused"] = hrs._REFUSED
+        out["on_tpu7x"] = hrs._chip_version() == pltpu.ChipVersion.TPU_7X
         return out
     armed = hrs._ARMED
     assert armed is not None
@@ -163,6 +167,10 @@ def test_hier_reduce_scatter_on_real_collectives(tmp_path, wire):
         timeout=LAUNCH_TIMEOUT_SECONDS,
     )
     results = read_worker_results(result_dir, WORLD_SIZE, completed)
+    first = results[0]["check"]
+    # Arming refuses every chip but tpu7x; a refusal on tpu7x is a failure.
+    if not first["armed"] and not first["on_tpu7x"]:
+        pytest.skip(f"hierrs_tc arms on a tpu7x host only: {first['refused']}")
     for r in results:
         check = r["check"]
         assert check["armed"], (r["rank"], check)
