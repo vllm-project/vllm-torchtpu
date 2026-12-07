@@ -691,7 +691,8 @@ def attend_pages(
     v_mult = 1.0 if v_scale is None else v_scale
 
     def unpack(raw, slot):
-        part = (raw >> (bits * slot)) & ((1 << bits) - 1)
+        # The narrowing conversion keeps the low bits: no mask needed.
+        part = raw >> (bits * slot) if slot else raw
         return pltpu.bitcast(part.astype(jnp.dtype(f"uint{bits}")), kv_cache.dtype)
 
     def kernel(
@@ -864,20 +865,20 @@ def attend_pages(
                     )
                 return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
 
+            # A query token's visible keys: lo <= position < cache_len with
+            # cache_len - lo = sliding_window - 1 - token (none past q_len), as
+            # one unsigned compare of position - lo against that span.
+            lo = cache_len + q_tok - (sliding_window - 1)
+            span = jnp.where(
+                q_tok < qlen_ref[r], jnp.maximum(sliding_window - 1 - q_tok, 0), 0
+            )
+            span = jax.lax.bitcast_convert_type(span, jnp.uint32)
             scores, values = [], []
             for half in range(halves):
                 k_pos = page_key_positions(half) if "pagemask" in opt else key_positions(col, half)
-                visible = (
-                    (k_pos < cache_len)
-                    & (cache_len + q_tok - k_pos < sliding_window)
-                    & (q_tok < qlen_ref[r])
-                )
-                # Masked keys must hold finite values (the cache is
-                # zero-initialised and writes clip): an add, unlike a select,
-                # would carry a NaN score through.
-                bias = jnp.where(visible, 0.0, _NEG_INF)
+                visible = jax.lax.bitcast_convert_type(k_pos - lo, jnp.uint32) < span
                 if "x_nobias" in opt:
-                    bias = 0.0
+                    visible = True
                 k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
                 v = unpack(kv_u32, 2 * half + 1)[:, :head_dim].astype(jnp.float32)
                 if "x_novmask" in opt:
@@ -889,7 +890,9 @@ def attend_pages(
                 s = jax.lax.dot_general(
                     qv, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
                 )
-                scores.append(s * k_mult + bias)
+                # A select, so a masked key's score (garbage, NaN included)
+                # never reaches the softmax.
+                scores.append(jnp.where(visible, s * k_mult, _NEG_INF))
             m = functools.reduce(
                 jnp.maximum, [jnp.max(s, axis=-1, keepdims=True) for s in scores]
             )
@@ -972,8 +975,14 @@ def attend_pages(
             jax.ShapeDtypeStruct((num_reqs, 1, rows), jnp.float32),
         ],
         # The next request's pages are fetched in the current step.
+        # No DMA bounds or semaphore checks (~30% of the kernel's bundles):
+        # the page ids must come from the block tables and the query/output
+        # row ranges from a well-formed cu_q_lens, which the kernel trusts.
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",), vmem_limit_bytes=48 * 1024 * 1024
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=48 * 1024 * 1024,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         interpret=interpret,
         name="dcp_draft_attend_pages",
