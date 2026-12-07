@@ -222,6 +222,22 @@ def _w0(f: Fixture, schedule):
     w.stale_program = stale
     w.compare_program = fake_compare
     w.top1_program = lambda a, b: (a.argmax(-1), b.argmax(-1))
+    # Gate 4's read-back: two pages outside every saved set as the sample, a
+    # page's checksum its words' sum and count (lanes 0 and 1).
+    w.main_cache_name = "kv"
+    f.md["kv"] = SimpleNamespace(block_tables=torch.zeros((REQS, 2), dtype=torch.int32))
+    w.sample_program = lambda table, ctx, valid: torch.tensor(
+        [UNTOUCHED[0], UNTOUCHED[1], -1], dtype=torch.int32
+    )
+    w.checksum_program = lambda pool, pages: torch.stack(
+        [
+            torch.stack([pool[p].long().sum(), torch.tensor(pool[p].numel())])
+            if p >= 0
+            else torch.zeros(2, dtype=torch.long)
+            for p in pages.tolist()
+        ]
+    )
+    w.readbacks = {True: 0, False: 0}
     w._step = f.step
     w.stock_model = f.stock
     w._contexts = lambda runner, tag: contextlib.nullcontext()
@@ -257,6 +273,8 @@ def _run(f, w, monkeypatch, fc, phase="serving"):
 
 
 PAGES_OK = [[3, 5, 7, 30], [9, 11, 13, 31]]
+# Pages no live request's step writes (gate 4's untouched sample).
+UNTOUCHED = (20, 21)
 KINDS = ["operand", "table", "address", "stale"]
 
 
@@ -275,6 +293,37 @@ def test_shadow_step_passes_restores_and_serves_stock(monkeypatch, cpu):
     assert f.sinks_passed == [w.shadow_sink]
     assert torch.equal(w.shadow_sink[:T], f.sel)
     assert torch.equal(w.sink[:T], f.sel) and (w.sink[T] == -1).all()
+
+
+def test_shadow_step_reads_back_the_untouched_pages(monkeypatch, cpu):
+    """Gate 4 on the shadow step: the sampled untouched pages read the same
+    before the dry run and after the swap back; a dry run that writes one of
+    them (outside its saved set, so nothing swaps it back: the planted
+    control) reads FAIL."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    lines = []
+    monkeypatch.setattr(
+        w0_step.logger, "info", lambda fmt, *a: lines.append(fmt % a), raising=False
+    )
+    _run(f, w, monkeypatch, cpu)
+    (rb,) = [ln for ln in lines if ln.startswith("q38 W0 READBACK")]
+    assert rb.startswith("q38 W0 READBACK PASS (serving, shadow step 1)")
+    assert w.readbacks == {True: 1, False: 0}
+
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+
+    def stray(*a, **k):
+        f.pool[UNTOUCHED[0]] += 1
+        return f.step(*a, **k)
+
+    w._step = stray
+    lines.clear()
+    _run(f, w, monkeypatch, cpu)
+    (rb,) = [ln for ln in lines if ln.startswith("q38 W0 READBACK")]
+    assert rb.startswith("q38 W0 READBACK FAIL") and f"[{UNTOUCHED[0]}]" in rb
+    assert w.readbacks == {True: 0, False: 1}
 
 
 def test_dry_run_over_the_bound_still_restores_stock_pages(monkeypatch, cpu):
