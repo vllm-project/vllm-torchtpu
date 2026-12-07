@@ -17,13 +17,7 @@ generic `ModelHooks` on the stock `TPUModelRunner` (no runner subclass).
 `hooks.register_runtime` as the runner setup (worker processes need those
 registrations before the model loads).
 
-The reference's generic host-path trims are default-off shared features this
-directory turns on from its env flags (`minimax_m3.shared_features`): fixed-shape
-sampling copies, no device sampling metadata, sampling-parameter upload
-reuse, host-only stage timing, block-table upload reuse, and the async spec
-glue in fewer programs (TPU_SPEC_GLUE_FUSION: `spec_tail_compiled`;
-TPU_SPEC_SUBST_EXTRACT_FUSION: `subst_fresh_ids` + `subst_extract_fused`).
-What stays here is model-owned, each behind its reference env flag:
+What is here is model-owned, each behind its reference env flag:
 
 - synthetic one-row verify (TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY, default on):
   under synthetic rejection sampling, decide the accepts before the LM head
