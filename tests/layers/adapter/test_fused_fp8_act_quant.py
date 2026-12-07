@@ -1522,3 +1522,46 @@ def test_bf16_gdn_split_m_fused_bf16_epilogue_glue(monkeypatch):
     assert raw0 == [(1792, False)] and raw2 == [(1792, False)]
     assert out_waves0 == [1024, 768] and out_waves2 == [1024, 768]
     assert ba_calls == [(1024, 256), (768, 256)]
+
+
+def test_a5_pick_silu_mul_bm_and_prepad_ba_weight():
+    assert mod._pick_silu_mul_bm(64, 8704) == 64
+    assert mod._pick_silu_mul_bm(128, 8704) == 128
+    assert mod._pick_silu_mul_bm(256, 8704) == 128
+    assert mod._pick_silu_mul_bm(512, 8704) == 128
+    assert mod._pick_silu_mul_bm(8192, 8704) == 256
+    assert mod._pick_silu_mul_bm(16640, 8704) == 256
+
+    x = torch.randn(16, 256, dtype=torch.bfloat16)
+    for flipped in (False, True):
+        lin = _fake_bf16_linear(MergedColumnParallelLinear, 256, 48, seed=17)
+        w_ref = lin.weight.detach().clone()
+        if tuple(w_ref.shape) == (48, 256):
+            w_ref = w_ref.transpose(0, 1).contiguous()
+        if flipped:
+            lin.weight = torch.nn.Parameter(w_ref.clone(), requires_grad=False)
+            setattr(lin, mod.WEIGHT_FLIPPED_ATTR, True)
+            setattr(lin, KEEP_VLLM_LAYOUT_ATTR, False)
+        else:
+            lin.weight = torch.nn.Parameter(
+                w_ref.transpose(0, 1).contiguous(), requires_grad=False
+            )
+            setattr(lin, mod.WEIGHT_FLIPPED_ATTR, False)
+        ref_out = torch.matmul(x, w_ref)
+
+        new_flipped, orig_out = mod._prepad_ba_linear_weight(lin, 256, flipped)
+        assert (new_flipped, orig_out) == (True, 48)
+        assert tuple(lin.weight.shape) == (256, 128)
+        assert torch.equal(lin.weight[:, :48], w_ref)
+        assert torch.count_nonzero(lin.weight[:, 48:]) == 0
+        assert mod._is_eligible_bf16_ba_linear(lin, 256) == (True, True)
+        assert mod._prepad_ba_linear_weight(lin, 256, True) == (True, 48)
+        out, bias = lin(x)
+        assert bias is None and torch.equal(out, ref_out)
+
+    w_reload = torch.randn(48, 256, dtype=torch.bfloat16)
+    lin.weight = torch.nn.Parameter(w_reload.clone(), requires_grad=False)
+    setattr(lin, mod.WEIGHT_FLIPPED_ATTR, False)
+    assert mod._prepad_ba_linear_weight(lin, 256, False) == (True, 48)
+    out2, _ = lin(x)
+    assert torch.equal(out2, torch.matmul(x, w_reload.transpose(0, 1)))

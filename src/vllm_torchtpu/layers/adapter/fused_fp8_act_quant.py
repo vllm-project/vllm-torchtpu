@@ -65,6 +65,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_torchtpu import envs, rope_in_graph
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
@@ -84,6 +85,10 @@ logger = init_logger(__name__)
 VALID_MODES = frozenset({"off", "silu", "mlp", "all", "outproj", "full"})
 _ROW_ALIGN = 8
 _COL_ALIGN = 128
+_SILU_DECODE_MAX_ROWS = 4 * _COL_ALIGN
+_SILU_SUBROW_MIN_BM = 2 * _COL_ALIGN
+_BA_ORIG_OUT_DIM_ATTR = "_tpu_ba_orig_out_dim"
+_BA_PADDED_FWD_ATTR = "_tpu_ba_padded_fwd_wrapped"
 # Keep double-buffered tile footprints comfortably below the 32 MiB default
 # scoped VMEM limit (and 64 MiB hardware scoped VMEM on TPU v7x).
 _VMEM_BUDGET_BYTES = 24 * 1024 * 1024
@@ -158,27 +163,53 @@ def _scale_spec(bm: int) -> pl.BlockSpec:
     return pl.BlockSpec((bm, 1), lambda i: (i, 0))
 
 
+def _pick_silu_mul_bm(num_rows: int, inter: int) -> int:
+    if (
+        num_rows <= _SILU_DECODE_MAX_ROWS
+        and num_rows % _COL_ALIGN == 0
+        and _COL_ALIGN * inter * 10 <= _VMEM_BUDGET_BYTES
+    ):
+        return _COL_ALIGN
+    return _pick_bm(num_rows, inter, 10)
+
+
 def _silu_mul_fp8_quant_jax(gate_up: jax.Array) -> tuple[jax.Array, jax.Array]:
     num_rows, twice_inter = gate_up.shape
     inter = twice_inter // 2
     # Double-buffered: gate(2B) + up(2B) + xq(1B) = 5B * 2 = 10B per elem.
-    bm = _pick_bm(num_rows, inter, 10)
+    bm = _pick_silu_mul_bm(num_rows, inter)
     if bm == 0:
         raise ValueError(
             f"Unsupported shape {gate_up.shape} for fused_silu_mul_fp8_quant."
         )
     scale_1d = _use_1d_scale(bm)
+    use_subrow = bm >= _SILU_SUBROW_MIN_BM and bm % _COL_ALIGN == 0
 
-    def _kernel(g_ref, u_ref, xq_ref, sc_ref):
-        g = g_ref[...].astype(jnp.float32)
-        u = u_ref[...].astype(jnp.float32)
+    def _quant_block(g_bf: jax.Array, u_bf: jax.Array) -> tuple[jax.Array, jax.Array]:
+        g = g_bf.astype(jnp.float32)
+        u = u_bf.astype(jnp.float32)
         act = (g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16).astype(jnp.float32)
         amax = jnp.max(jnp.abs(act), axis=-1, keepdims=True)
         sc = amax * _INV_FP8_E4M3_MAX
         sc = jnp.where(sc == 0.0, 1.0, sc)
-        xq_ref[...] = jnp.clip(act * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+        xq = jnp.clip(act * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
             jnp.float8_e4m3fn
         )
+        return xq, sc
+
+    def _kernel(g_ref, u_ref, xq_ref, sc_ref):
+        if use_subrow:
+            sc_parts = []
+            for row_start in range(0, bm, _COL_ALIGN):
+                row_end = row_start + _COL_ALIGN
+                xq_s, sc_s = _quant_block(
+                    g_ref[row_start:row_end], u_ref[row_start:row_end]
+                )
+                xq_ref[row_start:row_end] = xq_s
+                sc_parts.append(sc_s)
+            sc = jnp.concatenate(sc_parts, axis=0)
+        else:
+            xq_ref[...], sc = _quant_block(g_ref[...], u_ref[...])
         sc_ref[...] = sc[:, 0] if scale_1d else sc
 
     return pl.pallas_call(
@@ -838,6 +869,25 @@ def _sigmoid_gate_fp8_quant_5d_jax(
         g_refs = [r[...] for r in refs[num_kv_heads : num_kv_heads + n_g_blks]]
         xq_ref = refs[num_kv_heads + n_g_blks]
         sc_ref = refs[num_kv_heads + n_g_blks + 1]
+        if gate_contiguous:
+            kv_w = q_per_kv * head_dim
+            af_parts = [a.reshape(bm, kv_w).astype(jnp.float32) for a in akvs]
+            af = (
+                jnp.concatenate(af_parts, axis=-1) if len(af_parts) > 1 else af_parts[0]
+            )
+            gf_parts = [g_blk.astype(jnp.float32) for g_blk in g_refs]
+            gf = (
+                jnp.concatenate(gf_parts, axis=-1) if len(gf_parts) > 1 else gf_parts[0]
+            )
+            sig_bf = jax.nn.sigmoid(gf).astype(jnp.bfloat16).astype(jnp.float32)
+            y = (af * sig_bf).astype(jnp.bfloat16).astype(jnp.float32)
+            sc = jnp.max(jnp.abs(y), axis=-1, keepdims=True) * _INV_FP8_E4M3_MAX
+            sc = jnp.where(sc == 0.0, 1.0, sc)
+            xq_ref[...] = jnp.clip(
+                y * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX
+            ).astype(jnp.float8_e4m3fn)
+            sc_ref[...] = sc[:, 0]
+            return
         cols = []
         amax = jnp.zeros((bm, 1), jnp.float32)
         for kv_idx, akv in enumerate(akvs):
@@ -1342,7 +1392,7 @@ def _get_silu_mul_op() -> Callable[..., Any]:
         def _fake(gate_up: torch.Tensor):
             m, twice_i = gate_up.shape
             inter = twice_i // 2
-            bm = _pick_bm(m, inter, 10)
+            bm = _pick_silu_mul_bm(m, inter)
             return (
                 torch.empty(
                     (m, inter),
@@ -2185,9 +2235,49 @@ def _is_eligible_bf16_ba_linear(layer: object, in_width: int) -> tuple[bool, boo
     in_dim, out_dim = (w.shape[0], w.shape[1]) if flipped else (w.shape[1], w.shape[0])
     if in_dim != in_width or out_dim <= 0 or out_dim > _COL_ALIGN:
         return False, False
-    if getattr(layer, "output_size_per_partition", out_dim) != out_dim:
+    orig_out = int(getattr(layer, _BA_ORIG_OUT_DIM_ATTR, out_dim) or out_dim)
+    if getattr(layer, "output_size_per_partition", orig_out) != orig_out:
         return False, False
     return True, flipped
+
+
+def _prepad_ba_linear_weight(
+    linear: Any, in_width: int, flipped: bool
+) -> tuple[bool, int]:
+    """Pre-transpose and zero-pad BF16 in_proj_ba weight to [in_width, _COL_ALIGN]."""
+    w: Any = getattr(linear, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.is_meta:
+        return flipped, 0
+    existing = int(getattr(linear, _BA_ORIG_OUT_DIM_ATTR, 0) or 0)
+    if existing > 0 and flipped and tuple(w.shape) == (in_width, _COL_ALIGN):
+        return True, existing
+    in_dim, out_dim = (w.shape[0], w.shape[1]) if flipped else (w.shape[1], w.shape[0])
+    if in_dim != in_width or out_dim <= 0 or out_dim > _COL_ALIGN:
+        return flipped, 0
+    if flipped and out_dim == _COL_ALIGN:
+        return True, 0
+    with torch.no_grad():
+        w_2d = w.detach() if flipped else w.detach().transpose(0, 1)
+        if out_dim < _COL_ALIGN:
+            w_2d = torch.nn.functional.pad(w_2d, (0, _COL_ALIGN - out_dim))
+        w_new = fresh_buffer(w_2d.contiguous())
+        replace_parameter(
+            linear, "weight", torch.nn.Parameter(w_new, requires_grad=False)
+        )
+        if linear.weight.device.type == "tpu":
+            synchronize_tensors([linear.weight], wait=True)
+    setattr(linear, WEIGHT_FLIPPED_ATTR, True)
+    setattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+    setattr(linear, _BA_ORIG_OUT_DIM_ATTR, out_dim)
+    if not getattr(linear, _BA_PADDED_FWD_ATTR, False):
+
+        def _padded_forward(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            valid_out = int(getattr(linear, _BA_ORIG_OUT_DIM_ATTR))
+            return torch.matmul(x, linear.weight)[..., :valid_out], None
+
+        linear.forward = _padded_forward
+        setattr(linear, _BA_PADDED_FWD_ATTR, True)
+    return True, out_dim
 
 
 def _wrap_precomputed_col_linear(
@@ -2250,6 +2340,7 @@ def _wrap_decoder_layer(
     qkvz_keep_layout = False
     ba_linear_m: Any = None
     ba_weight_flipped = False
+    ba_orig_out = 0
     silu_mul_op = _get_silu_mul_op()
     fp8_dot_op = _get_fp8_dot_op()
     if fuse_input_norm and ok_in:
@@ -2285,6 +2376,9 @@ def _wrap_decoder_layer(
                     in_proj_ba, in_width
                 )
                 if ok_ba and in_proj_ba is not None:
+                    ba_weight_flipped, ba_orig_out = _prepad_ba_linear_weight(
+                        in_proj_ba, in_width, ba_weight_flipped
+                    )
                     _wrap_precomputed_col_linear(
                         cast(torch.nn.Module, in_proj_ba), ba_slot
                     )
@@ -2366,6 +2460,8 @@ def _wrap_decoder_layer(
                 in_eps,
                 in_is_gemma,
             )
+            if ba_orig_out > 0:
+                ba_out = ba_out[:, :ba_orig_out]
             in_slot[0] = (residual, xq, xs, w_qkvz, ws_qkvz)
             ba_slot[0] = (residual, ba_out)
             hidden_states = residual
@@ -3210,6 +3306,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                 "in_proj": in_proj_m,
                 "in_keep_layout": in_keep_layout,
                 "in_proj_ba": in_proj_ba_m,
+                "in_width": in_width,
                 "ok_ba": ok_ba,
                 "ba_flipped": ba_flipped,
             }
@@ -3249,6 +3346,11 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
         in_proj_ba_m = spec["in_proj_ba"]
         ok_ba = spec["ok_ba"]
         ba_flipped = spec["ba_flipped"]
+        ba_orig_out = 0
+        if ok_ba and in_proj_ba_m is not None:
+            ba_flipped, ba_orig_out = _prepad_ba_linear_weight(
+                in_proj_ba_m, spec["in_width"], ba_flipped
+            )
         is_last = idx == n_layers - 1
 
         def _make_forward(
@@ -3272,6 +3374,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
             _in_proj_ba_m: Any = in_proj_ba_m,
             _ok_ba: bool = ok_ba,
             _ba_flipped: bool = ba_flipped,
+            _ba_orig_out: int = ba_orig_out,
         ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
             def _has_pcp() -> bool:
                 fn = getattr(_attn_m, "_has_active_pooled_pcp_state", None)
@@ -3426,6 +3529,8 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                                     _in_eps,
                                     _in_is_gemma,
                                 )
+                                if _ba_orig_out > 0:
+                                    ba_full = ba_full[:, :_ba_orig_out]
                                 p_full = fp8_dot_op(iq, is_, w_in, ws_in)
                             else:
                                 res_full, h_bf, iq, is_ = add_rmsnorm_bf16_op(
@@ -3522,10 +3627,13 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         )
                         p1 = fp8_dot_op(iq1, is1, w_in, ws_in)
                         ba1, _ = _in_proj_ba_m(h_bf1)
+                    ba_cat = concat_rows_op(ba0, ba1)
+                    if _ok_ba and _ba_orig_out > 0:
+                        ba_cat = ba_cat[:, :_ba_orig_out]
                     _in_slot[0] = (
                         res_h0,
                         concat_rows_op(p0, p1),
-                        concat_rows_op(ba0, ba1),
+                        ba_cat,
                     )
                 else:
                     res_h0, iq0, is0 = add_rmsnorm_op(
