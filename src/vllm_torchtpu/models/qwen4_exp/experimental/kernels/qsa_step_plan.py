@@ -163,8 +163,12 @@ def build_fields(
                     pool.shape[1],
                 ),
             )
+            _, _, comp_lane_width = pq.compressed_slot_layout(
+                pool, compressed_slot, compress_ratio, key_width=index_dim
+            )
             plan.site(
-                "lean_comp", lambda: fkw.lean_comp_fields(write, mask, pool.shape[-1])
+                "lean_comp",
+                lambda: fkw.lean_comp_fields(write, mask, comp_lane_width),
             )
     width = tokens // shard_size
     _, sub_starts, sub_context, own_lengths, own_req = plan.site(

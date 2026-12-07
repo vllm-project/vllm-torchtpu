@@ -407,6 +407,7 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_AB_CONFIRM: int = 16
     VLLM_TPU_L6_AB_DIR: str = ""
     VLLM_TPU_L6_CHECK_STEPS: int = 0
+    QWEN4_EXP_PACK_COMPRESSED_K_128: bool = False
 
 
 def env_with_choices(
@@ -2422,6 +2423,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bound every L6 lever's CHECK mode to the first N worker steps (0 =
     # unbounded).
     "VLLM_TPU_L6_CHECK_STEPS": env_nonnegative_int("VLLM_TPU_L6_CHECK_STEPS", 0),
+    # Pack 128-lane BF16 compressed keys across both 128-lane halves of a
+    # 256-lane compressed-key pool row (default off).
+    "QWEN4_EXP_PACK_COMPRESSED_K_128": env_bool(
+        "QWEN4_EXP_PACK_COMPRESSED_K_128", default=False
+    ),
 }
 
 

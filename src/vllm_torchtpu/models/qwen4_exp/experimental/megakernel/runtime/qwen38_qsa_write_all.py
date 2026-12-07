@@ -111,6 +111,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.qwen4_exp.experimental import envs as qwen4_envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
     main_slot_rows,
@@ -302,6 +303,14 @@ def check_supported(pool: Any, layers: list[Any]) -> None:
             raise ValueError(
                 f"{KERNEL_NAME}: paired main slot {lay.main_slot} needs an FP8 x 4 pool"
             )
+    if (
+        qwen4_envs.QWEN4_EXP_PACK_COMPRESSED_K_128
+        and pool.shape[-1] >= 256
+        and any(lay.compressed_slot >= 0 for lay in layers)
+    ):
+        raise ValueError(
+            f"{KERNEL_NAME}: 128-lane packed compressed keys are not supported yet"
+        )
 
 
 def _run_length(tokens: int, requests: int) -> int:

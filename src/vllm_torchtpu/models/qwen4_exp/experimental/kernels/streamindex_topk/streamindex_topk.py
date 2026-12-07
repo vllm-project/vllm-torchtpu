@@ -351,10 +351,13 @@ def kernel(
     num_page_indices = page_indices_ref.shape[0]
 
     key_lanes = 0 if components is None else components.key_lanes
-    if seq_along_lane and key_lanes:
+    key_lane_offset = 0 if components is None else components.key_lane_offset
+    if seq_along_lane and (key_lanes or key_lane_offset):
         raise ValueError("key_lanes needs the HEAD_ALONG_SUBLANE layout")
-    if key_lanes >= cache_kv_hbm_ref.shape[-1]:
+    if key_lanes >= cache_kv_hbm_ref.shape[-1] and not key_lane_offset:
         key_lanes = 0
+    if key_lane_offset and not key_lanes:
+        key_lanes = cache_kv_hbm_ref.shape[-1] - key_lane_offset
 
     table_expansion = (1, 1, 0) if components is None else components.table_expansion
     if seq_along_lane and table_expansion != (1, 1, 0):
@@ -495,6 +498,7 @@ def kernel(
                 else None
             ),
             lanes=key_lanes,
+            lane_offset=key_lane_offset,
         )
     o_alloc = bref_override.StreamIndexOBufferedRef.output(
         spec=out_spec,
@@ -1642,6 +1646,7 @@ def streamindex_topk(
         components.keys.validate(cache_kv, head_dim, kv_layout)
         components.schedule.validate(compression_ratio)
     key_lanes = 0 if components is None else components.key_lanes
+    key_lane_offset = 0 if components is None else components.key_lane_offset
     if key_lanes and (
         kv_layout != KVLayout.HEAD_ALONG_SUBLANE
         or key_lanes % 128
@@ -1651,6 +1656,19 @@ def streamindex_topk(
             "key_lanes must be a multiple of 128 between the query width"
             f" ({head_dim}) and the storage width ({cache_kv.shape[-1]}) on the"
             f" HEAD_ALONG_SUBLANE layout, got {key_lanes} on {kv_layout}"
+        )
+    if key_lane_offset and (
+        kv_layout != KVLayout.HEAD_ALONG_SUBLANE
+        or key_lane_offset < 0
+        or key_lane_offset % 128
+        or (key_lanes or head_dim) <= 0
+        or key_lane_offset + (key_lanes or head_dim) > cache_kv.shape[-1]
+    ):
+        raise ValueError(
+            "key_lane_offset must be a non-negative multiple of 128 fitting"
+            f" inside the storage width ({cache_kv.shape[-1]}) on"
+            f" HEAD_ALONG_SUBLANE, got offset={key_lane_offset},"
+            f" key_lanes={key_lanes} on {kv_layout}"
         )
 
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
@@ -1780,6 +1798,8 @@ def streamindex_topk(
             layout_tag += "-sk"
         if key_lanes and key_lanes < cache_kv.shape[-1]:
             layout_tag += f"-l{key_lanes}"
+        if key_lane_offset:
+            layout_tag += f"-o{key_lane_offset}"
         if components is not None:
             if components.dense_step and components.per_token_scores and bq_sz > 1:
                 layout_tag += "-ds"

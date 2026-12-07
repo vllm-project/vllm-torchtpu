@@ -88,3 +88,6 @@ class StreamIndexComponents:
     # keys of its sequence (one sequence per tile; 0 fetches whole blocks).
     # The skipped keys are masked.
     tail_skip: int = 0
+    # HEAD_ALONG_SUBLANE only: starting lane offset (multiple of 128) for
+    # reading packed compressed keys from a slice `[key_lane_offset, key_lane_offset + key_lanes)`.
+    key_lane_offset: int = 0

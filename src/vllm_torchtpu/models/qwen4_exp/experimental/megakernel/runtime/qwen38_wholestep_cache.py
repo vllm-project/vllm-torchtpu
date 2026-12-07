@@ -33,6 +33,7 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
+    compressed_slot_layout,
     main_slot_rows,
     qsa_cache_writes,
     write_compressed,
@@ -498,27 +499,35 @@ def _stacked_writes(
         )
     )(completed, complete, jnp.stack([t[2] for t in tables]))
     layer_pairs = pool.shape[1] // (2 * compress_ratio)
-    pairs_per_page = math.prod(pool.shape[1:-1]) // (4 if fp8 else 2)
-    for lay in layers:  # `compressed_pairs`' slot bound
-        assert (lay.compressed_slot + 1) * layer_pairs <= pairs_per_page, (
-            "packed compressed-key slot exceeds its pool page"
+    layouts = [
+        compressed_slot_layout(
+            pool, lay.compressed_slot, compress_ratio, key_width=completed.shape[-1]
         )
-    shift = jnp.asarray(
-        [lay.compressed_slot * layer_pairs for lay in layers], pair.dtype
-    )
+        for lay in layers
+    ]
+    shift = jnp.asarray([row_slot * layer_pairs for row_slot, _, _ in layouts], pair.dtype)
     pair = pair + shift[:, None]
     writer = (
         write_compressed_pairs_unique
         if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
         else write_compressed_pairs
     )
-    pool = writer(
-        pool,
-        pair.reshape(-1),
-        write.reshape(-1),
-        mask.reshape(-1, *mask.shape[2:]),
-        vals.reshape(-1, *vals.shape[2:]),
-    )
+    by_window: dict[tuple[int, int], list[int]] = {}
+    for o, (_, offset, lane_w) in enumerate(layouts):
+        by_window.setdefault((offset, lane_w), []).append(o)
+    for (offset, lane_w), idxs in by_window.items():
+        idx = jnp.asarray(idxs, jnp.int32)
+        v = vals[idx]
+        if lane_w < v.shape[-1]:
+            v = v[..., :lane_w]
+        pool = writer(
+            pool,
+            pair[idx].reshape(-1),
+            write[idx].reshape(-1),
+            mask[idx].reshape(-1, *mask.shape[2:]),
+            v.reshape(-1, *v.shape[2:]),
+            lane_offset=offset,
+        )
     ids = jnp.where(jnp.tile(active, L), ids, 0)
     return write_ring_and_tags(
         pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids

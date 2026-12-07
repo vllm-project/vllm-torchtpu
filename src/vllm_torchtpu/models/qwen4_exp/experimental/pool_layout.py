@@ -47,6 +47,7 @@ POOLED_GDN_CONV_STATE_DTYPE = torch.float32
 
 # Model plan features (see `variants`).
 PACK_COMPRESSED_K_ENV = "QWEN4_EXP_PACK_COMPRESSED_K"
+PACK_COMPRESSED_K_128_ENV = "QWEN4_EXP_PACK_COMPRESSED_K_128"
 PACK_MAIN_KV_ENV = "QWEN4_EXP_PACK_MAIN_KV"
 MAIN_KV_DCP_ENV = "VLLM_TPU_QSA_MAIN_KV_DCP"
 
@@ -67,6 +68,14 @@ def pack_compressed_k_enabled(cfg=None) -> bool:
         if p is not None and int(getattr(p, "pipeline_parallel_size", 1) or 1) > 1:
             return False
     return True
+
+
+def pack_compressed_k_128_enabled() -> bool:
+    """Whether 128-lane compressed keys pack across both 128-lane halves of a
+    wider compressed-key pool row (default off; halves are [0, 128) and
+    [128, 256)).
+    """
+    return bool(envs.QWEN4_EXP_PACK_COMPRESSED_K_128)
 
 
 def pack_main_kv_enabled() -> bool:
@@ -245,7 +254,18 @@ def pooled_cache_specs(
     pack_main_kv = pack_main_kv_enabled() if pack_main is None else bool(pack_main)
     # A layer's compressed keys for one manager page fill only
     # ``main_kernel_pages`` kernel pages; the rest of the pool page is free.
+    # When ``QWEN4_EXP_PACK_COMPRESSED_K_128`` is enabled and keys fit in 128
+    # lanes while the pool row holds >= 256 lanes, layers also pack into the
+    # free 128-lane halves of each row.
     packed_slots = page_bytes // (block_size // QSA_BLOCK_SIZE * compressed_bytes)
+    if (
+        pack_comp
+        and pack_compressed_k_128_enabled()
+        and text.indexer_head_dim <= 128
+        and compressed_width >= 256
+        and compressed_width % 128 == 0
+    ):
+        packed_slots *= compressed_width // 128
     compressed_names = [name for name in specs if name.endswith(".compressed_k")]
     owners: list[tuple[str, str, int]] = []
     if pack_comp and packed_slots > 1:

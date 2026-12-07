@@ -752,6 +752,7 @@ class TpuPlatform(Platform):
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
+        "QWEN4_EXP_PACK_COMPRESSED_K_128",
     ]
 
     @classmethod

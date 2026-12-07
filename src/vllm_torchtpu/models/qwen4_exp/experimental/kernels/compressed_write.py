@@ -87,7 +87,7 @@ def writer_capacity(tokens: int, requests: int, ratio: int) -> int:
     return -(-cap // 8) * 8
 
 
-def write_runs(view, pair, write, mask, values, requests, ratio):
+def write_runs(view, pair, write, mask, values, requests, ratio, *, lane_offset: int = 0):
     """``view`` with the writers applied (the input buffer is aliased).
 
     Inputs, for ``tokens`` step tokens:
@@ -118,14 +118,32 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
             f"a view row must hold one BF16 pair (packing * itemsize == 4), "
             f"got packing {packing} of {view.dtype}"
         )
+    lane_width = (
+        128
+        if (
+            lane_offset != 0
+            or (values.ndim == 3 and values.shape[-1] == 128 and width >= 128)
+        )
+        else width
+    )
+    if (
+        lane_offset < 0
+        or lane_offset % 128
+        or lane_offset + lane_width > width
+    ):
+        raise ValueError(
+            f"lane window [{lane_offset}, {lane_offset + lane_width}) must be "
+            f"128-lane aligned within width {width}"
+        )
+    slice_lanes = lane_width < width or lane_offset != 0
     if tokens <= 0 or requests <= 0 or ratio <= 0:
         raise ValueError(
             f"tokens, requests and ratio must be positive, got {tokens}, "
             f"{requests}, {ratio}"
         )
-    if values.shape != (tokens, 2, width) or values.dtype != jnp.bfloat16:
+    if values.shape != (tokens, 2, lane_width) or values.dtype != jnp.bfloat16:
         raise ValueError(
-            f"values must be BF16 {(tokens, 2, width)}, got {values.dtype} "
+            f"values must be BF16 {(tokens, 2, lane_width)}, got {values.dtype} "
             f"{values.shape}"
         )
     if write.shape != (tokens,) or mask.shape != (tokens, 2):
@@ -188,14 +206,24 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
         )
         staged_bf[...] = rows_ref[...]
 
+        def _out_pair(p):
+            if slice_lanes:
+                return out.at[p, :, pl.ds(lane_offset, lane_width)]
+            return out.at[p]
+
+        def _out_slice(start, length):
+            if slice_lanes:
+                return out.at[pl.ds(start, length), :, pl.ds(lane_offset, lane_width)]
+            return out.at[pl.ds(start, length)]
+
         # Partial pairs (request edges): merge the new half into the old row.
         def merge(k, carry):
             i = partial_ref[k]
-            copy = pltpu.make_async_copy(out.at[pair_ref[i]], tmp, row_sem)
+            copy = pltpu.make_async_copy(_out_pair(pair_ref[i]), tmp, row_sem)
             copy.start()
             copy.wait()
             tmp_bf = tmp.bitcast(jnp.bfloat16) if view.dtype != jnp.bfloat16 else tmp
-            half = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
+            half = jnp.broadcast_to(jnp.arange(2)[:, None], (2, lane_width))
             if packed:
                 bits = mask_ref[i]
                 keep = jnp.where(half == 0, bits & 1, (bits >> 1) & 1) != 0
@@ -219,7 +247,7 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
                     done = length & ~(2 * size - 1)
                     pltpu.make_async_copy(
                         staged.at[pl.ds(off + done, size)],
-                        out.at[pl.ds(dest + done, size)],
+                        _out_slice(dest + done, size),
                         size_sems.at[s],
                     ).start()
                     sent[s] = sent[s] + 1
@@ -231,7 +259,7 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
 
             def wait(k, carry, s=s, size=size):
                 pltpu.make_async_copy(
-                    staged.at[pl.ds(0, size)], out.at[pl.ds(0, size)], size_sems.at[s]
+                    staged.at[pl.ds(0, size)], _out_slice(0, size), size_sems.at[s]
                 ).wait()
                 return carry
 
@@ -243,13 +271,13 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
             num_scalar_prefetch=7,
             grid=(1,),
             in_specs=[
-                pl.BlockSpec((cap, 2, width), lambda i, *_: (0, 0, 0)),
+                pl.BlockSpec((cap, 2, lane_width), lambda i, *_: (0, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
-                pltpu.VMEM((cap, packing, width), view.dtype),
-                pltpu.VMEM((packing, width), view.dtype),
+                pltpu.VMEM((cap, packing, lane_width), view.dtype),
+                pltpu.VMEM((packing, lane_width), view.dtype),
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA((len(sizes),)),
                 pltpu.SMEM((len(sizes),), jnp.int32),
@@ -271,7 +299,7 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
     )
 
 
-def write_pairs(view, pair, write, mask, values):
+def write_pairs(view, pair, write, mask, values, *, lane_offset: int = 0):
     """``view`` with the writers applied by one program, no compaction.
 
     Decode-sized steps (VLLM_TPU_QSA_COMPRESSED_WRITE=inflight): a rank owns
@@ -283,6 +311,20 @@ def write_pairs(view, pair, write, mask, values):
     """
     tokens = len(pair)
     packing, width = view.shape[1:]
+    lane_width = values.shape[-1] if values.ndim == 3 else width
+    if (
+        lane_offset < 0
+        or lane_offset % 128
+        or lane_width <= 0
+        or lane_width % 128
+        or lane_offset + lane_width > width
+        or values.shape != (tokens, 2, lane_width)
+    ):
+        raise ValueError(
+            f"values {(tokens, 2, lane_width)} at lane_offset={lane_offset} "
+            f"incompatible with width {width}"
+        )
+    slice_lanes = lane_width < width or lane_offset != 0
 
     def kernel(
         pair_ref,
@@ -296,6 +338,11 @@ def write_pairs(view, pair, write, mask, values):
         read_sem,
         write_sem,
     ):
+        def _out_pair(p):
+            if slice_lanes:
+                return out.at[p, :, pl.ds(lane_offset, lane_width)]
+            return out.at[p]
+
         def bf16(ref):
             return ref.bitcast(jnp.bfloat16) if view.dtype != jnp.bfloat16 else ref
 
@@ -309,14 +356,14 @@ def write_pairs(view, pair, write, mask, values):
         def start_read(t, reads):
             @pl.when(partial(t))
             def _():
-                pltpu.make_async_copy(out.at[pair_ref[t]], old.at[t], read_sem).start()
+                pltpu.make_async_copy(_out_pair(pair_ref[t]), old.at[t], read_sem).start()
 
             return reads + partial(t).astype(jnp.int32)
 
         reads = jax.lax.fori_loop(0, tokens, start_read, jnp.int32(0), unroll=8)
 
         def wait_read(_, carry):
-            pltpu.make_async_copy(out.at[0], old.at[0], read_sem).wait()
+            pltpu.make_async_copy(_out_pair(0), old.at[0], read_sem).wait()
             return carry
 
         jax.lax.fori_loop(0, reads, wait_read, 0)
@@ -324,14 +371,14 @@ def write_pairs(view, pair, write, mask, values):
         def merge_and_store(t, stores):
             @pl.when(partial(t))
             def _():
-                half = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
+                half = jnp.broadcast_to(jnp.arange(2)[:, None], (2, lane_width))
                 keep = jnp.where(half == 0, mask_ref[t, 0], mask_ref[t, 1]) != 0
                 staged_bf[t] = jnp.where(keep, values_ref[t], old_bf[t])
 
             @pl.when(write_ref[t] != 0)
             def _():
                 pltpu.make_async_copy(
-                    staged.at[t], out.at[pair_ref[t]], write_sem
+                    staged.at[t], _out_pair(pair_ref[t]), write_sem
                 ).start()
 
             return stores + (write_ref[t] != 0).astype(jnp.int32)
@@ -339,7 +386,7 @@ def write_pairs(view, pair, write, mask, values):
         stores = jax.lax.fori_loop(0, tokens, merge_and_store, jnp.int32(0), unroll=8)
 
         def wait_store(_, carry):
-            pltpu.make_async_copy(staged.at[0], out.at[0], write_sem).wait()
+            pltpu.make_async_copy(staged.at[0], _out_pair(0), write_sem).wait()
             return carry
 
         jax.lax.fori_loop(0, stores, wait_store, 0)
@@ -350,13 +397,13 @@ def write_pairs(view, pair, write, mask, values):
             num_scalar_prefetch=3,
             grid=(1,),
             in_specs=[
-                pl.BlockSpec((tokens, 2, width), lambda i, *_: (0, 0, 0)),
+                pl.BlockSpec((tokens, 2, lane_width), lambda i, *_: (0, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
-                pltpu.VMEM((tokens, packing, width), view.dtype),
-                pltpu.VMEM((tokens, packing, width), view.dtype),
+                pltpu.VMEM((tokens, packing, lane_width), view.dtype),
+                pltpu.VMEM((tokens, packing, lane_width), view.dtype),
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
             ],

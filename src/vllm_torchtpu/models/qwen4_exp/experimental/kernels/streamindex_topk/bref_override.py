@@ -91,9 +91,11 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     tail_skip: tuple[int, int, int, int, int, int] | None = dataclasses.field(
         default=None, metadata=dict(static=True)
     )
-    # > 0: every copy moves only lanes [0, lanes) of each storage row (the
-    # VMEM window is `lanes` wide); 0 moves whole rows.
+    # > 0: every copy moves only lanes [lane_offset, lane_offset + lanes) of
+    # each storage row (the VMEM window is `lanes` wide); 0 moves whole rows
+    # starting at `lane_offset`.
     lanes: int = dataclasses.field(default=0, metadata=dict(static=True))
+    lane_offset: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
     # pyrefly: ignore[bad-override]
@@ -116,6 +118,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         lean_addresses: bool = False,
         tail_skip: tuple[int, int, int, int, int, int] | None = None,
         lanes: int = 0,
+        lane_offset: int = 0,
     ):
         assert buffer_type == pltpu.BufferType.INPUT
         standard_ref = pltpu.BufferedRef.create(
@@ -138,6 +141,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             lean_addresses=lean_addresses,
             tail_skip=tail_skip,
             lanes=lanes,
+            lane_offset=lane_offset,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -164,6 +168,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         lean_addresses: bool = False,
         tail_skip: tuple[int, int, int, int, int, int] | None = None,
         lanes: int = 0,
+        lane_offset: int = 0,
         **kwargs: Any,
     ):
         return cls.create(
@@ -184,14 +189,17 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             lean_addresses=lean_addresses,
             tail_skip=tail_skip,
             lanes=lanes,
+            lane_offset=lane_offset,
         )
 
     def row_source(self, cache_ref: Any, index: Any) -> Any:
-        """The copy source ``cache_ref.at[index]``: with ``lanes`` set, only
-        lanes ``[0, lanes)`` of its last (storage lane) axis, as one indexer."""
-        if not self.lanes:
+        """The copy source ``cache_ref.at[index]``: with ``lanes`` or
+        ``lane_offset`` set, only lanes ``[lane_offset, lane_offset + lanes)``
+        of its last (storage lane) axis, as one indexer."""
+        if not self.lanes and not self.lane_offset:
             return cache_ref.at[index]
-        return cache_ref.at[index, ..., pl.ds(0, self.lanes)]
+        lanes = self.lanes or cache_ref.shape[-1] - self.lane_offset
+        return cache_ref.at[index, ..., pl.ds(self.lane_offset, lanes)]
 
     def page_id(self, page_indices_ref: jax.Ref, seq: Any, start: Any, i: int) -> Any:
         """Physical page of kernel page ``start + i`` of sequence ``seq``.

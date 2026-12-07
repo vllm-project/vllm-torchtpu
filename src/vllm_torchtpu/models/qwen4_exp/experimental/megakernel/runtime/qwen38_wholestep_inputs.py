@@ -40,6 +40,7 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_kernel_pages,
+    compressed_slot_layout,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
@@ -115,9 +116,16 @@ def _layer_batched_tables(
     mtab = stacked(1, pages_per_seq)
     cols = -(-n_ck // lp)
     comp = stacked(2, cols)
-    # `compressed_kernel_pages` with each layer's slot offset.
+    # `compressed_kernel_pages` with each layer's row slot offset.
     first = jnp.asarray(
-        [[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32
+        [
+            [
+                compressed_slot_layout(pool, cslot, GROUP)[0] * lp + j
+                for j in range(lp)
+            ]
+            for _, cslot in slots
+        ],
+        jnp.int32,
     )
     physical = carrier_pages_per_block(pool)
     cktab = comp[..., None] * physical + first[:, None, None, :]
@@ -314,9 +322,11 @@ def idx_manager_table(
         mp,
     )
     for _, cslot in slots:
-        assert (cslot * lp) % mp == 0, (
+        row_slot = compressed_slot_layout(pool, cslot, GROUP)[0]
+        assert (row_slot * lp) % mp == 0, (
             "the layer's first page in a block must be MP-aligned",
             cslot,
+            row_slot,
             lp,
             mp,
         )

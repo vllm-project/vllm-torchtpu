@@ -706,6 +706,40 @@ def merged_compressed_slot(region: int, span: int = 1) -> int:
     return -(region * MERGED_SPAN_CODES + span - 1)
 
 
+def compressed_slot_layout(
+    pool: jax.Array,
+    slot: int,
+    ratio: int,
+    *,
+    key_width: int | None = None,
+) -> tuple[int, int, int]:
+    """Map logical compressed-key ``slot`` to ``(row_slot, lane_offset, lane_width)``.
+
+    When ``QWEN4_EXP_PACK_COMPRESSED_K_128`` is enabled and keys fit in 128
+    lanes while the pool row is at least 256 lanes wide, slots first fill
+    ``row_slot`` in ``[0, physical_slots)`` at lane half ``[0, 128)`` and then
+    at ``[128, 256)``, preserving whole-row behavior whenever the flag is off.
+    """
+    width = pool.shape[-1]
+    if (
+        slot < 0
+        or not envs.QWEN4_EXP_PACK_COMPRESSED_K_128
+        or width < 256
+        or width % 128 != 0
+        or (key_width is not None and key_width > 128)
+    ):
+        return slot, 0, width
+    packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
+    pairs_per_page = math.prod(pool.shape[1:-1]) // packing
+    layer_pairs = pool.shape[1] // (2 * ratio)
+    physical_slots = pairs_per_page // layer_pairs
+    halves = width // 128
+    row_slot = slot % physical_slots
+    lane_half = slot // physical_slots
+    assert lane_half < halves, "packed compressed-key slot exceeds its pool page"
+    return row_slot, lane_half * 128, 128
+
+
 def compressed_region(slot: int) -> int:
     """First compressed-key column of the merged region for ``slot`` < 0.
 
@@ -777,7 +811,9 @@ def compressed_pairs(
     ``values[:, h]`` (padded to the carrier width).
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
-    width = pool.shape[-1]
+    row_slot, _, lane_width = compressed_slot_layout(
+        pool, slot, ratio, key_width=keys.shape[-1]
+    )
     pairs_per_page = math.prod(pool.shape[1:-1]) // packing
     if step_plan is not None:
         if slot < 0:
@@ -799,13 +835,13 @@ def compressed_pairs(
         span = pool.shape[1] if dcp is None else dcp[1] * pool.shape[1]
         layer_pairs = pool.shape[1] // (2 * ratio)
         pair = table[req, logical // span] * pairs_per_page + row_pair
-        if slot > 0:
-            assert (slot + 1) * layer_pairs <= pairs_per_page, (
+        if row_slot > 0:
+            assert (row_slot + 1) * layer_pairs <= pairs_per_page, (
                 "packed compressed-key slot exceeds its pool page"
             )
-            pair = pair + slot * layer_pairs
+            pair = pair + row_slot * layer_pairs
         values = keys[local_index]
-        values = jnp.pad(values, ((0, 0), (0, 0), (0, width - keys.shape[-1])))
+        values = jnp.pad(values, ((0, 0), (0, 0), (0, lane_width - keys.shape[-1])))
         return pair, write, mask, values
     group = logical // ratio
     end = context[req] + starts[req + 1] - starts[req]
@@ -838,11 +874,11 @@ def compressed_pairs(
         pair = table[req, logical // span] * pairs_per_page + (
             logical % pool.shape[1]
         ) // (2 * ratio)
-    if slot > 0:
-        assert (slot + 1) * layer_pairs <= pairs_per_page, (
+    if row_slot > 0:
+        assert (row_slot + 1) * layer_pairs <= pairs_per_page, (
             "packed compressed-key slot exceeds its pool page"
         )
-        pair = pair + slot * layer_pairs
+        pair = pair + row_slot * layer_pairs
     first_end = (group // 2 * 2 + 1) * ratio - 1
     local = (
         starts[req, None]
@@ -861,11 +897,11 @@ def compressed_pairs(
         values = _pair_values_by_shift(keys, local, mask, ratio)
     else:
         values = keys[jnp.clip(local, 0, len(keys) - 1)]
-    values = jnp.pad(values, ((0, 0), (0, 0), (0, width - keys.shape[-1])))
+    values = jnp.pad(values, ((0, 0), (0, 0), (0, lane_width - keys.shape[-1])))
     return pair, write, mask, values
 
 
-def write_compressed_pairs(pool, pair, write, mask, values):
+def write_compressed_pairs(pool, pair, write, mask, values, *, lane_offset: int = 0):
     """``write_compressed``'s per-pair writer for ``compressed_pairs`` outputs.
 
     Rows are written in order, so a destination listed twice keeps its last
@@ -873,6 +909,19 @@ def write_compressed_pairs(pool, pair, write, mask, values):
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
+    lane_width = values.shape[-1] if values.ndim == 3 else width
+    if (
+        lane_offset < 0
+        or lane_offset % 128
+        or lane_width <= 0
+        or lane_width % 128
+        or lane_offset + lane_width > width
+    ):
+        raise ValueError(
+            f"lane window [{lane_offset}, {lane_offset + lane_width}) out of "
+            f"bounds for width {width}"
+        )
+    slice_lanes = lane_width < width or lane_offset != 0
     view = pool.reshape(-1, packing, width)
 
     def per_pair_kernel(indices, active, row_mask, values_ref, old, updated):
@@ -881,7 +930,11 @@ def write_compressed_pairs(pool, pair, write, mask, values):
         @pl.when(active[t] != 0)
         def store():
             def copy(tile, semaphore):
-                target = updated.at[indices[t]]
+                target = (
+                    updated.at[indices[t], :, pl.ds(lane_offset, lane_width)]
+                    if slice_lanes
+                    else updated.at[indices[t]]
+                )
                 bf = tile.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else tile
                 full_pair = (row_mask[t, 0] != 0) & (row_mask[t, 1] != 0)
 
@@ -894,14 +947,16 @@ def write_compressed_pairs(pool, pair, write, mask, values):
                 @pl.when(~full_pair)
                 def merge_partial_pair():
                     pltpu.async_copy(target, tile, semaphore).wait()
-                    row = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
+                    row = jnp.broadcast_to(jnp.arange(2)[:, None], (2, lane_width))
                     mask = jnp.where(row == 0, row_mask[t, 0], row_mask[t, 1]) != 0
                     bf[...] = jnp.where(mask, values_ref[0], bf[...])
 
                 pltpu.async_copy(tile, target, semaphore).wait()
 
             pl.run_scoped(
-                copy, pltpu.VMEM((packing, width), pool.dtype), pltpu.SemaphoreType.DMA
+                copy,
+                pltpu.VMEM((packing, lane_width), pool.dtype),
+                pltpu.SemaphoreType.DMA,
             )
 
     def update(view, indices, active, row_mask, rows):
@@ -911,7 +966,7 @@ def write_compressed_pairs(pool, pair, write, mask, values):
                 num_scalar_prefetch=3,
                 grid=(len(indices),),
                 in_specs=[
-                    pl.BlockSpec((1, 2, width), lambda t, *args: (t, 0, 0)),
+                    pl.BlockSpec((1, 2, lane_width), lambda t, *args: (t, 0, 0)),
                     pl.BlockSpec(memory_space=pltpu.HBM),
                 ],
                 out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
@@ -925,7 +980,7 @@ def write_compressed_pairs(pool, pair, write, mask, values):
     mask = mask.astype(jnp.int32)
     # The compiler prefetches the rows operand into SMEM. A 4K-token step
     # makes it 2 MiB, above v7's 1 MiB limit. Bound each write to 512 KiB.
-    bytes_per_token = 2 * width * jnp.dtype(jnp.bfloat16).itemsize
+    bytes_per_token = 2 * lane_width * jnp.dtype(jnp.bfloat16).itemsize
     max_rows = max(1, (512 * 1024) // bytes_per_token)
     chunk_size = min(len(pair), 512, 1 << (max_rows.bit_length() - 1))
     if len(pair) <= chunk_size:
@@ -946,7 +1001,7 @@ def write_compressed_pairs(pool, pair, write, mask, values):
     return view.reshape(pool.shape)
 
 
-def write_compressed_pairs_unique(pool, pair, write, mask, values):
+def write_compressed_pairs_unique(pool, pair, write, mask, values, *, lane_offset: int = 0):
     """``write_compressed_pairs`` for steps whose writers hit distinct pairs.
 
     The writers (``write``) are compacted to the front in order and handled by
@@ -958,6 +1013,19 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
+    lane_width = values.shape[-1] if values.ndim == 3 else width
+    if (
+        lane_offset < 0
+        or lane_offset % 128
+        or lane_width <= 0
+        or lane_width % 128
+        or lane_offset + lane_width > width
+    ):
+        raise ValueError(
+            f"lane window [{lane_offset}, {lane_offset + lane_width}) out of "
+            f"bounds for width {width}"
+        )
+    slice_lanes = lane_width < width or lane_offset != 0
     n = len(pair)
     write = write.astype(jnp.bool_)
     order = jnp.argsort(~write, stable=True)
@@ -979,7 +1047,12 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             return (smask_ref[i, 0] == 0) | (smask_ref[i, 1] == 0)
 
         def copy(i, read):
-            src, dst = out.at[pair_ref[i]], buf.at[i]
+            row_ref = (
+                out.at[pair_ref[i], :, pl.ds(lane_offset, lane_width)]
+                if slice_lanes
+                else out.at[pair_ref[i]]
+            )
+            src, dst = row_ref, buf.at[i]
             # Equal-sized copies share one semaphore: each wait retires one copy.
             return pltpu.make_async_copy(*((src, dst) if read else (dst, src)), sem)
 
@@ -999,7 +1072,7 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             return run
 
         def merge_row(i):
-            rows = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
+            rows = jnp.broadcast_to(jnp.arange(2)[:, None], (2, lane_width))
             keep = jnp.where(rows == 0, vmask_ref[i, 0], vmask_ref[i, 1]) != 0
             bf[i] = jnp.where(keep, values_ref[i], bf[i])
 
@@ -1032,12 +1105,12 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
             grid=(1,),
             in_specs=[
                 pl.BlockSpec((n, 2), lambda i, *_: (0, 0)),
-                pl.BlockSpec((n, 2, width), lambda i, *_: (0, 0, 0)),
+                pl.BlockSpec((n, 2, lane_width), lambda i, *_: (0, 0, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
-                pltpu.VMEM((n, packing, width), pool.dtype),
+                pltpu.VMEM((n, packing, lane_width), pool.dtype),
                 pltpu.SemaphoreType.DMA,
             ],
         ),
@@ -1089,6 +1162,10 @@ def write_compressed(
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
+    _, lane_offset, lane_width = compressed_slot_layout(
+        pool, slot, ratio, key_width=keys.shape[-1]
+    )
+    slice_lanes = lane_width < width or lane_offset != 0
     view = pool.reshape(-1, packing, width)
     pair, write, mask, values = compressed_pairs(
         pool,
@@ -1109,7 +1186,9 @@ def write_compressed(
             write_pairs,
         )
 
-        return write_pairs(view, pair, write, mask, values).reshape(pool.shape)
+        return write_pairs(
+            view, pair, write, mask, values, lane_offset=lane_offset
+        ).reshape(pool.shape)
     per_pair = mode == "scatter"
     if (
         not per_pair
@@ -1120,9 +1199,9 @@ def write_compressed(
             write_runs,
         )
 
-        return write_runs(view, pair, write, mask, values, len(context), ratio).reshape(
-            pool.shape
-        )
+        return write_runs(
+            view, pair, write, mask, values, len(context), ratio, lane_offset=lane_offset
+        ).reshape(pool.shape)
     tile = 128
     if not per_pair and len(keys) >= tile and len(keys) % tile == 0:
         # A complete ratio-4 prefill page contains sixteen adjacent carrier
@@ -1168,12 +1247,20 @@ def write_compressed(
                     )
                     for output, lane in enumerate(pair_lanes):
                         bf[output] = values_ref[lane]
-                    target = updated.at[pl.ds(first_ref[program], len(pair_lanes))]
+                    target = (
+                        updated.at[
+                            pl.ds(first_ref[program], len(pair_lanes)),
+                            :,
+                            pl.ds(lane_offset, lane_width),
+                        ]
+                        if slice_lanes
+                        else updated.at[pl.ds(first_ref[program], len(pair_lanes))]
+                    )
                     pltpu.async_copy(rows, target, semaphore).wait()
 
                 pl.run_scoped(
                     copy,
-                    pltpu.VMEM((len(pair_lanes), packing, width), pool.dtype),
+                    pltpu.VMEM((len(pair_lanes), packing, lane_width), pool.dtype),
                     pltpu.SemaphoreType.DMA,
                 )
 
@@ -1184,7 +1271,13 @@ def write_compressed(
                     @pl.when(active_ref[lane] != 0)
                     def store_row(*, lane=lane):
                         def copy(row, semaphore, *, lane=lane):
-                            target = updated.at[indices_ref[lane]]
+                            target = (
+                                updated.at[
+                                    indices_ref[lane], :, pl.ds(lane_offset, lane_width)
+                                ]
+                                if slice_lanes
+                                else updated.at[indices_ref[lane]]
+                            )
                             bf = (
                                 row.bitcast(jnp.bfloat16)
                                 if pool.dtype != jnp.bfloat16
@@ -1192,7 +1285,7 @@ def write_compressed(
                             )
                             pltpu.async_copy(target, row, semaphore).wait()
                             local_row = jnp.broadcast_to(
-                                jnp.arange(2)[:, None], (2, width)
+                                jnp.arange(2)[:, None], (2, lane_width)
                             )
                             row_mask = (
                                 jnp.where(
@@ -1207,7 +1300,7 @@ def write_compressed(
 
                         pl.run_scoped(
                             copy,
-                            pltpu.VMEM((packing, width), pool.dtype),
+                            pltpu.VMEM((packing, lane_width), pool.dtype),
                             pltpu.SemaphoreType.DMA,
                         )
 
@@ -1220,7 +1313,9 @@ def write_compressed(
                     pl.BlockSpec((tile,), lambda program, *_: (program,)),
                     pl.BlockSpec((tile,), lambda program, *_: (program,)),
                     pl.BlockSpec((tile, 2), lambda program, *_: (program, 0)),
-                    pl.BlockSpec((tile, 2, width), lambda program, *_: (program, 0, 0)),
+                    pl.BlockSpec(
+                        (tile, 2, lane_width), lambda program, *_: (program, 0, 0)
+                    ),
                     pl.BlockSpec(memory_space=pltpu.HBM),
                 ],
                 out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
@@ -1239,7 +1334,9 @@ def write_compressed(
         )
         return view.reshape(pool.shape)
 
-    return write_compressed_pairs(pool, pair, write, mask, values)
+    return write_compressed_pairs(
+        pool, pair, write, mask, values, lane_offset=lane_offset
+    )
 
 
 def _request_window(t0, size, starts, context):
@@ -1879,22 +1976,23 @@ def compressed_kernel_pages(
     megakernel's page tables.
     """
     rows = 128 // ratio
+    row_slot, _, _ = compressed_slot_layout(pool, slot, ratio)
     physical_pages = (
         math.prod(pool.shape[1:]) * pool.dtype.itemsize // (rows * pool.shape[-1] * 2)
     )
     logical_pages = pool.shape[1] // 128
     first = jnp.arange(logical_pages)
-    if slot < 0:
+    if row_slot < 0:
         # Merged keys (``compressed_region``): entry ``c`` covers ``m`` columns,
         # kernel pages ``(m * c + region) * logical_pages + j``, j < m * logical_pages.
-        m = merged_span(slot)
+        m = merged_span(row_slot)
         first = jnp.arange(m * logical_pages)
         return (
-            (pages[..., None] * m + compressed_region(slot)) * logical_pages + first
+            (pages[..., None] * m + compressed_region(row_slot)) * logical_pages + first
         ).reshape(-1)
     scaled = pages[..., None] * physical_pages
-    if slot:
-        first = first + slot * logical_pages
+    if row_slot:
+        first = first + row_slot * logical_pages
     return (scaled + first).reshape(-1)
 
 
@@ -2088,6 +2186,10 @@ def _select_blocks(
     width = pool.shape[-1]
     rows = 128 // ratio
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
+    row_slot, lane_offset, lane_width = compressed_slot_layout(
+        pool, slot, ratio, key_width=query.shape[-1]
+    )
+    slice_lanes = lane_width < width or lane_offset != 0
     key_lanes = envs.VLLM_TPU_QSA_INDEXER_KEY_LANES
     if key_lanes and (key_lanes % 128 or not query.shape[-1] <= key_lanes <= width):
         raise ValueError(
@@ -2095,13 +2197,25 @@ def _select_blocks(
             f" the index query width ({query.shape[-1]}) and the key row width"
             f" ({width}), got {key_lanes}"
         )
-    decode_width = key_lanes or width
-    if key_lanes and key_lanes < width and len(query) <= len(context) * max_query_len:
+    eff_key_lanes = (
+        (min(key_lanes, lane_width) if key_lanes else lane_width)
+        if slice_lanes
+        else key_lanes
+    )
+    eff_lane_offset = lane_offset if slice_lanes else 0
+    decode_width = eff_key_lanes or width
+    prefill_width = eff_key_lanes or width
+    if (
+        eff_key_lanes
+        and (eff_key_lanes < width or eff_lane_offset)
+        and len(query) <= len(context) * max_query_len
+    ):
         _log_idxx_once(
-            ("key_lanes", key_lanes, len(query)),
-            "QSA INDEXER_KEY_LANES engaged: decode indexer copies %d of %d lanes per "
-            "key row (rows %d, DCP %s)",
-            key_lanes,
+            ("key_lanes", eff_key_lanes, eff_lane_offset, len(query)),
+            "QSA INDEXER_KEY_LANES engaged: decode indexer copies lanes [%d, %d) "
+            "of %d per key row (rows %d, DCP %s)",
+            eff_lane_offset,
+            eff_lane_offset + eff_key_lanes,
             width,
             len(query),
             dcp is not None,
@@ -2111,15 +2225,15 @@ def _select_blocks(
     )
     logical_pages = pool.shape[1] // 128
     cache = pool.reshape(-1, rows // 2, packing, width)
-    assert slot <= 0 or (slot + 1) * logical_pages <= physical_pages, (
+    assert row_slot <= 0 or (row_slot + 1) * logical_pages <= physical_pages, (
         "packed compressed-key slot exceeds its pool page"
     )
-    if slot < 0:
+    if row_slot < 0:
         # Merged keys: one table entry expands to merged_span pages of keys.
-        logical_pages *= merged_span(slot)
+        logical_pages *= merged_span(row_slot)
 
     def expand_pages(pages):
-        return compressed_kernel_pages(pages, pool, slot, ratio)
+        return compressed_kernel_pages(pages, pool, row_slot, ratio)
 
     def topk(
         q,
@@ -2187,7 +2301,9 @@ def _select_blocks(
             num_queries_per_block=1,
             decode_req_batch_size=8 if batch >= 8 else 4,
             enable_early_exit=True,
-            components=qsa_indexing(key_lanes=key_lanes),
+            components=qsa_indexing(
+                key_lanes=eff_key_lanes, key_lane_offset=eff_lane_offset
+            ),
         )
 
     if len(query) > len(context) * max_query_len:
@@ -2224,7 +2340,7 @@ def _select_blocks(
             and len(table) * table.shape[1] * logical_pages * 4
             > PREFILL_PAGE_TABLE_SMEM_BYTES
         ):
-            expansion = _compressed_expansion(logical_pages, physical_pages, slot)
+            expansion = _compressed_expansion(logical_pages, physical_pages, row_slot)
         else:
             pages = expand_pages(table).reshape(len(table), -1)
         no_cond = (
@@ -2236,7 +2352,7 @@ def _select_blocks(
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             _log_prefill_no_cond(len(query), chunk_tokens, no_cond, indexer_group_base)
         return topk(
-            jnp.pad(query, ((0, 0), (0, 0), (0, width - query.shape[-1]))),
+            jnp.pad(query, ((0, 0), (0, 0), (0, prefill_width - query.shape[-1]))),
             jnp.full(query.shape[:2], query.shape[-1] ** -0.5, jnp.float32),
             cache,
             seq_lens,
@@ -2257,7 +2373,11 @@ def _select_blocks(
             chunk_tokens=chunk_tokens,
             # Prefill keeps the BF16-view key read; strided keys are decode-only.
             components=qsa_indexing(
-                ratio - 1, table_expansion=expansion, strided_keys=False
+                ratio - 1,
+                table_expansion=expansion,
+                strided_keys=False,
+                key_lanes=eff_key_lanes,
+                key_lane_offset=eff_lane_offset,
             ),
             # VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY: as the decode flag, for
             # the prefill chunks' rows (short contexts early in a prompt).
@@ -2334,7 +2454,7 @@ def _select_blocks(
                 -max(256, kv_block, decode_kv_block) // (rows * logical_pages)
             )
             chunk_size = min(len(query), decode_query_chunk_size(pool_pages))
-            expansion = _compressed_expansion(logical_pages, physical_pages, slot)
+            expansion = _compressed_expansion(logical_pages, physical_pages, row_slot)
         # VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY: the score rows are sized for
         # max_model_len; select from each row's live prefix only instead of
         # copying the whole row to the SparseCore.
@@ -2377,9 +2497,10 @@ def _select_blocks(
                     # page when the KV block holds whole pool pages (e.g.
                     # VLLM_TPU_QSA_DECODE_KV_BLOCK=3328 = 8 x 13 x 32 keys).
                     coalesce_entries=_OPTIONS["VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"],
-                    key_lanes=key_lanes,
+                    key_lanes=eff_key_lanes,
                     dense_step=envs.VLLM_TPU_QSA_INDEXER_DENSE_STEP,
                     tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
+                    key_lane_offset=eff_lane_offset,
                 ),
                 decode_passes=not mixed_only,
                 hoist_step_metadata=_OPTIONS["VLLM_TPU_QSA_INDEXER_HOIST_META"],
@@ -2648,6 +2769,12 @@ def qsa_cache_writes(
             **({"dcp": compressed_dcp} if compressed_dcp is not None else {}),
             **({"step_plan": step_plan} if step_plan is not None else {}),
         )
+        _, comp_lane_offset, comp_lane_width = compressed_slot_layout(
+            pool,
+            compressed_slot,
+            compress_ratio,
+            key_width=completed.shape[-1],
+        )
         pool = fused_layer_write(
             pool,
             main_rows=main_slot_rows(rows_packed, main_slot)
@@ -2672,6 +2799,8 @@ def qsa_cache_writes(
             run_starts=starts[:-1],
             run_lengths=starts[1:] - starts[:-1],
             run_length=max_query_len,
+            comp_lane_offset=comp_lane_offset,
+            comp_lane_width=comp_lane_width,
             **({"step_plan": step_plan} if step_plan is not None else {}),
         )
         pool = write_ring_and_tags(

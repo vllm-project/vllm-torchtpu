@@ -163,6 +163,7 @@ def qsa_indexing(
     key_lanes: int = 0,
     dense_step: bool = False,
     tail_skip: int = 0,
+    key_lane_offset: int = 0,
 ) -> StreamIndexComponents:
     from .. import envs
 
@@ -177,4 +178,5 @@ def qsa_indexing(
         key_lanes,
         dense_step,
         tail_skip,
+        key_lane_offset,
     )
