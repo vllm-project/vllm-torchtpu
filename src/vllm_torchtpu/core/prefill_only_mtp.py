@@ -43,7 +43,10 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
+from vllm_torchtpu.core.pp_chunk_scheduler import (
+    TpuPipelineChunkScheduler,
+    _prefill_end,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -90,9 +93,9 @@ def install_prompt_end_cut(scheduler: Scheduler) -> None:
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
-        # Same prefill end as vLLM's split: resumed requests replay their
-        # output tokens as prompt.
-        if start < max(request.num_prompt_tokens, request.num_tokens - 1):
+        # Same prefill end as vLLM's split and the chunk scheduler: resumed
+        # requests replay their output tokens as prompt.
+        if start < _prefill_end(request):
             num_new_tokens = min(num_new_tokens, request.num_tokens - start)
         if needs_split:
             return split(
