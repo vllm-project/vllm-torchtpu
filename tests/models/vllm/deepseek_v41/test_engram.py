@@ -310,6 +310,17 @@ def test_ngram_hash_state_ensure_cache_and_empty_inputs(
     cache_before = state._cache
     assert state.ensure_cache() and state._cache is cache_before
 
+    # Graph memory profiling binds a smaller KV cache first: a new tensor at the
+    # same block size must reallocate. Keep the old tensor alive so the identity
+    # check, not a dead weakref, decides.
+    old_kv_cache = state.swa_cache_module.kv_cache
+    state.swa_cache_module = SimpleNamespace(
+        block_size=8, kv_cache=torch.zeros((5, 8, 16), dtype=torch.bfloat16)
+    )
+    assert state.ensure_cache() and state._cache is not cache_before
+    assert state._cache.numel() == 5 * 8 + 1
+    del old_kv_cache
+
     # block_size comes from the SWA module, never from kv_cache.shape: the bound
     # tensor may be the overlaid CSA page `[num_pages, page_size, 4, 128]`.
     state.swa_cache_module = SimpleNamespace(
@@ -336,6 +347,7 @@ def test_ngram_hash_state_ensure_cache_and_empty_inputs(
     # Empty kv_cache falls back to swa_cache_module.block_size.
     state.swa_cache_module = SimpleNamespace(block_size=32, kv_cache=torch.tensor([]))
     assert not state.ensure_cache() and state.block_size == 32
+    assert state._cache is None and state._kv_cache_ref is None
 
     empty_ids = torch.empty((0,), dtype=torch.int32)
     z_lb = torch.zeros((1, 3), dtype=torch.int32)

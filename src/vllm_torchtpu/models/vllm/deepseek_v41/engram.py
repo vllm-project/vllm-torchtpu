@@ -343,7 +343,8 @@ class NgramHashState(upstream.NgramHashState):
         token_count = input_ids.numel()
         mapped_batch: Tensor | None = None
         if token_count > 0 and self.use_slot_cache:
-            assert self._cache is not None and slot_mapping is not None
+            assert slot_mapping is not None, "use_slot_cache needs slot_mapping"
+            assert self._cache is not None, "call ensure_cache() before forward()"
             slots = slot_mapping[:token_count]
             mapped_raw = self.token_map.index_select(0, input_ids.int())
             mapped_batch = mapped_raw.masked_fill(dead_mask, upstream.DEAD_ID)
@@ -353,7 +354,8 @@ class NgramHashState(upstream.NgramHashState):
         def fallback_slot_lookup(past: Tensor, reqs: Tensor, window: Tensor) -> Tensor:
             if not self.use_slot_cache:
                 return torch.full_like(window, self.pad_id)
-            assert self._cache is not None and block_table is not None
+            assert block_table is not None, "use_slot_cache needs block_table"
+            assert self._cache is not None, "call ensure_cache() before forward()"
             block_size = self.block_size
             num_rows, num_cols = block_table.shape
             # Real slots only; the trailing dummy slot is never read.
