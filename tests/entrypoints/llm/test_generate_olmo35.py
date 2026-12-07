@@ -22,6 +22,11 @@ and the latent MoE.
 
 The config keeps the production layer pattern at four layers: three KDA
 layers then a full-attention one, a dense FFN first and latent MoE after.
+It runs twice: with an `olmo35` config and with the same model in Ai2's
+release format (`model_type: olmo3moe`, `Olmo3MoeForCausalLM`, an auto_map to
+remote code that is not there), which must load without trust_remote_code
+and pick up the same config hook.
+
 No checkpoint or tokenizer is needed: the config is saved locally, the
 weights are random and the prompts are token ids, so only that the model
 runs is checked, not what it says.
@@ -31,6 +36,9 @@ Run with: pytest tests/entrypoints/llm/test_generate_olmo35.py -v
 The engine runs in a spawned process and needs the TPU free, so the module is
 marked to run before the in-process TPU tests (tests/conftest.py).
 """
+
+import json
+import math
 
 import pytest
 from vllm import LLM, SamplingParams
@@ -47,9 +55,55 @@ NUM_PROMPTS = 4
 MAX_TOKENS = 8
 
 
-@pytest.fixture(scope="module")
-def tiny_olmo35(tmp_path_factory: pytest.TempPathFactory) -> str:
-    model_dir = tmp_path_factory.mktemp("tiny-olmo35")
+# The small model in Ai2's release format (`model_type: olmo3moe`). The
+# auto_map points at Ai2's remote code, which is not there: the registered
+# config class must be used instead.
+_AI2_CONFIG = {
+    "architectures": ["Olmo3MoeForCausalLM"],
+    "model_type": "olmo3moe",
+    "auto_map": {
+        "AutoConfig": "configuration_olmo3moe.Olmo3MoeConfig",
+        "AutoModelForCausalLM": "modeling_olmo3moe.Olmo3MoeForCausalLM",
+    },
+    "vocab_size": 1024,
+    "hidden_size": 512,
+    "num_hidden_layers": 4,
+    "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 128,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 2,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 256,
+    "linear_allow_neg_eigval": True,
+    "dense_layers_indices": [0],
+    "dense_mlp_intermediate_size": 1024,
+    "shared_expert_intermediate_size": 256,
+    "moe_intermediate_size": 256,
+    "latent_moe_dim": 256,
+    "n_routed_experts": 8,
+    "num_experts_per_tok": 2,
+    "max_position_embeddings": 2048,
+    "rms_norm_eps": 1e-6,
+    "embed_scale": math.sqrt(512),
+    "embed_norm": True,
+    "use_peri_ln": True,
+    "use_rope": False,
+    "use_head_qk_norm": True,
+    "qk_norm_per_head_gains": True,
+    "scalable_softmax": True,
+    "attention_gate_type": "elementwise",
+    "sliding_window": 4096,
+}
+
+
+@pytest.fixture(scope="module", params=["olmo35", "olmo3moe"])
+def tiny_olmo35(request, tmp_path_factory: pytest.TempPathFactory) -> str:
+    model_dir = tmp_path_factory.mktemp(f"tiny-{request.param}")
+    if request.param == "olmo3moe":
+        (model_dir / "config.json").write_text(json.dumps(_AI2_CONFIG))
+        return str(model_dir)
     config = Olmo35Config(
         vocab_size=1024,
         hidden_size=512,
