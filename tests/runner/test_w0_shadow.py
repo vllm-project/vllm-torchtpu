@@ -178,7 +178,7 @@ def _w0(f: Fixture, schedule):
     w.keys = None
     w.watch = w0_step.w0_check.StepWatch()
     w.times = w0_step.w0_check.ProgramTimes()
-    w.binding = SimpleNamespace(ratio=4)
+    w.binding = SimpleNamespace(ratio=4, rows=T)
 
     def fill_program(indices, read, context_lens, positions, valid):
         t = w0_tables.fill_tables(
@@ -770,3 +770,13 @@ def test_pieces_time_the_front_fill_and_program_call_apart(monkeypatch, cpu):
     assert t["call"][1] <= t["stock"][0]
     assert w.verdicts == [(1, True, None)]
     assert torch.equal(f.pool, f.stock_only())
+
+
+def test_sink_compare_never_reads_past_the_steps_rows(monkeypatch, cpu):
+    """Flash Ruling 167 L799: the sink row past the step's last has no writer;
+    the compare reads the step's rows only."""
+    f = Fixture(PAGES_OK)
+    w = _w0(f, Schedule())
+    w.binding = SimpleNamespace(ratio=4, rows=T - 1)
+    with pytest.raises(RuntimeError, match="past the step's"):
+        _run(f, w, monkeypatch, cpu)

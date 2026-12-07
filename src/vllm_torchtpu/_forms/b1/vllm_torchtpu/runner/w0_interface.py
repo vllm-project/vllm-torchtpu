@@ -340,6 +340,9 @@ class Program(Protocol):
     # (runner/w0_check.py ``FinLive``; Flash Ruling 148 L711); None for a
     # program that returns no ex.fin.
     fin_live: Any
+    # Its protocol-reset flags, (scratch operand, bad start value) each (Flash
+    # Ruling 167 L798); empty when it names none.
+    reset_flags: tuple
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -567,6 +570,7 @@ class TestDoubleProgram:
     stored_layout = None
     cap_refusal = None
     fin_live = None
+    reset_flags = ()
     rank_order = None
 
     def __init__(

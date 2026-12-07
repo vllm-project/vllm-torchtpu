@@ -1440,6 +1440,7 @@ def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
 
     monkeypatch.setattr(runner_pkg, "tpu_runner", tr, raising=False)
     w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=())
     hashed = []
     w.log_hash = lambda: hashed.append(1)
     batches = []
@@ -1485,3 +1486,54 @@ def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
     (line,) = lines
     assert "shadow steps 2 (fail 1, plant missed 0; the serving ones" in line
     assert "warm-up shadow steps 16 apart, their compare not read" in line
+
+
+def test_reset_flags_from_the_sidecar_and_the_arm_check():
+    """Flash Ruling 167 L798: protocol-reset flags (operand, bad start value)
+    are zeros at bind; the program is not armed while one holds its bad value."""
+    from vllm_torchtpu.runner import w0_program
+
+    assert w0_program.reset_flags_of(None) == ()
+    flags = w0_program.reset_flags_of(
+        [{"operand": "qsai_tcflag", "bad": 1}, {"operand": "qsai_scflag", "bad": 1}]
+    )
+    assert flags == (("qsai_tcflag", 1), ("qsai_scflag", 1))
+    with pytest.raises(RuntimeError, match="reset_flags entry"):
+        w0_program.reset_flags_of([{"operand": "x"}])
+    w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=flags)
+    w.ops = SimpleNamespace(
+        scratch={
+            "qsai_tcflag": torch.zeros(1024, dtype=torch.int32),
+            "qsai_scflag": torch.zeros(1024, dtype=torch.int32),
+        }
+    )
+    w.check_reset_flags("after warm-up")
+    w.ops.scratch["qsai_scflag"][7] = 1
+    with pytest.raises(RuntimeError, match="qsai_scflag: 1 words at 1"):
+        w.check_reset_flags("after warm-up")
+    w.program = SimpleNamespace(reset_flags=(("qsai_other", 1),))
+    with pytest.raises(RuntimeError, match="not a scratch operand"):
+        w.check_reset_flags("after warm-up")
+
+
+def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
+    """Flash Ruling 167 L798 addition 1: after a device error in a W0 call the
+    step goes to stock, and every later step too; a warm-up error still
+    reaches the warm-up."""
+    w = _w0("serve", Schedule(first=0, every=0, readback=0))
+
+    def fail(*a):
+        raise RuntimeError("TPU halted")
+
+    w._program_step = fail
+    assert _route(w) == (False, None)
+    assert w.watch.dead and "TPU halted" in w.watch.disarmed
+    assert w.counts["serving"]["stock:device_error"] == 1
+    assert _route(w) == (False, None)
+    assert w.counts["serving"]["stock:disarmed"] == 1
+    w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w2._program_step = fail
+    with pytest.raises(RuntimeError, match="TPU halted"):
+        _route(w2, phase="warmup")
+    assert not w2.watch.dead

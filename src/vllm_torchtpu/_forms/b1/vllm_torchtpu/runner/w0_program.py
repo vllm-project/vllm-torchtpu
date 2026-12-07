@@ -485,6 +485,7 @@ class StepServeProgram:
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
+        self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
             raise W0ProgramError(
                 f"the stored module returns ex.fin and its sidecar states no "
@@ -1005,6 +1006,13 @@ META_CAPS_KEY = "meta_caps"
 # lane 1 by default) or {"form": "live_count"[, "lane": n]} (lane n of row 0
 # is the live row count).
 FIN_LIVE_KEY = "fin_live"
+# The sidecar's protocol-reset flags (Flash Ruling 167 L798): [{"operand":
+# name, "bad": value}], scratch operands that carry a value from one call to
+# the next by design (the hand-off flags); a flag holding its bad value when
+# the program is armed would halt a core. The engine zeroes them at bind and
+# refuses to arm while any holds its bad value; it neither checks them a call
+# nor saves them on a shadow step.
+RESET_FLAGS_KEY = "reset_flags"
 FIN_LIVE_FORMS = ("live_mask", "live_count")
 # The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
 # "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
@@ -1032,6 +1040,16 @@ def cap_refusal_of(spec: dict | None):
     if form == "dropped_lane":
         return CapRefusal(dropped_lane=int(spec.get("lane", META_DROPPED)))
     raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
+
+
+def reset_flags_of(spec: list | None) -> tuple[tuple[str, int], ...]:
+    """The sidecar's protocol-reset flags as (operand, bad start value)."""
+    out = []
+    for f in spec or ():
+        if not isinstance(f, dict) or "operand" not in f or "bad" not in f:
+            raise W0ProgramError(f"the sidecar's {RESET_FLAGS_KEY} entry {f!r}")
+        out.append((str(f["operand"]), int(f["bad"])))
+    return tuple(out)
 
 
 def fin_live_of(spec: dict | None):

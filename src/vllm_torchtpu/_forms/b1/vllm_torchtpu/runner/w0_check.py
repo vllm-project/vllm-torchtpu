@@ -585,6 +585,9 @@ class StepWatch:
 
     refusal: CapRefusal | None = None
     fin_live: FinLive | None = None
+    # A device error in a W0 call (Flash Ruling 167 L798): the program stays
+    # disarmed for the life of the process and is never armed again.
+    dead: bool = False
     # Whether this rank logs the rowfinite rows (rank 0: the flags are the
     # same on every rank, which each check ex.fin's liveness).
     name_rows: bool = True
@@ -616,6 +619,14 @@ class StepWatch:
     def _saw(self, why: str) -> None:
         if self.seen is None:
             self.seen = why
+
+    def device_error(self, why: str) -> None:
+        """Disarms the program for the life of the process after a device error
+        in one of its calls, on this rank at once (the call did not finish, so
+        the ranks cannot agree first)."""
+        self.dead = True
+        if self.disarmed is None:
+            self.disarmed = f"device error in a W0 call: {why}"
 
     def push(
         self, step: int, phase: str, req_ids, window: int, meta, rowfinite

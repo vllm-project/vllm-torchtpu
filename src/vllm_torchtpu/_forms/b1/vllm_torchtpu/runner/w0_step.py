@@ -1264,6 +1264,11 @@ class W0:
         check_mesh_order(self.mesh_order, program.rank_order)
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
+        if self.watch.dead:
+            raise RuntimeError(
+                f"{ENV}: a device error in an earlier W0 call: W0 is not armed again "
+                "in this process"
+            )
         if int(tp.rank_in_group) == 0:
             stored = program.stored_layout
             diff = layout_differences(self.layout, stored)
@@ -1836,6 +1841,25 @@ class W0:
         if self.watch.disarmed is not None:
             self._count(d.phase, "stock:disarmed")
             return False, None
+        try:
+            return self._program_step(
+                runner, input_ids, positions, model_kwargs, d, shadow
+            )
+        except Exception as e:
+            if d.phase == "warmup":
+                raise
+            self.watch.device_error(f"{type(e).__name__}: {e}")
+            logger.exception(
+                "q38 W0 disarmed for the life of the process: %s; stock serves "
+                "this step and every later one",
+                self.watch.disarmed,
+            )
+            self._count(d.phase, "stock:device_error")
+            return False, None
+
+    def _program_step(self, runner, input_ids, positions, model_kwargs, d, shadow):
+        """The step through the program: a shadow step, or a served one with
+        its read-back when due."""
         if shadow:
             out = self._shadow_step(runner, input_ids, positions, model_kwargs, d)
             if out is None:
@@ -2111,6 +2135,14 @@ class W0:
         )
         self._drain()
         live_rows = d.num_reqs * (self.k + 1)
+        # The program's sink row past the step's last (pad request 64's, row
+        # 256) has no writer and varies between calls (Flash Ruling 167 L799):
+        # the check reads the step's rows only.
+        if int(sink_w.shape[0]) > int(self.binding.rows):
+            raise RuntimeError(
+                f"{ENV}: the sink compare would read {int(sink_w.shape[0])} rows, past "
+                f"the step's {int(self.binding.rows)}"
+            )
         verdict = w0_check.shadow_verdict(
             mixed=(_host(mixed_w, live_rows), _host(mixed_s, live_rows)),
             streams=(_host(streams_w, live_rows), _host(streams_s, live_rows)),
@@ -2291,6 +2323,7 @@ class W0:
                 runner._warmup_spec_batch(r, small, short=True, **kw)
         counts = dict(sorted(self.counts["warmup"].items()))
         logger.info("q38 W0 warm-up steps %s", counts)
+        self.check_reset_flags("after warm-up")
         # The runner's spec warm-up logs a failed batch and goes on, so a step
         # model that raises would leave W0 armed with nothing compiled.
         if not any(not k.startswith("stock:") for k in counts):
@@ -2299,6 +2332,27 @@ class W0:
                 "shadow lines and spec-decode warm-up errors above say why"
             )
         self.log_hash()
+
+    def check_reset_flags(self, when: str) -> None:
+        """Refuses to arm while a protocol-reset flag holds its bad start value
+        (Flash Ruling 167 L798: a 1 at a step's start halts a core). The flags
+        are zeros at bind; this reads them where the program is armed for
+        serving, never a call."""
+        flags = self.program.reset_flags
+        bad = []
+        for name, value in flags:
+            t = self.ops.scratch.get(name)
+            if t is None:
+                raise RuntimeError(
+                    f"{ENV}: the program's reset flag {name} is not a scratch operand"
+                )
+            n = int((t == value).sum().item())
+            if n:
+                bad.append(f"{name}: {n} words at {value}")
+        if bad:
+            raise RuntimeError(f"{ENV}: reset flags {when}: " + "; ".join(bad))
+        if flags and (self.tp is None or int(self.tp.rank_in_group) == 0):
+            logger.info("q38 W0 reset flags %s: %s clear", when, [n for n, _ in flags])
 
     def log_hash(self) -> None:
         import vllm.envs as venvs
