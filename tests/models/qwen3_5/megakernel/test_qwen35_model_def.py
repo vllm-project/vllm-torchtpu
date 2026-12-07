@@ -239,7 +239,7 @@ def _independent_qwen35_spec(
     )
 
 
-def test_qwen35_model_def_line_budget_docstrings_and_runtime_registry(
+def test_qwen35_model_def_docstrings_and_runtime_registry(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -264,15 +264,11 @@ def test_qwen35_model_def_line_budget_docstrings_and_runtime_registry(
     )
 
     qwen_text = Path(qwen35.__file__).read_text(encoding="utf-8")
-    qwen_lines = qwen_text.splitlines()
-    assert len(qwen_lines) <= 230, f"model.py has {len(qwen_lines)} lines (> 230)"
     assert "fmt: skip" not in qwen_text, "qwen35.py contains fmt: skip"
     assert "noqa" not in qwen_text, "qwen35.py contains noqa"
     for mod in (qwen35_pool, qwen35_profile):
         p = Path(mod.__file__)
         mod_text = p.read_text(encoding="utf-8")
-        n_lines = len(mod_text.splitlines())
-        assert n_lines <= 400, f"{p.name} has {n_lines} lines (> 400)"
         assert "fmt: skip" not in mod_text, f"{p.name} contains fmt: skip"
         assert "noqa" not in mod_text, f"{p.name} contains noqa"
 

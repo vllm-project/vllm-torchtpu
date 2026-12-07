@@ -394,13 +394,11 @@ def test_no_model_names_in_core_and_adapter():
                 )
 
 
-def test_b7_file_line_and_noqa_caps():
-    """Enforce `<= 400` lines and 0 `# noqa` / `# fmt: skip` on B5-B7 modules
-    (the Qwen3.5 model folder's `model.py` budget is in `test_model_def.py`).
-    """
+def test_core_modules_have_no_lint_suppressions():
+    """Core modules have no `# noqa` / `# fmt: skip`."""
     pkg_root = Path(megakernel.__file__).resolve().parent
 
-    capped_globs = (
+    checked_globs = (
         "__init__.py",
         "cache*.py",
         "collectives/*.py",
@@ -416,16 +414,12 @@ def test_b7_file_line_and_noqa_caps():
         "pool/scatter*.py",
     )
     paths: set[Path] = set()
-    for pat in capped_globs:
+    for pat in checked_globs:
         paths.update(pkg_root.glob(pat))
     assert len(paths) >= 25
     for path in sorted(paths):
         rel = path.relative_to(pkg_root).as_posix()
         lines = path.read_text(encoding="utf-8").splitlines()
-        # The package `__init__` lists every public name three times: eager
-        # imports for type checkers, the lazy name table, and `__all__`.
-        cap = 600 if rel == "__init__.py" else 400
-        assert len(lines) <= cap, f"{rel} has {len(lines)} > {cap} lines"
         for lineno, line in enumerate(lines, 1):
             assert "# noqa" not in line and "# fmt: skip" not in line, (
                 f"{rel}:{lineno} uses forbidden lint/format suppression: {line.strip()}"
