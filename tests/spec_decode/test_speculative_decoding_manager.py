@@ -25,6 +25,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.utils import DraftColumns
 
 
 @pytest.mark.tpu_test
@@ -220,6 +221,32 @@ def test_propose_draft_token_ids_async_spec_returns_device_tensor():
     assert kwargs["return_device"] is True
     assert kwargs["next_tokens_per_chunk"] == ["chunk0"]
     assert kwargs["device_seed"] is None
+
+
+@pytest.mark.parametrize("return_columns", [False, True])
+def test_propose_draft_token_ids_async_spec_forwards_return_columns(return_columns):
+    """`return_columns=True` reaches the drafter and its `DraftColumns` comes
+    back unchanged; with False the drafter gets no `return_columns` kwarg."""
+    manager, _, mock_drafter = _make_manager_with_eagle3_drafter(num_reqs=2)
+    columns = DraftColumns((torch.zeros(4), torch.ones(4)), num_reqs=2)
+    mock_drafter.propose.return_value = columns
+
+    result = manager.propose_draft_token_ids(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output="SO",
+        return_device=True,
+        next_tokens_per_chunk=["chunk0"],
+        return_columns=return_columns,
+    )
+
+    assert result is columns
+    _, kwargs = mock_drafter.propose.call_args
+    if return_columns:
+        assert kwargs["return_columns"] is True
+    else:
+        assert "return_columns" not in kwargs
 
 
 def test_propose_draft_token_ids_async_bootstrap_returns_device_tensor():

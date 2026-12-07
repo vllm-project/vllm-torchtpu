@@ -330,6 +330,26 @@ def test_draft_forward_buckets_are_the_ones_precompile_warms(
     assert draft_sizes == buckets
 
 
+@pytest.mark.parametrize(
+    ("lockstep", "num_reqs", "rows"),
+    [
+        # A chunk's own draft bucket over block_size 8: 8 tokens -> 16.
+        (False, 1, [2]),
+        (False, 3, [4]),
+        (False, 16, [16]),
+        # EP-DP lockstep sizes the draft to the DP-wide count, >= num_reqs.
+        (True, 3, [4, 8, 16]),
+        # Past a full chunk no one-chunk step drafts.
+        (False, 17, []),
+    ],
+)
+def test_draft_row_buckets(lockstep, num_reqs, rows):
+    proposer = _make_precompile_proposer([16, 32, 64], num_reqs_max_model_len=16)
+    proposer.runner._dp_lockstep_enabled = lambda: lockstep
+
+    assert proposer.draft_row_buckets(num_reqs) == rows
+
+
 def test_profile_draft_ms_keeps_the_faster_run(monkeypatch):
     proposer = _make_precompile_proposer([16, 32, 64], num_reqs_max_model_len=4)
     draft_forward = mock.MagicMock()
