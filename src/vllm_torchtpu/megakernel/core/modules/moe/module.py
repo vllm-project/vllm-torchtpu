@@ -50,7 +50,14 @@ from .decls import (
     resolve_moe_binding,
     validate_moe_options,
 )
-from .experts import expert, experts_piped, experts_piped_ep, swiglu_bf16
+from .experts import (
+    ar0s_supported,
+    expert,
+    experts_ar0s,
+    experts_piped,
+    experts_piped_ep,
+    swiglu_bf16,
+)
 from .params import (
     MAX_SEEN_EXPERTS,
     MoEDebug,
@@ -422,6 +429,8 @@ class MoEModule(Module):
                     experts_piped_ep_rb(m, l, n_hit)
                 elif PIPE_EP:
                     experts_piped_ep(m, l, n_hit)
+                elif ar0s_supported(mp) and ctx.extra.get("_hxs_ar0s") is not None:
+                    experts_ar0s(m, l, n_hit, ctx.extra["_hxs_ar0s"])
                 else:
                     lax.fori_loop(0, n_hit, functools.partial(expert, m, l), 0)
         return scr["part"][...]
