@@ -33,9 +33,11 @@ import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.logits_head import (
+    FP8,
     SLICE_TILE,
     logits_head_slice,
     logits_head_slice_records,
+    quantize_rows,
 )
 from vllm_torchtpu.kernels.markov_sampling import reduce_candidates, slot_candidates
 
@@ -62,18 +64,8 @@ def _gather_rows(x: jax.Array, world: int) -> jax.Array:
     return jax.lax.all_to_all(copies, AXIS, 0, 0, tiled=True)
 
 
-FP8 = jnp.float8_e4m3fn
 # Bytes after an FP8 row in the row exchange: its scale, then int32 params.
 _ROW_TAIL = 128
-
-
-def quantize_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """[n, K] -> FP8 rows and their [n, 1] float32 scales (row max |x| over
-    the FP8 maximum; 1 for a zero row)."""
-    x = x.astype(jnp.float32)
-    scale = jnp.max(jnp.abs(x), axis=1, keepdims=True) / float(jnp.finfo(FP8).max)
-    scale = jnp.where(scale == 0.0, 1.0, scale)
-    return (x / scale).astype(FP8), scale
 
 
 def _pack_fp8_rows(x: jax.Array, params: jax.Array | None = None) -> jax.Array:

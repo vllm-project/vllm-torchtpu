@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_DRAFT_VP_PICKS: bool = False
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: bool = False
+    TPU_DEEPSEEK_V41_FP8_LM_HEAD: bool = False
     TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -738,6 +739,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampled draws and the DSpark drafts (not bit-exact).
     "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8": env_bool(
         "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8", default=False
+    ),
+    # Hold the whole (replicated) LM head in FP8 (e4m3, one scale per
+    # vocabulary row) and multiply it with per-row FP8 rows
+    # (models/vllm/deepseek_v41/common/fp8_head.py): the target's and DSpark's
+    # draft logits each read half the bytes. Changes the logits (not
+    # bit-exact). Exclusive with the vocabulary-parallel heads.
+    "TPU_DEEPSEEK_V41_FP8_LM_HEAD": env_bool(
+        "TPU_DEEPSEEK_V41_FP8_LM_HEAD", default=False
     ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows

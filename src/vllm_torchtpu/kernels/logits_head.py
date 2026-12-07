@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Linear LM heads with full-K weight tiles: BF16 logits from BF16 (or, for
-the vocabulary slices, scaled FP8) operands."""
+"""Linear LM heads with full-K weight tiles: BF16 logits from BF16 or scaled
+FP8 operands."""
 
 import functools
 
@@ -28,6 +28,18 @@ SLICE_TILE = 1280
 SLICE_ROWS = (64, 128, 256, 320, 512, 640, 1280)
 SLICE_BLOCK_ROWS = 640
 SLICE_VMEM_LIMIT_BYTES = 56 * 1024 * 1024
+
+
+FP8 = jnp.float8_e4m3fn
+
+
+def quantize_rows(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """[n, K] -> FP8 rows and their [n, 1] float32 scales (row max |x| over
+    the FP8 maximum; 1 for a zero row)."""
+    x = x.astype(jnp.float32)
+    scale = jnp.max(jnp.abs(x), axis=1, keepdims=True) / float(jnp.finfo(FP8).max)
+    scale = jnp.where(scale == 0.0, 1.0, scale)
+    return (x / scale).astype(FP8), scale
 
 
 def is_supported_shape(rows: int, weight_shape: tuple[int, ...]) -> bool:
@@ -117,8 +129,38 @@ def logits_head_slice(
 
     BF16 operands, or FP8 (e4m3) operands with ``scales``: the rows' [rows, 1]
     and the weight rows' [1, vocab] float32 dequantization scales."""
-    rows, width = hidden.shape
     _check_slice_operands(hidden, weight, scales)
+    return _tiles(hidden, weight, scales, tile_start=tile_start, num_tiles=num_tiles)
+
+
+def logits_head_fp8(
+    hidden: jax.Array, weight: jax.Array, weight_scale: jax.Array
+) -> jax.Array:
+    """``hidden @ weight.T`` for an FP8 (e4m3) [vocab, K] W and its [1, vocab]
+    float32 scales: the rows go to FP8 with one scale each and multiply on the
+    FP8 MXU, FP32 accumulation, BF16 logits [rows, vocab]. Any row count: the
+    rows pad to FP8's 32-row tile, past SLICE_BLOCK_ROWS to whole blocks."""
+    rows, width = hidden.shape
+    vocab = weight.shape[0]
+    assert weight.dtype == FP8 and weight.shape[1] == width
+    assert weight_scale.shape == (1, vocab) and vocab % SLICE_TILE == 0
+    unit = 32 if rows <= SLICE_BLOCK_ROWS else SLICE_BLOCK_ROWS
+    padded = -(-rows // unit) * unit
+    hidden_q, hidden_scale = quantize_rows(
+        jnp.pad(hidden, ((0, padded - rows), (0, 0)))
+    )
+    logits = _tiles(
+        hidden_q,
+        weight,
+        (hidden_scale, weight_scale),
+        tile_start=0,
+        num_tiles=vocab // SLICE_TILE,
+    )
+    return logits[:rows]
+
+
+def _tiles(hidden, weight, scales, *, tile_start: int, num_tiles: int) -> jax.Array:
+    rows, width = hidden.shape
     assert (tile_start + num_tiles) * SLICE_TILE <= weight.shape[0]
     tile = SLICE_TILE
     # Past SLICE_BLOCK_ROWS the rows go in blocks, each streaming the weight

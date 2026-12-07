@@ -33,7 +33,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import uniform_num_tokens_across_dp
 from vllm_torchtpu.utils import synchronize_tensors
 
-from ..common import vocab_parallel_head
+from ..common import fp8_head, vocab_parallel_head
 from ..common.mhc import (
     flat_collapse,
     initialize_delayed_mhc,
@@ -1885,6 +1885,11 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 does not support "
                 "reloading weights"
             )
+        if fp8_head.is_fp8(self.lm_head):
+            # The FP8 head replaced the BF16 weight it was quantized from.
+            raise RuntimeError(
+                "TPU_DEEPSEEK_V41_FP8_LM_HEAD=1 does not support reloading weights"
+            )
         loaded = super().load_weights(weights)
         # TPU_DEEPSEEK_V41_ENGRAM_HBM: place the host Engram head shards in HBM
         # before the KV cache is sized from what remains.
@@ -1901,9 +1906,17 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             # Split the LM head over the vocab where it can be (else it stays
             # whole): drop the other ranks' vocab rows before the KV cache is
             # sized, and before the drafter shares this head.
-            vocab_parallel_head.shard_lm_head(
+            sharded = vocab_parallel_head.shard_lm_head(
                 self.lm_head, self.logits_processor, self._vllm_config
             )
+            if envs.TPU_DEEPSEEK_V41_FP8_LM_HEAD:
+                if sharded:
+                    raise ValueError(
+                        "TPU_DEEPSEEK_V41_FP8_LM_HEAD=1 needs the whole LM head; "
+                        "it was split over the vocabulary"
+                    )
+                # Before the drafter shares this head.
+                fp8_head.apply(self.lm_head, self.logits_processor)
         return loaded
 
     def shard_engram_projections(self) -> None:
@@ -1956,6 +1969,10 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                     ),
                 ),
                 (
+                    "TPU_DEEPSEEK_V41_FP8_LM_HEAD is on (the replicated FP8 head)",
+                    envs.TPU_DEEPSEEK_V41_FP8_LM_HEAD,
+                ),
+                (
                     # The DSpark flag is checked when the draft enables its head.
                     "TPU_DEEPSEEK_V41_PALLAS_LOGITS is off (the sharded head is "
                     "the Pallas head)",
@@ -1993,6 +2010,8 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if vocab_parallel_head.is_vocab_parallel(self.lm_head):
             return vocab_parallel_head.logits(self.lm_head, hidden_states)
+        if fp8_head.is_fp8(self.lm_head):
+            return fp8_head.logits(self.lm_head, hidden_states)
         weight = self.lm_head.weight
         processor = self.logits_processor
         # What the processor would compute: the plain BF16 head, no scale, cap,

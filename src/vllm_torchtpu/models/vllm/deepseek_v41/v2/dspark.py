@@ -34,7 +34,7 @@ from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41Mo
 from vllm_torchtpu.layers.core import table_lookup
 from vllm_torchtpu.logger import init_logger
 
-from ..common import vocab_parallel_head
+from ..common import fp8_head, vocab_parallel_head
 from ..common.mhc import (
     collapse,
     initialize_delayed_mhc,
@@ -559,6 +559,8 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             return vocab_parallel_head.logits(
                 self.lm_head, self.model.norm(hidden_states)
             )
+        if fp8_head.is_fp8(self.lm_head):
+            return fp8_head.logits(self.lm_head, self.model.norm(hidden_states))
         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

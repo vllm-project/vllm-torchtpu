@@ -20,6 +20,7 @@ from vllm_torchtpu.kernels import vocab_parallel_head as vph
 from vllm_torchtpu.kernels.logits_head import is_supported_slice
 from vllm_torchtpu.kernels.markov_sampling import supports_group
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.deepseek_v41.common import fp8_head
 
 logger = init_logger(__name__)
 
@@ -248,13 +249,7 @@ class VocabParallelHeads:
         weight = self._slice(lm_weight, self.shard)
         if not self.fp8:
             return (weight,)
-        rows = weight.cpu().float()  # quantized once, on the host
-        fp8_max = torch.finfo(torch.float8_e4m3fn).max
-        scale = rows.abs().amax(dim=1, keepdim=True) / fp8_max
-        scale = torch.where(scale == 0.0, torch.ones_like(scale), scale)
-        quantized = (rows / scale).to(torch.float8_e4m3fn)
-        device = lm_weight.device
-        return quantized.to(device), scale.reshape(1, -1).to(device)
+        return fp8_head.quantize(weight)
 
     def _slice(self, weight: torch.Tensor, rows_out: int) -> torch.Tensor:
         """This rank's ``shard`` rows of a [vocab, width] head, zero-padded to
