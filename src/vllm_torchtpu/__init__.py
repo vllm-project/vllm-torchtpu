@@ -784,6 +784,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
 
     patch_registry.apply("engine_core")
+    from vllm_torchtpu.unread_switches import log_unread_switches
+
+    log_unread_switches()
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
