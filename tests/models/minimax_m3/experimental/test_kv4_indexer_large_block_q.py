@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_indexer
 
 ENV = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
@@ -31,15 +31,15 @@ ENV = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
 def test_large_block_q_selection(monkeypatch):
     fp4 = jnp.zeros((2, 17, 4, 128), jnp.uint8)
     fp8 = jnp.zeros((2, 32, 4, 128), jnp.float8_e4m3fn)
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert envs.TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q == 0
     assert msa_indexer.kv4_large_block_q(fp4, 8192, 512) == 512
-    monkeypatch.setenv(ENV, "1024")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1024")
     assert msa_indexer.kv4_large_block_q(fp4, 8192, 512) == 1024
     assert msa_indexer.kv4_large_block_q(fp4, 2047, 512) == 512  # short step
     assert msa_indexer.kv4_large_block_q(fp8, 8192, 512) == 512  # fp8 cache
     for bad in ("100", "64"):  # not a multiple of 8; transposed-size tiles
-        monkeypatch.setenv(ENV, bad)
+        monkeypatch.setitem(settings.ACTIVE, ENV, bad)
         with pytest.raises(ValueError):
             msa_indexer.kv4_large_block_q(fp4, 8192, 512)
 
@@ -55,9 +55,9 @@ def test_candidates_bitwise(dcp, g, wide, monkeypatch):
     monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
     rng, num_tokens, meta = t._setup(40 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     ref_caches, ref = t._full(layer, meta, dcp)
-    monkeypatch.setenv(ENV, str(wide))
+    monkeypatch.setitem(settings.ACTIVE, ENV, str(wide))
     assert msa_indexer.kv4_large_block_q(layer["index"][0], g * num_tokens, 512) == wide
     caches, cands = t._full(layer, meta, dcp)
     assert np.isfinite(np.asarray(ref)).any()

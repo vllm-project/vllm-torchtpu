@@ -115,36 +115,48 @@ def test_int4_msa_cache_profile():
             plan.selected(_config(kv_cache_dtype=kv, additional=int4), "msa_cache")
 
 
-_GLOBAL_READS = re.compile(
-    r"os\.environ|os\.getenv|\bgetenv\(|import envs\b|\benvs\.[A-Z_]"
-    r"|vllm\.envs|additional_config"
-)
+_ENV_READS = re.compile(r"os\.environ|os\.getenv|\bgetenv\(")
 
 
-# Reads of the served reference config: its flags through the experimental
-# envs module, and the additional_config keys the reference code reads
-# (index-cache sharding, main's MoE keys in the forked MoE method).
-_ENV_MODULE_READ = re.compile(
-    r"\b(?:tpu_)?envs\.[A-Z][A-Z0-9_]+|import envs\b|\benvs\b,|additional_config"
-)
-
-
-def test_experimental_reads_no_global_switches():
-    """Only plan.py reads additional_config (model_plan); nothing reads env
-    except the served reference config's flags: the experimental envs module
-    and the reads marked ``experimental-env-read`` (kept on this branch with
-    the reference's names, parsers and defaults; likewise its
-    additional_config reads)."""
+def test_experimental_reads_no_environment():
+    """The tier reads no environment variable: its settings come from
+    `settings` (served values, profile changes). The one read left is vLLM's
+    own routing-simulation flag through vllm.envs (moe_routing.py)."""
     offenders = []
     for path in sorted(_EXPERIMENTAL.rglob("*.py")):
-        if path.name == "plan.py" or path == _EXPERIMENTAL / "envs.py":
-            continue
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
-            if "experimental-env-read" in line:
-                continue
-            code = line.split("#", 1)[0]
-            if _ENV_MODULE_READ.search(code):
-                continue
-            if _GLOBAL_READS.search(code):
+            if _ENV_READS.search(line.split("#", 1)[0]):
                 offenders.append(f"{path.relative_to(_EXPERIMENTAL)}:{lineno}")
     assert not offenders, offenders
+
+
+def test_settings_follow_the_profile():
+    """The default profile serves the r5 values; agentx-c4 changes some and
+    drops others back to their parser defaults; every name is a setting the
+    tier reads."""
+    from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
+
+    try:
+        settings.configure(plan.profile_name(_config()))
+        assert settings.ACTIVE == settings.SERVED
+        assert envs.TPU_MINIMAX_M3_SP_MODE == "full"
+        assert envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES == 3145728
+        c4 = _config(additional={"model_plan": {"profile": "agentx-c4"}})
+        settings.configure(plan.profile_name(c4))
+        assert envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES == 589824
+        assert "TPU_MINIMAX_M3_SP_QRS" not in settings.ACTIVE
+        assert envs.TPU_MINIMAX_M3_SP_QRS is False
+    finally:
+        settings.ACTIVE.clear()
+    sources = "".join(
+        p.read_text()
+        for p in sorted(_EXPERIMENTAL.rglob("*.py"))
+        if p.name != "settings.py"
+    )
+    names = set(settings.SERVED)
+    for changes in settings.PROFILE_SETTINGS.values():
+        names |= set(changes)
+    assert all(
+        name in envs.environment_variables or f'"{name}"' in sources for name in names
+    )
+    assert set(settings.PROFILE_SETTINGS) <= set(plan.PROFILES)

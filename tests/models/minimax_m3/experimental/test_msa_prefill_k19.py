@@ -29,6 +29,7 @@ from tests.models.minimax_m3.experimental.test_msa_prefill_k1 import (  # noqa: 
     D,
     make,
 )
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
     msa_dcp_heads,
@@ -44,16 +45,16 @@ ENV = L.K19_ENV
 def served(monkeypatch):
     monkeypatch.setattr(L, "MAX_FREE", True)
     monkeypatch.setattr(L, "MXU_MASK", True)
-    monkeypatch.setenv(L.K1_ENV, "1")
-    monkeypatch.setenv(L.K16_ENV, "1")
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setitem(settings.ACTIVE, L.K1_ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, L.K16_ENV, "1")
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     jax.clear_caches()
 
     def set_k19(spec):
         if spec is None:
-            monkeypatch.delenv(ENV, raising=False)
+            monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
         else:
-            monkeypatch.setenv(ENV, spec)
+            monkeypatch.setitem(settings.ACTIVE, ENV, spec)
         jax.clear_caches()
 
     yield set_k19
@@ -61,7 +62,7 @@ def served(monkeypatch):
 
 
 def test_levers_parse(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert L.k19_levers() == frozenset()
     assert L.k19_levers("0") == frozenset()
     assert L.k19_levers("1") == {"k19", "k19:bq4", "k19:pq"}
@@ -71,10 +72,12 @@ def test_levers_parse(monkeypatch):
 
 
 def test_hp_block_q(monkeypatch):
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024")
-    monkeypatch.setenv(ENV, "pk+bq4")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024"
+    )
+    monkeypatch.setitem(settings.ACTIVE, ENV, "pk+bq4")
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["block_q"] == 4
-    monkeypatch.setenv(ENV, "pk")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "pk")
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["block_q"] == 8
 
 

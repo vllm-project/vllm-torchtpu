@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_indexer
 
 ENV = "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT"
@@ -28,13 +28,13 @@ BQ = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
 
 
 def test_parse(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert envs.TPU_MINIMAX_M3_INDEXER_PREFILL_OPT == ""
     assert msa_indexer.prefill_opt() == msa_indexer.PrefillOpt()
-    monkeypatch.setenv(ENV, "unpair+chunk16")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "unpair+chunk16")
     assert msa_indexer.prefill_opt() == msa_indexer.PrefillOpt(unpair=True, chunk=16)
     for bad in ("chunk3", "pair", "chunk128"):
-        monkeypatch.setenv(ENV, bad)
+        monkeypatch.setitem(settings.ACTIVE, ENV, bad)
         with pytest.raises(ValueError):
             msa_indexer.prefill_opt()
 
@@ -54,10 +54,10 @@ def test_candidates_bitwise(dcp, g, opt, monkeypatch):
     monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
     rng, num_tokens, meta = t._setup(40 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
-    monkeypatch.setenv(BQ, "128")
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setitem(settings.ACTIVE, BQ, "128")
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     ref_caches, ref = t._full(layer, meta, dcp)
-    monkeypatch.setenv(ENV, opt)
+    monkeypatch.setitem(settings.ACTIVE, ENV, opt)
     caches, cands = t._full(layer, meta, dcp)
     assert np.isfinite(np.asarray(ref)).any()
     np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))

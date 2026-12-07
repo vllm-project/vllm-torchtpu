@@ -32,7 +32,10 @@ from vllm_torchtpu.layers.adapter import token_padding  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental import (
     attention as attn_mod,  # noqa: E402
 )
-from vllm_torchtpu.models.minimax_m3.experimental import envs  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental import (
+    envs,  # noqa: E402
+    settings,
+)
 from vllm_torchtpu.models.minimax_m3.experimental import model as mm  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental.collectives import (
     pallas_all_reduce,  # noqa: E402, E501
@@ -146,7 +149,7 @@ def test_ffn_pieces_gate():
 
 def test_pieces_env_defaults(monkeypatch):
     for key, default in _PIECES_ENV.items():
-        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, key, raising=False)
         assert envs.environment_variables[key]() == default, key
 
 

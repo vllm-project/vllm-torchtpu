@@ -28,6 +28,7 @@ from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
     tp_all_reduce as flat,  # noqa: E402,
 )
@@ -141,7 +142,9 @@ def test_ag_mode_is_bitwise_flat(
 ):
     """Mode "ag" keeps the flat reduce-scatter: the same bits as
     tp_all_reduce, with chunks owned by mesh index in any mesh order."""
-    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d)
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d
+    )
     parts = _random_parts(rows, 2048, seed=rows)
     got = _run(parts, order, direct_rows, "ag")
     want = _run(parts, order, direct_rows, "flat")
@@ -170,7 +173,9 @@ def test_full_mode_bits(interpret, monkeypatch, early_d2d, order, rows, direct_r
     """Mode "full" bit for bit: each chip's pair sum rounded to bf16, then the
     4 pair sums added in chip order in f32 and rounded once. Both peer orders
     (TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D) give these bits."""
-    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d)
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D", early_d2d
+    )
     parts = _random_parts(rows, 2048, seed=rows + 1)
     got = _run(parts, order, direct_rows, "full")
     devs = _devices(order)
@@ -249,7 +254,9 @@ def test_flag_default_off(monkeypatch):
     par = pytest.importorskip(
         "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
     )
-    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", raising=False
+    )
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS == 0
     assert par._hier_table(None, 8, 6144) is None
 
@@ -269,5 +276,5 @@ def test_r5c2_variants_default_off(monkeypatch):
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_EARLY_D2D",
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_COST_ESTIMATE",
     ):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, name, raising=False)
         assert getattr(hier.envs, name) is False

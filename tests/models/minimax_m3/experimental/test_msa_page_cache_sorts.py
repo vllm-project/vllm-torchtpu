@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse,
     msa_fp4,
@@ -49,8 +50,8 @@ def _unions(rng, calls, tiles, width, num_keys, max_union):
 
 
 def _tables(monkeypatch, unions, tiles, cache, num_keys, mode, widths):
-    monkeypatch.setenv(SORT, mode)
-    monkeypatch.setenv(WIDTHS, widths)
+    monkeypatch.setitem(settings.ACTIVE, SORT, mode)
+    monkeypatch.setitem(settings.ACTIVE, WIDTHS, widths)
     return np.asarray(
         jax.jit(
             lambda u: msa_attention_lse._page_cache_tables(u, tiles, cache, num_keys)
@@ -85,7 +86,7 @@ def test_tables_match_default(
 
 
 def test_bad_mode(monkeypatch):
-    monkeypatch.setenv(SORT, "radix")
+    monkeypatch.setitem(settings.ACTIVE, SORT, "radix")
     with pytest.raises(ValueError):
         msa_attention_lse._page_cache_tables(jnp.full((1, 64), -1, jnp.int32), 4, 16, 9)
 
@@ -122,8 +123,8 @@ def test_attention_bits(monkeypatch, slots):
     )
     outs = []
     for mode, widths in (("", ""), ("packed", "16/64"), ("packed_search", "32")):
-        monkeypatch.setenv(SORT, mode)
-        monkeypatch.setenv(WIDTHS, widths)
+        monkeypatch.setitem(settings.ACTIVE, SORT, mode)
+        monkeypatch.setitem(settings.ACTIVE, WIDTHS, widths)
         jax.clear_caches()
         outs.append(msa_attention_lse.msa_sparse_attention_lse(*args, **kw))
     for other in outs[1:]:
@@ -141,8 +142,8 @@ def test_tables_per_call_tile_pages(monkeypatch, tile_pages):
     unions = _unions(rng, 4, tiles, 256, num_keys, 120)
 
     def tables(mode, widths):
-        monkeypatch.setenv(SORT, mode)
-        monkeypatch.setenv(WIDTHS, widths)
+        monkeypatch.setitem(settings.ACTIVE, SORT, mode)
+        monkeypatch.setitem(settings.ACTIVE, WIDTHS, widths)
         return np.asarray(
             jax.jit(
                 lambda u: msa_attention_lse._page_cache_tables(

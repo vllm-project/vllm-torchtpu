@@ -35,6 +35,15 @@ PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
     # agentx with 4-bit MSA caches (needs --kv-cache-dtype fp8: the DSpark
     # draft's KV stays fp8). Served at c32 / c48 / c64 with DCP 4 and KV
     # offload; c4 / c16 (DCP 2) keep fp8 MSA caches (agentx).
+    # The served c4 point (agentx with the c4 settings,
+    # `settings.PROFILE_SETTINGS["agentx-c4"]`).
+    "agentx-c4": {
+        "model": ("msa_sparse",),
+        "draft": ("dspark",),
+        "tp_all_reduce": ("pallas_512k", "xla"),
+        "spec_verify": ("fused", "unfused"),
+        "msa_cache": ("kv_cache_dtype",),
+    },
     "agentx-int4": {
         "model": ("msa_sparse",),
         "draft": ("dspark",),

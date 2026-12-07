@@ -30,6 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse,
     msa_dcp_heads,
@@ -45,14 +46,14 @@ ENV = msa_attention_lse.K1_ENV
 def served(monkeypatch):
     monkeypatch.setattr(msa_attention_lse, "MAX_FREE", True)
     monkeypatch.setattr(msa_attention_lse, "MXU_MASK", True)
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     jax.clear_caches()
 
     def set_k1(spec):
         if spec is None:
-            monkeypatch.delenv(ENV, raising=False)
+            monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
         else:
-            monkeypatch.setenv(ENV, spec)
+            monkeypatch.setitem(settings.ACTIVE, ENV, spec)
         jax.clear_caches()
 
     yield set_k1
@@ -141,7 +142,7 @@ def run(args, sc, slots=128):
 
 
 def test_levers_parse(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert msa_attention_lse.k1_levers() == frozenset()
     assert msa_attention_lse.k1_levers("0") == frozenset()
     assert msa_attention_lse.k1_levers("1") == {"k1", "split32", "w56"}
@@ -196,10 +197,12 @@ def test_split_close(served, spec):
 
 
 def test_hp_widths(monkeypatch):
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024")
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64::1024"
+    )
+    monkeypatch.delitem(settings.ACTIVE, ENV, raising=False)
     assert "step_widths" not in msa_dcp_heads.hp_prefill_kernel_kwargs()
-    monkeypatch.setenv(ENV, "1")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
     kw = msa_dcp_heads.hp_prefill_kernel_kwargs()
     assert kw["step_widths"] == (4, 8, 16, 24, 32, 40, 48, 56)
     assert (kw["block_q"], kw["pages_per_step"], kw["page_cache_slots"]) == (
@@ -207,9 +210,11 @@ def test_hp_widths(monkeypatch):
         64,
         1024,
     )
-    monkeypatch.setenv(ENV, "split32")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "split32")
     assert "step_widths" not in msa_dcp_heads.hp_prefill_kernel_kwargs()
     # Explicit widths win.
-    monkeypatch.setenv(ENV, "1")
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64:8/16:1024")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "1")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "8:64:8/16:1024"
+    )
     assert msa_dcp_heads.hp_prefill_kernel_kwargs()["step_widths"] == (8, 16)

@@ -35,7 +35,7 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
@@ -80,12 +80,14 @@ def _build(
     srpt=False,
 ):
     for k in _ENVS:
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
     if hold is not None:
-        monkeypatch.setenv("VLLM_TPU_SIBLING_HOLD", "1" if hold else "0")
-        monkeypatch.setenv("VLLM_TPU_SIBLING_HOLD_MAX_S", str(max_s))
-    monkeypatch.setenv("VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
-    monkeypatch.setenv("VLLM_TPU_PREFILL_SPACING_FRAC", "0")
+        monkeypatch.setitem(
+            settings.ACTIVE, "VLLM_TPU_SIBLING_HOLD", "1" if hold else "0"
+        )
+        monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_SIBLING_HOLD_MAX_S", str(max_s))
+    monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
+    monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_PREFILL_SPACING_FRAC", "0")
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=8,
@@ -162,7 +164,7 @@ def _run(s, h, steps, add):
 
 def test_envs_default_off_and_skip_compile_cache(monkeypatch):
     for k in _ENVS:
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, k, raising=False)
         assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_SIBLING_HOLD is False
     assert envs.VLLM_TPU_SIBLING_HOLD_MAX_S == 4.0

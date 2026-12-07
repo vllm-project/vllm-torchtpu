@@ -28,6 +28,7 @@ import sys
 
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_fused4
 
 # The repository root (tests/models/minimax_m3/experimental/ is 4 levels down).
@@ -92,10 +93,10 @@ def test_eligible():
 
 
 def test_eligible_decode_options(monkeypatch):
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_DECODE_OPT", "pps=16")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_DECODE_OPT", "pps=16")
     assert msa_dcp_fused4.eligible(128, 256, dcp=4)
     assert not msa_dcp_fused4.eligible(136, 256, dcp=4)
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_DECODE_OPT", "pair")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_DECODE_OPT", "pair")
     assert not msa_dcp_fused4.eligible(32, 256, dcp=4)
 
 

@@ -20,6 +20,7 @@ import torch
 
 jnp = pytest.importorskip("jax.numpy")
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     top_p_sample as kernel,
 )
@@ -71,7 +72,7 @@ def test_dispatch_off_by_default(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
     from vllm_torchtpu.models.minimax_m3.experimental.sample import top_p_sample
 
-    monkeypatch.delenv("TPU_SAMPLER_TOP_P_KERNEL", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_SAMPLER_TOP_P_KERNEL", raising=False)
     assert envs.TPU_SAMPLER_TOP_P_KERNEL is False
     assert top_p_sample.arm() is False
     assert not top_p_sample.applies(torch.zeros(2, 256))

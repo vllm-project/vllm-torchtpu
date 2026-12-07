@@ -25,6 +25,7 @@ import pytest
 from tests.models.minimax_m3.experimental import (
     test_minimax_m3_msa_prefill_adaptive as ad,
 )
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse as lse_mod,
 )
@@ -47,7 +48,7 @@ def _shared(args, row0):
 
 @pytest.mark.parametrize("max_free", [False, True], ids=["runmax", "maxfree"])
 def test_tiers_with_shared_scale_page(ad_config, max_free):
-    ad_config.setenv(lse_mod.ADAPTIVE_ENV, TIERS)
+    ad_config.setitem(settings.ACTIVE, lse_mod.ADAPTIVE_ENV, TIERS)
     ad_config.setattr(lse_mod, "MAX_FREE", max_free)
     row0 = 2  # DCP 2: one KV head, rows 2..3 belong to this layer
     for union, seed in ((16, 1), (28, 3), (40, 2)):

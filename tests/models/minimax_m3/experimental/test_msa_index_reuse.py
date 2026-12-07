@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.experimental import index_reuse
+from vllm_torchtpu.models.minimax_m3.experimental import index_reuse, settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp, msa_fp4
 
 PAGE = 128
@@ -54,13 +54,13 @@ def test_patterns():
 
 
 def test_plan_from_env(monkeypatch):
-    monkeypatch.delenv(index_reuse.ENV, raising=False)
+    monkeypatch.delitem(settings.ACTIVE, index_reuse.ENV, raising=False)
     assert index_reuse.plan_from_env(60) is None  # default off
     assert index_reuse.plan_from_env(60, "1") is None
     plan = index_reuse.plan_from_env(60, "2")
     assert plan.active and plan.full_decode == frozenset(range(0, 60, 2))
     assert plan.is_full(0) and not plan.is_full(1) and plan.is_full(58)
-    monkeypatch.setenv(index_reuse.ENV, "full:0,1,2,4")
+    monkeypatch.setitem(settings.ACTIVE, index_reuse.ENV, "full:0,1,2,4")
     plan = index_reuse.plan_from_env(8)
     assert [plan.is_full(i) for i in range(8)] == [1, 1, 1, 0, 1, 0, 0, 0]
     assert index_reuse.pattern_string(plan.full_decode, 8) == "FFFSFSSS"

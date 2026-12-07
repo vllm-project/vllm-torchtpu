@@ -28,13 +28,14 @@ residual all-reduces.
 """
 
 import functools
-import os
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 # Rows per DMA unit: one sublane tile of packed bf16.
 TILE_ROWS = 16
@@ -47,12 +48,7 @@ _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 _SHARED_N_CHUNK = 512
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
-_SHARED_EARLY = (
-    os.environ.get(  # experimental-env-read: served reference flags
-        "TPU_MOE_TC_COMBINE_SHARED_EARLY", "0"
-    )  # experimental-env-read: served reference flags  # noqa: E501
-    == "1"  # experimental-env-read: served reference flags  # noqa: E501
-)  # experimental-env-read: served reference flags  # noqa: E501
+_SHARED_EARLY = settings.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
 # VMEM limit when the shared expert's down weight is resident.
 _SHARED_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 

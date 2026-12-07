@@ -30,7 +30,9 @@ _E2E = textwrap.dedent(
     dcp, nreq = int(sys.argv[1]), int(sys.argv[2])
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+    settings.ACTIVE.clear()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import PartitionSpec as P, NamedSharding
     from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_heads as H, msa_fp4, msa
@@ -83,14 +85,14 @@ _E2E = textwrap.dedent(
         return np.asarray(f(put(np.arange(dcp, dtype=np.int32)[:, None]), put(jnp.asarray(q, jnp.bfloat16)),
                             put(kv), put(sc), put(sel), rep(seq_lens), rep(bt), rep(cu),
                             rep(hp)).astype(jnp.float32))
-    os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "0"; a = run()
-    os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "1"; b = run()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "0"; a = run()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "1"; b = run()
     assert H._row_split_logged
     assert np.abs(a[:, :, 8:TREAL]).min(axis=(0, 1, 3)).sum() >= 0 and np.abs(a).sum() > 0
     assert np.array_equal(a, b), float(np.abs(a - b).max())
-    os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "0"
-    os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT"] = "1"
-    os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_IN_FLIGHT"] = "3"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "0"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT"] = "1"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_EXCHANGE_IN_FLIGHT"] = "3"
     c = run()
     assert H._exchange_logged
     assert np.array_equal(a, c), float(np.abs(a - c).max())
@@ -98,7 +100,7 @@ _E2E = textwrap.dedent(
     # exchange. (The asynchronous start / wait pair needs DMA semaphores that
     # outlive a kernel, which interpret mode does not model: TPU harness.)
     between = lambda q, cand: jnp.sum(q[:8].astype(jnp.float32)) + jnp.sum(cand[:8])
-    os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT"] = "0"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_EXCHANGE_DIRECT"] = "0"
     d = run(between)
     assert np.array_equal(a, d), float(np.abs(a - d).max())
     print("OK")
