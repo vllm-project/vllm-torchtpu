@@ -826,25 +826,51 @@ def one_executable(
 # Gate 5 -------------------------------------------------------------------------------
 
 
+def artifact_identity(path: str) -> str:
+    """A compiled artifact's identity across ranks: its key and the
+    fingerprint of the graph it was built from (``TpuCompilationHandle``, the
+    identity the engine requires before it replays another rank's
+    artifact). The file's bytes are not: they carry the compile's wall time
+    and a process counter, and its neighbours carry the rank's path and
+    records (resource gate B j-314980ff: the executable bytes equal on all
+    eight ranks, every file differing). The handle is read without loading
+    its executable onto the device."""
+    import pickle
+
+    class _NoExecutable(pickle.Unpickler):
+        def find_class(self, module: str, name: str):
+            if name == "_unpickle_compiled_executable":
+                return lambda *args, **kwargs: None
+            return super().find_class(module, name)
+
+    with open(path, "rb") as fh:
+        handle = _NoExecutable(fh).load()
+    key = getattr(handle, "key", None)
+    fingerprint = getattr(handle, "fingerprint", None)
+    if fingerprint is None:
+        return f"{key}:no-fingerprint"
+    return f"{key}:{fingerprint}"
+
+
 def artifact_hash(root: str, rank: int, tag: str) -> tuple[str, int]:
-    """sha256 over the bytes of the compiled artifacts of model tag ``tag``
-    under vLLM's compile cache ``root`` for TP rank ``rank`` (relative paths
-    below the tag directory, sorted, then each file's bytes), and the file
-    count; ``("none", 0)`` without artifacts."""
+    """sha256 over the identities (``artifact_identity``) of the compiled
+    artifacts of model tag ``tag`` under vLLM's compile cache ``root`` for
+    TP rank ``rank`` (artifact names below the tag directory, sorted), and
+    the artifact count; ``("none", 0)`` without artifacts."""
     dirs = sorted(glob.glob(os.path.join(root, "*", f"rank_{rank}_*", tag)))
     files: list[tuple[str, str]] = []
     for d in dirs:
         for base, _, names in os.walk(d):
             for n in names:
-                full = os.path.join(base, n)
-                files.append((os.path.relpath(full, d), full))
+                if n.startswith("artifact_") and "." not in n:
+                    full = os.path.join(base, n)
+                    files.append((os.path.relpath(full, d), full))
     if not files:
         return "none", 0
     h = hashlib.sha256()
     for rel, full in sorted(files):
         h.update(rel.encode())
-        with open(full, "rb") as fh:
-            h.update(fh.read())
+        h.update(artifact_identity(full).encode())
     return h.hexdigest()[:16], len(files)
 
 

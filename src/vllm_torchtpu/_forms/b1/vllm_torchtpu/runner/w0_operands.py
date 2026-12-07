@@ -279,6 +279,11 @@ def bind(
     experts = dict(program.expert_tensors(model))
     static = dict(program.static_tables(device, rank))
     _check_declared("weights", weights, by_role["weight"])
+    # In the program's call order on every rank: the packer's order varies by
+    # rank, and the step model takes the weights as parameters in this order,
+    # so another order is another graph on that rank (resource gate B
+    # j-314980ff: two weights swapped between ranks 0 and 1).
+    weights = {o.name: weights[o.name] for o in by_role["weight"]}
     _check_declared("experts", experts, by_role["expert"])
     _check_declared("static tables", static, by_role["static"])
     unpacked = [n for n, t in static.items() if t.dtype != torch.int32 or t.ndim != 1]

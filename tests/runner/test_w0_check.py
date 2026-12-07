@@ -3,6 +3,8 @@
 on a small pool, and the executable hash (runner/w0_check.py with the pool
 kernels of kernels/q38_w0_pool.py in interpret mode)."""
 
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -353,16 +355,35 @@ def test_readback_written_spans_against_a_digest():
 # Executable hash --------------------------------------------------------------
 
 
-def _artifacts(root, rank, tag, payload):
-    d = root / "abc123" / f"rank_{rank}_0" / tag / "sub"
+def _artifacts(root, rank, tag, payload, fingerprint="fp0"):
+    """One rank's artifact (a pickled handle: key, graph fingerprint and an
+    entry whose bytes stand for the executable and its per-process fields)
+    beside the files that carry the rank's path and records."""
+    import pickle
+
+    d = root / "abc123" / f"rank_{rank}_0" / tag
     d.mkdir(parents=True)
-    (d / "entry.bin").write_bytes(payload)
+    handle = SimpleNamespace(
+        key="artifact_compile_range_256_256_subgraph_0",
+        fingerprint=fingerprint,
+        entry=payload,
+    )
+    (d / "artifact_compile_range_256_256_subgraph_0").write_bytes(pickle.dumps(handle))
+    (d / "artifact_compile_range_256_256_subgraph_0.q38qsaf.json").write_text(
+        f'{{"rows": {rank}}}'
+    )
+    (d / "vllm_compile_cache.py").write_text(f"'/cache/rank_{rank}_0/{tag}'")
 
 
-def test_artifact_hash_is_content_only(tmp_path):
-    _artifacts(tmp_path, 0, "model_w0", b"exe")
-    _artifacts(tmp_path, 1, "model_w0", b"exe")
-    _artifacts(tmp_path, 2, "model_w0", b"other")
+def test_artifact_hash_reads_each_artifact_key_and_graph_fingerprint(tmp_path):
+    """Gate 5 compares each artifact's key and graph fingerprint across ranks,
+    not file bytes: the artifact carries the compile's wall time and a
+    process counter, its neighbours the rank's path and records (resource
+    gate B j-314980ff: the executable bytes equal on all eight ranks, every
+    file differing); another graph differs."""
+    _artifacts(tmp_path, 0, "model_w0", b"exe, 101 ns")
+    _artifacts(tmp_path, 1, "model_w0", b"exe, 202 ns")
+    _artifacts(tmp_path, 2, "model_w0", b"exe, 101 ns", fingerprint="fp1")
     h0, n0 = wc.artifact_hash(str(tmp_path), 0, "model_w0")
     h1, _ = wc.artifact_hash(str(tmp_path), 1, "model_w0")
     h2, _ = wc.artifact_hash(str(tmp_path), 2, "model_w0")
