@@ -1,0 +1,274 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Default-off shared features that a model directory turns on for its configs.
+
+A package in `models.MODEL_DIRECTORIES` may define, next to ``register()``,
+``shared_features(vllm_config) -> dict``: the shared features it wants for
+this config, by `SharedFeatures` field name (``{}`` for a config that is not
+its model). Like ``register()`` it must stay import-free. `configure` collects
+them once per process, from the process's own ``VllmConfig``, before the
+lifecycle patches of that process run (platform activation, engine core
+start, worker init), and checks them against `SharedFeatures`: an unknown name
+or a value of the wrong type raises. Shared code then reads `current()`. With
+no directory asking, every feature keeps its default (off).
+
+``shared_features`` reads only ``vllm_config`` (no environment variable, file or
+other process state), and only the fields that every process sees the same (for
+example ``model_config.architectures``), not the ones
+``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
+The fields that differ from their defaults (`non_default`) are part of the TPU
+compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
+a graph never reuses a program compiled without it.
+"""
+
+import dataclasses
+import importlib
+from collections.abc import Mapping
+from typing import Any
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class SharedFeatures:
+    """Every shared feature a model directory can turn on, with its default.
+
+    Each field is documented where shared code reads it. Its comment here
+    also says why it is off by default and, in a ``TODO(<owner>)``, what makes
+    it the default (and the upstream issue when it changes vLLM's behaviour);
+    the field is then removed. A value must have the field's type (an ``int``
+    is accepted for a ``float``; a ``bool`` only for a ``bool``).
+    """
+
+    # Runner (async scheduling, spec decode): launch the step's draft before
+    # waiting on the previous step's sampled-token copy, for models whose
+    # draft reads nothing that wait feeds (device-seeded drafts). The wait
+    # still runs before a KV connector's save.
+    # Off by default: the new order is timed only on Qwen4Exp's MTP draft.
+    # Every async drafter in the tree (`Eagle3Proposer`, `DFlashProposer`)
+    # seeds on device, so none needs the old order. TODO(DRZDONG): make it the
+    # default and delete this field once a same-rig TPU run of an EAGLE3 and a
+    # DFlash model shows a decode step time with it on no higher than off.
+    draft_before_prev_copy_wait: bool = False
+
+    # Runner (spec decode, hybrid models with a checkpoint window): select
+    # every group's speculative seed-copy sources and fan them out over the
+    # pool split in one compiled program per buffer set (one upload) instead
+    # of an eager gather chain per group.
+    # Off by default: it adds one compiled program per buffer set, timed only
+    # on Qwen4Exp. TODO(DRZDONG): make it the default and delete this field
+    # and the eager selection `TPUModelRunner._spec_seed_sources` (whose
+    # source rule `spec_seed_rows.spec_seed_rows_impl` repeats) once a
+    # same-rig TPU run of a second hybrid model with MTP (Qwen3.5) shows a
+    # decode step time with the field on no higher than with it off.
+    spec_seed_rows_compiled: bool = False
+
+    # Runner: reuse the previous step's per-request sampling-parameter uploads
+    # (temperature, top_k, top_p) while their values are unchanged, instead of
+    # three host-to-device copies per sampled chunk.
+    # Off by default: it adds a host compare per chunk and keeps the last
+    # uploads alive, timed only on the models that ask for it.
+    # TODO(DRZDONG): make it the default and remove this field once a
+    # same-rig TPU step-time run of a model that does not ask for it shows no
+    # regression.
+    sampling_params_reuse: bool = False
+
+    # Runner: memoize the padded sampling parameters and the top-k candidate
+    # choice on the requests' host sampling values, so steady decode skips
+    # their CPU staging (_padded_sampling_params, _sampler_topk_candidates).
+    # Unlike sampling_params_reuse, which still stages the three tensors and
+    # compares each upload, a hit returns the previous device tensors after
+    # one bytes compare of the host values.
+    # Off by default: it keeps up to 17 entries of device tensors per chunk
+    # slot alive, timed only on the models that ask for it.
+    # TODO(DRZDONG): merge it with sampling_params_reuse into one cache that
+    # skips the staging, make that the default and remove both fields once a
+    # same-rig TPU step-time run of a model that does not ask for it shows no
+    # regression.
+    sampling_params_memo: bool = False
+
+    # Runner: InputBatch refreshes its device sampling buffers whole, one
+    # shape per buffer, instead of one slice-write program per request count
+    # (runner/sampling_copies.py); the whole copies are warmed in
+    # capture_model.
+    # Off by default: it warms one more program per buffer in capture_model
+    # (startup time). TODO(DRZDONG): make it the default and remove this field
+    # once a TPU run of a model that does not ask for it shows no startup or
+    # step-time regression.
+    sampling_copies_whole: bool = False
+
+    # Runner: InputBatch stops rebuilding its device sampling metadata on
+    # every batch change. The TPU samplers read the CPU sampling tensors and
+    # min_tokens has its own tracker, so nothing reads it.
+    # Off by default: a sampler that reads the device sampling metadata would
+    # see stale values. TODO(DRZDONG): make it the default and remove this
+    # field once no TPU sampler path reads that metadata (checked by a CPU
+    # test over every sampler).
+    skip_device_sampling_metadata: bool = False
+
+    # Runner (async spec decode, hybrid models): compute the post-verify mamba
+    # read offsets of every group in one compiled program
+    # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
+    # written are unchanged. Off by default: timed only on Qwen4Exp.
+    # TODO(DRZDONG): make the compiled update the default for every hybrid
+    # model and remove this field once a same-rig TPU step-time run of a
+    # second hybrid model with MTP (besides Qwen4Exp) shows no regression.
+    fused_read_offset_update: bool = False
+
+    # Runner (async spec decode): build a one-chunk step's substitution
+    # source and rejected count in one compiled program
+    # (runner/spec_step_glue.py), warmed for every live request count.
+    # Off by default: it warms one program per live request count, timed only
+    # on the models that ask for it. TODO(DRZDONG): make it the default and
+    # remove this field once a same-rig TPU run of a second async spec-decode
+    # model shows no startup or step-time regression.
+    spec_tail_compiled: bool = False
+
+    # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
+    # substitution is one compiled slice of the parked source
+    # (runner/spec_step_glue.py) instead of an eager view; with
+    # subst_extract_fused the verified drafts are gathered in the same
+    # program.
+    # Off by default: each adds compiled programs, timed only on the models
+    # that ask for them. TODO(DRZDONG): make both the default and remove these
+    # fields once a same-rig TPU run of a second async spec-decode model with
+    # fast token substitution shows no regression.
+    subst_fresh_ids: bool = False
+    subst_extract_fused: bool = False
+
+    # Runner (hybrid models): stage the chunk's mamba seed copies, read-offset
+    # resets and input-staging fence right before the forward
+    # (runner/spec_step_glue.py), after the substitution and draft gather.
+    # Off by default: it moves the input-staging fence, timed only on the
+    # models that ask for it. TODO(DRZDONG): make it the default and remove
+    # this field once a same-rig TPU step-time run of a second hybrid model
+    # with async spec decode shows no regression.
+    seed_copies_late: bool = False
+
+    # Runner (async spec decode): enqueue the verified-draft gather after the
+    # target forward is launched; only the rejection sampler reads it.
+    # Off by default: timed only on the models that ask for it.
+    # TODO(DRZDONG): make it the default and remove this field once a
+    # same-rig TPU step-time run of a second async spec-decode model shows no
+    # regression.
+    extract_after_forward: bool = False
+
+    # Runner: per-request sampled-token lists built in plain Python
+    # (valid_token_lists) instead of four torch CPU ops.
+    # Off by default: faster only for the few rows of a decode step; not
+    # timed on large batches. TODO(DRZDONG): make it the default and remove
+    # this field once a host-time run at the largest served batch shows no
+    # regression.
+    host_token_lists: bool = False
+
+    # Runner: copy sampled tokens into a ring of preallocated pinned host
+    # buffers instead of a fresh pageable tensor each step.
+    # Off by default: TpuPlatform reports no pinned memory, so this relies on
+    # the torch_tpu host allocator; no TPU CI test runs it yet.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU CI
+    # test runs from_device_chunks with it on and a same-rig TPU run shows no
+    # regression.
+    pinned_token_copy: bool = False
+
+    def __post_init__(self) -> None:
+        for field in dataclasses.fields(self):
+            value = self.__dict__[field.name]
+            expected = field.type
+            assert isinstance(expected, type), field
+            ok = isinstance(value, expected) or (
+                expected is float and isinstance(value, int)
+            )
+            if isinstance(value, bool) and expected is not bool:
+                ok = False
+            if not ok:
+                raise TypeError(
+                    f"shared feature {field.name!r} must be {expected.__name__}, "
+                    f"got {value!r}"
+                )
+
+
+_current = SharedFeatures()
+_configured = False
+
+
+def configure(vllm_config: Any) -> None:
+    """Collect the model directories' features for `vllm_config` (first call
+    with a model in a process wins; later calls are no-ops).
+
+    A config without a model (``None``, or a bare ``VllmConfig()``) does not
+    count: no directory can answer for it, and a later call with the real
+    config must still configure the process.
+    """
+    global _configured, _current
+    if _configured or vllm_config is None or vllm_config.model_config is None:
+        return
+    from vllm_torchtpu.models import MODEL_DIRECTORIES
+
+    names = {field.name for field in dataclasses.fields(SharedFeatures)}
+    values: dict[str, Any] = {}
+    for name in MODEL_DIRECTORIES:
+        package = importlib.import_module(f"vllm_torchtpu.models.{name}")
+        provider = package.__dict__.get("shared_features")
+        if provider is None:
+            continue
+        if not callable(provider):
+            raise TypeError(
+                f"model directory {name} defines shared_features as "
+                f"{type(provider).__name__}; it must be a function "
+                "shared_features(vllm_config) -> dict"
+            )
+        raw = provider(vllm_config)
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"model directory {name}: shared_features() returned "
+                f"{type(raw).__name__}; it must return a dict of SharedFeatures "
+                "field names to values"
+            )
+        asked = dict(raw)
+        unknown = sorted(set(asked) - names)
+        if unknown:
+            raise ValueError(
+                f"model directory {name} asks for unknown shared features {unknown}"
+            )
+        values.update(asked)
+    _current = SharedFeatures(**values)
+    _configured = True
+    if values:
+        logger.info("Model shared features: %s", values)
+
+
+def current() -> SharedFeatures:
+    """This process's shared features (all defaults until `configure`)."""
+    return _current
+
+
+def non_default() -> dict[str, Any]:
+    """This process's features that differ from their defaults, by name
+    (``{}`` when no directory turned one on). The TPU compile cache key
+    includes them."""
+    default = dataclasses.asdict(SharedFeatures())
+    return {
+        name: value
+        for name, value in dataclasses.asdict(_current).items()
+        if value != default[name]
+    }
+
+
+def reset() -> None:
+    """Forget the collected features (tests)."""
+    global _configured, _current
+    _current = SharedFeatures()
+    _configured = False
