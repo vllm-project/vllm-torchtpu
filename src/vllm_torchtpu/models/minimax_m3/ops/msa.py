@@ -1128,7 +1128,7 @@ def _get_msa_dcp_fp4_op(
     kv_heads = max(1, dcp // kv_head_replicas)
     from vllm_torchtpu.distributed.dcp import get_dcp_group
 
-    def _score_jax(
+    def _score_body(
         k: jax.Array,
         v: jax.Array,
         index_q: jax.Array,
@@ -1142,7 +1142,8 @@ def _get_msa_dcp_fp4_op(
         request_distribution: jax.Array,
         dcp_rank: jax.Array,
         q: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return_scores: bool = False,
+    ):
         # This rank's queries are rotated here, a 1 / DCP share of the
         # group's heads: inside a JAX op the rotation leaves the rope
         # fusions that produce q alone (a torch matmul on q re-laid them
@@ -1165,6 +1166,7 @@ def _get_msa_dcp_fp4_op(
                 rank=dcp_rank,
                 dcp=dcp,
                 scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+                **({"return_scores": True} if return_scores else {}),
                 decode_rows=decode_rows,
             )
         )
@@ -1174,6 +1176,47 @@ def _get_msa_dcp_fp4_op(
             msa_fp4.pages_of(scale_cache),
             packed,
             msa_fp4.rotate_queries(q),
+        )
+
+    def _score_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, q,
+        )
+
+    def _score_cs_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, q,
+            return_scores=True,
         )
 
     def _score_hm_jax(
@@ -1355,6 +1398,47 @@ def _get_msa_dcp_fp4_op(
         suffix,
         **({"scale_row0": scale_row0} if scale_row0 else {}),
     )
+    # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT "cs": the fused steps' score op
+    # returns the block scores and the fused call picks the candidates
+    # (`msa_dcp_fused.fused_attend_and_merge` from_scores): one call fewer.
+    score_cs_op = fused_cs_op = None
+    if (
+        fused_op is not None
+        and "cs" in msa_dcp_fused.fused_opt()
+        and "pair" not in msa_dcp_fused.fused_opt()
+        and envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS > 0
+    ):
+
+        score_cs_op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_cs_{suffix}",
+            _score_cs_jax,
+            donate_argnums=(
+                _SHARD_KV_CACHE_ARG,
+                _SHARD_INDEX_CACHE_ARG,
+                _DCP_SCALE_CACHE_ARG,
+            ),
+        )
+
+        def _score_cs_fake(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, *args):
+            seq_lens, block_tables = args[0], args[1]
+            cols = -(-(block_tables.shape[0] // seq_lens.shape[0]) // 128) * 128
+            return (
+                torch.empty_like(kv_cache),
+                torch.empty_like(index_cache),
+                torch.empty_like(scale_cache),
+                torch.empty((k.shape[0], 1, cols), dtype=torch.float32, device=k.device),
+                torch.empty_like(args[-1]),
+            )
+
+        score_cs_op.register_fake(_score_cs_fake)
+        fused_cs_op = _get_msa_dcp_attend_merge_op(
+            sm_scale, topk, dcp, True, suffix, fused=True, scale_row0=scale_row0,
+            from_scores=dict(
+                init_blocks=init_blocks,
+                local_blocks=local_blocks,
+                depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+            ),
+        )  # fmt: skip
     attend_op = None
     if kv_heads == 1 and _packed_collectives_enabled():
         attend_op = pallas.jax_op(
@@ -1585,6 +1669,7 @@ def _get_msa_dcp_fp4_op(
                 )
         elif attend_rot_op is not None:
             q_all = gather_query_heads(q, group)
+        cs_step = False
         if shared:
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
@@ -1761,6 +1846,24 @@ def _get_msa_dcp_fp4_op(
                         k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                     )
                 score, score_in = score_op, (k, v, index_q)
+                # "cs": a step bound for the fused call scores only; the
+                # fused call picks its candidates (same conditions as below).
+                cs_step = (
+                    score_cs_op is not None
+                    and kv_heads == 1
+                    and not (index_reuse is not None and am_select_op is not None)
+                    and q_dec is None
+                    and not (q_all is not None and early_q_op is not None)
+                    and heads_op is None
+                    and attend_rot_op is None
+                    and not _packed_step(q.shape[0])
+                    and msa_dcp_fused.eligible(
+                        k.shape[0], fused_max, dcp=dcp, kv_heads=kv_heads
+                    )
+                    and "cs" in msa_dcp_fused.effective_opt(k.shape[0])
+                )
+                if cs_step:
+                    score = score_cs_op
             new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
                 *score_in,
                 index_k,
@@ -1836,7 +1939,7 @@ def _get_msa_dcp_fp4_op(
             if fused_op is not None and msa_dcp_fused.eligible(
                 k.shape[0], fused_max, dcp=dcp, kv_heads=kv_heads
             ):
-                return fused_op(
+                return (fused_cs_op if cs_step else fused_op)(
                     dcp_rank,
                     q,
                     kv_cache,
@@ -2055,6 +2158,7 @@ def _get_msa_dcp_attend_merge_op(
     selection: str = "candidates",
     fused: bool = False,
     scale_row0: int = 0,
+    from_scores: dict | None = None,
 ) -> Callable[..., Any]:
     """The attention half of the DCP op over one KV head, as one SPMD op over
     the DCP mesh (`msa_dcp.attend_and_merge`): this rank's head-major
@@ -2099,6 +2203,7 @@ def _get_msa_dcp_attend_merge_op(
             sm_scale=sm_scale,
             topk=topk,
             **({"selection": selection} if selection != "candidates" else {}),
+            **({"from_scores": from_scores} if from_scores is not None else {}),
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2188,6 +2293,8 @@ def _get_msa_dcp_attend_merge_op(
     name = f"pallas::minimax_m3_msa_dcp_attend_merge_{suffix}_fp4{int(fp4)}"
     if fused:
         name += "_fused"
+    if from_scores is not None:
+        name += "_cs"
     if selection != "candidates":
         name += f"_sel_{selection}"
     if two:

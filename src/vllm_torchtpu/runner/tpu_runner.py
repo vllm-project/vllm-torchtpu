@@ -6744,6 +6744,14 @@ class TPUModelRunner(GPUModelRunner):
         return async_output
 
     def load_model(self) -> None:
+        if envs.TPU_SPEC_VERIFY_ROW_SPLIT and envs.TPU_SPEC_VERIFY_ROW_SPLIT_SLICE:
+            from vllm_torchtpu.layers.adapter.sample import rejection_sampler
+
+            rejection_sampler.arm_row_block_slice()  # eager: Dynamo cannot build a jax_op
+            logger.info(
+                "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE=1: row-split verify slices its "
+                "[rows, vocab] block with one dynamic slice."
+            )
         if envs.TPU_SPEC_GATHER_IN_BOUNDS:
             global _SPEC_ROW_GATHER_OP
             _SPEC_ROW_GATHER_OP = _spec_row_gather_op()  # built eagerly: Dynamo cannot build a jax_op

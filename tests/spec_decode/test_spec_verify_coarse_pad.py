@@ -452,6 +452,7 @@ def _sweep_runner(conc, coarse):
     for name in ("_spec_verify_bucket_reachable", "_build_padded_sampling_params",
                  "_padded_sampling_params", "_greedy_sample",
                  "_verify_rows_split", "_precompile_split_verify",
+                 "_warm_sampler_variant_names", "_warm_sampler_variants",
                  "_keyed_real_verify", "_real_verify_variants"):  # fmt: skip
         if hasattr(TPUModelRunner, name):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

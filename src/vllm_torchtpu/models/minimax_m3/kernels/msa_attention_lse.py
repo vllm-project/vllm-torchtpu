@@ -709,6 +709,9 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
+    on_write=None,
+    static_head: bool = False,
+    rows_prefetched=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -752,7 +755,20 @@ def _kernel(
     SMEM ``rows_ref`` slot ``w % len(sems)`` a group before starting its page
     copies: one window of `pages_per_step` 128-word rows from its first
     page's row when its last page's falls in it (the union is sorted by key;
-    ``window_ref`` notes which, and where it starts), else one row a page."""
+    ``window_ref`` notes which, and where it starts), else one row a page.
+
+    `on_write` ``(tile, part, parts)``: called after a tile's output and lse
+    rows of query-head part `part` of `parts` are stored (the fused DCP
+    call starts the partner's copy of them there).
+
+    `rows_prefetched` (with `table_rows`): an SMEM ref of one table word per
+    ring slot, where the caller already started a window copy into that
+    slot (-1: none). A first group whose pages fit it adopts the window (no
+    copy of its own); one that does not waits it out and copies as usual.
+
+    `static_head`: the cache rows hold one KV head, read as the static 0
+    (each page copy is then the whole row width at a static offset, not a
+    window at a run-time one)."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -813,6 +829,8 @@ def _kernel(
     k16_tail = _k16_int(precision, "t", 0) if fp4 and max_free and not pv8 else 0
     k16_nopd = fp4 and "k16:nopd" in precision  # probe: nop without streaming DMA
     k16_nop = fp4 and ("k16:nop" in precision or k16_nopd)
+    # probe: the attention work with no streaming copies (stale page slots)
+    k16_nos = fp4 and "k16:nos" in precision
     k16_pg = fp4 and max_free and not pv8 and "k16:pg" in precision
     k16_one = (
         fp4 and max_free and not pv8 and "k16:one" in precision and not bf16_cache
@@ -885,6 +903,31 @@ def _kernel(
 
             jax.lax.fori_loop(0, work_count_ref[group], one, 0)
 
+    def adopt_rows(group):
+        """`copy_rows` of a first group whose slot holds the caller's
+        window (`rows_prefetched`) when its pages fit in it."""
+        slot = group % row_slots
+        start = rows_prefetched[slot]
+        base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
+        count = work_count_ref[group]
+        first = work_page_ref[base]
+        last = work_page_ref[base + jnp.maximum(count - 1, 0)]
+        lo = page_table_lib.word_index(page_table_ref, first)
+        hi = page_table_lib.word_index(page_table_ref, last)
+        one_half = lo - first == hi - last
+        fits = (
+            (start >= 0) & (count > 0) & one_half & (lo >= start)
+            & (hi - start < window)
+        )  # fmt: skip
+        window_ref = table_rows[2]
+        window_ref[2 * slot] = fits.astype(jnp.int32)
+        window_ref[2 * slot + 1] = start
+
+        @pl.when(jnp.logical_not(fits))
+        def _own():
+            pl.when(start >= 0)(row_copy(slot, 0, window).wait)
+            copy_rows(group)
+
     def wait_rows(group, slot, fits):
         """Waits for `copy_rows` of `group`."""
         if windows:
@@ -906,6 +949,8 @@ def _kernel(
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
     def group_head(w):
+        if static_head:
+            return 0
         if not tiles_per_head:
             return head_ref[0]
         tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
@@ -1059,8 +1104,9 @@ def _kernel(
             @pl.when(w == 0)
             def _first():
                 if table_rows is not None:
+                    take = copy_rows if rows_prefetched is None else adopt_rows
                     for d in range(row_slots):
-                        pl.when(d < num_groups)(functools.partial(copy_rows, d))
+                        pl.when(d < num_groups)(functools.partial(take, d))
                 for d in range(ring - 1):
                     pl.when(d < num_groups)(functools.partial(start_group, d, d))
 
@@ -1083,7 +1129,7 @@ def _kernel(
                 n *= 2
 
         if not cached:
-            if mode == "full" and not k16_nopd:  # `pair` kernels copy and wait outside
+            if mode == "full" and not (k16_nopd or k16_nos):  # `pair` kernels copy and wait outside
                 stream()
 
             def group_page(g):
@@ -1155,6 +1201,11 @@ def _kernel(
 
         def write(out, lse, part=0, parts=1):
             """Rows of query-head part `part` of `parts` (all heads by default)."""
+            _write(out, lse, part, parts)
+            if on_write is not None:
+                on_write(msa_attention._meta_tile(meta, groups_per_tile), part, parts)
+
+        def _write(out, lse, part=0, parts=1):
             if parts == 1:
                 put(out)
                 lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
@@ -2592,6 +2643,70 @@ def _sorted_unions_t(x):
     return jnp.transpose(x)[:rows, :n]
 
 
+def _dense_union_row(x):
+    """`msa_attention._dense_unions` of one tile ``x [1, n]`` (`_NO_PAGE`
+    for none) on the VPU: [n, n] compares of the keys on lanes against the
+    same keys on sublanes (one transpose). Few tiles: its latency is a few
+    dozen vreg ops, below the bitonic network's ~50 dependent stages."""
+    n = x.shape[1]
+    no_page = msa_attention._NO_PAGE
+    i32 = jnp.int32
+    sub = jax.lax.broadcasted_iota(i32, (n, n), 0)
+    lane = jax.lax.broadcasted_iota(i32, (n, n), 1)
+    xc = jnp.transpose(jnp.broadcast_to(x, (8, n)))[:, 0:1]  # [n, 1]
+    eq = (xc == x).astype(i32)  # [i, j]
+    seen_row = jnp.max(jnp.where(sub < lane, eq, 0), axis=0, keepdims=True)
+    seen_col = jnp.max(jnp.where(sub > lane, eq, 0), axis=1, keepdims=True)
+    first_row = jnp.where((x != no_page) & (seen_row == 0), 1, 0)
+    first_col = (xc != no_page) & (seen_col == 0)
+    # Distinct pages below x_i: x_i's slot in the ascending union.
+    place_col = jnp.sum(jnp.where(x < xc, first_row, 0), axis=1, keepdims=True)
+    return jnp.min(
+        jnp.where(first_col & (place_col == lane), xc, no_page),
+        axis=0,
+        keepdims=True,
+    )
+
+
+def _dense_union_row_sub(x):
+    """`_dense_union_row` with every reduction over sublanes (elementwise
+    across the [n, n] matrix's vregs, then one in-vreg step) instead of two
+    of them across lanes on the XLU: "seen earlier" is symmetric, so the
+    column form is the row form transposed; each distinct key's slot is the
+    count of smaller distinct keys, reduced over sublanes as a row and
+    transposed. The same ascending distinct pages."""
+    n = x.shape[1]
+    no_page = msa_attention._NO_PAGE
+    i32 = jnp.int32
+    sub = jax.lax.broadcasted_iota(i32, (n, n), 0)
+    lane = jax.lax.broadcasted_iota(i32, (n, n), 1)
+
+    def col(row):  # [1, n] -> [n, 1]
+        return jnp.transpose(jnp.broadcast_to(row, (8, n)))[:, 0:1]
+
+    xc = col(x)  # [n, 1]
+    eq = (xc == x).astype(i32)  # [i, j]
+    seen_row = jnp.max(jnp.where(sub < lane, eq, 0), axis=0, keepdims=True)
+    first_row = jnp.where((x != no_page) & (seen_row == 0), 1, 0)  # [1, n]
+    first_col = col(first_row)  # [n, 1]
+    # Distinct keys below x_j: x_j's slot in the ascending union.
+    place_row = jnp.sum(
+        jnp.where(xc < x, first_col, 0), axis=0, keepdims=True
+    )  # [1, n]
+    place_col = col(place_row)
+    return jnp.min(
+        jnp.where((first_col != 0) & (place_col == lane), xc, no_page),
+        axis=0,
+        keepdims=True,
+    )
+
+
+# With `union_sub` ("wu"), work lists of at most this many tiles build their
+# unions by `_dense_union_row_sub` (as before the sublane sort); all others by
+# `_sorted_unions_t`.
+_DENSE_UNION_MAX_TILES = 6
+
+
 # Unfused decode calls of at most this many tiles build their work list by
 # `_packed_work_kernel`, more by XLA (bench j-2ab6fa8c / j-10aec1e9, when the
 # kernel's unions were [n, n] compares up to 6 tiles and lane bitonic sorts
@@ -2600,7 +2715,8 @@ _WORK_KERNEL_DECODE_MAX_TILES = 6
 
 
 def _work_list_kernel(
-    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets
+    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets,
+    union_sub: bool = False,
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
@@ -2620,10 +2736,20 @@ def _work_list_kernel(
     i32 = jnp.int32
     tiles_p = _round_up(num_tiles, 8)
     o_ref[...] = jnp.full(o_ref.shape, -1, i32)
-    x = rows_ref[...]
-    if tiles_p > num_tiles:
-        x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
-    union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
+    if union_sub and num_tiles <= _DENSE_UNION_MAX_TILES:
+        row_sub = jax.lax.broadcasted_iota(i32, (tiles_p, n), 0)
+        union = jnp.full((tiles_p, n), no_page, i32)
+        for t in range(num_tiles):
+            x = rows_ref[t : t + 1, :]
+            dense = _dense_union_row_sub
+            union = jnp.where(
+                row_sub == t, dense(jnp.where(x < 0, no_page, x)), union
+            )
+    else:
+        x = rows_ref[...]
+        if tiles_p > num_tiles:
+            x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
+        union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
     pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
     union = jnp.where(union == no_page, -1, union)
     for t in range(num_tiles):

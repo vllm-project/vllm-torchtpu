@@ -245,6 +245,64 @@ def rotate_keys(x: jax.Array) -> jax.Array:
     return _hadamard_dot(x, hadamard(x.shape[-1]))
 
 
+# TPU_MINIMAX_M3_MSA_FP4_WRITE_ROT_MIN_TOKENS (default 0 = off; read at trace
+# time): `msa.write_fp4` rotates the K/V rows and index keys of a write of at
+# least that many tokens with a Pallas kernel. XLA's dot writes ``x @ H`` of a
+# ``[T, 128]`` operand column-major and copies it back to rows before the
+# quantize fusion (f32 [16384, 128]: ~5-8 us a copy, several a layer at a 16k
+# chunk); the kernel writes rows directly. Same bf16 products accumulated in
+# f32 over one 128-deep MXU pass as the XLA dot (`_hadamard_dot`), so the same
+# bits.
+WRITE_ROT_ENV = "TPU_MINIMAX_M3_MSA_FP4_WRITE_ROT_MIN_TOKENS"
+_WRITE_ROT_BLOCKS = (1024, 512, 256)
+
+
+def write_rot_min_tokens() -> int:
+    spec = os.environ.get(WRITE_ROT_ENV, "").strip()
+    try:
+        return max(int(spec or 0), 0)
+    except ValueError:
+        raise ValueError(f"{WRITE_ROT_ENV}={spec!r}: expected a token count") from None
+
+
+def _hadamard_rows_f32_kernel(x_ref, h_ref, o_ref):
+    """``o = x @ H`` (f32) of rows ``x [rows, 128]``."""
+    o_ref[...] = jnp.dot(x_ref[...], h_ref[...], preferred_element_type=jnp.float32)
+
+
+def rotate_write_keys(x: jax.Array) -> jax.Array:
+    """`rotate_keys` of a write's K/V (``[T, G, 128]``) or index keys
+    (``[T, 128]``): the Pallas row kernel when the write holds at least
+    `WRITE_ROT_ENV` tokens in whole blocks, else the XLA dot."""
+    min_tokens = write_rot_min_tokens()
+    n = x.shape[-1]
+    rows = x.size // n if n else 0
+    block = next((b for b in _WRITE_ROT_BLOCKS if rows % b == 0), 0)
+    if not (
+        min_tokens
+        and x.shape[0] >= min_tokens
+        and x.dtype == jnp.bfloat16
+        and n == 128
+        and block
+    ):
+        return rotate_keys(x)
+    k29_route("write_rot", True, x.shape)
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    out = pl.pallas_call(
+        _hadamard_rows_f32_kernel,
+        grid=(rows // block,),
+        in_specs=[
+            pl.BlockSpec((block, n), lambda i: (i, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((block, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, n), jnp.float32),
+        name="minimax_m3_hadamard_write_rows",
+        interpret=ROT_INTERPRET,
+    )(x.reshape(rows, n), h)
+    return out.reshape(x.shape)
+
+
 def rotate_queries(x: jax.Array) -> jax.Array:
     """``x @ H / n``: pairs with `rotate_keys` to leave dot products unchanged."""
     if _k23_rot() and _rot_rows_ok(x, x.shape[0]):

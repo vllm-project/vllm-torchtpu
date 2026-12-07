@@ -89,7 +89,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
+    TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -127,6 +129,10 @@ if TYPE_CHECKING:
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
     TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MOE_DECODE_STREAM_ZERO_TAIL: bool = False
+    TPU_MOE_DECODE_STREAM_ROW_MASK: bool = False
+    TPU_HBM_PIN_OPERANDS: bool = False
+    TPU_MOE_ROUTE_PREP: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -143,6 +149,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE: str = "ag"
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
@@ -240,6 +247,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -258,6 +266,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -1043,6 +1052,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
+    # The TPU_MINIMAX_M3_FUSED_RESIDUAL_AR self-test asks the residual add's
+    # output to match the armed all-reduce bit for bit only at rows that op
+    # sums with the flat kernel's order; at rows it gives the two-level
+    # kernel in mode "full", RH, qar or qdq (other sum orders) it compares
+    # within the self-test's tolerance, as above the byte cap. Off (default),
+    # e.g. TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS=32 with HIER_MODE=full makes
+    # FUSED_RESIDUAL_AR=48 fail its self-test at 48 rows and not arm.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL", default=False
+    ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
     # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then
@@ -1052,6 +1071,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # precedence over TPU_MINIMAX_M3_FP8_SPLIT_BF16. Default off.
     "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", default=False
+    ),
+    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM's VMEM-weight dot for more split-e4m3
+    # linears: comma-separated module-name suffixes, each optionally limited
+    # to token buckets of lo..hi rows with "@lo-hi" (e.g.
+    # "qkv_proj@48-96,o_proj@32-48"; a bare suffix also matches the dense and
+    # draft MLPs, "shared_experts.down_proj" only the shared expert), each
+    # taken where its call fits the same 32 MiB limit; same values. "name@lo"
+    # means lo rows and up; under TPU_MINIMAX_M3_FP8_SPLIT_BF16 a listed
+    # linear's XLA-split buckets keep the bf16 split. A listed qkv_proj keeps
+    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM in its other buckets. ";" also
+    # separates entries (for a comma-separated env list such as a recipe's
+    # EXTRA_SERVER_ENV). "" (default) leaves only the QKV flag.
+    "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
     ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small
@@ -1302,6 +1335,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # metadata (moe_route_plan.fold_plan, whole-lane buckets up to 512
     # tokens). Same values. Default off.
     "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL"),
+    # EP one-hot decode MoE with TPU_GMM_V2_DECODE_STREAM: the streamed expert
+    # kernel zeroes its out rows past the computed prefix (async copies from a
+    # zero VMEM slab under the weight stream), and the dense one-hot combine
+    # drops its row mask, whose valid-count scalar and mask XLA keeps in HBM
+    # across the GMM (two small ops, ~1.8 us per MoE layer at c16 decode).
+    # Same values. Default off.
+    "TPU_MOE_DECODE_STREAM_ZERO_TAIL": env_bool("TPU_MOE_DECODE_STREAM_ZERO_TAIL"),
+    # As TPU_MOE_DECODE_STREAM_ZERO_TAIL, without its zero writes (which cost
+    # the HBM-bound kernel ~1.6 us at 160 rows): the streamed kernel returns
+    # the row mask as a second, VMEM output, and the combine masks with it.
+    # Same values. TPU_MOE_DECODE_STREAM_ZERO_TAIL takes precedence. Default off.
+    "TPU_MOE_DECODE_STREAM_ROW_MASK": env_bool("TPU_MOE_DECODE_STREAM_ROW_MASK"),
+    # Pin the Pallas operands a kernel DMAs itself (the DSpark Markov w2p, the
+    # MSA decode block table of block_scores / fused DCP attention / sparse
+    # attention) to HBM, so XLA does not copy them into VMEM ahead of the call
+    # (kernels/hbm_pin.py). Placement only, same values. Default off: the
+    # DCP-2 points (c4 / c16 / c32) set 1; the DCP-4 points ran without it.
+    "TPU_HBM_PIN_OPERANDS": env_bool("TPU_HBM_PIN_OPERANDS", False),
+    # EP decode one-hot MoE: the local-id remap, counting sort, group sizes
+    # and the permute/combine one-hot matrices run as one kernel
+    # (kernels/megablox/moe_route_prep.py) instead of ~20 small XLA ops.
+    # Same values. Default off.
+    "TPU_MOE_ROUTE_PREP": env_bool("TPU_MOE_ROUTE_PREP"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane
@@ -1407,6 +1463,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # flat kernel is as fast or faster below 32 rows of 6144 (k7 microbench).
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS", 0
+    ),
+    # The flat Pallas all-reduce kernel carries a cost estimate (the hier
+    # kernel's fitted duration) on calls of at least this many rows, so XLA's
+    # memory-space assignment can start a weight prefetch across it (at 24
+    # decode rows the next layer's QKV weight copy otherwise runs exposed).
+    # A scheduling hint only: same kernel, same bits. 0 = off (default).
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS", 0
     ),
     # Which legs of that kernel are two-level. "ag" (default): only the
     # all-gather (each reduced chunk crosses ICI once per chip, the sibling
@@ -2007,6 +2071,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=False
     ),
+    # Under TPU_SPEC_VERIFY_ROW_SPLIT, take this rank's block of the
+    # [rows, vocab] target logits and recovery uniforms with one dynamic
+    # slice instead of a reshape to [tp, rows / tp, vocab], which relayouts
+    # the whole tensor when rows / tp is not a multiple of 8. Same values.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
+    ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
     # identity case), build them and re-source the verify's draft ids in one
@@ -2123,6 +2194,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replacing it (same executables per draft bucket). Same drafts.
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
+    ),
+    # DSpark draft MLP: store each draft layer's bf16 gate_up / down weight
+    # as this many column blocks ([n, n_in, n_out / n], contiguous) and
+    # contract them one block at a time, so XLA can prefetch each block into
+    # VMEM under the draft's all-reduces and attention. Every output column
+    # sums the same products in the same order: same drafts. 0/1 = off.
+    "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS": env_nonnegative_int(
+        "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS", 0
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.

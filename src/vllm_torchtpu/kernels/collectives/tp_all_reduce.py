@@ -51,6 +51,11 @@ _TILE_ROWS = 16  # bf16 sublane tiling
 _LANES = 128
 # Input, output and the n receive slots live in VMEM: ~3x the view.
 MAX_VIEW_BYTES = 4 << 20
+# `cost_estimate`: tp_all_reduce_hier's fitted duration model and the tpu7x
+# bf16 MXU rate per TensorCore that XLA converts flops to time at.
+_EST_FIXED_US = 8.0
+_EST_US_PER_MIB = 12.5
+_PEAK_FLOPS_PER_US = 1.155e9
 
 
 def view_shape(rows: int, hidden: int, n: int) -> tuple[int, int, int]:
@@ -68,8 +73,23 @@ def view_bytes(rows: int, hidden: int, n: int) -> int:
     return m * w * jnp.dtype(BF16).itemsize
 
 
+def cost_estimate(view_bytes: int) -> pl.CostEstimate:
+    """The call's expected duration as XLA should see it, stated as flops (XLA
+    times a custom call by its flops alone): tp_all_reduce_hier's fitted
+    8 us + 12.5 us/MiB at the bf16 MXU rate per TensorCore. Without it the call
+    looks free, and memory-space assignment does not start a prefetch across
+    it (decode at 24 rows: the next layer's 9 MiB fp8 QKV weight copy runs
+    exposed at the layer start, 3.7 us)."""
+    us = _EST_FIXED_US + _EST_US_PER_MIB * view_bytes / (1 << 20)
+    return pl.CostEstimate(
+        flops=int(us * _PEAK_FLOPS_PER_US),
+        transcendentals=0,
+        bytes_accessed=2 * view_bytes,
+    )
+
+
 @functools.cache
-def _call(n: int, m: int, h: int):
+def _call(n: int, m: int, h: int, estimate: bool = False):
     w = h // n
 
     def kernel(rank_ref, x_ref, out_ref, recv, red, rs_send, rs_recv, ag_send, ag_recv):
@@ -134,6 +154,7 @@ def _call(n: int, m: int, h: int):
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
         ),
+        cost_estimate=cost_estimate(view) if estimate else None,
         name=f"tp_all_reduce-m_{m}-h_{h}-n_{n}",
     )
 
@@ -302,7 +323,8 @@ def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:
 
 
 def all_reduce(
-    x: jax.Array, rank: jax.Array, n: int, direct_rows: int = 0
+    x: jax.Array, rank: jax.Array, n: int, direct_rows: int = 0,
+    cost_min_rows: int = 0,
 ) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the n ranks; call under shard_map over
     the 1-D mesh. rank (int32, one element) must be this device's mesh index.
@@ -310,13 +332,17 @@ def all_reduce(
     direct_rows > 0: when it divides rows, the kernel runs on x itself
     (column chunks [rows, hidden / n]) and skips the copies into and out of
     the [16, w] view. Each element is still summed in rank order, so the bits
-    are the same as the view's."""
+    are the same as the view's.
+
+    cost_min_rows > 0: calls of at least that many rows carry `cost_estimate`
+    (a scheduling hint only; same kernel, same bits)."""
     rows, hidden = x.shape
+    estimate = 0 < cost_min_rows <= rows
     if direct_ok(rows, hidden, n, direct_rows):
-        return _call(n, rows, hidden)(rank.reshape(1).astype(jnp.int32), x)
+        return _call(n, rows, hidden, estimate)(rank.reshape(1).astype(jnp.int32), x)
     padded, m, w = view_shape(rows, hidden, n)
     xp = jnp.pad(x, ((0, padded - rows), (0, 0))) if padded != rows else x
-    out = _call(n, m, w)(rank.reshape(1).astype(jnp.int32), xp.reshape(m, w))
+    out = _call(n, m, w, estimate)(rank.reshape(1).astype(jnp.int32), xp.reshape(m, w))
     # Relayout to [rows, hidden] here: left to XLA, the reshape sinks into the
     # consumer (the residual add + RMSNorm), which then runs on the [16, w] view
     # at 0.78 us instead of 0.15 us.

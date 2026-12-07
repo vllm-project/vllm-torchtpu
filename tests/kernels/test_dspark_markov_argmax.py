@@ -162,3 +162,45 @@ def test_arm_selftest_expectation_matches_kernel():
     out = _run(lg, w1, w2, p0, vs)
     np.testing.assert_array_equal(out[0], expected)
     np.testing.assert_array_equal(expected, _reference(lg, w1, w2, p0, vs))
+
+
+def _real_inputs(rows, vs, seed):
+    """Non-integer inputs: bf16 roundings and near-ties everywhere, so any
+    change in the values the kernel reads changes some draft id."""
+    rng = np.random.default_rng(seed)
+    vocab = N * vs
+    lg = rng.standard_normal((N, rows, K, vs)).astype(np.float32)
+    w1 = (rng.standard_normal((vocab, RD)) * 0.1).astype(np.float32)
+    w2 = (rng.standard_normal((vocab, RD)) * 0.1).astype(np.float32)
+    p0 = rng.integers(0, vocab, size=(rows,)).astype(np.int64)
+    return lg, w1, w2, p0
+
+
+@pytest.mark.parametrize("lanes", [False, True])
+def test_hbm_pin_is_bitwise(lanes, monkeypatch):
+    """TPU_HBM_PIN_OPERANDS pins w2p to HBM: placement only, the same draft
+    ids bit for bit on real-valued inputs. A pin that changed the operand
+    (rows reversed) is caught, so the comparison sees the pinned w2p."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.kernels import hbm_pin
+
+    vs, rows = 4000, 5
+    lg, w1, w2, p0 = _real_inputs(rows, vs, seed=11)
+    runs = {}
+    for flag in (False, True):
+        monkeypatch.setattr(envs, "TPU_HBM_PIN_OPERANDS", flag, raising=False)
+        runs[flag] = _run(lg, w1, w2, p0, vs, lanes=lanes)
+    np.testing.assert_array_equal(runs[True], runs[False])
+    assert (runs[True] == runs[True][0:1]).all(), "ranks disagree"
+
+    class _Fault:
+        HBM = pltpu.HBM
+
+        @staticmethod
+        def with_memory_space_constraint(x, memory_space):
+            return x[::-1]
+
+    monkeypatch.setattr(hbm_pin, "pltpu", _Fault)
+    monkeypatch.setattr(envs, "TPU_HBM_PIN_OPERANDS", True, raising=False)
+    faulty = _run(lg, w1, w2, p0, vs, lanes=lanes)
+    assert not np.array_equal(faulty, runs[False]), "the fault went unseen"

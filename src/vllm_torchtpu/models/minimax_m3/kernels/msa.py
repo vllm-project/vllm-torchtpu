@@ -206,9 +206,10 @@ def write_fp4(
             interpret=interpret,
         )
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
-    k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
-    v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
-    i_nib, i_scale = msa_fp4.quantize(msa_fp4.rotate_keys(index_k))
+    rot = msa_fp4.rotate_write_keys  # XLA dot unless WRITE_ROT_MIN_TOKENS
+    k_nib, k_scale = msa_fp4.quantize(rot(k))
+    v_nib, v_scale = msa_fp4.quantize(rot(v))
+    i_nib, i_scale = msa_fp4.quantize(rot(index_k))
     kv_rows = jnp.concatenate([k_nib, v_nib], axis=-1).reshape(num_tokens, -1)
     scales = jnp.stack([k_scale, v_scale], axis=-1).reshape(num_tokens, -1)  # [T, 2G]
     kv_cache, index_cache, scale_cache = write_caches(

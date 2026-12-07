@@ -251,6 +251,47 @@ def _context_kv(attn: nn.Module, context: torch.Tensor):
     return kv.split([attn.kv_size, attn.kv_size], dim=-1)
 
 
+class _ColumnBlockMethod:
+    """A bias-free linear's apply over a weight stored as ``[n, n_in,
+    n_out / n]`` column blocks (TPU_DSPARK_DRAFT_MLP_COL_CHUNKS): one matmul
+    per block, joined along the output columns. Each output column is the same
+    contraction over the whole input dim as ``x @ weight``."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def apply(self, layer, x, bias=None):
+        blocks = layer.weight
+        assert bias is None
+        return torch.cat(
+            [torch.matmul(x, blocks[i]) for i in range(blocks.shape[0])], dim=-1
+        )
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _split_columns(linear: nn.Module, chunks: int) -> bool:
+    """Re-store ``linear``'s plain ``[n_in, n_out]`` bf16 weight as ``chunks``
+    contiguous column blocks and route its apply through them. In place: the
+    weight's bytes are not duplicated. False (unchanged) when the weight is not
+    a plain matrix or its columns do not split into 128-lane blocks."""
+    from vllm.model_executor.utils import replace_parameter
+
+    weight = _flipped_weight(linear, torch.bfloat16)
+    if weight is None or weight.dim() != 2:
+        return False
+    n_in, n_out = weight.shape
+    if n_out % (chunks * 128):
+        return False
+    blocks = weight.view(n_in, chunks, n_out // chunks).permute(1, 0, 2).contiguous()
+    replace_parameter(
+        linear, "weight", torch.nn.Parameter(blocks, requires_grad=False)
+    )
+    linear.quant_method = _ColumnBlockMethod(linear.quant_method)
+    return True
+
+
 class MiniMaxM3DSparkModel(Qwen3DSparkModel):
     decoder_layer_cls = MiniMaxM3DSparkDecoderLayer
 
@@ -286,6 +327,24 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             return super().forward(*args, **kwargs)
         finally:
             pallas_all_reduce.exit_draft_scope(prev)
+
+    def split_mlp_columns(self, chunks: int) -> int:
+        """TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: every draft layer's gate_up and
+        down weight as ``chunks`` column blocks. Call once after loading,
+        before any draft program compiles. Returns the linears split."""
+        if chunks <= 1:
+            return 0
+        done = 0
+        for layer in self.layers:
+            for linear in (layer.mlp.gate_up_proj, layer.mlp.down_proj):
+                done += _split_columns(linear, chunks)
+        logger.info(
+            "MiniMax DSpark: %d draft MLP linears stored as %d column blocks "
+            "(TPU_DSPARK_DRAFT_MLP_COL_CHUNKS).",
+            done,
+            chunks,
+        )
+        return done
 
     def prepare_draft_kv_write(self) -> None:
         """With TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE, build the all-layer sharded

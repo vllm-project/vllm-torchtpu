@@ -113,3 +113,27 @@ def test_dspark_draft_post_load_hook_hoists_norms(cpu_config, monkeypatch, enabl
     g = torch.Generator().manual_seed(3)
     x = torch.randn(96, hidden, generator=g).to(torch.bfloat16) * 3
     assert torch.equal(ref(x).view(torch.int16), draft.model.norm(x).view(torch.int16))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_dspark_draft_hoists_after_loading(cpu_config, monkeypatch, enabled):
+    """The DSpark draft's post-load hook hoists its Gemma norms when
+    TPU_MINIMAX_M3_NORM_WEIGHT_HOIST is on (the draft had none, so only the
+    target hoisted), and leaves them alone when it is off; the hoisted draft
+    norm keeps the per-call bits."""
+    import vllm_torchtpu.layers.adapter.ir_ops  # noqa: F401  (TPU provider)
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+    from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkForCausalLM
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", enabled, raising=False)
+    calls = []
+    real = norm_hoist.hoist
+    monkeypatch.setattr(norm_hoist, "hoist", lambda m: calls.append(m) or real(m))
+    draft = types.SimpleNamespace(model=nn.Module())
+    draft.model.norm = _norm(256, 7)
+    ref = _norm(256, 7)
+    MiniMaxM3DSparkForCausalLM.process_weights_after_loading(draft)
+    assert calls == ([draft.model] if enabled else [])
+    x = torch.randn(16, 256, generator=torch.Generator().manual_seed(9)).to(torch.bfloat16)
+    assert torch.equal(draft.model.norm(x).view(torch.int16), ref(x).view(torch.int16))

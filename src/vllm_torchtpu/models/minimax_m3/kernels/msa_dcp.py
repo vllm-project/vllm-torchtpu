@@ -1137,6 +1137,7 @@ def msa_write_and_candidates_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    return_scores: bool = False,
     decode_rows: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
@@ -1151,7 +1152,9 @@ def msa_write_and_candidates_dcp(
     single index-key head shared by all. ``block_tables`` are vLLM's logical
     DCP blocks of ``dcp * block_size`` tokens. Returns ``(kv_cache,
     index_cache, candidates [T, G * 2 * topk] f32)``: `pack_candidates` per
-    head, head-major.
+    head, head-major. `return_scores` (a decode step of one index head, the
+    fused DCP call's "cs"): this rank's block scores ``[T, 1, P]`` in place
+    of the candidates (the fused call picks them).
     """
     num_tokens, num_heads, _ = k.shape
     rank = rank_array(rank)[0]
@@ -1197,6 +1200,7 @@ def msa_write_and_candidates_dcp(
         scale_cache=scale_cache,
         interpret=interpret,
         tokens=(seq_id, pos, valid),
+        return_scores=return_scores,
         decode_rows=decode_rows,
     )
     if fp4:
@@ -1221,6 +1225,7 @@ def candidates_dcp(
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    return_scores: bool = False,
     decode_rows: int | None = None,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
@@ -1257,6 +1262,8 @@ def candidates_dcp(
         max_num_seqs,
         None if decode_rows is None else num_heads * decode_rows,
     ):
+        if return_scores:
+            raise ValueError("return_scores: decode steps only")
         packed = _class_candidates(
             index_q,
             index_cache,
@@ -1300,6 +1307,10 @@ def candidates_dcp(
             scale_row=scale_row,
         ).reshape(num_heads * num_tokens, 1, -1)
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
+    if return_scores:
+        if num_heads != 1 or not slot_candidates_supported(scores.shape[-1], topk, depth):
+            raise ValueError("return_scores: one index head and the slot candidates")
+        return scores
     if slot_candidates_supported(scores.shape[-1], topk, depth):
         packed = decode_candidates_packed(
             scores,

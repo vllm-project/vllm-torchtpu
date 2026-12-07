@@ -136,3 +136,119 @@ def test_stream_256_row_quant_block(group_sizes, chunk, m, max_group):
     scale = np.abs(ref[:valid]).max()
     assert np.abs(out[:valid] - ref[:valid]).max() <= 1e-2 * scale
     assert np.abs(out[:valid] - rep[:valid]).max() <= 1e-2 * scale
+
+
+@pytest.mark.parametrize(
+    "group_sizes,m",
+    [
+        ([3, 0, 5, 9, 0, 1], 64),  # tail from a mid slab
+        ([0, 0, 0, 0, 0, 0], 64),  # no work: every row is tail
+        ([16, 0, 0, 0, 0, 16], 64),  # prefix ends on a slab edge
+        ([1, 0, 0, 0, 0, 0], 160),  # c16 T40 shape class: most rows tail
+    ],
+)
+def test_stream_zero_tail(group_sizes, m):
+    """TPU_MOE_DECODE_STREAM_ZERO_TAIL: rows past the prefix are zero and the
+    prefix is unchanged. Interpret mode fills unwritten output with NaN, so
+    without zero_tail the tail past the last slab is not zero (the fault the
+    combine's row mask exists for)."""
+    k, f, g = 512, 512, 6
+    keys = jax.random.split(jax.random.key(2), 5)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray(group_sizes, jnp.int32)
+    run = lambda zt: np.asarray(S.gmm_decode_stream_mlp(
+        lhs, w1, w2, gs, s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=256,
+        slots=3, max_group_size=32, interpret=True, zero_tail=zt,
+    ).astype(jnp.float32))
+    valid = int(sum(group_sizes))
+    slab = -(-valid // 16) * 16
+    out = run(True)
+    base = run(False)
+    assert np.array_equal(out[:slab], base[:slab])
+    assert np.all(out[valid:] == 0)
+    if slab < m:
+        assert not np.all(base[slab:] == 0)
+
+
+@pytest.mark.parametrize("m", [96, 160])
+@pytest.mark.parametrize("zero_tail,row_mask", [(False, False), (True, False), (False, True)])
+def test_stream_compiles_for_tpu7x(monkeypatch, m, zero_tail, row_mask):
+    """Deviceless tpu7x 2x2x1 compile at the c16 decode shapes (18 local
+    groups, K 6144, F 3072, stream 1536:3)."""
+    from jax.experimental import pallas as pl  # noqa: F401
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    monkeypatch.setattr(
+        pltpu, "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    mesh = Mesh(np.array(topo.devices), ("x",))
+    sh = NamedSharding(mesh, P("x"))
+    n_dev, g, k, f = 8, 18, 6144, 3072
+    fp4 = jnp.float4_e2m1fn
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct((n_dev * shape[0], *shape[1:]), dtype, sharding=sh)
+
+    args = (
+        spec((m, k), jnp.bfloat16),
+        spec((g, k, 2 * f), fp4),
+        spec((g, f, 2 * f), fp4),
+        spec((g,), jnp.int32),
+        spec((g, k // 128, 1, 2 * f), jnp.float32),
+        spec((g, f // 128, 1, 2 * f), jnp.float32),
+    )
+
+    def body(lhs, w1, w2, gs, s1, s2):
+        return S.gmm_decode_stream_mlp(
+            lhs, w1, w2, gs, s1, s2, jnp.zeros((1,), jnp.int32),
+            fuse_act="silu", out_dtype=jnp.bfloat16, chunk_rows=1536, slots=3,
+            max_group_size=m // 4, zero_tail=zero_tail, row_mask=row_mask,
+        )
+
+    fn = jax.jit(jax.shard_map(
+        body, mesh=mesh, in_specs=(P("x"),) * 6,
+        out_specs=(P("x"), P("x")) if row_mask else P("x"), check_vma=False,
+    ))
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        fn.lower(*args).compile()
+
+
+@pytest.mark.parametrize("group_sizes,m", [([3, 0, 5, 9, 0, 1], 64), ([0] * 6, 64), ([1, 0, 0, 0, 0, 0], 160)])
+def test_stream_row_mask(group_sizes, m):
+    """TPU_MOE_DECODE_STREAM_ROW_MASK: the second output is 1 exactly on the
+    prefix's rows, and the rows output is unchanged."""
+    k, f, g = 512, 512, 6
+    keys = jax.random.split(jax.random.key(3), 5)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray(group_sizes, jnp.int32)
+    run = lambda rm: S.gmm_decode_stream_mlp(
+        lhs, w1, w2, gs, s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=256,
+        slots=3, max_group_size=32, interpret=True, row_mask=rm,
+    )
+    out, mask = run(True)
+    base = run(False)
+    valid = int(sum(group_sizes))
+    want = (np.arange(m) < valid).astype(np.int32)[:, None]
+    assert mask.shape == (m, 1) and np.array_equal(np.asarray(mask), want)
+    slab = -(-valid // 16) * 16
+    a = np.asarray(out.astype(jnp.float32))[:slab]
+    b = np.asarray(base.astype(jnp.float32))[:slab]
+    assert np.array_equal(a, b)

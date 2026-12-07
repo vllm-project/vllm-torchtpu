@@ -204,7 +204,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
-                out = kernel.all_reduce(x, rank, n, direct_rows)
+                cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+                out = (
+                    kernel.all_reduce(x, rank, n, direct_rows, cost_min_rows)
+                    if cost_min_rows
+                    else kernel.all_reduce(x, rank, n, direct_rows)
+                )
         else:
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
@@ -812,6 +817,13 @@ def arm(hidden: int, device: torch.device) -> bool:
     rank_ordered = all(s["mesh_index"] == i for i, s in enumerate(seen))
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
+    cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+    if cost_min_rows > 0:
+        logger.info(
+            "tp_all_reduce: TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS=%d: cost model ON"
+            " for Pallas all-reduces of >= %d rows within byte cap",
+            cost_min_rows, cost_min_rows
+        )
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
@@ -1228,6 +1240,40 @@ def tp_all_gather(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     blocks = gathered.view(x.dtype).view(-1, *x.shape)  # [n, *x.shape]
     dim = dim % x.dim()
     return torch.cat(blocks.unbind(0), dim=dim) if dim else blocks.flatten(0, 1)
+
+
+def flat_sums(op_args: tuple, rows: int, hidden: int) -> bool:
+    """Whether the op built from `op_args` (`_make_op`'s arguments) all-reduces
+    [rows, hidden] with the flat kernel's bits: `_body`'s choice for that
+    shape is the flat kernel, or the two-level one in mode "ag" (whose
+    reduce-scatter is the flat kernel's). False for qar, qdq, RH, the
+    two-level mode "full" and psum, which sum in other orders."""
+    mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = (
+        op_args[:7]
+    )
+    rh_mode = (op_args[7] if len(op_args) > 7 else None) or (
+        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    )
+    n = int(mesh.size)
+    rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0) if rh_tab is not None else 0
+    rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    if 0 < qar_min_rows <= rows and not rh_extended(
+        rows, hidden, n, rh_min, rh_max, rh_mode
+    ):
+        return False
+    if 0 < qdq_min_rows <= rows:
+        return False
+    if rh_applies(rows, hidden, n, rh_min, rh_max, rh_mode):
+        return False
+    if not 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
+        return False
+    hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+    return not (
+        hier_tab is not None
+        and rows >= envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS
+        and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)
+        and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE != "ag"
+    )
 
 
 def tp_group_exchange(

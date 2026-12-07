@@ -45,7 +45,7 @@ PAGE, D, HL, TOPK, DCP, ROWS = 128, 128, 8, 16, 2, 8
 SCALE = D**-0.5
 
 
-def step(ctx, pad, rng):
+def step(ctx, pad, rng, pps=0):
     """``(num_tokens, num_real, (seq_lens, block_tables, cu_q_lens), pages)``."""
     reqs = len(ctx)
     max_seqs = max(reqs, 4)
@@ -57,7 +57,7 @@ def step(ctx, pad, rng):
     sl[:reqs] = seq
     cu = np.full(max_seqs + 1, num_real, np.int32)
     cu[: reqs + 1] = np.arange(reqs + 1) * ROWS
-    tables = np.zeros((max_seqs, int(logical.max())), np.int32)
+    tables = np.zeros((max_seqs, max(pps, int(logical.max()))), np.int32)
     perm = rng.permutation(np.arange(1, pages))
     at = 0
     for j in range(reqs):
@@ -103,7 +103,10 @@ def main():
     ctx = [int(x) for x in sys.argv[2].split(",")]
     pad, control = int(sys.argv[3]), sys.argv[4] == "1"
     rng = np.random.default_rng(len(ctx) * 7 + pad)
-    num_tokens, num_real, meta, pages = step(ctx, pad, rng)
+    # "bigtable": 1024 table pages a sequence (a table past one 24-row window).
+    num_tokens, num_real, meta, pages = step(
+        ctx, pad, rng, 1024 if "bigtable" in modes else 0
+    )
 
     def bf16(*shape):
         return jnp.asarray(rng.standard_normal(shape)).astype(jnp.bfloat16)
@@ -178,10 +181,25 @@ def main():
         assert not np.array_equal(alt, got_g), "given: selection ignored"
         print("OK")
         return
+    if "checksems" in modes:  # every DMA semaphore 0 at the fused call's exit
+        msa_dcp_fused._CHECK_SEMS = True
+    if "unsafe" in modes:  # keep the items pair mode drops (fault repro)
+        msa_dcp_fused._ALLOW_UNSAFE_PAIR = True
     want = run(msa_dcp.attend_and_merge, cand)
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
+    if {"mutes", "mutpk", "mutrp"} & modes:  # a wrong half / column / window must show
+        msa_dcp_fused._MUTATE_ES = "mutes" in modes
+        msa_dcp_fused._MUTATE_PK = "mutpk" in modes
+        msa_dcp_fused._MUTATE_RP = "mutrp" in modes
+        got = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
+        if shared:
+            got = None  # the shared page is built below; mutate on the plain page only
+        else:
+            assert int((want != got).sum()) > 0, "mutation not detected"
+            print("OK")
+            return
     mutate = "mutrows" in modes
     if mutate:  # a wrong page from the table-row ring must show
         from vllm_torchtpu.models.minimax_m3.kernels import page_table as pt
