@@ -97,8 +97,10 @@ class Schedule:
 def parse_options(raw: str) -> tuple[str, Schedule]:
     """``VLLM_TPU_W0``: ``mode[,key=value...]``; mode ``shadow`` or
     ``serve``, keys ``shadow_first``, ``shadow_every``, ``readback_every``,
-    ``plant``, ``pieces``. An empty or ``0`` value is ``off``."""
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    ``plant``, ``pieces``. ``;`` separates options as ``,`` does (a recipe's
+    comma-separated server environment cannot carry a comma). An empty or
+    ``0`` value is ``off``."""
+    parts = [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
     if not parts or parts[0].lower() in ("0", "off", "false", "no", "none"):
         return "off", Schedule()
     mode = parts[0].lower()
