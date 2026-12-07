@@ -36,6 +36,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu import model_features
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.utils import fit_rows, static_shape_args
 from vllm_torchtpu.utils import synchronize_tensors
@@ -110,11 +111,10 @@ def subst_prefix_extract_impl(
     return ids.clone(), drafts
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-spec_tail_compiled = static_shape_args(_tpu_compile(spec_tail))
-subst_prefix_compiled = static_shape_args(_tpu_compile(subst_prefix_impl))
+spec_tail_compiled = static_shape_args(tpu_compile(spec_tail))
+subst_prefix_compiled = static_shape_args(tpu_compile(subst_prefix_impl))
 subst_prefix_extract_compiled = static_shape_args(
-    _tpu_compile(subst_prefix_extract_impl)
+    tpu_compile(subst_prefix_extract_impl)
 )
 
 
