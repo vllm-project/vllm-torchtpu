@@ -1038,6 +1038,7 @@ def attend_block(
     if uniform_blocks:
         out_t = _pad_rows(out.reshape(-1, num_heads, head_dim), num_tokens, 0.0)
         lse_t = _pad_rows(lse.reshape(-1, num_heads), num_tokens, _NEG_INF)
+        # pyrefly: ignore[unbound-name]
         out_t = jnp.where(valid[:, None, None], out_t, 0.0)
         return out_t.astype(q.dtype), lse_t
     seq, _, valid = _token_layout(seq_lens, cu_q_lens, num_tokens)
@@ -1347,6 +1348,7 @@ def write_layers_op(
     # jax_op reads the arguments (all arrays) from the signature and the
     # schema's outputs from the return annotation: a one-tuple reads as one
     # Tensor (not a tuple of one), so one layer returns its bare cache.
+    # pyrefly: ignore[missing-attribute]
     _write_layers.__signature__ = inspect.Signature(
         [
             inspect.Parameter(
@@ -1645,7 +1647,9 @@ def _pair_merge_block_op(
         out = jnp.where(valid[:, None, None], out, 0).astype(out.dtype)
         lse = _pad_rows(lse.reshape(-1, two_h), num_tokens, _NEG_INF)
         if quantized is not None:
+            # pyrefly: ignore[bad-argument-type]
             key = _round_trip(key, k_scale, quantized)
+            # pyrefly: ignore[bad-argument-type]
             value = _round_trip(value, v_scale, quantized)
         block = meta.reshape(-1)[1]
         ctx, ctx_lse = pair_lse_merge.exchange_xla(out, lse, block, axis, list(perm))
@@ -1830,6 +1834,7 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     elif len(groups) != 1 or head_group is None or head_group.world_size != 2:
         refusal = "the draft head group does not have two ranks"
     seen = [None] * tp.world_size
+    # pyrefly: ignore[missing-attribute]
     mine = None if refusal else tuple(int(r) for r in head_group.ranks)
     torch.distributed.all_gather_object(seen, (refusal, mine), group=tp.cpu_group)
     refusals = {r for r, _ in seen if r}
@@ -1839,10 +1844,13 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     perm = _pair_perm([g for _, g in seen], tp.ranks)
     index = {int(g): i for i, g in enumerate(tp.ranks)}
     me = int(tp.rank_in_group)
+    # pyrefly: ignore[missing-attribute, unsupported-operation]
     peer = index[mine[1 - int(head_group.rank_in_group)]]
     device = layers[0].draft_dcp_rank.device
+    # pyrefly: ignore[missing-attribute]
     meta = torch.tensor([[peer, int(head_group.rank_in_group)]], dtype=torch.int32)
     meta = meta.to(device)
+    # pyrefly: ignore[missing-attribute]
     op = _pair_merge_op(armed.mesh, perm)
     impl = layers[0].impl
     shape = (impl.num_heads * 2, impl.head_size)
@@ -1854,6 +1862,7 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     if not all(ok):
         logger.warning("DCP draft pair merge not armed: self-test failed %s", ok)
         return 0
+    # pyrefly: ignore[missing-attribute]
     block_ops = _arm_pair_merge_block(layers, armed.mesh, perm, op, meta, shape, tp)
     for layer in layers:
         ops = dict(layer.impl.sharded_draft_dcp["ops"], pair_merge=op)

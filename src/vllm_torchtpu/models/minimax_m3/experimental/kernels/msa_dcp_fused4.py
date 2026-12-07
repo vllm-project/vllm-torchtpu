@@ -285,6 +285,7 @@ def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_r
             scale_buf_ref,
             scale_sem_ref,
             sm_scale=sm_scale,
+            # pyrefly: ignore[bad-argument-type]
             fp4_rows="head" if scale_row0 == 0 else ("head", scale_row0),
             block_start_ref=work.at[pl.ds(offsets[3], 2)],
             tiles_per_step=tiles,
@@ -363,6 +364,7 @@ def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_r
             part = recv_o[r, h].astype(o_ref.dtype).astype(jnp.float32)
             term = part * w
             merged = term if merged is None else merged + term
+        # pyrefly: ignore[missing-attribute]
         merged = merged.astype(o_ref.dtype)
         # back from the rotated basis
         merged = jnp.dot(merged, hadamard_ref[...], preferred_element_type=jnp.float32)

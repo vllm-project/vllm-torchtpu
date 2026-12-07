@@ -123,10 +123,13 @@ def hp_prefill_kernel_kwargs() -> dict:
         pages_per_step=int(pages_per_step or _PAGES_PER_STEP),
     )
     if widths:
+        # pyrefly: ignore[bad-assignment]
         kw["step_widths"] = tuple(sorted(int(w) for w in widths.split("/")))
     elif "k16:w4" in msa_attention_lse.k16_levers():
+        # pyrefly: ignore[bad-assignment]
         kw["step_widths"] = msa_attention_lse.K16_HP_WIDTHS
     elif "w56" in msa_attention_lse.k1_levers():
+        # pyrefly: ignore[bad-assignment]
         kw["step_widths"] = msa_attention_lse.K1_HP_WIDTHS
     if int(slots or 0):
         kw["page_cache_slots"] = int(slots)
@@ -494,6 +497,7 @@ def exchange_head_pages(
 
             return wait
 
+        # pyrefly: ignore[unbound-name]
         sc_recv = sc_recv_sem if with_scales else None
         if direct:
             # Every part to every replica of its head: no forwarding stage.
@@ -521,6 +525,7 @@ def exchange_head_pages(
 
         pipelined(mine, forwards)
         theirs = sum(counts) - mine
+        # pyrefly: ignore[unbound-name]
         sc_fwd = sc_fwd_sem if with_scales else None
         jax.lax.fori_loop(0, theirs * dcp, page_wait(fwd_sem, sc_fwd), 0)
 
@@ -839,7 +844,9 @@ def exchange_head_pages_wait(
         # Our sends: one per page and destination (direct: every rank; else
         # the ranks of the page's part, one per head).
         issued = sum(counts) * (dcp if direct else dcp // replicas)
+        # pyrefly: ignore[unbound-name]
         sc_send = sc_send_sem if with_scales else None
+        # pyrefly: ignore[unbound-name]
         sc_recv = sc_recv_sem if with_scales else None
         jax.lax.fori_loop(0, issued, page_wait(send_sem, sc_send), 0)
         recv_n = sum(counts) if direct else mine
@@ -888,6 +895,7 @@ def exchange_head_pages_wait(
 
         jax.lax.fori_loop(0, mine, step, 0)
         jax.lax.fori_loop(jnp.maximum(mine - ahead, 0), mine, drain, 0)
+        # pyrefly: ignore[unbound-name]
         sc_fwd = sc_fwd_sem if with_scales else None
         jax.lax.fori_loop(0, (sum(counts) - mine) * dcp, page_wait(fwd_sem, sc_fwd), 0)
 
@@ -1671,6 +1679,7 @@ def attend_and_merge(
         hp_out = _head_parallel_attend(
             *hp_args, kv_head_replicas=kv_head_replicas, **common
         )
+    # pyrefly: ignore[missing-attribute]
     hp_out = msa_fp4.unrotate_output(hp_out.transpose(1, 0, 2))
     num_decode = cu_d[-1]
 

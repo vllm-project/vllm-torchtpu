@@ -271,6 +271,7 @@ def _candidates_kernel_t(
             if pretransposed:
                 s = scores_ref[pl.ds(base + h, slots), :]
             else:
+                # pyrefly: ignore[unbound-name]
                 s = block[h : h + slots]
             cols = iota + (base + h)
             blocks = cols * dcp + rank
@@ -647,6 +648,7 @@ def _class_candidates(
         block_tables,
         folded_cu,
         num_seqs,
+        # pyrefly: ignore[bad-argument-type]
         **msa.block_score_options(num_heads),
         scale_cache=scale_cache,
         scale_row=scale_row,
@@ -1487,6 +1489,7 @@ def _merge_partials_kernel(lse_ref, parts_ref, *rest, rotated):
             # the kernel's bundles).
             term = parts_ref[r, h].astype(jnp.float32) * w
             merged = term if merged is None else merged + term
+        # pyrefly: ignore[missing-attribute]
         merged = merged.astype(o_ref.dtype)
         if rotated:
             merged = jnp.dot(merged, rest[0][...], preferred_element_type=jnp.float32)

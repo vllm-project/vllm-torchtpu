@@ -233,7 +233,9 @@ def _kernel_packed(
     x = x_ref[...]
     mp = x.shape[0]
     if bd2:
+        # pyrefly: ignore[unbound-name]
         xbd[...] = jnp.zeros_like(xbd)
+        # pyrefly: ignore[unbound-name]
         hbd[...] = jnp.zeros_like(hbd)
         for q in range(k // QB // 2):
             for i in range(2):
@@ -286,7 +288,10 @@ def _kernel_packed(
             if bd2:
                 srow = k // QB + j * nkb
                 r = jnp.matmul(
-                    hb, wblock(w, k + j * fs, 2), preferred_element_type=jnp.float32
+                    # pyrefly: ignore[unbound-name]
+                    hb,
+                    wblock(w, k + j * fs, 2),
+                    preferred_element_type=jnp.float32,
                 )
                 part = part + r[0:mp] * s[srow : srow + 1, :]
                 part = part + r[mp : 2 * mp] * s[srow + 1 : srow + 2, :]

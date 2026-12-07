@@ -317,6 +317,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                 got = col(y_ref, k, p)
                 wait(got, ag_recv.at[k, p])
         if fused:
+            # pyrefly: ignore[unbound-name]
             wv = w_ref[...]
 
             def norm_block(b, carry):

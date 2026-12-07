@@ -218,6 +218,7 @@ def widen_external_filter() -> None:
         return
     widened = set(flt[3]) | _LOCAL_UNION
     if widened != set(flt[3]):
+        # pyrefly: ignore[missing-attribute]
         builtins._EXOS_MODEL_LOAD_FILTER = (flt[0], flt[1], flt[2], widened)
         logger.info_once(
             "[moe-permute] launcher expert filter widened %d -> %d experts.",

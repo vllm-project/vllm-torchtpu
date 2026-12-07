@@ -234,7 +234,10 @@ def _qar_devices(mesh) -> list[_ChipCore]:
     ):
         return [
             _ChipCore(
-                int(d.id), tuple(int(c) for c in d.coords[:3]), int(d.core_on_chip)
+                int(d.id),
+                # pyrefly: ignore[bad-argument-type]
+                tuple(int(c) for c in d.coords[:3]),
+                int(d.core_on_chip),
             )
             for d in mesh.devices.flat
         ]
@@ -244,6 +247,7 @@ def _qar_devices(mesh) -> list[_ChipCore]:
 
         for a in tpu_distributed.global_device_attributes():
             c = tuple(int(x) for x in (a.coords or ())) + (0, 0, 0)
+            # pyrefly: ignore[bad-argument-type]
             by_id[int(a.id)] = _ChipCore(int(a.id), c[:3], int(a.core_on_chip or 0))
     except Exception as e:  # noqa: BLE001 - fall back to the id layout below
         logger.warning("qar_all_reduce: no PJRT device attributes (%s)", e)
@@ -624,12 +628,14 @@ def arm(hidden: int, device: torch.device) -> bool:
         raise RuntimeError(f"tp_all_reduce: mesh indices are not 0..n-1: {seen}")
     # Decided from every rank's index, so the answer is the same on every rank.
     rank_ordered = all(s["mesh_index"] == i for i, s in enumerate(seen))
+    # pyrefly: ignore[missing-attribute]
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op = _make_op(mesh, max_bytes, direct_rows, hier_tab=hier_tab, rh_tab=rh_tab)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
+    # pyrefly: ignore[bad-argument-type]
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
         raise RuntimeError(
@@ -802,6 +808,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         else:
             gather_op = _make_gather_op(mesh)
             if not all(
+                # pyrefly: ignore[bad-argument-type]
                 _gather(_gather_selftest(gather_op, rank, mesh_index, n, device))
             ):
                 raise RuntimeError("tp_all_gather_small: self-test failed")

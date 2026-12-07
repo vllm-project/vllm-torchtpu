@@ -121,8 +121,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             yield
         finally:
             if self.is_moe_layer:
+                # pyrefly: ignore[unbound-name]
                 o_proj.reduce_results, cfg.skip_final_all_reduce = saved
             else:
+                # pyrefly: ignore[unbound-name]
                 o_proj.reduce_results, down.reduce_results = saved
 
     def forward(
@@ -533,6 +535,7 @@ class MiniMaxM3Model(nn.Module):
                     aux_hidden_states.append(
                         tensor_model_parallel_all_gather(layer_input, 0)
                     )
+            # pyrefly: ignore[unsupported-operation]
             shard = shard + update
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(tensor_model_parallel_all_gather(shard, 0))

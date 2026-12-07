@@ -110,6 +110,7 @@ def pallas_call(kernel, *, compiler_params=None, **kw):
 
     def run(*args):
         lim = _pick(kernel, kw, compiler_params, args)
+        # pyrefly: ignore[bad-specialization]
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=lim)
         return pl.pallas_call(kernel, compiler_params=cp, **kw)(*args)
 

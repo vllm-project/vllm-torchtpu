@@ -826,6 +826,7 @@ def get_msa_dcp_op(
         assert group is not None, "DCP group is not initialized"
         if reuse and index_reuse is not None and not full:
             # Shared layer: write, then attend over the Full layer's selection.
+            # pyrefly: ignore[not-callable]
             new_kv_cache, new_index_cache = write_op(
                 k,
                 v,
@@ -839,6 +840,7 @@ def get_msa_dcp_op(
             )
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
+            # pyrefly: ignore[not-callable]
             return am_given_op(
                 dcp_rank,
                 q,
@@ -877,6 +879,7 @@ def get_msa_dcp_op(
         kv_cache.copy_(new_kv_cache)
         index_cache.copy_(new_index_cache)
         if reuse and index_reuse is not None:
+            # pyrefly: ignore[not-callable]
             out, index_reuse["selected"] = am_select_op(
                 dcp_rank,
                 q,
@@ -915,7 +918,9 @@ def get_msa_dcp_op(
             )
         else:
             candidates = group.all_gather(candidates.unsqueeze(0), dim=0)
+        # pyrefly: ignore[not-callable]
         out, lse = attend_op(
+            # pyrefly: ignore[unbound-name]
             q_all,
             kv_cache,
             candidates,
@@ -926,6 +931,7 @@ def get_msa_dcp_op(
         )
         return merge_head_partials(out, lse, group)
 
+    # pyrefly: ignore[missing-attribute]
     op.index_reuse = reuse
     return op
 
@@ -1440,6 +1446,7 @@ def _get_msa_dcp_fp4_op(
         if shared and am_given_op is not None:
             # Shared layer, one KV head: write (and rotate this rank's
             # queries), then attend over the Full layer's selection.
+            # pyrefly: ignore[not-callable]
             new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
                 k,
                 v,
@@ -1477,6 +1484,7 @@ def _get_msa_dcp_fp4_op(
                 q_all = gather_query_heads(q, group)
             else:  # head-parallel step: only its decode rows take the gather
                 q_dec = gather_query_heads(
+                    # pyrefly: ignore[not-callable]
                     decode_rows_q_op(
                         q.contiguous(),
                         metadata.query_start_loc,
@@ -1490,6 +1498,7 @@ def _get_msa_dcp_fp4_op(
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
             k, v = _gather_group_rows((k, v), group, dcp, kv_head_replicas, dcp_rank)
+            # pyrefly: ignore[not-callable]
             new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
                 k,
                 v,
@@ -1503,6 +1512,7 @@ def _get_msa_dcp_fp4_op(
                 dcp_rank,
                 q.contiguous(),
             )
+            # pyrefly: ignore[unsupported-operation]
             candidates = index_reuse["candidates"]
         elif (
             split_score_op is not None
@@ -1545,6 +1555,7 @@ def _get_msa_dcp_fp4_op(
                 q.contiguous(),
             )
             parts = tp_group.all_gather(parts.unsqueeze(0), dim=0)
+            # pyrefly: ignore[not-callable]
             candidates = split_merge_op(parts, dcp_rank, dcp_lane)
         elif (
             indexed_op is not None
@@ -1562,6 +1573,7 @@ def _get_msa_dcp_fp4_op(
             k, v, index_q = gather_group_kv(
                 k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
             )
+            # pyrefly: ignore[not-callable]
             new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
                 k,
                 v,
@@ -1604,6 +1616,7 @@ def _get_msa_dcp_fp4_op(
                         k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
                     )
                 score, score_in = score_op, (k, v, index_q)
+            # pyrefly: ignore[not-callable]
             new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
                 *score_in,
                 index_k,
@@ -1636,6 +1649,7 @@ def _get_msa_dcp_fp4_op(
             )
             return out
         if q_dec is not None:
+            # pyrefly: ignore[not-callable]
             return early_dec_op(
                 dcp_rank,
                 q,
@@ -1713,6 +1727,7 @@ def _get_msa_dcp_fp4_op(
                 attend = attend_op
             else:
                 attend = attend_rot_op
+        # pyrefly: ignore[not-callable]
         out, lse = attend(
             q_all,
             kv_cache,
@@ -1725,6 +1740,7 @@ def _get_msa_dcp_fp4_op(
         )
         return merge_head_partials(out, lse, group, hadamard)
 
+    # pyrefly: ignore[missing-attribute]
     op.index_reuse = reuse
     return op
 

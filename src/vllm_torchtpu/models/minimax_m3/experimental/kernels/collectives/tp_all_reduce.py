@@ -195,6 +195,7 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
     [rows, ...] along rows: one barrier and one direct copy to every peer, a
     latency-bound replacement for XLA's TensorCore all-gather of a few KiB
     (16 KiB of row scales: ~20 us there). Call under shard_map."""
+    # pyrefly: ignore[not-iterable]
     m, w = gather_view(x.size, x.dtype.itemsize)
     flat = x.reshape(-1)
     flat = jnp.pad(flat, (0, m * w - flat.size))

@@ -331,6 +331,7 @@ def _kernel_v2(
         # fp8 value rows; an AND on the packed bf16 words.
         seen = jnp.max(limit)
         if fp4:
+            # pyrefly: ignore[not-iterable]
             rows, sk, sv = _fp4_page(kv_ref, scale_refs[g], *fp4_rows)
             values.append(rows[:, head_dim:])
             k_scales.append(sk)
@@ -526,6 +527,7 @@ def _attention_call(
         def index_map(*args):
             return page_block(g).index_map(*args)[:3]
 
+        # pyrefly: ignore[missing-attribute]
         return pl.BlockSpec((1,) + scale_cache.shape[1:], index_map)
 
     fp4 = scale_rows is not None

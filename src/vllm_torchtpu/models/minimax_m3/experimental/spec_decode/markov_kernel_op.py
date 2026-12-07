@@ -58,6 +58,7 @@ class FusedMarkov:
     def draft(self, logits: torch.Tensor, prev0: torch.Tensor) -> torch.Tensor:
         """``[rows, k]`` int64 greedy drafts from this rank's ``[rows, k, vs]``
         vocab shard of the draft logits and each row's anchor id ``prev0``."""
+        # pyrefly: ignore[not-callable]
         ids = self.op(
             logits.contiguous(),
             prev0.to(torch.int32),
@@ -191,6 +192,7 @@ def arm(
         return None
     if sorted(s["mesh_index"] for s in seen) != list(range(tp.world_size)):
         raise RuntimeError(f"dspark markov kernel: mesh indices {seen}")
+    # pyrefly: ignore[missing-attribute]
     n = int(mesh.size)
     device = w2_shard.device
     vocab, rank_dim = w1.shape

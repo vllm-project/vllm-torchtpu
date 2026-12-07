@@ -133,12 +133,16 @@ def _kernel(
             copies_ref,
             choice_ref,
             load_ref,
+            # pyrefly: ignore[unbound-name]
             lst_ref,
+            # pyrefly: ignore[unbound-name]
             lcnt_ref,
+            # pyrefly: ignore[unbound-name]
             flag_ref,
             c=c,
             ep=ep,
             slots=slots,
+            # pyrefly: ignore[unbound-name]
             lcap=lcap,
             iters=refine,
         )
@@ -359,11 +363,15 @@ def _kernel_fast(
             tab_ref,
             choice_ref,
             load_ref,
+            # pyrefly: ignore[unbound-name]
             lst_ref,
+            # pyrefly: ignore[unbound-name]
             lcnt_ref,
+            # pyrefly: ignore[unbound-name]
             flag_ref,
             c=c,
             ep=ep,
+            # pyrefly: ignore[unbound-name]
             lcap=lcap,
             iters=refine,
         )

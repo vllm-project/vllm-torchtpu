@@ -321,9 +321,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
         self.head_dim = config.head_dim
+        # pyrefly: ignore[unsupported-operation]
         self.index_head_dim = sparse_cfg["sparse_index_dim"]
+        # pyrefly: ignore[unsupported-operation]
         assert sparse_cfg["sparse_num_index_heads"] == config.num_key_value_heads
         assert self.index_head_dim == self.head_dim
+        # pyrefly: ignore[unsupported-operation]
         assert sparse_cfg["sparse_score_type"] == "max", sparse_cfg
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -421,6 +424,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 object.__setattr__(
                     self, "scale_cache", static.static_forward_context[key]
                 )
+                # pyrefly: ignore[unsupported-operation]
                 self.scale_row0 = (layer_id - owner) * 2 * self.dcp_kv_heads
             else:
                 self.scale_cache = MiniMaxM3ScaleCache(
@@ -428,8 +432,11 @@ class MiniMaxM3SparseAttention(nn.Module):
                 )
         msa_config = (
             scaling,
+            # pyrefly: ignore[unsupported-operation]
             sparse_cfg["sparse_topk_blocks"],
+            # pyrefly: ignore[missing-attribute]
             sparse_cfg.get("sparse_init_block", 0),
+            # pyrefly: ignore[missing-attribute]
             sparse_cfg.get("sparse_local_block", 0),
         )
         # Cross-layer reuse of the block selection on decode steps
@@ -469,6 +476,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 decode_rows=self.decode_rows,
                 **reuse_kwargs,
             )
+            # pyrefly: ignore[missing-attribute]
             if plan is not None and not self.msa_op.index_reuse:
                 plan = None  # refused by the op's paths (logged there)
             # A buffer, not a Python int, so the rank is a graph input and
@@ -502,6 +510,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         else:
             self.msa_op = get_msa_op(*msa_config, fp4=self.fp4)
         # Set only when reuse runs: whether this layer scores on decode steps.
+        # pyrefly: ignore[bad-argument-type]
         self.index_reuse_full = None if plan is None else plan.is_full(layer_id)
         # A DCP group over one KV head reads q head-major (`get_msa_dcp_op`).
         self.q_head_major = self.dcp_size > 1 and self.dcp_kv_heads == 1

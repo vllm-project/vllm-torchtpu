@@ -217,6 +217,7 @@ def _routes_by_slot(rows, w, topk):
         wsum = t if wsum is None else wsum + t
     return (
         [row[j * per_group : (j + 1) * per_group] for j in range(topk)],
+        # pyrefly: ignore[unsupported-operation]
         [wsum[j * per_group : (j + 1) * per_group] for j in range(topk)],
     )
 
@@ -339,10 +340,13 @@ def _kernel(
         # it while their DMAs (issued during the previous block) land.
         wait_shared_weight()
 
+        # pyrefly: ignore[unbound-name]
         act0 = act_ref[...]
         for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
             sl0 = slice(n0, n0 + _SHARED_N_CHUNK)
+            # pyrefly: ignore[unbound-name]
             s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
+            # pyrefly: ignore[unbound-name, unsupported-operation]
             sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
 
     lax.fori_loop(0, n // _TILES_PER_CHUNK, wait_tiles(_TILES_PER_CHUNK), 0)
@@ -434,8 +438,10 @@ def _kernel(
         for n0 in range(0, hidden, _SHARED_N_CHUNK):
             sl = slice(n0, n0 + _SHARED_N_CHUNK)
             if early:
+                # pyrefly: ignore[unsupported-operation]
                 s = sbuf[:, sl]
             else:
+                # pyrefly: ignore[unbound-name]
                 s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
                 s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
             r = routed(sl).astype(jnp.bfloat16)

@@ -284,6 +284,7 @@ def _get_fused_moe_custom_op(
         return_rows,
         native_experts,
     )
+    # pyrefly: ignore[bad-argument-type]
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
         kernel = _build_fused_moe_custom_op(
@@ -296,6 +297,7 @@ def _get_fused_moe_custom_op(
             return_rows=return_rows,
             native_experts=native_experts,
         )
+        # pyrefly: ignore[unsupported-operation]
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
 
@@ -324,6 +326,7 @@ def prebuild_fused_moe_kernel(
         activation=activation,
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
+        # pyrefly: ignore[bad-argument-type]
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
@@ -379,6 +382,7 @@ def fused_moe_gmm(
         activation=activation,
         use_ep=use_ep,
         rhs_quant_dtype=rhs_quant_dtype,
+        # pyrefly: ignore[bad-argument-type]
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,

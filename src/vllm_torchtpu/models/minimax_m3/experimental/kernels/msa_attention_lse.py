@@ -287,7 +287,10 @@ def fp8_prefill_levers(spec: str | None = None) -> frozenset:
 
         spec = envs.TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT
     levers = frozenset(
-        x.strip() for x in spec.replace("/", ",").split(",") if x.strip()
+        x.strip()
+        # pyrefly: ignore[missing-attribute]
+        for x in spec.replace("/", ",").split(",")
+        if x.strip()
     )
     bad = levers - set(_FP8_LEVERS)
     if bad:
@@ -305,7 +308,10 @@ def prefill_precision_levers(spec: str | None = None) -> frozenset:
 
         spec = envs.TPU_MINIMAX_M3_MSA_PREFILL_PRECISION
     levers = frozenset(
-        x.strip() for x in spec.replace("/", ",").split(",") if x.strip()
+        x.strip()
+        # pyrefly: ignore[missing-attribute]
+        for x in spec.replace("/", ",").split(",")
+        if x.strip()
     )
     bad = levers - set(_PRECISION_LEVERS)
     if bad:
@@ -610,6 +616,7 @@ def _page_cache(
             jnp.stack(
                 [
                     jnp.where(new, key, no_page),
+                    # pyrefly: ignore[unbound-name]
                     (position << slot_bits) | jnp.minimum(slot + 1, cache_size + 1),
                 ]
             ),
@@ -823,6 +830,7 @@ def _kernel(
         cache_size = cache_ref.shape[0] - 2
         num_cached = cache_ref[cache_size]
         use_cache = cache_ref[cache_size + 1] != 0
+    # pyrefly: ignore[unsupported-operation]
     num_groups = block_start_ref[pl.num_programs(0)]
     # `precision` levers (4-bit pages, `prefill_precision_levers`).
     qk8 = fp4 and "qk8" in precision
@@ -895,6 +903,7 @@ def _kernel(
     def row_copy(slot, at, n, start=None):
         """Copy of ``n`` table words from word `start` to word `at` of ring
         slot `slot`; with no `start`, one sized for a wait only."""
+        # pyrefly: ignore[not-iterable]
         rows_ref, sems, _ = table_rows
         dst = rows_ref.at[pl.ds(pl.multiple_of(slot * window + at, _TABLE_ROW), n)]
         src = (
@@ -926,6 +935,7 @@ def _kernel(
         slot = group % row_slots
         base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
         fits, start = row_window(group)
+        # pyrefly: ignore[unsupported-operation]
         window_ref = table_rows[2]
         window_ref[2 * slot] = fits.astype(jnp.int32)
         window_ref[2 * slot + 1] = start
@@ -968,6 +978,7 @@ def _kernel(
         at = slot * window + jnp.where(
             fits, word - start, g * _TABLE_ROW + word % _TABLE_ROW
         )
+        # pyrefly: ignore[unsupported-operation]
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
     def group_head(w):
@@ -1033,8 +1044,11 @@ def _kernel(
             if fp4:
                 copies.append(
                     pltpu.make_async_copy(
+                        # pyrefly: ignore[missing-attribute]
                         scale_hbm_ref.at[pl.ds(page, n)],
+                        # pyrefly: ignore[missing-attribute]
                         scale_buf_ref.at[at],
+                        # pyrefly: ignore[missing-attribute]
                         scale_sem_ref.at[sem_at],
                     )
                 )
@@ -1152,6 +1166,7 @@ def _kernel(
             def group_page(g):
                 """Key, page ref and scale page ref of the group's slot `g`."""
                 page = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
+                # pyrefly: ignore[missing-attribute]
                 scale_ref = scale_buf_ref.at[half, g] if fp4 else None
                 return page, buf_ref.at[half, g], scale_ref
 
@@ -1184,6 +1199,7 @@ def _kernel(
                 if bf16_cache:
 
                     def unpack(i, carry):
+                        # pyrefly: ignore[unsupported-operation]
                         bfc_ref[i] = _fp4_rows(buf_ref.at[i])
                         return carry
 
@@ -1196,6 +1212,7 @@ def _kernel(
                 key = jnp.where(entry >= 0, cache_ref[slot], -1)
                 page = jnp.where(use_cache, key, entry)
                 buffer = jnp.where(use_cache, slot, half * pages_per_step + g)
+                # pyrefly: ignore[missing-attribute]
                 scale_ref = scale_buf_ref.at[buffer] if fp4 else None
                 return page, buf_ref.at[buffer], scale_ref
 
@@ -1357,6 +1374,7 @@ def _kernel(
             if mdot_t and packing == 4:
                 lane = jax.lax.broadcasted_iota(jnp.int32, (1, 128), 1)
                 k_aug = jnp.broadcast_to((lane == 0).astype(k.dtype), (k.shape[0], 128))
+                # pyrefly: ignore[unbound-name]
                 q_aug = jnp.where(lane == 0, -m_new.T, 0.0).astype(
                     q.dtype
                 )  # [rows, 128]
@@ -1422,6 +1440,7 @@ def _kernel(
                     l_cur = jnp.sum(p, axis=0, keepdims=True)
             pv = jax.lax.dot_general(
                 v,
+                # pyrefly: ignore[unbound-name]
                 p.astype(v.dtype),
                 (((1 if vt_t else 0,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -1430,13 +1449,16 @@ def _kernel(
                 l_cur = pv[head_dim : head_dim + 1]
                 pv = pv[:head_dim]
             if single:
+                # pyrefly: ignore[unbound-name]
                 finish_t(m_new, l_cur, pv)
                 return
             if max_free:
+                # pyrefly: ignore[unbound-name]
                 l_new = l_ref[...] + l_cur
                 acc_new = acc_ref[...] + pv
             else:
                 alpha = jnp.exp2(m_prev - m_new)
+                # pyrefly: ignore[unbound-name]
                 l_new = alpha * l_ref[...] + l_cur
                 acc_new = alpha * acc_ref[...] + pv
 
@@ -1506,7 +1528,9 @@ def _kernel(
                 if from_bf16:
                     entry = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
                     slot = jnp.maximum(entry, 0)
+                    # pyrefly: ignore[unsupported-operation]
                     page = jnp.where(entry >= 0, cache_ref[slot], -1)
+                    # pyrefly: ignore[missing-attribute]
                     kv_ref, scale_ref = None, scale_buf_ref.at[slot]
                 else:
                     page, kv_ref, scale_ref = group_page(g)
@@ -1533,8 +1557,10 @@ def _kernel(
                         k_row = fp4_rows[1] + 2 * group_head(w)
                         v_row = k_row + 1
                     else:
+                        # pyrefly: ignore[not-iterable]
                         k_row, v_row = fp4_rows
                     if from_bf16:
+                        # pyrefly: ignore[unbound-name, unsupported-operation]
                         rows = bfc_ref[slot]
                         sk, sv = _fp4_scales(scale_ref, k_row, v_row)
                     elif k16_rl:  # same values, no relayout of the page rows
@@ -1557,9 +1583,11 @@ def _kernel(
                         k_int, v_int = rows[:, :head_dim], rows[:, head_dim:]
                     # int4 values are exact in fp8; scales apply around the dots.
                     values.append(
+                        # pyrefly: ignore[unbound-name]
                         v_int.astype(jnp.float8_e4m3fn if pv8 else jnp.bfloat16)
                     )
                     keys.append(
+                        # pyrefly: ignore[unbound-name]
                         k_int.astype(jnp.float8_e4m3fn if qk8 else jnp.bfloat16)
                     )
                     k_scales.append(sk)
@@ -1568,14 +1596,19 @@ def _kernel(
                     # The packed [S / 4, 4, 2D] page read as [S, 2D] rows: slot
                     # r * 4 + j at row r * 4 + j, and a cheaper relayout than the
                     # 32-bit words' bitcast (16 vs 30 bundles a page, AOT).
+                    # pyrefly: ignore[unsupported-operation]
                     rows = kv_ref[0].reshape(page_size, -1).astype(jnp.bfloat16)
+                    # pyrefly: ignore[unbound-name]
                     values.append(jnp.where(row_slots < seen, rows[:, head_dim:], 0))
                 else:
+                    # pyrefly: ignore[unbound-name]
                     rows = msa_attention._page_rows(kv_ref, seen)
                     values.append(rows[:, head_dim:])
                 if not fp4:
+                    # pyrefly: ignore[unsupported-operation]
                     keys.append(rows[:, :head_dim])
                 if not mxu_hits:
+                    # pyrefly: ignore[unbound-name]
                     limits.append(limit)
             if mxu_hits:
                 # Matches of each token's selection, per page and already
@@ -1653,10 +1686,12 @@ def _kernel(
                                     (((1,), (1,)), ((), ())),
                                     preferred_element_type=jnp.float32,
                                 )
+                                # pyrefly: ignore[unbound-name]
                                 s_j = s_j * k_scale[:, pc]
                                 tm_j = row_mask(j, j + 1, part_heads)
                                 p_j = jnp.exp2(jnp.where(tm_j, s_j, -jnp.inf))
                                 p_sum = p_j if p_sum is None else p_sum + p_j
+                                # pyrefly: ignore[unbound-name]
                                 pv_ins.append((p_j * v_scale[:, pc]).astype(v_c.dtype))
                             pv_c = jax.lax.dot_general(
                                 jnp.concatenate(pv_ins, axis=1),
@@ -1672,6 +1707,7 @@ def _kernel(
                             (((1,), (1,)), ((), ())),
                             preferred_element_type=jnp.float32,
                         )
+                        # pyrefly: ignore[unbound-name]
                         s_c = s_c * k_scale[:, cols]
                         tm = row_mask(g0, g1, part_heads)
                         p_c = jnp.exp2(jnp.where(tm, s_c, -jnp.inf))
@@ -1682,6 +1718,7 @@ def _kernel(
                             # One dot a page, added in a chain: the MXU
                             # accumulates them in its result buffer (one
                             # pop per group, not one per page).
+                            # pyrefly: ignore[unbound-name]
                             pv_in = (p_c * v_scale[:, cols]).astype(v_c.dtype)
                             if pv is None:
                                 pv = [None] * k16_chains
@@ -1701,6 +1738,7 @@ def _kernel(
                                     pv = pv + x
                             continue
                         pv_c = jax.lax.dot_general(
+                            # pyrefly: ignore[unbound-name]
                             (p_c * v_scale[:, cols]).astype(v_c.dtype),
                             v_c,
                             (((1,), (0,)), ((), ())),
@@ -1736,6 +1774,7 @@ def _kernel(
                     q, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
                 )
                 if fp4:  # x = int4 * scale: K scales the score columns, V scales p
+                    # pyrefly: ignore[unbound-name]
                     s = s * k_scale
                 s = jnp.where(mask, s, -jnp.inf)
 
@@ -1749,6 +1788,7 @@ def _kernel(
                     m_new = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
                     p = jnp.exp2(s - m_new)
                 l_cur = jnp.sum(p, axis=1, keepdims=True)
+                # pyrefly: ignore[unbound-name]
                 p_v = p * v_scale if fp4 else p
                 pv = jax.lax.dot_general(
                     p_v.astype(v.dtype),
@@ -1794,6 +1834,7 @@ def _kernel(
                 k_row = fp4_rows[1] + 2 * group_head(w)
                 v_row = k_row + 1
             else:
+                # pyrefly: ignore[not-iterable]
                 k_row, v_row = fp4_rows
             c, u = k16_chunk, k16_unroll
             scale = sm_scale * _LOG2_E
@@ -1994,12 +2035,14 @@ def _kernel(
         and not transposed
     ):
         n_par = 4 if "k19:pq" in precision else 2  # "pq": four at a time
+        # pyrefly: ignore[unsupported-operation]
         lo, hi = block_start_ref[b], block_start_ref[b + 1]
         widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
         def two_at_a_time(i, carry):
             w = lo + n_par * i
             gs = [group(w + j, mode="setup") for j in range(n_par)]
+            # pyrefly: ignore[missing-attribute]
             count = functools.reduce(jnp.maximum, [g.count for g in gs])
             for k, width in enumerate(widths):
                 fits = count > (widths[k - 1] if k else 0)
@@ -2008,10 +2051,12 @@ def _kernel(
 
                 def both(width=width):
                     for g in gs:
+                        # pyrefly: ignore[missing-attribute]
                         g.attend(width, True)
 
                 pl.when(fits)(both)
             for g in gs:
+                # pyrefly: ignore[missing-attribute]
                 pl.when(g.count == 0)(g.empty)
             return carry
 
@@ -2025,6 +2070,7 @@ def _kernel(
 
         return
     if not pair:
+        # pyrefly: ignore[unsupported-operation]
         jax.lax.fori_loop(block_start_ref[b], block_start_ref[b + 1], loop, 0)
         return
     _pair_loop(
@@ -2375,6 +2421,7 @@ def _attention_call(
         semaphores = (ring, 1)
     scale_scratch = (
         (
+            # pyrefly: ignore[missing-attribute]
             pltpu.VMEM(buffers + (1,) + scale_cache.shape[1:], jnp.float32),
             pltpu.SemaphoreType.DMA(semaphores),
         )
@@ -2502,6 +2549,7 @@ def _attention_call(
                         * (
                             rows_per_page * packing * row_width
                             + (
+                                # pyrefly: ignore[missing-attribute]
                                 scale_cache.shape[1] * scale_cache.shape[2] * 4
                                 if fp4
                                 else 0
@@ -2977,6 +3025,7 @@ def _plan_kernel(
     position = prow * lanes + plane
     if packed_key:
         v = _bitonic_sort_flat((key << pos_bits) | position)
+        # pyrefly: ignore[unsupported-operation]
         sk, sp = v >> pos_bits, v & ((1 << pos_bits) - 1)
     else:
         sk, sp = _bitonic_sort_flat(key, position)
@@ -3148,8 +3197,10 @@ def decode_opt() -> dict:
         if key == "widths" and val:
             opt["step_widths"] = tuple(sorted(int(w) for w in val.split("/")))
         elif key == "pps" and val.isdigit() and int(val) >= 4:
+            # pyrefly: ignore[unsupported-operation]
             opt["pages_per_step"] = int(val)
         elif key == "pair" and not val:
+            # pyrefly: ignore[unsupported-operation]
             opt["pair"] = True
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
@@ -3213,6 +3264,7 @@ def adaptive_tiers() -> list[tuple[int, dict, str]]:
         if len(parts) > 3:
             kw["pages_per_step"] = parts[3]
         if len(fields) > 4:
+            # pyrefly: ignore[bad-assignment]
             kw["step_widths"] = tuple(sorted(int(w) for w in fields[4].split(".")))
         if tiers and stat == tiers[-1][2] and parts[0] <= tiers[-1][0]:
             raise ValueError(f"{ADAPTIVE_ENV}={spec!r}: thresholds must increase")
