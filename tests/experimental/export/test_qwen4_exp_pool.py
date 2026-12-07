@@ -1,0 +1,217 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit tests for Qwen4Exp serving-artifact pool layout and in-graph controls."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from vllm_torchtpu.experimental.export.qwen4_exp_pool import (
+    KB,
+    MANAGER_BLOCKS,
+    ROW_SHAPE,
+    Qwen4ExpPoolLayout,
+    read_ngram_context,
+    wholestep_eligible,
+    write_ngram_context,
+)
+
+
+def test_pool_layout_geometry_matches_qwen38_defaults() -> None:
+    lay = Qwen4ExpPoolLayout()
+    assert lay.nb == 1
+    assert lay.pairs == 6
+    assert lay.comp_groups == 2
+    assert lay.kpb == 8
+    assert lay.qsa_shape(100) == (100, 8, KB, *ROW_SHAPE)
+    assert lay.ring_kb0 == 36 * MANAGER_BLOCKS == 144
+    assert lay.ple_kb0 == 156
+    assert lay.slot_kb == 160
+    assert lay.slot_mb == 40
+    assert lay.state_shape(65) == (65, 160, KB, *ROW_SHAPE)
+    assert lay.mtp_shape(100) == (100, 3, KB, *ROW_SHAPE)
+
+
+def test_qsa_and_gdn_tables_are_disjoint() -> None:
+    lay = Qwen4ExpPoolLayout()
+    bt = torch.tensor([[1, 2, 0], [3, 4, 5]], dtype=torch.int32)
+    main_blocks = set()
+    comp_blocks = set()
+    for o in range(lay.n_qsa):
+        mt = lay.main_table(bt, o)
+        ct = lay.comp_table(bt, o)
+        assert mt.shape == (2, 3)
+        assert ct.shape == (2, 3)
+        main_blocks.update(mt.flatten().tolist())
+        comp_blocks.update(ct.flatten().tolist())
+    assert main_blocks.isdisjoint(comp_blocks)
+
+    si = torch.tensor([1, 5], dtype=torch.int32)
+    ring_blocks = {
+        int(lay.ring_ids(si, o)[r, 0]) for o in range(lay.n_qsa) for r in range(2)
+    }
+    gdn_kbs = {
+        int(lay.gdn_state_blocks(si, l)[r]) * MANAGER_BLOCKS + k
+        for l in range(lay.n_gdn)
+        for r in range(2)
+        for k in range(MANAGER_BLOCKS)
+    }
+    ple_kbs = {int(lay.ple_block_ids(si)[r]) + k for r in range(2) for k in range(2)}
+    assert ring_blocks.isdisjoint(gdn_kbs)
+    assert ring_blocks.isdisjoint(ple_kbs)
+    assert gdn_kbs.isdisjoint(ple_kbs)
+
+
+def test_ngram_context_prefill_decode_and_speculative_rollback() -> None:
+    lay = Qwen4ExpPoolLayout()
+    num_slots = 10
+    pool = torch.zeros(lay.state_shape(num_slots), dtype=torch.float8_e4m3fn)
+
+    # Step 1: prefill 5 tokens for req 0 in slot 1 (kv_len=0 -> prev ngram = [0, 0]).
+    state_idx = torch.tensor([1, 0], dtype=torch.int32)
+    kv_lens = torch.tensor([0, 0], dtype=torch.int32)
+    prev = read_ngram_context(pool, lay, state_idx, kv_lens)
+    assert prev.tolist() == [[0, 0], [0, 0]]
+
+    input_ids = torch.tensor([10, 20, 30, 40, 50, 0, 0, 0], dtype=torch.int32)
+    qsl = torch.tensor([0, 5, 5], dtype=torch.int32)
+    pool = write_ngram_context(pool, lay, input_ids, qsl, prev, state_idx)
+
+    # Step 2: verify 4 tokens [60, 70, 80, 90] with ckpt slots [1, 2, 3, 4].
+    kv_lens = torch.tensor([5, 0], dtype=torch.int32)
+    ckpt = torch.tensor([[1, 2, 3, 4], [0, 0, 0, 0]], dtype=torch.int32)
+    ro = torch.zeros(num_slots, dtype=torch.int32)
+    prev2 = read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)
+    assert prev2.tolist() == [[40, 50], [0, 0]]
+
+    verify_ids = torch.tensor([60, 70, 80, 90, 0, 0, 0, 0], dtype=torch.int32)
+    qsl2 = torch.tensor([0, 4, 4], dtype=torch.int32)
+    pool = write_ngram_context(pool, lay, verify_ids, qsl2, prev2, state_idx, ckpt)
+
+    # Rollback to accepted offset 0 (only token 60 accepted -> [50, 60]).
+    ro[1] = 0
+    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+        50,
+        60,
+    ]
+    # Accepted offset 1 (tokens 60, 70 -> [60, 70]).
+    ro[1] = 1
+    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+        60,
+        70,
+    ]
+    # Accepted offset 3 (all 4 tokens -> [80, 90]).
+    ro[1] = 3
+    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+        80,
+        90,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("qsl", "kv_lens", "bucket", "expected"),
+    [
+        ([0, 4, 8, 8, 8], [100, 200, 0, 0], 16, 1),
+        ([0, 4, 5, 5, 5], [100, 200, 0, 0], 16, 0),  # non-uniform q_len
+        ([0, 0, 4, 4, 4], [0, 100, 0, 0], 16, 0),  # gap before live req
+        ([0, 0, 0, 0, 0], [0, 0, 0, 0], 16, 0),  # empty batch
+        ([0, 4, 8, 12, 16], [100, 100, 100, 100], 8, 0),  # n_live > bucket // 4
+        ([0, 4, 4, 4, 4], [300000, 0, 0, 0], 16, 0),  # exceeds max_cap
+    ],
+)
+def test_wholestep_eligible(
+    qsl: list[int], kv_lens: list[int], bucket: int, expected: int
+) -> None:
+    got = wholestep_eligible(
+        torch.tensor(qsl, dtype=torch.int32),
+        torch.tensor(kv_lens, dtype=torch.int32),
+        bucket_size=bucket,
+        max_cap=262144,
+    )
+    assert int(got.item()) == expected
+
+
+def test_qwen4_exp_adapter_contract_and_dedup() -> None:
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import api, exporter, qwen4_exp_adapter
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self, layer_type: str, has_ple: bool = False) -> None:
+            super().__init__()
+            self.layer_type = layer_type
+            self.ple = object() if has_ple else None
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList(
+                [_FakeLayer("linear_attention", has_ple=(i == 1)) for i in range(3)]
+                + [_FakeLayer("full_attention")]
+            )
+            shared_expert = torch.nn.Parameter(
+                torch.zeros((4, 8), dtype=torch.bfloat16)
+            )
+            self.model.register_parameter("expert_w", shared_expert)
+            self.register_buffer("aliased_expert_w", shared_expert)
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+            mtp_draft = torch.nn.Module()
+            mtp_draft.fc = torch.nn.Linear(32, 8, bias=False)
+            object.__setattr__(self, "_export_mtp_draft", mtp_draft)
+
+    model = Qwen4ExpForCausalLM()
+    assert qwen4_exp_adapter.is_qwen4_exp_model(model)
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=4,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=8,
+        max_model_len=1024,
+        token_buckets=(4, 8, 16),
+        req_buckets=(8,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    )
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model, cfg, SimpleNamespace(), enable_megakernel=False
+    )
+
+    params = adapter.abstract_params()
+    # Shared tensor is deduplicated: only one of expert_w / aliased_expert_w appears.
+    assert ("model.expert_w" in params) ^ ("aliased_expert_w" in params)
+    assert "mtp.fc.weight" in params
+
+    states = adapter.abstract_states()
+    assert len(states) == 2
+    assert states[0].shape[0] == cfg.num_blocks
+    assert states[1].shape[0] == cfg.num_state_slots
+
+    mtp_states = adapter.mtp_abstract_states()
+    assert len(mtp_states) == 1
+    assert mtp_states[0].shape == (cfg.num_blocks, 3, KB, *ROW_SHAPE)
+
+    assert adapter.req_dist_len() == 6
+    assert adapter.forward_extra_outputs() == [("aux_hidden_states", 32)]
+    assert adapter.drafter_intermediates() == ("aux_hidden_states",)
+    assert exporter._draft_intermediates(adapter, exporter._DRAFTERS["mtp"], 8)[0][
+        0
+    ] == ("aux_hidden_states")
+    assert adapter.compile_env()["xla_tpu_sink_dma_done"] is True
+    assert "--xla_tpu_dvfs_p_state=7" in adapter.libtpu_init_args()

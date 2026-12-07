@@ -33,6 +33,7 @@ from vllm_torchtpu.experimental.export import (
     api,
     checkpoint,
     exporter,
+    qwen4_exp_adapter,
     universal_adapter,
 )
 from vllm_torchtpu.experimental.export.trace import trace
@@ -535,6 +536,12 @@ def run_export_from_args(
 
     if isinstance(model, api.ExportableTextOnlyLLM):
         exportable = model
+    elif qwen4_exp_adapter.is_qwen4_exp_model(model):
+        exportable = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+            model=model,
+            export_config=export_cfg,
+            vllm_config=vllm_config,
+        )
     else:
         exportable = universal_adapter.UniversalVllmExportableLLM(
             model=model,
@@ -573,7 +580,7 @@ def run_export_from_args(
 UNIFIED_BLOCK_POOL_ENV = "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL"
 
 
-def _worker_env(tp_size: int) -> dict[str, str]:
+def _worker_env(tp_size: int, *, unified_block_pool: bool = False) -> dict[str, str]:
     """Environment shared by the workers of a `tp_size`-device export.
 
     Prepared the way vLLM's single-host serving prepares its workers; a single
@@ -587,8 +594,13 @@ def _worker_env(tp_size: int) -> dict[str, str]:
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", str(portpicker.pick_unused_port()))
         # Recurrent (GDN) layers keep per-layer `[conv, recurrent]` state rather
-        # than byte regions of the attention-shaped unified block pool.
-        os.environ.setdefault(UNIFIED_BLOCK_POOL_ENV, "0")
+        # than byte regions of the attention-shaped unified block pool, except
+        # Qwen4Exp whose kernels always address the unified FP8 carrier format.
+        os.environ.setdefault(
+            UNIFIED_BLOCK_POOL_ENV, "1" if unified_block_pool else "0"
+        )
+        if unified_block_pool:
+            qwen4_exp_adapter.apply_default_mk_env()
         TpuPlatform._prepare_singlehost_tpu_env(tp_size)
         return dict(os.environ)
     finally:
@@ -606,7 +618,9 @@ def _launch_workers(
     them); rank 0's artifact is copied to `output_dir`. With `save_checkpoint`,
     the workers also save their weights as the Orbax checkpoint of `output_dir`.
     """
-    env = _worker_env(tp_size)
+    joined = " ".join(argv).lower()
+    is_qwen4_exp = "qwen4_exp" in joined or "qwen3.8-flash" in joined
+    env = _worker_env(tp_size, unified_block_pool=is_qwen4_exp)
     coordinator = (
         f"{env.get('MASTER_ADDR', '127.0.0.1')}:{portpicker.pick_unused_port()}"
     )

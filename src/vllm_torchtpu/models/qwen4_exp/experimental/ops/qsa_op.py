@@ -33,6 +33,7 @@ from ..kernels.pooled_qsa import (
     pooled_qsa_shared_main_kv_step,
     pooled_qsa_shared_rows_step,
     pooled_qsa_shared_step,
+    pooled_qsa_split_step,
     pooled_qsa_step,
     pooled_qsa_token_select_step,
 )
@@ -166,6 +167,63 @@ def build_qsa_op() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
             (p[..., 1].to(torch.int64) << 32) | (p[..., 0].to(torch.int64) & 0xFFFFFFFF)
         )
         return output, selected
+
+    return run
+
+
+@functools.cache
+def build_pooled_qsa_split_op():
+    """``build_pooled_qsa_op`` with main/compressed KV in ``pool`` and ring in ``ring_pool``."""
+    op = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_split", pooled_qsa_split_step, donate_argnums=(10, 11)
+    )
+
+    @op.register_fake
+    def fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        ring_pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        return (
+            torch.empty_like(pool),
+            torch.empty_like(ring_pool),
+            qgate.new_empty((qgate.shape[0], qgate.shape[-1] // 2)),
+            positions.new_empty(
+                (qgate.shape[0], token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    def run(*args, **kwargs):
+        args = list(args)
+        for index in (8, 12, 13, 14, 15, 16):
+            args[index] = args[index].to(torch.int32)
+        updated, updated_ring, output, blocks = op(*args, **kwargs)
+        args[10].copy_(updated)
+        args[11].copy_(updated_ring)
+        return output, blocks
 
     return run
 

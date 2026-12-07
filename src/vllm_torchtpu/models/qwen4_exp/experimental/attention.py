@@ -554,8 +554,10 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         pool,
         compressed_owner: tuple[str, int] | None = None,
         main_owner: tuple[str, int] | None = None,
+        *,
+        ring_pool=None,
     ):
-        """Bind the unified pool.
+        """Bind the unified pool (or split ``pool`` + ``ring_pool`` for export).
 
         ``compressed_owner`` names the cache group whose block table addresses
         this layer's compressed keys and the layer's slot in that group's
@@ -568,11 +570,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         from .ops.qsa_op import (
             build_pooled_qsa_op,
             build_pooled_qsa_rows_op,
+            build_pooled_qsa_split_op,
         )
 
         name, slot = compressed_owner or (self.prefix + ".compressed_k", 0)
         main_name, main_slot = main_owner or (self.prefix, -1)
-        self.cache_owners = (pool,)
+        self.cache_owners = (pool, ring_pool) if ring_pool is not None else (pool,)
         self.compressed_cache_name = name
         self.main_cache_name = main_name
         keywords = dict(self._op.keywords)
@@ -586,7 +589,12 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             keywords["compressed_slot"] = slot
         if main_slot >= 0:
             keywords["main_slot"] = main_slot
-        self._op = partial(build_pooled_qsa_op(), **keywords)
+        self._op = partial(
+            build_pooled_qsa_split_op()
+            if ring_pool is not None
+            else build_pooled_qsa_op(),
+            **keywords,
+        )
         self._rows_op = partial(build_pooled_qsa_rows_op(), **keywords)
         self._shared_ops = None
         self._shared_main_kv_op = None
@@ -960,7 +968,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): write main K/V only, not the indexer's
         ring and compressed keys (``pooled_qsa_shared_main_kv_step``).
         """
-        assert len(self.cache_owners) == (1 if self.pooled else 4), (
+        assert len(self.cache_owners) in ((1, 2) if self.pooled else (4,)), (
             "Task4 must bind real or profiling scratch QSA owners"
         )
         if self.pooled:

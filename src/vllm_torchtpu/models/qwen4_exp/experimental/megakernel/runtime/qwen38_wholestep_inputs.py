@@ -92,21 +92,39 @@ def manager_page_table(cktab: Any, mp: int, lp: int, physical: int) -> Any:
     return cktab[..., ::mp] // mp
 
 
-def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp):
+def _layer_batched_tables(
+    pool,
+    tables,
+    slots,
+    live,
+    ctx,
+    n_req,
+    nreq,
+    pages_per_seq,
+    n_ck,
+    lp,
+    ring_pool=None,
+):
     """`qsa_step_inputs`' per-layer table and ring prep for all layers at once
     (VLLM_TPU_MK_WHOLE_BATCHED_INPUTS): `[layers, nreq, cols]` page tables and one ring
     read for every layer's requests. Same values as the per-layer loop; 11 ring-read calls
     and ~200 small ops per step become a few (xprof j-30c70bee: ~216 us of the head).
     """
+    rpool = pool if ring_pool is None else ring_pool
+
     def stacked(i, cols):
-        t = jnp.stack([_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables])
+        t = jnp.stack(
+            [_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables]
+        )
         return jnp.pad(t, ((0, 0), (0, 0), (0, max(0, cols - t.shape[2]))))[:, :, :cols]
 
     mtab = stacked(1, pages_per_seq)
     cols = -(-n_ck // lp)
     comp = stacked(2, cols)
     # `compressed_kernel_pages` with each layer's slot offset.
-    first = jnp.asarray([[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32)
+    first = jnp.asarray(
+        [[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32
+    )
     physical = carrier_pages_per_block(pool)
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
@@ -114,7 +132,7 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     ids = ring_page_ids([tab[0] for tab in tables], n_req)[:, :nreq]
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+    raw = read_ring_and_tags(rpool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
     ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
     ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
     return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
@@ -137,6 +155,7 @@ def qsa_step_inputs(
     v_scale: float = 1.0,
     layer_major_tables: bool = False,
     manager_pages: int = 0,
+    ring_pool: Any | None = None,
 ) -> dict[str, Any]:
     """`{name: array}` of the stage-C QSA extras for `len(tables)` QSA layers.
 
@@ -170,9 +189,20 @@ def qsa_step_inputs(
     # 4). Addressed by `pooled_qsa.compressed_kernel_pages`, the stock selection's own
     # mapping.
     lp = pool.shape[1] // 128
+    rpool = pool if ring_pool is None else ring_pool
     if mk_options.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
         mtab, cktab, ring, ring_raw = _layer_batched_tables(
-            pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
+            pool,
+            tables,
+            slots,
+            live,
+            ctx,
+            n_req,
+            nreq,
+            pages_per_seq,
+            n_ck,
+            lp,
+            ring_pool=rpool,
         )
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
@@ -200,16 +230,20 @@ def qsa_step_inputs(
             )
             cktab.append(pages[:, :n_ck].astype(jnp.int32))
             raws.append(
-                read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+                read_ring_and_tags(rpool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
             )
             ring = raws[-1][0].reshape(nreq, RING_ROWS, IDX_DIM)
-            rings.append(jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16))
+            rings.append(
+                jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16)
+            )
         stack = jnp.stack if layer_major_tables else jnp.concatenate
         mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
         ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
 
     if manager_pages:
-        cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
+        cktab = manager_page_table(
+            cktab, manager_pages, lp, carrier_pages_per_block(pool)
+        )
     pos = _fit(positions.astype(jnp.int32), M)
     # First position of the group a verify window of T = 4 completes (stock: the group's
     # first member's position, from the step or from the ring tags).

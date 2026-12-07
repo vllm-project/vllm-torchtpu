@@ -160,8 +160,13 @@ def indexed_options(B: int | None = None) -> dict:
     """The served indexer options (`LONG_CONTEXT`, the request-sharded selection, union attention,
     the main-KV DCP size, compressed-key DCP) of the `B`-row kernel (key-ring slots)."""
     return dict(
-        LONG_CONTEXT, shard_index=SHARD_INDEX, union_attn=UNION_ATTN, union_stats=union_stats_on(),
-        loop_requests=LOOP_REQUESTS, union_phys=UNION_ATTN and UNION_PHYS, dcp=main_kv_dcp(),
+        LONG_CONTEXT,
+        shard_index=SHARD_INDEX,
+        union_attn=UNION_ATTN,
+        union_stats=union_stats_on(),
+        loop_requests=LOOP_REQUESTS,
+        union_phys=UNION_ATTN and UNION_PHYS,
+        dcp=main_kv_dcp(),
         compressed_dcp=compressed_dcp(),
         async_dma=mk_options.VLLM_TPU_MK_QSEL_ASYNC,
         xreq_prefetch=mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH,
@@ -216,7 +221,7 @@ def xreq_prefetch_for(B: int) -> int:
     DCP (both bits exact)."""
     x = mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH
     rows = VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS
-    if not (x & 2 and rows and B >= rows):
+    if not (x & 2 and rows and rows <= B):
         return x
     if main_kv_dcp() > 1 and B > XREQ_STREAM_DCP_MAX_ROWS:
         return x
@@ -418,6 +423,7 @@ def build_wholestep_call(
     tiles: Tiles | None = None,
     tail: bool = False,
     stacked_meta: bool = False,
+    split_pools: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
@@ -431,8 +437,13 @@ def build_wholestep_call(
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
     skip = frozenset(x for x in VLLM_TPU_MK_DEBUG_SKIP.split(",") if x)
     ex = ExecSpec(
-        R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
-        interpret=interpret, debug=DebugOptions(scopes=scopes, skip=skip),
+        R=R,
+        B=B,
+        T=T,
+        ctx=128,
+        tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
+        interpret=interpret,
+        debug=DebugOptions(scopes=scopes, skip=skip),
     )
     # QSA layers in the L-layer kernel (first="qsa": a partial last cycle is its QSA
     # layer, VLLM_TPU_MK_WHOLE_L45).
@@ -545,7 +556,9 @@ def build_wholestep_call(
     )
     out_specs_in = tuple(tp if n in hbm else rep for n in names)
 
-    def per_rank_inputs(pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att):
+    def per_rank_inputs(
+        pool, ring_pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att
+    ):
         tables = [
             tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
         ][lo:hi]
@@ -565,6 +578,7 @@ def build_wholestep_call(
             v_scale=scales[1],
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
             manager_pages=KEY_MP,
+            ring_pool=ring_pool if split_pools else None,
         )
         return tuple(d[n] for n in names) + d["ring_raw"]
 
@@ -572,57 +586,101 @@ def build_wholestep_call(
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
-        in_specs=(tp, rep, rep, rep, rep, rep),
+        in_specs=(tp, tp, rep, rep, rep, rep, rep),
         out_specs=out_specs_in + (tp, tp),
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
-        in_specs=(tp, rep, rep, rep, rep, rep),
+        in_specs=(tp, tp, rep, rep, rep, rep, rep),
         out_specs=out_specs_in + (tp, tp),
         check_vma=False,
     )
 
     dcp_size = main_kv_dcp()
 
-    def per_rank_writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables_flat, positions, starts,
-                        context, trig, norms_flat, ring, tags, *rest):
+    def per_rank_writes(
+        pool,
+        state_pool,
+        conv_ck,
+        rec_ck,
+        wb,
+        kv,
+        kr,
+        ir,
+        tables_flat,
+        positions,
+        starts,
+        context,
+        trig,
+        norms_flat,
+        ring,
+        tags,
+        *rest,
+    ):
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
-            kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
-                          ((kv, kv_t), (kr, kr_t), (ir, ir_t)))
+            kv, kr, ir = (
+                jnp.concatenate([a, b[:1]])
+                for a, b in ((kv, kv_t), (kr, kr_t), (ir, ir_t))
+            )
             ring = jnp.concatenate([ring, ring_t])
             tags = jnp.concatenate([tags, tags_t])
         else:
             rank = rest
-        pool = scatter_gdn_ckpts_fast(pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret)
-        if not write:
-            return pool
+        if split_pools:
+            state_pool = scatter_gdn_ckpts_fast(
+                state_pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret
+            )
+            if not write:
+                return pool, state_pool
+        else:
+            pool = scatter_gdn_ckpts_fast(
+                pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret
+            )
+            if not write:
+                return pool
         Bq = len(positions)
         rows = [
             (kr[o, :Bq], kv[o, :Bq, kv.shape[-1] // 2 :], ir[o, :Bq])
             for o in range(n_qsa)
         ]
         norms = [tuple(norms_flat[2 * o : 2 * o + 2]) for o in range(n_qsa)]
-        tables = [tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)]
+        tables = [
+            tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
+        ]
         # Main-KV DCP: this rank's pair rank, the QSA layers' `dcp_rank` buffer (int32 [1] per
         # rank; `axis_index` lowers to a partition id, which the served SPMD compile refuses).
         dcp = (rank[0].reshape(1), dcp_size) if dcp_size > 1 else None
         return wholestep_qsa_writes(
-            pool, rows, norms, tables, qsa_layers, positions, trig, starts, context,
-            compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
-            num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
+            pool,
+            rows,
+            norms,
+            tables,
+            qsa_layers,
+            positions,
+            trig,
+            starts,
+            context,
+            compress_ratio=4,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            max_query_len=T,
+            num_requests=M // T,
+            dcp=dcp,
+            compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags),
+            ring_pool=state_pool if split_pools else None,
         )
 
     writes = jax.shard_map(
         per_rank_writes,
         mesh=mesh,
-        in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp)
+        in_specs=(tp, tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp)
         + ((tp, tp, tp, tp, tp) if tail else ())
         + ((tp,) if dcp_size > 1 else ()),
-        out_specs=tp,
+        out_specs=(tp, tp) if split_pools else tp,
         check_vma=False,
     )
 
@@ -638,8 +696,14 @@ def build_wholestep_call(
         ]
         i = 1 + n_w + n_w_t
         pool = args[i]
-        meta = args[i + 1 : i + 1 + n_meta]
-        i += 1 + n_meta
+        if split_pools:
+            state_pool = args[i + 1]
+            i += 2
+        else:
+            state_pool = pool
+            i += 1
+        meta = args[i : i + n_meta]
+        i += n_meta
         if stacked_meta:
             st_stack, ck_stack, rows, ro, qsl, seq = meta
             st, ck = st_stack[rows], ck_stack[rows]
@@ -647,29 +711,74 @@ def build_wholestep_call(
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
-        norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
-        rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
+        norms = args[
+            i + 4 : i + 4 + 2 * n_qsa
+        ]  # per QSA layer: k_norm, index k_norm (cache writer)
+        rank = args[
+            i + 4 + 2 * n_qsa :
+        ]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
         rb, wb, hi = gdn_blocks(meta, NS, write)
-        *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
+        *xin, ring, tags = inputs(
+            pool, state_pool, tables, positions, starts, context, trig
+        )
         xs = dict(zip(names, xin, strict=True))
-        xs.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
+        xs.update(gdn_pool=state_pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
         res, conv_ck, rec_ck, kv, kr, ir = outs[:6]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
             *xin_t, ring_t, tags_t = inputs_t(
-                pool, tables, positions, starts, context, trig
+                pool, state_pool, tables, positions, starts, context, trig
             )
             xt = dict(zip(names, xin_t, strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
-        pool = writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, ring, tags, *extra, *rank)
-        return (unpad(res), pool, outs[6]) if stats else (unpad(res), pool)
+        written = writes(
+            pool,
+            state_pool,
+            conv_ck,
+            rec_ck,
+            wb,
+            kv,
+            kr,
+            ir,
+            tables,
+            positions,
+            starts,
+            context,
+            trig,
+            norms,
+            ring,
+            tags,
+            *extra,
+            *rank,
+        )
+        if split_pools:
+            pool, state_pool = written
+            return (
+                (unpad(res), pool, state_pool, outs[6])
+                if stats
+                else (unpad(res), pool, state_pool)
+            )
+        return (unpad(res), written, outs[6]) if stats else (unpad(res), written)
 
-    in_specs = (
-        (tp,) + (tp,) * (n_w + n_w_t) + (tp,) + (rep,) * n_meta + (rep,) * n_tab + (rep,) * 4
-        + (rep,) * (2 * n_qsa) + ((tp,) if dcp_size > 1 else ())
+    pool_idx = 1 + n_w + n_w_t
+    pool_specs = (tp, tp) if split_pools else (tp,)
+    out_specs = (
+        ((tp, tp, tp, tp) if stats else (tp, tp, tp))
+        if split_pools
+        else ((tp, tp, tp) if stats else (tp, tp))
     )
-    return call, in_specs, (tp, tp, tp) if stats else (tp, tp), (1 + n_w + n_w_t,)
+    donate = (pool_idx, pool_idx + 1) if split_pools else (pool_idx,)
+    in_specs = (
+        (tp,)
+        + (tp,) * (n_w + n_w_t)
+        + pool_specs
+        + (rep,) * n_meta
+        + (rep,) * n_tab
+        + (rep,) * 4
+        + (rep,) * (2 * n_qsa)
+        + ((tp,) if dcp_size > 1 else ())
+    )
+    return call, in_specs, out_specs, donate

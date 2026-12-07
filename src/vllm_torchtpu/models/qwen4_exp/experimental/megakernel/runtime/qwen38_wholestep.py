@@ -101,9 +101,10 @@ class _WholeKind:
         tag: str,
         tail: bool = False,
         L: int = L_WHOLE,
+        split_pools: bool = False,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
-        self.tail, self.L = tail, L
+        self.tail, self.L, self.split_pools = tail, L, split_pools
         self.kw = dict(
             budget=budget,
             max_groups=max_groups,
@@ -111,6 +112,7 @@ class _WholeKind:
             rotary_dim=rotary_dim,
             write=write,
             stacked_meta=stacked_mamba_operands(),
+            split_pools=split_pools,
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
@@ -123,6 +125,8 @@ class _WholeKind:
         @op.register_fake
         def _(hidden, args):
             out = [torch.empty_like(hidden), torch.empty_like(args[self.pool_index])]
+            if self.split_pools:
+                out.append(torch.empty_like(args[self.pool_index + 1]))
             if union_stats_on():  # this rank's [QSA layers, UNION_STATS_REQS, 1, 128]
                 # Torch sees each rank's shard (w08: a buffer sized for all ranks failed
                 # the
@@ -155,10 +159,15 @@ class _WholeKind:
             )
             # Program names carry the tag: the write-free shadow and the served program
             # of one bucket are different programs and must never share a name.
-            typed = make_typed_step_wrapper(f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs))
+            typed = make_typed_step_wrapper(
+                f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)
+            )
             self._calls[B] = sharded_jax_callable(
-                f"qwen4_exp::q38mk_{self.tag}_b{B}", typed, mesh=self.mesh,
-                input_partition_specs=in_specs, output_partition_specs=outs,
+                f"qwen4_exp::q38mk_{self.tag}_b{B}",
+                typed,
+                mesh=self.mesh,
+                input_partition_specs=in_specs,
+                output_partition_specs=outs,
                 donate_argnums=donate,
             )
         return self._calls[B]
@@ -206,7 +215,7 @@ class Qwen38WholeStep(nn.Module):
         self.tail = self.tail or self.fused
         if self.tail:
             assert self.layers[LAST_LAYER].layer_type == "full_attention", LAST_LAYER
-            assert LAST_LAYER == len(self.layers) - 1, (LAST_LAYER, len(self.layers))
+            assert len(self.layers) - 1 == LAST_LAYER, (LAST_LAYER, len(self.layers))
         if self.fused:
             ids = ids + [LAST_LAYER]
         tail_ids = [LAST_LAYER] if self.tail and not self.fused else []
@@ -251,14 +260,18 @@ class Qwen38WholeStep(nn.Module):
             tiles=wholestep_tiles(buckets[0], max_groups),
         )
         ops = pack_wholestep_operands(model, g, spec, ex, ids)
-        if self.tail and not self.fused:  # L45 packs LAST_LAYER in the main kernel (no tail kernel)
+        if (
+            self.tail and not self.fused
+        ):  # L45 packs LAST_LAYER in the main kernel (no tail kernel)
             ops += pack_wholestep_operands(model, g, spec_for(1, 1), ex, tail_ids)
         if mk_options.VLLM_TPU_MK_HC_FP8:
             logger.info(
                 "Qwen3.8 whole-step: VLLM_TPU_MK_HC_FP8 converts the HC mix weights of "
                 "target layers %d..%d (attn/linear-attn HC + MLP HC) to FP8 E4M3 with "
                 "per-column scales; the draft (MTP) HC and layers outside the kernel "
-                "stay BF16", FIRST_LAYER, LAST_LAYER - 1 + int(bool(self.tail)),
+                "stay BF16",
+                FIRST_LAYER,
+                LAST_LAYER - 1 + int(bool(self.tail)),
             )
         # Host round-trip of the small packed operands (operand_hold): w08r c1's
         # whole-step
@@ -299,17 +312,30 @@ class Qwen38WholeStep(nn.Module):
             tag,
         )
         self.pool: torch.Tensor | None = None
+        self.state_pool: torch.Tensor | None = None
         self.kind: _WholeKind | None = None
 
-    def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
+    def bind_pool(
+        self,
+        pool: torch.Tensor,
+        layout: Any,
+        *,
+        state_pool: torch.Tensor | None = None,
+    ) -> None:
         self.pool = pool
+        self.state_pool = state_pool
         # Union stats land here inside the compiled call (in place, like the pool); the
         # driver
         # reads them outside it (`log_union_stats`). Room for the largest bucket's
         # requests.
         self.union_stats = (
             torch.zeros(
-                (len(self.qsa_ids) - int(self.tail and not self.fused), UNION_STATS_REQS, 1, 128),
+                (
+                    len(self.qsa_ids) - int(self.tail and not self.fused),
+                    UNION_STATS_REQS,
+                    1,
+                    128,
+                ),
                 dtype=torch.int32,
                 device=pool.device,
             )
@@ -329,6 +355,7 @@ class Qwen38WholeStep(nn.Module):
             tag=self.tag,
             tail=self.tail and not self.fused,
             L=self.L,
+            split_pools=state_pool is not None,
         )
         self.kind.pool_index = self.n_w
 
@@ -384,19 +411,41 @@ class Qwen38WholeStep(nn.Module):
             ]
             norms += [a.k_norm.weight, a.indexer.k_layernorm.weight]
         rope = self.layers[self.qsa_ids[0]].self_attn.rope_cache
-        w = self._ops if self.hold == "list" else [getattr(self, f"w_{i}") for i in range(self.n_w)]
-        args = [*w, self.pool, *meta, *tables, positions.to(torch.int32),
-                query_start_loc.to(torch.int32), context_lens.to(torch.int32), rope, *norms]
+        w = (
+            self._ops
+            if self.hold == "list"
+            else [getattr(self, f"w_{i}") for i in range(self.n_w)]
+        )
+        pool_args = (
+            [self.pool, self.state_pool] if self.state_pool is not None else [self.pool]
+        )
+        args = [
+            *w,
+            *pool_args,
+            *meta,
+            *tables,
+            positions.to(torch.int32),
+            query_start_loc.to(torch.int32),
+            context_lens.to(torch.int32),
+            rope,
+            *norms,
+        ]
         if getattr(self.layers[self.qsa_ids[0]].self_attn, "main_kv_dcp", 1) > 1:
-            args.append(self.layers[self.qsa_ids[0]].self_attn.dcp_rank)  # main-KV DCP pair rank
+            args.append(
+                self.layers[self.qsa_ids[0]].self_attn.dcp_rank
+            )  # main-KV DCP pair rank
         outs = self.kind.op(hidden, args)
         res, pool = outs[0], outs[1]
         self.pool.copy_(pool)
-        if len(outs) > 2 and self.union_stats is not None:
+        stat_idx = 2
+        if self.state_pool is not None:
+            self.state_pool.copy_(outs[2])
+            stat_idx = 3
+        if len(outs) > stat_idx and self.union_stats is not None:
             # Python control flow or a host read here would be traced into the compiled
             # program (w06g j-b1a76c09: ShapeSpecializationError at bucket 32); only
             # copy.
-            self.union_stats.copy_(outs[2])
+            self.union_stats.copy_(outs[stat_idx])
         return res
 
     def log_union_stats(self, calls: int) -> None:

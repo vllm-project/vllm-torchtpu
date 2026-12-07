@@ -722,13 +722,15 @@ def _draft_intermediates(
 ) -> list[tuple[str, api.ShapeDtypeStruct]]:
     """The `forward` intermediates `draft_bucket{B}` takes, in order."""
     returned = _forward_intermediates(model, bucket_size)
-    missing = [n for n in drafter.intermediates if n not in returned]
+    override_fn = getattr(model, "drafter_intermediates", None)
+    names = tuple(override_fn()) if callable(override_fn) else drafter.intermediates
+    missing = [n for n in names if n not in returned]
     if missing:
         raise ValueError(
             f"the drafter reads {missing}, which forward does not return; "
             f"forward returns {list(returned)}"
         )
-    return [(n, returned[n]) for n in drafter.intermediates]
+    return [(n, returned[n]) for n in names]
 
 
 def draft_slot_counts(bucket_size: int, max_num_seqs: int) -> list[int]:
@@ -865,16 +867,56 @@ def _export_text_only_llm_functions(
         user_inputs = _user_inputs(
             cfg, bucket_size, _req_dist_len(model), _block_tables_name(model)
         )
-        fwd_mlir = tpu_lowering.lower_torch_forward_to_mlir(
-            model,
-            user_inputs=user_inputs,
-            forward_names=forward_names,
-            params_map=lowered,
-            state_specs=state_specs,
-            bucket_size=bucket_size,
-            weight_reshapes=reshapes,
-            trailing_user_inputs=extra_inputs,
-        )
+        case_fn = getattr(model, "forward_case_variants", None)
+        case_spec = case_fn(bucket_size) if callable(case_fn) else None
+        if case_spec is not None:
+            selector_fn, branch_models = case_spec
+            branch_mlirs = [
+                tpu_lowering.lower_torch_forward_to_mlir(
+                    branch_model,
+                    user_inputs=user_inputs,
+                    forward_names=forward_names,
+                    params_map=lowered,
+                    state_specs=state_specs,
+                    bucket_size=bucket_size,
+                    weight_reshapes=reshapes,
+                    trailing_user_inputs=extra_inputs,
+                )
+                for branch_model in branch_models
+            ]
+            # Selector takes the user inputs + trailing user inputs only.
+            sel_specs = [
+                api.ShapeDtypeStruct((s,) if isinstance(s, int) else tuple(s), "i32")
+                for _, s in user_inputs
+            ]
+            sel_mlir = tpu_lowering.lower_torch_callable_to_mlir(
+                selector_fn,
+                sel_specs,
+                module_name=f"forward_bucket{bucket_size}_selector",
+            )
+            fwd_mlir = case_compose.compose_by_selector(
+                branch_mlirs,
+                sel_mlir,
+                selector_args=tuple(range(len(user_inputs))),
+            )
+            fwd_mlir = re.sub(
+                r"^module @[\w.$-]+",
+                f"module @forward_bucket{bucket_size}",
+                fwd_mlir,
+                count=1,
+                flags=re.M,
+            )
+        else:
+            fwd_mlir = tpu_lowering.lower_torch_forward_to_mlir(
+                model,
+                user_inputs=user_inputs,
+                forward_names=forward_names,
+                params_map=lowered,
+                state_specs=state_specs,
+                bucket_size=bucket_size,
+                weight_reshapes=reshapes,
+                trailing_user_inputs=extra_inputs,
+            )
         fwd_file = f"forward_bucket{bucket_size}.mlir"
         fwd_rel = f"{subdir}/{fwd_file}" if subdir else fwd_file
         with open(os.path.join(target_dir, fwd_file), "w") as f:
@@ -1569,8 +1611,24 @@ def export(
         },
         "functions": functions_dict,
     }
-    if xla_options := _xla_option_overrides():
+    xla_options = _xla_option_overrides()
+    compile_env_fn = getattr(model, "compile_env", None)
+    if callable(compile_env_fn):
+        xla_options = {**xla_options, **dict(compile_env_fn())}
+    if xla_options:
         metadata_doc["compile_options"]["env_option_overrides"] = xla_options
+    libtpu_args_fn = getattr(model, "libtpu_init_args", None)
+    if callable(libtpu_args_fn):
+        extra_init_args = list(libtpu_args_fn())
+        if extra_init_args:
+            metadata_doc["compile_options"]["libtpu_init_args"] = extra_init_args
+    device_assignment_fn = getattr(model, "device_assignment", None)
+    if callable(device_assignment_fn):
+        assignment = device_assignment_fn()
+        if assignment is not None:
+            metadata_doc["compile_options"]["device_assignment"] = [
+                int(d) for d in assignment
+            ]
 
     with open(os.path.join(output_dir, "metadata.json"), "w") as f:
         json.dump(metadata_doc, f, indent=2)
