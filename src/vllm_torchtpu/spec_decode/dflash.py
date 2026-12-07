@@ -308,6 +308,7 @@ class DFlashProposer:
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
+            rank_buffer = None
             for i, layer in enumerate(self.draft_model.model.layers):
                 sub_attn = getattr(layer, "self_attn", None)
                 attn_obj = (
@@ -329,7 +330,9 @@ class DFlashProposer:
                             max_query_len=self.block_size,
                             # `_get_static_attn_tensors`: block_size rows each.
                             uniform_blocks=True,
+                            rank_buffer=rank_buffer,
                         )
+                        rank_buffer = attn_obj.draft_dcp_rank
                     attn_impl.initialize_kernel(attn_obj)
             prepare_kv_write = getattr(
                 self.draft_model.model, "prepare_draft_kv_write", None
