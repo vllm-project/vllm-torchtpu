@@ -799,64 +799,85 @@ def test_synthetic_model_def_every2_spec_reference_and_override_errors(
     play = SynthHybrid.pool_layout(g_tiny, R=ex.R)
     assert play.num_pools == 2 and play.recurrent_slots_per_pool == 1
 
+    # Use a compact geometry with the same `Every(n=2)` schedule for the numeric
+    # reference checks so MoE weights stay a few MB instead of multi-GB.
+    synth_num_hf_cfg = {
+        **synth_hf_cfg,
+        "hidden_size": 128,
+        "num_hidden_layers": 4,
+        "head_dim": 128,
+        "num_experts": 128,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+    }
+    g_num = SynthHybrid.geometry(synth_num_hf_cfg)
+    g_num.check(ex)
+    ms_num = SynthHybrid.to_model_spec(g_num, R=ex.R)
+
     pos = jnp.array([4, 8], dtype=I32)
-    hid_l = jnp.ones((ex.B, g_tiny.H), dtype=BF16) * 0.1
-    nh = g_tiny.NH // ex.R
-    nai = (2 * nh + 2) * g_tiny.HD
-    lay_gdn = GDNModule.lin_in_layout(g_tiny, ex)
+    nh = g_num.NH // ex.R
+    nai = (2 * nh + 2) * g_num.HD
+    lay_gdn = GDNModule.lin_in_layout(g_num, ex)
     vh, qkv, n_lin = lay_gdn.vh, lay_gdn.QKV, lay_gdn.NLI
-    ew = g_tiny.EW(ex.R)
-    ir = g_tiny.I // ex.R if g_tiny.moe_tp else g_tiny.I
-    isr = g_tiny.IS // ex.R
-    w_zero: dict[str, Any] = {
-        "attn_norm": jnp.zeros((g_tiny.L, g_tiny.H), dtype=F32),
-        "ffn_norm": jnp.zeros((g_tiny.L, g_tiny.H), dtype=F32),
-        "final_ln": jnp.zeros((g_tiny.H,), dtype=F32),
-        "att_in": jnp.zeros((ex.R, g_tiny.NATT, g_tiny.H, nai), dtype=BF16),
-        "att_out": jnp.zeros((ex.R, g_tiny.NATT, nh * g_tiny.HD, g_tiny.H), dtype=BF16),
-        "in_s": jnp.ones((ex.R, g_tiny.NATT, nai), dtype=F32),
-        "out_s": jnp.ones((ex.R, g_tiny.NATT, g_tiny.H), dtype=F32),
-        "qn": jnp.zeros((ex.R, g_tiny.NATT, g_tiny.HD), dtype=F32),
-        "kn": jnp.zeros((ex.R, g_tiny.NATT, g_tiny.HD), dtype=F32),
-        "lin_in": jnp.zeros((ex.R, g_tiny.NGDN, g_tiny.H, n_lin), dtype=BF16),
-        "lin_out": jnp.zeros((ex.R, g_tiny.NGDN, vh * g_tiny.VD, g_tiny.H), dtype=BF16),
-        "lin_in_s": jnp.ones((ex.R, g_tiny.NGDN, n_lin), dtype=F32),
-        "lin_out_s": jnp.ones((ex.R, g_tiny.NGDN, g_tiny.H), dtype=F32),
-        "conv": jnp.zeros((ex.R, g_tiny.NGDN, 4 * qkv), dtype=F32),
-        "alog": jnp.zeros((ex.R, g_tiny.NGDN, vh), dtype=F32),
-        "dtb": jnp.zeros((ex.R, g_tiny.NGDN, vh), dtype=F32),
-        "gnorm": jnp.ones((ex.R, g_tiny.NGDN, g_tiny.VD), dtype=F32),
-        "router": jnp.zeros((ex.R, g_tiny.L, g_tiny.H, g_tiny.E), dtype=BF16),
-        "sh_gate": jnp.zeros((ex.R, g_tiny.L, g_tiny.H), dtype=F32),
-        "sh13": jnp.zeros((ex.R, g_tiny.L, g_tiny.H, 2 * isr), dtype=BF16),
-        "sh13_s": jnp.ones((ex.R, g_tiny.L, 2 * isr), dtype=F32),
-        "sh2": jnp.zeros((ex.R, g_tiny.L, isr, g_tiny.H), dtype=BF16),
-        "sh2_s": jnp.ones((ex.R, g_tiny.L, g_tiny.H), dtype=F32),
-        "e13": jnp.zeros((ex.R, g_tiny.L, ew, g_tiny.H, 2 * ir), dtype=BF16),
-        "e13_s": jnp.ones((ex.R, g_tiny.L, ew, 2 * ir), dtype=F32),
-        "e2": jnp.zeros((ex.R, g_tiny.L, ew, ir, g_tiny.H), dtype=BF16),
-        "e2_s": jnp.ones((ex.R, g_tiny.L, ew, g_tiny.H), dtype=F32),
+    ew = g_num.EW(ex.R)
+    ir = g_num.I // ex.R if g_num.moe_tp else g_num.I
+    isr = g_num.IS // ex.R
+    w_specs: dict[str, tuple[tuple[int, ...], Any, float]] = {
+        "attn_norm": ((g_num.L, g_num.H), F32, 0.0),
+        "ffn_norm": ((g_num.L, g_num.H), F32, 0.0),
+        "final_ln": ((g_num.H,), F32, 0.0),
+        "att_in": ((ex.R, g_num.NATT, g_num.H, nai), BF16, 0.0),
+        "att_out": ((ex.R, g_num.NATT, nh * g_num.HD, g_num.H), BF16, 0.0),
+        "in_s": ((ex.R, g_num.NATT, nai), F32, 1.0),
+        "out_s": ((ex.R, g_num.NATT, g_num.H), F32, 1.0),
+        "qn": ((ex.R, g_num.NATT, g_num.HD), F32, 0.0),
+        "kn": ((ex.R, g_num.NATT, g_num.HD), F32, 0.0),
+        "lin_in": ((ex.R, g_num.NGDN, g_num.H, n_lin), BF16, 0.0),
+        "lin_out": ((ex.R, g_num.NGDN, vh * g_num.VD, g_num.H), BF16, 0.0),
+        "lin_in_s": ((ex.R, g_num.NGDN, n_lin), F32, 1.0),
+        "lin_out_s": ((ex.R, g_num.NGDN, g_num.H), F32, 1.0),
+        "conv": ((ex.R, g_num.NGDN, 4 * qkv), F32, 0.0),
+        "alog": ((ex.R, g_num.NGDN, vh), F32, 0.0),
+        "dtb": ((ex.R, g_num.NGDN, vh), F32, 0.0),
+        "gnorm": ((ex.R, g_num.NGDN, g_num.VD), F32, 1.0),
+        "router": ((ex.R, g_num.L, g_num.H, g_num.E), BF16, 0.0),
+        "sh_gate": ((ex.R, g_num.L, g_num.H), F32, 0.0),
+        "sh13": ((ex.R, g_num.L, g_num.H, 2 * isr), BF16, 0.0),
+        "sh13_s": ((ex.R, g_num.L, 2 * isr), F32, 1.0),
+        "sh2": ((ex.R, g_num.L, isr, g_num.H), BF16, 0.0),
+        "sh2_s": ((ex.R, g_num.L, g_num.H), F32, 1.0),
+        "e13": ((ex.R, g_num.L, ew, g_num.H, 2 * ir), BF16, 0.0),
+        "e13_s": ((ex.R, g_num.L, ew, 2 * ir), F32, 1.0),
+        "e2": ((ex.R, g_num.L, ew, ir, g_num.H), BF16, 0.0),
+        "e2_s": ((ex.R, g_num.L, ew, g_num.H), F32, 1.0),
     }
-    st_zero: dict[str, Any] = {
-        **GQAModule(geometry=g_tiny).init_logical_states(
-            jax.random.PRNGKey(0), g_tiny, ex, g_tiny.NATT
+    st_init: dict[str, Any] = {
+        **GQAModule(geometry=g_num).init_logical_states(
+            jax.random.PRNGKey(0), g_num, ex, g_num.NATT
         ),
-        **GDNModule(geometry=g_tiny).init_logical_states(
-            jax.random.PRNGKey(1), g_tiny, ex, g_tiny.NGDN
+        **GDNModule(geometry=g_num).init_logical_states(
+            jax.random.PRNGKey(1), g_num, ex, g_num.NGDN
         ),
     }
-    keys = jax.random.split(jax.random.PRNGKey(17), len(w_zero) + len(st_zero) + 1)
-    hid_l = (jax.random.normal(keys[0], (ex.B, g_tiny.H), dtype=F32) * 0.2).astype(BF16)
+    st_specs = {k: (v.shape, v.dtype) for k, v in st_init.items()}
+    del st_init
+    keys = jax.random.split(jax.random.PRNGKey(17), len(w_specs) + len(st_specs) + 1)
+    hid_l = jax.random.normal(keys[0], (ex.B, g_num.H), dtype=BF16) * jnp.asarray(
+        0.2, dtype=BF16
+    )
+
+    def _rand_weight(key: Any, shape: tuple[int, ...], dt: Any, base: float) -> Any:
+        val = jax.random.normal(key, shape, dtype=dt) * jnp.asarray(0.05, dtype=dt)
+        return val + jnp.asarray(base, dtype=dt) if base else val
+
     w_rand: dict[str, Any] = {
-        k: v
-        + (jax.random.normal(keys[1 + i], v.shape, dtype=F32) * 0.05).astype(v.dtype)
-        for i, (k, v) in enumerate(w_zero.items())
+        k: _rand_weight(keys[1 + i], shape, dt, base)
+        for i, (k, (shape, dt, base)) in enumerate(w_specs.items())
     }
     st_rand: dict[str, Any] = {
-        k: (
-            jax.random.normal(keys[1 + len(w_zero) + i], v.shape, dtype=F32) * 0.05
-        ).astype(v.dtype)
-        for i, (k, v) in enumerate(st_zero.items())
+        k: jax.random.normal(keys[1 + len(w_specs) + i], shape, dtype=dt)
+        * jnp.asarray(0.05, dtype=dt)
+        for i, (k, (shape, dt)) in enumerate(st_specs.items())
     }
     w_spec = {
         **w_rand,
@@ -864,13 +885,11 @@ def test_synthetic_model_def_every2_spec_reference_and_override_errors(
         "post_norm": w_rand["ffn_norm"],
         "final_norm": w_rand["final_ln"],
     }
-    ref_out, ref_st = SynthHybrid.reference_step(
-        g_tiny, ex, pos, hid_l, w_rand, st_rand
-    )
+    ref_out, ref_st = SynthHybrid.reference_step(g_num, ex, pos, hid_l, w_rand, st_rand)
     spec_out, spec_st = reference.spec_reference_step(
-        ms, g_tiny, ex, pos, hid_l, w_spec, st_rand
+        ms_num, g_num, ex, pos, hid_l, w_spec, st_rand
     )
-    assert ref_out.shape == (ex.B, g_tiny.H) and bool(jnp.all(jnp.isfinite(ref_out)))
+    assert ref_out.shape == (ex.B, g_num.H) and bool(jnp.all(jnp.isfinite(ref_out)))
     assert not bool(jnp.allclose(ref_out, 0.0))
     assert not bool(jnp.allclose(ref_out, hid_l))
     assert bool(jnp.array_equal(ref_out, spec_out))
@@ -882,17 +901,17 @@ def test_synthetic_model_def_every2_spec_reference_and_override_errors(
     w_rank_norms = {
         **w_rand,
         "attn_norm": jnp.broadcast_to(
-            w_rand["attn_norm"][None], (ex.R, g_tiny.L, g_tiny.H)
+            w_rand["attn_norm"][None], (ex.R, g_num.L, g_num.H)
         ),
         "ffn_norm": jnp.broadcast_to(
-            w_rand["ffn_norm"][None], (ex.R, g_tiny.L, g_tiny.H)
+            w_rand["ffn_norm"][None], (ex.R, g_num.L, g_num.H)
         ),
         "final_ln": jnp.broadcast_to(
-            w_rand["final_ln"][None, None], (ex.R, 1, g_tiny.H)
+            w_rand["final_ln"][None, None], (ex.R, 1, g_num.H)
         ),
     }
     rank_out, rank_st = SynthHybrid.reference_step(
-        g_tiny, ex, pos, hid_l, w_rank_norms, st_rand
+        g_num, ex, pos, hid_l, w_rank_norms, st_rand
     )
     assert bool(jnp.array_equal(rank_out, ref_out))
     for k in ref_st:
@@ -981,7 +1000,7 @@ def test_synthetic_model_def_every2_spec_reference_and_override_errors(
         lambda: _UnregisteredSynthMissingFinalNorm.derive_geometry(synth_hf_cfg),
         lambda: _UnregisteredSynthMissingFinalNorm.to_model_spec(g_tiny, R=ex.R),
         lambda: _UnregisteredSynthMissingFinalNorm.reference_step(
-            g_tiny, ex, pos, hid_l, {}, st_zero
+            g_tiny, ex, pos, hid_l, {}, {}
         ),
     ):
         with pytest.raises(
