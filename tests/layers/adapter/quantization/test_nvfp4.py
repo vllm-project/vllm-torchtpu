@@ -91,15 +91,19 @@ def make_linear_layer(input_size: int = 64, output_size: int = 32) -> LinearBase
 def make_nvfp4_scale_layer(shard_ids: tuple = (), N: int = 32) -> LinearBase:
     """Run VllmNvfp4LinearMethod.create_weights on a bare layer.
 
-    The stubbed upstream create_weights registers only a weight_scale_2 with one
-    slot per shard, which is all the scale loader needs. ``shard_ids`` stands in
-    for the attribute that vLLM's fused linear layers define.
+    The stubbed upstream create_weights registers weight_scale_2 and
+    input_scale with one slot per shard (avoiding PerTensorScaleParameter,
+    which requires an initialized TP group). ``shard_ids`` stands in for the
+    attribute that vLLM's fused linear layers define.
     """
     layer = make_linear_layer(64, N)
     layer.shard_ids = shard_ids
     num_shards = max(len(shard_ids), 1)
 
     def mock_base_create_weights(self, lyr, *args, **kwargs):
+        lyr.input_scale = torch.nn.Parameter(
+            torch.zeros(num_shards), requires_grad=False
+        )
         lyr.weight_scale_2 = torch.nn.Parameter(
             torch.zeros(num_shards), requires_grad=False
         )
