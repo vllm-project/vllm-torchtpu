@@ -1504,9 +1504,11 @@ def test_reset_flags_from_the_sidecar_and_the_arm_check():
     flags = w0_program.reset_flags_of(
         [{"operand": "qsai_tcflag", "bad": 1}, {"operand": "qsai_scflag", "bad": 1}]
     )
-    assert flags == (("qsai_tcflag", 1), ("qsai_scflag", 1))
+    assert flags == (("qsai_tcflag", 1, None), ("qsai_scflag", 1, None))
     with pytest.raises(RuntimeError, match="reset_flags entry"):
         w0_program.reset_flags_of([{"operand": "x"}])
+    with pytest.raises(RuntimeError, match="reset_flags entry"):
+        w0_program.reset_flags_of([{"operand": "x", "bad": 1, "word": -1}])
     w = _w0("shadow")
     w.program = SimpleNamespace(reset_flags=flags)
     w.ops = SimpleNamespace(
@@ -1517,9 +1519,9 @@ def test_reset_flags_from_the_sidecar_and_the_arm_check():
     )
     w.check_reset_flags("after warm-up")
     w.ops.scratch["qsai_scflag"][7] = 1
-    with pytest.raises(RuntimeError, match="qsai_scflag: 1 words at 1"):
+    with pytest.raises(RuntimeError, match=r"qsai_scflag: 1 words at 1 \(words \[7\]"):
         w.check_reset_flags("after warm-up")
-    w.program = SimpleNamespace(reset_flags=(("qsai_other", 1),))
+    w.program = SimpleNamespace(reset_flags=(("qsai_other", 1, None),))
     with pytest.raises(RuntimeError, match="not a scratch operand"):
         w.check_reset_flags("after warm-up")
 
@@ -1617,10 +1619,12 @@ def test_planted_timeout_count_disarms_on_the_first_armed_step(monkeypatch):
 
 def test_warmup_refuses_to_arm_on_a_timeout_left_by_a_clean_call(monkeypatch):
     """Flash Ruling 190 L887: the warm-up's calls are clean, so a timeout lane
-    above 0 after them is a real timeout and W0 refuses to arm (no baseline is
+    above 0 after them is a real timeout and W0 is not armed (no baseline is
     taken at arm). The last program step's words, which wait for the next
-    program step, are read at the warm-up's end. A clean warm-up logs the
-    count since bind, 0, and goes on to the hash."""
+    program step, are read at the warm-up's end: their TIMEOUT disarms W0 for
+    the process, so the refusal after warm-up is logged as already disarmed
+    and stock serves. A clean warm-up logs the count since bind, 0, and goes
+    on to the hash."""
     import contextlib
     import sys
 
@@ -1660,11 +1664,18 @@ def test_warmup_refuses_to_arm_on_a_timeout_left_by_a_clean_call(monkeypatch):
         _warmup_spec_batch=batch,
         device=torch.device("cpu"),
     )
+    errors = []
+    monkeypatch.setattr(
+        w0_step.logger, "error", lambda fmt, *a: errors.append(fmt % a), raising=False
+    )
     w.watch = w0_check.StepWatch(timeout_lane=4)
     planted[4] = 2  # the warm-up's last call left two timed-out polls
-    with pytest.raises(RuntimeError, match=r"1 program steps on this rank read meta"):
-        w.warmup(runner)
-    assert w.watch.last_timeout == 2 and hashed == []
+    w.warmup(runner)
+    assert w.watch.last_timeout == 2
+    assert w.watch.disarmed == "timed-out polls at warmup step 2: 2 since bind"
+    (refused,) = [e for e in errors if e.startswith("q38 W0 already disarmed")]
+    assert "1 program steps on this rank read meta[4] non-zero (last 2" in refused
+    hashed.clear()
     w.watch = w0_check.StepWatch(timeout_lane=4)
     w.counts["warmup"] = {}
     planted.clear()
@@ -2014,3 +2025,123 @@ def test_static_live_rows_refused_at_bind_fb94c309_sidecar():
     head = dict(list(side["inputs"]["static_layout"].items())[:10])
     assert {n: tuple(v) for n, v in head.items()} == FB94_STATIC_HEAD
     _check_static_form_refused(side)
+
+
+def test_reset_flag_protocol_word_alone_refuses(monkeypatch):
+    """A reset flag whose sidecar entry names its protocol word ("word": 0) is
+    refused only when that word holds the bad value; other words at it (the
+    stale SMEM line tc_post copies into words 1-127) are named in a logged
+    line, not refused. Without a word every word is refused, by index."""
+    from vllm_torchtpu.runner import w0_program
+
+    warn = []
+    monkeypatch.setattr(
+        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
+    )
+    flags = w0_program.reset_flags_of(
+        [
+            {"operand": "qsai_tcflag", "bad": 1, "word": 0},
+            {"operand": "qsai_scflag", "bad": 1},
+        ]
+    )
+    assert flags == (("qsai_tcflag", 1, 0), ("qsai_scflag", 1, None))
+    w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=flags)
+    tc = torch.zeros(1024, dtype=torch.int32)
+    tc[:128] = 12
+    tc[[5, 9]] = 1
+    w.ops = SimpleNamespace(
+        scratch={"qsai_tcflag": tc, "qsai_scflag": torch.zeros(1024, dtype=torch.int32)}
+    )
+    w.check_reset_flags("after warm-up")
+    (line,) = warn
+    assert "qsai_tcflag: 2 words at 1 (words [5, 9]" in line
+    assert "its protocol word 0 at 12; outside the protocol word, not refused" in line
+    tc[0] = 1
+    with pytest.raises(
+        RuntimeError, match=r"words \[0, 5, 9\].*protocol word 0 among them"
+    ):
+        w.check_reset_flags("after warm-up")
+    tc[0] = 12
+    w.ops.scratch["qsai_scflag"][300] = 1
+    with pytest.raises(
+        RuntimeError, match=r"qsai_scflag: 1 words at 1 \(words \[300\]"
+    ):
+        w.check_reset_flags("after warm-up")
+    w.program = SimpleNamespace(reset_flags=(("qsai_tcflag", 1, 1024),))
+    with pytest.raises(RuntimeError, match="1024 words, its protocol word is 1024"):
+        w.check_reset_flags("after warm-up")
+
+
+def test_refusals_after_warmup_are_logged_once_disarmed(monkeypatch):
+    """Once W0 is disarmed at warm-up (it runs no program step again in the
+    process) a stuck reset flag and timed-out polls after warm-up are logged as
+    "already disarmed" and the warm-up ends, stock serving; while W0 is armed
+    the stuck flag still refuses to arm (Flash Ruling 167 L798, 190 L887)."""
+    import contextlib
+    import sys
+
+    tr = SimpleNamespace(
+        _warmup_sampling_kwargs=lambda head: [{}],
+        _suspend_kv_transfer_group=contextlib.nullcontext,
+        _spec_warmup_steps=lambda runner: contextlib.nullcontext(),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.runner.tpu_runner", tr)
+    import vllm_torchtpu.runner as runner_pkg
+
+    monkeypatch.setattr(runner_pkg, "tpu_runner", tr, raising=False)
+    errors = []
+    monkeypatch.setattr(
+        w0_step.logger, "error", lambda fmt, *a: errors.append(fmt % a), raising=False
+    )
+    hashed = []
+    state = {}
+
+    def batch(r, small, short, **kw):
+        w = state["w0"]
+        w._drain()
+        d = w0_step.Pending("E", None, r, "warmup", [100] * r, tuple(range(r)))
+        fin = torch.zeros(4 * W, 128, dtype=torch.int32)
+        # The static live rows mark every row live, whatever the count.
+        fin[:, 1] = 1 if state["static"] else (torch.arange(4 * W) < r * W).int()
+        w._watch_push(d, ("m", "s", "x", "sel", _meta(state["timeouts"]), fin))
+        w._count("warmup", "shadow")
+
+    runner = SimpleNamespace(
+        _shard_head_owner=None,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        max_num_reqs=4,
+        num_tokens_paddings=[16, 256],
+        _warmup_spec_batch=batch,
+        device=torch.device("cpu"),
+    )
+
+    def run(static, timeouts=0):
+        w = _w0("shadow")
+        w.watch = w0_check.StepWatch(timeout_lane=4, fin_live=w0_check.FinLive())
+        w.other_roles = ["meta", "rowfinite"]
+        w.log_hash = lambda: hashed.append(1)
+        tc = torch.zeros(1024, dtype=torch.int32)
+        tc[1] = 1
+        w.program = SimpleNamespace(reset_flags=(("qsai_tcflag", 1, None),))
+        w.ops = SimpleNamespace(scratch={"qsai_tcflag": tc})
+        state.update(w0=w, static=static, timeouts=timeouts)
+        errors.clear()
+        hashed.clear()
+        w.warmup(runner)
+        return [e for e in errors if e.startswith("q38 W0 already disarmed: ")]
+
+    # The static form at 3 of 4 requests: FIN NOT LIVE disarms at warm-up step 1.
+    (stuck,) = run(static=True)
+    assert stuck.startswith("q38 W0 already disarmed: ex.fin not live at warmup step 1")
+    assert "reset flags after warm-up: qsai_tcflag: 1 words at 1 (words [1]" in stuck
+    assert stuck.endswith("stock serves every step") and hashed == [1]
+    # Timed-out polls at warm-up disarm; both refusals after it are logged.
+    timed, flag = run(static=False, timeouts=2)
+    assert "timed-out polls at warmup step 1: 2 since bind" in timed
+    assert "timed-out hand-off polls after warm-up: 2 program steps" in timed
+    assert "qsai_tcflag: 1 words at 1" in flag and hashed == [1]
+    # Armed: the stuck flag still refuses to arm.
+    with pytest.raises(RuntimeError, match=r"qsai_tcflag: 1 words at 1 \(words \[1\]"):
+        run(static=False)
+    assert hashed == []
