@@ -99,6 +99,7 @@ from vllm_torchtpu.megakernel.core.spec import ScratchReq, StateDecl
 
 from . import indexer as ix
 from . import union_attn as ua
+from . import union_issue as ui
 from .indexer import exclusive_prefix
 from .qsa_full import POOL, SCALES
 from .qsa_full_b import IDX_N, IDX_W, MTAB, NVIS
@@ -126,6 +127,8 @@ DBG_UNION = (
 DBG_ROWS = "qsa_dbg_rows"
 LEAN_KEYS = ("union_bounded", "union_lean", "slot_batch")
 PROBE_KEY = "union_probe"
+ISSUE_KEY = "union_issue"  # UAISSUE (passed only when on, like the S1 options)
+UNPACK_KEY = "union_unpack"  # UAUNPACK (passed only when on)
 
 
 def lean_step_block(indexed: dict, qsa: dict | None) -> Any:
@@ -134,10 +137,10 @@ def lean_step_block(indexed: dict, qsa: dict | None) -> Any:
     `wholestep_spec` builds MM's / D14's block exactly as before). Any S1 key present
     (even False) selects the
     lean class, whose all-off path is MM's code (the identity suite's copy check)."""
-    if not any(k in indexed for k in LEAN_KEYS + (PROBE_KEY,)):
+    if not any(k in indexed for k in LEAN_KEYS + (PROBE_KEY, ISSUE_KEY, UNPACK_KEY)):
         return None
     group = int(indexed.get("dcp", 1) or 1) > 2
-    lean = any(k in indexed for k in LEAN_KEYS)
+    lean = any(k in indexed for k in LEAN_KEYS + (ISSUE_KEY, UNPACK_KEY))
     cls = {
         (False, False): QSAFullStepProbeBlock,
         (True, False): QSAFullStepGroupProbeBlock,
@@ -278,6 +281,9 @@ class _LeanMixin(_ProbeMixin):
     """D08 S1 stages B1 / B2 / B3 (module docstring) on MM's union path; all off = MM's
     code."""
 
+    hbm_tables: bool
+    pps: int
+
     def __init__(
         self,
         *,
@@ -285,6 +291,8 @@ class _LeanMixin(_ProbeMixin):
         union_lean: bool = False,
         slot_batch: bool = False,
         slot_batch_parts: str = "",
+        union_issue: int = 0,
+        union_unpack: bool = False,
         **kw: Any,
     ) -> None:
         super().__init__(**kw)
@@ -293,6 +301,19 @@ class _LeanMixin(_ProbeMixin):
             bool(union_lean),
             bool(slot_batch),
         )
+        self.union_unpack = bool(union_unpack)
+        assert not self.union_unpack or self.union_attn, (
+            "union_unpack acts on the union tile body"
+        )
+        assert int(union_issue) in ui.LEVELS, union_issue
+        self.union_issue = int(union_issue)
+        if self.union_issue:
+            assert self.union_attn and self.hbm_tables, (
+                "union_issue: union attention with HBM page tables"
+            )
+            assert not self.union_phys, (
+                "union_issue builds its own physical ids (wholephys off)"
+            )
         # B3's three parts (all with `slot_batch`; `slot_batch_parts` = a comma subset,
         # for the tests' localisation).
         parts = (
@@ -376,7 +397,73 @@ class _LeanMixin(_ProbeMixin):
                 ScratchReq("qu_rowb", pltpu.SMEM((2, KU + 128), I32)),
                 ScratchReq("qb_usem", pltpu.SemaphoreType.DMA((2,))),
             ]
+        if self.union_issue:  # the layer's table slab and every request's phys ids
+            out = out + [
+                ScratchReq(
+                    "qx_slab",
+                    pltpu.VMEM((nreq, ui.slab_width(self.pps, self.dcp)), I32),
+                ),
+                ScratchReq("qx_pv", pltpu.VMEM((nreq, KU), I32)),
+                ScratchReq("qx_sem", pltpu.SemaphoreType.DMA((1,))),
+            ]
         return out
+
+    # ------------------------------------------------------------ UAISSUE (stage a)
+    def _issue_cols(self, ctx: Any) -> int:
+        """Slab columns a union id can address at this pool's page size."""
+        per_page = ctx.extra[POOL].shape[1] // MICRO
+        cols = ui.slab_cols(self.max_groups, per_page, max(self.dcp, 1), self.pps)
+        assert cols <= ui.slab_width(self.pps, self.dcp), (
+            cols,
+            self.pps,
+            self.dcp,
+            per_page,
+        )
+        return cols
+
+    def _issue_slab(self, ctx: Any, l: Any) -> Any:  # noqa: E741
+        """This layer's slab copy: every request's main-table row, the columns a
+        union id can address."""
+        ex, mt = ctx.ex, ctx.extra[MTAB]
+        assert mt.shape[1] == ex.MB // ex.T and mt.shape[2] == self.pps, (
+            mt.shape,
+            ex.MB // ex.T,
+            self.pps,
+        )
+        o = ctx.stream.sp.module_ord(l, self.name) if self.n_layers else 0
+        return ui.slab_copy(
+            mt, o, self._issue_cols(ctx), ctx.scr["qx_slab"], ctx.scr["qx_sem"].at[0]
+        )
+
+    def load_tables(self: Any, ctx: Any, l: Any) -> None:  # noqa: E741
+        """MM's table windows, then (UAISSUE) this layer's slab copy, waited in
+        `_issue_prep`. The start is recorded for the layer, so `_issue_prep` starts
+        the copy itself when an override (the TSLIM prefetch) skips this method."""
+        from typing import cast
+
+        cast(Any, super()).load_tables(ctx, l)
+        if self.union_issue:
+            self._issue_slab(ctx, l).start()
+            ctx._xua_slab_l = l
+
+    def _issue_prep(self, ctx: Any, l: Any, union: Any, rk: Any) -> None:  # noqa: E741
+        """Wait the slab, then every request's union ids -> physical micro-page ids
+        (`qx_pv[q]`)."""
+        ex, scr = ctx.ex, ctx.scr
+        if getattr(ctx, "_xua_slab_l", None) is not l:
+            self._issue_slab(ctx, l).start()
+        ctx._xua_slab_l = None
+        self._issue_slab(ctx, l).wait()
+        ui.prep(
+            nreq=ex.MB // ex.T,
+            union_ids=lambda q: union(q)[0],
+            n_union=lambda q: scr["qu_n"][q, rk],
+            slab=scr["qx_slab"],
+            cols=self._issue_cols(ctx),
+            per_page=ctx.extra[POOL].shape[1] // MICRO,
+            dcp=max(self.dcp, 1),
+            pv=scr["qx_pv"],
+        )
 
     def _probe_halves(self, ctx: Any, q: int) -> tuple[jax.Array, jax.Array]:
         if not self._shard_lean:
@@ -943,8 +1030,12 @@ class _LeanMixin(_ProbeMixin):
         """MM's `_attend_unions`, reading the union from the receive buffer (B2 with the
         sharded indexer) and
         with double-buffered union-id rows (B3); MM's own body otherwise."""
-        shard_lean = self._shard_lean
-        if not (shard_lean or self._bu):
+        shard_lean, issue, unpack = (
+            self._shard_lean,
+            self.union_issue,
+            self.union_unpack,
+        )
+        if not (shard_lean or self._bu or issue or unpack):
             return super()._attend_body(ctx, l, zeros)
         ex, scr, g, T = ctx.ex, ctx.scr, ctx.g, ctx.ex.T
         nh, KU, nreq = self.nh(g, ex), self._union_width(ex), ex.MB // ex.T
@@ -969,12 +1060,19 @@ class _LeanMixin(_ProbeMixin):
                 q, :, pl.ds(uoff, KU)
             ]
 
+        if issue:  # UAISSUE stage (a): the id rows hold every request's physical ids
+            with sc("qsa_u_phys", 2):
+                self._issue_prep(ctx, l, union, rk)
+
+        def id_src(q: Any) -> Any:
+            return scr["qx_pv"].at[pl.ds(q, 1)] if issue else union(q)[0]
+
         if self._bu:
 
             def ucopies(q: Any, b: Any) -> list[Any]:
                 return [
                     pltpu.make_async_copy(
-                        union(q)[0],
+                        id_src(q),
                         scr["qu_rowb"].at[pl.ds(b, 1), pl.ds(0, KU)],
                         scr["qb_usem"].at[b],
                     ),
@@ -1004,7 +1102,9 @@ class _LeanMixin(_ProbeMixin):
 
                     ids = scr["qu_rowb"].at[pl.ds(b, 1)]
                 else:
-                    if self.union_phys:
+                    if issue:
+                        src = id_src(q)
+                    elif self.union_phys:
                         o = (
                             ctx.stream.sp.module_ord(l, self.name)
                             if self.n_layers
@@ -1075,15 +1175,17 @@ class _LeanMixin(_ProbeMixin):
                     qs=qs,
                     gates=[scr["qf_g"][r] for r in rs],
                     has=[scr["qi_kvl"][r] > 0 for r in rs],
-                    off=self.offset(ctx, l),
+                    off=0 if unpack else self.offset(ctx, l),
                     scale_k=ctx.extra[SCALES][0],
                     scale_v=ctx.extra[SCALES][1],
                     sm_scale=g.HD**-0.5,
                     interpret=ex.interpret,
                     recent=(scr["qc_rk"][q], scr["qc_rv"][q], ok, ok_any),
-                    phys=self.union_phys,
+                    phys=self.union_phys or bool(issue),
                     dcp=self.dcp,
                     sc=ctx.stream.sc,
+                    fast=issue >= 2,
+                    unpack=unpack,
                 )
             if self.dcp > 1:
                 for r, (att, lse) in zip(rs, res) if self.dcp == 2 else ():
