@@ -104,6 +104,8 @@ class DeferredReplayConfig:
     compute_precision: jax.lax.Precision
     wy_state_split: bool = True
     rec_head_chunk: int = 24
+    rej_head_chunk: int = 24
+    bf16_dots: bool = False
 
     @property
     def prev_kernel_size(self) -> int:
@@ -358,6 +360,9 @@ def _compute_partition_tables(
     rej_rlen = jnp.where(old_meta == 0, 0, acc + 1)
     rej_in_slot = jnp.where(old_meta == 0, ckpt_acc, jnp.where(old_meta == 1, b0, b3))
     rej_commit_slot = jnp.where(old_meta == 2, b3, b0)
+    rej_commit_slot = jnp.where(
+        (rej_rlen == 0) & (rej_commit_slot == rej_in_slot), 0, rej_commit_slot
+    )
     rej_end_slot = jnp.where(old_meta == 2, b0, b3)
 
     spec_rlen = jnp.where(is_acc, 0, rej_rlen)
@@ -661,6 +666,43 @@ class BucketOutActRef(_BucketBufferedRef):
         pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
+def _sublane_granule_views(
+    vmem_ref: jax.Ref,
+    hbm_ref: jax.Ref,
+    vmem_leading: tuple[int, ...],
+    hbm_leading: tuple[int, ...],
+    offset: int,
+    num_lanes: int,
+) -> tuple[jax.Ref, jax.Ref, int, int]:
+    """Return (vmem_g, hbm_g, num_rows, offset_rows) using (8, 128) tiles if aligned."""
+    v_u32 = vmem_ref.bitcast(jnp.uint32)
+    h_u32 = hbm_ref.bitcast(jnp.uint32)
+    v_granules = math.prod(v_u32.shape[len(vmem_leading) :]) // num_lanes
+    h_granules = math.prod(h_u32.shape[len(hbm_leading) :]) // num_lanes
+    # Use native (8, num_lanes) sublane tiles when offset and extents divide 8
+    # and the VMEM ref has (..., sublane-multiple, num_lanes) physical tiling.
+    if (
+        v_granules % 8 == 0
+        and h_granules % 8 == 0
+        and offset % 8 == 0
+        and v_u32.shape[-1] == num_lanes
+        and len(v_u32.shape) >= 2
+        and v_u32.shape[-2] % 8 == 0
+    ):
+        return (
+            v_u32.reshape(*vmem_leading, v_granules // 8, 8, num_lanes),
+            h_u32.reshape(*hbm_leading, h_granules // 8, 8, num_lanes),
+            v_granules // 8,
+            offset // 8,
+        )
+    return (
+        memory_ref.granule_view(vmem_ref, vmem_leading, num_lanes),
+        memory_ref.granule_view(hbm_ref, hbm_leading, num_lanes),
+        v_granules,
+        offset,
+    )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class BucketStateInRef(_BucketBufferedRef):
@@ -675,9 +717,14 @@ class BucketStateInRef(_BucketBufferedRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_g = memory_ref.granule_view(vmem_ref, vmem_ref.shape[:2], self.num_lanes)
-        src_g = memory_ref.granule_view(src_ref, src_ref.shape[:1], self.num_lanes)
-        num_granules = vmem_g.shape[2]
+        vmem_g, src_g, num_granules, off_g = _sublane_granule_views(
+            vmem_ref,
+            src_ref,
+            vmem_ref.shape[:2],
+            src_ref.shape[:1],
+            self.offset,
+            self.num_lanes,
+        )
 
         for idx in range(self.tile_size):
             valid = self.tables.p_id_to_valid[p_id, idx]
@@ -687,16 +734,21 @@ class BucketStateInRef(_BucketBufferedRef):
                 should_read = jnp.logical_and(
                     jnp.logical_and(valid, has_init), rlen > 0
                 )
-                state_idx = self.tables.p_id_to_replay_slot[p_id, idx]
             else:
                 should_read = jnp.logical_and(valid, has_init)
-                state_idx = self.tables.p_id_to_in_slot[p_id, idx]
-            dma_size = jnp.where(should_read, 1, 0)
-            pltpu.make_async_copy(
-                src_g.at[pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)],
-                vmem_g.at[idx, pl.ds(0, dma_size)],
-                sem,
-            ).start()
+
+            @pl.when(should_read)
+            def _do_read(idx=idx):
+                state_idx = (
+                    self.tables.p_id_to_replay_slot[p_id, idx]
+                    if self.is_replay
+                    else self.tables.p_id_to_in_slot[p_id, idx]
+                )
+                pltpu.make_async_copy(
+                    src_g.at[pl.ds(state_idx, 1), pl.ds(off_g, num_granules)],
+                    vmem_g.at[idx, pl.ds(0, 1)],
+                    sem,
+                ).start()
 
     def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None and self.window_ref is not None
@@ -716,8 +768,11 @@ class BucketStateInRef(_BucketBufferedRef):
             else:
                 should_read = jnp.logical_and(valid, has_init)
             dma_size += jnp.where(should_read, 1, 0)
-        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
-        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+        @pl.when(dma_size > 0)
+        def _do_wait():
+            wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+            pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
 @jax.tree_util.register_dataclass
@@ -735,26 +790,32 @@ class BucketStateOutRef(_BucketBufferedRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_g = memory_ref.granule_view(vmem_ref, vmem_ref.shape[:2], self.num_lanes)
-        dst_g = memory_ref.granule_view(dst_ref, dst_ref.shape[:1], self.num_lanes)
-        num_granules = vmem_g.shape[2]
+        vmem_g, dst_g, num_granules, off_g = _sublane_granule_views(
+            vmem_ref,
+            dst_ref,
+            vmem_ref.shape[:2],
+            dst_ref.shape[:1],
+            self.offset,
+            self.num_lanes,
+        )
 
         for idx in range(self.tile_size):
             valid = self.tables.p_id_to_valid[p_id, idx]
             if self.out_kind in ("end", "replay"):
-                dma_size = jnp.where(valid, 1, 0)
-                state_idx = (
-                    self.tables.p_id_to_end_slot[p_id, idx]
-                    if self.out_kind == "end"
-                    else self.tables.p_id_to_replay_slot[p_id, idx]
-                )
-                pltpu.make_async_copy(
-                    vmem_g.at[pl.ds(idx, dma_size), 0],
-                    dst_g.at[
-                        pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                    ],
-                    sem,
-                ).start()
+                @pl.when(valid)
+                def _do_write_single(idx=idx):
+                    state_idx = (
+                        self.tables.p_id_to_end_slot[p_id, idx]
+                        if self.out_kind == "end"
+                        else self.tables.p_id_to_replay_slot[p_id, idx]
+                    )
+                    pltpu.make_async_copy(
+                        vmem_g.at[pl.ds(idx, 1), 0],
+                        dst_g.at[
+                            pl.ds(state_idx, 1), pl.ds(off_g, num_granules)
+                        ],
+                        sem,
+                    ).start()
             elif self.out_kind == "commit_and_end":
                 for w_i in range(2):
                     state_idx = (
@@ -763,14 +824,16 @@ class BucketStateOutRef(_BucketBufferedRef):
                         else self.tables.p_id_to_end_slot[p_id, idx]
                     )
                     should_write = jnp.logical_and(valid, state_idx > 0)
-                    dma_size = jnp.where(should_write, 1, 0)
-                    pltpu.make_async_copy(
-                        vmem_g.at[pl.ds(idx, dma_size), w_i],
-                        dst_g.at[
-                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                        ],
-                        sem,
-                    ).start()
+
+                    @pl.when(should_write)
+                    def _do_write_ce(idx=idx, w_i=w_i, state_idx=state_idx):
+                        pltpu.make_async_copy(
+                            vmem_g.at[pl.ds(idx, 1), w_i],
+                            dst_g.at[
+                                pl.ds(state_idx, 1), pl.ds(off_g, num_granules)
+                            ],
+                            sem,
+                        ).start()
             elif self.out_kind == "materialize":
                 assert self.tables.p_id_to_ckpt_slots is not None
                 r_size = self.tables.p_id_to_r_size[p_id, idx]
@@ -782,14 +845,16 @@ class BucketStateOutRef(_BucketBufferedRef):
                         jnp.logical_and(valid, t < num_ckpts),
                         state_idx > 0,
                     )
-                    dma_size = jnp.where(should_write, 1, 0)
-                    pltpu.make_async_copy(
-                        vmem_g.at[pl.ds(idx, dma_size), t],
-                        dst_g.at[
-                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                        ],
-                        sem,
-                    ).start()
+
+                    @pl.when(should_write)
+                    def _do_write_mat(idx=idx, t=t, state_idx=state_idx):
+                        pltpu.make_async_copy(
+                            vmem_g.at[pl.ds(idx, 1), t],
+                            dst_g.at[
+                                pl.ds(state_idx, 1), pl.ds(off_g, num_granules)
+                            ],
+                            sem,
+                        ).start()
             else:
                 raise ValueError(f"Unknown out_kind: {self.out_kind}")
 
@@ -821,8 +886,11 @@ class BucketStateOutRef(_BucketBufferedRef):
                         state_idx > 0,
                     )
                     dma_size += jnp.where(should_write, 1, 0)
-        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
-        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+        @pl.when(dma_size > 0)
+        def _do_wait():
+            wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+            pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
 # ---------------------------------------------------------------------------
@@ -1085,6 +1153,156 @@ def _wy_step_per_seq(
     return out_upd + out_new, state
 
 
+def _fused_replay_and_verify_rec_per_seq(
+    q_seq: jax.Array,  # [n_kq, 4, d_k]
+    k_r: jax.Array,  # [n_kq, k_toks, d_k]
+    v_r: jax.Array,  # [n_v, k_toks, d_v]
+    g_log_r: jax.Array,  # [1, k_toks, aligned_nv]
+    beta_r: jax.Array,  # [1, k_toks, aligned_nv]
+    k_seq: jax.Array,  # [n_kq, 4, d_k]
+    v_seq: jax.Array,  # [n_v, 4, d_v]
+    g_log_seq: jax.Array,  # [1, 4, aligned_nv]
+    beta_seq: jax.Array,  # [1, 4, aligned_nv]
+    rec_in: jax.Ref,  # [n_v, d_k, d_v] u32
+    has_init: jax.Array,
+    rec_out_commit: jax.Ref,  # [n_v, d_k, d_v] u32
+    rec_out_end: jax.Ref,  # [n_v, d_k, d_v] u32
+    rlen_scalar: jax.Array,
+    gdn_cfg: config.GDNConfig,
+    *,
+    head_chunk: int,
+    bf16_dots: bool = False,
+) -> jax.Array:
+    """Fuse replay (no out) + verify in one head_chunk loop."""
+    k_toks = k_r.shape[1]
+    chunk = k_seq.shape[1]
+    n_v = gdn_cfg.num_v_heads
+    v_per_kq = gdn_cfg.v_per_kq_head
+    mask_dt = compute_gdn.get_mask_dtype(jnp.float32)
+
+    def _prep_scalars(gl, bt, ch):
+        gl_list = [gl[:, :1]]
+        for t in range(1, ch):
+            gl_list.append(gl_list[-1] + gl[:, t : t + 1])
+        gc = compute_gdn.fused_transpose_broadcast(
+            jnp.concat(gl_list, axis=1), src_dim=2, dst_dim=0
+        )[:n_v]
+        gf = jnp.exp(gc)
+        glast = gf[:, -1:, :]
+        gb = jnp.exp(gc[:, -1:, :] - gc)
+        gct = compute_gdn.fused_transpose_broadcast(gc, src_dim=1, dst_dim=2)
+        gd = gc - gct
+        ir = jax.lax.broadcasted_iota(mask_dt, gd.shape, 1)
+        ic = jax.lax.broadcasted_iota(mask_dt, gd.shape, 2)
+        gmap = jnp.exp(jnp.where(ir >= ic, gd, 0.0))
+        bv = compute_gdn.fused_transpose_broadcast(bt, src_dim=2, dst_dim=0)[:n_v]
+        return gf, glast, gb, gmap, bv
+
+    gf_r, gl_r, gb_r, gmap_r, bv_r = _prep_scalars(g_log_r, beta_r, k_toks)
+    gf_v, gl_v, gb_v, gmap_v, bv_v = _prep_scalars(g_log_seq, beta_seq, chunk)
+
+    kk_r_kq = jax.lax.dot_general(
+        k_r,
+        k_r,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    kk_r = jnp.repeat(kk_r_kq, v_per_kq, axis=0) * gmap_r
+    kr_rep = jnp.repeat(k_r, v_per_kq, axis=0)
+
+    kk_v_kq = jax.lax.dot_general(
+        k_seq,
+        k_seq,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    kk_v = jnp.repeat(kk_v_kq, v_per_kq, axis=0) * gmap_v
+    qk_v_kq = jax.lax.dot_general(
+        q_seq,
+        k_seq,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    qk_v = jnp.repeat(qk_v_kq, v_per_kq, axis=0) * gmap_v
+    kv_rep = jnp.repeat(k_seq, v_per_kq, axis=0)
+    qv_rep = jnp.repeat(q_seq, v_per_kq, axis=0)
+
+    def _dot(lhs: jax.Array, rhs: jax.Array, dn) -> jax.Array:
+        if bf16_dots:
+            return jax.lax.dot_general(
+                lhs.astype(jnp.bfloat16),
+                rhs.astype(jnp.bfloat16),
+                dimension_numbers=dn,
+                preferred_element_type=jnp.float32,
+            )
+        return jax.lax.dot_general(
+            lhs, rhs, dimension_numbers=dn, preferred_element_type=jnp.float32
+        )
+
+    out_chunks = []
+    for h_start in range(0, n_v, head_chunk):
+        h_end = h_start + head_chunk
+        raw = rec_in[h_start:h_end]
+        val = pltpu.bitcast(raw, jnp.float32) if raw.dtype == jnp.uint32 else raw
+        s_init = jnp.where(has_init, val, 0.0)
+
+        # Phase 1: replay k_toks (compute_out=False)
+        kr_h = kr_rep[h_start:h_end]
+        vr_h = v_r[h_start:h_end]
+        gfr_h = gf_r[h_start:h_end]
+        glr_h = gl_r[h_start:h_end]
+        gbr_h = gb_r[h_start:h_end]
+        br_h = bv_r[h_start:h_end]
+        kkr_h = kk_r[h_start:h_end]
+        p_all_r = _dot(kr_h, s_init, (((2,), (1,)), ((0,), (0,)))) * gfr_h
+        v_news_r = []
+        for t in range(k_toks):
+            vupd = p_all_r[:, t : t + 1, :]
+            for j in range(t):
+                vupd = vupd + kkr_h[:, t : t + 1, j : j + 1] * v_news_r[j]
+            v_news_r.append(br_h[:, t : t + 1, :] * (vr_h[:, t : t + 1, :] - vupd))
+        v_sc_r = jnp.concatenate(v_news_r, axis=1) * gbr_h
+        delta_sr = _dot(kr_h, v_sc_r, (((1,), (1,)), ((0,), (0,))))
+        s_commit = jnp.where(rlen_scalar > 0, s_init * glr_h + delta_sr, s_init)
+        rec_out_commit[h_start:h_end] = pltpu.bitcast(s_commit, jnp.uint32)
+
+        # Phase 2: verify chunk=4 directly using s_commit live in registers
+        kv_h = kv_rep[h_start:h_end]
+        qv_h = qv_rep[h_start:h_end]
+        vv_h = v_seq[h_start:h_end]
+        gfv_h = gf_v[h_start:h_end]
+        glv_h = gl_v[h_start:h_end]
+        gbv_h = gb_v[h_start:h_end]
+        bv_h = bv_v[h_start:h_end]
+        kkv_h = kk_v[h_start:h_end]
+        qkv_h = qk_v[h_start:h_end]
+
+        kq_proj = _dot(
+            jnp.concat([kv_h, qv_h], axis=1), s_commit, (((2,), (1,)), ((0,), (0,)))
+        )
+        p_all = kq_proj[:, :chunk, :] * gfv_h
+        o_all = kq_proj[:, chunk:, :] * gfv_h
+        s_base = s_commit * glv_h
+
+        v_news = []
+        c_outs = []
+        for t in range(chunk):
+            vupd = p_all[:, t : t + 1, :]
+            odec = o_all[:, t : t + 1, :]
+            for j in range(t):
+                vupd = vupd + kkv_h[:, t : t + 1, j : j + 1] * v_news[j]
+                odec = odec + qkv_h[:, t : t + 1, j : j + 1] * v_news[j]
+            v_new_t = bv_h[:, t : t + 1, :] * (vv_h[:, t : t + 1, :] - vupd)
+            v_news.append(v_new_t)
+            c_outs.append(odec + qkv_h[:, t : t + 1, t : t + 1] * v_new_t)
+        v_scaled = jnp.concatenate(v_news, axis=1) * gbv_h
+        s_end = s_base + _dot(kv_h, v_scaled, (((1,), (1,)), ((0,), (0,))))
+        rec_out_end[h_start:h_end] = pltpu.bitcast(s_end, jnp.uint32)
+        out_chunks.append(jnp.concatenate(c_outs, axis=1))
+
+    return jnp.concatenate(out_chunks, axis=0).swapaxes(0, 1)
+
+
 def _rec_step_per_seq(
     q_seq: jax.Array | None,  # [n_kq, chunk, d_k]
     k_seq: jax.Array,  # [n_kq, chunk, d_k]
@@ -1100,6 +1318,7 @@ def _rec_step_per_seq(
     compute_out: bool,
     rlen_scalar: jax.Array | None = None,
     return_state: bool = False,
+    bf16_dots: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None]:
     """1-pass MXU readout + VPU intra-chunk WY + MXU rank-k delta_S over one seq."""
     chunk = k_seq.shape[1]
@@ -1179,9 +1398,10 @@ def _rec_step_per_seq(
             assert q_rep is not None and qk_mat is not None
             q_h = q_rep[h_start:h_end]
             qk_h = qk_mat[h_start:h_end]
+            kq_lhs = jnp.concat([k_h, q_h], axis=1)
             kq_proj = jax.lax.dot_general(
-                jnp.concat([k_h, q_h], axis=1),
-                s_init,
+                kq_lhs.astype(jnp.bfloat16) if bf16_dots else kq_lhs,
+                s_init.astype(jnp.bfloat16) if bf16_dots else s_init,
                 dimension_numbers=(((2,), (1,)), ((0,), (0,))),
                 preferred_element_type=jnp.float32,
             )
@@ -1190,8 +1410,8 @@ def _rec_step_per_seq(
         else:
             p_all = (
                 jax.lax.dot_general(
-                    k_h,
-                    s_init,
+                    k_h.astype(jnp.bfloat16) if bf16_dots else k_h,
+                    s_init.astype(jnp.bfloat16) if bf16_dots else s_init,
                     dimension_numbers=(((2,), (1,)), ((0,), (0,))),
                     preferred_element_type=jnp.float32,
                 )
@@ -1225,8 +1445,8 @@ def _rec_step_per_seq(
         v_scaled = jnp.concatenate(v_news, axis=1) * gb_h
         s_h = (s_init * gl_h) if s_base is None else s_base
         delta_s = jax.lax.dot_general(
-            k_h,
-            v_scaled,
+            k_h.astype(jnp.bfloat16) if bf16_dots else k_h,
+            v_scaled.astype(jnp.bfloat16) if bf16_dots else v_scaled,
             dimension_numbers=(((1,), (1,)), ((0,), (0,))),
             preferred_element_type=jnp.float32,
         )
@@ -1538,6 +1758,7 @@ def _run_deferred_window(
                 gdn_cfg,
                 head_chunk=cfg.rec_head_chunk,
                 compute_out=True,
+                bf16_dots=cfg.bf16_dots,
             )
             assert o_i is not None
             outs.append(o_i)
@@ -1808,36 +2029,25 @@ def _run_replay_and_verify_fused(
     for idx in range(tile):
         has_init_idx = tables.p_id_to_has_init[p_id, idx]
         if cfg.mode == "rec":
-            _, s_commit = _rec_step_per_seq(
-                None,
+            o_i = _fused_replay_and_verify_rec_per_seq(
+                q_l[idx],
                 k_r[idx, :, :k_toks],
                 v_r[idx, :, :k_toks],
                 g_log_r[idx, :, :k_toks],
                 beta_r[idx, :, :k_toks],
-                rec_in_ref.at[idx, 0],
-                has_init_idx,
-                rec_out_ref.at[idx, 0],
-                gdn_cfg,
-                head_chunk=cfg.rec_head_chunk,
-                compute_out=False,
-                rlen_scalar=rlen[idx],
-                return_state=True,
-            )
-            assert s_commit is not None
-            o_i, _ = _rec_step_per_seq(
-                q_l[idx],
                 k_l[idx],
                 v_l[idx],
                 g_log[idx],
                 beta[idx],
-                s_commit,
-                None,
+                rec_in_ref.at[idx, 0],
+                has_init_idx,
+                rec_out_ref.at[idx, 0],
                 rec_out_ref.at[idx, 1],
+                rlen[idx],
                 gdn_cfg,
-                head_chunk=cfg.rec_head_chunk,
-                compute_out=True,
+                head_chunk=cfg.rej_head_chunk,
+                bf16_dots=cfg.bf16_dots,
             )
-            assert o_i is not None
             outs.append(o_i)
         else:
             s_i = jnp.where(
@@ -1942,7 +2152,8 @@ def _rej_inner_kernel(
     )
 
 
-def _spec_inner_kernel(
+def _spec_inner_body(
+    p_id: jax.Array,
     qkv_ref,
     ba_ref,
     conv_in_ref,
@@ -1960,8 +2171,8 @@ def _spec_inner_kernel(
     *,
     cfg: DeferredReplayConfig,
     gdn_cfg: config.GDNConfig,
+    start_replay_dma_fn=None,
 ):
-    p_id = pl.program_id(0)
     tile = cfg.spec_tile_size
     prev_conv = _load_masked_conv(tables, p_id, conv_in_ref, tile)
     rlen = jnp.stack([tables.p_id_to_rlen[p_id, idx] for idx in range(tile)], axis=0)
@@ -1979,6 +2190,8 @@ def _spec_inner_kernel(
         a_scratch_ref,
     )
     replay_out_ref[...] = _pack_replay(qkv_curr, b_curr, a_curr, cfg)
+    if start_replay_dma_fn is not None:
+        start_replay_dma_fn(p_id)
 
     a_log, dt_bias, conv_w, conv_b = _pad_a_log_dt_bias(weights_ref, cfg)
     has_replay = tables.p_id_to_has_replay[p_id, 0] > 0
@@ -2048,6 +2261,46 @@ def _spec_inner_kernel(
             tables=tables,
             p_id=p_id,
         )
+
+
+def _spec_inner_kernel(
+    qkv_ref,
+    ba_ref,
+    conv_in_ref,
+    rec_in_ref,
+    replay_in_ref,
+    out_ref,
+    conv_out_ref,
+    rec_out_ref,
+    replay_out_ref,
+    tables: BucketTables,
+    weights_ref: memory_ref.WeightRefs,
+    qkv_scratch_ref,
+    b_scratch_ref,
+    a_scratch_ref,
+    *,
+    cfg: DeferredReplayConfig,
+    gdn_cfg: config.GDNConfig,
+):
+    _spec_inner_body(
+        pl.program_id(0),
+        qkv_ref,
+        ba_ref,
+        conv_in_ref,
+        rec_in_ref,
+        replay_in_ref,
+        out_ref,
+        conv_out_ref,
+        rec_out_ref,
+        replay_out_ref,
+        tables,
+        weights_ref,
+        qkv_scratch_ref,
+        b_scratch_ref,
+        a_scratch_ref,
+        cfg=cfg,
+        gdn_cfg=gdn_cfg,
+    )
 
 
 def _mat_inner_kernel(
@@ -2373,22 +2626,499 @@ def _outer_fused_kernel(
 
         _exec()
 
+    def _spec_split_bc_bytes(
+        bc_in: int, bc_out: int, tile: int, in_act_rows: int
+    ) -> int:
+        rec_bytes = cfg.num_v_heads * cfg.kq_head_dim * cfg.v_head_dim * 4
+        conv_bytes = cfg.prev_kernel_size * cfg.dim_size * 4
+        rep_bytes = cfg.replay_granules * cfg.num_lanes * 4
+        act_elem = jnp.dtype(cfg.act_out_dtype).itemsize
+        in_act_bytes = (
+            in_act_rows * (cfg.dim_size + 2 * cfg.aligned_num_v_heads) * act_elem
+        )
+        out_act_bytes = (
+            cfg.window_size * cfg.num_v_heads * cfg.v_head_dim * act_elem
+        )
+        scr_bytes = (
+            tile
+            * cfg.window_size
+            * (cfg.dim_size + 2 * cfg.aligned_num_v_heads)
+            * 4
+        )
+        return (
+            tile
+            * (
+                bc_in * (rec_bytes + conv_bytes + rep_bytes + in_act_bytes)
+                + bc_out * (2 * rec_bytes + 2 * conv_bytes + rep_bytes + out_act_bytes)
+            )
+            + scr_bytes
+        )
+
+    def _run_spec_split_bc(t_spec: BucketTables, bc_in: int, bc_out: int):
+        tile = cfg.spec_tile_size
+        gdn_cfg = cfg.to_gdn_config(tile)
+        nt = t_spec.num_tiles[...]
+        act_row_align = 16 if cfg.act_out_dtype == jnp.bfloat16 else 8
+        in_act_rows = (
+            (act_row_align - 1 + cfg.window_size + act_row_align - 1) // act_row_align
+        ) * act_row_align
+        rec_granules = (
+            cfg.num_v_heads * cfg.kq_head_dim * cfg.v_head_dim
+        ) // cfg.num_lanes
+        rec_sg_n = rec_granules // cfg.num_sublanes
+        rep_sg_n = cfg.replay_granules // cfg.num_sublanes
+        conv_g_n = (cfg.prev_kernel_size * cfg.dim_size) // cfg.num_lanes
+        cols_qkv = cfg.dim_size
+        cols_ba = 2 * cfg.aligned_num_v_heads
+        use_col_slice = qkv_ref.shape[-1] > cols_qkv
+        use_fast_pack_dma = tile == 4 and cfg.window_size == 4
+
+        pg_rec = rec_in_hbm.bitcast(jnp.uint32).reshape(
+            rec_in_hbm.shape[0], -1, cfg.num_sublanes, cfg.num_lanes
+        )
+        pg_conv_g1 = memory_ref.granule_view(
+            conv_in_hbm, conv_in_hbm.shape[:1], cfg.num_lanes
+        )
+
+        @pl.with_scoped(
+            ibuf_qkv=pltpu.VMEM(
+                (bc_in, tile, in_act_rows, cols_qkv), cfg.act_out_dtype
+            ),
+            ibuf_ba=pltpu.VMEM(
+                (bc_in, tile, in_act_rows, cols_ba), cfg.act_out_dtype
+            ),
+            ibuf_ci=pltpu.VMEM((bc_in, tile, 1, *conv_shape), jnp.float32),
+            ibuf_ri=pltpu.VMEM(
+                (bc_in, tile, 1, rec_sg_n, cfg.num_sublanes, cfg.num_lanes), jnp.uint32
+            ),
+            ibuf_rpi=pltpu.VMEM(
+                (bc_in, tile, 1, rep_sg_n, cfg.num_sublanes, cfg.num_lanes), jnp.uint32
+            ),
+            obuf_out=pltpu.VMEM(
+                (bc_out, tile, cfg.window_size, cfg.num_v_heads, cfg.v_head_dim),
+                cfg.act_out_dtype,
+            ),
+            obuf_co=pltpu.VMEM((bc_out, tile, 2, *conv_shape), jnp.float32),
+            obuf_ro=pltpu.VMEM(
+                (bc_out, tile, 2, rec_sg_n, cfg.num_sublanes, cfg.num_lanes),
+                jnp.uint32,
+            ),
+            obuf_rpo=pltpu.VMEM(
+                (bc_out, tile, 1, rep_sg_n, cfg.num_sublanes, cfg.num_lanes),
+                jnp.uint32,
+            ),
+            qkv_scr=pltpu.VMEM((tile, cfg.window_size, 1, cols_qkv), jnp.float32),
+            b_scr=pltpu.VMEM(
+                (tile, cfg.window_size, 1, cfg.aligned_num_v_heads), jnp.float32
+            ),
+            a_scr=pltpu.VMEM(
+                (tile, cfg.window_size, 1, cfg.aligned_num_v_heads), jnp.float32
+            ),
+            s_in=pltpu.SemaphoreType.DMA((bc_in,)),
+            s_out=pltpu.SemaphoreType.DMA((bc_out,)),
+        )
+        def _run(
+            ibuf_qkv,
+            ibuf_ba,
+            ibuf_ci,
+            ibuf_ri,
+            ibuf_rpi,
+            obuf_out,
+            obuf_co,
+            obuf_ro,
+            obuf_rpo,
+            qkv_scr,
+            b_scr,
+            a_scr,
+            s_in,
+            s_out,
+        ):
+            ibuf_ci_g1 = memory_ref.granule_view(
+                ibuf_ci, ibuf_ci.shape[:3], cfg.num_lanes
+            )
+            obuf_co_g1 = memory_ref.granule_view(
+                obuf_co, obuf_co.shape[:3], cfg.num_lanes
+            )
+            obuf_out_f = obuf_out.reshape(
+                bc_out, tile * cfg.window_size, cfg.num_v_heads, cfg.v_head_dim
+            )
+            obuf_ro_f = obuf_ro.reshape(
+                bc_out, tile * 2, rec_sg_n, cfg.num_sublanes, cfg.num_lanes
+            )
+            obuf_co_f = obuf_co.reshape(bc_out, tile * 2, *conv_shape)
+            ar = act_row_align
+
+            def _start_act_slow(sl, p_id, sem):
+                for idx in range(tile):
+                    rb = t_spec.p_id_to_r_base[p_id, idx]
+                    ds = t_spec.p_id_to_r_size[p_id, idx]
+                    rba = (rb // ar) * ar
+                    dma_r = ((rb - rba + ds + ar - 1) // ar) * ar
+
+                    @pl.when(ds > 0)
+                    def _a(idx=idx, rba=rba, dma_r=dma_r):
+                        qs = (
+                            qkv_ref.at[pl.ds(rba, dma_r), pl.ds(0, cols_qkv)]
+                            if use_col_slice
+                            else qkv_ref.at[pl.ds(rba, dma_r)]
+                        )
+                        pltpu.make_async_copy(
+                            qs, ibuf_qkv.at[sl, idx, pl.ds(0, dma_r)], sem
+                        ).start()
+                        pltpu.make_async_copy(
+                            ba_ref.at[pl.ds(rba, dma_r)],
+                            ibuf_ba.at[sl, idx, pl.ds(0, dma_r)],
+                            sem,
+                        ).start()
+
+            def _wait_act_slow(sl, p_id, sem):
+                for idx in range(tile):
+                    rb = t_spec.p_id_to_r_base[p_id, idx]
+                    ds = t_spec.p_id_to_r_size[p_id, idx]
+                    rba = (rb // ar) * ar
+                    dma_r = ((rb - rba + ds + ar - 1) // ar) * ar
+
+                    @pl.when(ds > 0)
+                    def _wa(idx=idx, dma_r=dma_r):
+                        wq = ibuf_qkv.at[sl, idx, pl.ds(0, dma_r)]
+                        pltpu.make_async_copy(wq, wq, sem).wait()
+                        wb = ibuf_ba.at[sl, idx, pl.ds(0, dma_r)]
+                        pltpu.make_async_copy(wb, wb, sem).wait()
+
+            def _start_in(p_id):
+                sl = p_id % bc_in
+                sem = s_in.at[sl]
+                if use_fast_pack_dma:
+                    fp = t_spec.p_id_to_fast_packed[p_id, 0]
+
+                    @pl.when(fp > 0)
+                    def _fast_in():
+                        rb_0 = (
+                            jnp.where(
+                                fp == 1,
+                                t_spec.p_id_to_r_base[p_id, 0],
+                                t_spec.p_id_to_slab_base[p_id, 0],
+                            )
+                            // ar
+                        ) * ar
+                        nr = jnp.where(
+                            fp == 1,
+                            tile * cfg.window_size,
+                            (t_spec.p_id_to_slab_rows[p_id, 0] // ar) * ar,
+                        )
+                        qs = (
+                            qkv_ref.at[pl.ds(rb_0, nr), pl.ds(0, cols_qkv)]
+                            if use_col_slice
+                            else qkv_ref.at[pl.ds(rb_0, nr)]
+                        )
+                        pltpu.make_async_copy(
+                            qs, ibuf_qkv.at[sl, 0, pl.ds(0, nr)], sem
+                        ).start()
+                        pltpu.make_async_copy(
+                            ba_ref.at[pl.ds(rb_0, nr)],
+                            ibuf_ba.at[sl, 0, pl.ds(0, nr)],
+                            sem,
+                        ).start()
+
+                    @pl.when(fp == 0)
+                    def _slow_in():
+                        _start_act_slow(sl, p_id, sem)
+                else:
+                    _start_act_slow(sl, p_id, sem)
+
+                for idx in range(tile):
+                    valid = t_spec.p_id_to_valid[p_id, idx]
+                    has_init = t_spec.p_id_to_has_init[p_id, idx]
+                    sr = jnp.logical_and(valid, has_init)
+
+                    @pl.when(sr)
+                    def _st(idx=idx):
+                        si = t_spec.p_id_to_in_slot[p_id, idx]
+                        pltpu.make_async_copy(
+                            pg_rec.at[pl.ds(si, 1), pl.ds(0, rec_sg_n)],
+                            ibuf_ri.at[sl, idx, pl.ds(0, 1)],
+                            sem,
+                        ).start()
+                        pltpu.make_async_copy(
+                            pg_conv_g1.at[
+                                pl.ds(si, 1), pl.ds(cfg.conv_hbm_offset, conv_g_n)
+                            ],
+                            ibuf_ci_g1.at[sl, idx, pl.ds(0, 1)],
+                            sem,
+                        ).start()
+
+                    rlen = t_spec.p_id_to_rlen[p_id, idx]
+
+                    @pl.when(jnp.logical_and(sr, rlen > 0))
+                    def _rep(idx=idx):
+                        rs = t_spec.p_id_to_replay_slot[p_id, idx]
+                        pltpu.make_async_copy(
+                            pg_rec.at[pl.ds(rs, 1), pl.ds(0, rep_sg_n)],
+                            ibuf_rpi.at[sl, idx, pl.ds(0, 1)],
+                            sem,
+                        ).start()
+
+            def _wait_in(p_id):
+                sl = p_id % bc_in
+                sem = s_in.at[sl]
+                if use_fast_pack_dma:
+                    fp = t_spec.p_id_to_fast_packed[p_id, 0]
+
+                    @pl.when(fp > 0)
+                    def _fw():
+                        nr = jnp.where(
+                            fp == 1,
+                            tile * cfg.window_size,
+                            (t_spec.p_id_to_slab_rows[p_id, 0] // ar) * ar,
+                        )
+                        wq = ibuf_qkv.at[sl, 0, pl.ds(0, nr)]
+                        pltpu.make_async_copy(wq, wq, sem).wait()
+                        wb = ibuf_ba.at[sl, 0, pl.ds(0, nr)]
+                        pltpu.make_async_copy(wb, wb, sem).wait()
+
+                    @pl.when(fp == 0)
+                    def _sw():
+                        _wait_act_slow(sl, p_id, sem)
+                else:
+                    _wait_act_slow(sl, p_id, sem)
+
+                n_st, n_rep = 0, 0
+                for idx in range(tile):
+                    valid = t_spec.p_id_to_valid[p_id, idx]
+                    has_init = t_spec.p_id_to_has_init[p_id, idx]
+                    sr = jnp.logical_and(valid, has_init)
+                    n_st += jnp.where(sr, 1, 0)
+                    n_rep += jnp.where(
+                        jnp.logical_and(sr, t_spec.p_id_to_rlen[p_id, idx] > 0), 1, 0
+                    )
+
+                @pl.when(n_st > 0)
+                def _ws():
+                    wr = ibuf_ri.at[sl, pl.ds(0, n_st), 0]
+                    pltpu.make_async_copy(wr, wr, sem).wait()
+                    wc = ibuf_ci.at[sl, pl.ds(0, n_st), 0]
+                    pltpu.make_async_copy(wc, wc, sem).wait()
+
+                @pl.when(n_rep > 0)
+                def _wr():
+                    wp = ibuf_rpi.at[sl, pl.ds(0, n_rep), 0]
+                    pltpu.make_async_copy(wp, wp, sem).wait()
+
+            def _start_rep_out(p_id):
+                sl = p_id % bc_out
+                sem = s_out.at[sl]
+                for idx in range(tile):
+                    valid = t_spec.p_id_to_valid[p_id, idx]
+
+                    @pl.when(valid)
+                    def _wr(idx=idx):
+                        rs = t_spec.p_id_to_replay_slot[p_id, idx]
+                        pltpu.make_async_copy(
+                            obuf_rpo.at[sl, pl.ds(idx, 1), 0],
+                            pg_rec.at[pl.ds(rs, 1), pl.ds(0, rep_sg_n)],
+                            sem,
+                        ).start()
+
+            def _start_out(p_id):
+                sl = p_id % bc_out
+                sem = s_out.at[sl]
+                for idx in range(tile):
+                    rb = t_spec.p_id_to_r_base[p_id, idx]
+                    ds = t_spec.p_id_to_r_size[p_id, idx]
+                    pltpu.make_async_copy(
+                        obuf_out.at[sl, idx, pl.ds(0, ds)],
+                        out_ref.at[pl.ds(rb, ds)],
+                        sem,
+                    ).start()
+                    valid = t_spec.p_id_to_valid[p_id, idx]
+                    cs = t_spec.p_id_to_commit_slot[p_id, idx]
+
+                    @pl.when(jnp.logical_and(valid, cs > 0))
+                    def _wc(idx=idx, cs=cs):
+                        pltpu.make_async_copy(
+                            obuf_ro.at[sl, pl.ds(idx, 1), 0],
+                            pg_rec.at[pl.ds(cs, 1), pl.ds(0, rec_sg_n)],
+                            sem,
+                        ).start()
+                        pltpu.make_async_copy(
+                            obuf_co_g1.at[sl, pl.ds(idx, 1), 0],
+                            pg_conv_g1.at[
+                                pl.ds(cs, 1), pl.ds(cfg.conv_hbm_offset, conv_g_n)
+                            ],
+                            sem,
+                        ).start()
+
+                    es = t_spec.p_id_to_end_slot[p_id, idx]
+
+                    @pl.when(jnp.logical_and(valid, es > 0))
+                    def _we(idx=idx, es=es):
+                        pltpu.make_async_copy(
+                            obuf_ro.at[sl, pl.ds(idx, 1), 1],
+                            pg_rec.at[pl.ds(es, 1), pl.ds(0, rec_sg_n)],
+                            sem,
+                        ).start()
+                        pltpu.make_async_copy(
+                            obuf_co_g1.at[sl, pl.ds(idx, 1), 1],
+                            pg_conv_g1.at[
+                                pl.ds(es, 1), pl.ds(cfg.conv_hbm_offset, conv_g_n)
+                            ],
+                            sem,
+                        ).start()
+
+            def _wait_out(p_id):
+                sl = p_id % bc_out
+                sem = s_out.at[sl]
+                act_ds, n_rep, n_st = 0, 0, 0
+                for idx in range(tile):
+                    act_ds += t_spec.p_id_to_r_size[p_id, idx]
+                    valid = t_spec.p_id_to_valid[p_id, idx]
+                    n_rep += jnp.where(valid, 1, 0)
+                    cs = t_spec.p_id_to_commit_slot[p_id, idx]
+                    es = t_spec.p_id_to_end_slot[p_id, idx]
+                    n_st += jnp.where(jnp.logical_and(valid, cs > 0), 1, 0)
+                    n_st += jnp.where(jnp.logical_and(valid, es > 0), 1, 0)
+
+                @pl.when(act_ds > 0)
+                def _w0():
+                    wo = obuf_out_f.at[sl, pl.ds(0, act_ds)]
+                    pltpu.make_async_copy(wo, wo, sem).wait()
+
+                @pl.when(n_rep > 0)
+                def _w1():
+                    wp = obuf_rpo.at[sl, pl.ds(0, n_rep), 0]
+                    pltpu.make_async_copy(wp, wp, sem).wait()
+
+                @pl.when(n_st > 0)
+                def _w2():
+                    wr = obuf_ro_f.at[sl, pl.ds(0, n_st)]
+                    pltpu.make_async_copy(wr, wr, sem).wait()
+                    wc = obuf_co_f.at[sl, pl.ds(0, n_st)]
+                    pltpu.make_async_copy(wc, wc, sem).wait()
+
+            def _prime(p, _):
+                _start_in(p)
+                return None
+
+            jax.lax.fori_loop(0, jnp.minimum(bc_in - 1, nt), _prime, None)
+
+            def _body(p_id, _):
+                @pl.when(p_id + (bc_in - 1) < nt)
+                def _pref():
+                    _start_in(p_id + (bc_in - 1))
+
+                _wait_in(p_id)
+
+                @pl.when(p_id >= bc_out)
+                def _drain():
+                    _wait_out(p_id - bc_out)
+
+                sli = p_id % bc_in
+                slo = p_id % bc_out
+                rec_in_view = ibuf_ri.at[sli].reshape(
+                    tile, 1, cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+                )
+                rec_out_view = obuf_ro.at[slo].reshape(
+                    tile, 2, cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+                )
+                rpi_view = ibuf_rpi[sli].reshape(
+                    tile,
+                    1,
+                    cfg.replay_u32_groups,
+                    cfg.num_sublanes,
+                    cfg.num_lanes,
+                )
+                rpo_view = obuf_rpo.at[slo].reshape(
+                    tile,
+                    1,
+                    cfg.replay_u32_groups,
+                    cfg.num_sublanes,
+                    cfg.num_lanes,
+                )
+                _spec_inner_body(
+                    p_id,
+                    ibuf_qkv.at[sli],
+                    ibuf_ba.at[sli],
+                    ibuf_ci.at[sli],
+                    rec_in_view,
+                    rpi_view,
+                    obuf_out.at[slo],
+                    obuf_co.at[slo],
+                    rec_out_view,
+                    rpo_view,
+                    t_spec,
+                    weights_ref,
+                    qkv_scr,
+                    b_scr,
+                    a_scr,
+                    cfg=cfg,
+                    gdn_cfg=gdn_cfg,
+                    start_replay_dma_fn=_start_rep_out,
+                )
+                _start_out(p_id)
+                return None
+
+            jax.lax.fori_loop(0, nt, _body, None)
+
+            def _drain_tail(k, _):
+                _wait_out(nt - 1 - k)
+                return None
+
+            jax.lax.fori_loop(0, jnp.minimum(bc_out, nt), _drain_tail, None)
+
+        _run()
+
     if cfg.unified_spec:
         t_spec, t_mat = tables
 
         @pl.when(t_spec.num_tiles[...] > 0)
         def _do_spec():
-            _run_bucket(
-                t_spec,
-                cfg.spec_tile_size,
-                cfg.spec_buffer_count,
-                _spec_inner_kernel,
-                has_replay_in=True,
-                conv_out_slots=2,
-                rec_out_slots=2,
-                out_kind="commit_and_end",
-                has_replay_out=True,
+            rec_granules = (
+                cfg.num_v_heads * cfg.kq_head_dim * cfg.v_head_dim
+            ) // cfg.num_lanes
+            act_row_align = 16 if cfg.act_out_dtype == jnp.bfloat16 else 8
+            in_act_rows = (
+                (act_row_align - 1 + cfg.window_size + act_row_align - 1)
+                // act_row_align
+            ) * act_row_align
+            vmem_cap = pltpu.get_tpu_info().vmem_capacity_bytes
+            can_split_bc = (
+                cfg.num_sublanes == 8
+                and rec_granules % cfg.num_sublanes == 0
+                and cfg.replay_granules % cfg.num_sublanes == 0
+                and (cfg.prev_kernel_size * cfg.dim_size) % cfg.num_lanes == 0
+                and cfg.spec_tile_size * cfg.window_size <= in_act_rows
             )
+            bc_out_s = 1 if cfg.spec_buffer_count == 1 else 2
+            bc_in_s = (
+                1
+                if cfg.spec_buffer_count == 1
+                else (
+                    3
+                    if _spec_split_bc_bytes(3, 2, cfg.spec_tile_size, in_act_rows)
+                    <= int(0.80 * vmem_cap)
+                    else 2
+                )
+            )
+            if (
+                can_split_bc
+                and _spec_split_bc_bytes(
+                    bc_in_s, bc_out_s, cfg.spec_tile_size, in_act_rows
+                )
+                <= int(0.85 * vmem_cap)
+            ):
+                _run_spec_split_bc(t_spec, bc_in_s, bc_out_s)
+            else:
+                _run_bucket(
+                    t_spec,
+                    cfg.spec_tile_size,
+                    cfg.spec_buffer_count,
+                    _spec_inner_kernel,
+                    has_replay_in=True,
+                    conv_out_slots=2,
+                    rec_out_slots=2,
+                    out_kind="commit_and_end",
+                    has_replay_out=True,
+                )
 
     else:
         t_acc, t_rej, t_mat = tables
@@ -2449,14 +3179,12 @@ def _select_pipe_schedule(
 ) -> tuple[bool, int, int, int, int, int]:
     """Select 1-pipe vs 2-pipe regime using token-bounded active spec capacity."""
     max_spec_seqs = min(num_seqs, max(1, batch_size // window_size))
-    unified_spec = (
-        (max_spec_seqs <= 16) if unified_low_batch is None else unified_low_batch
-    )
+    unified_spec = True if unified_low_batch is None else unified_low_batch
     chosen_acc_tile = max(1, min(acc_tile_size, batch_size, max_spec_seqs))
     chosen_rej_tile = max(1, min(rej_tile_size, batch_size, max_spec_seqs))
     if spec_tile_size is None:
         chosen_spec_tile = (
-            (1 if max_spec_seqs <= 8 else 2)
+            (1 if max_spec_seqs <= 8 else (2 if max_spec_seqs <= 16 else 4))
             if unified_spec
             else min(chosen_acc_tile, chosen_rej_tile)
         )
@@ -2516,6 +3244,8 @@ def run_spec_deferred_replay_batched(
     unified_low_batch: bool | None = None,
     wy_state_split: bool = True,
     rec_head_chunk: int | None = None,
+    rej_head_chunk: int | None = None,
+    bf16_dots: bool | None = None,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Run 1-phase deferred-replay GDN speculative verification across Buckets A/B/C."""
     del compute_precision, state_indices
@@ -2578,6 +3308,20 @@ def run_spec_deferred_replay_batched(
             else math.gcd(n_v, rec_head_chunk)
         )
     )
+    chosen_rej_hc = (
+        chosen_rec_hc
+        if rej_head_chunk is None
+        else (
+            rej_head_chunk
+            if n_v % rej_head_chunk == 0
+            else math.gcd(n_v, rej_head_chunk)
+        )
+    )
+    resolved_bf16_dots = (
+        (dot_precision != jax.lax.Precision.HIGHEST and act_out_dtype == jnp.bfloat16)
+        if bf16_dots is None
+        else bf16_dots
+    )
     conv_hbm_offset = rec_granules if is_shared else 0
     cfg = DeferredReplayConfig(
         mode=mode,
@@ -2611,6 +3355,8 @@ def run_spec_deferred_replay_batched(
         compute_precision=dot_precision,
         wy_state_split=wy_state_split,
         rec_head_chunk=chosen_rec_hc,
+        rej_head_chunk=chosen_rej_hc,
+        bf16_dots=resolved_bf16_dots,
     )
 
     conv_state_shape = None
