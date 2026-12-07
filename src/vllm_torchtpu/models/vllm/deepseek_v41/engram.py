@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import tempfile
+import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
 from typing import Any, cast
@@ -25,7 +26,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_engram_dp_group,
     get_engram_dp_size,
@@ -168,8 +169,13 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
     # allocates from the ``16 GiB`` ``TPU_PREMAPPED_BUFFER_SIZE`` pool.
     """
 
-    def _allocate(self, num_bytes: int) -> torch.Tensor:
-        """Create a shared ``/dev/shm`` backing file on rank 0 and mmap on all ranks."""
+    def _allocate_shm(self, num_bytes: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Create a shared ``/dev/shm`` backing file on rank 0 and mmap on all ranks.
+
+        Returns:
+            The mapping twice, as upstream's host and accelerator views: TPU
+            Engram lookups read the host tables directly (see ``get_views``).
+        """
         group = self.group
         with ExitStack() as stack:
             path: str | None = None
@@ -223,7 +229,7 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            return tensor
+            return tensor, tensor
 
     def get_views(
         self, weight: torch.Tensor, scales: torch.Tensor
@@ -251,6 +257,10 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
 class NgramHashState(upstream.NgramHashState):
     """Subclass upstream ``NgramHashState`` replacing Triton kernels with PyTorch.
 
+    vLLM v0.34.0 dropped upstream's V1-runner slot cache (``use_slot_cache``,
+    ``block_size``, ``_cache``) and kept only the V2 runner's stateless lookback.
+    The TPU runner derives from the V1 runner, so this class owns that slot cache.
+
     Data lifecycle:
         - Created: ``forward`` return ``int32[tokens, layers,
           n_hash_cols]`` hash index tensors.
@@ -260,6 +270,19 @@ class NgramHashState(upstream.NgramHashState):
           ``forward`` updates ``_cache`` at valid (non-negative)
           ``slot_mapping`` slots.
     """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        layout: upstream.EngramLayout,
+        swa_cache_module: nn.Module,
+    ) -> None:
+        super().__init__(vllm_config, layout, swa_cache_module)
+        swa = cast(DeepseekV4SWACache, swa_cache_module)
+        self.block_size: int = int(swa.block_size)
+        self.use_slot_cache: bool = True
+        self._cache: Tensor | None = None
+        self._kv_cache_ref: weakref.ReferenceType[Tensor] | None = None
 
     def ensure_cache(self) -> bool:
         """Synchronize ``block_size`` with ``swa_cache_module`` and allocate slots.
@@ -281,15 +304,25 @@ class NgramHashState(upstream.NgramHashState):
             self.block_size = block_size
             self._kv_cache_ref = None
         kv_cache = cast(Tensor, swa.kv_cache)
-        # super() reallocates `_cache` only when a new KV cache is bound (and
-        # then updates `_kv_cache_ref`), so check for that before calling it.
-        rebind = self._kv_cache_ref is None or self._kv_cache_ref() is not kv_cache
-        ready = super().ensure_cache()
-        if ready and self.use_slot_cache and rebind:
-            assert self._cache is not None
-            # Append the dummy slot for `_write_slot_cache`, once per allocation.
-            self._cache = F.pad(self._cache, (0, 1))
-        return ready
+        if kv_cache.numel() == 0:
+            # Profile run: the KV cache is unbound, so skip hashing.
+            self._cache = None
+            self._kv_cache_ref = None
+            return False
+        if not self.use_slot_cache:
+            return True
+        if self._kv_cache_ref is not None and self._kv_cache_ref() is kv_cache:
+            return True
+        # Graph memory profiling binds a temporary, smaller KV cache first, so a
+        # rebind discards its hash history without retaining the KV storage. The
+        # trailing dummy slot takes `_write_slot_cache`'s masked writes.
+        self._cache = torch.zeros(
+            kv_cache.shape[0] * self.block_size + 1,
+            dtype=torch.int32,
+            device=kv_cache.device,
+        )
+        self._kv_cache_ref = weakref.ref(kv_cache)
+        return True
 
     def forward(
         self,
@@ -299,14 +332,19 @@ class NgramHashState(upstream.NgramHashState):
         dead_mask: Tensor,
         lookback_token_ids: Tensor,
         lookback_dead_mask: Tensor,
-        slot_mapping: Tensor | None,
-        block_table: Tensor | None,
+        slot_mapping: Tensor | None = None,
+        block_table: Tensor | None = None,
     ) -> Tensor:
-        """Update the slot cache and compute n-gram hashes."""
+        """Update the slot cache and compute n-gram hashes.
+
+        ``slot_mapping`` and ``block_table`` extend upstream's signature and are
+        required while ``use_slot_cache`` is set.
+        """
         token_count = input_ids.numel()
         mapped_batch: Tensor | None = None
         if token_count > 0 and self.use_slot_cache:
-            assert self._cache is not None and slot_mapping is not None
+            assert slot_mapping is not None, "use_slot_cache needs slot_mapping"
+            assert self._cache is not None, "call ensure_cache() before forward()"
             slots = slot_mapping[:token_count]
             mapped_raw = self.token_map.index_select(0, input_ids.int())
             mapped_batch = mapped_raw.masked_fill(dead_mask, upstream.DEAD_ID)
@@ -316,7 +354,8 @@ class NgramHashState(upstream.NgramHashState):
         def fallback_slot_lookup(past: Tensor, reqs: Tensor, window: Tensor) -> Tensor:
             if not self.use_slot_cache:
                 return torch.full_like(window, self.pad_id)
-            assert self._cache is not None and block_table is not None
+            assert block_table is not None, "use_slot_cache needs block_table"
+            assert self._cache is not None, "call ensure_cache() before forward()"
             block_size = self.block_size
             num_rows, num_cols = block_table.shape
             # Real slots only; the trailing dummy slot is never read.
