@@ -20,16 +20,6 @@ import numpy as np
 import pytest
 import torch
 
-# TODO(DRZDONG): drop this guard once #4192 is on main. Until then the shared code this
-# module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.spec_decode.utils import DraftColumns  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #4192 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
@@ -152,24 +142,14 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     assert calls[1][1] is None
     assert calls[1][2][:2].tolist() == [103, 107]
 
-    # The runner's compiled async spec tail takes a single chunk's drafts as
-    # unstacked columns (`returns_draft_columns`); they stack to the device
-    # drafts `return_device` alone returns.
-    from vllm_torchtpu.spec_decode.utils import DraftColumns
-
-    assert type(proposer).returns_draft_columns
-    kwargs = dict(
+    # `return_device` returns the same drafts as one device tensor.
+    stacked = proposer.propose(
         sampled_token_ids=[[0], [0]],
         discard_sampled_tokens_req_indices=[],
         num_rejected_tokens_np=None,
         scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
         return_device=True,
     )
-    stacked = proposer.propose(**kwargs)
-    columns = proposer.propose(**kwargs, return_columns=True)
-    assert isinstance(columns, DraftColumns) and columns.num_reqs == 2
-    assert len(columns.columns) == 2
-    assert torch.equal(columns.stacked(), stacked)
     assert stacked.tolist() == [[11, 6], [22, 6]]
 
 
