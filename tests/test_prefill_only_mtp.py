@@ -19,27 +19,31 @@ left. vLLM's waiting loop pads that token to ``1 + num_spec_tokens`` rows;
 on an engine that runs MTP over prompts only the cut ends the chunk at the
 prompt, so the request is scheduled as one token with no draft rows.
 
-A real MTP ``SpeculativeConfig`` needs an MTP checkpoint, so the engine's
-one-token draft is given to the scheduler as ``num_spec_tokens = 1``, and
-the enable rule is evaluated on the real parallel config as if the config
-named an MTP draft (``_with_mtp_draft``).
+Every scheduler is built from vLLM's MTP ``SpeculativeConfig`` with one
+draft token. vLLM builds the draft config from the target's ``config.json``,
+so a two-layer GLM-4-MoE config with one MTP layer serves, with no
+checkpoint. The trailing prefix-cache block drop is off
+(``disable_eagle_block_drop``, which ``VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1``
+sets); with the drop on, the hit stops one block short and nothing is
+padded.
 """
 
 import ast
 import copy
 import inspect
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import LlamaConfig
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.sampling_params import SamplingParams
@@ -68,25 +72,35 @@ from vllm_torchtpu.runner import tpu_runner
 
 BLOCK_SIZE = 16
 EOS_TOKEN_ID = 127
-_real_prefill_only_mtp = cut.prefill_only_mtp
+# A 2-layer GLM-4-MoE config with one MTP layer, for vLLM's MTP draft.
+_GLM4_MOE_MTP = {
+    "architectures": ["Glm4MoeForCausalLM"],
+    "model_type": "glm4_moe",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "n_routed_experts": 4,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1,
+    "num_nextn_predict_layers": 1,
+    "max_position_embeddings": 2048,
+    "vocab_size": 1000,
+}
 
 
 @pytest.fixture(scope="module")
 def tiny_model(tmp_path_factory: pytest.TempPathFactory) -> str:
-    model_dir = tmp_path_factory.mktemp("tiny-llama")
-    LlamaConfig(
-        vocab_size=128,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=1,
-        num_key_value_heads=1,
-        max_position_embeddings=2048,
-    ).save_pretrained(model_dir)
+    model_dir = tmp_path_factory.mktemp("tiny-glm4-moe-mtp")
+    (model_dir / "config.json").write_text(json.dumps(_GLM4_MOE_MTP))
     return str(model_dir)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", autouse=True)
 def registry_applied(tiny_model):
     """The cut as production installs it, with no patching here: building a
     VllmConfig runs the platform's config check, which applies the patch
@@ -97,22 +111,6 @@ def registry_applied(tiny_model):
     assert Scheduler.__dict__.get("_tpu_prompt_end_cut_patch") is True
 
 
-@pytest.fixture(autouse=True)
-def mtp_draft(monkeypatch, registry_applied):
-    monkeypatch.setattr(cut, "prefill_only_mtp", _with_mtp_draft)
-
-
-def _with_mtp_draft(vllm_config) -> bool:
-    """The real enable rule on this config, as if it named a one-token MTP
-    draft."""
-    return _real_prefill_only_mtp(
-        SimpleNamespace(
-            parallel_config=vllm_config.parallel_config,
-            speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1),
-        )
-    )
-
-
 def _config(
     model: str,
     *,
@@ -121,13 +119,23 @@ def _config(
     async_scheduling: bool = False,
     chunked_prefill: bool = True,
 ) -> VllmConfig:
+    """The engine's config with vLLM's one-token MTP draft."""
+    model_config = ModelConfig(
+        model=model,
+        tokenizer=model,
+        dtype="float16",
+        skip_tokenizer_init=True,
+        max_model_len=2048,
+    )
+    parallel_config = ParallelConfig()
     vllm_config = VllmConfig(
-        model_config=ModelConfig(
-            model=model,
-            tokenizer=model,
-            dtype="float16",
-            skip_tokenizer_init=True,
-            max_model_len=2048,
+        model_config=model_config,
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+            disable_eagle_block_drop=True,
         ),
         scheduler_config=SchedulerConfig(
             max_num_seqs=4,
@@ -145,7 +153,7 @@ def _config(
             cache_dtype="auto",
             enable_prefix_caching=True,
         ),
-        parallel_config=ParallelConfig(),
+        parallel_config=parallel_config,
         device_config=DeviceConfig(device="cpu"),
     )
     vllm_config.cache_config.num_gpu_blocks = 64
@@ -184,8 +192,10 @@ def _scheduler(cls, vllm_config: VllmConfig) -> Scheduler:
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK_SIZE,
     )
-    # The engine's one-token MTP draft.
-    scheduler.num_spec_tokens = 1
+    # Both from the config: the one-token MTP draft, and a prefix hit that
+    # keeps its trailing block.
+    assert scheduler.num_spec_tokens == 1
+    assert scheduler.use_eagle_block_drop is False
     init_none_hash(sha256)
     return scheduler
 
@@ -245,7 +255,7 @@ def test_prefill_only_mtp(pp, pcp, method, expected):
     )
     spec = None if method is None else SimpleNamespace(method=method)
     config = SimpleNamespace(parallel_config=parallel, speculative_config=spec)
-    assert _real_prefill_only_mtp(config) is expected
+    assert cut.prefill_only_mtp(config) is expected
 
 
 def _flag_writes(tree: ast.AST):
@@ -285,9 +295,7 @@ def _flag_writes(tree: ast.AST):
 def test_the_runner_reads_this_rule():
     # One rule for the runner's refusal and the scheduler's cut: the runner
     # keeps no copy of its own and sets its flag only from this function.
-    # (tpu_runner is imported with this module, before the fixture swaps the
-    # rule, so its binding is the real function.)
-    assert tpu_runner.prefill_only_mtp is _real_prefill_only_mtp
+    assert tpu_runner.prefill_only_mtp is cut.prefill_only_mtp
     assert not hasattr(tpu_runner.TPUModelRunner, "_prefill_only_mtp")
     writes = list(_flag_writes(ast.parse(inspect.getsource(tpu_runner))))
     assert writes
