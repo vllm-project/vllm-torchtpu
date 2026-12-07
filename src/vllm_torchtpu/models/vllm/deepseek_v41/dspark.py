@@ -38,7 +38,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.spec_decode.utils import resolve_target_layer_ids
+from vllm_torchtpu.spec_decode.utils import _resolve_target_layer_ids
 
 from .attention import DeepseekV41Attention
 from .model import (
@@ -59,7 +59,6 @@ _LAYER_PARAM_PREFIX = "model.layers."
 
 
 _TARGET_LAYER_ID_KEYS: tuple[str, ...] = (
-    "dflash_config",
     "eagle_aux_hidden_state_layer_ids",
     "dspark_target_layer_ids",
     "target_layer_ids",
@@ -69,13 +68,32 @@ _TARGET_LAYER_ID_KEYS: tuple[str, ...] = (
 def _resolve_draft_target_layers(hf_config: object) -> tuple[int, ...]:
     """Return the draft's target layer IDs (``()`` if none are configured).
 
-    Delegates to ``spec_decode.utils.resolve_target_layer_ids``, the resolver
-    the DFlash/DSpark proposer uses to tag and concatenate the target aux
-    states, so ``main_proj`` is always sized for the layer set it is fed.
+    Uses the same priority as ``spec_decode.utils.normalize_draft_config``,
+    which the DFlash/DSpark proposer uses to tag and concatenate the target aux
+    states: an existing ``dflash_config.target_layer_ids`` wins, otherwise the
+    proposer's own ``_resolve_target_layer_ids`` decides (1-based
+    ``eagle_aux_hidden_state_layer_ids``, then ``dspark_target_layer_ids`` /
+    ``target_layer_ids``). Reusing it keeps ``main_proj`` sized for exactly the
+    aux layers the proposer feeds it.
     """
+    dflash_config = getattr(hf_config, "dflash_config", None)
+    dflash_ids = (
+        dflash_config.get("target_layer_ids")
+        if isinstance(dflash_config, dict)
+        else getattr(dflash_config, "target_layer_ids", None)
+    )
+    if dflash_ids:
+        return tuple(int(idx) for idx in dflash_ids)
+    eagle_aux_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
+    if eagle_aux_ids and any(int(idx) < 1 for idx in eagle_aux_ids):
+        # The proposer would turn these into negative layer indices.
+        raise ValueError(
+            "eagle_aux_hidden_state_layer_ids must be 1-based layer indices "
+            f"(>= 1), got {tuple(eagle_aux_ids)}."
+        )
     hf_dict = {key: getattr(hf_config, key, None) for key in _TARGET_LAYER_ID_KEYS}
-    resolved = resolve_target_layer_ids(hf_dict)
-    return () if resolved is None else tuple(resolved)
+    resolved = _resolve_target_layer_ids(hf_dict)
+    return () if resolved is None else tuple(int(idx) for idx in resolved)
 
 
 def _insert_context_kv(

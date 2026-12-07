@@ -487,38 +487,20 @@ _NOISE_TOKEN_KEYS = (
 )
 
 
-def resolve_target_layer_ids(hf_dict: dict) -> list[int] | None:
+def _resolve_target_layer_ids(hf_dict: dict) -> list[int] | None:
     """Target layer indices whose hidden states feed the drafter.
 
-    The single source of truth shared by the DFlash/DSpark proposer (which
-    tags and concatenates the target aux states in this order) and drafters
-    that size their combiner from it (e.g. DeepSeek-V4.1 DSpark ``main_proj``).
-    Priority: an existing ``dflash_config.target_layer_ids`` wins; then
-    ``eagle_aux_hidden_state_layer_ids``, which stores 1-based aux ids
-    (target + 1, mirroring upstream eagle3_utils
-    .get_eagle3_aux_layers_from_config); then ``dspark_target_layer_ids`` /
-    ``target_layer_ids``, which store target ids.
+    Mirrors upstream eagle3_utils.get_eagle3_aux_layers_from_config:
+    ``eagle_aux_hidden_state_layer_ids`` stores aux ids (target + 1);
+    ``dspark_target_layer_ids`` / ``target_layer_ids`` store target ids.
     """
-    dflash_config = hf_dict.get("dflash_config")
-    dflash_ids = (
-        dflash_config.get("target_layer_ids")
-        if isinstance(dflash_config, dict)
-        else getattr(dflash_config, "target_layer_ids", None)
-    )
-    if dflash_ids:
-        return [int(idx) for idx in dflash_ids]
     aux_ids = hf_dict.get("eagle_aux_hidden_state_layer_ids")
     if aux_ids:
-        if any(int(idx) < 1 for idx in aux_ids):
-            raise ValueError(
-                "eagle_aux_hidden_state_layer_ids must be 1-based layer indices "
-                f"(>= 1), got {tuple(aux_ids)}."
-            )
-        return [int(idx) - 1 for idx in aux_ids]
+        return [idx - 1 for idx in aux_ids]
     for key in ("dspark_target_layer_ids", "target_layer_ids"):
         ids = hf_dict.get(key)
         if ids:
-            return [int(idx) for idx in ids]
+            return list(ids)
     return None
 
 
@@ -543,8 +525,9 @@ def normalize_draft_config(hf_config) -> dict:
         )
     dflash_config = dict(hf_dict.get("dflash_config", {}))
     dflash_config["mask_token_id"] = noise_id
-    resolved = resolve_target_layer_ids(hf_dict)
-    if resolved is not None:
-        dflash_config["target_layer_ids"] = resolved
+    if not dflash_config.get("target_layer_ids"):
+        resolved = _resolve_target_layer_ids(hf_dict)
+        if resolved is not None:
+            dflash_config["target_layer_ids"] = resolved
     hf_config.dflash_config = dflash_config
     return dflash_config

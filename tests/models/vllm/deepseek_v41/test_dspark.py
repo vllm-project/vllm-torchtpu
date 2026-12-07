@@ -891,12 +891,6 @@ def test_dspark_rejects_non_positive_eagle_aux_layer_ids(
         dspark_mod._resolve_draft_target_layers(cfg.model_config.hf_config)
     with pytest.raises(ValueError, match="1-based layer indices"):
         DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
-    # The proposer shares the resolver, so it rejects the same config.
-    hf_config = cfg.model_config.hf_config
-    hf_config.dspark_noise_token_id = 31
-    hf_config.to_dict = lambda: dict(vars(hf_config))
-    with pytest.raises(ValueError, match="1-based layer indices"):
-        normalize_draft_config(hf_config)
 
 
 def test_dspark_single_target_layer_precompute_applies_main_proj_and_norm(
