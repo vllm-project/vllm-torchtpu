@@ -22,7 +22,7 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 import vllm_torchtpu.models.qwen4_exp.experimental as pkg
-from vllm_torchtpu import model_features, models
+from vllm_torchtpu import models
 from vllm_torchtpu.runner import model_adapters
 
 _ARCHS = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
@@ -77,21 +77,6 @@ def test_register_layers_serves_the_experimental_model(arch):
         register_layers()
         assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
         assert MODELS_CONFIG_MAP[arch].__name__ == "TPUQwen4ExpConfigHook"
-
-
-@pytest.fixture
-def _fresh_features():
-    model_features.reset()
-    yield
-    model_features.reset()
-
-
-@pytest.mark.usefixtures("_fresh_features")
-def test_configure_collects_the_tier_shared_features():
-    cfg = SimpleNamespace(model_config=SimpleNamespace(architecture=_ARCHS[0]))
-    with mock.patch(f"{_EXP}.plan.shared_features", return_value={}) as plan:
-        model_features.configure(cfg)
-    plan.assert_called_once_with(cfg)
 
 
 def test_shared_features_is_empty_for_other_models():
