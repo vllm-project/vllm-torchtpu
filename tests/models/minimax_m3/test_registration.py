@@ -21,6 +21,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization import _MODEL_QUANT_CONFIGS
+from vllm_torchtpu.models import minimax_m3
 from vllm_torchtpu.models.minimax_m3.experimental.dspark import (
     ARCHITECTURE,
     MiniMaxM3DSparkForCausalLM,
@@ -33,8 +34,15 @@ from vllm_torchtpu.models.minimax_m3.experimental.quant import MiniMaxM3QuantCon
 from vllm_torchtpu.runner import model_adapters
 
 
-def test_minimax_m3_is_registered() -> None:
+def _register() -> None:
+    """Plugin load, then the directory's own register() (MODEL_DIRECTORIES may
+    not list it yet; registering twice is a no-op)."""
     register_layers()
+    minimax_m3.register()
+
+
+def test_minimax_m3_is_registered() -> None:
+    _register()
     for arch in (
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
@@ -59,7 +67,7 @@ def test_minimax_m3_is_registered() -> None:
 
 
 def test_dspark_is_registered() -> None:
-    register_layers()
+    _register()
     entry = ModelRegistry.models[ARCHITECTURE]
     TPUMiniMaxM3Config.verify_and_update_model_config(None)
     assert entry.load_model_cls() is MiniMaxM3DSparkForCausalLM
@@ -85,8 +93,35 @@ def test_int4_kv_cache_dtype_is_registered() -> None:
     from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-    register_layers()
+    _register()
     for arch in ("MiniMaxM3SparseForCausalLM", ARCHITECTURE):
         cfg = SimpleNamespace(architectures=[arch])
         assert TpuPlatform.is_kv_cache_dtype_supported("int4_per_token_head", cfg)
     assert TPU_STR_DTYPE_TO_TORCH_DTYPE["int4_per_token_head"] is torch.float8_e4m3fn
+
+
+def test_mxfp8_checkpoint_passes_quant_validation() -> None:
+    """vLLM's ModelConfig runs the config hook (registered by register(),
+    so at plugin load) before it validates the quant method: the hook
+    registers the MXFP8 / NVFP4 config, so the checkpoint's ``mxfp8``
+    validates on TPU, and the TPU model class serves both architectures
+    instead of vLLM's own MiniMax M3 (CUDA-only kernels)."""
+    import inspect
+
+    from vllm.config.model import ModelConfig
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    post_init = inspect.getsource(ModelConfig.__post_init__)
+    assert post_init.index("self._try_verify_and_update_model_config()") < (
+        post_init.index("self._verify_quantization()")
+    )
+    _register()
+    for arch in (
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    ):
+        MODELS_CONFIG_MAP[arch].verify_and_update_model_config(None)
+        TpuPlatform.verify_quantization("mxfp8")
+        cls = ModelRegistry.models[arch].load_model_cls()
+        assert cls.__module__ == "vllm_torchtpu.models.minimax_m3.experimental.model"
