@@ -49,6 +49,8 @@ from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel  # noqa: E402
 
+pytestmark = pytest.mark.nightly
+
 
 @pytest.fixture(autouse=True)
 def _cpu_backend():

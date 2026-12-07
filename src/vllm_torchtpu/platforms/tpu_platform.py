@@ -39,6 +39,7 @@ from vllm_torchtpu import (
     patch_registry,
     rope_in_graph_flag,
 )
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -65,6 +66,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -1123,6 +1125,9 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
+        # A malformed tpu_compile section fails here, where the config is first
+        # known, not in each worker that arms the options.
+        compile_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1142,6 +1147,8 @@ class TpuPlatform(Platform):
         additional_config_flags.additional_config_bool(
             vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
         )
+        # Likewise for a non-bool CPU pinning value.
+        cpu_pinning.enabled(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,

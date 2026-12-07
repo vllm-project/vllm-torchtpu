@@ -56,8 +56,8 @@ live server: once for performance, and once for each accuracy task.
 
 Compares the benchmark JSON to `baselines/perf/<chip>/<config>.baseline.json`,
 with a 5% tolerance. Baselines are per TPU chip. `run_eval_flow.sh` reads the
-chip from `TPU_ACCELERATOR_TYPE`, or from the GCE metadata when unset
-(`tpu7x-8` is chip `v7x`; `v6e-8` is `v6e`):
+chip from `TPU_ACCELERATOR_TYPE`, or when unset from local VFIO sysfs and then
+the GCE metadata (`tpu7x-8` is chip `v7x`; `v6e-8` is `v6e`):
 
 - A chip with no baseline for the config reports its numbers without the gate
   and prints a `::warning::` saying so. Check in a calibrated baseline to gate
@@ -145,6 +145,86 @@ selected task or lacks an accuracy metric that another run has. A run may lack
 a standard error. The baseline then takes the median of the standard errors
 that the other runs reported.
 
+### Baseline freeze policy (`--mode update`)
+
+A baseline file is in one of two states, recorded in a top-level `_policy`
+block. A file without the block, or with a block that has no `state`, is in
+`development`.
+
+- `development`: the setup is still below its target. Anyone may update the
+  baseline.
+- `frozen`: the setup met its target. The gated values, the state, the owner,
+  and the existing `approval` record change only when the same change adds a
+  new `approval` record whose `approver` is the `owner` named in the file
+  before the change.
+
+```json
+{
+  "_policy": {
+    "state": "frozen",
+    "owner": "<GitHub handle>",
+    "approval": {
+      "approver": "<GitHub handle>",
+      "reference": "<URL of the PR or issue where the owner approved>"
+    }
+  },
+  "mmlu_pro": {"exact_match,custom-extract": 0.7664}
+}
+```
+
+The rule in detail:
+
+- The gated values are all top-level keys that do not start with `_`, compared
+  with JSON type equality (`1` and `true` are distinct). Other `_` keys, such
+  as `_source`, change freely.
+- A `frozen` block must name an `owner`. `approval` is optional and needs both
+  `approver` and `reference`. Each of the three is a non-empty string with
+  leading and trailing whitespace stripped before comparison; `owner` and
+  `approver` also strip leading `@` and ignore case, matching GitHub handles
+  (a bare `@` or whitespace inside the handle is rejected). Explicit `"_policy": null` and unknown keys inside
+  `_policy` or `_policy.approval` are rejected.
+- An `approval` record cannot be reused from the previous file. A record that
+  the file already carried before the change does not approve the change, and
+  removing or mutating it on a `frozen` baseline requires a new approval from
+  the owner.
+- A new baseline file and a `development` baseline need no approval, also to
+  become `frozen`. Deleting a `development` baseline needs no approval, while
+  deleting a `frozen` baseline is rejected until it is unfrozen with owner
+  approval first.
+
+`--mode update` checks a change to a baseline file against this rule. Pass the
+file before the change as `--previous-baseline`, omit `--previous-baseline` for
+a new baseline file, or omit `--baseline` for a deleted baseline file. The
+check compares the files and does not open `reference`, so a reviewer confirms
+the approval there.
+
+GitHub Actions (`.github/workflows/baseline-freeze.yml`) runs
+`check_baseline_updates.py` on pull requests and merge groups to check every
+added, modified, deleted, or renamed `baselines/**/*.baseline.json` file. Run
+it locally against `origin/main` before pushing:
+
+```bash
+python3 scripts/vllm/benchmarking/check_baseline_updates.py \
+  --base-ref "$(git merge-base origin/main HEAD)"
+```
+
+It exits `0` when the change follows the policy and `1` when a frozen baseline
+changed or was deleted without owner approval. It exits `2` when a file cannot
+be read, is not a standard JSON object (including `NaN` or `Infinity`), or has
+a malformed `_policy` block.
+
+`--mode update` accepts only `--baseline` and `--previous-baseline` (requiring
+at least one of them), and `--previous-baseline` is only valid in update mode.
+Any other combination is a usage error (exit `2`).
+
+```bash
+git show origin/main:<baseline path> > /tmp/previous.baseline.json
+python3 scripts/vllm/benchmarking/check_regression.py \
+  --mode update \
+  --previous-baseline /tmp/previous.baseline.json \
+  --baseline <baseline path>
+```
+
 ## Accuracy Evaluation (`lm_eval`)
 
 ### Tasks
@@ -201,8 +281,8 @@ A generation cap goes in `LM_EVAL_GEN_KWARGS` as `max_gen_toks`: the
 
 `run_benchmarks.sh` supports two runner modes via `--mode serving|spec_bench`
 (or `BENCHMARK_MODE=serving|spec_bench`; distinct from `check_regression.py
---mode perf|eval` above). In `spec_bench` mode, the runner sweeps batch size
-(`SPEC_BS_LIST`) × speculative draft tokens (`SPEC_K_LIST`) on the
+--mode perf|eval|update` above). In `spec_bench` mode, the runner sweeps batch
+size (`SPEC_BS_LIST`) × speculative draft tokens (`SPEC_K_LIST`) on the
 [Spec-Bench](https://github.com/hemingkx/Spec-Bench) dataset:
 
 1. Restarts `vllm serve` per `(BS, K)` cell with `--max-num-seqs <BS>` and
@@ -318,7 +398,7 @@ nothing and exits `0`.
 | `PORT` | `8000` | Server port |
 | `BENCHMARK_MODE` | `serving` | Runner mode: `serving` or `spec_bench` (also `--mode`) |
 | `BENCHMARK_WARMUP_RUNS` | `0` | Full benchmark passes to discard before writing each gated result |
-| `TPU_ACCELERATOR_TYPE` | GCE metadata | The TPU's accelerator type (`tpu7x`, `v6e-8`). `run_eval_flow.sh` reads the chip from it to pick the perf baselines. It reads the machine that runs the script, so a `--host` run must set it to the server's type |
+| `TPU_ACCELERATOR_TYPE` | Local VFIO sysfs, then GCE metadata | The TPU's accelerator type (`tpu7x`, `v6e-8`). `run_eval_flow.sh` reads the chip from it to pick the perf baselines. It reads the machine that runs the script, so a `--host` run must set it to the server's type |
 | `EVAL_SOFT_FAIL` | `0` | `1` downgrades an eval regression to a `::warning` instead of failing the step. Perf regressions still fail. For a config whose eval baseline is new and whose run-to-run spread is not yet known — prefer it to `soft_fail` on the Buildkite step, which would mask the perf gate too. Forwarded into the pod by `.buildkite/kubernetes/common.sh` |
 | `RANGE_RATIO_STYLE` (config var) | `symmetric` | How `RANDOM_RANGE_RATIO` is interpreted: `symmetric` = vllm bench serve native `[(1-r)L, (1+r)L]`; `min` = benchmark_serving.py-style `[rL, L]`, translated for vllm bench serve |
 | `SPEC_METHOD` (config var) | (empty) | Speculative decoding method (`ngram`, `eagle3`, `mtp`, `dflash`, `dspark`); required when any `K > 0` |

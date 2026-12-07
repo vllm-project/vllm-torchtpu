@@ -24,6 +24,7 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 from vllm_torchtpu.executors import ray_distributed_executor_v2 as rde2
 from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     RayDistributedExecutorV2,
+    _validate_driver_ray_tpu_device_count,
     get_tpu_bundles_for_indices,
 )
 
@@ -73,6 +74,7 @@ class MockVllmConfig:
     return_value="127.0.0.1",
 )
 @patch("vllm_torchtpu.executors.ray_distributed_executor_v2._wait_until_pg_ready")
+@patch("vllm_torchtpu.executors.ray_distributed_executor_v2.get_num_chips", lambda: 0)
 class TestTpuRayDistributedExecutorV2:
     @pytest.fixture(autouse=True)
     def setup(self):
@@ -105,6 +107,71 @@ class TestTpuRayDistributedExecutorV2:
         # --- Assertions ---
         mock_ray.init.assert_called_once()
         assert executor.parallel_config.placement_group == mock_placement_group
+        mock_ray.util.placement_group.assert_called_once()
+
+    @pytest.mark.parametrize("placement_group_provided", [False, True])
+    def test_initialize_ray_cluster_rejects_over_reported_tpu_devices(
+        self,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        placement_group_provided,
+    ):
+        mock_platform.ray_device_key = "TPU"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 6.0},
+            }
+        ]
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "node_1"
+        executor = RayDistributedExecutorV2(self.vllm_config)
+        executor.parallel_config = self.parallel_config
+        if placement_group_provided:
+            # As vLLM's Ray data-parallel backend and ray.serve.llm do.
+            executor.parallel_config.placement_group = MagicMock()
+
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2.get_num_chips",
+                return_value=4,
+            ),
+            pytest.raises(ValueError, match="4 usable TPU compute devices"),
+        ):
+            executor._initialize_ray_cluster()
+        mock_ray.util.placement_group.assert_not_called()
+
+    def test_initialize_ray_cluster_accepts_hosts_with_different_tpu_counts(
+        self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
+    ):
+        # Only the driver's own node is compared with get_num_chips(); another
+        # host may hold more devices.
+        mock_platform.ray_device_key = "TPU"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_2",
+                "NodeManagerAddress": "10.0.0.2",
+                "Resources": {"TPU": 8.0},
+            },
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 4.0},
+            },
+        ]
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "node_1"
+        executor = RayDistributedExecutorV2(self.vllm_config)
+        executor.parallel_config = self.parallel_config
+
+        with patch(
+            "vllm_torchtpu.executors.ray_distributed_executor_v2.get_num_chips",
+            return_value=4,
+        ):
+            executor._initialize_ray_cluster()
         mock_ray.util.placement_group.assert_called_once()
 
     def test_initialize_ray_cluster_pipeline_parallelism(
@@ -1452,3 +1519,63 @@ def test_resolve_slice_host_layout_remote_probe_resolves_driver_host(
     probe_remote.options.return_value.remote.assert_called_once_with(
         "fd00::2", "", driver_host
     )
+
+
+def _ray_node(node_id: str, num_tpus: int | None) -> dict:
+    resources = {} if num_tpus is None else {"TPU": float(num_tpus)}
+    return {
+        "NodeID": node_id,
+        "NodeManagerAddress": f"{node_id}-address",
+        "Resources": resources,
+    }
+
+
+@pytest.mark.parametrize(
+    ("nodes", "local_chips", "error"),
+    [
+        pytest.param(
+            [_ray_node("driver", 6)],
+            4,
+            "Ray reports 6 TPU devices on node driver-address.*"
+            'ray start --resources.*"TPU": 4',
+            id="driver_node_over_reports",
+        ),
+        pytest.param(
+            [_ray_node("remote", 8), _ray_node("driver", 4)],
+            4,
+            None,
+            id="remote_host_holds_more_devices",
+        ),
+        pytest.param(
+            [_ray_node("driver", 2)],
+            4,
+            None,
+            id="ray_started_with_fewer_devices",
+        ),
+        pytest.param(
+            [_ray_node("driver", None), _ray_node("remote", 8)],
+            4,
+            None,
+            id="driver_node_has_no_tpu_resource",
+        ),
+        pytest.param(
+            [_ray_node("driver", 6)],
+            0,
+            None,
+            id="no_local_tpu_devices_found",
+        ),
+    ],
+)
+def test_validate_driver_ray_tpu_device_count(nodes, local_chips, error):
+    module = "vllm_torchtpu.executors.ray_distributed_executor_v2"
+    with (
+        patch(f"{module}.ray") as mock_ray,
+        patch(f"{module}.get_num_chips", return_value=local_chips),
+    ):
+        mock_ray.nodes.return_value = nodes
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "driver"
+        if error is None:
+            _validate_driver_ray_tpu_device_count("TPU")
+        else:
+            with pytest.raises(ValueError, match=error):
+                _validate_driver_ray_tpu_device_count("TPU")

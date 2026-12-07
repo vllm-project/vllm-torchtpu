@@ -46,6 +46,7 @@ import torch
 import torch.fx as fx
 import vllm.envs as vllm_envs
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.utils import HELPER_COMPILE_CACHE_KEY
 
@@ -159,5 +160,12 @@ def backend(name: str) -> Callable[[fx.GraphModule, list[Any]], Any]:
 
 def helper_compile(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """`torch.compile(backend="tpu", fullgraph=True, dynamic=False)`, with the
-    helper's graphs cached across starts and ranks (see the module docstring)."""
-    return torch.compile(backend=backend(name), fullgraph=True, dynamic=False)
+    helper's graphs cached across starts and ranks (see the module docstring).
+    It compiles with `tpu_compile` on this backend, so the `tpu_compile`
+    options act on the helpers as on the package's other compiled functions."""
+    helper_backend = backend(name)
+
+    def compile_with_helper_backend(fn: Callable[..., Any]) -> Callable[..., Any]:
+        return tpu_compile(fn, backend=helper_backend)
+
+    return compile_with_helper_backend
