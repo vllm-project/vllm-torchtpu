@@ -2868,7 +2868,11 @@ class Qwen38Runner(TPUModelRunner):
                 start_index : start_index + num_reqs
             ],
             num_scheduled_tokens_per_req,
-            zero_padded=envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS,
+            # L6 decode_carry / l6_carry_lean / l6_prep_short rely on
+            # tpu_runner.fill_step_seq_lens's invariant that seq_lens_np[n:]
+            # is zeroed every step; leaving stale padded values triggers
+            # carry.why_pad and CARRY-LEAN CHECK mismatches on batch shrinks.
+            zero_padded=envs.VLLM_TPU_ZERO_PADDED_SEQ_LENS or _decode_carry.on(),
         )
         if self._prefill_ckpt_units is not None:
             assert self._prefill_ckpt_offsets_cpu is not None

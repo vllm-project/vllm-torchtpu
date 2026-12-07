@@ -328,6 +328,43 @@ def test_prepare_inputs_steady_off_leaves_bounds_none(monkeypatch):
     assert getattr(ctx, "steady_max_rejected", 0) == 0
 
 
+def test_prepare_inputs_zeroes_padded_seq_lens_when_decode_carry_on(monkeypatch):
+    """Under L6 decode carry, Qwen38Runner._prepare_inputs must zero padded
+    seq_lens_np slots even when VLLM_TPU_ZERO_PADDED_SEQ_LENS is unset, so
+    CarryState.seq_pad matches l6_prep_short / l6_carry_lean."""
+    so = _make_so()
+    runner = _make_prepare_runner()
+    runner.seq_lens_np[:] = 9999
+    fake_l6 = SimpleNamespace(carry=None, qsl_dev=None, subst_out=None)
+
+    monkeypatch.delenv("VLLM_TPU_ZERO_PADDED_SEQ_LENS", raising=False)
+    monkeypatch.setattr(_l6_ab, "ACTIVE", True)
+    monkeypatch.setattr(_l6_pshort, "run", MagicMock(return_value=None))
+    monkeypatch.setattr(_l6_steady, "on", lambda _r: False)
+    monkeypatch.setattr(_decode_carry, "on", lambda: True)
+    monkeypatch.setattr(_decode_carry, "begin", MagicMock(return_value=fake_l6))
+    monkeypatch.setattr(_decode_carry, "end", MagicMock())
+    monkeypatch.setattr(
+        _decode_carry,
+        "reuse_upload",
+        MagicMock(side_effect=lambda _r, _slot, t, _tag: t.clone()),
+    )
+
+    runner._prepare_inputs(so, 0, 2, 2)
+
+    np.testing.assert_array_equal(runner.seq_lens_np[:2], np.array([11, 13]))
+    assert np.all(runner.seq_lens_np[2:] == 0)
+
+    # With decode_carry off and VLLM_TPU_ZERO_PADDED_SEQ_LENS unset, existing
+    # non-zeroing behavior is unchanged.
+    runner.seq_lens_np[:] = 9999
+    monkeypatch.setattr(_l6_ab, "ACTIVE", False)
+    monkeypatch.setattr(_decode_carry, "on", lambda: False)
+    runner._prepare_inputs(so, 0, 2, 2)
+    np.testing.assert_array_equal(runner.seq_lens_np[:2], np.array([11, 13]))
+    assert np.all(runner.seq_lens_np[2:] == 9999)
+
+
 def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
     _l6_ab = pytest.importorskip("vllm_torchtpu.core.l6_ab")
     _decode_carry = pytest.importorskip("vllm_torchtpu.runner.decode_carry")
