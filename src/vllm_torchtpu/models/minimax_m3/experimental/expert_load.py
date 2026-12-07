@@ -14,13 +14,13 @@
 """MiniMax M3 expert placement for weight loading: the served reference's
 static expert permutations (TPU_MOE_EXPERT_PERMUTATION,
 VLLM_TPU_MOE_EXPERT_PERMUTATION) and redundant experts
-(VLLM_TPU_MOE_REDUNDANT_EXPERTS), through the shared loader's
-`register_expert_load_policy` hook. Registered only when one is set."""
+(VLLM_TPU_MOE_REDUNDANT_EXPERTS). They need the shared weight loader to take
+a model expert-load policy (`MiniMaxExpertLoadPolicy`), which it does not
+yet, so setting one fails at load instead of loading the wrong experts."""
 
 from contextlib import AbstractContextManager
 from typing import Any
 
-from vllm_torchtpu import model_loader_patches
 from vllm_torchtpu.models.minimax_m3.experimental import (
     envs,
     moe_permutation,
@@ -69,4 +69,9 @@ def register() -> None:
         or moe_permutation.ENABLED
         or envs.VLLM_TPU_MOE_REDUNDANT_EXPERTS
     ):
-        model_loader_patches.register_expert_load_policy(MiniMaxExpertLoadPolicy())
+        raise NotImplementedError(
+            "MiniMax M3 static expert permutations and redundant experts "
+            "(TPU_MOE_EXPERT_PERMUTATION, VLLM_TPU_MOE_EXPERT_PERMUTATION, "
+            "VLLM_TPU_MOE_REDUNDANT_EXPERTS) need a model expert-load policy "
+            "in the weight loader, which vllm-torchtpu does not offer yet; unset them."
+        )
