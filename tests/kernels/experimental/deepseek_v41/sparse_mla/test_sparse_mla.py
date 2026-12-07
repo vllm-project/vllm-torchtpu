@@ -1201,8 +1201,11 @@ def test_should_match_reference_for_csa_gather_on_tpu7x(
 
 
 def _require_physical_tpu() -> None:
-    if jax.default_backend() != "tpu":
-        pytest.skip("TPU7x hardware test requires physical TPU backend.")
+    if (
+        jax.default_backend() != "tpu"
+        or pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X
+    ):
+        pytest.skip("TPU7x hardware test requires TPU7x backend.")
 
 
 def _make_tpu7x_kv_pool(

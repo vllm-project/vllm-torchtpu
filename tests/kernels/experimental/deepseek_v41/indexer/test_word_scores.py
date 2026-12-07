@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from parameterized import parameterized
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41 import indexer as indexer_pkg
@@ -892,12 +893,19 @@ class TestScoreWordRows:
                 iters=1,
             )
 
+    @staticmethod
+    def _require_tpu7x_hardware() -> None:
+        if (
+            jax.default_backend() != "tpu"
+            or pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X
+        ):
+            pytest.skip("TPU7x hardware required")
+
     @pytest.mark.tpu_test
     def test_should_clip_oob_and_raw_non_monotonic_cu_q_lens_on_tpu7x_hardware(
         self,
     ) -> None:
-        if jax.default_backend() != "tpu":
-            pytest.skip("TPU7x hardware required")
+        self._require_tpu7x_hardware()
         # Arrange & Act & Assert
         cases = [
             (4, 3, 128, 32, [-2, 2, 2, 10]),
@@ -947,8 +955,7 @@ class TestScoreWordRows:
         rows: int,
         heads: int,
     ) -> None:
-        if jax.default_backend() != "tpu":
-            pytest.skip("TPU7x hardware required")
+        self._require_tpu7x_hardware()
         # Arrange
         rng = jax.random.key(809 + tokens + rows + heads)
         k_q, k_w, k_k = jax.random.split(rng, 3)
@@ -992,8 +999,7 @@ class TestScoreWordRows:
     def test_should_match_reference_on_tpu7x_hardware(
         self, _name: str, rows: int
     ) -> None:
-        if jax.default_backend() != "tpu":
-            pytest.skip("TPU7x hardware required")
+        self._require_tpu7x_hardware()
         # Arrange
         rng = jax.random.key(7 + rows)
         k_q, k_w, k_k = jax.random.split(rng, 3)
@@ -1023,8 +1029,7 @@ class TestScoreWordRows:
 
     @pytest.mark.tpu_test
     def test_should_handle_128k_vmem_chunking_on_tpu7x_hardware(self) -> None:
-        if jax.default_backend() != "tpu":
-            pytest.skip("TPU7x hardware required")
+        self._require_tpu7x_hardware()
         # Arrange
         rng = jax.random.key(515)
         k_q, k_w, k_k = jax.random.split(rng, 3)

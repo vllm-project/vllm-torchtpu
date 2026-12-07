@@ -256,7 +256,10 @@ def test_should_select_exact_topk_indices_on_tpu7x_hardware(
     as_bits: bool,
     write_empty: bool,
 ) -> None:
-    if jax.default_backend() != "tpu":
+    if (
+        jax.default_backend() != "tpu"
+        or pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X
+    ):
         pytest.skip("TPU7x hardware required")
     # Arrange
     rng = np.random.default_rng(404 + b + n + k)
