@@ -477,3 +477,51 @@ def test_split_head_follows_sampler_gate(monkeypatch, rows, min_rows, expected):
     runner.rejection_sampler = rs.RejectionSampler.__new__(rs.RejectionSampler)
     runner.rejection_sampler.verify_row_split = (torch.tensor([0]), 8)
     assert runner._verify_rows_split(rows) is expected
+
+
+@pytest.mark.parametrize(
+    "hidden_rows,logits_rows,target_rows,expected",
+    [
+        # Decode-only chunks: one bucket for hidden, logits and target rows,
+        # the shape _precompile_split_verify warms.
+        (32, 32, 32, True),
+        (40, 40, 40, True),
+        (128, 128, 128, True),
+        # The c16 serving crash: 7 decodes x 8 rows + a 39-token prefill
+        # tail = 95 tokens in the 96 bucket, 56 verify rows. The split head
+        # at hidden 96 was never warmed -> recompilation under
+        # skip_guard_eval. Keeps the gathered head.
+        (96, 56, 56, False),
+        (96, 64, 64, False),
+        (16384, 40, 40, False),
+        # Logits and target rows disagree: not a warmed shape either.
+        (64, 64, 56, False),
+        # Below MIN_ROWS stays unsplit whatever the shape.
+        (16, 16, 16, False),
+    ],
+)
+def test_split_head_only_at_warmed_shape(
+    monkeypatch, hidden_rows, logits_rows, target_rows, expected
+):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD fires only where the precompile warmed
+    it (hidden rows == logits rows == target rows); mixed steps keep the
+    gathered head (c16 perf crash, _verify_split_logits recompiled)."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "32")
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner.rejection_sampler = rs.RejectionSampler.__new__(rs.RejectionSampler)
+    runner.rejection_sampler.verify_row_split = (torch.tensor([0]), 8)
+    md = SimpleNamespace(target_logits_indices=torch.zeros(target_rows))
+    got = runner._verify_split_head_applies(md, hidden_rows, logits_rows)
+    assert got is expected
+
+
+def test_split_head_gate_none_metadata():
+    from vllm_torchtpu.runner import tpu_runner
+
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner.rejection_sampler = None
+    assert runner._verify_split_head_applies(None, 32, 32) is False
