@@ -41,6 +41,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu.kernels.experimental.push_fused_moe import shared_core
 from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     build_routing_tables_sharded,
     local_sort_activations,
@@ -89,6 +90,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     act_scale_slab_rows,
     align_up,
     build_routing_tables,
+    fit_weight_slots,
     fp4_scale_rows,
     local_slab_rows,
     pair_block_hist,
@@ -399,6 +401,7 @@ def fused_ep_moe_push(
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
+    shared_in_kernel=0,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -478,6 +481,11 @@ def fused_ep_moe_push(
     `shared + routed * shared_output_scale` (in the output dtype, each op
     rounded, as the MoE runner combines the two), the add done inside the
     combine (see kernel.fold_scaled_add).
+
+    `shared_in_kernel` > 0: on calls of at most that many rows a shard, the
+    shared expert runs inside the expert kernel on the least busy cores
+    (shared_core) instead of as this shard's own ops, where it fits the
+    build; same outputs.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -655,6 +663,43 @@ def fused_ep_moe_push(
     hbm_staging = bool(hbm_staging)
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
+    # Rows a shard the kernel runs the shared expert on (0: off), where its
+    # buffers fit the build's idle four-bit weight slots.
+    kernel_shared_rows = 0
+    if has_shared and 0 < t_local <= int(shared_in_kernel):
+        # pyrefly: ignore[not-iterable]
+        w13_s, s13_s, w2_s, s2_s = shared_expert
+        nbuf = fit_weight_slots(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            has_w1_bias=w1_bias is not None,
+            has_w2_bias=w2_bias is not None,
+        ).nbuf
+        group = shared_core.shared_group(t_local, ep)
+        if (
+            group
+            and len(token_layout.groups[0]) == 1
+            and x.dtype == jnp.bfloat16
+            and weight_format == WeightFormat.FP4
+            and w13_s.dtype == w2_s.dtype == jnp.float8_e4m3fn
+            and w13_s.shape == (hidden, 2 * w2_s.shape[0])
+            and w2_s.shape[1] == hidden
+            and s13_s.size == w13_s.shape[1]
+            and s2_s.size == hidden
+            and shared_core.SharedLayout.fit(
+                rows=group * t_local,
+                hidden=hidden,
+                inter_routed=inter,
+                inter=w2_s.shape[0],
+                nbuf=nbuf,
+            )
+            is not None
+        ):
+            kernel_shared_rows = t_local
     kfn = build_push_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -676,6 +721,11 @@ def fused_ep_moe_push(
         hbm_staging=hbm_staging,
         dispatch_ahead=dispatch_ahead,
         single_barrier=bool(single_barrier),
+        shared_rows=kernel_shared_rows,
+        # pyrefly: ignore[unsupported-operation]
+        shared_inter=shared_expert[2].shape[0] if kernel_shared_rows else 0,
+        # pyrefly: ignore[bad-argument-type]
+        shared_limit=float(shared_limit) if kernel_shared_rows else None,
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -831,6 +881,7 @@ def fused_ep_moe_push(
         x_l=None,
         shared_fn=None,
         exchange_slab=None,
+        shared_l=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
@@ -1117,7 +1168,19 @@ def fused_ep_moe_push(
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-        arrivals, arrival_scales = kfn(
+        kernel_shared = None
+        if kernel_shared_rows:
+            # Identical on every shard: the exchanged count table decides.
+            plan = shared_core.shared_core_plan(
+                rows_by_dest,
+                ep=ep,
+                g_local=g_local,
+                group=shared_core.shared_group(t_local, ep),
+            )
+            # x_l is (FP8 rows, row scales) here: see local_fn.
+            # pyrefly: ignore[not-iterable]
+            kernel_shared = (plan, *x_l, *shared_l)
+        arrivals, arrival_scales, *kernel_shared_out = kfn(
             kernel_tables,
             expert_rows,
             slab_base,
@@ -1135,7 +1198,10 @@ def fused_ep_moe_push(
             rank=rank_l,
             dispatch=(seg, dmeta),
             slab=slab,
+            shared=kernel_shared,
         )
+        if kernel_shared_rows:
+            shared_out = tuple(kernel_shared_out)
 
         # The destination's own table: one arrival row per selection slot.
         if pair_tables is not None:
@@ -1211,6 +1277,10 @@ def fused_ep_moe_push(
         pre_tables = None
         exchange_slab = None
         shared_in, shared_fn = x_l, None
+        if kernel_shared_rows:
+            # The in-kernel expert takes the rows as the routed path quantized
+            # them: half the bytes to push and no second quantize.
+            shared_in = (q_l, row_scale_l)
         # On its unfused path the shared expert splits around the exchange.
         split_shared = (
             split_exchange
@@ -1218,8 +1288,9 @@ def fused_ep_moe_push(
             and exchange_tables
             and shared_l is not None
             and not shared_expert_fused(x_l, *shared_l)
+            and not kernel_shared_rows
         )
-        if shared_l is not None:
+        if shared_l is not None and not kernel_shared_rows:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l
             if split_shared:
@@ -1322,6 +1393,7 @@ def fused_ep_moe_push(
             shared_in,
             shared_fn,
             exchange_slab,
+            shared_l,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -1417,6 +1489,7 @@ def fused_ep_moe_push(
         bool(wide_pair_kernel),
         bool(wide_pair_any_n),
         bool(decode_combine),
+        int(shared_in_kernel),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

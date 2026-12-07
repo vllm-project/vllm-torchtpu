@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_KERNEL_PLAN_TABLES: bool = True
     MOE_FUSED_EP_PUSH_SHARED_EXPERT: bool = True
     MOE_FUSED_EP_PUSH_SHARED_ADD: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_IN_KERNEL: int = 0
     MOE_FUSED_EP_PUSH_LIGHT_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_SINGLE_BARRIER: bool = True
     MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE: bool = True
@@ -1190,6 +1191,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # separate scale-and-add pass over it is gone.
     "MOE_FUSED_EP_PUSH_SHARED_ADD": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_ADD", default=True
+    ),
+    # With MOE_FUSED_EP_PUSH_SHARED_EXPERT: on calls of at most this many rows
+    # a shard (0: never), the shared expert runs inside the expert kernel on
+    # the least busy cores, in their final wait, instead of on every core.
+    "MOE_FUSED_EP_PUSH_SHARED_IN_KERNEL": env_int(
+        "MOE_FUSED_EP_PUSH_SHARED_IN_KERNEL", 0
     ),
     # Shard Kimi K3's latent-MoE down/up projections across the cores of a
     # chip instead of replicating them. They are unquantized [7168, 3584] and

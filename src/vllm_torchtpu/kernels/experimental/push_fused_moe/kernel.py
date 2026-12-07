@@ -30,6 +30,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.experimental.push_fused_moe import shared_core
 from vllm_torchtpu.kernels.fused_moe.v2 import host
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     FP4,
@@ -147,6 +148,9 @@ def _build_push_moe_kernel(
     hbm_staging=False,
     dispatch_ahead=1,
     single_barrier=False,
+    shared_rows=0,
+    shared_inter=0,
+    shared_limit=None,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -201,6 +205,14 @@ def _build_push_moe_kernel(
     waits in this one; the layer's routing exchange stands between any two
     calls, and a peer leaves it only once this shard's row has landed, which
     this shard sends only after leaving this call.
+
+    `shared_rows` > 0 (this shard's token rows) runs the layer's shared
+    expert inside the call on the cores shared_core.shared_core_plan picks
+    (see shared_core): every shard pushes its FP8 rows and row scales to its
+    shared core after the entry barrier and waits for its shared rows in the
+    drain, and a shared core runs the expert for its group after its last
+    pushes, in the routed weight slots. The call then also returns this
+    shard's shared rows.
     """
     if dispatch_ahead < 1:
         raise ValueError(
@@ -360,6 +372,30 @@ def _build_push_moe_kernel(
     # on this rather than deleted, because the two schedules differ only in
     # WHERE the start happens -- a visit ahead, or at the visit's own head.
     prefetches = prefetch_distance > 0
+    has_shared = shared_rows > 0
+    shared_layout = None
+    group = shared_core.shared_group(shared_rows, ep) if has_shared else 0
+    if has_shared:
+        shared_layout = shared_core.SharedLayout.fit(
+            rows=group * shared_rows,
+            hidden=hidden,
+            inter_routed=inter,
+            inter=shared_inter,
+            nbuf=nbuf,
+        )
+        if (
+            not group
+            or not rhs_packed4
+            or shared_layout is None
+            or shared_limit is None
+            # The group's FP8 rows are relaid out through the idle lhs_vm slots.
+            or group * shared_rows > OUT_PARITIES * capacity
+        ):
+            raise ValueError(
+                f"the in-kernel shared expert ({shared_rows} rows a shard, inter "
+                f"{shared_inter}) does not fit the four-bit weight slots of this "
+                f"build (nbuf={nbuf}, hidden={hidden}, inter={inter})"
+            )
 
     # Whether each expert's weights are waited by the block that first reads
     # it rather than waiting at the beginning of each expert's visit.
@@ -460,7 +496,7 @@ def _build_push_moe_kernel(
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
-    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
+    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES + int(has_shared)
 
     def kernel(*refs):
         it = iter(refs)
@@ -499,6 +535,8 @@ def _build_push_moe_kernel(
         # [unused (g_local + 1), receive rows by local expert (g_local),
         #  remote rows this TensorCore pushes (1), rows sent (1)].
         dmeta_sm = next(it)
+        # shared_core_plan's [2 + group, ep] table, the same on every shard.
+        splan_sm = next(it) if has_shared else None
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -552,6 +590,12 @@ def _build_push_moe_kernel(
                 )
             w1_hbm = w1_hbm.bitcast(jnp.uint32)
             w2_hbm = w2_hbm.bitcast(jnp.uint32)
+        if has_shared:
+            # This shard's FP8 token rows [rows, lane blocks, 128] and row
+            # scales [rows, 128] (the routed rowquant's), the replicated expert.
+            sq_hbm, sxs_hbm, sw13_hbm, ss13_hbm, sw2_hbm, ss2_hbm = (
+                next(it) for _ in range(6)
+            )
         next(it)  # slab_in, aliased to dispatch_hbm (output 4)
         recv_hbm = next(it)
         rscl_hbm = next(it)
@@ -563,6 +607,10 @@ def _build_push_moe_kernel(
         # pushes its routed rows into; the SparseCore pre-push filled the
         # first sc_prepush visit positions before the kernel started.
         dispatch_hbm = next(it)
+        if has_shared:
+            # A shared core's group rows and row scales (slot-major), its
+            # computed rows, and this shard's own shared rows, pushed back.
+            srecv_hbm, sxs_recv_hbm, sstage_hbm, sout_hbm = (next(it) for _ in range(4))
         # In vmem_scratch_arrays order, which is what the scratch list is
         # built from: staging, weights, scale tables where they exist, the
         # bias tables each build asked for, the activation row scale where
@@ -601,6 +649,12 @@ def _build_push_moe_kernel(
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
             mehop_scl_sem = next(it)
+        if has_shared:
+            # Row, row-scale and result push send/recv, the expert's own.
+            srow_send, srow_recv, sxs_send, sxs_recv, sres_send, sres_recv = (
+                next(it) for _ in range(6)
+            )
+            sffn_sems = next(it)
 
         me = rank_sm[0, 0]
 
@@ -1466,6 +1520,73 @@ def _build_push_moe_kernel(
         if tc_dispatch:
             dispatch_issue(sc_prepush, min(sc_prepush + dispatch_ahead, g_local))
 
+        def shared_rows_push():
+            """This shard's FP8 rows and row scales into its shared core's
+            group slabs."""
+            # pyrefly: ignore[unsupported-operation]
+            at = pl.ds(splan_sm[1, me] * shared_rows, shared_rows)
+            return tuple(
+                pltpu.make_async_remote_copy(
+                    src_ref=src,
+                    dst_ref=dst.at[at],
+                    send_sem=send,
+                    recv_sem=recv,
+                    # pyrefly: ignore[unsupported-operation]
+                    device_id=(splan_sm[0, me],),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                for src, dst, send, recv in (
+                    (sq_hbm, srecv_hbm, srow_send, srow_recv),
+                    (sxs_hbm, sxs_recv_hbm, sxs_send, sxs_recv),
+                )
+            )
+
+        def stage_shared_rows(q, xs, sem):
+            """The group's FP8 rows into q, via the idle lhs_vm slots: a row
+            arrives as (lane blocks, 128) and the matmul wants it flat."""
+            group_rows = group * shared_rows
+            chunks = [
+                (c, min(capacity, group_rows - c * capacity))
+                for c in range(pl.cdiv(group_rows, capacity))
+            ]
+            copies = [
+                pltpu.make_async_copy(
+                    srecv_hbm.at[pl.ds(c * capacity, n)],
+                    lhs_vm.at[c, pl.ds(0, n)],
+                    sem,
+                )
+                for c, n in chunks
+            ] + [pltpu.make_async_copy(sxs_recv_hbm, xs, sem)]
+            for c in copies:
+                c.start()
+            for c in copies:
+                c.wait()
+            qr = shared_core.QUANT_ROWS
+            for c, n in chunks:
+
+                @pl.loop(0, n // qr, unroll=False)
+                def _(b, c=c):
+                    q[pl.ds(c * capacity + b * qr, qr), :] = lhs_vm[
+                        c, pl.ds(b * qr, qr)
+                    ].reshape(qr, hidden)
+
+        def shared_result_push(slot):
+            """Slot `slot`'s computed rows back to that rank's shared output."""
+            return pltpu.make_async_remote_copy(
+                src_ref=sstage_hbm.at[pl.ds(slot * shared_rows, shared_rows)],
+                dst_ref=sout_hbm,
+                send_sem=sres_send,
+                recv_sem=sres_recv,
+                # pyrefly: ignore[unsupported-operation]
+                device_id=(splan_sm[2 + slot, me],),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+
+        if has_shared:
+            # Every peer is inside the call now, so its group slab is ours.
+            for c in shared_rows_push():
+                c.start()
+
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
             # Remote pushes go per (expert, dest) at true length; run starts
@@ -1622,11 +1743,54 @@ def _build_push_moe_kernel(
             )
             n_remote = dmeta_sm[2 * g_local + 1]
 
+        if has_shared:
+            # After this shard's last result and dispatch pushes, so no peer
+            # waits on them behind the expert; the weight slots are idle.
+            # pyrefly: ignore[unsupported-operation]
+            @pl.when(splan_sm[0, me] == me)
+            def _():
+                # Byte-exact: one member's rows and scales per wait.
+                for _slot in range(group):
+                    pltpu.make_async_copy(
+                        sq_hbm, srecv_hbm.at[pl.ds(0, shared_rows)], srow_recv
+                    ).wait()
+                    pltpu.make_async_copy(
+                        sxs_hbm, sxs_recv_hbm.at[pl.ds(0, shared_rows)], sxs_recv
+                    ).wait()
+                shared_core.run_shared_expert(
+                    shared_layout,
+                    shared_core.carve(shared_layout, w1_vm, w2_vm, w1s_vm, w2s_vm),
+                    stage_shared_rows,
+                    sstage_hbm,
+                    sw13_hbm,
+                    ss13_hbm,
+                    sw2_hbm,
+                    ss2_hbm,
+                    sffn_sems,
+                    limit=shared_limit,
+                )
+                for slot in range(group):
+                    shared_result_push(slot).start()
+
+        if tc_dispatch:
+            # pyrefly: ignore[unbound-name]
             @pl.when(n_remote > 0)
             def _():
                 _rows_wait(dsend_sem, dispatch_hbm, n_remote)
 
         drain_transport()
+        if has_shared:
+            for c in shared_rows_push():
+                c.wait_send()
+            # pyrefly: ignore[unbound-name]
+            pltpu.make_async_copy(sout_hbm, sout_hbm, sres_recv).wait()
+
+            # pyrefly: ignore[unsupported-operation]
+            @pl.when(splan_sm[0, me] == me)
+            def _():
+                for slot in range(group):
+                    shared_result_push(slot).wait_send()
+
         if tail_barrier:
             _all_pairs_barrier(ep)
 
@@ -1692,6 +1856,12 @@ def _build_push_moe_kernel(
                 pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
         )
+        + (
+            [pltpu.SemaphoreType.DMA] * 6  # srow, sxs and sres send/recv
+            + [pltpu.SemaphoreType.DMA((shared_core.N_SEMS,))]  # sffn_sems
+            if has_shared
+            else []
+        )
     )
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
@@ -1703,6 +1873,7 @@ def _build_push_moe_kernel(
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
+        + 6 * int(has_shared)
     )
 
     def make_call(recv_rows):
@@ -1735,6 +1906,16 @@ def _build_push_moe_kernel(
                 (ragged_rows_alloc, lane_blocks, HIDDEN_LANE_BLOCK), form.act_dtype
             ),
         ]
+        if has_shared:
+            group_rows = group * shared_rows
+            out_shape += [
+                jax.ShapeDtypeStruct(
+                    (group_rows, lane_blocks, HIDDEN_LANE_BLOCK), form.act_dtype
+                ),
+                jax.ShapeDtypeStruct((group_rows, shared_core.LANES), jnp.float32),
+                jax.ShapeDtypeStruct((group_rows, hidden), jnp.bfloat16),
+                jax.ShapeDtypeStruct((shared_rows, hidden), jnp.bfloat16),
+            ]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -1758,6 +1939,7 @@ def _build_push_moe_kernel(
             f"{'_hbmst' if hbm_staging else ''}"
             f"{'' if dispatch_ahead == 1 else f'_da{dispatch_ahead}'}"
             f"{'_1b' if single_barrier else ''}"
+            f"{f'_se{shared_rows}' if has_shared else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -1800,12 +1982,36 @@ def _build_push_moe_kernel(
         rank,
         dispatch,
         slab,
+        shared=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
         `dispatch` = (segment table, meta) from host.push_dispatch_segments,
         `slab` the SparseCore pre-push's output, aliased to the dispatch slab.
+        `shared` = (plan, rows FP8 [shared_rows, hidden / 128, 128], row scales
+        f32 [shared_rows, 1], w13, s13, w2, s2) on a shared build, which then
+        also returns this shard's shared rows.
         """
+        if (shared is not None) != has_shared:
+            raise ValueError("the shared operands go with a shared_rows build")
+        shared_plan, shared_args = (), ()
+        if has_shared:
+            # pyrefly: ignore[not-iterable]
+            plan, rows, row_scale, w13, s13, w2s_, s2 = shared
+            shared_plan = (plan.astype(jnp.int32),)
+            # Lane-replicated: a [rows, 1] f32 array is laid out lane-padded
+            # anyway, and the expert reads its row scales as a lane block.
+            row_scales = jnp.broadcast_to(
+                row_scale.astype(jnp.float32), (shared_rows, shared_core.LANES)
+            )
+            shared_args = (
+                rows,
+                row_scales,
+                w13,
+                s13.reshape(1, -1),
+                w2s_,
+                s2.reshape(1, -1),
+            )
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -1864,15 +2070,19 @@ def _build_push_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             *(d.astype(jnp.int32) for d in dispatch),
+            *shared_plan,
             act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
             w1,
             w2,
             *scale_args,
             *biases,
+            *shared_args,
             slab.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
         )
-        recv, rscl, _contrib, _contrib_scl, _slab = res
+        recv, rscl, _contrib, _contrib_scl, _slab = res[:5]
+        if has_shared:
+            return recv, rscl, res[-1]
         return recv, rscl
 
     return fn
