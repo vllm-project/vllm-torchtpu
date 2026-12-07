@@ -365,6 +365,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
+    TPU_SAMPLER_TOPP_BF16_COARSE: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -2651,6 +2652,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finally the full-vocabulary bisection. Same threshold up to the float32
     # summation order. Empty (default): the full bisection only.
     "TPU_SAMPLER_TOPP_CANDIDATES": env_str("TPU_SAMPLER_TOPP_CANDIDATES", ""),
+    # The top-k / top-p float32 bisection on bfloat16 values (the keyed
+    # verify's bonus sampler: bf16 logits and temperatures) resolves the 16
+    # low bits in one step: 17 reductions over the vocabulary instead of 32,
+    # same threshold for every input (see top_k_top_p._bf16_low_bits).
+    "TPU_SAMPLER_TOPP_BF16_COARSE": env_bool("TPU_SAMPLER_TOPP_BF16_COARSE", default=False),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.
