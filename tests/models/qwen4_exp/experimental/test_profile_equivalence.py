@@ -66,9 +66,12 @@ def test_profile_serves_the_reference_values(point):
 
 
 @pytest.mark.parametrize("point", sorted(SERVED_ENV, key=lambda c: int(c[1:])))
-def test_shared_features_are_served(point):
+def test_shared_features_are_valid_and_served(point):
+    from vllm_torchtpu.model_features import SharedFeatures
+
     cfg = NS(additional_config={"model_plan": {"profile": f"agentx-{point}"}})
     asked = plan.shared_features(cfg)
+    SharedFeatures(**asked)  # known names, right types
     env = SERVED_ENV[point]
     for shared, name in plan.SHARED_FEATURES.items():
         assert asked[shared] == reference_value(name, env, point), (point, shared)
