@@ -1629,9 +1629,9 @@ class TestTPURaidenConnectorScheduler:
         """With TPU_MK_ENGINE the decode fill refuses a destination page on
         block 0, the pools' zero page the decode megakernel reads; without it
         the fill takes the pages as before."""
-        from vllm_torchtpu import mk_envs
-
-        monkeypatch.setattr(mk_envs, "TPU_MK_ENGINE", mk_engine, raising=False)
+        # (from the environment: a setattr on mk_envs would leave its
+        # computed value behind as a module attribute at undo)
+        monkeypatch.setenv("TPU_MK_ENGINE", "1" if mk_engine else "0")
         consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
         consumer._stage3_fa_group_index = 0
         consumer._stage3_mamba_group_indices = []

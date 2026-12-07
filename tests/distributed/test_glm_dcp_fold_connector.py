@@ -774,6 +774,43 @@ def test_fold_plan_refuses_a_block_of_a_live_load_or_the_reserve(fold_env):
     assert "first" not in decode._stage3_fold_live_targets
 
 
+@pytest.mark.parametrize("mk_engine", [False, True])
+def test_fold_load_off_the_null_block(fold_env, mk_engine):
+    """With TPU_MK_ENGINE a folded load refuses a target page on block 0, the
+    pools' zero page the decode megakernel reads, before it leases scratch;
+    without it the load is planned as before."""
+    fold_env.setenv("TPU_MK_ENGINE", "1" if mk_engine else "0")
+    decode = _fold_decode()
+    decode.bind_fold_scratch(list(range(900, 924)))
+    t1, t2 = _patched_scheduler_calls()
+    blocks = MagicMock()
+    with t1, t2:
+        real = _fold_request("on-real-pages", 4 * 1024)
+        blocks.get_block_ids.return_value = ([50, 51, 52, 53],)
+        decode.get_num_new_matched_tokens(real, 0)
+        decode.update_state_after_alloc(real, blocks, 4 * 1024)
+        assert decode.reqs_to_load["on-real-pages"].fold_target_block_ids == (
+            50,
+            51,
+            52,
+            53,
+        )
+        null = _fold_request("on-the-null-block", 4 * 1024)
+        blocks.get_block_ids.return_value = ([60, 61, 0, 62],)
+        decode.get_num_new_matched_tokens(null, 0)
+        if mk_engine:
+            with pytest.raises(
+                AssertionError, match="the prefill-to-decode fill writes block 0"
+            ):
+                decode.update_state_after_alloc(null, blocks, 4 * 1024)
+            assert "on-the-null-block" not in decode.reqs_to_load
+            assert "on-the-null-block" not in decode._stage3_fold_scratch_held
+        else:
+            decode.update_state_after_alloc(null, blocks, 4 * 1024)
+            load = decode.reqs_to_load["on-the-null-block"]
+            assert load.fold_target_block_ids == (60, 61, 0, 62)
+
+
 # ---------------------------------------------------------------------------
 # Lane probe (TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES): one rank a shard lands.
 # ---------------------------------------------------------------------------
