@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa, msa_fp4, msa_write
 
 PAGE, D = 128, 128
@@ -74,10 +75,10 @@ def test_runs_in_kernel_bitwise(monkeypatch, heads, q_lens, starts, row0):
     rng = np.random.default_rng(heads * 10 + len(q_lens))
     caches, (k, v, ik), pages, pos = _case(rng, heads, q_lens, starts)
     caches = (*caches[:2], msa_fp4.with_row0(caches[2], row0))
-    monkeypatch.setenv(ENV, "0")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "0")
     ref = msa.write_fp4(*caches, k, v, ik, pages, pos, max_num_seqs=len(q_lens) + 1,
                         interpret=True)  # fmt: skip
-    monkeypatch.setenv(ENV, "512")
+    monkeypatch.setitem(settings.ACTIVE, ENV, "512")
     got = msa.write_fp4(*caches, k, v, ik, pages, pos, max_num_seqs=len(q_lens) + 1,
                         interpret=True)  # fmt: skip
     for a, b in zip(ref, got):

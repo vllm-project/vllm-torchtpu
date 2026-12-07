@@ -22,6 +22,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
 from vllm_torchtpu.models.minimax_m3.experimental import reuse_aware_eviction as rae
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 BS = 16
 
@@ -58,9 +59,11 @@ class FakeManager:
 
 
 def _env(monkeypatch, decode_first=False, hits=0, frac=0.3):
-    monkeypatch.setenv("VLLM_TPU_EVICT_DECODE_FIRST", "1" if decode_first else "0")
-    monkeypatch.setenv("VLLM_TPU_EVICT_PROTECT_HITS", str(hits))
-    monkeypatch.setenv("VLLM_TPU_EVICT_PROTECTED_FRAC", str(frac))
+    monkeypatch.setitem(
+        settings.ACTIVE, "VLLM_TPU_EVICT_DECODE_FIRST", "1" if decode_first else "0"
+    )
+    monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_EVICT_PROTECT_HITS", str(hits))
+    monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_EVICT_PROTECTED_FRAC", str(frac))
 
 
 def _ids(queue):

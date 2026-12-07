@@ -34,6 +34,15 @@ _INDEXER_DTYPE_BY_KV_CACHE_DTYPE = {
 }
 
 
+def configure(vllm_config: "VllmConfig") -> None:
+    """Select the settings of the profile `vllm_config` names (`settings`,
+    `plan.profile_name`). Runs before the tier's model code reads a setting:
+    first in the config hook, and in each worker as the runner setup."""
+    from vllm_torchtpu.models.minimax_m3.experimental import plan, settings
+
+    settings.configure(plan.profile_name(vllm_config))
+
+
 def register_runtime() -> None:
     """Registrations that import model code, so `register()` (which runs at
     plugin load and stays import-free) cannot make them: the MXFP8 / NVFP4
@@ -70,6 +79,7 @@ class TPUMiniMaxM3Config(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        configure(vllm_config)
         text_config = vllm_config.model_config.hf_text_config
         cache_config = vllm_config.cache_config
         parallel_config = vllm_config.parallel_config

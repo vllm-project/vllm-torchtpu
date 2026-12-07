@@ -35,7 +35,6 @@ payload), smaller ones XLA's reduce-scatter (psum_scatter) over the same mesh.
 
 import dataclasses
 import faulthandler
-import os
 from typing import Any
 
 import jax
@@ -828,17 +827,12 @@ def arm(hidden: int, device: torch.device) -> bool:
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
-        " (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=%d, kernel cap %d); libtpu %s",
+        " (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=%d, kernel cap %d)",
         n,
         mesh_index,
         max_bytes,
         envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES,
         kernel.MAX_VIEW_BYTES,
-        collective_flags(
-            os.environ.get(  # experimental-env-read: served reference flags
-                "LIBTPU_INIT_ARGS", ""
-            )  # experimental-env-read: served reference flags  # noqa: E501
-        ),  # experimental-env-read: served reference flags  # noqa: E501
     )
     if direct_rows:
         logger.info(

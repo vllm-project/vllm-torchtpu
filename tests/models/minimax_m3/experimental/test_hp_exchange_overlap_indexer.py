@@ -27,14 +27,18 @@ import textwrap
 
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
+
 _SCRIPT = textwrap.dedent(
     """
     import os, sys
     dcp = int(sys.argv[1])
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
     sys.path[:0] = [os.getcwd(), os.path.join(os.getcwd(), "src")]
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+    settings.ACTIVE.clear()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import Mesh, PartitionSpec as P
     from tests.models.minimax_m3.experimental import test_msa_index_reuse as t
@@ -85,7 +89,7 @@ _SCRIPT = textwrap.dedent(
             iq, cat(1, writes), *meta, dist)
 
     for scales in ("0", "1"):
-        os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES"] = scales
+        settings.ACTIVE["TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES"] = scales
         a = np.asarray(base(0).astype(jnp.float32))
         b = np.asarray(indexed(0).astype(jnp.float32))
         assert calls[-2:] == [False, True], calls
@@ -111,7 +115,11 @@ def test_overlap_indexer_same_bits(dcp):
 def test_overlap_indexer_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv("TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", raising=False
+    )
     assert envs.TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER is False
-    monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", "1")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER", "1"
+    )
     assert envs.TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER is True

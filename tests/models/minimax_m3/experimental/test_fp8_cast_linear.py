@@ -22,7 +22,10 @@ import pytest
 
 pytest.importorskip("torch_tpu")
 
-from vllm_torchtpu.models.minimax_m3.experimental import quant  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental import (
+    quant,  # noqa: E402
+    settings,
+)
 
 
 def test_fp8_cast_matmul_close_to_bf16():
@@ -64,7 +67,9 @@ def test_fp8_cast_saturates():
     ],
 )
 def test_fp8_cast_applies(monkeypatch, min_rows, rows, prefix, expected):
-    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS", str(min_rows))
-    monkeypatch.delenv("TPU_MINIMAX_M3_FP8_CAST_SKIP", raising=False)
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS", str(min_rows)
+    )
+    monkeypatch.delitem(settings.ACTIVE, "TPU_MINIMAX_M3_FP8_CAST_SKIP", raising=False)
     layer = types.SimpleNamespace(prefix=prefix)
     assert quant._fp8_cast_applies(layer, rows) is expected

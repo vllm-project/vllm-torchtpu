@@ -32,7 +32,9 @@ _E2E = textwrap.dedent(
     dcp, nreq = int(sys.argv[1]), int(sys.argv[2])
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+    settings.ACTIVE.clear()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import PartitionSpec as P, NamedSharding
     from vllm_torchtpu.models.minimax_m3.experimental import envs
@@ -146,9 +148,11 @@ _TRACE = textwrap.dedent(
     import os
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:64::1024"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR"] = "2"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "1"
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+    settings.ACTIVE.clear()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:64::1024"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR"] = "2"
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "1"
     import jax, jax.extend, jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     from vllm_torchtpu.models.minimax_m3.experimental import envs

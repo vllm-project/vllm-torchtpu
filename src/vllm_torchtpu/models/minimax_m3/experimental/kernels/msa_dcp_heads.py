@@ -34,7 +34,6 @@ normalizes in one pass instead of merging bf16 partials.
 """
 
 import functools
-import os
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +41,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa,
     msa_attention,
@@ -76,12 +76,7 @@ EARLY_Q_GATHER_ENV = "TPU_MINIMAX_M3_DCP_EARLY_Q_GATHER"
 
 
 def early_q_gather_enabled() -> bool:
-    return (
-        os.environ.get(  # experimental-env-read: served reference flags
-            EARLY_Q_GATHER_ENV, "0"
-        )  # experimental-env-read: served reference flags  # noqa: E501
-        == "1"  # experimental-env-read: served reference flags  # noqa: E501
-    )  # experimental-env-read: served reference flags  # noqa: E501
+    return settings.get(EARLY_Q_GATHER_ENV, "0") == "1"
 
 
 if early_q_gather_enabled():

@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention,
     msa_attention_lse,
@@ -149,24 +150,26 @@ def test_decode_switch_same_bits(monkeypatch, env, heads, reqs, fp4):
     if env.endswith("+W"):
         envs.append(msa_attention_lse.WORK_LIST_KERNEL_ENV)
     for e in envs:
-        monkeypatch.delenv(e, raising=False)
+        monkeypatch.delitem(settings.ACTIVE, e, raising=False)
     ref = run()
     for e in envs:
-        monkeypatch.setenv(e, "1")
+        monkeypatch.setitem(settings.ACTIVE, e, "1")
     got = run()
     for a, b in zip(ref, got):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
 def test_decode_opt_parse(monkeypatch):
-    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "widths=12/4/8,pps=16")
+    monkeypatch.setitem(
+        settings.ACTIVE, msa_attention_lse.DECODE_OPT_ENV, "widths=12/4/8,pps=16"
+    )
     assert msa_attention_lse.decode_opt() == {
         "step_widths": (4, 8, 12),
         "pages_per_step": 16,
     }
-    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "")
+    monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.DECODE_OPT_ENV, "")
     assert msa_attention_lse.decode_opt() == {}
-    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "bogus")
+    monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.DECODE_OPT_ENV, "bogus")
     with pytest.raises(ValueError):
         msa_attention_lse.decode_opt()
 
@@ -212,7 +215,7 @@ def test_decode_pair_same_bits(monkeypatch, heads, reqs, fp4, one):
         np.random.default_rng(heads * 100 + reqs), heads, reqs, fp4
     )
     if one:
-        monkeypatch.setenv(msa_attention_lse.ONE_CALL_ENV, "1")
+        monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.ONE_CALL_ENV, "1")
 
     def run():
         jax.clear_caches()
@@ -230,9 +233,11 @@ def test_decode_pair_same_bits(monkeypatch, heads, reqs, fp4, one):
             head_major=True,
         )
 
-    monkeypatch.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, msa_attention_lse.DECODE_OPT_ENV, raising=False
+    )
     ref = run()
-    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair")
+    monkeypatch.setitem(settings.ACTIVE, msa_attention_lse.DECODE_OPT_ENV, "pair")
     got = run()
     for a, b in zip(ref, got):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))

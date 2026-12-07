@@ -26,6 +26,7 @@ from torch.fx.experimental.symbolic_shapes import (
     StatelessSymbolicContext,
 )
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import fp8_lm_head as kernel
 
 HIDDEN, VOCAB = 256, 4096
@@ -153,7 +154,9 @@ def test_method_apply_reshapes_and_guards(monkeypatch):
 def test_env_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv("TPU_FP8_LM_HEAD", raising=False)
-    monkeypatch.delenv("TPU_MINIMAX_M3_FP8_DRAFT_LINEARS", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_FP8_LM_HEAD", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_FP8_DRAFT_LINEARS", raising=False
+    )
     assert envs.TPU_FP8_LM_HEAD is False
     assert envs.TPU_MINIMAX_M3_FP8_DRAFT_LINEARS is False

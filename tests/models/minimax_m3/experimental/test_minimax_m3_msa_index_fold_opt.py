@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa, msa_fp4
 
 S, D, H = 128, 128, 2
@@ -44,7 +45,7 @@ def _case(seed, ctx, q_lens, num_tokens, max_num_seqs, pages_per_seq):
 
 
 def _run(monkeypatch, opt, args):
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_FOLD_OPT", opt)
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_INDEX_FOLD_OPT", opt)
     jax.clear_caches()
     f = jax.jit(functools.partial(msa.partial_block_scores, shards=1, interpret=True))
     return np.asarray(f(*args), np.float32)
@@ -83,7 +84,7 @@ def test_fold_gather_same_rows(monkeypatch, case):
     out = {}
     opts = ("", "gather", "lookup", "gather+lookup")
     for opt in opts:
-        monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_FOLD_OPT", opt)
+        monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_INDEX_FOLD_OPT", opt)
         out[opt] = [np.asarray(x) for x in msa.fold_index_heads(q, seq_lens, cu)]
     for opt in opts[1:]:
         for a, b in zip(out[""], out[opt]):

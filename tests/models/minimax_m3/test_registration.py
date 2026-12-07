@@ -22,6 +22,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization import _MODEL_QUANT_CONFIGS
 from vllm_torchtpu.models import minimax_m3
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.dspark import (
     ARCHITECTURE,
     MiniMaxM3DSparkForCausalLM,
@@ -78,9 +79,9 @@ def test_dspark_is_registered() -> None:
 def test_experimental_flags_enter_the_compile_cache_key(monkeypatch) -> None:
     from vllm_torchtpu.models.minimax_m3.experimental import compile_key
 
-    monkeypatch.delenv("TPU_MINIMAX_M3_SP_MODE", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_MINIMAX_M3_SP_MODE", raising=False)
     off = compile_key.env_factors()
-    monkeypatch.setenv("TPU_MINIMAX_M3_SP_MODE", "full")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_SP_MODE", "full")
     assert compile_key.env_factors() != off
     assert all(name not in off for name in compile_key.IGNORED)
 

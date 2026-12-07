@@ -90,10 +90,11 @@ def register() -> None:
 
 def _setup_runner(vllm_config) -> None:
     """Start of the runner's ``__init__`` in every worker process: the
-    registrations that import model code."""
-    del vllm_config
+    registrations that import model code, after the profile's settings are
+    selected."""
     from vllm_torchtpu.models.minimax_m3.experimental import hooks
 
+    hooks.configure(vllm_config)
     hooks.register_runtime()
 
 

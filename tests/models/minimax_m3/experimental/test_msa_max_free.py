@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa_attention_lse,
     msa_fp4,
@@ -392,12 +393,12 @@ def test_configure_reads_env(monkeypatch):
 
     monkeypatch.setattr(msa_attention_lse, "MAX_FREE", False)
     monkeypatch.setattr(msa_attention_lse, "MXU_MASK", False)
-    monkeypatch.delenv("TPU_MINIMAX_M3_MSA_MAX_FREE", raising=False)
-    monkeypatch.delenv("TPU_MINIMAX_M3_MSA_MXU_MASK", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_MAX_FREE", raising=False)
+    monkeypatch.delitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_MXU_MASK", raising=False)
     assert envs.TPU_MINIMAX_M3_MSA_MAX_FREE is False
     assert not msa_attention_lse.configure_max_free(10.0)
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_MAX_FREE", "1")
-    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_MXU_MASK", "1")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_MAX_FREE", "1")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_MSA_MXU_MASK", "1")
     assert msa_attention_lse.configure_max_free(10.0)
     assert msa_attention_lse.MXU_MASK
 

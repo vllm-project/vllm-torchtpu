@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa,
     msa_fp4,
@@ -104,7 +105,9 @@ def _scores(args):
     ],
 )
 def test_table_runs_match_reference(monkeypatch, packed, pages_per_seq, ctx):
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+defer+lanes")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+defer+lanes"
+    )
     if packed:
         monkeypatch.setattr(pt, "prefetch", lambda table, _: pt.pack(table.reshape(-1)))
     jax.clear_caches()
@@ -119,7 +122,9 @@ def test_table_runs_prefill_tiles(monkeypatch):
     4-bit keys in bf16 (~3e-3 of the largest score off the float64
     reference); a page read through a wrong table entry is off by the
     scores' own scale."""
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+defer+lanes")
+    monkeypatch.setitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+defer+lanes"
+    )
     jax.clear_caches()
     ctx = [128 * 300 + 5, 128 * 97 + 3, 128 * 512]
     args, keys = _case(7, ctx, 4, 512, rows=[8, 200, 8])

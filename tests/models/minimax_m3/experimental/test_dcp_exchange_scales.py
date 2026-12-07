@@ -25,13 +25,17 @@ import textwrap
 
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
+
 _E2E = textwrap.dedent(
     """
     import os, sys
     dcp, nreq = int(sys.argv[1]), int(sys.argv[2])
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
+    from vllm_torchtpu.models.minimax_m3.experimental import settings
+    settings.ACTIVE.clear()
+    settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import PartitionSpec as P, NamedSharding
     from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_heads as H, msa_fp4, msa
@@ -86,10 +90,10 @@ _E2E = textwrap.dedent(
                             rep(hp)).astype(jnp.float32))
     def on(**kw):
         for k in ("SCALES", "DIRECT", "IN_FLIGHT"):
-            os.environ.pop("TPU_MINIMAX_M3_DCP_EXCHANGE_" + k, None)
-        os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = kw.pop("split", "0")
+            settings.ACTIVE.pop("TPU_MINIMAX_M3_DCP_EXCHANGE_" + k, None)
+        settings.ACTIVE["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = kw.pop("split", "0")
         for k, v in kw.items():
-            os.environ["TPU_MINIMAX_M3_DCP_EXCHANGE_" + k] = v
+            settings.ACTIVE["TPU_MINIMAX_M3_DCP_EXCHANGE_" + k] = v
     on(); a = run()
     assert np.abs(a).sum() > 0
     assert not H._exchange_scales_logged
@@ -131,7 +135,9 @@ def test_exchange_scales_same_bits(dcp, nreq):
 def test_exchange_scales_default_off(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.experimental import envs
 
-    monkeypatch.delenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", raising=False
+    )
     assert envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES is False
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", "1")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", "1")
     assert envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES is True

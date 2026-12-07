@@ -31,6 +31,7 @@ from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
     tp_all_reduce as flat,  # noqa: E402,
 )
@@ -382,6 +383,8 @@ def test_flag_default_off(monkeypatch):
     par = pytest.importorskip(
         "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
     )
-    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", raising=False)
+    monkeypatch.delitem(
+        settings.ACTIVE, "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", raising=False
+    )
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS == 0
     assert par._rh_table(None, 8) is None

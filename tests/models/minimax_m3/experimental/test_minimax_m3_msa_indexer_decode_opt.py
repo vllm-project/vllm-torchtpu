@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.models.minimax_m3.experimental import settings
 from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
     msa,
     msa_fp4,
@@ -48,7 +49,7 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
 
 
 def _run(monkeypatch, spec, args, lower=False):
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
     jax.clear_caches()
     opts = msa.block_score_options(1)
     f = jax.jit(
@@ -100,11 +101,13 @@ def test_decode_opt_same_bits(monkeypatch, spec):
 
 
 def test_decode_opt_parse(monkeypatch):
-    monkeypatch.setenv(
-        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp,full,counts,tail16"
+    monkeypatch.setitem(
+        settings.ACTIVE,
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT",
+        "noclamp,full,counts,tail16",
     )
     o = msa_indexer.decode_opt()
     assert (o.noclamp, o.full, o.every_count, o.tail) == (True, True, True, 16)
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "tail5")
+    monkeypatch.setitem(settings.ACTIVE, "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "tail5")
     with pytest.raises(ValueError):
         msa_indexer.decode_opt()
