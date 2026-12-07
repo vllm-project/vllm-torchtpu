@@ -29,6 +29,10 @@ from .constants import (
     SOLVE_SCHEMA,
     UNIT_GIGA,
 )
+from .families import (
+    build_bound_families_by_concurrency,
+    ordered_candidates_by_concurrency,
+)
 from .schema import (
     CeilingRow,
     HfConfigDiffPayload,
@@ -42,6 +46,7 @@ from .schema import (
     SortBy,
     TopKEntry,
     _point_struct_key,
+    candidate_sort_key,
     dataclass_to_dict,
     effective_slo_verdict,
     format_parallelism,
@@ -60,11 +65,13 @@ __all__ = [
     "ProvenancePayload",
     "SolvePayload",
     "TopKEntry",
+    "build_bound_families_by_concurrency",
     "build_solve_payload",
     "emit_ceiling_rows",
     "format_parallelism",
     "format_solve_json",
     "format_submodule_parallelism",
+    "ordered_candidates_by_concurrency",
     "top_layout_roles",
     "top_layouts",
 ]
@@ -147,7 +154,7 @@ def top_layouts(
     plan: ServingPlan,
     top_k: int | None = None,
 ) -> tuple[ParetoPoint, ...]:
-    """Return distinct layouts ordered by plan.sort_by, optionally cut to k."""
+    """Return distinct layouts ordered by plan.sort_by, optionally cut to ``top_k``."""
     if top_k is not None and top_k <= 0:
         return ()
     slo_cands = [point_item for point_item in plan.candidates if point_item.slo_met]
@@ -163,7 +170,7 @@ def top_layouts(
             best[key] = point
     ranked = sorted(
         best.values(),
-        key=lambda point_item: _rank_sort_key(point_item, plan.sort_by),
+        key=lambda point_item: candidate_sort_key(point_item, plan.sort_by),
     )
     if top_k is None:
         return tuple(ranked)
@@ -176,7 +183,7 @@ def top_layout_roles(
     *,
     sort_by: SortBy = "throughput",
 ) -> list[tuple[ParetoPoint, str, float]]:
-    """Annotate selected Top-K points with role labels and Rank-1 metric margins."""
+    """Annotate ordered eligible points with role labels and Rank-1 metric margins."""
     is_interactivity = sort_by == "interactivity"
     primary_role = "max_interactivity" if is_interactivity else "max_throughput"
     opp_role = "max_throughput" if is_interactivity else "max_interactivity"
@@ -569,6 +576,77 @@ def build_solve_payload(
             "pd_ratio": pins_map.get("pd_ratio"),
         },
     }
+    ordered_by_conc = (
+        {}
+        if top_k is not None and top_k <= 0
+        else ordered_candidates_by_concurrency(plan, top_k=None)
+    )
+    concurrency_top_k: dict[str, list[TopKEntry]] = {}
+    for concurrency, concurrency_points in ordered_by_conc.items():
+        eligible_conc = tuple(
+            point
+            for point in concurrency_points
+            if effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT and point.slo_met
+        )
+        ruled_conc = [
+            point
+            for point in concurrency_points
+            if effective_slo_verdict(point) == SLO_VERDICT_RULED_OUT
+            or not point.slo_met
+        ]
+        conc_non_dom_ids = _non_dominated_2d_ids(eligible_conc)
+        conc_frontier = [
+            point for point in eligible_conc if id(point) in conc_non_dom_ids
+        ]
+        all_rows: list[tuple[ParetoPoint, str, float]] = list(
+            top_layout_roles(eligible_conc, conc_frontier, sort_by=plan.sort_by)
+        )
+        rank1_point = (
+            eligible_conc[0]
+            if eligible_conc
+            else next(
+                (
+                    point
+                    for point in ruled_conc
+                    if effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT
+                ),
+                None,
+            )
+        )
+        rank1_metric = (
+            (
+                rank1_point.est_interactivity_tok_s
+                if plan.sort_by == "interactivity"
+                else rank1_point.output_throughput_per_chip
+            )
+            if rank1_point is not None
+            else 0.0
+        )
+        for point in ruled_conc:
+            verdict = effective_slo_verdict(point)
+            if verdict != SLO_VERDICT_RULED_OUT and rank1_metric > 0.0:
+                val = (
+                    point.est_interactivity_tok_s
+                    if plan.sort_by == "interactivity"
+                    else point.output_throughput_per_chip
+                )
+                margin_pct = round(
+                    ((val - rank1_metric) / rank1_metric) * PERCENT_SCALE, 2
+                )
+            else:
+                margin_pct = 0.0
+            all_rows.append((point, verdict, margin_pct))
+        visible_rows = all_rows[: max(0, top_k)] if top_k is not None else all_rows
+        concurrency_top_k[str(concurrency)] = [
+            {
+                "frontier_role": role,
+                "margin_vs_rank1_pct": margin,
+                "point": dataclass_to_dict(point, cache=dc_cache),
+            }
+            for point, role, margin in visible_rows
+        ]
+    payload["concurrency_top_k"] = concurrency_top_k
+    payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(plan)
     if dtypes is not None:
         dtypes_dict: dict[str, object] = dict(dataclass_to_dict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries

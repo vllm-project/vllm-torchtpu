@@ -60,13 +60,14 @@ from .schema import (
     ServingPlan,
     SortBy,
     TrafficScenario,
+    candidate_sort_key,
     effective_slo_verdict,
     pool_structural_key,
 )
 from .step import FloorOptions, SpecShape, StepFloor, spec_cycle_floor, step_floor
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from .geometry import ModelGeometry
 
@@ -462,24 +463,6 @@ def _pool_tie_key(pool: PoolMeshPlan | None) -> tuple[object, ...]:
     return ("", 0, 0, 0, 0, 0, 0, 0, "") if key is None else key
 
 
-def _candidate_sort_key(point: ParetoPoint, sort_by: SortBy) -> tuple[object, ...]:
-    """Build deterministic per-concurrency sort key for a candidate point."""
-    primary, secondary = (
-        (point.est_interactivity_tok_s, point.output_throughput_per_chip)
-        if sort_by == "interactivity"
-        else (point.output_throughput_per_chip, point.est_interactivity_tok_s)
-    )
-    return (
-        not point.slo_met,
-        -primary,
-        -secondary,
-        point.total_chips,
-        point.mode,
-        _pool_tie_key(point.decode_pool),
-        _pool_tie_key(point.prefill_pool),
-    )
-
-
 def _order_and_mark_candidates(
     points: Sequence[ParetoPoint],
     sort_by: SortBy,
@@ -510,7 +493,7 @@ def _order_and_mark_candidates(
             else point_item
             for point_item, flag in zip(group, flags, strict=True)
         ]
-        marked.sort(key=lambda point_item: _candidate_sort_key(point_item, sort_by))
+        marked.sort(key=lambda point_item: candidate_sort_key(point_item, sort_by))
         ordered.extend(marked)
     frontier = tuple(point_item for point_item in ordered if point_item.is_pareto)
     return tuple(ordered), frontier
@@ -3979,7 +3962,7 @@ def _evaluate_disaggregated_candidates(
     return candidates
 
 
-def _resolve_solve_topologies(
+def resolve_solve_topologies(
     opts: SolveOptions,
     chip: ChipSpec | None = None,
 ) -> list[SliceTopology]:
@@ -4344,7 +4327,7 @@ def solve_serving_plan(
         if eff_max_chips != opts.max_chips
         else opts
     )
-    topos = _resolve_solve_topologies(eff_opts, chip=chip)
+    topos = resolve_solve_topologies(eff_opts, chip=chip)
     if eff_opts.hbm_utilization < 1.0:
         hbm_limit_b = float(chip.hbm_bytes) * eff_opts.hbm_utilization
         effective_reserve_gb = (
@@ -4485,7 +4468,7 @@ def solve_serving_plan(
     recommended = (
         min(
             slo_met_candidates,
-            key=lambda point: _candidate_sort_key(point, eff_opts.sort_by),
+            key=lambda point: candidate_sort_key(point, eff_opts.sort_by),
         )
         if slo_met_candidates
         else None
@@ -4540,4 +4523,265 @@ def solve_serving_plan(
         budget_source=budget_source,
         max_instances=eff_opts.max_instances,
         pins=pins,
+    )
+
+
+def _explain_mode_rejection(
+    layout: Mapping[str, Mapping[str, int]],
+    mode: str,
+) -> str | None:
+    """Return rejection reason if layout contradicts solver mode."""
+    if mode == "mixed" and "prefill" in layout:
+        return "a prefill and decode layout is only searched in disaggregated mode"
+    if mode == "disagg" and "prefill" not in layout:
+        return "a single-pool layout is only searched in mixed mode"
+    return None
+
+
+def _explain_pool_axis_rejection(
+    geometry: ModelGeometry,
+    axes: Mapping[str, int],
+    role_label: str,
+) -> str | None:
+    """Return first physical divisibility rejection for a single pool layout."""
+    tp = axes.get("tp", 1)
+    dp = axes.get("dp", 1)
+    ep = axes.get("ep", 1)
+    pp = axes.get("pp", 1)
+    pcp = axes.get("pcp", 1)
+    kv_split = axes.get("kv_split", 1)
+    if not is_valid_head_tp(geometry, tp):
+        return f"{role_label} TP{tp} does not divide the attention heads"
+    if not is_valid_gdn_degree(geometry, tp):
+        return f"{role_label} TP{tp} is not a valid linear-attention shard degree"
+    if pp > geometry.num_layers:
+        return f"{role_label} PP{pp} exceeds model layers ({geometry.num_layers})"
+    if kv_split not in valid_kv_splits_for_tp(geometry, tp):
+        return f"{role_label} DCP{kv_split} is not physically valid for TP{tp}"
+    ep_domain = tp * dp * pcp
+    ep_valid = (
+        is_valid_tp_slice_moe(geometry, tp)
+        if ep == 1
+        else (ep_domain % ep == 0 and is_valid_expert_parallel(geometry, tp, ep))
+    )
+    if not ep_valid:
+        return (
+            f"{role_label} EP{ep} is not physically divisible for "
+            f"TP{tp} x DP{dp} x PCP{pcp}"
+        )
+    return None
+
+
+def _explain_pool_enumeration_mismatch(
+    geometry: ModelGeometry,
+    axes: Mapping[str, int],
+    matching_topos: Sequence[SliceTopology],
+    role_label: str,
+    *,
+    is_disagg: bool = False,
+) -> str | None:
+    """Return enumeration mismatch reason when no legal pool matches axes."""
+    tp = axes.get("tp", 1)
+    dp = axes.get("dp", 1)
+    pp = axes.get("pp", 1)
+    pcp = axes.get("pcp", 1)
+    ep = axes.get("ep", 1)
+    kv_split = axes.get("kv_split", 1)
+    enum_fn = (
+        _candidate_decode_parallels
+        if (not is_disagg or role_label == "decode")
+        else _candidate_prefill_parallels
+    )
+    found = any(
+        cand.tp == tp
+        and cand.dp == dp
+        and cand.pp == pp
+        and cand.pcp == pcp
+        and cand.ep == ep
+        and cand.kv_split == kv_split
+        for topology in matching_topos
+        for cand in enum_fn(geometry, topology)
+    )
+    if not found:
+        needed_cores = tp * dp * pp * pcp
+        return (
+            f"this {role_label} layout is not enumerated on a {needed_cores}-core slice"
+        )
+    return None
+
+
+def _explain_pool_rejection(
+    geometry: ModelGeometry,
+    layout: Mapping[str, Mapping[str, int]],
+    topologies: Sequence[SliceTopology],
+    role_label: str,
+    options: SolveOptions,
+) -> str | None:
+    """Return first physical or slice-size rejection for a pool layout."""
+    axes = layout[role_label]
+    is_disagg = "prefill" in layout
+    pinned_topology = (
+        options.prefill_topology if role_label == "prefill" else options.decode_topology
+    )
+    reason = _explain_pool_axis_rejection(geometry, axes, role_label)
+    if (
+        reason is None
+        and (not is_disagg or role_label == "decode")
+        and axes.get("pcp", 1) > 1
+    ):
+        reason = (
+            "decode pool requires PCP1 in disaggregated mode"
+            if is_disagg
+            else "mixed layout requires PCP1"
+        )
+    if reason is not None:
+        return reason
+    if pinned_topology is not None and not topologies:
+        return (
+            f"{role_label} topology pin {pinned_topology!r} is not in the "
+            "searched topologies"
+        )
+    needed_cores = (
+        axes.get("tp", 1) * axes.get("dp", 1) * axes.get("pp", 1) * axes.get("pcp", 1)
+    )
+    matching_topos = [
+        topology for topology in topologies if topology.num_cores == needed_cores
+    ]
+    if not matching_topos:
+        if pinned_topology is not None:
+            pinned_cores = topologies[0].num_cores
+            return (
+                f"{role_label} layout needs {needed_cores} cores, which does not "
+                f"match pinned {role_label} topology {pinned_topology} "
+                f"({pinned_cores} cores)"
+            )
+        return (
+            f"{role_label} layout needs {needed_cores} cores and no searched "
+            "slice has that many"
+        )
+    return _explain_pool_enumeration_mismatch(
+        geometry, axes, matching_topos, role_label, is_disagg=is_disagg
+    )
+
+
+def _min_matching_chips(
+    axes: Mapping[str, int],
+    topologies: Sequence[SliceTopology],
+) -> int | None:
+    """Return smallest chip count among topologies matching a pool's core count."""
+    needed_cores = (
+        axes.get("tp", 1) * axes.get("dp", 1) * axes.get("pp", 1) * axes.get("pcp", 1)
+    )
+    chips = [
+        topology.num_chips
+        for topology in topologies
+        if topology.num_cores == needed_cores
+    ]
+    return min(chips) if chips else None
+
+
+def _explain_disagg_budget_rejection(
+    layout: Mapping[str, Mapping[str, int]],
+    decode_topologies: Sequence[SliceTopology],
+    prefill_topologies: Sequence[SliceTopology],
+    options: SolveOptions,
+) -> str | None:
+    """Return instance, chip-budget, or pair-flag rejection for disagg layout."""
+    if options.max_instances is not None:
+        needed_instances = (
+            sum(options.pd_ratio)
+            if options.pd_ratio is not None
+            else MIN_DISAGG_INSTANCES
+        )
+        if needed_instances > options.max_instances:
+            prefix = (
+                f"disaggregated layout with --pd "
+                f"{options.pd_ratio[0]}:{options.pd_ratio[1]} needs "
+                f"{needed_instances} instances"
+                if options.pd_ratio is not None
+                else (
+                    "disaggregated layout needs at least "
+                    f"{MIN_DISAGG_INSTANCES} instances (1P+1D)"
+                )
+            )
+            return f"{prefix}, exceeding max_instances={options.max_instances}"
+    min_decode = _min_matching_chips(layout["decode"], decode_topologies)
+    min_prefill = _min_matching_chips(layout["prefill"], prefill_topologies)
+    if (
+        options.max_chips is not None
+        and min_decode is not None
+        and min_prefill is not None
+    ):
+        prefill_instances, decode_instances = (
+            options.pd_ratio if options.pd_ratio is not None else (1, 1)
+        )
+        needed_chips = prefill_instances * min_prefill + decode_instances * min_decode
+        if needed_chips > options.max_chips:
+            prefix = (
+                f"disaggregated layout with --pd "
+                f"{prefill_instances}:{decode_instances} needs at least "
+                f"{needed_chips} chips"
+                if options.pd_ratio is not None
+                else f"disaggregated layout needs at least {needed_chips} chips (1P+1D)"
+            )
+            return f"{prefix}, exceeding max_chips={options.max_chips}"
+    if not options.include_pairs and options.pd_ratio is None:
+        return (
+            "disaggregated pair candidates are off by default; "
+            "pass --pairs or --pd to evaluate pairs"
+        )
+    return None
+
+
+def explain_layout_rejection(
+    geometry: ModelGeometry,
+    layout: Mapping[str, Mapping[str, int]],
+    topologies: Sequence[SliceTopology],
+    opts: SolveOptions | None = None,
+) -> str:
+    """Name the first physical rule that leaves a reference layout absent."""
+    options = opts or SolveOptions()
+    mode_reason = _explain_mode_rejection(layout, options.mode)
+    if mode_reason is not None:
+        return mode_reason
+    decode_topologies = [
+        topology
+        for topology in topologies
+        if options.decode_topology is None or topology.name == options.decode_topology
+    ]
+    prefill_topologies = [
+        topology
+        for topology in topologies
+        if options.prefill_topology is None or topology.name == options.prefill_topology
+    ]
+    decode_reason = _explain_pool_rejection(
+        geometry, layout, decode_topologies, "decode", options
+    )
+    if decode_reason is not None:
+        return decode_reason
+    if "prefill" in layout:
+        prefill_reason = _explain_pool_rejection(
+            geometry, layout, prefill_topologies, "prefill", options
+        )
+        if prefill_reason is not None:
+            return prefill_reason
+        budget_reason = _explain_disagg_budget_rejection(
+            layout, decode_topologies, prefill_topologies, options
+        )
+        if budget_reason is not None:
+            return budget_reason
+    else:
+        min_decode_chips = _min_matching_chips(layout["decode"], decode_topologies)
+        if (
+            options.max_chips is not None
+            and min_decode_chips is not None
+            and min_decode_chips > options.max_chips
+        ):
+            return (
+                f"decode layout needs at least {min_decode_chips} chips, "
+                f"exceeding max_chips={options.max_chips}"
+            )
+    return (
+        "enumerated, but no searched point with this layout passed the "
+        "memory fit, the chip budget, and the latency targets"
     )
