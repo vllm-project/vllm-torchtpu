@@ -154,6 +154,13 @@ def _fold_kernel(
     cols = jnp.zeros((t, _LANES), jnp.float32)
     for k in range(topk):
         cols = jnp.where(lane == k, pos[k], cols)
+    lanes = revert_t_ref.shape[1]
+    if lanes != t:
+        # Ragged bucket (T % 128 != 0): pad tokens get row -1 (no slot) so
+        # the transpose runs on whole lanes.
+        cols = jnp.concatenate(
+            [cols, jnp.full((lanes - t, _LANES), -1.0, jnp.float32)], axis=0
+        )
     revert_t_ref[...] = cols.T[:topk].astype(jnp.int32)
     weights_ref[...] = w.astype(weights_ref.dtype)
     sizes_ref[...] = counts[:, :num_experts].astype(jnp.int32)
@@ -214,12 +221,16 @@ def route_plan(
 FOLD_MAX_TOKENS = 512
 
 
-def fold_supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
+def fold_supported(
+    num_tokens: int, topk: int, local_num_experts: int, ragged: bool = False
+) -> bool:
     """`fold_plan`'s shapes: tokens filling whole lanes (the transposed row
-    table), every slot plus the invalid bucket on lanes."""
+    table), every slot plus the invalid bucket on lanes. `ragged`
+    (TPU_MOE_DECODE_STREAM_FOLD_RAGGED): tokens in whole 16-row tiles; the
+    row table is then padded to whole lanes (pad rows -1)."""
     return (
         0 < num_tokens <= FOLD_MAX_TOKENS
-        and num_tokens % _LANES == 0
+        and num_tokens % (16 if ragged else _LANES) == 0
         and 1 <= topk <= _LANES
         and local_num_experts + 1 <= _LANES
     )
@@ -237,7 +248,8 @@ def fold_plan(
     skip_padded: bool,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``(group_sizes [G], revert_t [K, T], weights [T, K], valid_count [1])``
+    """``(group_sizes [G], revert_t [K, T'], weights [T, K], valid_count [1])``
+    (``T'`` = T rounded up to whole lanes; pad tokens' rows are -1)
     for the folded decode MoE kernel (``gmm_decode_stream_fold``), from the
     same inputs as `route_plan`: ``revert_t[k, t]`` is route (t, k)'s row in
     the expert-sorted order (the counting sort's ``argsort_revert_indices``,
@@ -252,7 +264,7 @@ def fold_plan(
         ),
         out_shape=(
             jax.ShapeDtypeStruct((1, num_experts), jnp.int32),
-            jax.ShapeDtypeStruct((topk, t), jnp.int32),
+            jax.ShapeDtypeStruct((topk, pl.cdiv(t, _LANES) * _LANES), jnp.int32),
             jax.ShapeDtypeStruct((t, topk), topk_weights.dtype),
             jax.ShapeDtypeStruct((1,), jnp.int32),
         ),

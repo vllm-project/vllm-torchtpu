@@ -1425,7 +1425,9 @@ def fused_moe_func(
         _ROUTE_PLAN_KERNEL
         and fold is not None
         and experts_start is not None
-        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0])
+        and moe_route_plan.fold_supported(
+            num_tokens, topk, w1.shape[0], ragged=_fold_ragged(num_tokens)
+        )
     ):
         out = _route_plan_fold_moe(
             fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
@@ -1684,6 +1686,19 @@ def _large_fold_rcap() -> int:
     return envs.TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP
 
 
+def _fold_ragged(num_tokens: int) -> bool:
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED: "" off; "1"/"on" any bucket in
+    whole 16-row tiles; else a comma/slash list of the buckets it applies to
+    (e.g. "192"). On, the fold also serves buckets that are not a multiple
+    of its 128-row gather tile (192, 288, ...). Same values."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_RAGGED or "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    return num_tokens in {int(x) for x in raw.replace("/", ",").split(",") if x.strip()}
+
+
 def _stream_fold_plan(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, *, topk,
     activation, rhs_quant_dtype, padded_hidden_size,
@@ -1702,6 +1717,7 @@ def _stream_fold_plan(
     stream = _decode_stream_spec()
     num_tokens, hidden_size = hidden_states.shape
     rows = num_tokens * topk
+    ragged = _fold_ragged(num_tokens)
     if (
         stream is None
         or num_tokens > _fold_max_tokens()
@@ -1715,7 +1731,11 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        # Ragged buckets up to 256 tokens (192) have no bounded one-hot
+        # kernels: only the route-plan fold serves them (its unfolded branch
+        # builds its own inputs); the XLA path drops the fold when its permute
+        # does not defer (fused_moe_func).
+        or not (_use_bounded_onehot(num_tokens, rows, hidden_states) or ragged)
     ):
         return None
     chunk, slots, max_m = stream
@@ -1731,7 +1751,7 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, ragged=ragged,
     )
     if rcap is None:
         return None

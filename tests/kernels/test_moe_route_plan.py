@@ -153,3 +153,38 @@ def test_fold_plan_fault_is_caught():
 )
 def test_fold_supported(t, ok):
     assert mrp.fold_supported(t, TOPK, SLOTS) is ok
+
+
+@pytest.mark.parametrize("t", [64, 192, 320, 480])
+@pytest.mark.parametrize("skip_padded", [True, False])
+def test_fold_plan_ragged_matches_reference(t, skip_padded):
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED buckets (T % 128 != 0): the row table
+    comes out padded to whole lanes, the first T columns equal the reference
+    and the pad columns are -1 (no slot); the rest is unchanged."""
+    ids, w = _inputs(t, seed=5 * t, pad_rows=t // 4, nonfinite=True)
+    start = 2 * SLOTS
+    got = mrp.fold_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(start),
+        num_experts=SLOTS, skip_padded=skip_padded, interpret=True,
+    )
+    want = _fold_reference(ids, w, start, skip_padded)
+    lanes = -(-t // 128) * 128
+    rev = np.asarray(got[1])
+    assert rev.shape == (TOPK, lanes)
+    np.testing.assert_array_equal(rev[:, :t], np.asarray(want[1]))
+    assert (rev[:, t:] == -1).all()
+    for i in (0, 2, 3):
+        np.testing.assert_array_equal(
+            np.asarray(got[i]).astype(np.float32), np.asarray(want[i])
+        )
+
+
+@pytest.mark.parametrize(
+    "t,ok",
+    [(128, True), (192, True), (64, True), (480, True), (512, True), (200, False),
+     (640, False)],
+)
+def test_fold_supported_ragged(t, ok):
+    assert mrp.fold_supported(t, TOPK, SLOTS, ragged=True) is ok
+    if t % 128:
+        assert not mrp.fold_supported(t, TOPK, SLOTS)

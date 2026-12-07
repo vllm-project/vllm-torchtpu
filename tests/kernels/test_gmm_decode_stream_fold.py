@@ -136,6 +136,70 @@ def test_fold_rcap():
     assert r3 is not None and r4 is not None and r4 <= r3
 
 
+@pytest.mark.parametrize(
+    "num_tokens,share,slots,rcap,nan_row",
+    [
+        (192, 0.2, 3, 256, 150),  # 128 + 64 gather tiles; NaN in the short tile
+        (192, 0.5, 3, 512, None),  # > 256 routed rows, cap below T * topk
+        (192, 0.12, 2, 768, None),  # all rows in VMEM
+        (320, 0.12, 3, 256, None),  # 128 + 128 + 64
+        (64, 0.3, 3, 256, 7),  # small-m plan (mcap 80): one short tile
+        (96, 0.3, 3, 384, None),  # small-m plan (mcap 112): one short tile
+    ],
+)
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_ragged_matches_unfolded(
+    num_tokens, share, slots, rcap, nan_row, overlap
+):
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED: buckets that are not a multiple of
+    the 128-row (or small-m mcap) gather tile give the unfolded result bit
+    for bit."""
+    topk = 4
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, topk, 11, share)
+    assert valid <= rcap
+    hidden = jax.random.uniform(
+        jax.random.key(9), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    if nan_row is not None:
+        hidden = hidden.at[nan_row, 5].set(jnp.nan)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
+    w1, w2, s1, s2 = wts
+    rev_t = jnp.asarray(revert.reshape(num_tokens, topk).T)
+    for rev in (jnp.asarray(revert), rev_t):  # flat and [topk, T] tables
+        out = S.gmm_decode_stream_fold(
+            hidden, rev, jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+            w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+            fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
+            interpret=True, overlap=overlap,
+        )
+        out = np.asarray(out.astype(jnp.float32))
+        assert np.isfinite(out).all()
+        np.testing.assert_array_equal(out, ref)
+
+
+def test_fold_rcap_ragged():
+    """The ragged gate opens 16-row-tile buckets; buckets already folded
+    keep their cap."""
+    assert S.fold_rcap(192, 4, K, F, K, CHUNK, 3) is None
+    assert S.fold_rcap(192, 4, K, F, K, CHUNK, 3, ragged=True) == 768
+    assert S.fold_rcap(192, 4, K, F, K, CHUNK, 3, 256, ragged=True) == 256
+    assert S.fold_rcap(200, 4, K, F, K, CHUNK, 3, ragged=True) is None
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3, ragged=True) is None  # 192 rows
+    for t in (128, 256):
+        assert S.fold_rcap(t, 4, K, F, K, CHUNK, 3, ragged=True) == S.fold_rcap(
+            t, 4, K, F, K, CHUNK, 3
+        )
+    # Served shape (MiniMax M3 EP8 decode, stream 1536:3): T=192 keeps all
+    # 768 routed rows in VMEM (less than T=256's 1024).
+    served = (4, 6144, 3072, 6144, 1536, 3)
+    assert S.fold_rcap(192, *served) is None
+    assert S.fold_rcap(192, *served, ragged=True) == 768
+    assert S.fold_vmem_bytes(192, 6144, 3072, 6144, 1536, 3, 128, 768) < (
+        S.fold_vmem_bytes(256, 6144, 3072, 6144, 1536, 3, 128, 1024)
+    )
+
+
 def test_fused_moe_func_fold_wiring(monkeypatch):
     """fused_moe_func with TPU_MOE_DECODE_STREAM_FOLD_COMBINE on an EP one-hot
     step routes through the folded kernel (CPU: interpret, TPU-only gates
@@ -284,6 +348,118 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "384")
     assert plan(384) == (1536, 3, 256) and plan(512) is None
+
+
+def test_fold_plan_ragged_gate(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_RAGGED opens 192 (and, with the larger
+    bucket gate, 288-480) at the served shapes; the folded buckets keep
+    their plan, and off it stays as before."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", "1536:3@2048")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    real_bounded = M._use_bounded_onehot
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 16
+    w1 = jax.ShapeDtypeStruct((g, k, 2 * f), fp4)
+    w2 = jax.ShapeDtypeStruct((g, f, k), fp4)
+    s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
+
+    def plan(t):
+        return M._stream_fold_plan(
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
+            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048, tc_shared=False,
+        )
+
+    folded = {t: plan(t) for t in (128, 256, 384, 512)}
+    ragged = (192, 288, 320, 352, 448, 480)
+    monkeypatch.delenv("TPU_MOE_DECODE_STREAM_FOLD_RAGGED", raising=False)
+    assert all(plan(t) is None for t in ragged)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_RAGGED", "192")
+    assert plan(192) == (1536, 3, 768)
+    assert plan(288) is None
+    assert {t: plan(t) for t in folded} == folded
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_RAGGED", "1")
+    assert plan(192) == (1536, 3, 768)
+    assert all(plan(t) == (1536, 3, 512) for t in ragged[1:])
+    assert {t: plan(t) for t in folded} == folded
+    assert plan(200) is None
+    # The real bounded one-hot gate refuses T=192 (not whole lanes, <= 256
+    # tokens); the ragged fold still plans it (route-plan path), off it stays
+    # unfolded.
+    monkeypatch.setattr(M, "_use_bounded_onehot", real_bounded)
+    assert not real_bounded(192, 768, jax.ShapeDtypeStruct((192, k), jnp.bfloat16))
+    assert plan(192) == (1536, 3, 768)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_RAGGED", "")
+    assert plan(192) is None
+
+
+@pytest.mark.parametrize("route_plan", [True, False])
+@pytest.mark.parametrize("skip_padded", [True, False])
+@pytest.mark.parametrize("num_tokens,fold_spec", [(192, "1"), (192, "256"), (320, "1")])
+def test_fused_moe_func_fold_ragged_bitwise(
+    monkeypatch, route_plan, skip_padded, num_tokens, fold_spec
+):
+    """fused_moe_func at a ragged bucket: TPU_MOE_DECODE_STREAM_FOLD_RAGGED on
+    gives the unfolded path's output bit for bit. The route-plan path folds
+    (fold_plan metadata); the XLA path has no bounded one-hot kernels at
+    these shapes, so it keeps the dense one-hot permute and drops the fold."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("the unfolded reference runs TPU-only kernels (one-hot permute)")
+    import functools
+
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", fold_spec)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", route_plan)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    interpret = jax.default_backend() != "tpu"
+    calls = []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=interpret)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: calls.append(1) or fold(*a, **k)
+    )
+    monkeypatch.setattr(
+        mrp, "fold_plan", functools.partial(mrp.fold_plan, interpret=interpret)
+    )
+    monkeypatch.setattr(
+        mrp, "route_plan", functools.partial(mrp.route_plan, interpret=interpret)
+    )
+    topk, ep = 4, 4
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(13)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    w[-num_tokens // 4 :] = 0  # padded tokens
+    hidden = jax.random.uniform(
+        jax.random.key(8), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run(ragged):
+        monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_RAGGED", ragged)
+        M.fused_moe_func.clear_cache()  # flags are read at trace time
+        return np.asarray(M.fused_moe_func(
+            hidden, w1, w2, s1, s2, None, None,
+            jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+            experts_start=jnp.asarray(G, jnp.int32), topk=topk,
+            activation="swigluoai", use_ep=True, use_sparse_core=True,
+            onehot_moe_permute_threshold=2048, skip_padded_tokens=skip_padded,
+        ).astype(jnp.float32))
+
+    want = run("")
+    assert not calls, "off: the ragged bucket must stay unfolded"
+    got = run(str(num_tokens))
+    assert bool(calls) == route_plan, "the folded kernel runs on the route-plan path only"
+    assert np.isfinite(got).all() and np.abs(got).max() > 0
+    np.testing.assert_array_equal(got, want)
 
 
 def test_fold_overlap_env(monkeypatch):
