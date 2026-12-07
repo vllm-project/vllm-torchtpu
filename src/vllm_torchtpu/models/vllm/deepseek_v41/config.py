@@ -31,6 +31,10 @@ class MoEBackend(StrEnum):
 # one decode step selects together sit on different ranks (see the file's
 # "meta"). Applied router-ordered, so it costs nothing per step.
 EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode"
+# The same permutation with each rank's 4 most selected experts copied onto 4
+# spare slots of other ranks; only the push build picks copies (its
+# `replica_slots`), so it is the default there.
+EP8_PUSH_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode_r4"
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,8 @@ class DeepseekV41Config:
 def default_expert_layout(
     policy: DeepseekV41Config, config: "VllmConfig"
 ) -> str | None:
-    """EP8_EXPERT_LAYOUT for the topology it was fitted for, else None.
+    """EP8_PUSH_EXPERT_LAYOUT (push build) or EP8_EXPERT_LAYOUT for the
+    topology they were fitted for, else None.
 
     Only the fused EP op is router-ordered (DeepseekV41MoE); Dynamic EPLB owns
     the layout when it is on; and every case verify_and_update_config refuses
@@ -137,12 +142,17 @@ def default_expert_layout(
     )
     if not fits:
         return None
+    layout = (
+        EP8_PUSH_EXPERT_LAYOUT
+        if envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+        else EP8_EXPERT_LAYOUT
+    )
     logger.info_once(
         "[DSV41] expert_layout defaults to %s (fused_ep_w4a8 at EP8; "
         'expert_layout="contiguous" keeps the checkpoint blocks)',
-        EP8_EXPERT_LAYOUT,
+        layout,
     )
-    return EP8_EXPERT_LAYOUT
+    return layout
 
 
 def validate_environment(policy: DeepseekV41Config) -> None:
@@ -280,7 +290,13 @@ def verify_and_update_config(config: "VllmConfig") -> None:
         # Resolve and parse now, so a bad name or table fails at configuration
         # rather than inside a worker's weight load. The policy's value, not
         # the published one: a default is not published yet.
-        expert_placement.load_layout(policy.expert_layout)
+        layout = expert_placement.load_layout(policy.expert_layout)
+        if layout.target.replicas and envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
+            raise ValueError(
+                f"deepseek_v41.expert_layout {policy.expert_layout} has replica "
+                "slots, which only the push build serves: set "
+                "MOE_FUSED_EP_KERNEL_IMPL=push"
+            )
     if policy.execution == ExecutionMode.CED:
         if parallel.prefill_context_parallel_size != 1:
             raise ValueError("CED requires prefill-context-parallel-size=1")

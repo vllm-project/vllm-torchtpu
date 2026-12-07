@@ -55,6 +55,15 @@ the model permutes its router's output rows (gate weight, score bias, hash
 table values) into slot order as they load (`router_order`), so the router
 scores slot ids directly and no slot table is consulted in the forward.
 
+A layout file may also declare `"replicas": R` in the fused EP kernel's
+replica form (kernels/experimental/push_fused_moe/plan_kernel.replica_layout):
+`slots` = experts / shards + R, every rank's first experts / shards slots
+are primaries (each expert exactly once over the ranks), its last R primary
+slots its hot experts, and spare slot k of rank r holds a copy of hot slot k
+of rank (r - 1 - k) % shards. Router-ordered, such a layer orders its router
+by the primaries and records R (`replica_slots`); the fused EP kernel then
+picks a copy per step itself, after its routing exchange.
+
 What follows from a placed layer, all decided at load:
   * the layer's expert map puts expert `ranks[r][j]` in slot j of rank r, so
     vLLM's weight loader and the fetch-time expert filter load exactly those
@@ -110,6 +119,8 @@ EXPERT_SLOT_ATTR = "_tpu_expert_slot"
 LAYOUT_KEY_ATTR = "_tpu_layout_key"
 # The layer attribute a router-ordered layer's slot order is registered under.
 ROUTER_ORDER_ATTR = "_tpu_router_order"
+# The spare slots per rank of a router-ordered layer in the replica form.
+REPLICA_SLOTS_ATTR = "_tpu_replica_slots"
 # Set while a model that permutes its routers builds its MoE layers.
 _ROUTER_ORDERED = threading.local()
 
@@ -140,7 +151,8 @@ class Group:
     does not list (Dynamic EPLB's blind default), used only when
     `blind_fallback` is set. `replica_cap` fixes the slot table's width so a
     re-layout can give an expert more copies without changing a shape; None
-    takes the most copies any expert has.
+    takes the most copies any expert has. `replicas` > 0 marks a static
+    layout in the kernel's replica form (module docstring).
     """
 
     experts: int
@@ -151,6 +163,7 @@ class Group:
     replica_cap: int | None = None
     layers: dict[int, tuple[tuple[int, ...], ...]] | None = None
     blind_fallback: bool = True
+    replicas: int = 0
 
     def group(self, name: str) -> "Group | None":
         return self if name == TARGET else None
@@ -291,6 +304,9 @@ def _parse_group(table: dict, source: str, what: str, shards: int | None) -> Gro
         layers[int(key)] = ranks
     if slots is None:
         slots = experts // shards
+    replicas = int(table.get("replicas", 0))
+    if replicas:
+        _check_replica_form(layers, experts, shards, slots, replicas, source, what)
     return Group(
         experts=experts,
         shards=shards,
@@ -300,7 +316,47 @@ def _parse_group(table: dict, source: str, what: str, shards: int | None) -> Gro
         replica_cap=None,
         layers=layers,
         blind_fallback=False,
+        replicas=replicas,
     )
+
+
+def _check_replica_form(layers, experts, shards, slots, replicas, source, what):
+    """A `replicas` layout: primaries hold each expert once, and spare slot k
+    of rank r copies hot slot k of rank (r - 1 - k) % shards."""
+    primaries = experts // shards
+    # The kernel's copy-choice flags are one 128-lane row of shards x replicas.
+    if (
+        slots != primaries + replicas
+        or not 0 < replicas < shards
+        or shards * replicas > 128
+    ):
+        raise ValueError(
+            f"expert layout {source}: {what} replicas={replicas} needs "
+            f"{primaries} + replicas slots per rank, replicas < {shards} ranks "
+            f"and {shards} x replicas <= 128; the table has {slots} slots"
+        )
+    if 2 * replicas > primaries:
+        raise ValueError(
+            f"expert layout {source}: {what} replicas={replicas} needs as many "
+            f"hot primary slots before the copies ({primaries} primaries)"
+        )
+    for key, ranks in layers.items():
+        if sorted(e for held in ranks for e in held[:primaries]) != list(
+            range(experts)
+        ):
+            raise ValueError(
+                f"expert layout {source}: {what} layer {key}: the primary slots "
+                "must hold every expert exactly once"
+            )
+        for r, held in enumerate(ranks):
+            for k in range(replicas):
+                owner = ranks[(r - 1 - k) % shards]
+                if held[primaries + k] != owner[primaries - replicas + k]:
+                    raise ValueError(
+                        f"expert layout {source}: {what} layer {key}: spare slot "
+                        f"{k} of rank {r} must copy hot slot {k} of rank "
+                        f"{(r - 1 - k) % shards}"
+                    )
 
 
 def parse(table: dict, source: str = "<dict>") -> Placement:
@@ -605,12 +661,20 @@ def apply_to_layer(layer) -> bool:
     router_ordered = (
         not dynamic
         and getattr(_ROUTER_ORDERED, "on", False)
-        and group.slots * shards == experts
+        and (group.slots * shards == experts or group.replicas)
     )
     if router_ordered:
         # Slot r * slots + j holds expert ranks[r][j]: the model's router rows
-        # are permuted into this order at load, so ids need no mapping.
-        setattr(layer, ROUTER_ORDER_ATTR, tuple(e for held in ranks for e in held))
+        # are permuted into this order at load, so ids need no mapping. With
+        # replicas the router orders the primaries; the kernel places the rest.
+        primaries = experts // shards
+        setattr(
+            layer,
+            ROUTER_ORDER_ATTR,
+            tuple(e for held in ranks for e in held[:primaries]),
+        )
+        if group.replicas:
+            setattr(layer, REPLICA_SLOTS_ATTR, group.replicas)
     else:
         layer.register_buffer(
             EXPERT_SLOT_ATTR,
@@ -627,7 +691,10 @@ def apply_to_layer(layer) -> bool:
         group_name,
         "dynamic EPLB"
         if dynamic
-        else ("static, router-ordered" if router_ordered else "static"),
+        else (
+            ("static, router-ordered" if router_ordered else "static")
+            + (f", {group.replicas} replica slots" if group.replicas else "")
+        ),
         f", initial layout {configured_value()}" if static_ranks is not None else "",
         rank,
         group.shards,
@@ -658,9 +725,16 @@ def router_ordered_layouts():
 
 
 def router_order(layer) -> tuple[int, ...] | None:
-    """The expert each slot r * slots + j of a router-ordered layer holds, or
-    None for a layer that is not router-ordered."""
+    """The expert each router id of a router-ordered layer stands for (slot
+    r * slots + j of a permutation; primary j of rank r in the replica form),
+    or None for a layer that is not router-ordered."""
     return getattr(layer, ROUTER_ORDER_ATTR, None)
+
+
+def replica_slots(layer) -> int:
+    """The spare slots per rank a router-ordered layer in the replica form
+    passes the fused EP kernel (`replica_slots`); 0 otherwise."""
+    return getattr(layer, REPLICA_SLOTS_ATTR, 0)
 
 
 def applied_layers() -> dict[tuple[str, int], object]:

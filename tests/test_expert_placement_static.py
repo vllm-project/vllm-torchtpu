@@ -267,6 +267,82 @@ def test_replicas_keep_the_slot_table_inside_the_context(tmp_path, monkeypatch):
     assert expert_placement.expert_slot_table(layer) is not None
 
 
+# 16 experts over 4 ranks, 1 replica slot: each rank's last primary is its hot
+# expert, and its spare slot copies the hot expert of rank (r - 1) % 4.
+_REPLICA_RANKS = [
+    [0, 1, 2, 3, 15],
+    [4, 5, 6, 7, 3],
+    [8, 9, 10, 11, 7],
+    [12, 13, 14, 15, 11],
+]
+
+
+def _replica_table(ranks=_REPLICA_RANKS):
+    return {
+        "experts": 16,
+        "shards": 4,
+        "slots": 5,
+        "replicas": 1,
+        "layers": {"3": ranks},
+    }
+
+
+def test_replica_form_parses_and_records_its_replicas():
+    p = expert_placement.parse(_replica_table())
+    assert p.target.replicas == 1 and p.slots(3) == 5
+    assert p.target.expert_map(1, layer=3)[3] == 4  # rank 1's copy of expert 3
+
+
+@pytest.mark.parametrize(
+    "ranks,match",
+    [
+        # Spare slot of rank 1 copies rank 0's hot slot: 3, not 2.
+        (
+            [
+                [0, 1, 2, 3, 15],
+                [4, 5, 6, 7, 2],
+                [8, 9, 10, 11, 7],
+                [12, 13, 14, 15, 11],
+            ],
+            "spare slot 0 of rank 1",
+        ),
+        # Expert 3 twice among the primaries, expert 7 missing.
+        (
+            [
+                [0, 1, 2, 3, 15],
+                [4, 5, 6, 3, 7],
+                [8, 9, 10, 11, 3],
+                [12, 13, 14, 15, 11],
+            ],
+            "primary slots",
+        ),
+    ],
+)
+def test_replica_form_is_checked(ranks, match):
+    with pytest.raises(ValueError, match=match):
+        expert_placement.parse(_replica_table(ranks))
+
+
+def test_replica_form_is_router_ordered_with_its_replica_slots(tmp_path, monkeypatch):
+    path = tmp_path / "replica_form.json"
+    path.write_text(json.dumps(_replica_table()))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+    layer = _fake_layer("model.layers.3.ffn.experts", rank=1, experts=16, shards=4)
+    with expert_placement.router_ordered_layouts():
+        assert expert_placement.apply_to_layer(layer)
+    assert expert_placement.expert_slot_table(layer) is None
+    assert expert_placement.router_order(layer) == tuple(range(16))
+    assert expert_placement.replica_slots(layer) == 1
+    assert layer.local_num_experts == 5
+    assert expert_placement.fetch_filter_ids(
+        "layers.3.ffn.experts.0.w1.weight", 1
+    ) == frozenset({4, 5, 6, 7, 3})
+    outside = _fake_layer("model.layers.3.ffn.experts", rank=1, experts=16, shards=4)
+    assert expert_placement.apply_to_layer(outside)
+    assert expert_placement.replica_slots(outside) == 0
+    assert expert_placement.expert_slot_table(outside) is not None
+
+
 def test_contiguous_selects_no_layout(monkeypatch):
     monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
     config = SimpleNamespace(

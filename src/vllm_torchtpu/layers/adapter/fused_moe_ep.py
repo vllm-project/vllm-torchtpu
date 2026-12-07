@@ -229,6 +229,7 @@ def _build_op(
     split_exchange=False,
     shared_limit: float | None = None,
     shared_output_scale: float | None = None,
+    replica_slots: int = 0,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -250,6 +251,8 @@ def _build_op(
     (push only), and the op returns (routed, shared); with
     `shared_output_scale` as well it returns the one output shared + routed *
     shared_output_scale, the MoE runner's combine of the two.
+    `replica_slots` (push only) is a router-ordered replica layout's spare
+    slots per rank (expert_placement.replica_slots).
     """
     from vllm_torchtpu.compilation.moe_preprocessing import prepare_moe_preprocessing
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
@@ -292,6 +295,10 @@ def _build_op(
             impl_kw.update(sc_prepush=1, height_rungs_override=2)
         if envs.MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT and shared_limit is not None:
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
+        if replica_slots:
+            impl_kw["replica_slots"] = int(replica_slots)
+    elif replica_slots:
+        raise ValueError("a replica expert layout needs MOE_FUSED_EP_KERNEL_IMPL=push")
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
 
@@ -1019,8 +1026,9 @@ def prebuild_fused_moe_ep(
     # derive from the global weight, so requiring the gate width to match it is
     # the same check the kernel would make if it made one.
     placed = expert_placement.expert_slot_table(layer)
+    replica_slots = expert_placement.replica_slots(layer)
     if placed is None:
-        if layer.global_num_experts != local_experts * ep:
+        if layer.global_num_experts + ep * replica_slots != local_experts * ep:
             logger.warning_once(
                 "Fused EP MoE not engaged: the kernel needs one equal contiguous "
                 "expert block per shard, but %d global experts over ep=%d does "
@@ -1091,12 +1099,13 @@ def prebuild_fused_moe_ep(
         split_exchange=bool(getattr(layer, SPLIT_EXCHANGE_MOE_ATTR, False)),
         shared_limit=shared_limit,
         shared_output_scale=shared_output_scale,
+        replica_slots=replica_slots,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "
         "act=%s scoring=%s score_bias=%s hash_routing=%s routed_scale=%s "
-        "token_replica_groups=%s expert_slot=%s",
+        "token_replica_groups=%s expert_slot=%s replica_slots=%d",
         hidden,
         inter,
         local_experts,
@@ -1114,6 +1123,7 @@ def prebuild_fused_moe_ep(
         routed_scale,
         token_replica_groups,
         None if placed is None else tuple(placed.shape),
+        replica_slots,
     )
     # The chunked path stops applying the moment this arms, and would not say
     # so on its own: the fused call returns before `apply_monolithic` reaches

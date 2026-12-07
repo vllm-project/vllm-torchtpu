@@ -11,6 +11,7 @@ import pytest
 from vllm_torchtpu import envs, expert_placement
 from vllm_torchtpu.models.vllm.deepseek_v41.config import (
     EP8_EXPERT_LAYOUT,
+    EP8_PUSH_EXPERT_LAYOUT,
     DeepseekV41Config,
     ExecutionMode,
     MoEBackend,
@@ -267,12 +268,33 @@ def _ep8(cfg, dp=8, experts=384, layers=40, pcp=1):
 
 def test_fused_ep_at_ep8_defaults_to_the_shipped_decode_layout(monkeypatch):
     monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", None)
     cfg = _ep8(config(execution="ced", moe="fused_ep_w4a8"))
     verify_and_update_config(cfg)
     assert cfg.additional_config["deepseek_v41"]["expert_layout"] == EP8_EXPERT_LAYOUT
     placement = expert_placement.static_placement(cfg)
     assert placement.target.shards == 8 and placement.target.slots == 48
     assert sorted(placement.target.layers) == list(range(40))
+
+
+def test_the_push_build_defaults_to_the_replica_layout(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", "push")
+    cfg = _ep8(config(execution="ced", moe="fused_ep_w4a8"))
+    verify_and_update_config(cfg)
+    layout = cfg.additional_config["deepseek_v41"]["expert_layout"]
+    assert layout == EP8_PUSH_EXPERT_LAYOUT
+    placement = expert_placement.static_placement(cfg)
+    assert placement.target.replicas == 4 and placement.target.slots == 52
+    assert sorted(placement.target.layers) == list(range(40))
+
+
+def test_a_replica_layout_needs_the_push_build(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", None)
+    cfg = _ep8(config(moe="fused_ep_w4a8", expert_layout=EP8_PUSH_EXPERT_LAYOUT))
+    with pytest.raises(ValueError, match="MOE_FUSED_EP_KERNEL_IMPL=push"):
+        verify_and_update_config(cfg)
 
 
 @pytest.mark.parametrize(
