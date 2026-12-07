@@ -64,6 +64,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
+    from vllm_torchtpu.distributed.kv_transfer.raiden.ici_transport import IciTransport
+
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
@@ -1103,6 +1105,11 @@ class TPURaidenConnectorScheduler:
     def _validate_load_params(
         self, request: "Request", params: dict[str, Any]
     ) -> str | None:
+        if (
+            params.get("src_transport", "raiden")
+            != tpu_envs.TPU_KV_RESHARD_TRANSPORT.lower()
+        ):
+            return "Stage-3 source and destination selected different KV transports"
         leaked = sorted(_STAGE3_LEGACY_ROUTING_FIELDS.intersection(params))
         if leaked:
             return (
@@ -1948,6 +1955,8 @@ class TPURaidenConnectorScheduler:
             "dst_tp_size": _raiden_dst_shards(),
             "dst_dcp_size": _raiden_dst_dcp_size(self.vllm_config),
         }
+        if tpu_envs.TPU_KV_RESHARD_TRANSPORT.lower() == "ici":
+            params["src_transport"] = "ici"
         if self._send_completion_enabled:
             params["kv_transfer_pending"] = True
         if _use_raiden_glm_admission() and params["dst_dcp_size"] > 1:
@@ -2005,6 +2014,7 @@ class TPURaidenConnectorWorker:
     # on `TPUConnector` on workers so `TpuKVConnectorStats` remains available
     # for `TPUModelRunner` stage timings on every TP rank.
     owns_raiden_telemetry_drain: bool = True
+    _ici: "IciTransport | None" = None
 
     def __init__(self, vllm_config: VllmConfig):
         self.vllm_config = vllm_config
@@ -2213,9 +2223,45 @@ class TPURaidenConnectorWorker:
             return
         if admission == "TPU_RAIDEN_GLM_ADMISSION":
             self._admit_raiden_glm_kv_cache(runner)
+            if tpu_envs.TPU_KV_RESHARD_TRANSPORT.lower() == "ici" and self._ici is None:
+                self._init_ici_transport()
             return
         assert admission == "TPU_RAIDEN_DSV4_ADMISSION"
         self._admit_raiden_dsv4_kv_cache(runner)
+
+    def _init_ici_transport(self) -> None:
+        from vllm_torchtpu.distributed.ici_world import get_ici_world
+        from vllm_torchtpu.distributed.kv_transfer.raiden.ici_transport import (
+            IciTransport,
+        )
+
+        world = get_ici_world()
+        pc = self.vllm_config.parallel_config
+        shard = self._local_raiden_transfer_rank()
+        if (
+            world.engine_size != int(pc.data_parallel_size) * self.tp_size
+            or world.engine_rank != self.dp_rank * self.tp_size + shard
+            or self._raiden_transfer_parallelism() != self.tp_size
+        ):
+            raise ValueError("ICI world rank or width differs from the Raiden shard")
+        assert self._raiden_layout_fingerprint is not None
+        self._ici = IciTransport(
+            world,
+            self._raiden_manifest,
+            self._raiden_layout_fingerprint,
+            shard,
+            int(pc.decode_context_parallel_size),
+            int(pc.cp_kv_cache_interleave_size),
+            int(self.vllm_config.cache_config.block_size),
+            (
+                self._raiden_work_unit_fields(shard)["job_name"],
+                self._raiden_engine_id(),
+                self.dp_rank,
+            ),
+            self.is_producer,
+            dist_utils.get_stage3_registration_wait_s(),
+            dist_utils.get_p2p_wait_pull_timeout(),
+        )
 
     def _require_reshard_controller_address(self) -> str:
         """Hosts the reshard store if asked and returns this rank's controller."""
@@ -2532,20 +2578,29 @@ class TPURaidenConnectorWorker:
             raise ValueError(
                 f"{supported}; got prefill_context_parallel_size={pcp_size}"
             )
+        # Each ICI DP replica publishes a separate source registration; the
+        # two TP/DCP workers of that replica own the two KV shards.
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        ici_dp = tpu_envs.TPU_KV_RESHARD_TRANSPORT.lower() == "ici" and (
+            dp_size,
+            tp_size,
+            dcp_size,
+        ) == (4, 2, 2)
         if self.is_producer:
-            if dp_size != 1:
+            if dp_size != 1 and not ici_dp:
                 raise ValueError(
                     f"{supported}; got producer "
                     f"tensor_parallel_size={tp_size}, "
                     f"data_parallel_size={dp_size}"
                 )
             if int(parallel_config.decode_context_parallel_size) > 1:
-                return self._glm_dcp_producer_topology(supported)
+                return ("dp4" if ici_dp else "") + self._glm_dcp_producer_topology(
+                    supported
+                )
             if _raiden_dst_dcp_size(self.vllm_config) > 1:
                 self._validate_glm_dcp_destination(supported)
             return f"tp{tp_size}_prefill"
-        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
-        if tp_size > 1 and dcp_size == tp_size and dp_size == 1:
+        if tp_size > 1 and dcp_size == tp_size and (dp_size == 1 or ici_dp):
             # Every TP worker holds one DCP shard of the token positions, so
             # it must be the DCP rank its producer spans are routed to.
             from vllm_torchtpu.distributed.dcp import get_dcp_rank
@@ -2555,7 +2610,7 @@ class TPURaidenConnectorWorker:
                     "Raiden GLM DCP decode requires dcp_rank == tp_rank: "
                     f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}"
                 )
-            return f"tp{tp_size}dcp{dcp_size}_decode"
+            return ("dp4" if ici_dp else "") + f"tp{tp_size}dcp{dcp_size}_decode"
         if tp_size != 1:
             raise ValueError(
                 f"{supported}; got consumer "
@@ -3783,7 +3838,9 @@ class TPURaidenConnectorWorker:
             if registration.expiration_time <= now
         ]
         for req_id in expired_terminal_req_ids:
-            self._stage3_terminal_sends.pop(req_id, None)
+            expired = self._stage3_terminal_sends.pop(req_id)
+            if self._ici is not None:
+                self._ici.forget_retirement(req_id, expired.uuid)
             self._stage3_reported_sends.discard(req_id)
             self._stage3_prune_state_send_tracking(req_id)
 
@@ -4810,6 +4867,10 @@ class TPURaidenConnectorWorker:
             self._stage3_load_start_times[destination_req_id] = time.perf_counter()
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
+            if self._ici is not None:
+                self._ici.submit(destination_req_id, req_meta)
+                self._stage3_controller_accepted.add(destination_req_id)
+                continue
             if (
                 synchronous
                 and self._stage3_sharded_consumer()
@@ -5827,6 +5888,21 @@ class TPURaidenConnectorWorker:
         if not self.is_producer and not self._stage3_sharded_consumer():
             self._drain_stage3_submit_outcomes()
         done_sending, done_recving, failed_recving = engine.poll_stats()
+        if self._ici is not None:
+            if self.is_producer:
+                sent = self._ici.poll_send(
+                    self._stage3_registered_sends,
+                    self._stage3_terminal_cleanup.keys()
+                    | self._stage3_terminal_sends.keys()
+                    | self._stage3_send_outcomes.keys(),
+                )
+                done_sending = [*done_sending, *sent]
+            else:
+                done, failed = self._ici.poll_receive(
+                    self._stage3_finished_loads_pending_cleanup
+                )
+                done_recving = [*done_recving, *done]
+                failed_recving = [*failed_recving, *failed]
         sender_failures: set[str] = set()
         cancelled_sends: set[str] = set()
         if self.is_producer:
@@ -6071,7 +6147,9 @@ class TPURaidenConnectorWorker:
                 # registration. Empty ranks do not issue an early global
                 # release. Active ranks may race the idempotent aggregate
                 # cleanup RPC after genuine native completion.
-                if force_release:
+                if self._ici is not None and self._ici.sent(req_id, registration.uuid):
+                    self._ici.retire(req_id, registration.uuid, facade)
+                elif force_release:
                     with TraceAnnotation(
                         "KV_Cache_Prefill_Send_Complete",
                         uuid=registration.uuid,

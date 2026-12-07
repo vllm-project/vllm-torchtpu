@@ -206,7 +206,7 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
 
     With MOE_FUSED_EP_SORTED_GATHER the mesh stays in rank order too, and the
     activation all-gather gets the device-id order on its own instead; see
-    `ep_sorted_gather_group`.
+    `ep_sorted_gather`.
     """
     if len(set(device_ids)) != len(device_ids):
         raise RuntimeError(
@@ -251,10 +251,10 @@ def ep_mesh_index() -> int | None:
     return _ep_mesh_order(device_ids).index(ranks.index(_get_current_global_rank()))
 
 
-def ep_sorted_gather_group() -> tuple[Any, tuple[int, ...]] | None:
-    """A process group over the EP ranks in ascending device-id order.
+def ep_sorted_gather() -> tuple[Any, tuple[int, ...]] | None:
+    """An all-gather over the EP ranks in ascending device-id order.
 
-    Returns (group, positions), where positions[i] is the group rank of EP
+    Returns (gather, positions), where positions[i] is the group rank of EP
     rank i, or None when EP is off. An all-gather over this group is the
     SparseCore gather the device-id ordered EP mesh got its N-dimensional
     algorithm from, while the Pallas kernels around it keep a rank-ordered
@@ -277,17 +277,15 @@ def ep_sorted_gather_group() -> tuple[Any, tuple[int, ...]] | None:
     if cached is not None:
         return cached
     order = tuple(sorted(range(len(ranks)), key=device_ids.__getitem__))
-    # sort_ranks=False, or new_group sorts the list back into global-rank
-    # order and the gather comes out in rank order again.
-    pg = torch.distributed.new_group([ranks[e] for e in order], sort_ranks=False)
+    gather = group.device_communicator.ordered_gather([ranks[e] for e in order])
     positions = tuple(order.index(e) for e in range(len(ranks)))
     logger.info(
         "Built EP sorted-gather group | device_ids=%s | ep_rank_order=%s",
         [device_ids[e] for e in order],
         order,
     )
-    _SORTED_GATHER_CACHE[key] = (pg, positions)
-    return pg, positions
+    _SORTED_GATHER_CACHE[key] = (gather, positions)
+    return gather, positions
 
 
 def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:

@@ -719,6 +719,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.utils.system_utils import set_env_var
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
+    from vllm_torchtpu.distributed.ici_world import ici_placement, ici_transport_enabled
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -735,6 +736,8 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         with exclusive_spawn(pc.local_world_size):
             binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
             env = binding.as_env()
+            if ici_transport_enabled():
+                env.update(ici_placement(vllm_config, rank).worker_env())
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on
             # different chips; TorchTPU reads TPU_VISIBLE_DEVICES at import,
@@ -756,10 +759,10 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
                 "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
                 "init_local_rank=%d)",
-                binding.rank,
-                binding.local_rank,
-                binding.world_size,
-                binding.local_world_size,
+                int(env["RANK"]),
+                int(env["LOCAL_RANK"]),
+                int(env["WORLD_SIZE"]),
+                int(env["LOCAL_WORLD_SIZE"]),
                 rank,
                 local_rank,
                 binding.dp_rank,

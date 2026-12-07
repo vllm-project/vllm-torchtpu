@@ -20,7 +20,7 @@ the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -155,6 +155,22 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
+
+    def all_to_all(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm_torchtpu.distributed.collectives import _all_to_all
+
+        return _all_to_all(x, self.device_group)
+
+    def ordered_gather(self, ranks: Sequence[int]) -> Callable:
+        """Build the EP activation gather in its requested rank order."""
+        from torch.distributed import _functional_collectives as funcol
+
+        group = torch.distributed.new_group(list(ranks), sort_ranks=False)
+
+        def gather(x: torch.Tensor) -> torch.Tensor:
+            return funcol.wait_tensor(funcol.all_gather_tensor(x, 0, group))
+
+        return gather
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
