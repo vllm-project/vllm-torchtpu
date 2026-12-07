@@ -698,8 +698,9 @@ class TestEngramModule:
         assert torch.all(engram._host_scale[:3] == 129)
         assert engram._host_scale_buf[3].item() == common_engram._INVALID_SCALE
         staged_raw_3 = engram._staged_by_tokens[3]
-        assert staged_raw_3.shape == (3 * (cols * dim // 4 + 1),)
-        assert engram._active_raw.shape == (3, cols * dim // 4 + 1)
+        # The upload slot is the [tokens, words] tensor the stage reads.
+        assert staged_raw_3.shape == (3, cols * dim // 4 + 1)
+        assert engram._active_raw is staged_raw_3
 
         # Repeated calls alternate the two immutable DMA destinations.
         engram.prepare_embeddings(hash_ids_partial)

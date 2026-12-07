@@ -271,7 +271,7 @@ def test_engram_prepare_embeddings_branching(monkeypatch: pytest.MonkeyPatch):
         engram._host_scale_buf.data_ptr()
         == engram._host_packed_buf.data_ptr() + 5 * cols * dim
     )
-    staged_5 = engram._staged_by_tokens[5]
+    staged_5 = engram._staged_by_tokens[5].reshape(-1)
     assert torch.equal(staged_5[:60], engram._host_raw[:5].view(-1).view(torch.int32))
     assert torch.equal(staged_5[60:], engram._host_scale_buf[:40].view(torch.int32))
     rows = Engram._ready_rows(engram, 5)

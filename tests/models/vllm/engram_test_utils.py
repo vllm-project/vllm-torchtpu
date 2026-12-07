@@ -24,12 +24,25 @@ def install_cpu_engram_transfer(monkeypatch):
             self.host = buffer.words
 
         def d2h(self):
-            self.host.copy_(self.device)
+            self.host.copy_(self.device.reshape(-1))
 
         def h2d_async(self):
-            return SimpleNamespace(wait=lambda: self.device.copy_(self.host))
+            return SimpleNamespace(
+                wait=lambda: self.device.copy_(self.host.view(self.device.shape))
+            )
 
-    monkeypatch.setattr(host_transfer, "_physical_words", lambda tensor: tensor.numel())
+    # Untiled row-major storage: the slots' host words are their logical words.
+    monkeypatch.setattr(
+        host_transfer,
+        "tpu_torch_compile",
+        SimpleNamespace(
+            get_device_layout_if_materialized=lambda tensor: (
+                list(reversed(range(tensor.dim()))),
+                [],
+                32,
+            )
+        ),
+    )
     monkeypatch.setattr(
         host_transfer, "_host_words", lambda buffer, count: buffer.words[:count]
     )

@@ -1167,9 +1167,11 @@ class Engram(upstream.Engram):
         if slots is None:
             cols, dim = self._host_raw.shape[1:]
             blocks = dim // self.embed_tokens.block_size
-            words = num_tokens * (cols * dim // 4 + -(-(cols * blocks) // 4))
+            words_per_tok = cols * dim // 4 + -(-(cols * blocks) // 4)
             device = cast(torch.Tensor, self._staged_raw).device
-            slots = [PreparedEngramUpload(words, device) for _ in range(2)]
+            # The stage reads the slot as [tokens, words] (``_staged_views``).
+            shape = (num_tokens, words_per_tok)
+            slots = [PreparedEngramUpload(shape, device) for _ in range(2)]
             uploads[num_tokens] = slots
             logger.info(
                 "[DSV41] raw_dma Engram: layer=%d tokens=%d slots=2 bytes=%d",
@@ -1217,7 +1219,10 @@ class Engram(upstream.Engram):
             raw_words_per_tok = (cols * head_dim) // 4
             scale_words_per_tok = -(-(cols * blocks) // 4)
             staged = self._staged_by_tokens[num_tokens]
-            view = staged.view(num_tokens, raw_words_per_tok + scale_words_per_tok)
+            shape = (num_tokens, raw_words_per_tok + scale_words_per_tok)
+            # An upload slot already has this shape; viewing it again would
+            # make a new tensor that the device materializes on every step.
+            view = staged if staged.shape == shape else staged.view(shape)
             if num_tokens >= 2:
                 torch._dynamo.mark_dynamic(view, 0)
             self._staged_views_by_tokens[num_tokens] = view

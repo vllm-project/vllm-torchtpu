@@ -17,21 +17,6 @@ from torch_tpu._internal.compile import tpu_torch_compile
 from tpu_sync.api.torch import raw_transfer
 
 
-def _physical_words(tensor: torch.Tensor) -> int:
-    layout = tpu_torch_compile.get_device_layout_if_materialized(tensor)
-    if layout is None:
-        raise RuntimeError("Engram raw DMA requires a materialized int32 buffer")
-    order, tiles, element_bits = layout
-    if list(order) != [0] or element_bits not in (0, 32):
-        raise NotImplementedError(f"Unsupported Engram raw int32 layout: {layout}")
-    words = tensor.numel()
-    for tile in tiles:
-        if len(tile) != 1 or tile[0] <= 0:
-            raise NotImplementedError(f"Unsupported Engram raw 1-D tile: {layout}")
-        words = -(-words // tile[0]) * tile[0]
-    return words
-
-
 def _host_words(buffer: Any, num_words: int) -> torch.Tensor:
     owner = (ctypes.c_uint8 * buffer.size_bytes).from_address(buffer.data_ptr)
     return torch.frombuffer(owner, dtype=torch.uint8)[: num_words * 4].view(torch.int32)
@@ -63,23 +48,58 @@ def _hash_layout(
 
 
 class PreparedEngramUpload:
-    """One immutable device allocation, its host storage and consumer lifetime."""
+    """One immutable device allocation, its host storage and consumer lifetime.
 
-    def __init__(self, num_words: int, device: torch.device) -> None:
+    The device tensor has ``shape`` in its own device layout, so a
+    ``[tokens, words]`` slot reaches the compiled stage as it is: a 1-D slot
+    viewed as ``[tokens, words]`` costs a relayout program on every step.
+    ``acquire()`` returns the words in logical (row-major) order; ``start()``
+    places them at their physical offsets in the DMA buffer.
+    """
+
+    def __init__(self, shape: tuple[int, ...], device: torch.device) -> None:
+        num_words = math.prod(shape)
         probe = torch.arange(num_words, dtype=torch.int32, device="cpu")
         probe.bitwise_xor_(0x13579BDF)
-        self.device = probe.to(device)
-        self.host_buffer = raw_transfer.RawHostBuffer(_physical_words(self.device) * 4)
+        self.device = probe.view(shape).to(device)
+        layout = tpu_torch_compile.get_device_layout_if_materialized(self.device)
+        if layout is None:
+            raise RuntimeError("Engram raw DMA requires a materialized int32 buffer")
+        physical_shape, permutation, padded = _hash_layout(shape, layout)
+        physical_words = math.prod(physical_shape)
+        self.host_buffer = raw_transfer.RawHostBuffer(physical_words * 4)
         self.transfer = raw_transfer.PreparedTorchRawTransfer(
             self.device, self.host_buffer, unsafe_skip_buffer_lock=False
         )
-        self.host_words = _host_words(self.host_buffer, num_words)
+        physical = _host_words(self.host_buffer, physical_words)
+        tiles = physical.numpy().reshape(physical_shape).transpose(permutation)
+        self._crop = tuple(slice(0, size) for size in shape)
+        if tiles.flags.c_contiguous and list(padded[1:]) == list(shape[1:]):
+            # Physical order is logical order: the host writes in place.
+            self.host_words = physical[:num_words]
+            self._tiles = self._padded = None
+        else:
+            self.host_words = torch.empty(num_words, dtype=torch.int32)
+            self._tiles = tiles
+            self._padded = np.zeros(padded, dtype=np.int32)
         self.transfer.d2h()
-        if not torch.equal(self.host_words, probe):
+        if not torch.equal(self._logical_from_host(), probe):
             raise RuntimeError("Engram raw layout validation failed")
         self.pending: Any = None
         self.consumers: list[torch.Tensor] = []
         self.needs_consumer = False
+
+    def _logical_from_host(self) -> torch.Tensor:
+        if self._tiles is None:
+            return self.host_words
+        np.copyto(self._padded.reshape(self._tiles.shape), self._tiles)
+        return torch.from_numpy(self._padded[self._crop].reshape(-1))
+
+    def _place_host_words(self) -> None:
+        if self._tiles is not None:
+            words = self.host_words.numpy().reshape(self._padded[self._crop].shape)
+            np.copyto(self._padded[self._crop], words)
+            np.copyto(self._tiles, self._padded.reshape(self._tiles.shape))
 
     def acquire(self) -> torch.Tensor:
         self.wait()
@@ -95,6 +115,7 @@ class PreparedEngramUpload:
         if self.needs_consumer:
             raise RuntimeError("Record the Engram consumer before overwriting its slot")
         self.release_consumers()
+        self._place_host_words()
         with torch.profiler.record_function("engram::h2d_submit"):
             self.pending = self.transfer.h2d_async()
 
