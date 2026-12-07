@@ -1409,6 +1409,11 @@ class TPUModelRunner(GPUModelRunner):
         self.mesh = self._create_mesh_for_parallelism()
         self.batch_counter = 0
         self._megakernel: Any = None
+        # q38 ix M-host (runner/w0_standin.py) and W0 (runner/w0_step.py): True
+        # while the step is an E step, which runs in the full token bucket.
+        self._w0_e_step = False
+        # Whether the megakernel slot holds an object with a per-step decide.
+        self._w0_decides = False
 
         # Hand-off between stages (TPU_PP_HANDOFF); built in capture_model,
         # where every stage reaches the same point.
@@ -4628,6 +4633,10 @@ class TPUModelRunner(GPUModelRunner):
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
         )
         self._dp_step_num_chunks = target_num_chunks
+        if self._w0_decides:
+            # q38 ix M-host / W0: the step's kind on host values; an eligible
+            # step takes the full token bucket through _dp_target_bucket.
+            self._megakernel.decide(self, scheduler_output, target_num_chunks)
         host_phases.mark("reorder_count")
         if isinstance(self._pp_wave, PPRing) and not self._pp_is_first:
             # Post this step's receives first, so the previous stage can send
@@ -6785,6 +6794,20 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu import megakernel_runtime
 
         self._megakernel = megakernel_runtime.maybe_create(self)
+        if self._megakernel is None and envs.VLLM_TPU_W0_STANDIN:
+            # q38 ix M-host: the stand-in forward (a set switch that cannot arm raises).
+            from vllm_torchtpu.runner import w0_standin
+
+            self._megakernel = w0_standin.maybe_create(self)
+        if self._megakernel is None and envs.VLLM_TPU_W0:
+            # q38 W0: the whole-step program's step model (a set switch that
+            # cannot arm raises).
+            from vllm_torchtpu.runner import w0_step
+
+            self._megakernel = w0_step.maybe_create(self)
+        # Duck-typed: the Qwen3.8 and Qwen3.5 megakernel drivers decide in
+        # try_forward and have no per-step hook.
+        self._w0_decides = bool(getattr(self._megakernel, "decides_steps", False))
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:
@@ -8345,6 +8368,12 @@ class TPUModelRunner(GPUModelRunner):
                 # request would otherwise compile new graphs. Warm those
                 # through the real two-phase spec-decode path.
                 self._warmup_spec_decode()
+                if self._w0_decides:
+                    # q38 ix M-host: the bank, the calibrated programs and
+                    # warm-up batches with the stand-in on. W0: warm-up
+                    # batches with the step model, the shadow programs and
+                    # the read-back, then the executable hash.
+                    self._megakernel.warmup(self)
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
@@ -8938,12 +8967,14 @@ class TPUModelRunner(GPUModelRunner):
         short: bool = False,
         mixed: bool = False,
         candidates: bool = False,
+        prompts: list[list[int]] | None = None,
     ) -> None:
         """Warm an nr=R decode batch: prefill R synthetic requests then decode
         them together so the multi-request fused programs are compiled.
 
         greedy=False routes the non-greedy (do_sampling=True) verify+sample
-        fusion, which is a distinct set of programs from the greedy path."""
+        fusion, which is a distinct set of programs from the greedy path.
+        `prompts` gives each request's P prompt tokens (zeros otherwise)."""
         from vllm.v1.core.sched.output import (
             CachedRequestData,
             NewRequestData,
@@ -8991,7 +9022,9 @@ class TPUModelRunner(GPUModelRunner):
                 new_reqs.append(
                     NewRequestData(
                         req_id=rid,
-                        prompt_token_ids=[0] * P,
+                        prompt_token_ids=(
+                            [0] * P if prompts is None else list(prompts[j])
+                        ),
                         mm_features=[],
                         sampling_params=sp,
                         pooling_params=None,
@@ -9559,6 +9592,9 @@ class TPUModelRunner(GPUModelRunner):
         aux_hidden_states = None
         if isinstance(out, (list, tuple)) and len(out) == 2:
             out, aux_hidden_states = out
+        if self._megakernel is not None and envs.VLLM_TPU_W0_STANDIN:
+            # q38 ix M-host: the stand-in's bank is captured from these outputs.
+            self._megakernel.observe(out, aux_hidden_states)
         return out, aux_hidden_states
 
     def _pp_intermediate_tensors(

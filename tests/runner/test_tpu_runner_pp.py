@@ -353,6 +353,8 @@ class TestRingStepPosting:
             supports_mm_inputs=False,
             phase_based_profiler=None,
             _is_async_drafter=False,
+            # q38 M-host / W0: no object in the megakernel slot decides steps.
+            _w0_decides=False,
             # q38: the stall watchdog reads the batch size every step.
             input_batch=SimpleNamespace(num_reqs=1),
             # the first call after the posting point (q38: the model

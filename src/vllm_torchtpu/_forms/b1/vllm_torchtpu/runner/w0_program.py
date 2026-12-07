@@ -1,0 +1,1493 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0: Compare's serving build (``bottomup.compose.step_serve.StepServe``)
+as the program the engine binds (runner/w0_interface.py ``Program``).
+
+``VLLM_TPU_W0_PROGRAM`` names a JSON file: ``root`` (a laid snapshot of
+serving-roofline, imported from there at arm as MiniMax's in-graph call
+does), ``rev`` (its commit; a ``REV`` file in the root must agree),
+``plan`` and ``step`` (the plan step whose config is built), and
+``walk_snap`` (the snap Compare's walk passed, when there is one). The
+config is built as Compare's ``serve_config`` lays it, at the engine's
+request slots and pool pages.
+
+Paths are named relative to the workspace root, ``TPU_MK_PROGRAM_ROOT``
+(the workspace on the VM, the share's mount in a pod): the program file's
+``root``, ``plan`` and ``module`` resolve against it (the store's files
+sit beside ``module``), and the plan's own inputs stay as the plan names
+them, with the root handed to Compare's ``serve_config`` and
+``StepServe`` where they take one and set in the process's environment. A
+plan that names an absolute path is refused by name.
+
+The spec follows ``StepServe.jax_fn``'s call form one argument for one
+operand: ``rows`` -> streams; ``pool`` -> the engine's one pool tensor
+(Compare's entry lays it at gdn_pool, qsa_pool and qsai_cpool); the static
+pack -> static (the rank's ``pack_static``); a step table -> table, the GDN
+core's filled on the device by the engine (``gdn_fill``'s rule) and the QSA
+kinds' by the program's host builder; ``step`` -> step (host builder);
+``weight`` -> weight (``StepServe.weights`` over runner/w0_weights.py's
+``EngineTensors``); ``expert`` -> the engine's stored tensor, reshaped
+inside the entry where Compare's array splits a dimension of it (same
+dtype, elements and leading dimension); ``scratch``, ``plant``, ``zero`` ->
+allocated once. The call returns ``rows_io.OUTPUTS`` (the build's
+``owned_rows``).
+
+Compare's QSA tables and step operands come from its host builder over the
+engine's step (``StepServe.qsa_host_step``, compose/qsa_fill.py, from
+270165ea2): ``host_ready`` holds where the snapshot has it, and the bind
+refuses a program without it. Its tables are per owner, stacked under one
+name each in block order (a page table per main-KV pair, one per
+compressed-key owner group, the ring pages per layer); the engine hands the
+builder its block tables in that order with its TP rank, KV scales and
+rotary rows (``HostStep``, runner/w0_tables.py ``OwnerTables`` and
+``qsa_constants``), and the operands ride the one packed upload.
+``kv_source`` reads the paired KV write set from the stacked ``qsa_kvrow``
+(``kv_source_of``), ``key_source`` the key blocks and rings from the
+per-owner key and ring tables (``key_source_of``). ``serve_ok`` is False: no
+walked snap is bound yet.
+
+The stored module (L293): the program file's ``module`` names the sidecar
+``<key>.json`` Compare's store writes beside ``<key>.mlirbc``. The step is
+then declared only (``StepServe.declared``, no kernel traced), and the call
+form, outputs, static layout, fill spec and write set are the sidecar's. At
+load its key must be ``export_key`` of its own inputs, and every input the
+engine can derive must equal the engine's: the REV, the config, the rank at
+each mesh index, the call order and each argument's shape and dtype, the
+operand avals, the tables, the libtpu flags the process runs under as it
+reads them at load (logged), the jax, jaxlib and libtpu versions, the fori
+patch and CMP_TARGET_HARDWARE (``process_fields``; a key without them is
+refused), and the parts' signatures only where this process built the parts.
+Each rank's static pack is checked against the stored layout when it is
+laid. The call runs the stored module (``stored_call``), never a build of
+this process.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import json
+import os
+import re
+import sys
+from typing import Any
+
+import numpy as np
+import torch
+
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import w0_interface as wi
+
+logger = init_logger(__name__)
+
+GDN_STEP_TABLES = ("gdn_ntiles", "gdn_req0", "gdn_nreq", "gdn_unf", "gdn_page")
+# Fill rules of Compare's fill spec the engine's device fill implements
+# (runner/w0_tables.py); every other per-step operand is host-filled.
+DEVICE_RULES = ("gdn_fill",)
+ROW_OUTPUTS = {
+    "out.streams": "out_streams",
+    "out.mixed": "out_mixed",
+    "qsa.sink": "sink",
+}
+# The serving counters a step returns (Compare's rows_io.FIN / EXMETA, from
+# v2-cmp-qsainside c7704f247; Flash Ruling 131 L615, L616): name -> role.
+COUNTER_OUTPUTS = {"ex.fin": "rowfinite", "ex.meta": "meta"}
+TORCH_DTYPES = {
+    "bfloat16": torch.bfloat16,
+    "float32": torch.float32,
+    "int32": torch.int32,
+    "float8_e4m3fn": torch.float8_e4m3fn,
+    "int8": torch.int8,
+    "uint8": torch.uint8,
+}
+# Compare's dtypes the engine holds as another of the same width; the entry
+# bitcasts them back.
+BITCAST_AS = {"uint32": torch.int32}
+TORCH_NP = {t: n for n, t in TORCH_DTYPES.items()}
+
+
+def effective_flags(flags) -> list[str]:
+    """``flags`` as libtpu takes them (a later value of a flag replaces an
+    earlier one), sorted."""
+    last = {}
+    for f in flags:
+        last[f.split("=", 1)[0]] = f
+    return sorted(last.values())
+
+
+# Flags that only write files (XLA's dumps) and change no compiled program:
+# left out of the flags a module is keyed and checked by.
+DUMP_FLAG_PREFIXES = ("--xla_dump",)
+
+
+def libtpu_flags() -> list[str]:
+    """The libtpu flags this process runs under: LIBTPU_INIT_ARGS as it reads
+    when the module loads, after env_override's import defaults and JAX's
+    launch barrier (Ruling 138 L654: the live process, never a file), without
+    the dump flags (``DUMP_FLAG_PREFIXES``)."""
+    flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    return effective_flags([f for f in flags if not f.startswith(DUMP_FLAG_PREFIXES)])
+
+
+def torch_tpu_version() -> str | None:
+    """The installed torch_tpu's version (the engine's op that calls the
+    module), None where it is not installed."""
+    from importlib import metadata
+
+    try:
+        return metadata.version("torch_tpu")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def fori_patch_applied() -> bool:
+    """Whether this process lowers Pallas with env_override's fori patch
+    (``_patch_jax_pallas_fori_lowering`` sets the sentinel when it applied)."""
+    from jax._src.pallas.mosaic import lowering
+
+    return bool(getattr(lowering, "_torchtpu_fori_patch_applied", False))
+
+
+def process_fields() -> dict[str, Any]:
+    """The process settings the stored module's key records and the load
+    compares beyond the flags and versions (Ruling 137 L648, L651): the fori
+    patch, and the CMP_TARGET_HARDWARE Compare's builder reads in the
+    declared load."""
+    return {
+        "fori_patch": fori_patch_applied(),
+        "cmp_target_hardware": os.environ.get("CMP_TARGET_HARDWARE"),
+    }
+
+
+def _norm(x: Any) -> Any:
+    """``x`` as JSON keeps it (tuples as lists, keys sorted)."""
+    return json.loads(json.dumps(x, sort_keys=True, default=str))
+
+
+class W0ProgramError(RuntimeError):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class ProgramFile:
+    root: str
+    rev: str
+    plan: str
+    step: str
+    walk_snap: str | None = None
+    module: str | None = None
+    walk_order: tuple[int, ...] | None = None
+
+    @classmethod
+    def read(cls, path: str, root: str | None = None) -> ProgramFile:
+        """The program file, its ``root``, ``plan`` and ``module`` resolved
+        against the workspace root ``root`` when given (an absolute path
+        stays as it is)."""
+        with open(path) as fh:
+            d = json.load(fh)
+        missing = [k for k in ("root", "rev", "plan", "step") if not d.get(k)]
+        if missing:
+            raise W0ProgramError(f"VLLM_TPU_W0_PROGRAM {path}: missing {missing}")
+
+        def at(p: str | None) -> str | None:
+            return p if p is None or root is None else os.path.join(root, p)
+
+        return cls(
+            str(at(str(d["root"]))),
+            str(d["rev"]),
+            str(at(str(d["plan"]))),
+            str(d["step"]),
+            d.get("walk_snap"),
+            at(d.get("module")),
+            tuple(int(r) for r in d["walk_order"]) if d.get("walk_order") else None,
+        )
+
+
+ROOT_ENV = "TPU_MK_PROGRAM_ROOT"
+
+
+def program_root() -> str:
+    """The workspace root the program's paths are named relative to."""
+    from vllm_torchtpu import envs
+
+    root = envs.TPU_MK_PROGRAM_ROOT
+    if not root:
+        raise W0ProgramError(
+            f"{ROOT_ENV} is not set: the program's paths are named relative to the "
+            "workspace root (the workspace on the VM, the share's mount in a pod)"
+        )
+    root = os.path.abspath(os.path.expanduser(root))
+    if not os.path.isdir(root):
+        raise W0ProgramError(f"{ROOT_ENV} {root!r} is not a directory")
+    return root
+
+
+def absolute_paths(value: Any, name: str = "") -> list[str]:
+    """The names (dotted keys, list indices) of every string in ``value``
+    that is an absolute or home-relative path."""
+    if isinstance(value, str):
+        return [name] if value.startswith(("/", "~")) else []
+    if isinstance(value, dict):
+        return [
+            p
+            for k, v in value.items()
+            for p in absolute_paths(v, f"{name}.{k}" if name else str(k))
+        ]
+    if isinstance(value, (list, tuple)):
+        return [
+            p for i, v in enumerate(value) for p in absolute_paths(v, f"{name}[{i}]")
+        ]
+    return []
+
+
+def import_snapshot(root: str, rev: str):
+    """``bottomup.compose.step_serve`` from the laid snapshot at ``root``."""
+    if not os.path.isdir(os.path.join(root, "bottomup")):
+        raise W0ProgramError(f"{root!r} holds no bottomup package")
+    rev_file = os.path.join(root, "REV")
+    if os.path.exists(rev_file):
+        with open(rev_file) as fh:
+            laid = fh.read().strip()
+        if not (laid.startswith(rev) or rev.startswith(laid)):
+            raise W0ProgramError(
+                f"{root}: REV {laid!r}, the program file names {rev!r}"
+            )
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    return importlib.import_module("bottomup.compose.step_serve")
+
+
+def plan_config(plan: str, step: str) -> dict:
+    """The plan step's config; a config naming an absolute path is refused,
+    each such entry by name (its inputs are named relative to the workspace
+    root)."""
+    with open(plan) as fh:
+        d = json.load(fh)
+    for s in d.get("steps", []):
+        if s.get("name") == step:
+            bad = absolute_paths(s["config"])
+            if bad:
+                raise W0ProgramError(
+                    f"plan {plan} step {step!r} names absolute paths at {bad}: its "
+                    f"inputs are named relative to the workspace root ({ROOT_ENV})"
+                )
+            return dict(s["config"])
+    raise W0ProgramError(f"plan {plan}: no step {step!r}")
+
+
+def _with_root(fn: Any, root: str) -> dict:
+    import inspect
+
+    return {"root": root} if "root" in inspect.signature(fn).parameters else {}
+
+
+def dtype_name(dtype: Any) -> str:
+    import ml_dtypes  # noqa: F401  (registers bfloat16 and the f8 types)
+
+    return str(np.dtype(dtype))
+
+
+def torch_dtype(name: str) -> torch.dtype:
+    if name in BITCAST_AS:
+        return BITCAST_AS[name]
+    if name not in TORCH_DTYPES:
+        raise W0ProgramError(f"no engine dtype for {name}")
+    return TORCH_DTYPES[name]
+
+
+def to_torch(a: Any, device: Any) -> torch.Tensor:
+    """A host array (numpy or jax; bf16 and e4m3 as ml_dtypes) as a fresh
+    device tensor: uploaded, then made by a device op, so its buffer's
+    history holds no host copy."""
+    a = np.ascontiguousarray(np.asarray(a))
+    name = a.dtype.name
+    if name == "bfloat16":
+        t = torch.from_numpy(a.view(np.int16).copy()).view(torch.bfloat16)
+    elif name == "float8_e4m3fn":
+        t = torch.from_numpy(a.view(np.uint8).copy()).view(torch.float8_e4m3fn)
+    else:
+        t = torch.from_numpy(a.copy())
+    t = t.to(device)
+    return t * 1 if t.is_floating_point() else t + 0
+
+
+class StepServeProgram:
+    """Compare's serving build bound by its call form (module docstring)."""
+
+    packer_uploads = 0
+    rank_order: tuple[int, ...] | None = None
+
+    @classmethod
+    def load(
+        cls,
+        path: str,
+        binding: wi.Binding,
+        *,
+        mesh: Any,
+        axis: str,
+        mesh_order: tuple[int, ...] | None = None,
+    ):
+        """The program file's plan step built as ``serve_config`` lays it at the
+        engine's request slots, pool pages and EP mesh order (the rank at each
+        mesh index, an input of the build from v2-cmp-w0serve 8b33b0570)."""
+        root = program_root()
+        os.environ[ROOT_ENV] = root
+        conf = ProgramFile.read(path, root)
+        ss = import_snapshot(conf.root, conf.rev)
+        emit = importlib.import_module("bottomup.core.emit")
+        words = {}
+        if mesh_order is not None:
+            import inspect
+
+            if "mesh_order" not in inspect.signature(ss.serve_config).parameters:
+                raise W0ProgramError(
+                    f"{conf.root}: serve_config takes no mesh_order (a build before "
+                    "Ruling 130's rank order), the engine's mesh is "
+                    f"{tuple(mesh_order)}"
+                )
+            words["mesh_order"] = list(mesh_order)
+        cfg = ss.serve_config(
+            plan_config(conf.plan, conf.step),
+            requests=binding.requests,
+            start_layer=1,
+            pool_pages=binding.pool_pages,
+            **words,
+            **_with_root(ss.serve_config, root),
+        )
+        # A stored module's step is declared only (no kernel traced, L293),
+        # with the built kernels' tables and the call form's inputs from the
+        # sidecar where the snapshot's declared takes them (e4d118757).
+        if conf.module:
+            import inspect
+
+            stored = {}
+            if "stored" in inspect.signature(ss.StepServe.declared).parameters:
+                stored["stored"] = conf.module
+            serve = ss.StepServe.declared(
+                cfg,
+                ranks=binding.tp,
+                **stored,
+                **_with_root(ss.StepServe.declared, root),
+            )
+        else:
+            serve = ss.StepServe(
+                cfg, ranks=binding.tp, **_with_root(ss.StepServe, root)
+            )
+        settings = None
+        if hasattr(ss, "compare_settings"):
+            settings = (ss.process_settings, ss.compare_settings)
+        return cls(
+            serve,
+            binding,
+            conf=conf,
+            static_pack=ss.STATIC_PACK,
+            table_len=emit.table_len,
+            mesh=mesh,
+            axis=axis,
+            export_key=ss.export_key,
+            settings=settings,
+        )
+
+    def __init__(
+        self,
+        serve: Any,
+        binding: wi.Binding,
+        *,
+        conf: ProgramFile,
+        static_pack: str,
+        table_len: Any,
+        mesh: Any,
+        axis: str,
+        export_key: Any = None,
+        settings: Any = None,
+    ) -> None:
+        self.serve = serve
+        self._settings = settings
+        # Compare's host builder over the engine's step (qsa_fill, 270165ea2).
+        self.host_ready = hasattr(serve, "qsa_host_step")
+        self.qsa_kinds = [c for c, m in serve.db.mixers.items() if m == "qsa"]
+        self.conf = conf
+        self.members_checked = 0
+        self.win_checked = 0
+        self.static_pack = static_pack
+        self._table_len = table_len
+        self.ranks = list(serve.db.ranks)
+        if len(self.ranks) != binding.tp:
+            raise W0ProgramError(f"{len(self.ranks)} program ranks for TP {binding.tp}")
+        self.inputs = {
+            n: (tuple(int(d) for d in shape), dtype_name(dtype))
+            for n, shape, dtype in serve.inputs
+        }
+        self.side = None
+        if conf.module:
+            with open(conf.module) as fh:
+                self.side = json.load(fh)
+        if self.side is not None:
+            # The stored module's call form, outputs, static layout, fill spec
+            # and write set as its sidecar records them (Compare's
+            # tools/store.py); jax_fn calls the module itself.
+            self._call = None
+            calls = self.side["inputs"]["call_form"]
+            form = [(c["arg"], c["role"], c["operands"]) for c in calls]
+            want = list(self.side["outputs"])
+            self.layout = {
+                n: (int(v[0]), int(v[1]))
+                for n, v in self.side["inputs"]["static_layout"].items()
+            }
+            (pack,) = (c for c in calls if c["arg"] == static_pack)
+            self._pack_words = int(pack["shape"][0])
+            fill = self.fill = self.side["fill_spec"]
+            writes = self.side["write_set"]
+        else:
+            self._call, form, want = serve.jax_fn(mesh, axis)
+            pack0, self.layout = serve.pack_static(self.ranks[0])
+            self._pack_words = int(pack0.size)
+            fill = self.fill = serve.fill_spec(self.ranks[0])
+            writes = serve.write_set()
+        self.form = [(arg, role, list(names)) for arg, role, names in form]
+        self.fill_rules: dict[str, Any] = {}
+        self.kernel_shapes: dict[str, tuple[tuple[int, ...], str]] = {}
+        self.bitcasts: dict[str, str] = {}
+        self.reshapes: dict[str, tuple[int, ...]] = {}
+        operands = [
+            self._slot(binding, arg, role, names) for arg, role, names in self.form
+        ]
+        roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
+        unknown = [n for n in want if n not in roles]
+        if not set(ROW_OUTPUTS) <= set(want) or unknown:
+            raise W0ProgramError(
+                f"the call returns {want}: needs {sorted(ROW_OUTPUTS)}, binds also "
+                f"{sorted(COUNTER_OUTPUTS)}, not {unknown}"
+            )
+        b = binding
+        shapes = {
+            "out.streams": ((b.rows, b.hc * b.hidden), torch.bfloat16),
+            "out.mixed": ((b.rows, b.hidden), torch.bfloat16),
+            "qsa.sink": ((b.sink_rows, b.sink_width), torch.int32),
+            # ex.fin: row r lane 0 is 1 where the experts' finite select took a
+            # non-finite value out of live row r, and the lane FIN_LIVE_KEY
+            # names carries the live rows; ex.meta: row 0 lanes 0-2 the most
+            # entries, the most sorted rows a layer took, the over-cap OR.
+            "ex.fin": ((b.rows, 128), torch.int32),
+            "ex.meta": ((8, 128), torch.int32),
+        }
+        outputs = tuple(
+            wi.OutputSlot(n, shapes[n][0], shapes[n][1], roles[n]) for n in want
+        )
+        g = fill.get("gdn")
+        gdn_fill = None
+        if g is not None:
+            gdn_fill = wi.GdnFill(
+                req_cap=int(g["req_cap"]),
+                rpt=int(g["rpt"]),
+                period=int(g["period"]),
+                layers=tuple(int(x) for x in g["layers"]),
+            )
+        self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
+        self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
+        self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
+        self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
+        self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
+        if self.side is not None and "ex.fin" in want and self.fin_live is None:
+            raise W0ProgramError(
+                f"the stored module returns ex.fin and its sidecar states no "
+                f"{FIN_LIVE_KEY} form: the engine has no value to check its write by "
+                "(Flash Ruling 148 L711)"
+            )
+        self.kv_source = kv_source_of(operands, writes, binding)
+        self.key_source = key_source_of(operands, writes, binding)
+        self.module = None
+        key = None
+        # The rank at each mesh index the build laid its rank statics for
+        # (Ruling 130 L608): the stored module's, else the config's, else the
+        # identity a build before that rule assumes.
+        if hasattr(serve, "rank_order"):
+            order = serve.rank_order()
+        else:
+            order = serve.cfg.get("mesh_order") or range(len(self.ranks))
+        self.rank_order = tuple(int(r) for r in order)
+        if conf.module:
+            key = self.check_export(conf.module, export_key, operands)
+        self.spec = wi.ProgramSpec(
+            binding=binding,
+            write_form=wi.WRITE_FORM_PLAIN_REF,
+            operands=tuple(operands),
+            outputs=outputs,
+            pad_contracts=wi.PAD_CONTRACTS,
+            span_classes=tuple(span_class(w) for w in writes),
+            gdn_m=int(serve.cfg.get("gdn", {}).get("m", 1)),
+            package=conf.root,
+            rev=conf.rev,
+            export_key=key,
+            walk_snap=conf.walk_snap,
+            serve_ok=False,
+            gdn_fill=gdn_fill,
+            walk_order=conf.walk_order,
+            in_place=derived_in_place(self.side),
+        )
+
+    # The stored module ---------------------------------------------------------------
+
+    def check_export(self, sidecar: str, export_key: Any, operands) -> str:
+        """The stored module's key, checked against its own inputs and against
+        everything the engine derives (module docstring); raises with every
+        field that differs."""
+        with open(sidecar) as fh:
+            side = json.load(fh)
+        key, stored = side["key"], side["inputs"]
+        if export_key(stored) != key:
+            raise W0ProgramError(
+                f"{sidecar}: key {key} is not export_key of its inputs"
+            )
+        order = [arg for arg, _, _ in self.form]
+        mine = self.serve.export_key_inputs(
+            self.conf.rev, flags=libtpu_flags(), order=order
+        )
+        mine["call_form"] = []
+        for o in operands:
+            shape, dtype = self.kernel_shape(o)
+            mine["call_form"].append(
+                {"arg": o.name, "shape": list(shape), "dtype": dtype}
+            )
+        mine["static_layout"] = {n: list(v) for n, v in self.layout.items()}
+        mine.update(process_fields())
+        fields = [
+            "rev",
+            "config",
+            "order",
+            "avals",
+            "tables",
+            "jax",
+            "jaxlib",
+            "libtpu",
+        ]
+        fields += ["static_layout"] + (["parts"] if self.serve.builts else [])
+        if "rank_order" in stored:
+            fields.append("rank_order")
+            mine.setdefault("rank_order", list(self.rank_order))
+        bad = [f for f in fields if _norm(mine.get(f)) != _norm(stored.get(f))]
+        detail = [_field_detail(f, mine.get(f), stored.get(f)) for f in bad]
+        flags = effective_flags(stored.get("flags") or [])
+        if mine["flags"] != flags:
+            bad.append("flags")
+            engine, module = set(mine["flags"]), set(flags)
+            detail.append(
+                f"flags only the engine runs: {sorted(engine - module)}, only "
+                f"the module's: {sorted(module - engine)}"
+            )
+        form = [
+            {"arg": c["arg"], "shape": list(c["shape"]), "dtype": str(c["dtype"])}
+            for c in stored.get("call_form") or []
+        ]
+        if _norm(form) != _norm(mine["call_form"]):
+            bad.append("call_form")
+            detail.append(_field_detail("call_form", mine["call_form"], form))
+        self.settings_report = []
+        if self._settings is not None and "process" in stored:
+            # Compare's own reading of the process (step_serve.process_settings)
+            # against the store's: a "run" setting that differs refuses.
+            read, compare = self._settings
+            engine = read(
+                " ".join(libtpu_flags()),
+                list(self.rank_order),
+                torch_tpu=torch_tpu_version(),
+            )
+            self.settings_report = compare(stored["process"], engine)
+            run = [d for d in self.settings_report if d["effect"] == "run"]
+            if run:
+                bad.append("process")
+                detail.append(
+                    "process settings: "
+                    + "; ".join(
+                        f"{d['setting']} the process's {d['engine']!r}, the module's "
+                        f"{d['stored']!r}"
+                        for d in run
+                    )
+                )
+        for f in process_fields():
+            if f not in stored:
+                bad.append(f)
+                detail.append(
+                    f"{f}: absent from the module's key, the process's {mine[f]!r}"
+                )
+            elif _norm(stored[f]) != _norm(mine[f]):
+                bad.append(f)
+                detail.append(
+                    f"{f}: the process's {mine[f]!r}, the module's {stored[f]!r}"
+                )
+        logger.info(
+            "q38 W0 stored module %s: the process runs libtpu flags %s; fori patch %s; "
+            "CMP_TARGET_HARDWARE %s; process settings apart from the store's %s; %s",
+            key,
+            " ".join(mine["flags"]),
+            mine["fori_patch"],
+            mine["cmp_target_hardware"],
+            [(d["setting"], d["effect"]) for d in self.settings_report],
+            f"refused, {bad} differ" if bad else "every key field equal",
+        )
+        if bad:
+            raise W0ProgramError(
+                f"the stored module {key} ({sidecar}) was not made from this program: "
+                f"{bad} differ; " + "; ".join(d for d in detail if d)
+            )
+        module = os.path.join(os.path.dirname(sidecar), f"{key}.mlirbc")
+        if not os.path.exists(module):
+            raise W0ProgramError(f"the stored module {module} is missing")
+        check_kernels(self, key, module, fake_plugin())
+        self.module = module
+        if "rank_order" in stored:
+            self.rank_order = tuple(int(r) for r in stored["rank_order"])
+        return key
+
+    def kernel_shape(self, o: wi.OperandSlot) -> tuple[tuple[int, ...], str]:
+        """The per-rank shape and dtype the program's module takes for operand
+        ``o`` (Compare's form: an expert's array, a uint32 word as declared)."""
+        if o.role == "expert":
+            return self.kernel_shapes[o.name]
+        if o.name in self.bitcasts:
+            return tuple(o.shape), self.bitcasts[o.name]
+        return tuple(o.shape), TORCH_NP[o.dtype]
+
+    # The spec ---------------------------------------------------------------------
+
+    def _declared(self, name: str) -> tuple[tuple[int, ...], torch.dtype]:
+        """Operand ``name``'s per-rank shape and engine dtype: the step's
+        input, else (an operand only a SparseCore call reads, which the
+        kernels' inputs do not list) the stored module's call form."""
+        if name in self.inputs:
+            shape, dtype = self.inputs[name]
+        elif self.side is not None:
+            calls = self.side["inputs"]["call_form"]
+            (c,) = (c for c in calls if c["arg"] == name)
+            shape, dtype = tuple(int(d) for d in c["shape"]), str(c["dtype"])
+        else:
+            raise W0ProgramError(
+                f"operand {name!r} is neither an input of the step nor in a stored "
+                "call form"
+            )
+        if dtype in BITCAST_AS:
+            self.bitcasts[name] = dtype
+        return shape, torch_dtype(dtype)
+
+    def _slot(self, b: wi.Binding, arg: str, role: str, names: list) -> wi.OperandSlot:
+        if role == "rows":
+            return wi.OperandSlot(arg, "streams", *self._declared(names[0]))
+        if role == "pool":
+            bad = [
+                n for n in names if self.inputs[n] != (b.pool_shape, "float8_e4m3fn")
+            ]
+            if bad:
+                raise W0ProgramError(
+                    f"pool operands {[(n, self.inputs[n]) for n in bad]} are not the "
+                    f"engine's pool {b.pool_shape} f8e4m3fn"
+                )
+            return wi.OperandSlot(arg, "pool", b.pool_shape, wi.POOL_DTYPE)
+        if role == "table" and arg == self.static_pack:
+            return wi.OperandSlot(arg, "static", (self._pack_words,), torch.int32)
+        if role == "table":
+            # A step table is int32 words, or as the stored call form takes it
+            # (qsa_f32 is float32 there).
+            dtype = torch.int32
+            if self.side is not None:
+                calls = self.side["inputs"]["call_form"]
+                (c,) = (c for c in calls if c["arg"] == arg)
+                dtype = torch_dtype(str(c["dtype"]))
+            return wi.OperandSlot(
+                arg,
+                "table",
+                (self.step_table_len(arg),),
+                dtype,
+                self.fill_of(arg),
+            )
+        if role == "step":
+            return wi.OperandSlot(arg, "step", *self._declared(arg), self.fill_of(arg))
+        if role in ("weight", "scratch", "plant", "zero"):
+            return wi.OperandSlot(arg, role, *self._declared(arg))
+        if role == "expert":
+            shape, dtype = self.inputs[arg]
+            # StepServe from 219804042 takes a routed expert's w13 as the engine
+            # holds it and views it at the kernel's split inside jax_fn. A
+            # stored module's call form records that shape (engine_shape on a
+            # declared step builds the host tables).
+            if self.side is not None:
+                calls = self.side["inputs"]["call_form"]
+                (c,) = (c for c in calls if c["arg"] == arg)
+                shape = tuple(int(d) for d in c["shape"])
+            elif hasattr(self.serve, "engine_shape"):
+                shape = tuple(int(d) for d in self.serve.engine_shape(arg))
+            self.kernel_shapes[arg] = (shape, dtype)
+            return wi.OperandSlot(arg, "expert", (), None)
+        raise W0ProgramError(
+            f"call argument {arg!r} of role {role!r} has no engine binding"
+            + (" (a build without owned_rows)" if role == "out" else "")
+        )
+
+    def fill_of(self, name: str) -> str:
+        """Who fills per-step operand ``name``: the engine's device fill where
+        Compare's fill spec names a rule it implements (``DEVICE_RULES``; the
+        GDN tables where a spec names none), else the program's host builder.
+        Every rule is kept in ``fill_rules``."""
+        entry = (self.fill.get("tables") or {}).get(name) or (
+            self.fill.get("operands") or {}
+        ).get(name)
+        rule = entry.get("rule") if entry else None
+        self.fill_rules[name] = rule
+        if rule in DEVICE_RULES or (rule is None and name in GDN_STEP_TABLES):
+            return wi.FILL_DEVICE
+        return wi.FILL_HOST
+
+    def step_table_len(self, name: str) -> int:
+        """A step table's operand length: the stored module's, else as
+        Compare lays its tables, the larger of its entries at rank 0 and its
+        cap, at least the table minimum (``emit.table_len``)."""
+        if self.side is not None:
+            calls = self.side["inputs"]["call_form"]
+            (c,) = (c for c in calls if c["arg"] == name)
+            return int(c["shape"][0])
+        t = self.serve.db.tables(0)
+        size = int(np.asarray(t[name]).size) if name in t else 0
+        cap = max(int(b.table_caps.get(name) or 0) for b in self.serve.builts)
+        return int(self._table_len(max(size, cap)))
+
+    # Binding ----------------------------------------------------------------------
+
+    def static_tables(self, device: Any, rank: int) -> dict[str, torch.Tensor]:
+        """Rank ``rank``'s static pack as the static operand, at the program's
+        layout and words, which the entry slices every rank by: the stored
+        module's (``stored_static``), else ``pack_static`` at rank 0's
+        layout."""
+        if self.side is not None:
+            pack, layout = self.stored_static(rank), self.layout
+        else:
+            pack, layout = self.serve.pack_static(self.ranks[rank])
+        layout = {n: (int(v[0]), int(v[1])) for n, v in layout.items()}
+        if layout != self.layout or int(np.asarray(pack).size) != self._pack_words:
+            raise W0ProgramError(
+                f"rank {rank}'s static tables lay out unlike the program's "
+                f"({int(np.asarray(pack).size)} words at {layout}, the program "
+                f"{self._pack_words} at {self.layout})"
+            )
+        return {
+            self.static_pack: torch.from_numpy(np.asarray(pack, np.int32)).to(device)
+        }
+
+    def stored_static(self, rank: int) -> np.ndarray:
+        """TP rank ``rank``'s static pack as the store wrote it beside the
+        module (``<key>.static.npy``: one row a TP rank, or rank 0's alone).
+        The builder's host tables are not run at load: on the VM rank 0's ran
+        27 min and grew past 93 GB without finishing."""
+        if self.module is None:
+            raise W0ProgramError("no stored module is bound")
+        path = os.path.splitext(self.module)[0] + ".static.npy"
+        if not os.path.exists(path):
+            raise W0ProgramError(f"the stored module's static pack {path} is missing")
+        packs = np.load(path)
+        if packs.ndim == 1:
+            if rank != 0:
+                raise W0ProgramError(
+                    f"{path} holds rank 0's static pack alone, not rank {rank}'s"
+                )
+            return packs
+        return packs[rank]
+
+    def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]:
+        """Compare's packer over the engine's tensors (``tensors.get``) at
+        this rank, each array laid as a fresh device tensor. Before it, each
+        folding QSA kind's DCP members (Compare's ``Packer.members``) must be
+        the engine's group in its order; after it, the engine's own group q
+        rows check the gathered member order (``w0_weights.check_members``)."""
+        from vllm_torchtpu.runner.w0_weights import check_members
+
+        device = next(model.parameters()).device
+        rank = self.ranks[tensors.rank]
+        folds = self.fold_kinds()
+        for c, world in folds.items():
+            p, group = tensors.members(world)
+            want = (p, [self.ranks[r] for r in group])
+            got = self.members(c, rank)
+            if (int(got[0]), [int(r) for r in got[1]]) != want:
+                raise W0ProgramError(
+                    f"QSA kind {c}: the program's DCP members {got} are not the "
+                    f"engine's {want}"
+                )
+        got = self.serve.weights(rank, tensors.get)
+        if folds:
+            layers = model.model.layers
+            attn = {li: layers[li].self_attn for li in self.spec.binding.qsa_layers}
+            self.members_checked = check_members(tensors, attn, max(folds.values()))
+            self.win_checked = self.check_win(got, attn, tensors, folds)
+        return {n: to_torch(a, device) for n, a in got.items()}
+
+    def check_win(self, got: dict, attn: dict, tensors: Any, folds: dict) -> int:
+        """Each folding QSA kind's packed in-projection, layer by layer,
+        against the engine's rows at Compare's ``qsa_win_columns`` (the
+        other members' gates where the fold reads them). Returns the blocks
+        checked."""
+        from vllm_torchtpu.runner import w0_weights as ww
+
+        db = self.serve.db
+        hidden = self.spec.binding.hidden
+        checked = 0
+        for c, world in folds.items():
+            cfg = db.qcfgs[c]
+            p, group = tensors.members(world)
+            blocks = self.win_columns(c, p)
+            win = np.asarray(got[f"win:{c}"])
+            for o, li in enumerate(self.serve.layers_by_kind[c]):
+                rows = ww.win_sources(tensors, attn[li], li, group, cfg.heads, cfg.hd)
+                checked += ww.check_win_columns(win[o], blocks, rows, hidden, li)
+        return checked
+
+    def win_columns(self, c: str, p: int) -> list:
+        sw = importlib.import_module("bottomup.compose.step_weights")
+        return sw.qsa_win_columns(self.serve.db.qcfgs[c], p, True)
+
+    def fold_kinds(self) -> dict[str, int]:
+        """{QSA kind: its DCP group size} of the kinds whose input projection
+        folds the other members' gates in."""
+        db = self.serve.db
+        return {
+            c: int(db.qcfgs[c].world)
+            for c, m in db.mixers.items()
+            if m == "qsa" and db.folds(c)
+        }
+
+    def members(self, c: str, rank: int):
+        packer = importlib.import_module("bottomup.compose.step_weights").Packer
+        return packer(self.serve).members(c, rank)
+
+    def expert_tensors(self, model: Any) -> dict[str, torch.Tensor]:
+        """The engine's stored expert tensors by Compare's names, read in
+        place; where Compare's array splits a dimension of the engine's (the
+        same dtype, elements and leading dimension), the entry reshapes it."""
+        experts = wi.collect_expert_tensors(model, self.spec.binding)
+        if set(experts) != set(self.kernel_shapes):
+            raise W0ProgramError(
+                f"expert operands {sorted(set(self.kernel_shapes) ^ set(experts))[:6]} "
+                "differ between the program and the engine"
+            )
+        bad = []
+        for n, t in experts.items():
+            shape, dtype = self.kernel_shapes[n]
+            same = torch_dtype(dtype) == t.dtype
+            if tuple(t.shape) == shape and same:
+                continue
+            if same and t.numel() == int(np.prod(shape)) and t.shape[0] == shape[0]:
+                self.reshapes[n] = shape
+                continue
+            bad.append(
+                f"{n}: engine {tuple(t.shape)} {t.dtype}, program {shape} {dtype}"
+            )
+        if bad:
+            raise W0ProgramError(
+                "expert operands not readable in place: " + "; ".join(bad[:6])
+            )
+        return experts
+
+    def host_step(self, step: wi.HostStep) -> dict[str, np.ndarray]:
+        """The host-filled operands of one step from Compare's builder over the
+        engine's arrays (``StepServe.qsa_host_step``: the live contexts, the
+        per-owner block tables, the KV scales and the rotary rows), each laid
+        at its operand's shape: a table flattened and padded with zeros to its
+        length, a step operand as it is."""
+        if not self.host_ready:
+            raise W0ProgramError(
+                "Compare's QSA host builder takes no engine step in this snapshot "
+                "(qsa.rank_operands over qsa_step.build reads the build's recorded "
+                "requests)"
+            )
+        if len(self.qsa_kinds) != 1:
+            raise W0ProgramError(
+                f"QSA kinds {self.qsa_kinds}: the engine's owner tables are one kind's"
+            )
+        (c,) = self.qsa_kinds
+        rope = None
+        if step.rope is not None:
+            rot = int(step.rope.shape[1])
+            want = int(self.serve.db.qcfgs[c].rot)
+            if rot != want:
+                raise W0ProgramError(
+                    f"the engine's rotary dim {rot}, the program's {want}"
+                )
+            rope = step.rope.reshape(step.rope.shape[0], 2, rot // 2)
+        got = self.serve.qsa_host_step(
+            self.ranks[step.rank],
+            step.num_reqs,
+            np.asarray(step.ctx, np.int64),
+            {c: (step.pair_tables, step.key_tables, step.ring_tables)},
+            {c: tuple(step.kv_scales)},
+            rope=rope,
+        )
+        out, bad = {}, []
+        for o in self.spec.filled(wi.FILL_HOST):
+            if o.name not in got:
+                bad.append(f"{o.name}: not built")
+                continue
+            np_dtype = np.float32 if o.dtype == torch.float32 else np.int32
+            a = np.asarray(got[o.name])
+            if o.role == "table":
+                flat = a.reshape(-1).astype(np_dtype)
+                n = int(np.prod(o.shape))
+                if flat.size > n:
+                    bad.append(f"{o.name}: {flat.size} entries > its operand's {n}")
+                    continue
+                out[o.name] = np.pad(flat, (0, n - flat.size)).reshape(o.shape)
+            elif tuple(a.shape) != tuple(o.shape):
+                bad.append(f"{o.name}: {tuple(a.shape)}, the operand {tuple(o.shape)}")
+            else:
+                out[o.name] = a.astype(np_dtype)
+        if bad:
+            raise W0ProgramError("Compare's host builder: " + "; ".join(bad))
+        return out
+
+    def jax_fn(self, mesh: Any, axis: str):
+        """Compare's entry with each reshaped expert and each bitcast operand
+        given back the form its build declares (per rank; the leading,
+        sharded dimension unchanged)."""
+        import jax.numpy as jnp
+        from jax import lax
+
+        names = [arg for arg, _, _ in self.form]
+        reshape = {
+            i: self.reshapes[n] for i, n in enumerate(names) if n in self.reshapes
+        }
+        bitcast = {
+            i: self.bitcasts[n] for i, n in enumerate(names) if n in self.bitcasts
+        }
+        ranks = len(self.ranks)
+        call = self._call
+        if call is None:
+            module, side = self.module, self.side
+            if module is None or side is None:
+                raise W0ProgramError("no stored module is bound")
+            call = stored_call(module, side, axis, ranks)
+
+        def fn(*args):
+            args = list(args)
+            for i, shape in reshape.items():
+                args[i] = args[i].reshape((ranks * shape[0], *shape[1:]))
+            for i, dtype in bitcast.items():
+                args[i] = lax.bitcast_convert_type(args[i], jnp.dtype(dtype))
+            return tuple(call(*args))
+
+        return fn
+
+
+# MLIR element types of the stored module's signature, as numpy names.
+MLIR_DTYPES = {
+    "i1": "bool",
+    "i8": "int8",
+    "ui8": "uint8",
+    "i16": "int16",
+    "i32": "int32",
+    "ui32": "uint32",
+    "bf16": "bfloat16",
+    "f16": "float16",
+    "f32": "float32",
+    "f8E4M3FN": "float8_e4m3fn",
+}
+
+
+def _tensor_types(text: str) -> list[tuple[tuple[int, ...], str]]:
+    out = []
+    for t in re.findall(r"tensor<([^>]*)>", text):
+        *dims, elem = t.split("x")
+        out.append((tuple(int(d) for d in dims), MLIR_DTYPES.get(elem, elem)))
+    return out
+
+
+DERIVED_WRITE_SET = "derived_write_set"
+# The sidecar's statement of how ex.meta shows rows dropped at a cap (Flash
+# Ruling 147 L702): {"form": "dropped_lane"[, "lane": n]} (a lane holding
+# the rows dropped, w0_check.META_DROPPED by default: Compare's form from the
+# cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
+# before the clamp, against "slots_cap" and "sorted_cap").
+META_CAPS_KEY = "meta_caps"
+# Its forms: one cap form, and the timeout lane (a dict, or a list of them).
+META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane")
+# The sidecar's statement of the value ex.fin's write carries that the
+# engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
+# "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
+# lane 1 by default) or {"form": "live_count"[, "lane": n]} (lane n of row 0
+# is the live row count).
+FIN_LIVE_KEY = "fin_live"
+# The sidecar's protocol-reset flags (Flash Ruling 167 L798): [{"operand":
+# name, "bad": value}], scratch operands that carry a value from one call to
+# the next by design (the hand-off flags); a flag holding its bad value when
+# the program is armed would halt a core. The engine zeroes them at bind and
+# refuses to arm while any holds its bad value; it neither checks them a call
+# nor saves them on a shadow step.
+RESET_FLAGS_KEY = "reset_flags"
+FIN_LIVE_FORMS = ("live_mask", "live_count")
+# The sidecar's bench layout: [{"mesh_index", "rank", "device_id", "coords",
+# "core"}] as the store's process placed its ranks (Flash Ruling 144 L687).
+LAYOUT_KEY = "layout"
+# The sidecar's kernel list (Flash Ruling 170 L813): [{"name", "sha256",
+# "bytes", "async_starts"}], each tpu_custom_call of the stored module in
+# program order, its config's hash and size, and the async starts its
+# deviceless compile holds for it (Compare's kernels.stored_list).
+KERNELS_KEY = "kernels"
+_KERNEL_NAME = re.compile(r"[^\w.-]")
+
+
+def module_kernels(blob: bytes) -> list[dict]:
+    """[{"name", "sha256", "bytes"}] of each tpu_custom_call op of a stored
+    module (its serialized bytes) in program order, read as Compare's store
+    lists them."""
+    import hashlib
+
+    from jax._src.interpreters import mlir as jmlir
+    from jax._src.lib import _jax
+    from jax._src.lib.mlir import ir
+
+    out = []
+    with jmlir.make_ir_context():
+        got = _jax.mlir.deserialize_portable_artifact(blob)
+        m = got if isinstance(got, ir.Module) else ir.Module.parse(got)
+
+        def walk(x):
+            if x.name == "stablehlo.custom_call" and (
+                ir.StringAttr(x.attributes["call_target_name"]).value
+                == "tpu_custom_call"
+            ):
+                a = x.attributes
+                cfg = (
+                    ir.StringAttr(a["backend_config"]).value_bytes
+                    if "backend_config" in a
+                    else b""
+                )
+                name = (
+                    _KERNEL_NAME.sub("_", ir.StringAttr(a["kernel_name"]).value)
+                    if "kernel_name" in a
+                    else "tpu_custom_call"
+                )
+                out.append(
+                    {
+                        "name": name,
+                        "sha256": hashlib.sha256(cfg).hexdigest(),
+                        "bytes": len(cfg),
+                    }
+                )
+            for r in x.regions:
+                for b in r.blocks:
+                    for y in b.operations:
+                        walk(y.operation)
+
+        walk(m.operation)
+    return out
+
+
+# The sidecar's writer of each output lane it declares (Flash L813's class on
+# the engine side): [{"output", "lane", "kernel", "sha256"}], the kernel (its
+# name and its config's sha256, as the kernel list carries them) whose code
+# writes that lane, from the build that made the bytes. Declared lanes: the
+# cap form's dropped lane and the timeout lane (ex.meta), and the fin_live
+# lane (ex.fin).
+LANE_WRITERS_KEY = "lane_writers"
+
+
+def declared_lanes(program) -> list[tuple[str, int, str]]:
+    """(output, lane, what) of each output lane the sidecar's forms declare."""
+    out = []
+    cap = getattr(program, "cap_refusal", None)
+    if cap is not None and cap.dropped_lane is not None:
+        out.append(("ex.meta", int(cap.dropped_lane), "the cap form's dropped lane"))
+    if getattr(program, "timeout_lane", None) is not None:
+        out.append(("ex.meta", int(program.timeout_lane), "the timeout lane"))
+    fin = getattr(program, "fin_live", None)
+    if fin is not None:
+        out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
+    return out
+
+
+def lanes_unwritten(program, found: list) -> list[str]:
+    """Each declared output lane with no writer among the module's kernels: no
+    writer record in the sidecar, or one naming a kernel (name and config
+    hash) the bytes do not hold."""
+    have = {(str(k["name"]), str(k["sha256"])) for k in found}
+    writers = (program.side or {}).get(LANE_WRITERS_KEY) or []
+    bad = []
+    for output, lane, what in declared_lanes(program):
+        recs = [
+            w
+            for w in writers
+            if str(w.get("output")) == output and int(w.get("lane", -1)) == lane
+        ]
+        if not recs:
+            bad.append(f"{what} ({output} lane {lane}): no writer named")
+            continue
+        missing = [
+            f"{w.get('kernel')} {str(w.get('sha256'))[:12]}"
+            for w in recs
+            if (str(w.get("kernel")), str(w.get("sha256"))) not in have
+        ]
+        if missing:
+            bad.append(
+                f"{what} ({output} lane {lane}): its writer {missing} is not among the "
+                "module's kernels"
+            )
+    return bad
+
+
+def kernels_differ(listed: list, found: list) -> list[str]:
+    """Each kernel (name and config hash) the module holds fewer or more call
+    sites of than the sidecar lists, as "name sha256[:12]: n in the module,
+    m listed"; empty when the two agree call for call."""
+    import collections
+
+    def count(ks):
+        return collections.Counter((str(k["name"]), str(k["sha256"])) for k in ks)
+
+    have, want = count(found), count(listed)
+    return [
+        f"{n} {h[:12]}: {have[(n, h)]} in the module, {want[(n, h)]} listed"
+        for n, h in sorted(set(have) | set(want))
+        if have[(n, h)] != want[(n, h)]
+    ]
+
+
+def check_kernels(program, key: str, module: str, fake: bool) -> None:
+    """Refuses a stored module whose custom calls differ from its sidecar's
+    kernel list, each kernel short or extra named (Flash Ruling 170 L813: a
+    module short of a kernel is never armed); a sidecar with no list is
+    refused on real chips and logged under the fake plugin (gate B's
+    compile)."""
+    listed = (program.side or {}).get(KERNELS_KEY)
+    if listed is None:
+        if not fake:
+            raise W0ProgramError(
+                f"the stored module {key}'s sidecar names no {KERNELS_KEY} list: its "
+                "kernels cannot be checked, not armed on real chips (Flash Ruling 170 "
+                "L813)"
+            )
+        logger.warning(
+            "q38 W0 stored module %s: its sidecar names no %s list; the fake "
+            "plugin's compile goes on unchecked",
+            key,
+            KERNELS_KEY,
+        )
+        return
+    with open(module, "rb") as fh:
+        found = module_kernels(fh.read())
+    bad = kernels_differ(listed, found)
+    if bad:
+        raise W0ProgramError(
+            f"the stored module {key}'s kernels differ from its sidecar's list "
+            f"(Flash Ruling 170 L813): " + "; ".join(bad)
+        )
+    unwritten = lanes_unwritten(program, found)
+    if unwritten and not fake:
+        raise W0ProgramError(
+            f"the stored module {key} declares output lanes no kernel of its bytes "
+            "is named to write (a declared lane nothing writes reads 0, a silent "
+            "pass): " + "; ".join(unwritten)
+        )
+    if unwritten:
+        logger.warning(
+            "q38 W0 stored module %s: declared lanes without a writer in its "
+            "kernels (%s); the fake plugin's compile goes on",
+            key,
+            "; ".join(unwritten),
+        )
+    logger.info(
+        "q38 W0 stored module %s: %d kernels, call for call its sidecar's list (%s)",
+        key,
+        len(found),
+        ", ".join(
+            f"{k['name']} async starts {k.get('async_starts', 0)}" for k in listed
+        ),
+    )
+
+
+def _meta_forms(spec) -> list[dict]:
+    """The sidecar's ``META_CAPS_KEY`` as a list of forms (one dict or a list)."""
+    if not spec:
+        return []
+    forms = [spec] if isinstance(spec, dict) else list(spec)
+    for f in forms:
+        if f.get("form") not in META_FORMS:
+            raise W0ProgramError(
+                f"the sidecar's {META_CAPS_KEY} form {f.get('form')!r} is not known"
+            )
+    return forms
+
+
+def timeout_lane_of(spec) -> int | None:
+    """The ex.meta lane that counts hand-off polls ending at their trip limit
+    (Flash Ruling 170 L814; {"form": "timeout_lane", "lane": n} among the
+    sidecar's ``META_CAPS_KEY`` forms), None without one."""
+    lanes = [int(f["lane"]) for f in _meta_forms(spec) if f["form"] == "timeout_lane"]
+    if len(lanes) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(lanes)} timeout lanes"
+        )
+    return lanes[0] if lanes else None
+
+
+def cap_refusal_of(spec):
+    """The engine's cap test from the sidecar's ``META_CAPS_KEY`` (its cap
+    form among the forms it names), None without one (the lanes are then
+    logged only); another form refuses."""
+    from vllm_torchtpu.runner.w0_check import (
+        META_DROPPED,
+        SLOTS_CAP,
+        SORTED_CAP,
+        CapRefusal,
+    )
+
+    caps = [f for f in _meta_forms(spec) if f["form"] != "timeout_lane"]
+    if not caps:
+        return None
+    if len(caps) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(caps)} cap forms"
+        )
+    spec = caps[0]
+    form = spec.get("form")
+    if form == "pre_clamp":
+        return CapRefusal(
+            int(spec.get("slots_cap", SLOTS_CAP)),
+            int(spec.get("sorted_cap", SORTED_CAP)),
+        )
+    if form == "dropped_lane":
+        return CapRefusal(dropped_lane=int(spec.get("lane", META_DROPPED)))
+    raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
+
+
+def fake_plugin() -> bool:
+    """Whether this process runs on the fake TPU PJRT plugin (servecpu2's
+    libfakepjrt.so: resource gate B's CPU compile), never real chips."""
+    return os.environ.get("TPU_LIBRARY_PATH", "").endswith("libfakepjrt.so")
+
+
+def check_real_chip_arm(program, fake: bool) -> None:
+    """Refuses to arm a stored module on real chips without its timeout lane
+    (Flash Ruling 173 L824: a hand-off poll that reaches its trip limit
+    otherwise proceeds silently); the fake plugin's compile is exempt."""
+    if fake or getattr(program, "side", None) is None:
+        return
+    if program.timeout_lane is None:
+        raise W0ProgramError(
+            f"the stored module's sidecar names no timeout lane ({META_CAPS_KEY} "
+            '{"form": "timeout_lane", "lane": n}): not armed on real chips (Flash '
+            "Ruling 173 L824)"
+        )
+
+
+def reset_flags_of(spec: list | None) -> tuple[tuple[str, int], ...]:
+    """The sidecar's protocol-reset flags as (operand, bad start value)."""
+    out = []
+    for f in spec or ():
+        if not isinstance(f, dict) or "operand" not in f or "bad" not in f:
+            raise W0ProgramError(f"the sidecar's {RESET_FLAGS_KEY} entry {f!r}")
+        out.append((str(f["operand"]), int(f["bad"])))
+    return tuple(out)
+
+
+def fin_live_of(spec: dict | None):
+    """The engine's ex.fin prediction from the sidecar's ``FIN_LIVE_KEY``,
+    None without one; another form refuses."""
+    from vllm_torchtpu.runner.w0_check import FinLive
+
+    if not spec:
+        return None
+    form = spec.get("form")
+    if form not in FIN_LIVE_FORMS:
+        raise W0ProgramError(f"the sidecar's {FIN_LIVE_KEY} form {form!r} is not known")
+    return FinLive(lane=int(spec.get("lane", 1)), form=form)
+
+
+def derived_in_place(side: dict | None) -> tuple[tuple[str, str], ...] | None:
+    """The operands the stored module writes in place, with their roles
+    (``table:static`` / ``table:step`` for a table): the sidecar's derived
+    write set (``DERIVED_WRITE_SET``: entries (operand, rows), a pair or a
+    dict) and its roles; None without a sidecar or without that set."""
+    if side is None or DERIVED_WRITE_SET not in side:
+        return None
+    roles = side.get("roles") or {}
+    out = []
+    for e in side[DERIVED_WRITE_SET]:
+        name = str(e["operand"] if isinstance(e, dict) else e[0])
+        role, detail = (roles.get(name) or ["unknown", None])[:2]
+        out.append((name, f"table:{detail}" if role == "table" else str(role)))
+    return tuple(out)
+
+
+def kv_source_of(operands, writes, binding: wi.Binding):
+    """The paired KV class's write set source where the program lays
+    Compare's per-owner KV tables: a qsa_kv class, ``qsa_kvrow`` stacked one
+    block a main-KV pair (at least a word a row each) and ``qsa_kvn``; None
+    otherwise (a single kvrow table is one pair's, not every pair's)."""
+    from vllm_torchtpu.runner.w0_tables import KvSource
+
+    ops = {o.name: o for o in operands}
+    pairs = len(binding.qsa_layers) // 2
+    if not any(w["class"] == "qsa_kv" for w in writes):
+        return None
+    if "qsa_kvrow" not in ops or "qsa_kvn" not in ops or not pairs:
+        return None
+    words = int(np.prod(ops["qsa_kvrow"].shape))
+    if words % pairs or words // pairs < binding.rows:
+        return None
+    return KvSource("qsa_kvrow", "qsa_kvn", pairs, wi.POOL_PAGE[0])
+
+
+def key_source_of(operands, writes, binding: wi.Binding):
+    """The compressed-key class's write set source where the program lays
+    Compare's per-owner key and ring tables for both its table sets (the
+    index item's own requests and the other row shards'): a qsa_keys class,
+    each set's scal, req, ctab (a block an owner group) and rtab (a block a
+    QSA layer), and the DCP world of the paired KV class; None otherwise."""
+    from vllm_torchtpu.runner import w0_tables as wt
+
+    ops = {o.name: o for o in operands}
+    layers = len(binding.qsa_layers)
+    groups = -(-layers // wt.CK_SLOTS)
+    if not any(w["class"] == "qsa_keys" for w in writes):
+        return None
+    worlds = [int(w["dcp_world"]) for w in writes if w.get("dcp_world")]
+    sets = tuple(
+        wt.KeyTables(f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab")
+        for p in ("", "w")
+    )
+
+    def words(name):
+        return int(np.prod(ops[name].shape)) if name in ops else 0
+
+    for t in sets:
+        if not (words(t.scal) and words(t.req)):
+            return None
+        if not words(t.ctab) or words(t.ctab) % groups:
+            return None
+        if not words(t.rtab) or words(t.rtab) % layers:
+            return None
+    if len(set(worlds)) != 1:
+        return None
+    return wt.KeySource(sets, layers, worlds[0])
+
+
+def _field_detail(field: str, mine: Any, stored: Any) -> str:
+    """What differs in a key field: the names one side alone has, or the
+    first entries that differ, for the list fields; "" for the others."""
+    if not (isinstance(mine, list) and isinstance(stored, list)):
+        return ""
+    if field == "call_form":
+        a = {c["arg"]: (c["shape"], c["dtype"]) for c in _norm(mine)}
+        b = {c["arg"]: (c["shape"], c["dtype"]) for c in _norm(stored)}
+    else:
+        a = {str(x): x for x in _norm(mine)}
+        b = {str(x): x for x in _norm(stored)}
+    only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+    other = [f"{n}: engine {a[n]}, module {b[n]}" for n in a if n in b and a[n] != b[n]]
+    if not (only_a or only_b or other):
+        return f"{field}: the same entries in another order"
+    return (
+        f"{field}: only the engine's {only_a[:8]}, only the module's {only_b[:8]}"
+        + (f", differing {other[:6]}" if other else "")
+    )
+
+
+def main_signature(text: str, n_args: int):
+    """([(call argument index, global shape, dtype)] of the arguments the
+    module's ``main`` takes, [(global shape, dtype)] of its results), from
+    the printed module: an argument's index from its ``loc("args[i]")`` (a
+    call of ``*args`` names each so), else its position where ``main``
+    takes all ``n_args``; raises otherwise."""
+    head = next(ln for ln in text.splitlines() if "func.func public @main(" in ln)
+    args_text, _, results_text = head.partition(") -> ")
+    found = []
+    for seg in args_text.split("%arg")[1:]:
+        m = re.search(r'loc\("args\[(\d+)\]"\)', seg)
+        found.append((m.group(1) if m else "", *_tensor_types(seg)[0]))
+    if all(i for i, _, _ in found):
+        args = [(int(i), s, d) for i, s, d in found]
+    elif len(found) == n_args:
+        args = [(pos, s, d) for pos, (_, s, d) in enumerate(found)]
+    else:
+        raise W0ProgramError(
+            f"the stored module's main takes {len(found)} arguments without "
+            f"naming which of the call form's {n_args}"
+        )
+    return args, _tensor_types(results_text)
+
+
+def stored_call(
+    module: str, side: dict, axis: str, ranks: int, platforms=("tpu",)
+) -> Any:
+    """The stored module as a function of the call form (L293). The module
+    (``<key>.mlirbc``, ``Exported.mlir_module_serialized``) is called through
+    an Exported laid out for the call form: each argument the call form's
+    (the ranks' blocks on the leading axis, sharded on ``axis``), each
+    result the sidecar's ``out_avals`` sharded the same way, the arguments
+    the module's ``main`` keeps. Raises where ``main``'s arguments or results
+    differ from the call form's or the sidecar's."""
+    import jax
+    import jax.numpy as jnp
+    from jax import export
+    from jax.sharding import AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    sh = NamedSharding(AbstractMesh((ranks,), (axis,)), P(axis))
+    ins = [
+        jax.ShapeDtypeStruct(
+            (ranks * int(c["shape"][0]), *(int(d) for d in c["shape"][1:])),
+            jnp.dtype(c["dtype"]),
+            sharding=sh,
+        )
+        for c in side["inputs"]["call_form"]
+    ]
+    outs = [(tuple(int(d) for d in s), jnp.dtype(t)) for s, t in side["out_avals"]]
+
+    def layout(*args):
+        # Every argument read (so the layout keeps them all), the results
+        # zeros of the stored shapes.
+        s = jnp.zeros((), jnp.float32)
+        for a in args:
+            s = s + jnp.sum(a.astype(jnp.float32) * 0)
+        return tuple(jnp.zeros(shape, t) + s.astype(t) for shape, t in outs)
+
+    laid = export.export(
+        jax.jit(layout, in_shardings=(sh,) * len(ins), out_shardings=(sh,) * len(outs)),
+        platforms=platforms,
+    )(*ins)
+    with open(module, "rb") as fh:
+        blob = fh.read()
+    exp = dataclasses.replace(
+        laid,
+        fun_name="w0_" + os.path.splitext(os.path.basename(module))[0],
+        mlir_module_serialized=blob,
+    )
+    args, results = main_signature(exp.mlir_module(), len(ins))
+    kept = tuple(i for i, _, _ in args)
+    form = [(tuple(a.shape), str(a.dtype)) for a in ins]
+    bad = [
+        f"argument {i}: module {s} {d}, call form "
+        + (f"{form[i][0]} {form[i][1]}" if i < len(form) else "none")
+        for i, s, d in args
+        if i >= len(form) or (s, d) != form[i]
+    ]
+    want = [(s, str(t)) for s, t in outs]
+    if results != want:
+        bad.append(f"results: module {results}, sidecar {want}")
+    if bad or list(kept) != sorted(set(kept)):
+        raise W0ProgramError(
+            f"the stored module {module} does not take the call form: "
+            + ("; ".join(bad[:6]) or f"arguments {kept}")
+        )
+    return dataclasses.replace(exp, module_kept_var_idx=kept).call
+
+
+def span_class(w: dict) -> wi.SpanClass:
+    """A ``StepServe.write_set`` entry as a span class: the paired KV class
+    (one token row a span) as its byte planes by the writing ordinal's
+    parity; any other as its named row regions (a class without row spans
+    keeps ``span_rows`` None)."""
+    rows = w.get("span_rows")
+    operand = str(w.get("operand") or "")
+    if w["class"] == "qsa_kv" and rows == 1:
+        return dataclasses.replace(wi.kv_span_class(), operand=operand)
+    regions = tuple(
+        (str(n), int(lo), int(hi)) for n, lo, hi in (w.get("regions") or ())
+    )
+    return wi.SpanClass(
+        str(w["class"]), None if rows is None else int(rows), regions, operand=operand
+    )

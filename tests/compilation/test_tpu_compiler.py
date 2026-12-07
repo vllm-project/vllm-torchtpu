@@ -546,6 +546,29 @@ class TestTpuCompilerCache:
         compiler._run_backend(None, [])
         assert firsts == [1, 1]
 
+    def test_w0_models_name_their_hlo_modules(self, monkeypatch):
+        """q38 W0: a W0 model's module carries its model tag, so an XLA dump
+        can take it alone; every other model calls the backend as before."""
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        calls = []
+
+        def fake_backend(graph, example_inputs, **kwargs):
+            calls.append(kwargs)
+            return lambda *args: args
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", fake_backend)
+        for prefix in ("backbone", "model_w0", "model_w0_stock"):
+            compiler = TpuCompilerAdaptor()
+            compiler.initialize_cache(cache_dir="/x", prefix=prefix)
+            compiler._run_backend(None, [])
+        assert calls == [
+            {},
+            {"options": {"custom_module_name": "model_w0"}},
+            {"options": {"custom_module_name": "model_w0_stock"}},
+        ]
+
     @staticmethod
     def _peer_compilers(tmp_path, monkeypatch, n=2, peer_replay="1"):
         """Compilers for local ranks 0..n-1 of one host, with a fake backend

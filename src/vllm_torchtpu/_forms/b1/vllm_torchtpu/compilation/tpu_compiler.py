@@ -381,6 +381,26 @@ _TPU_COMPILE_ENV_IGNORED = {
     # no program compiles differently.
     "VLLM_TPU_GLUE_FOLD",
     "VLLM_TPU_GLUE_FOLD_CHECK",
+    # q38 ix M-host (runner/w0_standin.py): which program serves a uniform
+    # verify step's forward (the stand-in, keyed by its own graph, or the
+    # stock forward) and its trip count, an operand; no program compiles
+    # differently.
+    "VLLM_TPU_W0_STANDIN",
+    # q38 W0 (runner/w0_step.py): which program serves an eligible step's
+    # forward (the W0 step model, keyed by its own graphs and model tags, or
+    # the stock forward) and the shadow and read-back schedule; no existing
+    # program compiles differently.
+    "VLLM_TPU_W0",
+    # q38 W0: the program the W0 step model binds; it enters only the W0 step
+    # model, whose program op is named by the program's snapshot, REV and
+    # export key.
+    "VLLM_TPU_W0_PROGRAM",
+    # q38 W0: where the program's files are found (the VM's workspace or a
+    # pod's mount of it); the store key names the program.
+    "TPU_MK_PROGRAM_ROOT",
+    # q38 W0: a host-side bound on a shadow step's wall time; no program reads
+    # it.
+    "VLLM_TPU_W0_DRY_BOUND_MS",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).
@@ -885,12 +905,14 @@ class TpuCompilerAdaptor(CompilerInterface):
     def __init__(self):
         self.cache_dir: str | None = None
         self._disable_cache = False
+        self.prefix = ""
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
     ) -> None:
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
+        self.prefix = prefix
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
@@ -950,8 +972,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
         config.reset_scheduling_group_ids()
+        # q38 W0 (runner/w0_step.py): a W0 model's HLO module is named by its
+        # model tag (model_w0, model_w0_stock, ...), so an XLA dump can take the
+        # W0 modules alone (--xla_dump_hlo_module_re=model_w0); every other
+        # module stays unnamed.
+        options = {}
+        if self.prefix.startswith("model_w0"):
+            options["options"] = {"custom_module_name": self.prefix}
         with torch._guards.tracing(tracing_ctx):
-            compiled_fn = _tpu_backend(graph, example_inputs)
+            compiled_fn = _tpu_backend(graph, example_inputs, **options)
 
         # Read `serialize` off the object TpuBackend returned, before any
         # wrapping: the unwrap below replaces it with a plain closure that does

@@ -509,6 +509,11 @@ if TYPE_CHECKING:
     VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = True
     VLLM_TPU_GLUE_FOLD: bool = False
+    VLLM_TPU_W0_STANDIN: float = 0.0
+    VLLM_TPU_W0: str = ""
+    VLLM_TPU_W0_PROGRAM: str = ""
+    TPU_MK_PROGRAM_ROOT: str = ""
+    VLLM_TPU_W0_DRY_BOUND_MS: float = 1000.0
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3351,6 +3356,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_TPU_GLUE_FOLD: run the stock ops on copies for the first N
     # folded steps and log the mismatch counts once (must be 0).
     "VLLM_TPU_GLUE_FOLD_CHECK": env_nonnegative_int("VLLM_TPU_GLUE_FOLD_CHECK", 0),
+    # q38 ix M-host (runner/w0_standin.py), a what-if: the target forward of
+    # every uniform verify step is a stand-in program of this many ms (33 to
+    # 64 requests, in the 256-token bucket) or of the stock forward's fitted
+    # time (32 requests or fewer, in their own bucket); its text is garbage.
+    # 0 or unset: off.
+    "VLLM_TPU_W0_STANDIN": env_float("VLLM_TPU_W0_STANDIN", 0.0),
+    # q38 W0 (runner/w0_step.py): the whole-step program's step model on
+    # uniform verify steps of 33 to 64 requests. "shadow": the program runs
+    # only on shadow steps (the first 64 eligible steps, then every 512th),
+    # dry, and the stock program serves every step; "serve": the program
+    # serves eligible steps (refused while the bound program may not serve).
+    # Options after a comma: shadow_first=, shadow_every=, readback_every=,
+    # plant= (the n-th shadow step feeds the program a wrong operand and must
+    # fail). Unset, empty or 0: off.
+    "VLLM_TPU_W0": lambda: os.getenv("VLLM_TPU_W0", "").strip(),
+    # q38 W0: a JSON file naming the program to bind (runner/w0_program.py:
+    # snapshot root, REV, plan, step, walked snap); unset binds the test double.
+    "VLLM_TPU_W0_PROGRAM": lambda: os.getenv("VLLM_TPU_W0_PROGRAM", "").strip(),
+    # q38 W0: the workspace root the program file's paths and its plan's inputs
+    # are named relative to (the workspace on the VM, the share's mount in a
+    # pod).
+    "TPU_MK_PROGRAM_ROOT": lambda: os.getenv("TPU_MK_PROGRAM_ROOT", "").strip(),
+    # q38 W0: the wall-time bound of a serving shadow step's dry run, in ms
+    # (stock's step waits behind it); a dry run over it is counted and
+    # disarms W0.
+    "VLLM_TPU_W0_DRY_BOUND_MS": env_float("VLLM_TPU_W0_DRY_BOUND_MS", 1000.0),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

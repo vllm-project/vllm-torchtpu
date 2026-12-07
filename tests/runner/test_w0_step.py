@@ -1,0 +1,1732 @@
+# SPDX-License-Identifier: Apache-2.0
+"""q38 W0: the switch, the guard, the bucket override, the table fill, the
+shadow and read-back schedule and the step routing (runner/w0_step.py,
+runner/w0_tables.py, runner/w0_check.py)."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from torch import nn
+from vllm_torchtpu.runner.w0_check import Schedule
+
+from vllm_torchtpu.runner import w0_check, w0_interface, w0_step, w0_tables
+
+K = 3
+W = K + 1
+
+
+def _classify(rows, spec=None, ctx=None, hooks=(), **kw):
+    spec = [K] * len(rows) if spec is None else spec
+    ctx = [100] * len(rows) if ctx is None else ctx
+    args = {"num_chunks": 1, "embeds": False}
+    args.update(kw)
+    return w0_step.classify(rows, spec, K, context_lens=ctx, hooks=list(hooks), **args)
+
+
+# The switch -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", ["", "0", "off", "  "])
+def test_switch_off(raw):
+    assert w0_check.parse_options(raw)[0] == "off"
+
+
+def test_switch_modes_and_options():
+    mode, s = w0_check.parse_options("shadow")
+    assert mode == "shadow" and s == Schedule()
+    mode, s = w0_check.parse_options(
+        "serve,shadow_first=8,shadow_every=128,readback_every=64,plant=3"
+    )
+    assert mode == "serve"
+    assert (s.first, s.every, s.readback, s.plant, s.pieces) == (8, 128, 64, 3, 0)
+    assert w0_check.parse_options("shadow,pieces=1")[1].pieces == 1
+
+
+@pytest.mark.parametrize(
+    "raw", ["on", "shadow,every=4", "shadow,plant=-1", "serve,plant"]
+)
+def test_switch_refuses_unknown_values(raw):
+    with pytest.raises(ValueError):
+        w0_check.parse_options(raw)
+
+
+def test_switch_unset_creates_nothing(monkeypatch):
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "", raising=False)
+    assert w0_step.maybe_create(SimpleNamespace()) is None
+
+
+def test_switch_set_that_cannot_arm_raises(monkeypatch):
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "shadow", raising=False)
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0_STANDIN", 0.0, raising=False)
+    runner = SimpleNamespace(
+        speculative_config=None,
+        max_num_reqs=64,
+        max_num_tokens=256,
+        _dp_lockstep_enabled=lambda: False,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    with pytest.raises(RuntimeError, match="cannot arm"):
+        w0_step.maybe_create(runner)
+
+
+def test_switch_is_ignored_by_the_compile_key():
+    from vllm_torchtpu.compilation.tpu_compiler import (
+        _TPU_COMPILE_ENV_IGNORED,
+        _tpu_compile_env_factors,
+    )
+
+    assert "VLLM_TPU_W0" in _TPU_COMPILE_ENV_IGNORED
+    assert "VLLM_TPU_W0" not in _tpu_compile_env_factors()
+
+
+# The guard ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reqs", [64, 63, 57, 40, 33])
+def test_guard_takes_uniform_steps_of_33_to_64(reqs):
+    assert _classify([W] * reqs) == ("E", None)
+
+
+@pytest.mark.parametrize("reqs", [32, 16, 1])
+def test_guard_leaves_128_rows_or_fewer_to_stock(reqs):
+    assert _classify([W] * reqs) == ("stock", "low_rows")
+
+
+def test_guard_ignores_the_verification_mode():
+    # w0_standin.classify refuses real verification; W0's guard never asks.
+    assert _classify([W] * 40) == ("E", None)
+
+
+def test_guard_declines_debug_hooks_and_requests_without_state():
+    assert _classify([W] * 40, hooks=["VLLM_TPU_LAYER_DIGEST"]) == (
+        "stock",
+        "debug_hook",
+    )
+    ctx = [100] * 39 + [0]
+    assert _classify([W] * 40, ctx=ctx) == ("stock", "no_state")
+
+
+def test_guard_declines_mixed_short_chunked_and_embeds():
+    assert _classify([W] * 39 + [9]) == ("stock", "mixed")
+    assert _classify([W] * 39 + [1])[0] == "stock"
+    assert _classify([W] * 40, spec=[K] * 39 + [2]) == ("stock", "other")
+    assert _classify([W] * 40, num_chunks=2) == ("stock", "other")
+    assert _classify([W] * 40, embeds=True) == ("stock", "embeds")
+
+
+def test_debug_hooks_on_reads_the_four_switches(monkeypatch):
+    for name in w0_step.DEBUG_HOOKS:
+        monkeypatch.setattr(w0_step.envs, name, 0, raising=False)
+    assert w0_step.debug_hooks_on() == []
+    monkeypatch.setattr(
+        w0_step.envs, "VLLM_TPU_QSA_DCP_MERGE_CHECK", True, raising=False
+    )
+    assert w0_step.debug_hooks_on() == ["VLLM_TPU_QSA_DCP_MERGE_CHECK"]
+
+
+# The bucket override ----------------------------------------------------------
+
+
+def _runner(reqs, rows=W, ctx=100, warm=True):
+    ids = [f"r{i}" for i in range(reqs)]
+    r = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            num_reqs=reqs, req_ids=ids, num_computed_tokens_cpu=np.full(64, ctx)
+        ),
+        supports_mm_inputs=False,
+        max_num_tokens=256,
+        _dp_target_bucket=None,
+        _w0_e_step=False,
+    )
+    if warm:
+        r.warmup_done = True
+    sched = SimpleNamespace(
+        num_scheduled_tokens={i: rows for i in ids},
+        scheduled_spec_decode_tokens={i: [0] * K for i in ids},
+    )
+    return r, sched
+
+
+def _w0(mode="serve", schedule=None):
+    w = object.__new__(w0_step.W0)
+    w.mode = mode
+    w.schedule = schedule or Schedule()
+    w.k = K
+    w.active = True
+    w.pending = None
+    w.counts = {"warmup": {}, "serving": {}}
+    w.eligible = {"warmup": 0, "serving": 0}
+    w.served = 0
+    w.shadows = 0
+    w.host_pack = None
+    w.watch = w0_check.StepWatch()
+    w.other_roles = []
+    w.program_steps = 0
+    w.verdicts = []
+    w.hash_state = "one"
+    w.tp = None
+    return w
+
+
+def test_override_on_eligible_steps_only(monkeypatch):
+    monkeypatch.setattr(w0_step, "debug_hooks_on", lambda: [])
+    w = _w0()
+    r, s = _runner(40)
+    w.decide(r, s, 1)
+    assert r._dp_target_bucket == 256 and r._w0_e_step is True
+    assert w.pending.kind == "E" and w.pending.phase == "serving"
+    r, s = _runner(20)
+    w.decide(r, s, 1)
+    assert r._dp_target_bucket is None and r._w0_e_step is False
+    assert w.pending.kind == "stock" and w.pending.reason == "low_rows"
+
+
+def test_override_needs_the_object_active(monkeypatch):
+    monkeypatch.setattr(w0_step, "debug_hooks_on", lambda: [])
+    w = _w0()
+    w.active = False
+    r, s = _runner(40)
+    w.decide(r, s, 1)
+    assert w.pending is None and r._w0_e_step is False
+
+
+# Routing ---------------------------------------------------------------------------
+
+
+def _route(w, reqs=40, rows=256, phase="serving"):
+    w.pending = w0_step.Pending("E", None, reqs, phase, [100] * reqs)
+    runner = SimpleNamespace(max_num_tokens=256)
+    return w.try_forward(
+        runner, torch.zeros(rows, dtype=torch.int32), torch.zeros(rows), None, None, {}
+    )
+
+
+def test_shadow_mode_runs_the_program_only_on_shadow_steps(monkeypatch):
+    w = _w0("shadow", Schedule(first=2, every=4))
+    calls = []
+    monkeypatch.setattr(
+        w,
+        "_shadow_step",
+        lambda *a: calls.append("shadow") or ("m", "s"),
+        raising=False,
+    )
+    monkeypatch.setattr(w, "_step", lambda *a: calls.append("step"), raising=False)
+    got = [_route(w)[0] for _ in range(9)]
+    # k = 0, 1 (first two), then 4 and 8.
+    assert got == [True, True, False, False, True, False, False, False, True]
+    assert calls == ["shadow"] * 4
+    assert w.counts["serving"]["stock:not_shadow"] == 5
+
+
+def test_serve_mode_serves_the_returned_rows_and_reads_back(monkeypatch):
+    w = _w0("serve", Schedule(first=1, every=0, readback=2))
+    w.sink = "sink"
+    w.plant_off = "off"
+    seen, rb = [], []
+    monkeypatch.setattr(w, "_shadow_step", lambda *a: ("m", "s"), raising=False)
+
+    def step(i, p, kw, plant, sk, host):
+        seen.append((plant, sk, host))
+        n = len(seen)
+        return (f"mixed{n}", f"streams{n}", "x", "sel")
+
+    monkeypatch.setattr(w, "_step", step, raising=False)
+    monkeypatch.setattr(
+        w, "_readback_before", lambda kw: rb.append("b") or ("p", "c"), raising=False
+    )
+    monkeypatch.setattr(
+        w, "_readback_after", lambda p, c, d: rb.append("a"), raising=False
+    )
+    outs = [_route(w) for _ in range(5)]
+    assert outs[0] == (True, ("m", "s"))  # the shadow step
+    # Each served step hands the tail the program's own returned rows.
+    assert [o[1] for o in outs[1:]] == [
+        (f"mixed{n}", f"streams{n}") for n in (1, 2, 3, 4)
+    ]
+    # Served steps write the engine's sink, never with a plant.
+    assert seen == [("off", "sink", None)] * 4
+    # Read-back on served steps 2 and 4.
+    assert rb == ["b", "a", "b", "a"] and w.served == 4
+
+
+def test_routing_declines_other_buckets_and_differing_hashes(monkeypatch):
+    w = _w0("serve")
+    assert _route(w, rows=192) == (False, None)
+    assert w.counts["serving"]["stock:bucket"] == 1
+    w.hash_state = "differ"
+    w.schedule = Schedule(first=0, every=0)
+    assert _route(w) == (False, None)
+    assert w.counts["serving"]["stock:hash_differ"] == 1
+
+
+def test_stock_steps_are_counted_by_reason():
+    w = _w0()
+    w.pending = w0_step.Pending("stock", "low_rows", 20, "serving", [])
+    assert w.try_forward(None, None, None, None, None, {}) == (False, None)
+    assert w.counts["serving"] == {"stock:low_rows": 1}
+
+
+# The bound program's spec -----------------------------------------------------
+
+
+def _double_spec(**kw):
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    types = ("linear_attention",) * 3 + ("full_attention",) + ("linear_attention",) * 4
+    b = wi.Binding(
+        rows=16,
+        requests=4,
+        window=4,
+        hidden=8,
+        hc=4,
+        num_layers=len(types),
+        layer_types=types,
+        ratio=4,
+        token_topk=16,
+        tp=8,
+        sink_rows=17,
+        pool_pages=6,
+    )
+    p = wi.TestDoubleProgram(b, page_rows=512, ssm_rows=384, conv_rows=16)
+    return type(p.spec)(**{**p.spec.__dict__, **kw}), b
+
+
+def test_check_spec_takes_the_double_and_refuses_what_it_cannot_bind():
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    spec, b = _double_spec()
+    cls = w0_step.check_spec(spec, b, 384, 16, "shadow")
+    assert cls.name == "gdn" and cls.span_rows == 512
+    with pytest.raises(RuntimeError, match="page geometry"):
+        w0_step.check_spec(spec, b, 384, 32, "shadow")
+    g = spec.gdn_fill
+    bad, _ = _double_spec(gdn_fill=wi.GdnFill(g.req_cap, g.rpt, g.period, (1, 2, 4)))
+    with pytest.raises(RuntimeError, match="GDN fill's layers"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    bad, _ = _double_spec(gdn_fill=None)
+    with pytest.raises(RuntimeError, match="no GDN fill"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    extra = spec.span_classes + (wi.SpanClass("qsa_kv", None, ()),)
+    bad, _ = _double_spec(span_classes=extra)
+    with pytest.raises(RuntimeError, match="qsa_kv"):
+        w0_step.check_spec(bad, b, 384, 16, "shadow")
+    with pytest.raises(RuntimeError, match="serve refused"):
+        w0_step.check_spec(spec, b, 384, 16, "serve")
+    walked, _ = _double_spec(rev="abc", walk_snap="abc", serve_ok=True)
+    assert w0_step.check_spec(walked, b, 384, 16, "serve").name == "gdn"
+
+
+def test_mesh_order_must_be_the_programs():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)  # a tpu7x host's ranks by device id
+    w0_step.check_mesh_order(tpu7x, tpu7x)
+    w0_step.check_mesh_order(tpu7x, None)  # the double takes any order
+    with pytest.raises(RuntimeError, match="built for"):
+        w0_step.check_mesh_order(tpu7x, tuple(range(8)))
+    with pytest.raises(RuntimeError, match="built for"):
+        w0_step.check_mesh_order(tuple(range(8)), tpu7x)
+
+
+def test_step_watch_logs_the_meta_lanes_and_lane_2_refuses_nothing():
+    """cmp-qsainside L695: list1's overflow OR (meta lane 2) is set on every
+    live step by design; it is logged and counted, never disarming."""
+    watch = w0_check.StepWatch()
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :3] = [140, 3700, 1]
+    watch.push(7, "serving", ("a",), W, meta, None)
+    (line,) = watch.drain(lambda t: t)
+    assert line.startswith("META serving step 7: lanes 0-2 = 140, 3700, 1")
+    assert watch.overflow_steps == 1 and watch.overcap_steps == 0
+    assert watch.seen is None
+    watch.disarm(False)
+    assert watch.disarmed is None
+    # The experts item's worst case is live.
+    meta[0, :2] = [142, 3760]
+    watch.push(8, "serving", ("a",), W, meta, None)
+    assert len(watch.drain(lambda t: t)) == 1 and watch.seen is None
+    assert (watch.meta_steps, watch.overflow_steps) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "words, why",
+    [
+        # An unwritten buffer, and d298d153's bit patterns (float words).
+        ([0, 0, 0], "lane 0 = 0 outside 1-142; lane 1 = 0 outside 1-3760"),
+        ([0, 120, 0], "lane 0 = 0 outside 1-142"),
+        ([12, 0, 1], "lane 1 = 0 outside 1-3760"),
+        (
+            [1065353216, 1065353216, 1],
+            "lane 0 = 1065353216 outside 1-142; lane 1 = 1065353216 outside 1-3760",
+        ),
+        ([-1, 50, 0], "lane 0 = -1 outside 1-142"),
+        ([142, 3761, 0], "lane 1 = 3761 outside 1-3760"),
+    ],
+)
+def test_step_watch_disarms_on_meta_not_live(words, why):
+    """Flash Ruling 148 L711: lane 0 in 1-142 and lane 1 in 1-3,760 on every
+    rank and step; outside, "meta not live", counted, and disarmed (with no
+    cap form stated too)."""
+    watch = w0_check.StepWatch()
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, : len(words)] = words
+    watch.push(3, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    assert lines[1] == (
+        f"META NOT LIVE serving step 3: {why}; the program is disarmed for the "
+        "rest of the run"
+    )
+    watch.disarm(watch.seen is not None)
+    assert watch.meta_dead_steps == 1 and watch.disarmed.startswith("meta not live")
+
+
+def _fin(rows, live, lane=1, flags=(), flag=1):
+    fin = np.zeros((rows, 128), np.int32)
+    fin[:live, lane] = 1
+    for r in flags:
+        fin[r, 0] = flag
+    return fin
+
+
+@pytest.mark.parametrize(
+    "fin, fires",
+    [
+        (_fin(16, 8), None),
+        (_fin(16, 8, flags=(5,)), None),  # a flagged live row is still live
+        (np.zeros((16, 128), np.int32), "unlike the live mask of 8 rows on 8 rows"),
+        (
+            np.ones((16, 128), np.int32),
+            "unlike the live mask of 8 rows on 8 rows (first row 8",
+        ),
+        (_fin(16, 4), "on 4 rows (first row 4: 0)"),  # another step's rows
+        (_fin(16, 12), "on 4 rows (first row 8: 1)"),
+        (np.zeros((16, 1), np.int32), "has no lane 1"),
+        # Compare's lane 0 terms: 0 or 1, and 0 on every pad row.
+        (_fin(16, 8, flags=(2,), flag=2), "lane 0 not 0 or 1 on 1 rows (first row 2)"),
+        (_fin(16, 8, flags=(10,)), "lane 0 set on 1 pad rows (first row 10)"),
+    ],
+)
+def test_step_watch_disarms_on_fin_not_live(fin, fires):
+    """Flash Ruling 148 L711, the proposed ex.fin form: lane 1 of row r is 1
+    for each live row, 0 for each pad row; a mismatch disarms."""
+    watch = w0_check.StepWatch(fin_live=w0_check.FinLive())
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :2] = [10, 100]
+    watch.push(4, "serving", ("a", "b"), W, meta, fin)
+    lines = watch.drain(lambda t: t)
+    watch.disarm(watch.seen is not None)
+    assert watch.fin_steps == 1
+    if fires is None:
+        assert not any("NOT LIVE" in ln for ln in lines) and watch.disarmed is None
+    else:
+        (line,) = [ln for ln in lines if ln.startswith("FIN NOT LIVE")]
+        assert fires in line, line
+        assert watch.fin_dead_steps == 1 and watch.disarmed.startswith(
+            "ex.fin not live"
+        )
+
+
+def test_fin_live_count_form_and_the_sidecar():
+    count = w0_check.FinLive(form="live_count")
+    fin = np.zeros((16, 128), np.int32)
+    fin[0, 1] = 8
+    assert count.mismatch(fin, 8) is None
+    assert count.mismatch(fin, 9) == "live count 8, 9 expected"
+    from vllm_torchtpu.runner import w0_program
+
+    assert w0_program.fin_live_of(None) is None
+    assert w0_program.fin_live_of({"form": "live_mask"}) == w0_check.FinLive()
+    assert w0_program.fin_live_of({"form": "live_count", "lane": 2}) == (
+        w0_check.FinLive(lane=2, form="live_count")
+    )
+    with pytest.raises(RuntimeError, match="not known"):
+        w0_program.fin_live_of({"form": "flag"})
+
+
+@pytest.mark.parametrize(
+    "refusal, words, fires",
+    [
+        (w0_check.CapRefusal(), [142, 3760, 1], None),
+        (w0_check.CapRefusal(), [143, 100, 0], "entries 143 > slots cap 142"),
+        (w0_check.CapRefusal(), [10, 3841, 1], "sorted rows 3841 > sorted cap 3840"),
+        # The caps lowered (Ruling 147 L702's control): a routing past each.
+        (
+            w0_check.CapRefusal(slots_cap=4, sorted_cap=10),
+            [5, 3, 0],
+            "entries 5 > slots cap 4",
+        ),
+        (
+            w0_check.CapRefusal(slots_cap=4, sorted_cap=10),
+            [2, 11, 0],
+            "sorted rows 11 > sorted cap 10",
+        ),
+        (w0_check.CapRefusal(dropped_lane=3), [100, 2000, 1, 0], None),
+        (w0_check.CapRefusal(dropped_lane=3), [1, 1, 0, 7], "7 rows dropped (meta[3])"),
+    ],
+)
+def test_step_watch_disarms_on_rows_dropped_at_a_cap(refusal, words, fires):
+    """Flash Ruling 147 L702: either form (pre-clamp counts over the caps, or
+    a dropped-count lane) fires the watch; lane 2 never does."""
+    watch = w0_check.StepWatch(refusal=refusal)
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, : len(words)] = words
+    watch.push(5, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    watch.disarm(watch.seen is not None)
+    if fires is None:
+        assert len(lines) == 1 and watch.disarmed is None
+    else:
+        assert lines[1].startswith("OVERCAP serving step 5: " + fires)
+        assert watch.overcap_steps == 1 and fires in watch.disarmed
+
+
+def test_cap_form_from_the_sidecar():
+    assert wp_cap(None) is None
+    assert wp_cap({"form": "pre_clamp"}) == w0_check.CapRefusal(142, 3840)
+    assert wp_cap({"form": "dropped_lane", "lane": 3}).dropped_lane == 3
+    # Compare's form from the next cut: lane 3, the rows dropped.
+    lane3 = wp_cap({"form": "dropped_lane"})
+    assert lane3 == w0_check.CapRefusal(dropped_lane=w0_check.META_DROPPED)
+    words = np.zeros(8, np.int32)
+    words[w0_check.META_OVERCAP] = 1  # the tile overflow OR: never refuses
+    assert lane3.dropped(words) is None
+    words[w0_check.META_DROPPED] = 2
+    assert lane3.dropped(words) == "2 rows dropped (meta[3])"
+    with pytest.raises(RuntimeError, match="not known"):
+        wp_cap({"form": "other"})
+
+
+def wp_cap(spec):
+    from vllm_torchtpu.runner import w0_program
+
+    return w0_program.cap_refusal_of(spec)
+
+
+def test_step_watch_reads_the_refusal_flag_and_rowfinite_rows():
+    watch = w0_check.StepWatch(refusal=w0_check.CapRefusal(dropped_lane=2))
+    meta = np.zeros(8, np.int32)
+    meta[:2] = [10, 100]
+    rf = np.zeros(16, np.int32)
+    host = lambda t: t  # noqa: E731
+    watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, rf)
+    assert [ln.split(":")[0] for ln in watch.drain(host)] == ["META serving step 1"]
+    assert watch.seen is None
+    watch.disarm(False)
+    assert watch.disarmed is None
+    # A flag per row names the requests (rows 5 and 9 of 4-row windows).
+    rf2 = rf.copy()
+    rf2[[5, 9]] = 1
+    watch.push(2, "serving", ("a", "b", "c", "d"), W, meta, rf2)
+    (_, line) = watch.drain(host)
+    assert "2 live rows" in line and "['b', 'c']" in line
+    # A count names none.
+    watch.push(3, "serving", ("a",), W, None, np.array([3], np.int32))
+    (line,) = watch.drain(host)
+    assert "3 live rows" in line and "not named" in line
+    assert (watch.rowfinite_steps, watch.rowfinite_rows) == (2, 5)
+    # The refusal flag (here on lane 2): counted, logged with its step,
+    # disarming once the ranks agree.
+    over = meta.copy()
+    over[w0_check.META_OVERCAP] = 1
+    watch.push(4, "serving", ("a",), W, over, None)
+    (_, line) = watch.drain(host)
+    assert line.startswith("OVERCAP serving step 4")
+    assert watch.overcap_steps == 1 and watch.disarmed is None
+    watch.disarm(True)
+    assert watch.disarmed == (
+        "rows dropped at a cap at serving step 4: 1 rows dropped (meta[2])"
+    )
+    # Another rank's flag disarms this one too.
+    other = w0_check.StepWatch()
+    other.disarm(True)
+    assert "another rank" in other.disarmed
+
+
+def test_step_watch_reads_compares_counter_outputs():
+    """Compare's ex.meta [8, 128] (row 0: most entries, most sorted rows,
+    over-cap OR) and ex.fin [rows, 128] (lane 0 a flag a row)."""
+    watch = w0_check.StepWatch(refusal=w0_check.CapRefusal())
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :3] = [120, 3100, 0]
+    fin = np.zeros((16, 128), np.int32)
+    fin[6, :] = 1
+    watch.push(1, "serving", ("a", "b", "c", "d"), W, meta, fin)
+    (_, line) = watch.drain(lambda t: t)
+    assert "1 live rows" in line and "['b']" in line
+    assert (watch.max_entries, watch.max_sorted) == (120, 3100)
+    meta2 = meta.copy()
+    meta2[0, :3] = [143, 3840, 1]
+    watch.push(2, "serving", ("a",), W, meta2, None)
+    (_, line, dead) = watch.drain(lambda t: t)
+    assert "entries 143 > slots cap 142" in line and watch.seen is not None
+    assert dead.startswith("META NOT LIVE") and "rows dropped" in watch.seen
+    assert (watch.max_entries, watch.max_sorted) == (143, 3840)
+
+
+def test_rowfinite_read_on_rank_0_only():
+    w = _w0()
+    w.other_roles = ["rowfinite", "meta"]
+    pushed = []
+    w.watch.push = lambda *a: pushed.append(a)
+    d = w0_step.Pending("E", None, 1, "serving", [10], ("r0",))
+    outs = ("m", "s", "x", "sel", "FIN", "META")
+    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+    w._watch_push(d, outs)
+    assert w.watch.name_rows is False
+    w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
+    w._watch_push(d, outs)
+    assert w.watch.name_rows is True
+    assert [(a[4], a[5]) for a in pushed] == [("META", None), ("META", "FIN")]
+    # With a liveness form every rank reads ex.fin (Flash Ruling 148 L711).
+    w.watch.fin_live = w0_check.FinLive()
+    w.tp = SimpleNamespace(rank_in_group=3, world_size=8)
+    w._watch_push(d, outs)
+    assert pushed[-1][5] == "FIN" and w.watch.name_rows is False
+
+
+def test_serve_mode_disarms_after_a_refusal_flag_step(monkeypatch):
+    w = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w.watch.refusal = w0_check.CapRefusal(dropped_lane=w0_check.META_OVERCAP)
+    w.sink = "sink"
+    w.plant_off = "off"
+    w.other_roles = ["meta", "rowfinite"]
+    flags = [0, 1, 0]
+
+    def step(i, p, kw, plant, sk, host):
+        meta = torch.zeros(8, dtype=torch.int32)
+        meta[:2] = torch.tensor([10, 100])
+        meta[w0_check.META_OVERCAP] = flags.pop(0)
+        return ("m", "s", "x", "sel", meta, torch.zeros(256, dtype=torch.int32))
+
+    monkeypatch.setattr(w, "_step", step, raising=False)
+    outs = [_route(w)[0] for _ in range(3)]
+    # The second step set the flag; the third runs stock and so do the rest.
+    assert outs == [True, True, False]
+    assert w.watch.overcap_steps == 1 and "step 2" in w.watch.disarmed
+    assert w.counts["serving"]["stock:disarmed"] == 1
+    assert _route(w)[0] is False
+
+
+def test_serve_refused_without_the_overcap_and_rowfinite_outputs():
+    spec, b = _double_spec(rev="abc", walk_snap="abc", serve_ok=True)
+    outs = tuple(o for o in spec.outputs if o.role != "meta")
+    bad, _ = _double_spec(rev="abc", walk_snap="abc", serve_ok=True, outputs=outs)
+    with pytest.raises(RuntimeError, match="over-cap"):
+        w0_step.check_spec(bad, b, 384, 16, "serve")
+    # Shadow mode does not wait on them.
+    assert w0_step.check_spec(bad, b, 384, 16, "shadow").name == "gdn"
+
+
+def test_serve_needs_the_walk_at_the_engines_order():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)
+    w0_step.check_walk_order("serve", tpu7x, tpu7x)
+    w0_step.check_walk_order("shadow", None, tpu7x)
+    with pytest.raises(RuntimeError, match="walk ran at mesh order"):
+        w0_step.check_walk_order("serve", tuple(range(8)), tpu7x)
+    with pytest.raises(RuntimeError, match="walk ran at mesh order None"):
+        w0_step.check_walk_order("serve", None, tpu7x)
+
+
+def test_placement_rank_at_its_mesh_index():
+    tpu7x = (0, 1, 6, 7, 2, 3, 4, 5)
+    w0_step.check_placement(tpu7x, 2, 4)
+    w0_step.check_placement(tpu7x, 6, 2)
+    with pytest.raises(RuntimeError, match="mesh index 2"):
+        w0_step.check_placement(tpu7x, 2, 2)
+    with pytest.raises(RuntimeError, match="mesh index None"):
+        w0_step.check_placement(tpu7x, 2, None)
+
+
+def test_region_bounds_by_name():
+    regions = (("state", 0, 384), ("conv", 384, 400), ("log", 400, 414))
+    assert w0_check.region_bounds(regions) == (
+        w0_check.GDN_STATE_BOUND,
+        w0_check.GDN_ROWS_BOUND,
+        w0_check.GDN_ROWS_BOUND,
+    )
+
+
+# The paired KV class --------------------------------------------------------------
+
+
+def test_paired_planes_and_the_kv_class():
+    assert w0_interface.paired_planes(0) == (0, 1)
+    assert w0_interface.paired_planes(1) == (2, 3)
+    assert w0_interface.paired_planes(10) == (0, 1)
+    cls = w0_interface.kv_span_class()
+    assert (cls.name, cls.span_rows, cls.unit) == ("qsa_kv", 1, "planes")
+    assert cls.regions == (
+        ("even.K", 0, 1),
+        ("even.V", 1, 2),
+        ("odd.K", 2, 3),
+        ("odd.V", 3, 4),
+    )
+
+
+def test_kv_spans_per_pair_in_request_order():
+    kvrow = np.array([[5 * 512 + 3, 5 * 512 + 4, 9 * 512 + 0, 77], [1030, 2050, 0, 0]])
+    pages, rows = w0_tables.kv_spans(kvrow, np.array([3, 2]), 512)
+    assert pages.tolist() == [5, 5, 9, -1, 2, 4, -1, -1]
+    assert rows.tolist() == [3, 4, 0, 0, 6, 2, 0, 0]
+    with pytest.raises(ValueError, match="counts"):
+        w0_tables.kv_spans(kvrow, np.array([3]), 512)
+    # Compare's per-owner tables: every pair's rows stacked in one operand in
+    # pair order, one count for every pair (the rank's new positions).
+    src = w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 2)
+    host = {"qsa_kvrow": kvrow.reshape(-1), "qsa_kvn": np.array([2, 9])}
+    p2, r2 = src.spans(host)
+    assert p2.tolist() == [5, 5, -1, -1, 2, 4, -1, -1]
+    assert r2.tolist() == [3, 4, 0, 0, 6, 2, 0, 0]
+
+
+def test_owner_tables_in_the_programs_block_order():
+    """Pair m is QSA ordinals 2m and 2m + 1, owner group g ordinals 8g on,
+    the ring each layer's; the step's tables are read by kind in that order,
+    padded to the kind's widest."""
+
+    def attn(o, main=None, comp=None):
+        return SimpleNamespace(
+            prefix=f"model.layers.{3 + 4 * o}.self_attn",
+            main_cache_name=main or f"pair{o // 2}",
+            compressed_cache_name=comp or f"group{o // 8}",
+        )
+
+    attns = [attn(o) for o in range(12)]
+    own = w0_tables.owner_tables(attns)
+    assert own.pairs == tuple(f"pair{m}" for m in range(6))
+    assert own.groups == ("group0", "group1")
+    assert own.rings[11] == "model.layers.47.self_attn.raw_ring"
+    md = {
+        n: SimpleNamespace(block_tables=torch.full((4, 3 + i % 2), i))
+        for i, n in enumerate(own.pairs + own.groups + own.rings)
+    }
+    got = own.read(md)
+    assert (
+        got["pair_tables"].shape == (6, 4, 4) and got["pair_tables"].dtype == np.int32
+    )
+    assert got["pair_tables"][1, 0].tolist() == [1, 1, 1, 1]
+    assert got["pair_tables"][0, 0].tolist() == [0, 0, 0, 0]
+    assert got["key_tables"].shape == (2, 4, 4) and got["ring_tables"].shape[0] == 12
+    assert got["ring_tables"][11, 2].tolist()[:3] == [19, 19, 19]
+    # The engine's raw rings hold one state slot a request (resource gate B
+    # j-75e22df2: Compare's engine_state reads ring_tables[:, :live, 0]).
+    for o, n in enumerate(own.rings):
+        md[n] = SimpleNamespace(block_tables=torch.arange(4) + 10 * o)
+    rings = own.read(md)["ring_tables"]
+    assert rings.shape == (12, 4, 1) and rings.dtype == np.int32
+    assert rings[:, :3, 0].tolist()[11] == [110, 111, 112]
+    bad = list(attns)
+    bad[3] = attn(3, main="pair9")
+    with pytest.raises(ValueError, match="pair 1: main owners"):
+        w0_tables.owner_tables(bad)
+    bad = list(attns)
+    bad[9] = attn(9, comp="group0")
+    with pytest.raises(ValueError, match="owner group 1"):
+        w0_tables.owner_tables(bad)
+
+
+def test_disjoint_spans():
+    gdn = np.array([3, 7, -1, 9])
+    assert (
+        w0_step.disjoint_spans(gdn, np.array([20, 20, -1]), np.array([0, 1, 0])) == ""
+    )
+    assert "GDN" in w0_step.disjoint_spans(
+        np.array([3, 3]), np.zeros(0, np.int32), np.zeros(0, np.int32)
+    )
+    assert "duplicate rows" in w0_step.disjoint_spans(
+        gdn, np.array([20, 20]), np.array([4, 4])
+    )
+    assert "GDN page" in w0_step.disjoint_spans(gdn, np.array([7]), np.array([0]))
+    # The key blocks (8 rows) and rings (3 rows) of the compressed-key class.
+    none = np.zeros(0, np.int32)
+    keys = ("keys", np.array([20, 21]), np.array([0, 8]), 8)
+    assert w0_step.disjoint_spans(gdn, none, none, [keys]) == ""
+    assert "duplicate rows" in w0_step.disjoint_spans(
+        gdn, none, none, [("keys", np.array([20, 20]), np.array([0, 4]), 8)]
+    )
+    assert "share rows" in w0_step.disjoint_spans(
+        gdn, np.array([20]), np.array([7]), [keys]
+    )
+    assert "a rings row lies on a GDN page" in w0_step.disjoint_spans(
+        gdn, none, none, [("rings", np.array([9]), np.array([0]), 3)]
+    )
+
+
+def test_check_spec_takes_the_kv_class_only_with_a_source():
+    spec, b = _double_spec()
+    kv = w0_interface.kv_span_class()
+    with_kv, _ = _double_spec(span_classes=spec.span_classes + (kv,))
+    with pytest.raises(RuntimeError, match="qsa_kv"):
+        w0_step.check_spec(with_kv, b, 384, 16, "shadow")
+    src = w0_tables.KvSource("qsa_kvrow", "qsa_kvn", 6)
+    assert w0_step.check_spec(with_kv, b, 384, 16, "shadow", src).name == "gdn"
+    keys = w0_interface.SpanClass("qsa_keys", None, ())
+    with_keys, _ = _double_spec(span_classes=spec.span_classes + (kv, keys))
+    with pytest.raises(RuntimeError, match="qsa_keys"):
+        w0_step.check_spec(with_keys, b, 384, 16, "shadow", src)
+    ksrc = w0_tables.KeySource((), 12, 4)
+    assert w0_step.check_spec(with_keys, b, 384, 16, "shadow", src, ksrc).name == "gdn"
+
+
+def test_check_spec_refuses_an_in_place_operand_no_save_class_restores():
+    """Ruling 141 L670: a module writing an operand in place that no shadow
+    save class restores is refused (an extra pool operand, an expert, the
+    static pack, an unstated derived write set); its scratch and per-step
+    tables pass."""
+    import dataclasses
+
+    spec, b = _double_spec()
+    gdn = dataclasses.replace(spec.span_classes[0], operand="gdn_pool")
+    ok = dataclasses.replace(
+        spec,
+        span_classes=(gdn,),
+        in_place=(
+            ("gdn_pool", "pool"),
+            ("qsai_tcflag", "scratch"),
+            ("qsa_req", "table:step"),
+        ),
+    )
+    assert w0_step.check_spec(ok, b, 384, 16, "shadow").name == "gdn"
+    for extra, match in (
+        (("dqsa_pool", "pool"), "dqsa_pool .a pool operand of no save class"),
+        (("w13:t0#0", "expert"), r"w13:t0#0 \(expert\)"),
+        (("serve:static", "table:static"), r"serve:static \(table:static\)"),
+    ):
+        bad = dataclasses.replace(ok, in_place=ok.in_place + (extra,))
+        with pytest.raises(RuntimeError, match=match):
+            w0_step.check_spec(bad, b, 384, 16, "shadow")
+    none = dataclasses.replace(ok, in_place=None)
+    with pytest.raises(RuntimeError, match="states no derived write set"):
+        w0_step.check_spec(none, b, 384, 16, "shadow")
+
+
+def test_qsa_constants_one_scale_pair_and_one_rotary_table():
+    rope = (
+        torch.arange(12 * 128, dtype=torch.float32).reshape(12, 128).to(torch.bfloat16)
+    )
+
+    def attn(k=1.0, cache=rope):
+        return SimpleNamespace(_k_scale_float=k, _v_scale_float=1.0, rope_cache=cache)
+
+    scales, rows = w0_tables.qsa_constants([attn(), attn()], 64)
+    assert scales == (1.0, 1.0) and rows.shape == (12, 64) and rows.dtype == np.float32
+    assert rows[1, :2].tolist() == [128.0, 129.0]
+    with pytest.raises(ValueError, match="KV scales"):
+        w0_tables.qsa_constants([attn(), attn(k=0.5)], 64)
+    with pytest.raises(ValueError, match="rotary tables differ"):
+        w0_tables.qsa_constants([attn(), attn(cache=rope * 2)], 64)
+
+
+def test_key_source_spans_from_both_table_sets():
+    """Compare's rule (qsa_index ``_completed`` / ``ckey_page``, qsa_dcpwrites
+    ``owner_unit`` / ``ring_src``): each request's rings, every layer; and a
+    completed group the member owns, each layer's key block in its owner
+    group's page."""
+    R = w0_tables.REQ_WORDS
+    layers, cap = 12, 2
+
+    def tables(member, reqs, ctab0, ctab1, ring0):
+        scal = np.zeros(8, np.int32)
+        scal[w0_tables.S_RANK], scal[w0_tables.S_NREQ] = member, len(reqs)
+        req = np.zeros(cap * R, np.int32)
+        for q, (ctx, new, base) in enumerate(reqs):
+            req[R * q + w0_tables.R_CTX] = ctx
+            req[R * q + w0_tables.R_NEW] = new
+            req[R * q + w0_tables.R_CTAB] = base
+        ctab = np.concatenate([ctab0, ctab1]).astype(np.int32)
+        rtab = (ring0 + np.arange(layers * cap)).astype(np.int32)
+        return scal, req, ctab, rtab
+
+    # Own set, member 1 of 4: request 0 at context 1533 completes group
+    # 1535 // 4 = 383, unit 2, member 2: not owned; request 1 at context 516
+    # completes group 129 (positions 516-519), unit 1, member 1: owned index 1,
+    # page entry 2 + 0, rows 64 s + 0.
+    own = tables(1, [(1533, 4, 0), (516, 4, 2)], [7, 8, 70, 80], [9, 10, 90, 99], 200)
+    # Other shards' set, member 1: request 0 at context 4608 completes group
+    # 1152 (positions 4608-4611): unit 9, member 1, owned index 2 * 128 = 256:
+    # entry 2 past R_CTAB 1, row (256 % 128) // 16 * 8 = 0.
+    other = tables(1, [(4608, 4, 1)], [5, 6, 7, 8], [15, 16, 17, 18], 300)
+    host = {}
+    for p, t in (("", own), ("w", other)):
+        for n, a in zip(("scal", "req", "ctab", "rtab"), t):
+            host[f"qsai_{p}{n}"] = a
+    sets = tuple(
+        w0_tables.KeyTables(
+            f"qsai_{p}scal", f"qsai_{p}req", f"qsai_{p}ctab", f"qsai_{p}rtab"
+        )
+        for p in ("", "w")
+    )
+    src = w0_tables.KeySource(sets, layers, 4)
+    (kp_, kr, kl), (rp, rr, rl) = src.spans(host)
+    assert src.capacity({n: a.shape for n, a in host.items()}) == 2 * cap * layers
+    assert kp_.shape == rp.shape == (2 * cap * layers,)
+    used = kp_ >= 0
+    # Own request 1 (entry 2 + 1 // 128 = 2): group 0 page ctab0[2] = 70 for
+    # layers 0-7, group 1 page ctab1[2] = 90 for layers 8-11; the other set's
+    # request: entry 1 + 2 = 3, pages 8 and 18.
+    assert kp_[used].tolist() == [70] * 8 + [90] * 4 + [8] * 8 + [18] * 4
+    assert kr[used].tolist() == 2 * (
+        [64 * s for s in range(8)] + [64 * s for s in range(4)]
+    )
+    assert kl[used].tolist() == 2 * list(range(12)) and (kl[~used] == -1).all()
+    assert rl[rp >= 0].tolist() == 3 * list(range(12))
+    # Rings: own requests 0 and 1, then the other set's request 0, every layer:
+    # layer o's page of request q at word cap o + q of the set's rtab.
+    want = [200 + cap * o + q for q in range(2) for o in range(layers)]
+    want += [300 + cap * o for o in range(layers)]
+    assert rp[rp >= 0].tolist() == want and not rr.any()
+
+
+def test_plane_verdict_bounds_code_steps_and_nan():
+    stats = np.zeros((8, 128), np.float32)
+    stats[0, 0:3] = [1, 3, 0]  # even.K: one code step, within the bound
+    names = ["even.K", "even.V", "odd.K", "odd.V"]
+    base = dict(
+        mixed=(np.ones((4, 2)), np.ones((4, 2))),
+        streams=(np.ones((4, 2)), np.ones((4, 2))),
+        top1=(np.zeros(4), np.zeros(4)),
+        sink=(np.full((4, 3), -1), np.full((4, 3), -1)),
+        written=[],
+        live_rows=4,
+        ctx=[10] * 4,
+        sink_lens=[10] * 4,
+        sink_ratio=4,
+    )
+    stats[0, 3] = 3
+    planes = [("qsa_kv", stats, 2, names, 256)]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    e = v.metrics["written_qsa_kv"][0]
+    assert v.passed and e["unequal_bytes"] == 3
+    assert e["one_step_share"] == pytest.approx(3 / 512)
+    stats[1, 8:11] = [2, 1, 0]  # odd.K two steps off
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert not v.passed and "odd.K: 2 code steps" in v.reasons[0]
+    stats[1, 8:11] = [0, 0, 0]
+    stats[1, 12:15] = [0, 0, 1]  # a NaN byte
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert not v.passed and "1 NaN" in v.reasons[0]
+    # A quarter of a plane's bytes one code off passes, more fails.
+    stats[1, 12:15] = [0, 0, 0]
+    stats[0, 4:8] = [1, 128, 0, 128]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert v.passed  # 128 of 512 bytes
+    stats[1, 4:8] = [1, 1, 0, 1]
+    v = w0_check.shadow_verdict(**base, planes=planes)
+    assert not v.passed and "even.V: 0.252 of its bytes one code off" in v.reasons[0]
+
+
+# Operands and outputs by role ---------------------------------------------------
+
+
+def test_binding_takes_the_engine_sink_rows_and_pool_pages():
+    w = _w0()
+    w.sink_owner = SimpleNamespace(compress_ratio=4, token_topk=2048)
+    w.sink = torch.full((257, 2051), -1, dtype=torch.int32)
+    w.pool = torch.empty((10, 512, 1, 4, 256), dtype=torch.float8_e4m3fn)
+    w.tp = SimpleNamespace(world_size=8)
+    types = ["linear_attention"] * 3 + ["full_attention"]
+    runner = SimpleNamespace(
+        max_num_tokens=256,
+        max_num_reqs=64,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                hidden_size=2560,
+                hc_count=4,
+                num_hidden_layers=4,
+                layer_types=types + ["mtp"],
+            )
+        ),
+    )
+    b = w._binding(runner)
+    assert (b.rows, b.requests, b.window, b.tp) == (256, 64, W, 8)
+    assert (b.sink_rows, b.sink_width) == (257, 2051)
+    assert b.pool_pages == 10 and b.pool_shape == (10, 512, 1, 4, 256)
+    assert b.layer_types == tuple(types)
+
+
+def test_program_args_bind_each_role_in_the_call_form():
+    slot = w0_interface.OperandSlot
+    dev, host = w0_interface.FILL_DEVICE, w0_interface.FILL_HOST
+    i32 = torch.int32
+    spec = SimpleNamespace(
+        operands=(
+            slot("in.streams", "streams", (), None),
+            slot("pool", "pool", (), None),
+            slot("serve:static", "static", (), None),
+            slot("gdn_nreq", "table", (2,), i32, dev),
+            slot("gdn_page", "table", (8,), i32, dev),
+            slot("qsa_req", "table", (4,), i32, host),
+            slot("qsa_trq", "step", (4, 2), torch.float32, host),
+            slot("norm", "weight", (), None),
+            slot("w13:t0#0", "expert", (), None),
+            slot("res.hcA", "scratch", (), None),
+            slot("plant:t0", "plant", (), None),
+            slot("zero", "zero", (), None),
+        )
+    )
+    pool = torch.zeros(2)
+    ops = SimpleNamespace(
+        pools={"pool": pool},
+        static={"serve:static": "S"},
+        experts={"w13:t0#0": "E"},
+        scratch={"res.hcA": "R"},
+        fixed={"plant:t0": "PL", "zero": "Z"},
+    )
+    tables = {
+        "gdn_nreq": torch.tensor([3], dtype=i32),
+        "gdn_page": torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=i32),
+    }
+    host_ops = {"qsa_req": "HQ", "qsa_trq": "HT"}
+    args = w0_step.program_args(
+        spec,
+        streams="X",
+        tables=tables,
+        host=host_ops,
+        weights={"norm": "N"},
+        ops=ops,
+    )
+    assert args[0] == "X" and args[1] is pool and args[2] == "S"
+    # Device tables flattened (layer-major) and padded to their operands.
+    assert args[3].tolist() == [3, 0]
+    assert args[4].tolist() == [1, 2, 3, 4, 5, 6, 0, 0]
+    assert args[5:] == ["HQ", "HT", "N", "E", "R", "PL", "Z"]
+    with pytest.raises(KeyError, match="not filled"):
+        w0_step.program_args(
+            spec,
+            streams="X",
+            tables={"gdn_nreq": tables["gdn_nreq"]},
+            host=host_ops,
+            weights={"norm": "N"},
+            ops=ops,
+        )
+
+
+def test_outputs_by_role_in_the_declared_order():
+    out = w0_interface.OutputSlot
+    spec = SimpleNamespace(
+        outputs=(
+            out("out.streams", (), None, "out_streams"),
+            out("done", (), None),
+            out("out.mixed", (), None, "out_mixed"),
+            out("qsa.sink", (), None, "sink"),
+            out("digest", (), None),
+        )
+    )
+    got = w0_step.outputs_by_role(spec, ["s", "d", "m", "k", "g"])
+    assert got == {
+        "out_streams": "s",
+        "out_mixed": "m",
+        "sink": "k",
+        "word": ["d", "g"],
+        "others": ["d", "g"],
+    }
+    with pytest.raises(RuntimeError, match="returned 4 outputs"):
+        w0_step.outputs_by_role(spec, ["s", "d", "m", "k"])
+
+
+# Schedule ---------------------------------------------------------------------------
+
+
+def test_schedule_first_64_then_every_512_and_the_plant():
+    s = Schedule()
+    shadow = [k for k in range(2000) if s.shadow(k)]
+    assert shadow[:64] == list(range(64))
+    assert shadow[64:] == [512, 1024, 1536]
+    assert Schedule().planted(1) is None
+    p = Schedule(plant=3)
+    assert [p.planted(i) for i in range(1, 9)] == [
+        None,
+        None,
+        "operand",
+        "table",
+        "address",
+        "stale",
+        None,
+        None,
+    ]
+    assert [n for n in range(1, 1100) if s.readback_due(n)] == [512, 1024]
+
+
+# Table fill ---------------------------------------------------------------------------
+
+
+def test_fill_masks_pads_by_the_live_count_only():
+    req, lg = 8, 3
+    live = 5
+    valid = torch.zeros(req * W, dtype=torch.bool)
+    valid[: live * W] = True
+    # Pad entries hold stale ids and -1: never handed to the program.
+    idx = [
+        torch.tensor(
+            [
+                10 + 8 * layer + s if s < live else (-1 if s % 2 else 99)
+                for s in range(req)
+            ]
+        )
+        for layer in range(lg)
+    ]
+    read = torch.arange(200, dtype=torch.int32) % 3
+    ctx = torch.tensor([7, 8, 9, 10, 11, 500, 600, 700])
+    pos = torch.arange(req * W)
+    t = w0_tables.fill_tables(
+        gdn_state_indices=idx,
+        read_offsets=read,
+        context_lens=ctx,
+        positions=pos,
+        valid_tokens=valid,
+        window=W,
+        requests=req,
+    )
+    assert t["live"].tolist() == [live]
+    pages = t["gdn_page"].numpy()
+    assert pages.shape == (lg, req)
+    assert (pages[:, live:] == 0).all()
+    assert pages[1, 2] == 10 + 8 + 2
+    want_read = read.numpy()[pages] * (np.arange(req) < live)
+    assert np.array_equal(t["gdn_read"].numpy(), want_read)
+    assert np.array_equal(t["gdn_unf"].numpy(), want_read[0])
+    assert t["ctx"].tolist() == [7, 8, 9, 10, 11, 0, 0, 0]
+    assert t["positions"].dtype == torch.int32
+    # Compare's GDN count tables at rpt 1, period 1.
+    assert t["gdn_nreq"].tolist() == [live] and t["gdn_req0"].tolist() == [0]
+    assert t["gdn_ntiles"].tolist() == [live]
+    with pytest.raises(KeyError, match="qsa_req"):
+        w0_tables.ordered(t, ("gdn_page", "qsa_req"))
+
+
+def _gdn_fill_ref(live, pages, unf, *, rpt, period, req_cap):
+    """Compare's step_serve.gdn_fill on numpy (its rule, copied for the
+    test; the tree does not import Compare's code)."""
+    keep = np.arange(req_cap) < live
+    pg = np.where(keep[None, :], pages[:, :req_cap], 0)
+    u = np.where(keep, unf[:req_cap], 0)
+    tiles = (live + rpt - 1) // rpt
+    ntiles = (tiles + period - 1) // period * period
+    return {
+        "gdn_ntiles": [ntiles],
+        "gdn_req0": [0],
+        "gdn_nreq": [live],
+        "gdn_unf": u,
+        "gdn_page": pg.reshape(-1),
+    }
+
+
+@pytest.mark.parametrize("live", [0, 1, 3, 7, 8])
+def test_fill_gives_compares_gdn_tables_at_their_operand_lengths(live):
+    """The engine fill against Compare's gdn_fill rule at rpt 2, period 4,
+    with stale ids past the live count; each table flattened and padded to
+    its operand's length as the call takes it (gdn_page layer-major)."""
+    req, lg, rpt, period = 8, 3, 2, 4
+    rng = np.random.default_rng(live)
+    pages = rng.integers(1, 500, size=(lg, req)).astype(np.int32)
+    read = rng.integers(0, W, size=600).astype(np.int32)
+    valid = torch.zeros(req * W, dtype=torch.bool)
+    valid[: live * W] = True
+    t = w0_tables.fill_tables(
+        gdn_state_indices=[torch.from_numpy(pages[i]) for i in range(lg)],
+        read_offsets=torch.from_numpy(read),
+        context_lens=torch.full((req,), 50),
+        positions=torch.arange(req * W),
+        valid_tokens=valid,
+        window=W,
+        requests=req,
+        rpt=rpt,
+        period=period,
+    )
+    unf = read[pages[0]]
+    want = _gdn_fill_ref(live, pages, unf, rpt=rpt, period=period, req_cap=req)
+    lengths = {
+        "gdn_ntiles": 2,
+        "gdn_req0": 2,
+        "gdn_nreq": 2,
+        "gdn_unf": req,
+        "gdn_page": lg * req,
+    }
+    for name, n in lengths.items():
+        got = w0_tables.fit(t[name], n).numpy()
+        w = np.asarray(want[name], np.int32)
+        assert got.shape == (n,)
+        assert np.array_equal(got[: w.size], w) and not got[w.size :].any(), name
+    with pytest.raises(ValueError, match="entries"):
+        w0_tables.fit(t["gdn_page"], 5)
+
+
+def test_host_pack_round_trips_and_refuses_off_shape_arrays():
+    from vllm_torchtpu.runner import w0_interface as wi
+
+    slots = (
+        wi.OperandSlot("qsa_req", "table", (5,), torch.int32, wi.FILL_HOST),
+        wi.OperandSlot("qsa_trq", "step", (3, 4), torch.float32, wi.FILL_HOST),
+    )
+    hp = w0_tables.HostPack(slots)
+    assert [e[1] for e in hp.entries] == [0, 128] and hp.words == 256
+    req = np.array([1, -2, 3, 4, 5], np.int32)
+    trq = np.arange(12, dtype=np.float32).reshape(3, 4) / 7
+    flat = hp.pack({"qsa_req": req, "qsa_trq": trq})
+    assert flat.dtype == np.int32 and flat.shape == (256,)
+    got = hp.unpack(torch.from_numpy(flat))
+    assert got["qsa_req"].tolist() == req.tolist()
+    assert got["qsa_trq"].dtype == torch.float32
+    assert np.array_equal(got["qsa_trq"].numpy(), trq)
+    with pytest.raises(ValueError, match="takes"):
+        hp.pack({"qsa_req": req, "qsa_trq": trq.astype(np.float64)})
+    with pytest.raises(ValueError, match="gave"):
+        hp.pack({"qsa_req": req})
+    # unpack is traced inside the step model, captured fullgraph (resource gate
+    # B j-d6edca01: a numpy product in it broke the capture).
+    traced = torch.compile(hp.unpack, fullgraph=True, backend="eager")
+    got = traced(torch.from_numpy(flat))
+    assert got["qsa_req"].tolist() == req.tolist()
+    assert np.array_equal(got["qsa_trq"].numpy(), trq)
+
+
+def _plant(kind, req=0, layer=0, other=0):
+    return torch.tensor([kind, req, layer, other], dtype=torch.int32)
+
+
+def test_entry_rows_zero_pads_and_plant_one_row():
+    x = torch.arange(1, 8 * 3 + 1, dtype=torch.float32).reshape(8, 3)
+    live = torch.tensor([1], dtype=torch.int32)
+    out = w0_tables.entry_rows(x, live, 4, _plant(w0_tables.PLANT_NONE))
+    assert torch.equal(out[:4], x[:4]) and not out[4:].any()
+    live2 = torch.tensor([2], dtype=torch.int32)
+    planted = w0_tables.entry_rows(x, live2, 4, _plant(w0_tables.PLANT_OPERAND, req=1))
+    assert torch.equal(planted[4], -x[4])
+    assert torch.equal(planted[:4], x[:4]) and torch.equal(planted[5:], x[5:])
+    # Another kind leaves the rows alone.
+    other = w0_tables.entry_rows(x, live2, 4, _plant(w0_tables.PLANT_TABLE, req=1))
+    assert torch.equal(other, x)
+
+
+def _tables():
+    page = torch.tensor([[10, 11, 12, 0], [20, 21, 22, 0]], dtype=torch.int32)
+    read = torch.tensor([[1, 3, 0, 0], [1, 3, 0, 0]], dtype=torch.int32)
+    return {
+        "gdn_page": page,
+        "gdn_read": read,
+        "gdn_unf": read[0],
+        "live": torch.tensor([3]),
+    }
+
+
+def test_plant_tables_changes_one_entry_per_kind():
+    t = _tables()
+    same = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_NONE), 4)
+    for k in ("gdn_page", "gdn_read", "gdn_unf"):
+        assert torch.equal(same[k], t[k])
+    tab = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_TABLE, req=1), 4)
+    assert tab["gdn_unf"].tolist() == [1, 0, 0, 0]  # (3 + 1) % 4
+    assert tab["gdn_read"][:, 1].tolist() == [0, 0]
+    assert torch.equal(tab["gdn_page"], t["gdn_page"])
+    adr = w0_tables.plant_tables(
+        t, _plant(w0_tables.PLANT_ADDRESS, req=0, layer=1, other=2), 4
+    )
+    want = t["gdn_page"].clone()
+    want[1, 0] = 22
+    assert torch.equal(adr["gdn_page"], want)
+    assert torch.equal(adr["gdn_unf"], t["gdn_unf"])
+    op = w0_tables.plant_tables(t, _plant(w0_tables.PLANT_OPERAND), 4)
+    assert torch.equal(op["gdn_page"], t["gdn_page"]) and torch.equal(
+        op["gdn_unf"], t["gdn_unf"]
+    )
+
+
+def test_plant_tables_traces_in_one_graph():
+    """The step model is captured fullgraph (resource gate B j-9059f5db:
+    indexing the page table by the 0-d plant[3] read its value on the host,
+    "Could not extract specialized integer from data-dependent expression");
+    every plant kind traces and gives the eager result."""
+    t = _tables()
+    fn = torch.compile(
+        lambda page, read, plant: w0_tables.plant_tables(
+            {"gdn_page": page, "gdn_read": read}, plant, 4
+        ),
+        fullgraph=True,
+        backend="eager",
+    )
+    for kind in (w0_tables.PLANT_NONE, w0_tables.PLANT_ADDRESS, w0_tables.PLANT_TABLE):
+        plant = _plant(kind, req=0, layer=1, other=2)
+        got = fn(t["gdn_page"], t["gdn_read"], plant)
+        want = w0_tables.plant_tables(t, plant, 4)
+        for k in ("gdn_page", "gdn_read", "gdn_unf"):
+            assert torch.equal(got[k], want[k]), (kind, k)
+
+
+def _zero_d_integer_arithmetic(fn, *args) -> list[str]:
+    """The aten arithmetic calls in ``fn``'s graph whose result is a 0-d
+    integer tensor."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    arith = {"add", "sub", "rsub", "mul", "floor_divide", "div", "remainder", "fmod"}
+    found = []
+    for n in make_fx(fn)(*args).graph.nodes:
+        v = n.meta.get("val")
+        if (
+            n.op == "call_function"
+            and str(n.target).split(".")[1] in arith
+            and isinstance(v, torch.Tensor)
+            and v.dim() == 0
+            and not v.dtype.is_floating_point
+            and v.dtype != torch.bool
+        ):
+            found.append(str(n.target))
+    return found
+
+
+def test_step_tables_have_no_zero_d_integer_arithmetic():
+    """torch_tpu lowers integer arithmetic between a 0-d tensor and a Python
+    number to i64 while torch types the result int32 (resource gate B
+    j-13aef01c: gdn_ntiles, derived from the live count, reached the program
+    call as tensor<2xi64>, "'func.call' op operand type mismatch", and the
+    traversal's inliner failed). The device fill, the plants and the entry
+    rows have none; the check flags a planted one."""
+
+    def step(valid, pages, read, ctx, pos, plant, x):
+        t = w0_tables.fill_tables(
+            gdn_state_indices=[pages, pages],
+            read_offsets=read,
+            context_lens=ctx,
+            positions=pos,
+            valid_tokens=valid,
+            window=4,
+            requests=8,
+            rpt=8,
+            period=2,
+        )
+        t = w0_tables.plant_tables(t, plant, 4)
+        rows = w0_tables.entry_rows(x, t["live"], 4, plant)
+        return [w0_tables.fit(v, max(2, v.numel())) for v in t.values()] + [rows]
+
+    args = (
+        torch.ones(32, dtype=torch.bool),
+        torch.arange(8, dtype=torch.int32),
+        torch.zeros(16, dtype=torch.int32),
+        torch.full((8,), 50, dtype=torch.int32),
+        torch.arange(32, dtype=torch.int64),
+        _plant(w0_tables.PLANT_OPERAND, req=1, layer=1, other=2),
+        torch.ones(32, 6, dtype=torch.bfloat16),
+    )
+    assert _zero_d_integer_arithmetic(step, *args) == []
+    got = step(*args)
+    assert got[0].tolist() == [8, 0]  # live
+    assert got[-1][4].tolist() == [-1.0] * 6  # request 1's first row negated
+
+    def planted(valid):
+        return (valid.to(torch.int32).sum(dtype=torch.int32) // 4).reshape(1)
+
+    assert _zero_d_integer_arithmetic(planted, args[0])
+
+
+def test_check_operands_names_each_operand_unlike_the_signature():
+    """An operand whose dtype or static dimension differs from the program's
+    signature is refused by name; a symbolic dimension is not compared, and
+    an expert the entry reshapes is compared by leading dimension and
+    element count."""
+    S = w0_interface.OperandSlot
+    spec = SimpleNamespace(
+        operands=(
+            S("gdn_ntiles", "table", (2,), torch.int32),
+            S("in.streams", "rows", (8, 4), torch.bfloat16),
+            S("w1", "expert", (), None),
+            S("w2", "expert", (), None),
+        )
+    )
+    shapes = {"w1": ((2, 6), "float32"), "w2": ((2, 3, 2), "float32")}
+    program = SimpleNamespace(
+        spec=spec, reshapes={"w2": (2, 3, 2)}, kernel_shape=lambda o: shapes[o.name]
+    )
+    good = [
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(8, 4, dtype=torch.bfloat16),
+        torch.zeros(2, 6),
+        torch.zeros(2, 6),
+    ]
+    w0_step.check_operands(program, good)
+    bad = list(good)
+    bad[0] = torch.zeros(2, dtype=torch.int64)
+    bad[3] = torch.zeros(2, 5)
+    with pytest.raises(RuntimeError) as e:
+        w0_step.check_operands(program, bad)
+    msg = str(e.value)
+    assert "2 operands" in msg and "gdn_ntiles (table)" in msg and "w2 (expert)" in msg
+    assert "in.streams" not in msg
+    with pytest.raises(RuntimeError, match="3 operands for the program's 4"):
+        w0_step.check_operands(program, good[:3])
+
+    # The rows' leading dimension is symbolic in the step model's capture.
+    def call(streams):
+        w0_step.check_operands(program, [good[0], streams, good[2], good[3]])
+        return streams + 1
+
+    fn = torch.compile(call, fullgraph=True, backend="eager", dynamic=True)
+    assert fn(torch.zeros(8, 4, dtype=torch.bfloat16)).shape == (8, 4)
+
+
+def test_gdn_spans_and_untouched_sample():
+    pages = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
+    assert w0_step.gdn_spans(pages, torch.tensor([2])).tolist() == [5, 6, -1, 8, 9, -1]
+    table = torch.arange(100, 100 + 3 * 6, dtype=torch.int32)  # [3 requests, 6 entries]
+    ctx = torch.tensor([2048 * 3 + 5, 100, 2048 * 2], dtype=torch.int32)
+    got = w0_step.untouched_sample(
+        table, ctx, torch.tensor([2]), requests=3, entry_tokens=2048, k=5
+    ).tolist()
+    assert got[0] == 0
+    # Only request 0's entries 0-2 are wholly past (request 1 has none, 2 is a pad).
+    assert sorted(p for p in got[1:] if p >= 0) == [100, 101, 102]
+    assert got[1:].count(-1) == 2
+
+
+def test_mesh_layout_from_the_device_objects():
+    """Flash Ruling 144 L687: the layout line read from the mesh's devices
+    (each mesh index's rank, device id, coordinates and core); a stored
+    bench layout's rank-to-device difference is reported, not refused."""
+    coords = [(0, 0, 0), (0, 0, 0), (1, 0, 0), (1, 0, 0)]
+    coords += [(0, 1, 0), (0, 1, 0), (1, 1, 0), (1, 1, 0)]
+    devices = [
+        SimpleNamespace(id=d, coords=coords[d], core_on_chip=d % 2) for d in range(8)
+    ]
+    mesh = SimpleNamespace(devices=np.array(devices, dtype=object))
+    order = (0, 1, 6, 7, 2, 3, 4, 5)
+    rows = w0_step.mesh_layout(mesh, order)
+    assert rows[2] == {
+        "mesh_index": 2,
+        "rank": 6,
+        "device_id": 2,
+        "coords": [1, 0, 0],
+        "core": 0,
+    }
+    # The engine's placement: rank r on device [0, 1, 4, 5, 6, 7, 2, 3][r],
+    # the mesh in ascending device id.
+    on = {r["rank"]: r["device_id"] for r in rows}
+    assert [on[r] for r in range(8)] == [0, 1, 4, 5, 6, 7, 2, 3]
+    assert [r["device_id"] for r in rows] == list(range(8))
+    line = w0_step.layout_line(rows)
+    assert line.startswith("m0 rank 0 device 0 coords (0, 0, 0) core 0; m1 rank 1")
+    assert "m6 rank 4 device 6 coords (1, 1, 0) core 0" in line
+    assert w0_step.layout_differences(rows, [dict(r) for r in rows]) == []
+    assert w0_step.layout_differences(rows, None) == [
+        "the stored module records no layout"
+    ]
+    # A bench that put rank r at mesh index r on device r.
+    bench = [dict(r, rank=r["mesh_index"]) for r in rows]
+    diff = w0_step.layout_differences(rows, bench)
+    assert diff[0].startswith(
+        "rank-to-device differs: rank 2 on device 4 live, 2 stored"
+    )
+    assert diff[1] == (
+        "rank at each mesh index [0, 1, 6, 7, 2, 3, 4, 5] live, "
+        "[0, 1, 2, 3, 4, 5, 6, 7] stored"
+    )
+    bare = SimpleNamespace(devices=np.array([SimpleNamespace(id=0)], dtype=object))
+    assert w0_step.layout_line(w0_step.mesh_layout(bare, (0,))) == (
+        "m0 rank 0 device 0 coords unavailable core unavailable"
+    )
+
+
+def test_warmup_refuses_when_no_program_step_ran(monkeypatch):
+    """The runner's spec warm-up logs a failed batch and goes on (resource
+    gate B j-75e22df2: every shadow step raised in the host builder and the
+    warm-up counted only stock steps); W0's warm-up then refuses to leave the
+    program armed with nothing compiled."""
+    import contextlib
+    import sys
+
+    tr = SimpleNamespace(
+        _warmup_sampling_kwargs=lambda head: [{}],
+        _suspend_kv_transfer_group=contextlib.nullcontext,
+        _spec_warmup_steps=lambda runner: contextlib.nullcontext(),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.runner.tpu_runner", tr)
+    import vllm_torchtpu.runner as runner_pkg
+
+    monkeypatch.setattr(runner_pkg, "tpu_runner", tr, raising=False)
+    w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=())
+    hashed = []
+    w.log_hash = lambda: hashed.append(1)
+    batches = []
+
+    def batch(r, small, short, **kw):
+        batches.append(r)
+        w._count("warmup", "stock:not_shadow" if r % 2 else "stock:mixed")
+
+    runner = SimpleNamespace(
+        _shard_head_owner=None,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        max_num_reqs=4,
+        num_tokens_paddings=[16, 256],
+        _warmup_spec_batch=batch,
+        device=torch.device("cpu"),
+    )
+    with pytest.raises(RuntimeError, match="ran no W0 program step"):
+        w.warmup(runner)
+    assert batches == [3, 4] and hashed == []
+    w.counts["warmup"] = {}
+
+    def ok(r, small, short, **kw):
+        w._count("warmup", "shadow" if r % 2 else "stock:not_shadow")
+
+    runner._warmup_spec_batch = ok
+    w.warmup(runner)
+    assert hashed == [1]
+
+
+def test_counts_line_keeps_warmup_shadow_steps_apart(monkeypatch):
+    """Ruling 163 L782: the warm-up's shadow steps (compare not read) are
+    counted apart from the serving ones, whose first is the first compare that
+    counts."""
+    w = _w0("shadow")
+    w.counts["warmup"] = {"shadow": 16, "stock:not_shadow": 16}
+    w.counts["serving"] = {"shadow": 2}
+    w.shadows, w.verdicts = 2, [(1, True, None), (2, False, None)]
+    w.tp = SimpleNamespace(rank_in_group=0, world_size=8)
+    lines = []
+    monkeypatch.setattr(
+        w0_step.logger, "info", lambda fmt, *a: lines.append(fmt % a), raising=False
+    )
+    w.log_counts("exit")
+    (line,) = lines
+    assert "shadow steps 2 (fail 1, plant missed 0; the serving ones" in line
+    assert "warm-up shadow steps 16 apart, their compare not read" in line
+
+
+def test_reset_flags_from_the_sidecar_and_the_arm_check():
+    """Flash Ruling 167 L798: protocol-reset flags (operand, bad start value)
+    are zeros at bind; the program is not armed while one holds its bad value."""
+    from vllm_torchtpu.runner import w0_program
+
+    assert w0_program.reset_flags_of(None) == ()
+    flags = w0_program.reset_flags_of(
+        [{"operand": "qsai_tcflag", "bad": 1}, {"operand": "qsai_scflag", "bad": 1}]
+    )
+    assert flags == (("qsai_tcflag", 1), ("qsai_scflag", 1))
+    with pytest.raises(RuntimeError, match="reset_flags entry"):
+        w0_program.reset_flags_of([{"operand": "x"}])
+    w = _w0("shadow")
+    w.program = SimpleNamespace(reset_flags=flags)
+    w.ops = SimpleNamespace(
+        scratch={
+            "qsai_tcflag": torch.zeros(1024, dtype=torch.int32),
+            "qsai_scflag": torch.zeros(1024, dtype=torch.int32),
+        }
+    )
+    w.check_reset_flags("after warm-up")
+    w.ops.scratch["qsai_scflag"][7] = 1
+    with pytest.raises(RuntimeError, match="qsai_scflag: 1 words at 1"):
+        w.check_reset_flags("after warm-up")
+    w.program = SimpleNamespace(reset_flags=(("qsai_other", 1),))
+    with pytest.raises(RuntimeError, match="not a scratch operand"):
+        w.check_reset_flags("after warm-up")
+
+
+def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
+    """Flash Ruling 167 L798 addition 1: after a device error in a W0 call the
+    step goes to stock, and every later step too; a warm-up error still
+    reaches the warm-up."""
+    w = _w0("serve", Schedule(first=0, every=0, readback=0))
+
+    def fail(*a):
+        raise RuntimeError("TPU halted")
+
+    w._program_step = fail
+    assert _route(w) == (False, None)
+    assert w.watch.dead and "TPU halted" in w.watch.disarmed
+    assert w.counts["serving"]["stock:device_error"] == 1
+    assert _route(w) == (False, None)
+    assert w.counts["serving"]["stock:disarmed"] == 1
+    w2 = _w0("serve", Schedule(first=0, every=0, readback=0))
+    w2._program_step = fail
+    with pytest.raises(RuntimeError, match="TPU halted"):
+        _route(w2, phase="warmup")
+    assert not w2.watch.dead
+
+
+def test_timeout_lane_from_the_sidecar_and_the_watch():
+    """Flash Ruling 170 L814: the ex.meta lane counting hand-off polls that
+    reached their trip limit; non-zero disarms, apart from dropped rows."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    assert wp.timeout_lane_of(None) is None
+    assert wp.timeout_lane_of({"form": "timeout_lane", "lane": 5}) == 5
+    both = [{"form": "dropped_lane"}, {"form": "timeout_lane", "lane": 5}]
+    assert wp.timeout_lane_of(both) == 5
+    assert wp.cap_refusal_of(both) == w0_check.CapRefusal(dropped_lane=3)
+    assert wp.cap_refusal_of({"form": "timeout_lane", "lane": 5}) is None
+    with pytest.raises(RuntimeError, match="2 timeout lanes"):
+        wp.timeout_lane_of([{"form": "timeout_lane", "lane": 4}] * 2)
+    with pytest.raises(RuntimeError, match="not known"):
+        wp.timeout_lane_of({"form": "other"})
+    watch = w0_check.StepWatch(
+        refusal=w0_check.CapRefusal(dropped_lane=3), timeout_lane=5
+    )
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :2] = [10, 100]
+    watch.push(1, "serving", ("a",), W, meta, None)
+    assert len(watch.drain(lambda t: t)) == 1 and watch.seen is None
+    meta[0, 5] = 2  # planted: two polls reached their trip limit
+    watch.push(2, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    assert lines[1].startswith("TIMEOUT serving step 2: 2 hand-off polls")
+    watch.disarm(watch.seen is not None)
+    assert watch.timeout_steps == 1 and watch.overcap_steps == 0
+    assert watch.disarmed.startswith("timed-out polls")
+
+
+def test_dry_run_over_its_bound_disarms_on_every_rank(monkeypatch):
+    """Flash Ruling 170 L814: a serving shadow step's dry run over its
+    wall-time bound is counted and disarms W0 once any rank read one; warm-up
+    steps (compiles) and runs within the bound do not."""
+    w = _w0("shadow")
+    w.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+    w.shadows = 3
+    w.tp = None
+    seen = []
+    w._any_rank = lambda over: seen.append(over) or over
+    warn = []
+    monkeypatch.setattr(
+        w0_step.logger, "warning", lambda fmt, *a: warn.append(fmt % a), raising=False
+    )
+    ms = 1_000_000
+
+    def pend(phase):
+        return w0_step.Pending("E", None, 64, phase, [100] * 64)
+
+    w._bound_dry_run(pend("warmup"), {"dry": (0, 900 * ms)})
+    w._bound_dry_run(pend("serving"), {"dry": (0, 49 * ms)})
+    w._bound_dry_run(pend("serving"), {"front": (0, 20 * ms), "call": (0, 25 * ms)})
+    assert seen == [False, False] and w.watch.disarmed is None
+    assert w.watch.dry_over_steps == 0
+    w._bound_dry_run(pend("serving"), {"front": (0, 20 * ms), "call": (0, 40 * ms)})
+    assert seen[-1] is True and w.watch.dry_over_steps == 1
+    assert w.watch.disarmed == (
+        "dry run of 60.0 ms over its bound of 50 ms at serving shadow step 3"
+    )
+    assert warn and "W0 is disarmed" in warn[0]
+
+    # Another rank's run over the bound disarms this one, whose own was within.
+    other = _w0("shadow")
+    other.watch = w0_check.StepWatch(dry_bound_ms=50.0)
+    other._any_rank = lambda over: True
+    other._bound_dry_run(pend("serving"), {"dry": (0, 10 * ms)})
+    assert other.watch.disarmed == "a dry run over its bound on another rank"
+    assert other.watch.dry_over_steps == 0
+
+
+class _StepGraph(nn.Module):
+    """A step model holding its weights as parameters under names given in
+    some order (as ``_hold_weights`` names them), reading them in the
+    program's call order, with an optional constant baked into the code."""
+
+    def __init__(self, order, constant=None):
+        super().__init__()
+        self.names = {}
+        for i, name in enumerate(order):
+            setattr(self, f"w0_w{i}", nn.Parameter(torch.ones(2), requires_grad=False))
+            self.names[name] = f"w0_w{i}"
+        self.constant = constant
+
+    def forward(self, x):
+        out = [x * getattr(self, self.names[n]) for n in ("a", "b", "c")]
+        if self.constant is not None:
+            out.append(x + self.constant)
+        return out
+
+
+def _fingerprint(module):
+    from torch import fx
+
+    from vllm_torchtpu.compilation.tpu_compiler import _graph_fingerprint
+
+    return _graph_fingerprint(fx.symbolic_trace(module))
+
+
+def test_gate5_declines_w0_on_every_rank_when_a_rank_traces_another_graph(
+    tmp_path, monkeypatch
+):
+    """Flash L870's planted control: a rank whose step graph differs (its
+    weights named in another order, or a rank-dependent constant in the code)
+    has another graph fingerprint, gate 5 reads DIFFER from the ranks'
+    artifacts and every rank declines W0; the same graph on every rank reads
+    ONE."""
+    import pickle
+
+    import vllm.envs as venvs
+
+    base = _fingerprint(_StepGraph(("a", "b", "c")))
+    assert base == _fingerprint(_StepGraph(("a", "b", "c")))
+    shuffled = _fingerprint(_StepGraph(("b", "a", "c")))
+    constant = _fingerprint(_StepGraph(("a", "b", "c"), constant=3))
+    assert len({base, shuffled, constant}) == 3
+
+    def lay(root, prints):
+        for r, fp in enumerate(prints):
+            d = root / "torch_compile_cache" / "c0ffee" / f"rank_{r}_0" / w0_step.TAG
+            d.mkdir(parents=True)
+            handle = SimpleNamespace(
+                key="artifact_compile_range_256_256_subgraph_0", fingerprint=fp
+            )
+            (d / "artifact_compile_range_256_256_subgraph_0").write_bytes(
+                pickle.dumps(handle)
+            )
+
+    def run(root):
+        monkeypatch.setattr(venvs, "VLLM_CACHE_ROOT", str(root))
+        cache = str(root / "torch_compile_cache")
+        monkeypatch.setattr(
+            w0_check,
+            "gather_strings",
+            lambda value, group, world: (
+                [w0_check.artifact_hash(cache, r, w0_step.TAG)[0] for r in range(8)]
+                if not value.startswith("{")
+                else [value] * 8
+            ),
+        )
+        states = []
+        for r in range(8):
+            w = _w0("serve")
+            w.tp = SimpleNamespace(rank_in_group=r, cpu_group=None, world_size=8)
+            w.mesh_order = tuple(range(8))
+            w.program = SimpleNamespace(
+                spec=SimpleNamespace(
+                    rev="r",
+                    walk_snap=None,
+                    walked=lambda: False,
+                    package="p",
+                    export_key="k",
+                ),
+                rank_order=tuple(range(8)),
+            )
+            w.log_hash()
+            served, _ = _route(w)
+            states.append((w.hash_state, served, dict(w.counts["serving"])))
+        return states
+
+    for name, prints in (
+        ("shuffled", [base] * 7 + [shuffled]),
+        ("constant", [base] * 4 + [constant] * 4),
+    ):
+        root = tmp_path / name
+        lay(root, prints)
+        for state, served, counts in run(root):
+            assert state == "differ" and not served, name
+            assert counts == {"stock:hash_differ": 1}, name
+    root = tmp_path / "same"
+    lay(root, [base] * 8)
+    assert all(state == "one" for state, _, _ in run(root))
+
+
+def test_real_chip_arm_needs_the_timeout_lane():
+    """Flash Ruling 173 L824: a stored module without its timeout lane is
+    refused on real chips and accepted under the fake plugin (gate B)."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    bare = SimpleNamespace(side={"key": "k"}, timeout_lane=None)
+    with pytest.raises(RuntimeError, match="no timeout lane"):
+        wp.check_real_chip_arm(bare, fake=False)
+    wp.check_real_chip_arm(bare, fake=True)
+    wp.check_real_chip_arm(
+        SimpleNamespace(side={"key": "k"}, timeout_lane=5), fake=False
+    )
+    wp.check_real_chip_arm(
+        SimpleNamespace(timeout_lane=None), fake=False
+    )  # no stored module
