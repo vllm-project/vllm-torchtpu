@@ -794,6 +794,46 @@ def test_mkthin_composes_over_split_direct_call(clean):
             del wrapper_cls.__call__
 
 
+def test_mkthin_materializes_lazy_split_graph_module(clean):
+    """split_module under torch.compile builds a _LazyGraphModule whose
+    _wrapped_call is not installed until real_recompile(); thin_plan must
+    materialize it instead of permanently refusing the executable."""
+    from torch.fx._lazy_graph_module import _use_lazy_graph_module
+
+    def fn(a, b):
+        return a + b, a - b
+
+    log = RunnerLog()
+    with _use_lazy_graph_module(True):
+        exe = build_split_exe(fn, log, "lazy")
+    gm = exe._split_gm
+    assert gm._needs_recompile()
+    assert type(gm).__dict__.get("_wrapped_call") is None
+
+    _thin_on(clean, VLLM_TPU_L6_MK_THIN_TT_CHECK="2")
+    a = torch.arange(4, dtype=torch.float32)
+    b = torch.arange(4, dtype=torch.float32) * 2
+    for _ in range(4):
+        l6_ab.begin_step()
+        out = exe(a, b)
+        assert torch.equal(out[0], a + b) and torch.equal(out[1], a - b)
+
+    plan = exe.__dict__[l6_mk._PLAN_ATTR]
+    assert isinstance(plan, l6_mk._ThinPlan), plan
+    got = counts()
+    assert got.get("mkthin.plan_refused", 0) == 0, got
+    assert got.get("mkthin.stock", 0) == 0, got
+    assert got.get("mkthin.thin", 0) > 0, got
+    assert got.get("mkthin.check_ok", 0) > 0, got
+    assert got.get("mkthin.mismatch", 0) == 0, got
+
+    # Instance-level forward override on a lazy GraphModule is still refused.
+    with _use_lazy_graph_module(True):
+        overridden = build_split_exe(fn, log, "lazy_overridden")
+    overridden._split_gm.__dict__["forward"] = lambda *xs: xs
+    assert l6_mk.thin_plan(overridden) == "split module call or forward overridden"
+
+
 # ---------------------------------------------------------------------------------- reg
 def test_levers_registered_and_compile_ignored():
     from vllm_torchtpu import envs
