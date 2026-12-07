@@ -473,10 +473,39 @@ def _stream(
         def _():
             _fold_prep(fold, gathered=False)
 
-        _fold_combine(fold, out_hbm, osem, chunk, math.gcd(chunk, _ACT_COLS))
+        cols = _fold_cols(fold.hid_hbm.shape[0], chunk)
+        _fold_combine(fold, out_hbm, osem, chunk, cols)
 
 
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
+# VMEM the epilogue combine's column step may take: its double-buffered bf16
+# output stage (2 x [T, cols]) and the f32 [T, cols] matmul result.
+_FOLD_STEP_BYTES = 13 << 18
+# Buckets past this keep 512-column steps: their VMEM is tight (T = 384 with
+# a 1024-row cap did not fit next to XLA's buffers in the served program).
+_FOLD_WIDE_MAX_TOKENS = 256
+
+
+def _fold_step_bytes(num_tokens: int, cols: int) -> int:
+    return 2 * num_tokens * cols * 2 + num_tokens * cols * 4
+
+
+def _fold_cols(num_tokens: int, chunk: int) -> int:
+    """Columns per step of the folded combine: the widest of a whole weight
+    chunk (the routed buffer's column block) or half of one whose step fits
+    _FOLD_STEP_BYTES, else 512. The combine runs after the last weight chunk
+    with nothing to hide it, and each step costs a fixed ~0.35 us on top of
+    its matmul (measured on tpu7x, T = 32-256: 12 steps of 512 columns
+    4.7-6.3 us, 4 steps of 1536 columns 1.9-3.6 us)."""
+    narrow = math.gcd(chunk, _ACT_COLS)
+    if num_tokens > _FOLD_WIDE_MAX_TOKENS:
+        return narrow
+    for cols in (chunk, chunk // 2):
+        if cols > narrow and cols % 128 == 0 and (
+            _fold_step_bytes(num_tokens, cols) <= _FOLD_STEP_BYTES
+        ):
+            return cols
+    return narrow
 
 
 def _fold_block_rows(fold: _Fold, stage, t0: int) -> int:
@@ -744,12 +773,16 @@ def gmm_decode_stream_mlp(
 
 def fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB) -> int:
     """VMEM of the folded kernel: h only in x, the routed-row buffer and the
-    combine matrix instead of the output rows, a 2 x [T, ACT] output stage."""
+    combine matrix instead of the output rows, a 2 x [T, cols] output stage
+    (and, past 512 columns, the wider step's f32 matmul result: the 512-column
+    one fits in _VMEM_MARGIN)."""
     x = mcap * k1 * 2
     acc = 2 * mcap * n * 4
     buf = (rcap + mcap) * k1 * 2
     comb = _gmm.align_to(num_tokens, 16) * _gmm.align_to(rcap, 128) * 2
-    ost = 2 * num_tokens * math.gcd(chunk, _ACT_COLS) * 2
+    cols = _fold_cols(num_tokens, chunk)
+    wide = cols - math.gcd(chunk, _ACT_COLS)
+    ost = 2 * num_tokens * cols * 2 + num_tokens * wide * 4
     w = slots * chunk * n
     s = slots * _gmm.align_to(chunk // qb, 8) * n * 4
     return x + acc + buf + comb + ost + w + s
@@ -837,7 +870,7 @@ def gmm_decode_stream_fold(
     assert rcap <= pl.cdiv(size_m, _SLOT_BLOCK) * _SLOT_BLOCK
     max_ent = g + pl.cdiv(size_m, _SUB)
     dtype = hidden.dtype
-    cols = math.gcd(chunk_rows, _ACT_COLS)
+    cols = _fold_cols(num_tokens, chunk_rows)
     qb = k1 // rhs1_scale.shape[1]
     need = fold_vmem_bytes(num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb)
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
