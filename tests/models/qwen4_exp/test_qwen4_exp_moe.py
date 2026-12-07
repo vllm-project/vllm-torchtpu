@@ -756,27 +756,25 @@ _EP_LAUNCH_TIMEOUT_SECONDS = 480
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+# Each entry holds mode, hidden size, FP8 block size, rtol, atol, and max rel L2.
+# FP8 with hidden=512 exercises routing_moe's quantized remote-scatter path
+# (which auto-enables for FP8 weights when hidden % 512 == 0).
+_EP_SP_CASES: tuple[tuple[str, int, int | None, float, float, float], ...] = (
+    ("bf16", 256, None, 2e-2, 2e-2, 1e-2),
+    ("fp8_blockwise", 512, 128, 1e-1, 3e-1, 8e-2),
+)
+
+
 def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     """One EP rank of `build_moe` with sequence parallelism on the real mesh.
 
     Every rank builds the global inputs from one seed, passes its own token
     and expert shards as serving does, and compares its output rows with the
-    float32 reference rows of its tokens, for the default plan and for remote
-    scatter.
+    float32 reference rows of its tokens, for both BF16 and FP8 (hidden=512)
+    under the default plan and remote scatter.
     """
-    num_tokens, hidden, intermediate = 32, 256, 256
+    num_tokens, intermediate = 32, 256
     num_experts, topk = 8, 2
-    gen = torch.Generator().manual_seed(0)
-    x = (torch.randn(num_tokens, hidden, generator=gen) * 0.5).to(torch.bfloat16)
-    scores = torch.randn(num_tokens, num_experts, generator=gen).softmax(dim=-1)
-    topk_w, topk_ids = torch.topk(scores, k=topk, dim=-1)
-    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
-    topk_ids = topk_ids.to(torch.int32)
-    w1 = torch.randn(num_experts, hidden, 2 * intermediate, generator=gen) * 0.1
-    w2 = torch.randn(num_experts, intermediate, hidden, generator=gen) * 0.1
-    w1, w2 = w1.to(torch.bfloat16), w2.to(torch.bfloat16)
-    expected = _reference_moe(x, topk_w, topk_ids, w1, w2, None, None)
-
     local_tokens = num_tokens // _EP_WORLD_SIZE
     local_experts = num_experts // _EP_WORLD_SIZE
     tokens = slice(rank * local_tokens, (rank + 1) * local_tokens)
@@ -784,32 +782,59 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     device = torch.device("tpu")
     mesh = build_mesh("ep")
     results: dict[str, dict[str, object]] = {}
-    for remote_scatter in (False, True):
-        moe_fn, reduce_output = moe_adapter.build_moe(
-            mesh=mesh,
-            ep_axis="ep",
-            tp_axis=None,
-            activation="silu",
-            sequence_parallel=True,
-            scale_ndim=None,
-            remote_scatter=remote_scatter,
+
+    for mode, hidden, block_size, rtol, atol, _ in _EP_SP_CASES:
+        gen = torch.Generator().manual_seed(0)
+        x = (torch.randn(num_tokens, hidden, generator=gen) * 0.5).to(torch.bfloat16)
+        scores = torch.randn(num_tokens, num_experts, generator=gen).softmax(dim=-1)
+        topk_w, topk_ids = torch.topk(scores, k=topk, dim=-1)
+        topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+        topk_ids = topk_ids.to(torch.int32)
+        w1_fp32 = (
+            torch.randn(num_experts, hidden, 2 * intermediate, generator=gen) * 0.1
         )
-        out = moe_fn(
-            hidden_states=x[tokens].to(device),
-            topk_weights=topk_w[tokens].to(device),
-            topk_ids=topk_ids[tokens].to(device),
-            w1=w1[experts].to(device),
-            w2=w2[experts].to(device),
-            ep_shard_idx=torch.tensor([rank], dtype=torch.int32).to(device),
-        )
-        actual = out.cpu().float()
-        want = expected[tokens]
-        results[f"remote_scatter={remote_scatter}"] = {
-            "reduce_output": reduce_output,
-            "shape": list(actual.shape),
-            "rel_l2": float((actual - want).norm() / want.norm()),
-            "allclose": torch.allclose(actual, want, rtol=2e-2, atol=2e-2),
-        }
+        w2_fp32 = torch.randn(num_experts, intermediate, hidden, generator=gen) * 0.1
+
+        w1_scale: torch.Tensor | None
+        w2_scale: torch.Tensor | None
+        scale_ndim: int | None
+        if mode == "bf16":
+            w1, w2 = w1_fp32.to(torch.bfloat16), w2_fp32.to(torch.bfloat16)
+            w1_scale, w2_scale, scale_ndim = None, None, None
+        else:
+            w1, w1_scale = _quantize_4d_fp8(w1_fp32, block_size)
+            w2, w2_scale = _quantize_4d_fp8(w2_fp32, block_size)
+            scale_ndim = 4
+        expected = _reference_moe(x, topk_w, topk_ids, w1, w2, w1_scale, w2_scale)
+
+        for remote_scatter in (False, True):
+            moe_fn, reduce_output = moe_adapter.build_moe(
+                mesh=mesh,
+                ep_axis="ep",
+                tp_axis=None,
+                activation="silu",
+                sequence_parallel=True,
+                scale_ndim=scale_ndim,
+                remote_scatter=remote_scatter,
+            )
+            out = moe_fn(
+                hidden_states=x[tokens].to(device),
+                topk_weights=topk_w[tokens].to(device),
+                topk_ids=topk_ids[tokens].to(device),
+                w1=w1[experts].to(device),
+                w2=w2[experts].to(device),
+                w1_scale=None if w1_scale is None else w1_scale[experts].to(device),
+                w2_scale=None if w2_scale is None else w2_scale[experts].to(device),
+                ep_shard_idx=torch.tensor([rank], dtype=torch.int32).to(device),
+            )
+            actual = out.cpu().float()
+            want = expected[tokens]
+            results[f"{mode},remote_scatter={remote_scatter}"] = {
+                "reduce_output": reduce_output,
+                "shape": list(actual.shape),
+                "rel_l2": float((actual - want).norm() / want.norm()),
+                "allclose": torch.allclose(actual, want, rtol=rtol, atol=atol),
+            }
     return results
 
 
@@ -818,8 +843,9 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
 def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
     """EP=2 with sequence parallelism matches the reference on two real ranks.
 
-    Covers the default plan and `remote_scatter=True`, whose output rows reach
-    their token's rank by remote scatter instead of a reduce-scatter.
+    Covers BF16 and FP8 (hidden=512, quantized remote scatter) under both the
+    default plan and `remote_scatter=True`, whose output rows reach their
+    token's rank by remote scatter instead of a reduce-scatter.
     """
     # Imported here like the other torchrun tests: the worker script adds the
     # repo root to sys.path first.
@@ -839,12 +865,19 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
         cwd=_REPO_ROOT,
         timeout=_EP_LAUNCH_TIMEOUT_SECONDS,
     )
+    expected_cases = {
+        f"{mode},remote_scatter={remote_scatter}": ([16, hidden], max_rel_l2)
+        for mode, hidden, _, _, _, max_rel_l2 in _EP_SP_CASES
+        for remote_scatter in (False, True)
+    }
     for result in read_worker_results(result_dir, _EP_WORLD_SIZE, completed):
+        assert set(result["check"]) == set(expected_cases), result
         for plan, case in result["check"].items():
+            expected_shape, max_rel_l2 = expected_cases[plan]
             where = (result["rank"], plan, case)
             assert case["reduce_output"] is True, where
-            assert case["shape"] == [16, 256], where
-            assert case["rel_l2"] < 1e-2, where
+            assert case["shape"] == expected_shape, where
+            assert case["rel_l2"] < max_rel_l2, where
             assert case["allclose"], where
 
 
