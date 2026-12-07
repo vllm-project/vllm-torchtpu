@@ -39,7 +39,9 @@ bound: a fixed launch and pipeline cost on a few vregs or a few KB.
    of the wait for the partner's query heads;
 4. a remote DMA of the partner's heads' partial and LSE into its VMEM, and
    the LSE merge (plus, 4-bit, the inverse rotation) of this rank's heads
-   (`msa_dcp._merge_partials_kernel`'s arithmetic, in the same order).
+   (`msa_dcp._merge_partials_kernel`'s arithmetic, in the same order): the
+   earlier tiles' rows first, while the last tiles' partials are in flight
+   (they signal their own semaphores).
 
 Every arithmetic step is the unfused path's, so the output is bitwise equal
 (selection and work list are integer; the attention body is shared; the
@@ -234,6 +236,12 @@ def probe(spec: str | None = None) -> frozenset:
 # TP all-reduce use 0 too: every use waits for data its partner sends after
 # its own barrier, so the counts cannot run ahead).
 _COLLECTIVE_ID = 0
+# The last tiles of a step whose partials the LSE merge waits for after the
+# others' (`_body` step 4). Four keep the last real request's tile among them
+# while a step has at most three padding tiles (96-row steps serve 9-12
+# requests); one more padding tile only leaves that tile's copy exposed.
+# (Tests: a value past the step's tiles waits for all at once, as before.)
+_LATE_TILES = 4
 _BLOCK_Q = msa_attention.SMALL_BATCH_BLOCK_Q
 # Candidates `_merge_parts` compares per loop step (code size vs loop overhead).
 _MERGE_UNROLL = 8
@@ -262,6 +270,12 @@ _MUTATE_KR = False
 # Tests: False starts the attention's first page copies in its body, after
 # the wait for the partner's query heads (the order before `first_copies`).
 _EARLY_FIRST_COPIES = True
+
+
+def _late_tiles_enabled() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES)
 
 
 def _early_copies_enabled() -> bool:
@@ -526,8 +540,8 @@ def _body(
     sem_ref,
     scale_buf_ref,
     scale_sem_ref,
-    send_sem,  # DMA [4]
-    recv_sem,  # DMA [4]
+    send_sem,  # DMA [6]: q, candidates, partials, lse (the last tiles': 4, 5)
+    recv_sem,  # DMA [6]
     local_sem,  # DMA [1]
     *,
     axis: str,
@@ -777,17 +791,37 @@ def _body(
     attn_probe = frozenset(
         "k16:" + x for x in ("nop", "nopd", "nos") if x in probes
     )
+    # The partials of the tiles from `split` on (the last real request's is
+    # among them while a step has at most _LATE_TILES - 1 padding tiles)
+    # signal their own semaphores (4, 5): the earlier tiles' rows merge
+    # (step 4) while those copies are in flight. `segs`: (first tile, end
+    # tile, partial semaphore, lse semaphore) in merge order. Sends after
+    # the whole attention (the default, `pair`) split the same way.
+    # TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES off (the c4 / c16 points): one
+    # segment of every tile on semaphores 2, 3, the merge after all of them.
+    if _late_tiles_enabled():
+        split = max(tiles - _LATE_TILES, 0) // 2 * 2  # 16-row aligned
+        segs = ([(0, split, 2, 3)] if split else []) + [(split, tiles, 4, 5)]
+    else:
+        split = tiles  # no late tiles: every send on semaphores 2, 3
+        segs = [(0, tiles, 2, 3)]
+
+    def seg_rows(t0, t1):
+        return pl.ds(t0 * _BLOCK_Q, (t1 - t0) * _BLOCK_Q)
+
     on_write = None
     if (early_send or tile_send) and xout:
 
         def send_tile(tile):
             """The partner's half of a tile's rows and the tile's lse row."""
             rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
+            late = tile >= split
+            o_sem, lse_sem = jnp.where(late, 4, 2), jnp.where(late, 5, 3)
             _remote(
                 part_o.at[mine_heads if _MUTATE_ES else theirs, rows],
                 recv_o.at[:, rows],
-                send_sem.at[2],
-                recv_sem.at[2],
+                send_sem.at[o_sem],
+                recv_sem.at[o_sem],
                 axis,
                 other,
                 interpret,
@@ -795,8 +829,8 @@ def _body(
             _remote(
                 part_lse.at[:, pl.ds(tile, 1)],
                 recv_lse.at[:, pl.ds(tile, 1)],
-                send_sem.at[3],
-                recv_sem.at[3],
+                send_sem.at[lse_sem],
+                recv_sem.at[lse_sem],
                 axis,
                 other,
                 interpret,
@@ -871,91 +905,118 @@ def _body(
         for t in range(tiles):
             send_tile(t)
 
-    # 4. The partner's heads' partial and every LSE go to the partner.
+    # 4. The partner's heads' partial and every LSE go to the partner (the
+    # earlier tiles' and the last ones' on their own semaphores).
     if xout and not (early_send or tile_send):
-        _remote(
-            part_o.at[theirs],
-            recv_o,
-            send_sem.at[2],
-            recv_sem.at[2],
-            axis,
-            other,
-            interpret,
-        ).start()
-        _remote(
-            part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
-        ).start()
+        for t0, t1, o_sem, lse_sem in segs:
+            _remote(
+                part_o.at[theirs, seg_rows(t0, t1)],
+                recv_o.at[:, seg_rows(t0, t1)],
+                send_sem.at[o_sem],
+                recv_sem.at[o_sem],
+                axis,
+                other,
+                interpret,
+            ).start()
+            _remote(
+                part_lse.at[:, pl.ds(t0, t1 - t0)],
+                recv_lse.at[:, pl.ds(t0, t1 - t0)],
+                send_sem.at[lse_sem],
+                recv_sem.at[lse_sem],
+                axis,
+                other,
+                interpret,
+            ).start()
     _SC.enter("x_out")
     # Per-tile sends ("es" / "et"): the CPU interpreter counts a semaphore in
     # int16 elements and clamps one wait at 32767, so there it waits tile by
     # tile (same bytes; one wait on TPU).
     tiled = interpret and (early_send or tile_send)
-    if xout:
-        _wait_rows(recv_o, recv_sem.at[2], tiled)
-        _wait(recv_lse, recv_sem.at[3])
 
-    # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order. The
+    def wait_seg(t0, t1, o_sem, lse_sem):
+        """The partner's partials and lse rows of tiles [t0, t1)."""
+        _wait_rows(recv_o.at[:, seg_rows(t0, t1)], recv_sem.at[o_sem], tiled)
+        _wait(recv_lse.at[:, pl.ds(t0, t1 - t0)], recv_sem.at[lse_sem])
+
+    # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order, the
+    # tiles before `split` while the last ones' partials are in flight. The
     # lse rows are lane-dense per tile (lane h * Bq + t over the group's
     # heads); this rank's heads are lanes [me * Hl * Bq, (me + 1) * Hl * Bq).
     _SC.enter("x_lse")
     lanes = num_heads * _BLOCK_Q
-    own_lse = part_lse[0, :, 0, :]  # [tiles, 2 Hl Bq]
-    peer_lse = recv_lse[0, :, 0, :] if xout else own_lse
+    own_part = part_o.at[mine_heads]
     if "nolse" in probes:
-        own_part = part_o.at[mine_heads]
+        if xout:
+            for seg in segs:
+                wait_seg(*seg)
         for h in range(num_heads):
             o_ref[:, h * head_dim : (h + 1) * head_dim] = own_part[h].astype(o_ref.dtype)
         _SC.close()
-        _final_waits(q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled)
+        _final_waits(
+            q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled, segs
+        )
         return
     first = me == 0
-    if early_send:  # this rank's heads only: own lanes past the partner's,
-        # the partner's lanes of them first (`peer_slot`)
-        own_lse, peer_lse = own_lse[:, lanes:], peer_lse[:, :lanes]
-    lse0 = jnp.where(first, own_lse, peer_lse)
-    lse1 = jnp.where(first, peer_lse, own_lse)
-    peak = jnp.maximum(lse0, lse1)
-    peak = jnp.where(jnp.isinf(peak), 0.0, peak)
-    total = peak + jnp.log(jnp.exp(lse0 - peak) + jnp.exp(lse1 - peak))
-    weights = []
-    for lse in (lse0, lse1):
-        w = jnp.exp(lse - total)
-        w = jnp.where(w > 0, w, 0.0)
-        if not early_send:
-            w = jnp.where(first, w[:, :lanes], w[:, lanes:])  # [tiles, Hl Bq]
-        rows = max(8, -(-tiles // 8) * 8)
-        if rows > tiles:
-            w = jnp.concatenate([w, jnp.zeros((rows - tiles, lanes), w.dtype)], axis=0)
-        weights.append(w.T)  # [Hl Bq, rows]: row h * Bq + t, column tile
-    own_part = part_o.at[mine_heads]
     rotate = (hadamard_ref is not None or hadamard_gen) and "nohad" not in probes
     if rotate:
         had = (
             _sylvester(head_dim, o_ref.dtype) if hadamard_gen else hadamard_ref[...]
         )
-    for h in range(num_heads):
-        cols = []
-        for w_t in weights:
-            col = jnp.concatenate(
-                [
-                    w_t[h * _BLOCK_Q : (h + 1) * _BLOCK_Q, j : j + 1]
-                    for j in range(tiles)
-                ],
-                axis=0,
-            )  # [T, 1]
-            cols.append(jnp.broadcast_to(col, (num_tokens, head_dim)))
-        own = own_part[h].astype(o_ref.dtype).astype(jnp.float32)
-        peer = recv_o[h] if xout else part_o.at[theirs][h]
-        peer = peer.astype(o_ref.dtype).astype(jnp.float32)
-        p0 = jnp.where(first, own, peer)
-        p1 = jnp.where(first, peer, own)
-        merged = (p0 * cols[0] + p1 * cols[1]).astype(o_ref.dtype)
-        if rotate:  # back from the rotated basis
-            merged = jnp.dot(merged, had, preferred_element_type=jnp.float32)
-            merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
-        o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
+
+    def merge_rows(t0, t1):
+        """Output rows of tiles [t0, t1)."""
+        n = t1 - t0
+        own_lse = part_lse[0, t0:t1, 0, :]  # [n, 2 Hl Bq]
+        peer_lse = recv_lse[0, t0:t1, 0, :] if xout else own_lse
+        if early_send:  # this rank's heads only: own lanes past the partner's,
+            # the partner's lanes of them first (`peer_slot`)
+            own_lse, peer_lse = own_lse[:, lanes:], peer_lse[:, :lanes]
+        lse0 = jnp.where(first, own_lse, peer_lse)
+        lse1 = jnp.where(first, peer_lse, own_lse)
+        peak = jnp.maximum(lse0, lse1)
+        peak = jnp.where(jnp.isinf(peak), 0.0, peak)
+        total = peak + jnp.log(jnp.exp(lse0 - peak) + jnp.exp(lse1 - peak))
+        weights = []
+        for lse in (lse0, lse1):
+            w = jnp.exp(lse - total)
+            w = jnp.where(w > 0, w, 0.0)
+            if not early_send:
+                w = jnp.where(first, w[:, :lanes], w[:, lanes:])  # [n, Hl Bq]
+            rows = max(8, -(-n // 8) * 8)
+            if rows > n:
+                w = jnp.concatenate([w, jnp.zeros((rows - n, lanes), w.dtype)], axis=0)
+            weights.append(w.T)  # [Hl Bq, rows]: row h * Bq + t, column tile
+        r0, r1 = t0 * _BLOCK_Q, t1 * _BLOCK_Q
+        for h in range(num_heads):
+            cols = []
+            for w_t in weights:
+                col = jnp.concatenate(
+                    [
+                        w_t[h * _BLOCK_Q : (h + 1) * _BLOCK_Q, j : j + 1]
+                        for j in range(n)
+                    ],
+                    axis=0,
+                )  # [r1 - r0, 1]
+                cols.append(jnp.broadcast_to(col, (r1 - r0, head_dim)))
+            own = own_part[h, r0:r1].astype(o_ref.dtype).astype(jnp.float32)
+            peer = recv_o[h, r0:r1] if xout else part_o.at[theirs][h, r0:r1]
+            peer = peer.astype(o_ref.dtype).astype(jnp.float32)
+            p0 = jnp.where(first, own, peer)
+            p1 = jnp.where(first, peer, own)
+            merged = (p0 * cols[0] + p1 * cols[1]).astype(o_ref.dtype)
+            if rotate:  # back from the rotated basis
+                merged = jnp.dot(merged, had, preferred_element_type=jnp.float32)
+                merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
+            o_ref[r0:r1, h * head_dim : (h + 1) * head_dim] = merged
+
+    for seg in segs:
+        if xout:
+            wait_seg(*seg)
+        merge_rows(seg[0], seg[1])
     _SC.close()
-    _final_waits(q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled)
+    _final_waits(
+        q_ref, cand_own, recv_o, part_lse, send_sem, given, xin, xout, tiled, segs
+    )
     if interpret and _CHECK_SEMS:
         # The page-ring semaphores are left out: the CPU interpreter leaves
         # them nonzero for the served (TPU-clean) configurations too, its
@@ -1010,16 +1071,21 @@ def _wait_rows(ref, sem, tiled):
 
 
 def _final_waits(
-    q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True, tiled=False
+    q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True,
+    tiled=False, segs=None,
 ):
-    """This rank's sends are done (their buffers outlive the call)."""
+    """This rank's sends are done (their buffers outlive the call). `segs`:
+    the partials' (first tile, end tile, partial semaphore, lse semaphore)."""
     if xin:
         _wait(q_ref, send_sem.at[0])
     if xin and not given:
         _wait(cand_ref, send_sem.at[1])
     if xout:
-        _wait_rows(recv_o, send_sem.at[2], tiled)
-        _wait(part_lse, send_sem.at[3])
+        tiles = part_lse.shape[1]
+        for t0, t1, o_sem, lse_sem in segs or [(0, tiles, 2, 3)]:
+            rows = pl.ds(t0 * _BLOCK_Q, (t1 - t0) * _BLOCK_Q)
+            _wait_rows(recv_o.at[:, rows], send_sem.at[o_sem], tiled)
+            _wait(part_lse.at[:, pl.ds(t0, t1 - t0)], send_sem.at[lse_sem])
 
 
 def fused_attend_and_merge(
@@ -1248,8 +1314,8 @@ def fused_attend_and_merge(
             ),
             pltpu.SemaphoreType.DMA((ring, 1)),
             *fp4_scratch,
-            pltpu.SemaphoreType.DMA((4,)),
-            pltpu.SemaphoreType.DMA((4,)),
+            pltpu.SemaphoreType.DMA((6,)),
+            pltpu.SemaphoreType.DMA((6,)),
             pltpu.SemaphoreType.DMA((1,)),
             *rows_scratch,
             *pk_scratch,

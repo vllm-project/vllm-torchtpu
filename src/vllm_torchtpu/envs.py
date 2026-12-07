@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
+    TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES: bool = False
     TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = True
     TPU_MINIMAX_M3_REASONING_FAST_SEARCH: bool = True
@@ -1261,6 +1262,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SP norm tiling and one-piece packed scales.
     "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
         "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
+    ),
+    # Fused DCP-2 decode: the last _LATE_TILES tiles' partials signal their own
+    # semaphores, so the LSE merge of the earlier tiles' rows runs while those
+    # copies fly. Bitwise. Default off (the c4 / c16 points); the c32 point
+    # (20261208d) sets 1.
+    "TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES": env_bool(
+        "TPU_MINIMAX_M3_DCP_FUSED_LATE_TILES", default=False
     ),
     # Fused DCP-2 decode: start the attention's first page copies as soon as the
     # work list is in SMEM, ahead of the wait for the partner's query heads. Same
