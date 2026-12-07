@@ -152,7 +152,17 @@ def test_build_plan_skips_partial_and_respects_flag_off(monkeypatch):
         assert torch.equal(got, exp)
 
 
-def test_overlay_rows_and_targets_preserve_unseeded_bitwise(monkeypatch):
+@pytest.mark.parametrize(
+    ("start", "end", "draft_lengths", "seeded_local_rows", "unseeded_local_rows"),
+    [
+        (0, 4, [2, 3, 1, 2], [(1, slice(2, 5)), (3, slice(6, 8))], [0, 2, 4, 5]),
+        (2, 4, [1, 2], [(1, slice(1, 3))], [0, 2, 3, 4, 5]),
+    ],
+    ids=("chunk0", "chunk_nonzero_start"),
+)
+def test_overlay_rows_and_targets_preserve_unseeded_bitwise(
+    monkeypatch, start, end, draft_lengths, seeded_local_rows, unseeded_local_rows
+):
     monkeypatch.setenv(FLAG, "1")
     runner, sched = _make_runner(
         [
@@ -175,26 +185,28 @@ def test_overlay_rows_and_targets_preserve_unseeded_bitwise(monkeypatch):
     bonus = bonus_base.clone()
     accept = accept_base.clone()
     recover = recover_base.clone()
-    md = NS(draft_lengths_cpu=np.array([2, 3, 1, 2], dtype=np.int32))
+    md = NS(draft_lengths_cpu=np.array(draft_lengths, dtype=np.int32))
 
-    sf.overlay_verify(runner, plan, bonus, accept, recover, 0, 4, md)
+    sf.overlay_verify(runner, plan, bonus, accept, recover, start, end, md)
 
-    # Unseeded rows (0, 2) and padded rows (4, 5) are bitwise unchanged.
-    for row in (0, 2, 4, 5):
+    # Unseeded and padded rows in the chunk are bitwise unchanged.
+    for row in unseeded_local_rows:
         assert torch.equal(bonus[row], bonus_base[row])
-    # Unseeded target slots: req 0 -> [0:2], req 2 -> [5:6], pad -> [8:12].
-    for sl in (slice(0, 2), slice(5, 6), slice(8, 12)):
-        assert torch.equal(accept[sl], accept_base[sl])
-        assert torch.equal(recover[sl], recover_base[sl])
+    seeded_slots = {
+        idx for _, sl in seeded_local_rows for idx in range(sl.start, sl.stop)
+    }
+    for slot in range(12):
+        if slot not in seeded_slots:
+            assert torch.equal(accept[slot], accept_base[slot])
+            assert torch.equal(recover[slot], recover_base[slot])
 
-    # Seeded rows (1, 3) carry their exact drawn pieces.
-    assert torch.equal(bonus[1], plan.pieces[1][0])
-    assert torch.equal(bonus[3], plan.pieces[3][0])
-    # Target slots: req 1 -> [2:5] (d=3), req 3 -> [6:8] (d=2).
-    assert torch.equal(accept[2:5], plan.pieces[1][1][:3])
-    assert torch.equal(recover[2:5], plan.pieces[1][2][:3])
-    assert torch.equal(accept[6:8], plan.pieces[3][1][:2])
-    assert torch.equal(recover[6:8], plan.pieces[3][2][:2])
+    # Seeded rows carry their exact drawn pieces at chunk-local indices.
+    for local_row, sl in seeded_local_rows:
+        batch_idx = start + local_row
+        d = sl.stop - sl.start
+        assert torch.equal(bonus[local_row], plan.pieces[batch_idx][0])
+        assert torch.equal(accept[sl], plan.pieces[batch_idx][1][:d])
+        assert torch.equal(recover[sl], plan.pieces[batch_idx][2][:d])
 
 
 def test_overlay_fb_places_seeded_range_rows_in_stable_slots(monkeypatch):
@@ -250,3 +262,136 @@ def test_warm_rows_and_warm_bucket_respect_flag(monkeypatch):
     assert ("tgt", 8, 16) in runner._seedfix_warmed
     # Serving generator is untouched by warmup.
     assert torch.equal(runner.input_batch.generators[0].get_state(), s0_state)
+
+
+def test_runner_sample_chunk_logits_seeded_reproducible_and_unseeded_unchanged(
+    monkeypatch,
+):
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    logits = torch.zeros((2, 64), dtype=torch.float32)
+
+    def _run_once(flag_on: bool, req_seed: int, shared_seed: int) -> torch.Tensor:
+        monkeypatch.setenv(FLAG, "1" if flag_on else "0")
+        runner, sched = _make_runner(
+            [("u0", None, False), ("s1", req_seed, False)], vocab=64, k=0
+        )
+        runner.input_batch.all_greedy = False
+        runner.input_batch.no_top_k = True
+        runner.input_batch.no_top_p = True
+        runner._seed_plan = sf.build_plan(runner, sched)
+        runner._sampler_topk_candidates = lambda *_args: 0
+        runner._sampler_applies_topk_topp = lambda: False
+        runner._build_padded_sampling_params = lambda _s, _e, x: (
+            torch.ones((x.shape[0], 1), dtype=torch.float32),
+            torch.full((x.shape[0], 1), -1, dtype=torch.int32),
+            torch.ones((x.shape[0], 1), dtype=torch.float32),
+        )
+        runner.sample_from_logits_func = (
+            lambda _logits, _temps, u, _tk, _tp, **_kw: torch.argmax(
+                u, dim=-1, keepdim=True
+            )
+        )
+        shared_gen = torch.Generator(device="cpu").manual_seed(shared_seed)
+        token_ids, _ = TPUModelRunner._sample_chunk_logits(
+            runner,  # type: ignore[arg-type]
+            logits,
+            cur_start_idx=0,
+            cur_end_idx=2,
+            all_greedy=False,
+            grammar_output=None,
+            sampling_generator=shared_gen,
+        )
+        return token_ids
+
+    out_off = _run_once(flag_on=False, req_seed=123, shared_seed=77)
+    out_on_a = _run_once(flag_on=True, req_seed=123, shared_seed=77)
+    out_on_b = _run_once(flag_on=True, req_seed=123, shared_seed=999)
+    out_on_diff = _run_once(flag_on=True, req_seed=456, shared_seed=77)
+
+    # Unseeded row 0 matches flag-off output when shared generator matches.
+    assert int(out_on_a[0].item()) == int(out_off[0].item())
+    # Seeded row 1 is identical for the same request seed even with a different
+    # shared generator seed, and changes when the request seed changes.
+    assert int(out_on_a[1].item()) == int(out_on_b[1].item())
+    assert int(out_on_a[1].item()) != int(out_on_diff[1].item())
+
+
+def test_distributed_sampling_ineligible_for_seeded_batch(monkeypatch):
+    from vllm_torchtpu.runner import tpu_runner as tr
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setattr(tr.distributed_sampling, "step_eligible", lambda *_: True)
+    monkeypatch.setattr(tr, "_step_has_min_tokens_or_rep_pen", lambda *_: False)
+    runner = NS(
+        _distributed_sampling_owner=object(),
+        input_batch=NS(
+            generators={0: torch.Generator(device="cpu").manual_seed(1)},
+            req_id_to_index={"r0": 0},
+        ),
+        requests={},
+        _thinking_budget=None,
+    )
+    monkeypatch.setenv(FLAG, "0")
+    assert TPUModelRunner._distributed_sampling_step_eligible(runner) is True  # type: ignore[arg-type]
+    monkeypatch.setenv(FLAG, "1")
+    assert TPUModelRunner._distributed_sampling_step_eligible(runner) is False  # type: ignore[arg-type]
+    runner.input_batch.generators = {}
+    assert TPUModelRunner._distributed_sampling_step_eligible(runner) is True  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("flag_val", ("0", "1"))
+def test_precompile_rejection_sampler_vps_cand_draws(monkeypatch, flag_val):
+    import contextlib
+    import functools
+
+    from vllm_torchtpu.runner import tpu_runner as tr
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setenv(FLAG, flag_val)
+    monkeypatch.setattr(tr, "synchronize_tensors", lambda *_: None)
+    warmed: list[tuple] = []
+    monkeypatch.setattr(
+        sf,
+        "warm_bucket",
+        lambda _runner, nt, nr, fb: warmed.append((nt, nr, tuple(fb))),
+    )
+
+    class _FakeRejectionSampler:
+        synthetic_mode = False
+
+        def __call__(self, **kw):
+            return kw["draft_token_ids"]
+
+    runner = NS(
+        _is_async_drafter=True,
+        speculative_config=NS(num_speculative_tokens=2),
+        rejection_sampler=_FakeRejectionSampler(),
+        num_tokens_paddings=[8],
+        num_reqs_paddings=[4],
+        max_num_reqs=4,
+        vocab_size=16,
+        _hidden_states_dtype=torch.float32,
+        device=torch.device("cpu"),
+        spec_bonus_and_target_logits=lambda logits, b_idx, _t_idx: (b_idx, logits),
+        spec_gather_bonus_and_target_logits=lambda logits, b_idx, _t_idx: (
+            b_idx,
+            logits,
+        ),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _greedy_head_owner=None,
+        _topk_candidate_blocks=lambda: 0,
+        _vps_head=NS(tp_size=1, full_vocab=16),
+        _vps_cand_draws=True,
+        _vps_fb_max=2,
+        _precompile_vps_verify=lambda *_args, **_kw: None,
+    )
+    runner._spec_verify_bucket_reachable = functools.partial(
+        TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    assert warmed
+    if flag_val == "1":
+        assert all(len(fb) > 0 for _, _, fb in warmed)
+    else:
+        assert all(fb == () for _, _, fb in warmed)

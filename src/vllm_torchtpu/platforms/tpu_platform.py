@@ -1793,8 +1793,8 @@ class TpuPlatform(Platform):
         del processed_inputs
         if isinstance(params, SamplingParams):
             if params.sampling_type == SamplingType.RANDOM_SEED:
-                # q38 L4 SEEDFIX (VLLM_TPU_SEEDED_SAMPLING, default off): the runner
-                # samples seeded rows from their per-request generators.
+                # Seeded sampling (VLLM_TPU_SEEDED_SAMPLING, default off): the
+                # runner samples seeded rows from their per-request generators.
                 if not envs.VLLM_TPU_SEEDED_SAMPLING:
                     raise ValueError("JAX does not support per-request seed.")
             elif params.sampling_type not in (SamplingType.GREEDY, SamplingType.RANDOM):

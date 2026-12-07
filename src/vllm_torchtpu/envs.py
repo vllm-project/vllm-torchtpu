@@ -344,7 +344,7 @@ if TYPE_CHECKING:
     VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS: bool = True
     VLLM_TPU_PINNED_TOKEN_COPY: bool = False
     VLLM_TPU_SAMPLING_PARAMS_REUSE: bool = False
-    # q38 L4 SEEDFIX: seeded requests sample from their per-request generators.
+    # Seeded sampling: seeded requests sample from their per-request generators.
     VLLM_TPU_SEEDED_SAMPLING: bool = False
     VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
     VLLM_TPU_LAND_PACE: str = ""
@@ -2205,14 +2205,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SAMPLING_PARAMS_REUSE": env_bool(
         "VLLM_TPU_SAMPLING_PARAMS_REUSE", default=False
     ),
-    # q38 L4 SEEDFIX (runner/seedfix.py; default off): a request with its own
+    # Seeded sampling (runner/seedfix.py; default off): a request with its own
     # SamplingParams.seed is admitted (tpu_platform.validate_request) and its
     # rows draw their uniforms from its per-request generator
     # (input_batch.generators), overwriting their slices of the shared draws,
-    # so its output is reproducible by seed; unseeded rows read the same
-    # uniforms as without it. Off: seeded requests are rejected at admission,
-    # as before. Host-only (eager overlay; no compiled program changes): in
-    # _TPU_COMPILE_ENV_IGNORED.
+    # so its output is reproducible by seed (except under
+    # VLLM_TPU_VPS_DRAWS=candidate, where exact-tie fallback rows read the
+    # shared uniform and in-range rows depend on verify route); unseeded rows
+    # read the same uniforms as without it. Off: seeded requests are rejected
+    # at admission, as before. Host-only (eager overlay; no compiled program
+    # changes): in _TPU_COMPILE_ENV_IGNORED.
     "VLLM_TPU_SEEDED_SAMPLING": env_bool("VLLM_TPU_SEEDED_SAMPLING", default=False),
     # Cache the per-group (block table, width) list built by the staged
     # metadata walk instead of re-walking every KV cache group each step.

@@ -2452,6 +2452,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _init_vps_state(self) -> None:
         self._vps_head: vps_wiring.VpsHead | None = None
+        self._seed_plan: _seedfix.SeedPlan | None = None
         self._vps_fb_path = vps_wiring.fallback_path()
         self._vps_fb_max = vps_wiring.fallback_max()
         self._vps_cand_draws = vps_wiring.cand_draws()
@@ -7647,9 +7648,10 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
         )
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
-        seed_plan = getattr(self, "_seed_plan", None)
-        if seed_plan is not None:
-            _seedfix.overlay_rows(self, seed_plan, u, cur_start_idx, cur_end_idx)
+        if _seedfix.enabled() and self._seed_plan is not None:
+            _seedfix.overlay_rows(
+                self, self._seed_plan, u, cur_start_idx, cur_end_idx
+            )
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -7947,10 +7949,15 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
-        seed_plan = getattr(self, "_seed_plan", None)
-        if seed_plan is not None:
+        if _seedfix.enabled() and self._seed_plan is not None:
             _seedfix.overlay_targets(
-                self, seed_plan, accept_u, recover_u, cur_start_idx, cur_end_idx, md
+                self,
+                self._seed_plan,
+                accept_u,
+                recover_u,
+                cur_start_idx,
+                cur_end_idx,
+                md,
             )
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
@@ -8195,11 +8202,10 @@ class TPUModelRunner(GPUModelRunner):
                 device=local_logits.device,
                 generator=sampling_generator,
             )
-            seed_plan = getattr(self, "_seed_plan", None)
-            if seed_plan is not None:
+            if _seedfix.enabled() and self._seed_plan is not None:
                 _seedfix.overlay_verify(
                     self,
-                    seed_plan,
+                    self._seed_plan,
                     bonus_u,
                     accept_u,
                     recover_u,
@@ -8208,7 +8214,7 @@ class TPUModelRunner(GPUModelRunner):
                     md,
                     self._vps_cand_draws,
                 )
-                seed_plan.chunk = (
+                self._seed_plan.chunk = (
                     cur_start_idx,
                     cur_end_idx,
                     md,
@@ -8383,9 +8389,8 @@ class TPUModelRunner(GPUModelRunner):
                 device=local_logits.device,
                 generator=sampling_generator,
             )
-            seed_plan = getattr(self, "_seed_plan", None)
-            if seed_plan is not None:
-                _seedfix.overlay_fb(self, seed_plan, fb_u, fallback_rows)
+            if _seedfix.enabled() and self._seed_plan is not None:
+                _seedfix.overlay_fb(self, self._seed_plan, fb_u, fallback_rows)
         if envs.VLLM_TPU_L4_SAMP_SNAP:
             n_active = self._samp_snap.num_active(self, num_active)
         else:
@@ -8521,9 +8526,8 @@ class TPUModelRunner(GPUModelRunner):
             device=device,
             generator=sampling_generator,
         )
-        seed_plan = getattr(self, "_seed_plan", None)
-        if seed_plan is not None:
-            _seedfix.overlay_fb(self, seed_plan, fb_u, fallback_rows)
+        if _seedfix.enabled() and self._seed_plan is not None:
+            _seedfix.overlay_fb(self, self._seed_plan, fb_u, fallback_rows)
         return fb_u
 
     def _vfy_chain(
@@ -8790,11 +8794,10 @@ class TPUModelRunner(GPUModelRunner):
                 device=device,
                 generator=sampling_generator,
             )
-            seed_plan = getattr(self, "_seed_plan", None)
-            if seed_plan is not None:
+            if _seedfix.enabled() and self._seed_plan is not None:
                 _seedfix.overlay_verify(
                     self,
-                    seed_plan,
+                    self._seed_plan,
                     bonus_u,
                     accept_u,
                     recover_u,
@@ -8803,7 +8806,7 @@ class TPUModelRunner(GPUModelRunner):
                     md,
                     self._vps_cand_draws,
                 )
-                seed_plan.chunk = (cur_start_idx, cur_end_idx, md, dtype)
+                self._seed_plan.chunk = (cur_start_idx, cur_end_idx, md, dtype)
         args = (
             md.bonus_logits_indices,
             md.target_logits_indices,
@@ -8936,9 +8939,9 @@ class TPUModelRunner(GPUModelRunner):
 
         # Used to keep rand draws consistent across TP ranks.
         sampling_generator = self._get_sampling_generator()
-        # q38 L4 SEEDFIX (runner/seedfix.py): requests with their own seed
-        # overwrite their slices of the shared draws with their own generator's
-        # pieces (drawn here, one fixed set per request and step).
+        # Seeded sampling overlay (runner/seedfix.py): requests with their own
+        # seed overwrite their slices of the shared draws with their own
+        # generator's pieces (drawn here, one fixed set per request and step).
         self._seed_plan = (
             _seedfix.build_plan(self, scheduler_output)
             if self.input_batch.generators
@@ -9296,7 +9299,7 @@ class TPUModelRunner(GPUModelRunner):
         # Rewind the generator state as if the token was not sampled.
         for i in discard_sampled_tokens_req_indices:
             generator = self.input_batch.generators.get(i)
-            # q38 L4 SEEDFIX: with the flag on a partial row drew nothing
+            # Seeded sampling: with the flag on a partial row drew nothing
             # (seedfix.build_plan), so there is nothing to rewind.
             if generator is not None and not _seedfix.enabled():
                 # This relies on cuda-specific torch-internal impl details
@@ -11260,7 +11263,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, 1), dtype=self._hidden_states_dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
-                # q38 L4 SEEDFIX: the seeded-row overlay of `u` at this bucket.
+                # Seeded sampling: warm up the seeded-row overlay of `u`.
                 _seedfix.warm_rows(self, num_reqs, dummy_logits.shape[-1])
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
@@ -11673,8 +11676,8 @@ class TPUModelRunner(GPUModelRunner):
         if not vps_on:
             pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
         seed_fb_rows = (
-            vps_wiring.fallback_variants(self._vps_fb_max, self._vps_tiegap)
-            if vps_on and getattr(self, "_vps_cand_draws", False)
+            vps_wiring.fallback_variants(self._vps_fb_max)
+            if vps_on and _seedfix.enabled() and self._vps_cand_draws
             else ()
         )
         with self._precompile_timed("rejection_sampler"):
@@ -11701,7 +11704,7 @@ class TPUModelRunner(GPUModelRunner):
                     segment_ids,
                     group_indices,
                 ) = token_inputs
-                # q38 L4 SEEDFIX: the seeded-row overlay's eager programs at
+                # Seeded sampling: warm up the overlay's eager programs at
                 # this bucket (no-op with VLLM_TPU_SEEDED_SAMPLING off).
                 _seedfix.warm_bucket(self, num_tokens, num_reqs, seed_fb_rows)
                 # padded_num_reqs-shaped inputs.
@@ -14427,6 +14430,7 @@ class TPUModelRunner(GPUModelRunner):
         return (
             self._distributed_sampling_owner is not None
             and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            and not (_seedfix.enabled() and bool(self.input_batch.generators))
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (
                 self._thinking_budget
