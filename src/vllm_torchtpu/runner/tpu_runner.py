@@ -2909,7 +2909,13 @@ class TPUModelRunner(GPUModelRunner):
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
 
-        return _substitute_placeholder_token(
+        # A miss under the armed skip_guard stance raises in Dynamo's lookup,
+        # before the in-place scatter runs, so the guarded retry is safe.
+        # Called through the class: tests drive this method on stand-ins.
+        return TPUModelRunner._compiled_call(
+            self,
+            "substitute_placeholder_token",
+            _substitute_placeholder_token,
             input_ids,
             cur_input_indices,
             pre_next_tokens_indices,
