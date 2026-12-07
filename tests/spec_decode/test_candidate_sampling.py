@@ -136,8 +136,9 @@ def _case(
         return _to_jax(rows).reshape(rows.shape[0], tp, shard).transpose(1, 0, 2)
 
     bounds = jnp.asarray([[r * shard, (r + 1) * shard] for r in range(tp)], jnp.int32)
+    select_once = flags.pop("select_once", False)
     local = functools.partial(
-        cs.verify_local,
+        cs.verify_local_select_once if select_once else cs.verify_local,
         axis="tp",
         kc=kc,
         vocab_size=vocab,
@@ -163,7 +164,15 @@ def _case(
             rates_t,
             torch.zeros(2, dtype=torch.int32),
         ]
-        operands = [shards(logits[bonus_idx]), shards(logits[target_idx]), bounds]
+        if select_once:
+            operands = [
+                shards(logits),
+                jnp.broadcast_to(_to_jax(bonus_idx)[None], (tp, num_reqs)),
+                jnp.broadcast_to(_to_jax(target_idx)[None], (tp, rows)),
+                bounds,
+            ]
+        else:
+            operands = [shards(logits[bonus_idx]), shards(logits[target_idx]), bounds]
         operands += [
             jnp.broadcast_to(_to_jax(t)[None], (tp, *t.shape)) for t in replicated
         ]
@@ -454,20 +463,29 @@ def test_candidates_only_when_every_request_keeps_few_tokens(
 
 
 @functools.cache
-def _vmapped_verify(tp, shard, synthetic):
-    """`verify_local` over a `tp`-rank axis, jitted once per geometry."""
+def _vmapped_verify(tp, shard, synthetic, select_once=False, flags=()):
+    """`verify_local` (`verify_local_select_once`) over a `tp`-rank axis,
+    jitted once per geometry and flag set."""
     local = functools.partial(
-        cs.verify_local, axis="tp", kc=64, vocab_size=tp * shard, synthetic=synthetic
+        cs.verify_local_select_once if select_once else cs.verify_local,
+        axis="tp",
+        kc=64,
+        vocab_size=tp * shard,
+        synthetic=synthetic,
+        **dict(flags),
     )
     return jax.jit(jax.vmap(local, axis_name="tp"))
 
 
-def _emulated_op(bonus_rows, target_rows, tp, shard, synthetic):
+def _emulated_op(bonus_rows, target_rows, tp, shard, synthetic, logits=None, flags=()):
     """The candidate op of rank 0 of a `tp`-rank group, emulated with
     `jax.vmap` over the TP axis: the program hands it rank 0's [1, ...]
     operands; the other ranks' logits shards and vocab bounds come from the
-    full rows (`bonus_rows` / `target_rows`, gathered at the same indices)."""
-    run = _vmapped_verify(tp, shard, synthetic)
+    full rows (`bonus_rows` / `target_rows`, gathered at the same indices).
+    With `logits` (the full [N, V] rows) it is the select-once op: the
+    operands start with the logits shard and the two row-index vectors."""
+    select_once = logits is not None
+    run = _vmapped_verify(tp, shard, synthetic, select_once, tuple(flags))
 
     def shards(rows):
         return _to_jax(rows).reshape(rows.shape[0], tp, shard).transpose(1, 0, 2)
@@ -475,11 +493,23 @@ def _emulated_op(bonus_rows, target_rows, tp, shard, synthetic):
     bounds = jnp.asarray([[r * shard, (r + 1) * shard] for r in range(tp)], jnp.int32)
 
     def op(*operands):
-        assert len(operands) == 15 and all(t.shape[0] == 1 for t in operands)
-        stacked = [shards(bonus_rows), shards(target_rows), bounds]
+        assert all(t.shape[0] == 1 for t in operands)
+        if select_once:
+            assert len(operands) == 16
+            assert torch.equal(operands[0][0], logits[:, : operands[0].shape[-1]])
+            stacked = [shards(logits)]
+            stacked += [
+                jnp.broadcast_to(_to_jax(t[0])[None], (tp, *t.shape[1:]))
+                for t in operands[1:3]
+            ]
+            stacked.append(bounds)
+            rest = operands[4:]
+        else:
+            assert len(operands) == 15
+            stacked = [shards(bonus_rows), shards(target_rows), bounds]
+            rest = operands[3:]
         stacked += [
-            jnp.broadcast_to(_to_jax(t[0])[None], (tp, *t.shape[1:]))
-            for t in operands[3:]
+            jnp.broadcast_to(_to_jax(t[0])[None], (tp, *t.shape[1:])) for t in rest
         ]
         outs = run(*stacked)
         return tuple(torch.from_numpy(np.asarray(o[:1]).copy()) for o in outs)
@@ -537,10 +567,11 @@ def _chunk(seed, num_reqs, *, tp=2, shard=128, temps, top_k, top_p, peaked=True)
     )
 
 
-def _program_out(c, u, synthetic=False, rates_table=None):
+def _program_out(c, u, synthetic=False, rates_table=None, flags=(), **switches):
     """The runner's one-program candidate verify body
     (`_candidate_verify_body`) on chunk `c` and flat draw `u`, with the
-    candidate op emulated on CPU: returns (bonus ids, rejection output)."""
+    candidate op emulated on CPU: returns (bonus ids, rejection output).
+    `flags`: the op's `verify_local` flags; `switches`: the body's."""
     from vllm_torchtpu.runner import tpu_runner as tr
 
     width = 64 * c.tp
@@ -551,6 +582,8 @@ def _program_out(c, u, synthetic=False, rates_table=None):
         c.tp,
         c.shard,
         synthetic,
+        logits=c.logits if switches.get("select_once") else None,
+        flags=flags,
     )
 
     def recording_op(*operands):
@@ -574,6 +607,7 @@ def _program_out(c, u, synthetic=False, rates_table=None):
         width,
         c.num_draft,
         K,
+        **switches,
     )
     return seen["out"][0][0], out
 
@@ -834,7 +868,9 @@ def _fake_runner(monkeypatch, *, program, compiling=False, warmed=(), fold=None)
     monkeypatch.setattr(tr, "candidate_verify_decisions", decisions)
     monkeypatch.setattr(tr, "candidate_rejection_output", rejection)
 
-    def compiled(vocab, synthetic, fold_ro):
+    def compiled(vocab, synthetic, fold_ro, **flags):
+        calls.setdefault("flags", []).append(flags)
+
         def run(*args):
             calls["program"].append((fold_ro, len(args)))
             return "program"
@@ -1124,6 +1160,171 @@ def test_candidate_sampling_params_memo_keys_pad_top_k(monkeypatch, flag):
 def test_candidate_verify_program_flags_default_off(monkeypatch, name):
     from vllm_torchtpu import envs
 
+    monkeypatch.delenv(name, raising=False)
+    assert envs.environment_variables[name]() is False
+    monkeypatch.setenv(name, "1")
+    assert envs.environment_variables[name]() is True
+
+
+# --- VLLM_TPU_CANDIDATE_SELECT_ONCE ---------------------------------------
+
+SERVED_OP_FLAGS = (("topk_digits", True), ("packed_gather", True))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(),
+        dict(top_k=48),
+        dict(greedy_frac=0.5),
+        dict(synthetic=True),
+        dict(ties=30),
+        dict(ties=70),  # the full-vocabulary branch
+        dict(top_k=0),  # the full-vocabulary branch
+        dict(force_full=True, temp=0.6, top_p=0.95),
+    ],
+)
+@pytest.mark.parametrize("flags", [dict(), dict(SERVED_OP_FLAGS)])
+def test_select_once_is_bitwise(seed, kwargs, flags):
+    """`verify_local_select_once` on the logits rows and the bonus / target
+    row indices == `verify_local` on the index-selected rows: same exact
+    flag, bonus ids and rejection output, with and without the served
+    op flags (digit top-k, packed gather). The target positions are every
+    logits row, so the bonus rows are also target rows."""
+    _, _, bonus0, out0, exact0 = _case(seed, **kwargs, **flags)
+    ref_bonus, ref_out, bonus1, out1, exact1 = _case(
+        seed, **kwargs, **flags, select_once=True
+    )
+    assert exact1 == exact0
+    torch.testing.assert_close(bonus1, bonus0, rtol=0, atol=0)
+    torch.testing.assert_close(out1, out0, rtol=0, atol=0)
+    torch.testing.assert_close(out1, ref_out, rtol=0, atol=0)
+
+
+def _random_rows(c, seed):
+    """Chunk `c` with bonus / target row indices drawn at random over its
+    logits rows (repeats allowed): any positions, as the op must accept."""
+    g = torch.Generator().manual_seed(seed)
+    n = c.logits.shape[0]
+    c.bonus_idx = torch.randint(0, n, c.bonus_idx.shape, generator=g, dtype=torch.int32)
+    c.target_idx = torch.randint(
+        0, n, c.target_idx.shape, generator=g, dtype=torch.int32
+    )
+    return c
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("synthetic", [False, True])
+@pytest.mark.parametrize("flags", [(), SERVED_OP_FLAGS])
+@pytest.mark.parametrize("layout", ["chunk", "random"])
+def test_program_select_once_is_bitwise(seed, synthetic, flags, layout):
+    """The one-program body with VLLM_TPU_CANDIDATE_SELECT_ONCE == without,
+    bitwise (bonus ids and rejection output), on spec-decode chunks and on
+    random row indices, with the served op flags too."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    num_reqs = 8
+    c = _chunk(seed, num_reqs, temps=DIST_TEMPS, top_k=DIST_TOP_K, top_p=DIST_TOP_P)
+    if layout == "random":
+        c = _random_rows(c, seed)
+    width = 64 * c.tp
+    n = tr._candidate_uniforms_count(num_reqs, c.draft.numel(), num_reqs * K, width)
+    table = torch.tensor([0.832, 0.692 / 0.832, 0.576 / 0.692]) if synthetic else None
+    for d in range(3):
+        u = torch.rand(n, generator=torch.Generator().manual_seed(100 * seed + d))
+        b0, o0 = _program_out(c, u, synthetic, table, flags)
+        b1, o1 = _program_out(c, u, synthetic, table, flags, select_once=True)
+        assert torch.equal(b1, b0) and torch.equal(o1, o0)
+
+
+def _torch_op(select_once):
+    """A torch-only stand-in for the candidate op (traceable by Dynamo):
+    greedy decisions from the rows the op would read."""
+
+    def op(*operands):
+        if select_once:
+            logits, b, t = (x[0] for x in operands[:3])
+            rows_b, rows_t = logits[b.long()], logits[t.long()]
+            draft = operands[4][0]
+        else:
+            rows_b, rows_t = operands[0][0], operands[1][0]
+            draft = operands[3][0]
+        bonus = rows_b.argmax(-1).to(torch.int32)
+        recovered = (rows_t.float() * operands[-3][0][:, :1]).argmax(-1)
+        recovered = recovered.to(torch.int32)
+        accepted = (rows_t.argmax(-1).to(torch.int32) == draft).to(torch.int32)
+        exact = torch.ones((1,), dtype=torch.int32)
+        return bonus[None], accepted[None], recovered[None], exact, bonus[None], draft
+
+    return op
+
+
+def _body_args(c, u, table=None):
+    return (
+        c.logits[:, : c.shard],
+        c.bonus_idx,
+        c.target_idx,
+        torch.tensor([0, c.shard], dtype=torch.int32),
+        c.draft,
+        c.temps,
+        c.top_k,
+        c.top_p,
+        c.segment,
+        c.group,
+        table,
+        u,
+        64 * c.tp,
+        c.num_draft,
+        K,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1])
+def test_select_once_body_compiles_fullgraph(seed):
+    """The program body with select_once traces as one graph
+    (torch.compile fullgraph=True, as the served program is compiled) and
+    gives the switch-off body's output."""
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    torch._dynamo.reset()
+    c = _random_rows(
+        _chunk(seed, 4, temps=DIST_TEMPS, top_k=DIST_TOP_K, top_p=DIST_TOP_P), seed
+    )
+    n = tr._candidate_uniforms_count(4, c.draft.numel(), 4 * K, 64 * c.tp)
+    args = _body_args(c, torch.rand(n, generator=torch.Generator().manual_seed(seed)))
+    want = tr._candidate_verify_body(_torch_op(False), *args)
+    body = functools.partial(tr._candidate_verify_body, select_once=True)
+    compiled = torch.compile(
+        lambda *a: body(_torch_op(True), *a), backend="eager", fullgraph=True
+    )
+    assert torch.equal(compiled(*args), want)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("on", [False, True])
+def test_runner_passes_select_once_to_the_program(monkeypatch, on):
+    """VLLM_TPU_CANDIDATE_SELECT_ONCE reaches `_candidate_verify_program`;
+    off, the program is requested with its original arguments."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_VERIFY_PROGRAM", True, raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_SELECT_ONCE", on, raising=False)
+    runner, md, local, calls = _fake_runner(monkeypatch, program=True, warmed=[None])
+    out = TPUModelRunner._sample_spec_verify_candidates(runner, local, md, 0, 2, None)
+    assert out == "program"
+    assert calls["flags"] == [dict(select_once=True) if on else {}]
+
+
+@pytest.mark.cpu_test
+def test_select_once_switch_default_off(monkeypatch):
+    from vllm_torchtpu import envs
+
+    name = "VLLM_TPU_CANDIDATE_SELECT_ONCE"
     monkeypatch.delenv(name, raising=False)
     assert envs.environment_variables[name]() is False
     monkeypatch.setenv(name, "1")

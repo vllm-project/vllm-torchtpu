@@ -126,8 +126,9 @@ def _run_candidates(x, *, force_full, **flags):
         return rows.reshape(rows.shape[0], TP, SHARD).transpose(1, 0, 2)
 
     bounds = jnp.asarray([[r * SHARD, (r + 1) * SHARD] for r in range(TP)], jnp.int32)
+    select_once = flags.pop("select_once", False)
     local = functools.partial(
-        cs.verify_local,
+        cs.verify_local_select_once if select_once else cs.verify_local,
         axis="tp",
         kc=KC,
         vocab_size=VOCAB,
@@ -141,7 +142,7 @@ def _run_candidates(x, *, force_full, **flags):
         jax.shard_map(
             lambda *a: tuple(o[None] for o in local(*(t[0] for t in a))),
             mesh=mesh,
-            in_specs=(spec,) * 15,
+            in_specs=(spec,) * (15 + int(select_once)),
             out_specs=(spec,) * 6,
             check_vma=False,
         )
@@ -162,11 +163,24 @@ def _run_candidates(x, *, force_full, **flags):
             x["accept_u"],
             jnp.zeros((2,), jnp.int32),
         ]
-        operands = [
-            shards(x["logits"][x["bonus_idx"]]),
-            shards(x["logits"][x["target_idx"]]),
-            bounds,
-        ] + [jnp.broadcast_to(a[None], (TP, *a.shape)) for a in replicated]
+        if select_once:
+            b_idx = jnp.asarray(x["bonus_idx"], jnp.int32)
+            t_idx = jnp.asarray(x["target_idx"], jnp.int32)
+            rows = [
+                shards(x["logits"]),
+                jnp.broadcast_to(b_idx[None], (TP, *b_idx.shape)),
+                jnp.broadcast_to(t_idx[None], (TP, *t_idx.shape)),
+            ]
+        else:
+            rows = [
+                shards(x["logits"][x["bonus_idx"]]),
+                shards(x["logits"][x["target_idx"]]),
+            ]
+        operands = (
+            rows
+            + [bounds]
+            + [jnp.broadcast_to(a[None], (TP, *a.shape)) for a in replicated]
+        )
         return [np.asarray(o) for o in fn(*operands)]
 
     *_, ids_b, ids_t = call(
@@ -212,6 +226,9 @@ def test_candidates_match_full_path_on_tpu(kind, temp, top_k, top_p, greedy_frac
         dict(packed_gather=True),
         dict(oneshot_gather=True),
         dict(topk_digits=True, packed_gather=True, oneshot_gather=True),
+        dict(select_once=True),
+        dict(select_once=True, topk_digits=True, packed_gather=True),
+        dict(select_once=True, topk_digits=True, oneshot_gather=True),
     ],
 )
 def test_verify_lean_flags_bitwise_on_tpu(kind, temp, top_k, top_p, greedy_frac, flags):

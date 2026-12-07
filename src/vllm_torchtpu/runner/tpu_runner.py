@@ -961,13 +961,16 @@ def _candidate_op_operands(
     synthetic_conditional_rates: torch.Tensor | None,
     u: torch.Tensor,
     width: int,
+    select_once: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """The candidate op's operands in `candidate_verify_decisions` order,
     each as this rank's [1, ...] block, built from the logits shard, the
     padded per-request sampling params and one flat draw `u`. The bonus
     draws are rounded to the logits dtype, the dtype the op's bonus sampler
     reproduces `sample_from_logits` in. Without a synthetic rate table the
-    accept draws fill the (unread) rates slot."""
+    accept draws fill the (unread) rates slot. `select_once`
+    (VLLM_TPU_CANDIDATE_SELECT_ONCE): the logits shard and the int32 bonus /
+    verified row indices replace the two index-selected row blocks."""
     bonus_u, accept_u, recover_u, key = _split_candidate_uniforms(
         u,
         bonus_logits_indices.shape[0],
@@ -980,9 +983,19 @@ def _candidate_op_operands(
     else:
         rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
     per_slot = segment_ids.to(torch.int64)
+    if select_once:
+        rows: tuple[torch.Tensor, ...] = (
+            local_logits,
+            bonus_logits_indices.to(torch.int32),
+            target_logits_indices.to(torch.int32),
+        )
+    else:
+        rows = (
+            local_logits.index_select(0, bonus_logits_indices),
+            local_logits.index_select(0, target_logits_indices),
+        )
     operands = (
-        local_logits.index_select(0, bonus_logits_indices),
-        local_logits.index_select(0, target_logits_indices),
+        *rows,
         bounds,
         draft_token_ids,
         temperatures,
@@ -1025,9 +1038,10 @@ def _candidate_op_tokens(
     )
 
 
-def _candidate_verify_body(op, *args) -> torch.Tensor:
+def _candidate_verify_body(op, *args, select_once: bool = False) -> torch.Tensor:
     """One candidate verify chunk: `args` are the `_candidate_op_operands`
-    inputs followed by draft_lengths and max_draft_tokens."""
+    inputs followed by draft_lengths and max_draft_tokens. `select_once`:
+    `op` is the select-once candidate op (`candidate_verify_op`)."""
     (
         local_logits,
         bonus_logits_indices,
@@ -1060,6 +1074,7 @@ def _candidate_verify_body(op, *args) -> torch.Tensor:
             synthetic_conditional_rates,
             u,
             width,
+            select_once,
         )
     )
     return _candidate_op_tokens(
@@ -1073,25 +1088,40 @@ def _candidate_verify_body(op, *args) -> torch.Tensor:
 
 
 @functools.cache
-def _candidate_verify_program(vocab_size: int, synthetic: bool, fold_ro: bool):
+def _candidate_verify_program(
+    vocab_size: int, synthetic: bool, fold_ro: bool, select_once: bool = False
+):
     """The compiled candidate verify chunk for (vocab, synthetic). With
     `fold_ro` (VLLM_TPU_CANDIDATE_VERIFY_RO) it takes the read-offset
     buffer, slot groups and 0-d row count first and runs the post-verify
-    `_update_read_offsets_impl` scatter in the same program."""
-    op = candidate_verify_op(vocab_size, synthetic)
+    `_update_read_offsets_impl` scatter in the same program. `select_once`
+    (VLLM_TPU_CANDIDATE_SELECT_ONCE): the candidates are selected once per
+    logits row (`verify_local_select_once`)."""
+    op = candidate_verify_op(vocab_size, synthetic, select_once)
+    # Only the switches that are on: off, the body gets its original arguments.
+    flags = {"select_once": True} if select_once else {}
     if not fold_ro:
 
         def candidate_verify(*args):
-            return _candidate_verify_body(op, *args)
+            return _candidate_verify_body(op, *args, **flags)
 
     else:
 
         def candidate_verify(read_offsets, groups, ro_num_reqs, *args):
-            out = _candidate_verify_body(op, *args)
+            out = _candidate_verify_body(op, *args, **flags)
             _update_read_offsets_impl(read_offsets, groups, out, ro_num_reqs)
             return out
 
     return _static_shape_args(_tpu_compile(candidate_verify))
+
+
+def _candidate_flags() -> dict[str, bool]:
+    """The `_candidate_verify_program` switches that are on (none by
+    default, so a switch-off call keeps its original arguments)."""
+    flags = {}
+    if envs.VLLM_TPU_CANDIDATE_SELECT_ONCE:
+        flags["select_once"] = True
+    return flags
 
 
 def _candidate_program_key(
@@ -13049,7 +13079,7 @@ class TPUModelRunner(GPUModelRunner):
             self.speculative_config.num_speculative_tokens,
         )
         program = _candidate_verify_program(
-            head.org_vocab_size, synthetic, groups is not None
+            head.org_vocab_size, synthetic, groups is not None, **_candidate_flags()
         )
         if groups is None:
             out = program(*args)

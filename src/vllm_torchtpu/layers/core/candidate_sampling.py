@@ -422,9 +422,32 @@ def shard_candidates(logits, bounds, kc, topk_digits=False):
     return x[:, :width0], vals, ids, jnp.min(vals, axis=-1), top, start + first
 
 
-def verify_local(
-    bonus_logits,
-    target_logits,
+def verify_local(bonus_logits, target_logits, *operands, **kwargs):
+    """Per-rank body. In: this rank's shard of the bonus rows [B, Vl] and of
+    the verified rows [T, Vl]; the other operands and the outputs are those
+    of ``_verify_rows``."""
+    rows = jnp.concatenate([bonus_logits, target_logits], axis=0)
+    return _verify_rows(rows, None, bonus_logits.shape[0], *operands, **kwargs)
+
+
+def verify_local_select_once(logits, bonus_rows, target_rows, *operands, **kwargs):
+    """``verify_local`` from this rank's shard of the logits rows [N, Vl] and
+    the rows of the bonus [B] and verified [T] positions among them (int32).
+
+    The candidates are a function of each row alone, so they are selected
+    once per logits row and the B + T positions pick theirs out of the
+    gathered candidate records: candidates(rows[i]) == candidates(rows)[i].
+    In a verify window the bonus and verified positions share the N rows, so
+    this selects N rows instead of B + T. Same outputs as ``verify_local`` on
+    ``logits[bonus_rows]`` / ``logits[target_rows]``."""
+    row_index = jnp.concatenate([bonus_rows, target_rows], axis=0).astype(jnp.int32)
+    return _verify_rows(logits, row_index, bonus_rows.shape[0], *operands, **kwargs)
+
+
+def _verify_rows(
+    logits,
+    row_index,
+    num_bonus,
     bounds,
     draft,
     temps_b,
@@ -449,8 +472,10 @@ def verify_local(
     packed_gather: bool = False,
     oneshot_gather: bool = False,
 ):
-    """Per-rank body. In: this rank's shard of the bonus rows [B, Vl] and of
-    the verified rows [T, Vl]. Out (replicated over the TP group): bonus ids
+    """Per-rank body on this rank's logits shard ``logits`` [N, Vl]: rows
+    ``row_index`` [B + T] of it are the bonus then the verified positions
+    (None: the N rows are those B + T positions in order). Out (replicated
+    over the TP group): bonus ids
     [B], accept flags [T] (int32), recovered ids [T], whether the candidates
     were exact (int32 scalar), and the candidate ids [B, C] / [T, C].
 
@@ -463,25 +488,29 @@ def verify_local(
     candidate exchanges as one int32 all-gather), ``oneshot_gather`` (that
     exchange by ``oneshot_all_gather``; implies ``packed_gather``).
     """
-    num_bonus = bonus_logits.shape[0]
-    rows = jnp.concatenate([bonus_logits, target_logits], axis=0)
     x, vals, ids, boundary, top, first = shard_candidates(
-        rows, bounds, kc, topk_digits
+        logits, bounds, kc, topk_digits
     )
 
     def gather(a):
         return lax.all_gather(a, axis, axis=1, tiled=True)
 
+    def at_rows(a):
+        # The B + T positions' rows; mode="clip" as the TPU gather clamps.
+        if row_index is None:
+            return a
+        return jnp.take(a, row_index, axis=0, mode="clip")
+
     if packed_gather or oneshot_gather:
         c_vals, c_ids, c_bound, c_top, c_first = _gather_candidates(
-            vals, ids, boundary, top, first, axis, oneshot_gather
+            vals, ids, boundary, top, first, axis, oneshot_gather, row_index
         )
     else:
-        c_vals, c_ids = gather(vals), gather(ids)
+        c_vals, c_ids = at_rows(gather(vals)), at_rows(gather(ids))
         c_bound, c_top, c_first = (
-            gather(boundary[:, None]),
-            gather(top[:, None]),
-            gather(first[:, None]),
+            at_rows(gather(boundary[:, None])),
+            at_rows(gather(top[:, None])),
+            at_rows(gather(first[:, None])),
         )
     # First shard holding the row maximum: its first id is the global argmax.
     shard_ids = lax.broadcasted_iota(jnp.int32, c_top.shape, 1)
@@ -525,7 +554,7 @@ def verify_local(
         return bonus, accepted.astype(jnp.int32), recovered
 
     def full():
-        full_rows = gather(x)[:, :vocab_size]
+        full_rows = at_rows(gather(x)[:, :vocab_size])
         rows_b, rows_t = split(full_rows)
         full_ids = lax.broadcasted_iota(jnp.int32, (1, vocab_size), 1)
         if full_uniforms is not None:
@@ -564,12 +593,16 @@ def _bits_bf16(x: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(x.astype(jnp.int16), jnp.bfloat16)
 
 
-def _gather_candidates(vals, ids, boundary, top, first, axis, oneshot=False):
+def _gather_candidates(
+    vals, ids, boundary, top, first, axis, oneshot=False, row_index=None
+):
     """Every rank's candidates (vals / ids [R, kc] -> [R, kc x tp], shard-
     major) and per-row scalars (boundary / top / first [R] -> [R, tp]),
     exchanged as their int32 bits in one all-gather. The payloads are a few
     KiB, so each collective costs its latency: one gather instead of five.
-    ``oneshot``: the exchange by ``oneshot_all_gather`` (remote DMA, one round)."""
+    ``oneshot``: the exchange by ``oneshot_all_gather`` (remote DMA, one round).
+    ``row_index`` [R']: return the gathered records of those rows (one small
+    take after the exchange) instead of all R."""
     assert ids.dtype == first.dtype == jnp.int32, (ids.dtype, first.dtype)
     kc = vals.shape[1]
     packed = jnp.concatenate(
@@ -591,6 +624,8 @@ def _gather_candidates(vals, ids, boundary, top, first, axis, oneshot=False):
         g = oneshot_all_gather(packed, axis, size).transpose(1, 0, 2)
     else:
         g = lax.all_gather(packed, axis, axis=1)  # [R, tp, 2 kc + 3]
+    if row_index is not None:
+        g = jnp.take(g, row_index, axis=0, mode="clip")
     rows = g.shape[0]
     return (
         _bits_bf16(g[:, :, :kc]).reshape(rows, -1),
@@ -620,12 +655,15 @@ def candidate_verify(
     topk_digits=False,
     packed_gather=False,
     oneshot_gather=False,
+    select_once=False,
 ):
     """Global-view entry: every operand is the ranks' local arrays stacked on
-    one leading axis [tp, ...], and so are the six results."""
+    one leading axis [tp, ...], and so are the six results. ``select_once``:
+    the operands are ``verify_local_select_once``'s (logits rows and the
+    bonus / verified row indices first) instead of ``verify_local``'s."""
     spec = P(axis)
     local = functools.partial(
-        verify_local,
+        verify_local_select_once if select_once else verify_local,
         axis=axis,
         kc=kc,
         vocab_size=vocab_size,

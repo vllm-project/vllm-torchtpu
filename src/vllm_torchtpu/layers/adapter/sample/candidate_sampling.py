@@ -77,7 +77,7 @@ def get_tp_mesh():
 
 
 @functools.cache
-def _get_op(vocab_size: int, synthetic: bool):
+def _get_op(vocab_size: int, synthetic: bool, select_once: bool = False):
     mesh = get_tp_mesh()
     # T10 ports, default off, same outputs: the shard top-kc by digit search,
     # the five candidate exchanges as one packed all-gather, and that exchange
@@ -95,6 +95,7 @@ def _get_op(vocab_size: int, synthetic: bool):
         topk_digits=digits,
         packed_gather=packed,
         oneshot_gather=oneshot,
+        select_once=select_once,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -133,19 +134,59 @@ def _get_op(vocab_size: int, synthetic: bool):
             seed,
         )
 
+    # select_once: the logits rows [N, Vl] and the bonus [B] / verified [T]
+    # row indices in place of the gathered bonus and verified rows.
+    def fn_select_once(
+        logits: jax.Array,
+        bonus_rows: jax.Array,
+        target_rows: jax.Array,
+        bounds: jax.Array,
+        draft: jax.Array,
+        temps_b: jax.Array,
+        top_k_b: jax.Array,
+        top_p_b: jax.Array,
+        temps_t: jax.Array,
+        top_k_t: jax.Array,
+        top_p_t: jax.Array,
+        bonus_u: jax.Array,
+        accept_u: jax.Array,
+        recover_u: jax.Array,
+        rates: jax.Array,
+        seed: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return run(
+            logits,
+            bonus_rows,
+            target_rows,
+            bounds,
+            draft,
+            temps_b,
+            top_k_b,
+            top_p_b,
+            temps_t,
+            top_k_t,
+            top_p_t,
+            bonus_u,
+            accept_u,
+            recover_u,
+            rates,
+            seed,
+        )
+
     spec = PartitionSpec(TP_AXIS)
     op = pallas.jax_op(
         f"pallas::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
-        + (f"_d{int(digits)}p{int(packed)}o{int(oneshot)}" if digits or packed else ""),
-        fn,
+        + (f"_d{int(digits)}p{int(packed)}o{int(oneshot)}" if digits or packed else "")
+        + ("_so1" if select_once else ""),
+        fn_select_once if select_once else fn,
         mesh=mesh,
-        input_partition_specs=(spec,) * NUM_OPERANDS,
+        input_partition_specs=(spec,) * (NUM_OPERANDS + int(select_once)),
         output_partition_specs=(spec,) * 6,
     )
     logger.info(
         "Candidate sampling armed | vocab=%d tp=%d candidates per shard=%d "
         "max top_k=%d synthetic=%s topk digits=%s packed gather=%s "
-        "one-shot gather=%s",
+        "one-shot gather=%s select once=%s",
         vocab_size,
         mesh.size,
         CANDIDATES_PER_SHARD,
@@ -154,15 +195,19 @@ def _get_op(vocab_size: int, synthetic: bool):
         digits,
         packed,
         oneshot,
+        select_once,
     )
     return op
 
 
-def candidate_verify_op(vocab_size: int, synthetic: bool):
+def candidate_verify_op(vocab_size: int, synthetic: bool, select_once: bool = False):
     """The candidate verify torch op, callable inside a compiled region: takes
     the `candidate_verify_decisions` operands in its order, each as this
-    rank's [1, ...] block, and returns the six results the same way."""
-    return _get_op(vocab_size, synthetic)
+    rank's [1, ...] block, and returns the six results the same way. With
+    `select_once` the first operand is the whole logits shard [N, Vl] and
+    the bonus [B] and verified [T] row indices (int32) follow it, in place
+    of the gathered bonus and verified rows (one more operand)."""
+    return _get_op(vocab_size, synthetic, select_once)
 
 
 def candidate_width(tp_size: int) -> int:
