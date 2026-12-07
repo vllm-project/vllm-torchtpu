@@ -392,8 +392,10 @@ def k20_opt() -> tuple[str, ...]:
 # tile's scores are the same dots as without it (bitwise) and are copied out
 # to the tile's own columns, so the output layout (and all glue) is unchanged.
 # The page copies per score drop N-fold. "probe_nowait" / "probe_noout"
-# (timing probes with "st", wrong scores): no page copies / no output copies.
-_BSL_PROBES = ("probe_nowait", "probe_noout")
+# (timing probes with "st", wrong scores): no page copies / no output copies;
+# "probe_dummydst": page copies land in a scratch the kernel never reads
+# (wrong scores); "probe_q0": every page copy on DMA priority 0 (bitwise).
+_BSL_PROBES = ("probe_nowait", "probe_noout", "probe_dummydst", "probe_q0")
 _BSL_LOGGED = False
 
 
@@ -885,6 +887,11 @@ def _kernel_v3(
         # q_ref holds super_n tiles' rows: score one block_q tile at a time.
         block_q = q_ref.shape[0] // super_n
     nowait = "probe_nowait" in bsl_probes
+    # Bench-only probes: copies into a scratch nobody reads / one DMA queue.
+    dst = defer_refs[3] if "probe_dummydst" in bsl_probes else buf
+
+    def prio(g):
+        return 0 if "probe_q0" in bsl_probes else g % 2
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
     words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, head_dim)
@@ -916,7 +923,7 @@ def _kernel_v3(
             index = page(base, g, run)
         return pltpu.make_async_copy(
             words.at[index],
-            buf.at[slot, g],
+            dst.at[slot, g],
             sems.at[slot],
         )
 
@@ -954,7 +961,7 @@ def _kernel_v3(
         run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
         if full:
             for g in pages:
-                copy(base, g, slot, run).start(priority=g % 2)
+                copy(base, g, slot, run).start(priority=prio(g))
             return
         if fast_issue:
             full = live >= pages_per_step
@@ -966,18 +973,18 @@ def _kernel_v3(
                 for g in pages:
                     pltpu.make_async_copy(
                         words.at[page(base, g, run)],
-                        buf.at[slot, g],
+                        dst.at[slot, g],
                         sems.at[slot],
-                    ).start(priority=g % 2)
+                    ).start(priority=prio(g))
 
             for g in pages:
                 pl.when((g < live) & jnp.logical_not(full))(
-                    functools.partial(copy(base, g, slot, run).start, priority=g % 2)
+                    functools.partial(copy(base, g, slot, run).start, priority=prio(g))
                 )
             return
         for g in pages:
             pl.when(g < live)(
-                functools.partial(copy(base, g, slot, run).start, priority=g % 2)
+                functools.partial(copy(base, g, slot, run).start, priority=prio(g))
             )
 
     def ahead_group(k):
@@ -1186,7 +1193,7 @@ def _kernel_v3(
 
     share = per_pair * (chunk // 2)
     if super_n:
-        obuf, osem, ocnt = defer_refs
+        obuf, osem, ocnt = defer_refs[:3]
         sinfo = seq_pages_ref[num_seqs + (work_ref[step] >> _TILE_SHIFT)]
         n_sub, tile0 = sinfo & 0xFF, sinfo >> 8
         orow = pl.multiple_of((work_ref[step] & _GROUP_MASK) * pages_per_step, 8)
@@ -1817,6 +1824,12 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SMEM((2,), jnp.int32),
             ]
+            if "probe_dummydst" in bsl.probes:
+                super_scratch.append(
+                    pltpu.VMEM(
+                        (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
+                    )
+                )
             v3_options.update(
                 super_n=super_n, num_seqs=max_num_seqs, bsl_probes=bsl.probes
             )
