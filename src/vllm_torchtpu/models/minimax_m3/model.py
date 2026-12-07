@@ -460,6 +460,8 @@ def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
         out = pallas_all_reduce.reduce_scatter(get_tp_group().ranks, x)
         if out is not None:
             return out
+    if envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY:
+        return tensor_model_parallel_reduce_scatter(x, 0)
     tp = get_tp_group().world_size
     shards = x.view(tp, x.shape[0] // tp, *x.shape[1:])
     return tensor_model_parallel_reduce_scatter(shards, 0).view(-1, *x.shape[1:])

@@ -1215,13 +1215,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
         for pos, block_id in zip(by_host, sorted(fresh_ids)):
             sorted_ids[pos] = block_id
-        packed_ids = pack_host_runs(key_host_ids, fresh_ids, step)
-        sorted_copies = load_copies(key_host_ids, sorted_ids, step)
-        packed_copies = load_copies(key_host_ids, packed_ids, step)
-        chosen = packed_ids if packed_copies <= sorted_copies else sorted_ids
-        self._raiden_manager.note_load_packing(
-            sorted_copies, min(packed_copies, sorted_copies)
-        )
+        chosen = sorted_ids
+        if tpu_envs.VLLM_TPU_OFFLOAD_PACK_HOST_RUNS:
+            packed_ids = pack_host_runs(key_host_ids, fresh_ids, step)
+            sorted_copies = load_copies(key_host_ids, sorted_ids, step)
+            packed_copies = load_copies(key_host_ids, packed_ids, step)
+            if packed_copies <= sorted_copies:
+                chosen = packed_ids
+            self._raiden_manager.note_load_packing(
+                sorted_copies, min(packed_copies, sorted_copies)
+            )
         block_of = {b.block_id: b for b in fresh}
         aligned = [block_of[block_id] for block_id in chosen]
         group_blocks[start : start + num_blocks] = aligned

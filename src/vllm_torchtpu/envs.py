@@ -102,6 +102,11 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
+    TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
+    TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT: bool = False
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY: str = ""
+    TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY: bool = False
+    TPU_MINIMAX_M3_MSA_IGNORE_DECODE_ROWS: bool = False
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
@@ -255,6 +260,7 @@ if TYPE_CHECKING:
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
+    TPU_HOST_TOKEN_PADDING_REUSE_ONE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
@@ -336,6 +342,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB: int = 64
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS: int = 0
     VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 0
+    VLLM_TPU_OFFLOAD_PACK_HOST_RUNS: bool = True
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
     TPU_RAIDEN_LRU_REFRESH: int = 0
     TPU_HOST_HEAP_REPORT: int = 0
@@ -1212,6 +1219,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-to-all as e4m3 rows with power-of-two row scales, and o_proj
     # contracts e4m3 x e4m3 (a change to o_proj's input precision).
     "TPU_MINIMAX_M3_SP_A2A_E4M3": env_bool("TPU_MINIMAX_M3_SP_A2A_E4M3", default=False),
+    # Sequence-parallel prefill as the DCP-2 points served it (set 1 for c4 /
+    # c16 / c32): qk_norm_rope in 256-token whole blocks with a select per
+    # element and no in-place read of two SP row pieces; the SP add + norm +
+    # e4m3 kernel only on shards of <= 128 rows or 128-row multiples, with the
+    # f32 residual sum; the small-bucket reduce-scatter on the flat rows; the
+    # SP o_proj e4m3 all-to-all with separate scale rows and exp2/log2 row
+    # scales. Default off: the DCP-4 points' larger qk_norm_rope steps, wider
+    # SP norm tiling and one-piece packed scales.
+    "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
+        "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
+    ),
+    # MSA decode work list (`msa_attention_lse._work_list_kernel`): unions of
+    # up to 6 tiles by [n, n] compares and of more by lane bitonic sorts, as
+    # the c16 point served (set 1 there). Default off: every union by the
+    # sublane bitonic sort. Same pages either way.
+    "TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT": env_bool(
+        "TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT", default=False
+    ),
+    # Page-major MSA prefill (`msa_prefill_pairs`) as an earlier point served
+    # it: "sort2" sorts the page starts with their keys as two operands (c4);
+    # "base" runs the plan and kernel before the per-pair plan words, static
+    # page slots, 16-token finishes and 8-head padding (c16). Empty: the
+    # current plan and kernel. Same values.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY": env_str(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY", ""
+    ),
+    # The 4-bit MSA write (`msa_write.write_fp4_runs`) with its run tables
+    # scalar-prefetched ahead of the first page copy, as the c16 point served
+    # (set 1 there). Default off. Same cache bytes.
+    "TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY": env_bool(
+        "TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY", default=False
+    ),
+    # The DCP-2 candidates pick the per-class (prefill) scoring form only past
+    # max_num_seqs x 64 rows, not past max_num_seqs x the decode rows, as the
+    # c4 / c16 points served (set 1 there). Same candidates.
+    "TPU_MINIMAX_M3_MSA_IGNORE_DECODE_ROWS": env_bool(
+        "TPU_MINIMAX_M3_MSA_IGNORE_DECODE_ROWS", default=False
+    ),
     # With TPU_MINIMAX_M3_SP_A2A_E4M3: the e4m3 row quantization of the heads
     # runs as Pallas (kernels/sp_quant_rows.py):
     # "2k" (two passes, amax then quantize, scales by XLA's expression: same
@@ -2133,6 +2178,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
         "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
+    # With TPU_HOST_TOKEN_PADDING_REUSE: keep one device mask and rewrite it
+    # in place when the split changes, as the c16 point served (set 1 there),
+    # instead of keeping the recent splits' masks.
+    "TPU_HOST_TOKEN_PADDING_REUSE_ONE": env_bool(
+        "TPU_HOST_TOKEN_PADDING_REUSE_ONE", default=False
+    ),
     # Reuse the previous upload of the padded sampling params (temperature,
     # top-k, top-p) when the batch's values are unchanged.
     "TPU_HOST_SAMPLING_PARAMS_REUSE": env_bool(
@@ -2481,6 +2532,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Override Raiden contiguous-alloc scan factor (>0 overrides extra_config).
     "VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
         "VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 0
+    ),
+    # Raiden loads: assign the fresh device blocks so each run of consecutive
+    # host blocks lands in one run of consecutive device ids when that needs
+    # fewer copies (`raiden_store.pack_host_runs`). 0 keeps the blocks sorted
+    # by host order only, as the c32 point served (set 0 there).
+    "VLLM_TPU_OFFLOAD_PACK_HOST_RUNS": env_bool(
+        "VLLM_TPU_OFFLOAD_PACK_HOST_RUNS", default=True
     ),
     # Raiden KV offload: refresh a request's host-resident chain head last
     # (`RaidenOffloadingManager.refresh_resident`), so a live conversation's

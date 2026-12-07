@@ -640,6 +640,13 @@ def write_fp4_runs(
     ``SlotValues(scale_pages, K/V scales, row0)``) from the bf16 ``k`` / ``v``
     ``[T, G, D]`` and ``index_k [T, D]``, rotated and quantized in the kernel:
     the same cache bytes. For a batch that `fp4_fits`."""
+    from vllm_torchtpu import envs
+
+    if envs.TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY:
+        return _write_fp4_runs_legacy(
+            kv_cache, index_cache, scale_pages, row0, k, v, index_k, pages, slots,
+            max_runs=max_runs, interpret=interpret,
+        )
     num_tokens, num_heads, width = k.shape
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
@@ -709,6 +716,130 @@ def write_fp4_runs(
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
     )(num_runs[None], run_pages, tables, *inputs, *caches)
+
+
+def _fp4_kernel_legacy(*refs, row0: int, **kw):
+    """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
+    the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
+    head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
+    ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
+    staging and its scale into lane 127 (`write_fp4`'s targets). The run
+    tables are scalar-prefetched (TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY)."""
+    run_tables, (k_hbm, v_hbm, ik_hbm), refs = refs[:5], refs[5:8], refs[8:]
+    caches = refs[:6]  # aliased inputs, then outputs
+    k_buf, v_buf, ik_buf, sem = refs[6:10]
+    page_size = kw["page_size"]
+
+    def stage(staging, lane_window):
+        copies = [
+            pltpu.make_async_copy(src, dst, sem.at[0])
+            for src, dst in ((k_hbm, k_buf), (v_hbm, v_buf), (ik_hbm, ik_buf))
+        ]
+        for c in copies:
+            c.start()
+        for c in copies:
+            c.wait()
+        num_tokens, width = ik_buf.shape
+        h = _hadamard(width)
+        rows = pl.ds(page_size, num_tokens)
+        lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
+        lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
+
+        def rotated(x):
+            return jnp.dot(x, h, preferred_element_type=jnp.float32)
+
+        for g in range(k_buf.shape[1] // width):
+            for j, buf in enumerate((k_buf, v_buf)):
+                nib, scale = _quantize(rotated(buf[:, g * width : (g + 1) * width]))
+                staging[0][2 * g + j, rows] = nib
+                bits = pltpu.bitcast(scale, jnp.uint32)
+                lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
+        nib, scale = _quantize(rotated(ik_buf[...]))
+        staging[1][0, rows] = nib
+        lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
+        lane_window[0, rows, :] = lanes
+
+    _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
+
+
+def _write_fp4_runs_legacy(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_pages: jax.Array,
+    row0: int,
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """`write_fp4_runs` with the run tables scalar-prefetched, so the page
+    copies start after their SMEM copy (TPU_MINIMAX_M3_MSA_WRITE_FP4_LEGACY,
+    the c16 point). The same cache bytes."""
+    num_tokens, num_heads, width = k.shape
+    num_pages, rows_per_page = kv_cache.shape[:2]
+    page_size = rows_per_page * 32 // 4
+    if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k):
+        raise ValueError(
+            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
+            f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
+        )
+    specs = (
+        _RowsSpec(4, 2 * num_heads, rows_per_page, None),
+        _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
+        _ValuesSpec(2 * num_heads, row0),
+    )
+    caches = [kv_cache, index_cache, scale_pages]
+    buffer_rows = 2 * page_size + num_tokens + 8
+    inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]
+    pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
+    scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs]
+    scratch += [pltpu.SemaphoreType.DMA((1,))]
+    scratch += [
+        pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+    ]
+    scratch += pages_scratch + pages_scratch
+    scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
+    vmem_bytes = sum(x.size * x.dtype.itemsize for x in inputs)
+    vmem_bytes += (2 * num_heads + 2) * buffer_rows * _LANES * 4
+    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    kernel = functools.partial(
+        _fp4_kernel_legacy,
+        row0=row0,
+        specs=specs,
+        page_size=page_size,
+        num_tokens=num_tokens,
+        window=num_tokens,
+        has_lanes=True,
+    )
+    # XLA's run tables: every layer's write of a step shares one computation
+    # (the same pages), and the kernel starts its page copies on entry.
+    num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    first_cache = 5 + len(inputs)
+    return tight_vmem.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=5,
+            grid=(1,),
+            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            out_specs=[any_spec] * len(caches),
+            scratch_shapes=scratch,
+        ),
+        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        input_output_aliases={first_cache + i: i for i in range(len(caches))},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_write_runs",
+    )(num_runs[None], *run_tables, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):

@@ -20,7 +20,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope
+from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope, qk_norm_rope_legacy
 
 
 _logged: list[int] = []
@@ -58,7 +58,15 @@ def get_qk_norm_rope_op(
     def _norm_rope_jax(
         qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        return qk_norm_rope.qk_norm_rope(
+        from vllm_torchtpu import envs
+
+        # TPU_MINIMAX_M3_SP_PREFILL_LEGACY: the DCP-2 points' kernel.
+        kernel = (
+            qk_norm_rope_legacy
+            if envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY
+            else qk_norm_rope
+        )
+        return kernel.qk_norm_rope(
             qkv,
             cos_sin,
             weight,

@@ -252,8 +252,14 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def _quantize_rows_pow2_xla(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their f32 scales, each the least power of
-    two >= amax / 448, derived from amax's f32 bits."""
+    two >= amax / 448, derived from amax's f32 bits
+    (TPU_MINIMAX_M3_SP_PREFILL_LEGACY: by exp2 / ceil / log2)."""
+    from vllm_torchtpu import envs
+
     amax = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
+    if envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY:
+        scale = jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(amax, 1e-30) / _FP8_MAX)))
+        return (x.astype(jnp.float32) / scale).astype(jnp.float8_e4m3fn), scale
     bits = jax.lax.bitcast_convert_type(jnp.maximum(amax, 1e-30), jnp.uint32)
     # 448 = 1.75 * 2**8: amax's exponent less 8, plus one above a 1.75 mantissa.
     e = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000)
@@ -380,6 +386,12 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         piece_rows = rows // (tp * pieces)
+        if pieces == 1 and envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY:
+            # The DCP-2 points' form: rows and scale rows in two all-to-alls.
+            q, r = _quantize_op(attn)
+            q = order(all_to_all_rows(q).view(tp, rows // tp, k))
+            r = order(all_to_all_rows(r).view(tp, rows // tp, 1))
+            return _o_proj_e4m3_op(q, r, w, o_proj.weight_scale)
         if pieces == 1:
             x = _quantize_packed_op(attn.reshape(tp, piece_rows, k))
             x = order(all_to_all_rows(x.view(-1, k)).view(tp, -1, k))

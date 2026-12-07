@@ -2736,15 +2736,30 @@ def _work_list_kernel(
     i32 = jnp.int32
     tiles_p = _round_up(num_tiles, 8)
     o_ref[...] = jnp.full(o_ref.shape, -1, i32)
-    if union_sub and num_tiles <= _DENSE_UNION_MAX_TILES:
+    from vllm_torchtpu import envs
+
+    # TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT: [n, n] compares up to
+    # `_DENSE_UNION_MAX_TILES` tiles, lane bitonic sorts past them (c16).
+    lane_sort = envs.TPU_MINIMAX_M3_MSA_WORK_LIST_LANE_SORT
+    if (union_sub or lane_sort) and num_tiles <= _DENSE_UNION_MAX_TILES:
         row_sub = jax.lax.broadcasted_iota(i32, (tiles_p, n), 0)
         union = jnp.full((tiles_p, n), no_page, i32)
         for t in range(num_tiles):
             x = rows_ref[t : t + 1, :]
-            dense = _dense_union_row_sub
+            dense = _dense_union_row_sub if union_sub else _dense_union_row
             union = jnp.where(
                 row_sub == t, dense(jnp.where(x < 0, no_page, x)), union
             )
+    elif lane_sort:
+        x = rows_ref[...]
+        if tiles_p > num_tiles:
+            x = jnp.concatenate(
+                [x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0
+            )
+        x = _bitonic_sort_rows(jnp.where(x < 0, no_page, x))
+        lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+        dup = (lane > 0) & (x == pltpu.roll(x, 1, axis=1))
+        union = _bitonic_sort_rows(jnp.where(dup, no_page, x))
     else:
         x = rows_ref[...]
         if tiles_p > num_tiles:

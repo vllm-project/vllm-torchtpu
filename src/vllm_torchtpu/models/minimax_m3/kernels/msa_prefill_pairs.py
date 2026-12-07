@@ -170,8 +170,14 @@ def _page_starts(new, index, key, key_bound: int):
     sort takes about half the time of a two-operand one, so when both fit 31
     bits they sort as one unsigned word ``index << key bits | key`` (never the
     all-ones word that marks no page)."""
+    from vllm_torchtpu import envs
+
     key_bits = max(1, (key_bound - 1).bit_length())
-    if _tok_bits(index.shape[-1]) + key_bits > 31:
+    if (
+        _tok_bits(index.shape[-1]) + key_bits > 31
+        # The c4 point's two-operand sort (same starts and keys).
+        or envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY == "sort2"
+    ):
         return jax.lax.sort(
             (jnp.where(new, index, _NONE), key),
             dimension=1,
@@ -550,6 +556,31 @@ def msa_sparse_attention_lse_pairs(
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
     ``(out [H, T, D], lse [H, T] f32)``. Needs the max-free softmax
     (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    from vllm_torchtpu import envs
+
+    legacy = envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY
+    if legacy not in ("", "sort2", "base"):
+        raise ValueError(
+            f"TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_LEGACY={legacy!r}: want '', sort2 or base"
+        )
+    if legacy == "base":
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_prefill_pairs_legacy
+
+        return msa_prefill_pairs_legacy.msa_sparse_attention_lse_pairs(
+            q,
+            kv_cache,
+            selected,
+            local_page,
+            local_limit,
+            page_table,
+            sm_scale=sm_scale,
+            scale_cache=scale_cache,
+            head=head,
+            k_scale_row=k_scale_row,
+            v_scale_row=v_scale_row,
+            q_head_major=q_head_major,
+            interpret=interpret,
+        )
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "

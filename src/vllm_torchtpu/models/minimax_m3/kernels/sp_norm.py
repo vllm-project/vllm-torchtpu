@@ -39,16 +39,40 @@ BLOCK_ROWS = 128
 _ROW_TILE = 32
 
 
+def _legacy() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY)
+
+
 def step_rows(rows: int, max_rows: int = BLOCK_ROWS) -> int | None:
     """Rows of one grid step over a ``rows``-row shard: all of them up to
     ``max_rows``, else the largest divisor of ``rows`` up to ``max_rows`` in
-    whole e4m3 tiles (a 480-row SP piece: 96); None when none divides."""
+    whole e4m3 tiles (a 480-row SP piece: 96); None when none divides.
+    TPU_MINIMAX_M3_SP_PREFILL_LEGACY: ``max_rows`` itself or nothing."""
     if rows <= max_rows:
         return rows
+    if _legacy():
+        return max_rows if rows % max_rows == 0 else None
     for tm in range(max_rows - max_rows % _ROW_TILE, 0, -_ROW_TILE):
         if rows % tm == 0:
             return tm
     return None
+
+
+def _kernel_legacy(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
+    """`_kernel` in the DCP-2 points' form (TPU_MINIMAX_M3_SP_PREFILL_LEGACY):
+    the residual summed in f32, the scale from the bf16 rows' amax."""
+    r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
+    r = r.astype(jnp.bfloat16)
+    res_ref[...] = r
+    rf = r.astype(jnp.float32)
+    var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+    normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
+    nf = normed.astype(jnp.float32)
+    scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
+    normed_ref[...] = (nf * (1.0 / scale)).astype(FP8)
+    scale_ref[...] = scale
 
 
 def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
@@ -87,7 +111,7 @@ def add_norm_quant(
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
     return pl.pallas_call(
-        functools.partial(_kernel, eps),
+        functools.partial(_kernel_legacy if _legacy() else _kernel, eps),
         grid=(rows // tm,),
         in_specs=[row, row, w_spec],
         out_specs=[row, row, col],

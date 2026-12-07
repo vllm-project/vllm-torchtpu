@@ -585,7 +585,12 @@ class MiniMaxM3SparseAttention(nn.Module):
             # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
             # project each as it lands, and read two pieces in place.
             qkv = [self._qkv(p) for p in hidden_states]
-            if len(qkv) == 2 and self.pieces_norm_rope_op is not None:
+            if (
+                len(qkv) == 2
+                and self.pieces_norm_rope_op is not None
+                # The DCP-2 points put the rows in step order first.
+                and not envs.TPU_MINIMAX_M3_SP_PREFILL_LEGACY
+            ):
                 norm_rope_op = self.pieces_norm_rope_op
             else:
                 qkv = _step_rows(qkv)

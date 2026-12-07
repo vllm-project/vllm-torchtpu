@@ -43,6 +43,11 @@ class TokenPaddingState:
         default_factory=OrderedDict, repr=False
     )
 
+    # TPU_HOST_TOKEN_PADDING_REUSE_ONE: one mask, rewritten in place when the
+    # split changes (`_written` is the split it holds).
+    reuse_one: bool = False
+    _written: tuple[int, int] | None = field(default=None, repr=False)
+
     REUSED_MASKS = 8
 
     @classmethod
@@ -58,6 +63,11 @@ class TokenPaddingState:
             max_local_tokens + _SPARE_ROWS, dtype=torch.bool, device=device
         )
         reuse = bool(envs.TPU_HOST_TOKEN_PADDING_REUSE)
+        if reuse and envs.TPU_HOST_TOKEN_PADDING_REUSE_ONE:
+            logger.info_once(
+                "TPU_HOST_TOKEN_PADDING_REUSE_ONE=1: one device token-padding mask, "
+                "rewritten when the split changes")
+            return cls(local_padding_mask=local_padding_mask, reuse_one=True)
         if reuse:
             logger.info_once(
                 "TPU_HOST_TOKEN_PADDING_REUSE=1: keeping the device token-padding "
@@ -67,6 +77,15 @@ class TokenPaddingState:
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
         key = (local_valid_tokens, local_padded_tokens)
+        if self.reuse_one:
+            if key == self._written:
+                return
+            host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+            host[local_valid_tokens:local_padded_tokens] = True
+            # Synchronous copy since the host tensor is temporary.
+            self.local_padding_mask.copy_(host)
+            self._written = key
+            return
         mask = self._masks.pop(key, None) if self.reuse else None
         if mask is None:
             host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)

@@ -1724,6 +1724,10 @@ def is_prefill_step(
     request, when the caller knows it (else a small tile's worth); a step past
     that bound may still have no large request, which the unconditional form
     scores correctly, with an empty large class."""
+    from vllm_torchtpu import envs
+
+    if envs.TPU_MINIMAX_M3_MSA_IGNORE_DECODE_ROWS:
+        decode_rows = None  # the c4 / c16 points' bound: a small tile per slot
     rows = _SMALL_TILE_Q if decode_rows is None else min(decode_rows, _SMALL_TILE_Q)
     return num_tokens > max_num_seqs * rows
 
