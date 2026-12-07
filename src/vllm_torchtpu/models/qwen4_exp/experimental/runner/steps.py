@@ -714,8 +714,10 @@ class RunnerSteps(ModelHooks):
         assert self.runner.speculative_config is not None
         padded_num_reqs = md.bonus_logits_indices.shape[0]
         vocab = logits.shape[-1]
-        temps, top_k, top_p = self.runner._padded_sampling_params(
-            cur_start_idx, cur_end_idx, padded_num_reqs, logits.dtype, logits.device
+        # [padded_num_reqs, 1] each: bonus_logits_indices gives the row count
+        # and the device.
+        temps, top_k, top_p = self.runner._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, md.bonus_logits_indices, temp_dtype=logits.dtype
         )
         topk_candidates = self.runner._sampler_topk_candidates(
             cur_start_idx, cur_end_idx, None
@@ -853,6 +855,7 @@ class RunnerSteps(ModelHooks):
         fold_ro = bool(
             plan.value("VLLM_TPU_VERIFY_FUSED_READ_OFFSETS")
             and self.runner.mamba_slot_read_offsets is not None
+            and model_features.current().fused_read_offset_update
         )
         if plan.value("VLLM_TPU_VERIFY_ONE_DRAW"):
             fn = verify._verify_fused_one_draw_compiled
