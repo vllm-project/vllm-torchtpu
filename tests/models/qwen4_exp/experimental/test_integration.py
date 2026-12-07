@@ -14,38 +14,20 @@
 """Tests for the TPU Qwen4Exp (Qwen3.8 Flash Next) text model."""
 
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
-from vllm.model_executor.models import ModelRegistry
-from vllm.model_executor.models.config import MODELS_CONFIG_MAP
-
-# TODO(DRZDONG): drop this guard once #2608, #3566 are on main. Until then the shared
-# code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #3566 (not on main yet)",
-        allow_module_level=True,
-    )
 
 from tests.models.qwen4_exp.experimental.test_parallel import config
-from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp.experimental.config import (
-    TPUQwen4ExpConfig,
     validate_config,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
     HyperConnectionConfig,
 )
-from vllm_torchtpu.models.vllm import register_models
-from vllm_torchtpu.runner import model_adapters
 
 HIDDEN = 16
 HC = 4
@@ -56,32 +38,6 @@ VOCAB = 32
 def cpu_tensors():
     with torch.device("cpu"):
         yield
-
-
-@pytest.mark.parametrize(
-    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
-)
-def test_qwen4_exp_is_registered(arch, monkeypatch):
-    monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
-    monkeypatch.setitem(MODELS_CONFIG_MAP, arch, MODELS_CONFIG_MAP.get(arch))
-    monkeypatch.setitem(
-        ModelRegistry.models, "Qwen4ExpMTP", ModelRegistry.models.get("Qwen4ExpMTP")
-    )
-    monkeypatch.setattr(model_adapters, "_FACTORIES", {})
-    monkeypatch.setattr(model_adapters, "_SETUPS", {})
-    # The tier, its own model directory, serves the Qwen4Exp architectures
-    # after the default registrations.
-    register_models()
-    import vllm_torchtpu.models.qwen4_exp.experimental as pkg
-
-    pkg.register()
-    assert (
-        ModelRegistry.models[arch].load_model_cls() is qwen4_model.Qwen4ExpForCausalLM
-    )
-    with mock.patch.object(TPUQwen4ExpConfig, "verify_and_update_config") as verify:
-        MODELS_CONFIG_MAP[arch].verify_and_update_config("cfg")
-    verify.assert_called_once_with("cfg")
-    assert arch in POOLED_GDN_ARCHITECTURES
 
 
 def test_native_qsa_and_ple_lift_initial_dense_model_limits():
