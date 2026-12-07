@@ -16,7 +16,7 @@
 all-to-all + local sum DP mode), with the experts TP-sliced (every rank holds
 all E) or EP-sharded (rank r holds global experts [r*E, (r+1)*E)), whole or
 streamed in intermediate blocks; the shared expert is always a TP slice, gated
-(Qwen3.5) or ungated with a routed scale (GLM-5.2)."""
+(Qwen3.5) or ungated with a routed scale (GLM-5.2), FP8 or bf16."""
 
 import functools
 
@@ -96,6 +96,28 @@ def setup():
 )
 def setup_n(request):
     return request.param, _make_setup(request.param)
+
+
+def _bf16_shared_weights(setup):
+    """Each rank's bf16 shared-expert slice (shared_w1 [H, 2 i_s], shared_w2
+    [i_s, H]), unquantized, with all-ones stand-ins for the scales so the
+    f32 reference is the same function."""
+    mesh, _, rank, _, _ = setup
+
+    def gen(r):
+        ks = jax.random.split(jax.random.fold_in(jax.random.key(5), r[0, 0]), 2)
+        return (
+            (jax.random.normal(ks[0], (H, 2 * INTER_S)) * 0.02).astype(jnp.bfloat16),
+            jnp.ones((1, 2 * INTER_S), jnp.float32),
+            (jax.random.normal(ks[1], (INTER_S, H)) * 0.02).astype(jnp.bfloat16),
+            jnp.ones((1, H), jnp.float32),
+        )
+
+    return jax.jit(
+        jax.shard_map(
+            gen, mesh=mesh, in_specs=P("d"), out_specs=P("d"), check_vma=False
+        )
+    )(rank)
 
 
 def _ffn(x, w1, w1_scale, w2, w2_scale):
@@ -240,10 +262,14 @@ def _fallback(
     )
 
 
-def _inputs(setup, m, ep, padded, seed, *, n_ranks=N):
+def _inputs(setup, m, ep, padded, seed, *, n_ranks=N, shared=None, routed=True):
     """(run, ids): random routing for m tokens, replicated on every rank;
-    run(fn) gives each rank's output, [n_ranks, m, H]."""
+    run(fn) gives each rank's output, [n_ranks, m, H]. shared: replaces the
+    FP8 shared expert (`_bf16_shared_weights`). routed=False zeroes every
+    route weight, so only the shared expert contributes."""
     mesh, sh, rank, weights, shared_gate_weight = setup
+    if shared is not None:
+        weights = (*weights[:4], *shared)
     rng = np.random.default_rng(seed)
     x = rng.normal(size=(m, H)).astype(np.float32)
     n_global = n_ranks * E if ep else E
@@ -253,6 +279,8 @@ def _inputs(setup, m, ep, padded, seed, *, n_ranks=N):
     tw = rng.dirichlet(np.ones(TOPK), size=m).astype(np.float32)
     if padded:
         tw[m - 3 :] = 0
+    if not routed:
+        tw[:] = 0
     args = (
         rank,
         jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (n_ranks, 1)), sh),
@@ -287,6 +315,14 @@ def _max_rel(a, ref):
     return (
         np.linalg.norm(a - ref, axis=1) / np.maximum(np.linalg.norm(ref, axis=1), 1e-30)
     ).max()
+
+
+def _bf16_shared(fn, *args, **kwargs):
+    """fn with a bf16 shared expert: the stand-in scales (operands 7 and 9)
+    become None, as the adapter passes them."""
+    args = list(args)
+    args[7] = args[9] = None
+    return fn(*args, **kwargs)
 
 
 @pytest.mark.parametrize("m", [8, 32])
@@ -358,6 +394,95 @@ def test_vmem_bound_matches_build_limits():
     vmem_8 = vmem_bytes(256, 2048, 512, 512, 256, 8, F8)
     assert vmem_1 <= have
     assert vmem_8 - vmem_1 == 256 * (2 * 2048 + 2048 // 8) * 2
+
+
+@pytest.mark.parametrize("glm", [False, True])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("path", ["kernel", "blocked", "gmm_fallback"])
+def test_bf16_shared_expert_matches_decomposed_layer(setup_n, path, ep, glm):
+    """A bf16 shared expert (no scales) beside FP8 routed experts, gated
+    (Qwen3.5) or ungated with a routed scale (GLM-5.2), TP or EP, on 1 or 8
+    ranks, against the f32 composition. Must-fail controls: one routed expert
+    missing, and the shared expert missing."""
+    n_ranks, setup = setup_n
+    if n_ranks == 1 and ep:
+        pytest.skip("EP requires multiple ranks")
+    run, ids = _inputs(
+        setup,
+        32,
+        ep,
+        padded=True,
+        seed=300,
+        n_ranks=n_ranks,
+        shared=_bf16_shared_weights(setup),
+    )
+    got = run(
+        functools.partial(_bf16_shared, _PATHS[path], ep=ep, glm=glm, n_ranks=n_ranks)
+    )
+    ref = run(functools.partial(_reference, ep=ep, glm=glm))
+    assert all(np.array_equal(got[0], got[r]) for r in range(n_ranks)), "ranks disagree"
+    assert np.isfinite(got).all()
+    assert _max_rel(got[0], ref[0]) < 0.08
+    skip = int(ids[0, 0]) % E
+    broken = run(functools.partial(_reference, skip_expert=skip, ep=ep, glm=glm))
+    assert _max_rel(got[0], broken[0]) > 0.08
+
+    def no_shared(rank, x, w1, w2, w1s, w2s, sw1, sw1s, sw2, sw2s, *rest, **kw):
+        return _reference(
+            rank, x, w1, w2, w1s, w2s, sw1, sw1s, sw2 * 0, sw2s, *rest, **kw
+        )
+
+    unshared = run(functools.partial(no_shared, ep=ep, glm=glm))
+    assert _max_rel(got[0], unshared[0]) > 0.08
+
+
+@pytest.mark.parametrize("glm", [False, True])
+@pytest.mark.parametrize("path", ["kernel", "blocked", "gmm_fallback"])
+def test_bf16_shared_expert_alone_is_unquantized(setup_n, path, glm):
+    """With every route weight zero only the bf16 shared expert contributes:
+    it must match the f32 reference to bf16 rounding (FP8 activations would
+    cost a few percent)."""
+    n_ranks, setup = setup_n
+    run, _ = _inputs(
+        setup,
+        32,
+        False,
+        False,
+        seed=400,
+        n_ranks=n_ranks,
+        shared=_bf16_shared_weights(setup),
+        routed=False,
+    )
+    got = run(functools.partial(_bf16_shared, _PATHS[path], glm=glm, n_ranks=n_ranks))
+    ref = run(functools.partial(_reference, glm=glm))
+    assert np.isfinite(got).all() and np.abs(ref).max() > 0
+    assert _max_rel(got[0], ref[0]) < 0.02
+
+
+@pytest.mark.tpu_test
+def test_vmem_bf16_shared_expert_takes_twice_the_bytes():
+    """shared_dtype: a bf16 shared expert takes 2 bytes per weight and no
+    scales; passing the routed dtype changes nothing. Both Qwen3.5-397B TP and
+    GLM-5.2 EP16 (blocked) still fit their caps."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU")
+    from jax.experimental.pallas import tpu as pltpu
+
+    have = pltpu.get_tpu_info().vmem_capacity_bytes
+    bf16 = jnp.bfloat16
+    for args in ((256, 4096, 128, 128, 512, 8), (256, 4096, 1024, 128, 64, 8)):
+        fp8 = vmem_bytes(*args, F8)
+        assert vmem_bytes(*args, F8, shared_dtype=F8) == fp8
+        h, i_s = args[1], args[3]
+        grown = 3 * h * i_s * 2 - (3 * h * i_s + (2 * i_s + h) * 4)
+        assert vmem_bytes(*args, F8, shared_dtype=bf16) == fp8 + grown
+        assert vmem_bytes(*args, F8, shared_dtype=bf16) <= have
+    glm = (6144, 2048, 128, 16, 16)
+    assert plan_weight_ring(16, *glm, F8, shared_dtype=F8) == plan_weight_ring(
+        16, *glm, F8
+    )
+    assert plan_weight_ring(16, *glm, F8, shared_dtype=bf16)[0] == 256
+    assert vmem_bytes(256, *glm, F8, shared_dtype=bf16) <= have
 
 
 @pytest.mark.parametrize("m", [8, 32, 128])
