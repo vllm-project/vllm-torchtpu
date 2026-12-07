@@ -907,8 +907,23 @@ def ragged_paged_attention(
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
         configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
     )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+
+    # The MIXED call covers sequences [distribution[0], distribution[2]). On an
+    # all-decode step (every decode step, and every speculative verify and
+    # draft step) that range is empty, yet its schedule kernel and attention
+    # kernel still launch, once per attention layer. Skip both at run time:
+    # the decision depends on the distribution, not on the token count, so one
+    # compiled program still serves decode and mixed steps. An empty MIXED
+    # call leaves the output, cache and LSE untouched, so the skip branch
+    # passes them through.
+    def run_mixed(operands):
+        return run_rpa_kernel(configs.RpaCase.MIXED, *operands)
+
+    o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+        distribution[2] > distribution[0],
+        run_mixed,
+        lambda operands: operands,
+        (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
     )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
