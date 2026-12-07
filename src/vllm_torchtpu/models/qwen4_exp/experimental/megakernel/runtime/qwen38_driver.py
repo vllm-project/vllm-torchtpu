@@ -44,6 +44,17 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import Megake
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 
+try:
+    from vllm_torchtpu.runner import l6_mk as _l6_mk
+except ImportError:
+
+    class _NoOpL6Mk:
+        @staticmethod
+        def mkctx_on(_drv: object) -> bool:
+            return False
+
+    _l6_mk = _NoOpL6Mk()  # type: ignore[assignment]
+
 from .driver import (
     MegakernelDriver,
     _build_tp_rank_mesh,
@@ -2422,6 +2433,7 @@ class Qwen38SegmentDriver:
             self._note(f"stock_above_whole_b{rows}" if above else "stock_whole_ctx")
             self._count("drafts_stock", n_req * (T_VERIFY - 1))
             return False, None
+        mkc = _l6_mk.mkctx_on(self)
         if self.whole_dry and self.whole_program is not None:
             # `wholedry=1`: the same eligibility decision and per-path draft counters,
             # but the
@@ -2490,7 +2502,7 @@ class Qwen38SegmentDriver:
         if first_warm:
             self._tp_barrier("before the first (compiling) call")
         try:
-            if lean:
+            if lean or mkc:
                 # The real-traffic gate only matters to the shadow check below.
                 check_real = False
                 if self.check_left > 0 and self.shadow is not None:
@@ -2523,19 +2535,30 @@ class Qwen38SegmentDriver:
                 out = self._whole_shadow_step(runner, input_ids, positions, kw, rows, real, n_req)
             elif (
                 eligible
-                if lean and eligible is not None
+                if (lean or mkc) and eligible is not None
                 else self._whole_eligible(runner, n_req, rows)
             ):
                 self.whole_calls += 1
                 self._count("drafts_whole", n_req * (T_VERIFY - 1))
                 self._note(f"whole_b{rows}")
                 assert self.whole_program is not None
-                with self._whole_contexts(runner):
+                if mkc:
+                    _l6_mk.note_whole()
+                    if _l6_mk.check_turn(_l6_mk.MKCTX):
+                        _l6_mk.mkctx_check(self, runner, n_req, rows, eligible)
+                with (
+                    _l6_mk.whole_contexts(self, runner)
+                    if mkc
+                    else self._whole_contexts(runner)
+                ):
                     out = self.whole_program(
                         input_ids=input_ids, positions=positions, **kw
                     )
                 runner._mk_whole_step = True
-                from . import qwen38_wholestep_call as wsc
+                if mkc:
+                    wsc = _l6_mk.wsc_module()
+                else:
+                    from . import qwen38_wholestep_call as wsc
 
                 if (
                     wsc.union_stats_on()
