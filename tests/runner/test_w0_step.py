@@ -1537,3 +1537,51 @@ def test_device_error_in_a_w0_call_disarms_for_the_life_of_the_process():
     with pytest.raises(RuntimeError, match="TPU halted"):
         _route(w2, phase="warmup")
     assert not w2.watch.dead
+
+
+def test_timeout_lane_from_the_sidecar_and_the_watch():
+    """Flash Ruling 170 L814: the ex.meta lane counting hand-off polls that
+    reached their trip limit; non-zero disarms, apart from dropped rows."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    assert wp.timeout_lane_of(None) is None
+    assert wp.timeout_lane_of({"form": "timeout_lane", "lane": 5}) == 5
+    both = [{"form": "dropped_lane"}, {"form": "timeout_lane", "lane": 5}]
+    assert wp.timeout_lane_of(both) == 5
+    assert wp.cap_refusal_of(both) == w0_check.CapRefusal(dropped_lane=3)
+    assert wp.cap_refusal_of({"form": "timeout_lane", "lane": 5}) is None
+    with pytest.raises(RuntimeError, match="2 timeout lanes"):
+        wp.timeout_lane_of([{"form": "timeout_lane", "lane": 4}] * 2)
+    with pytest.raises(RuntimeError, match="not known"):
+        wp.timeout_lane_of({"form": "other"})
+    watch = w0_check.StepWatch(
+        refusal=w0_check.CapRefusal(dropped_lane=3), timeout_lane=5
+    )
+    meta = np.zeros((8, 128), np.int32)
+    meta[0, :2] = [10, 100]
+    watch.push(1, "serving", ("a",), W, meta, None)
+    assert len(watch.drain(lambda t: t)) == 1 and watch.seen is None
+    meta[0, 5] = 2  # planted: two polls reached their trip limit
+    watch.push(2, "serving", ("a",), W, meta, None)
+    lines = watch.drain(lambda t: t)
+    assert lines[1].startswith("TIMEOUT serving step 2: 2 hand-off polls")
+    watch.disarm(watch.seen is not None)
+    assert watch.timeout_steps == 1 and watch.overcap_steps == 0
+    assert watch.disarmed.startswith("timed-out polls")
+
+
+def test_real_chip_arm_needs_the_timeout_lane():
+    """Flash Ruling 173 L824: a stored module without its timeout lane is
+    refused on real chips and accepted under the fake plugin (gate B)."""
+    from vllm_torchtpu.runner import w0_program as wp
+
+    bare = SimpleNamespace(side={"key": "k"}, timeout_lane=None)
+    with pytest.raises(RuntimeError, match="no timeout lane"):
+        wp.check_real_chip_arm(bare, fake=False)
+    wp.check_real_chip_arm(bare, fake=True)
+    wp.check_real_chip_arm(
+        SimpleNamespace(side={"key": "k"}, timeout_lane=5), fake=False
+    )
+    wp.check_real_chip_arm(
+        SimpleNamespace(timeout_lane=None), fake=False
+    )  # no stored module

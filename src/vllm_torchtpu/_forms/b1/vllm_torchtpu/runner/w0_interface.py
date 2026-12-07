@@ -343,6 +343,9 @@ class Program(Protocol):
     # Its protocol-reset flags, (scratch operand, bad start value) each (Flash
     # Ruling 167 L798); empty when it names none.
     reset_flags: tuple
+    # The ex.meta lane counting timed-out hand-off polls (Flash Ruling 170
+    # L814); None when its cut names none.
+    timeout_lane: Any
     # The TP rank the program's statics take at each EP mesh index (Ruling
     # 130 L608); None for a program that depends on no rank order.
     rank_order: tuple[int, ...] | None
@@ -571,6 +574,7 @@ class TestDoubleProgram:
     cap_refusal = None
     fin_live = None
     reset_flags = ()
+    timeout_lane = None
     rank_order = None
 
     def __init__(

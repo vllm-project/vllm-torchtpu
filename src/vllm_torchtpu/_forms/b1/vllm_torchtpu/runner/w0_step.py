@@ -1264,6 +1264,10 @@ class W0:
         check_mesh_order(self.mesh_order, program.rank_order)
         self.watch.refusal = program.cap_refusal
         self.watch.fin_live = program.fin_live
+        self.watch.timeout_lane = program.timeout_lane
+        from vllm_torchtpu.runner.w0_program import check_real_chip_arm, fake_plugin
+
+        check_real_chip_arm(program, fake_plugin())
         if self.watch.dead:
             raise RuntimeError(
                 f"{ENV}: a device error in an earlier W0 call: W0 is not armed again "
@@ -2409,7 +2413,8 @@ class W0:
             "first compare that counts; warm-up shadow steps %d apart, their "
             "compare not read); hash %s; steps dropping rows at a cap %d "
             "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
-            "refuses nothing); meta not live on %d; ex.fin not live on %d of %d "
+            "refuses nothing); timed-out polls on %d; meta not live on %d; ex.fin "
+            "not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
             "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
             when,
@@ -2425,6 +2430,7 @@ class W0:
             self.watch.refusal or "no cap form stated: lanes logged only",
             self.watch.overflow_steps,
             self.watch.meta_steps,
+            self.watch.timeout_steps,
             self.watch.meta_dead_steps,
             self.watch.fin_dead_steps,
             self.watch.fin_steps,

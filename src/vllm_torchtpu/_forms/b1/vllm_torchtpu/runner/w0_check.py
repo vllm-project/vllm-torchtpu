@@ -585,6 +585,11 @@ class StepWatch:
 
     refusal: CapRefusal | None = None
     fin_live: FinLive | None = None
+    # The meta lane counting hand-off polls that reached their trip limit
+    # (Flash Ruling 170 L814): non-zero disarms, reported apart from dropped
+    # rows.
+    timeout_lane: int | None = None
+    timeout_steps: int = 0
     # A device error in a W0 call (Flash Ruling 167 L798): the program stays
     # disarmed for the life of the process and is never armed again.
     dead: bool = False
@@ -652,6 +657,15 @@ class StepWatch:
                     f"{overflow} (most entries, most sorted rows, list1 tile overflow "
                     "OR; lane 2 refuses nothing)"
                 )
+                if self.timeout_lane is not None and int(words[self.timeout_lane]):
+                    n = int(words[self.timeout_lane])
+                    self.timeout_steps += 1
+                    self._saw(f"timed-out polls at {phase} step {step}: {n}")
+                    lines.append(
+                        f"TIMEOUT {phase} step {step}: {n} hand-off polls reached "
+                        f"their trip limit (meta[{self.timeout_lane}]); the program is "
+                        "disarmed for the rest of the run"
+                    )
                 why = self.refusal.dropped(words) if self.refusal is not None else None
                 if why:
                     self.overcap_steps += 1

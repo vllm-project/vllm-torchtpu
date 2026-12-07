@@ -484,6 +484,7 @@ class StepServeProgram:
             )
         self.stored_layout = (self.side or {}).get(LAYOUT_KEY)
         self.cap_refusal = cap_refusal_of((self.side or {}).get(META_CAPS_KEY))
+        self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
         self.reset_flags = reset_flags_of((self.side or {}).get(RESET_FLAGS_KEY))
         if self.side is not None and "ex.fin" in want and self.fin_live is None:
@@ -1000,6 +1001,8 @@ DERIVED_WRITE_SET = "derived_write_set"
 # cut after d298d153), or {"form": "pre_clamp"} (lanes 0 and 1 as counts
 # before the clamp, against "slots_cap" and "sorted_cap").
 META_CAPS_KEY = "meta_caps"
+# Its forms: one cap form, and the timeout lane (a dict, or a list of them).
+META_FORMS = ("pre_clamp", "dropped_lane", "timeout_lane")
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1019,9 +1022,35 @@ FIN_LIVE_FORMS = ("live_mask", "live_count")
 LAYOUT_KEY = "layout"
 
 
-def cap_refusal_of(spec: dict | None):
-    """The engine's cap test from the sidecar's ``META_CAPS_KEY``, None
-    without one (the lanes are then logged only); another form refuses."""
+def _meta_forms(spec) -> list[dict]:
+    """The sidecar's ``META_CAPS_KEY`` as a list of forms (one dict or a list)."""
+    if not spec:
+        return []
+    forms = [spec] if isinstance(spec, dict) else list(spec)
+    for f in forms:
+        if f.get("form") not in META_FORMS:
+            raise W0ProgramError(
+                f"the sidecar's {META_CAPS_KEY} form {f.get('form')!r} is not known"
+            )
+    return forms
+
+
+def timeout_lane_of(spec) -> int | None:
+    """The ex.meta lane that counts hand-off polls ending at their trip limit
+    (Flash Ruling 170 L814; {"form": "timeout_lane", "lane": n} among the
+    sidecar's ``META_CAPS_KEY`` forms), None without one."""
+    lanes = [int(f["lane"]) for f in _meta_forms(spec) if f["form"] == "timeout_lane"]
+    if len(lanes) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(lanes)} timeout lanes"
+        )
+    return lanes[0] if lanes else None
+
+
+def cap_refusal_of(spec):
+    """The engine's cap test from the sidecar's ``META_CAPS_KEY`` (its cap
+    form among the forms it names), None without one (the lanes are then
+    logged only); another form refuses."""
     from vllm_torchtpu.runner.w0_check import (
         META_DROPPED,
         SLOTS_CAP,
@@ -1029,8 +1058,14 @@ def cap_refusal_of(spec: dict | None):
         CapRefusal,
     )
 
-    if not spec:
+    caps = [f for f in _meta_forms(spec) if f["form"] != "timeout_lane"]
+    if not caps:
         return None
+    if len(caps) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(caps)} cap forms"
+        )
+    spec = caps[0]
     form = spec.get("form")
     if form == "pre_clamp":
         return CapRefusal(
@@ -1040,6 +1075,26 @@ def cap_refusal_of(spec: dict | None):
     if form == "dropped_lane":
         return CapRefusal(dropped_lane=int(spec.get("lane", META_DROPPED)))
     raise W0ProgramError(f"the sidecar's {META_CAPS_KEY} form {form!r} is not known")
+
+
+def fake_plugin() -> bool:
+    """Whether this process runs on the fake TPU PJRT plugin (servecpu2's
+    libfakepjrt.so: resource gate B's CPU compile), never real chips."""
+    return os.environ.get("TPU_LIBRARY_PATH", "").endswith("libfakepjrt.so")
+
+
+def check_real_chip_arm(program, fake: bool) -> None:
+    """Refuses to arm a stored module on real chips without its timeout lane
+    (Flash Ruling 173 L824: a hand-off poll that reaches its trip limit
+    otherwise proceeds silently); the fake plugin's compile is exempt."""
+    if fake or getattr(program, "side", None) is None:
+        return
+    if program.timeout_lane is None:
+        raise W0ProgramError(
+            f"the stored module's sidecar names no timeout lane ({META_CAPS_KEY} "
+            '{"form": "timeout_lane", "lane": n}): not armed on real chips (Flash '
+            "Ruling 173 L824)"
+        )
 
 
 def reset_flags_of(spec: list | None) -> tuple[tuple[str, int], ...]:
