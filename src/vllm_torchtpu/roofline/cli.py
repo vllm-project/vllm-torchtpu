@@ -74,6 +74,7 @@ from .modules import (
     raise_activation_mode,
     required_activation_mode,
 )
+from .occupancy import ExpertActivationModel, parse_activation_spec
 from .report import write_html
 from .serving import ServingRequest, plan
 from .solver import (
@@ -417,6 +418,17 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
             "(0.0, 1.0] (default: 1.0, full per-core HBM; mutually exclusive "
             "with --hbm-reserve-gb > 0)."
         ),
+    )
+    parser.add_argument(
+        "--collective-latency-us",
+        type=float,
+        default=0.0,
+        help="Optional per-collective dispatch latency calibration in microseconds.",
+    )
+    parser.add_argument(
+        "--moe-activation",
+        default="bernoulli",
+        help="MoE expert activation regime: bernoulli, pigeonhole, or hull:<path>.",
     )
     parser.add_argument(
         "--sort-by",
@@ -800,6 +812,18 @@ def _parse_pd_ratio(
     return (prefill_instances, decode_instances)
 
 
+def _parse_cli_activation(
+    spec: str,
+    parser: argparse.ArgumentParser,
+    geometry: ModelGeometry,
+) -> ExpertActivationModel:
+    """Parse --moe-activation CLI spec, reporting usage errors via parser."""
+    try:
+        return parse_activation_spec(spec, geometry)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
 def _write_solve_text_output(
     serving_plan: ServingPlan,
     dtypes: Dtypes | None = None,
@@ -819,6 +843,17 @@ def _write_solve_text_output(
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
     sys.stdout.write(_format_solve_settings(serving_plan))
+    if serving_plan.ruled_out_candidates:
+        ruled_concs = ",".join(
+            str(conc)
+            for conc in sorted(
+                {pt.concurrency for pt in serving_plan.ruled_out_candidates}
+            )
+        )
+        sys.stdout.write(
+            f"# Ruled out by SLO: {len(serving_plan.ruled_out_candidates)} "
+            f"candidate(s) (concurrencies: {ruled_concs})\n"
+        )
     visible_candidates = slice_per_concurrency(serving_plan.candidates, top_k)
     if visible_candidates:
         sys.stdout.write(
@@ -934,11 +969,15 @@ def _dispatch_solve(
         except ValueError as err:
             parser.error(f"invalid --reference-layout: {err}")
     geometry = from_hf_config(config, model_ref=model_ref)
+    _require_non_negative_finite("--collective-latency-us", args.collective_latency_us)
+    activation_model = _parse_cli_activation(args.moe_activation, parser, geometry)
     solve_opts = SolveOptions(
         mode=args.mode,
         max_chips=args.max_chips,
         max_instances=args.max_instances,
         hbm_reserve_gb=args.hbm_reserve_gb,
+        collective_latency_s=args.collective_latency_us * UNIT_MICRO,
+        activation_model=activation_model,
         topologies=tuple(custom_topos.values()) if custom_topos else None,
         sort_by=args.sort_by,
         include_pairs=include_pairs,
@@ -998,7 +1037,12 @@ def _build_reference_report_for_cli(
     if ref_layout is None:
         return None
     resolved_ref = parse_layout(ref_layout)
-    topos = resolve_solve_topologies(solve_opts, chip=chip)
+    ref_opts = (
+        replace(solve_opts, max_chips=serving_plan.budget)
+        if solve_opts.max_chips is None and serving_plan.budget > 0
+        else solve_opts
+    )
+    topos = resolve_solve_topologies(ref_opts, chip=chip)
     rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
     return reference_layout_report(
         serving_plan,
@@ -1010,6 +1054,11 @@ def _build_reference_report_for_cli(
 def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
     """Write reference-layout summary line to stdout in text mode."""
     if ref_report is None:
+        return
+    if bool(ref_report.get("ruled_out")):
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: enumerated, ruled out by SLO\n"
+        )
         return
     if ref_report["found"]:
         concurrency = ref_report["concurrency"]
@@ -1337,7 +1386,12 @@ def resolve_dtypes_from_args(
         dtypes.w_aux,
     ):
         aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
-        dtypes = replace(dtypes, w_aux=aux_bytes, w_aux_dtype=args.aux_dtype)
+        dtypes = replace(
+            dtypes,
+            w_aux=aux_bytes,
+            w_aux_source="flag",
+            w_aux_dtype=args.aux_dtype,
+        )
         if _update_cli_diff_for_role(
             diffs,
             "w_aux_dtype",
