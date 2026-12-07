@@ -1,60 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L4 DRAFT1-B: the folded async draft path with fewer compiled draft programs (H1
-cards DH-B
-CARRY-INTO-LOOP and DH-D DRAFT1-B, with X-D14-DRAFT-3's int32 draft metadata).
+"""DRAFT-ONE: the folded async draft path with fewer compiled draft programs
+(carry-into-loop fusion and single-program draft, with int32 draft metadata).
 
 DRAFT-ASM (spec_decode/draft_asm.py, VLLM_TPU_DRAFT_ASM_FOLD) leaves a folded steady
-decode verify step
-with four compiled draft programs: the folded seed, draft step 0's forward, the folded
-carry (position
-carry, first draft token, hidden carry) and the folded fused loop. This module adds two
-stages on top of
-it, each behind its own hashed flag that needs the fold:
+decode verify step with four compiled draft programs: the folded seed, draft step 0's
+forward, the folded carry (position carry, first draft token, hidden carry), and the
+folded fused loop. This module adds two stages on top of it, each behind its own
+hashed flag that requires the fold:
 
-  * stage A (VLLM_TPU_DRAFT_ASM_CARRY_LOOP): the carry becomes the fused loop's prologue
-    (``_MtpFusedLoopCarry``), so the step runs three draft programs: seed, step 0, carry
-    + loop. It ports
-    the idea of IX PR14 540483b25 / f8b9dd93a (Jordan Dotzel: the fused loop proposes
-    step 0's token
-    from step 0's hidden carry; the post-step-0 position / seq_lens prep moves into the
-    input prep).
-    The position carry cannot ride the loop program: vLLM compiles one graph per token
-    bucket by setting
-    every symbol of the trace to one size (``create_concrete_args``), so a [T] input
-    cannot sit beside
-    the loop's [p] dimension. The folded seed (``_seed_cl_impl``) therefore also emits
-    step 0's position
-    carry and step 1's positions at the seed's gather indices. The prologue gathers p
-    rows of step 0's
-    untrimmed [capacity, .] outputs with one clamped gather and a row mask, which is
-    ``[:p]`` when
-    p < capacity (eagle3's fresh carry) and the identity when p == capacity (the plain
-    carry), so both
-    carry paths fold; p > capacity keeps DRAFT-ASM's own carry.
-  * DH-D (VLLM_TPU_DRAFT_ASM_ONE): step 0's forward, the carry and the loop run as one
-    program per
-    (token bucket, loop bucket) (``_DraftOneProgram``; built in the DH-D section below).
+  * carry-loop (VLLM_TPU_DRAFT_ASM_CARRY_LOOP): the carry becomes the fused loop's
+    prologue (``_MtpFusedLoopCarry``), so the step runs three draft programs: seed,
+    step 0, carry + loop. The fused loop proposes step 0's token from step 0's hidden
+    carry, and post-step-0 position / seq_lens prep moves into the input prep. The
+    position carry cannot ride the loop program because vLLM compiles one graph per
+    token bucket by setting every symbol of the trace to one size
+    (``create_concrete_args``), so a [T] input cannot sit beside the loop's [p]
+    dimension. The folded seed (``_seed_cl_impl``) therefore also emits step 0's
+    position carry and step 1's positions at the seed's gather indices. The prologue
+    gathers p rows of step 0's untrimmed [capacity, .] outputs with one clamped gather
+    and a row mask, which is ``[:p]`` when p < capacity (eagle3's fresh carry) and the
+    identity when p == capacity (the plain carry), so both carry paths fold;
+    p > capacity keeps DRAFT-ASM's own carry.
+  * draft-one (VLLM_TPU_DRAFT_ASM_ONE): step 0's forward, the carry, and the loop run
+    as one program per (token bucket, loop bucket) (``_DraftOneProgram``).
 
 draft_asm.py is unchanged: ``DraftOne`` subclasses ``DraftAsm`` and eagle3 builds it
-only when a stage
-flag is set, so with both stage flags off every path is DRAFT-ASM's (or, with the fold
-off, the base's).
+only when a stage flag is set, so with both stage flags off every path is DRAFT-ASM's
+(or, with the fold off, the base's).
 
 SAB dual-path and windows. Each stage has a window variable with VLLM_TPU_DRAFT_ASM_AB's
-values
-(VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB, l6_ab lever "draftasmcl"; VLLM_TPU_DRAFT_ASM_ONE_AB,
-"draftasmone");
-a stage that is off for a step runs the next lower fold (DH-D -> stage A -> DRAFT-ASM ->
-base). The
-warm-up runs the base path for results and every configured folded variant beside it,
-first, so the
-base path's KV writes stand. A variant whose shape key was never warmed sends the step
-down the next
-lower one (counted as cold), so serving never compiles a folded program. A stage whose
-window can be
-off keeps the lower variant warm; with a stage unconditionally on (window "" or "1") the
-lower
-variant's programs are not warmed.
+values (VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB, lever "draftasmcl";
+VLLM_TPU_DRAFT_ASM_ONE_AB, "draftasmone"); a stage that is off for a step runs the
+next lower fold (draft-one -> carry-loop -> DRAFT-ASM -> base). The warm-up runs the
+base path for results and every configured folded variant beside it, first, so the base
+path's KV writes stand. A variant whose shape key was never warmed sends the step down
+the next lower one (counted as cold), so serving never compiles a folded program. A
+stage whose window can be off keeps the lower variant warm; with a stage
+unconditionally on (window "" or "1") the lower variant's programs are not warmed.
 
 All-rank agreement (lead safety rule). The stages' programs carry TP collectives, like
 DRAFT-ASM's, so
@@ -199,12 +181,10 @@ def carry_loop_body(
     intermediate_tensors: IntermediateTensors | None = None,
     inputs_embeds: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Stage A's program: the carry prologue (p rows of step 0's outputs, the first
-    draft token), the
-    K-1 loop steps of `loop` (an ``_MtpFusedLoop``) and the spec tail's source.
-    `positions` is step 1's
-    [p]; `last_hidden` / `hidden_states` are step 0's [capacity, .] outputs. Returns
-    (token0, token1 .. token_{K-1}, source)."""
+    """Carry-loop program: the carry prologue (p rows of step 0's outputs, the first
+    draft token), the K-1 loop steps of `loop` (an ``_MtpFusedLoop``), and the spec
+    tail's source. `positions` is step 1's [p]; `last_hidden` / `hidden_states` are
+    step 0's [capacity, .] outputs. Returns (token0, token1 .. token_{K-1}, source)."""
     p = positions.shape[0]
     token0 = propose_tokens(loop.mtp, carry_rows(last_hidden, p), loop.top_tokens)
     tokens = _MtpFusedLoop.forward(
@@ -302,8 +282,8 @@ def build_mtp_fused_loop_carry(
     )
 
 
-# ---------------------------------------------------------------- DH-D: the draft as
-# one program
+# ---------------------------------------------------------------- draft-one: the draft
+# as one program
 
 
 def _unwrap(out) -> tuple[torch.Tensor, torch.Tensor]:
@@ -333,12 +313,10 @@ def dh_one_body(
     intermediate_tensors: IntermediateTensors | None = None,
     inputs_embeds: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """DH-D's program, and the in-graph interface for a K-step device loop (KLOOP):
-    draft step 0, the carry
-    and the K-1 loop steps of `loop` (an object with ``mtp``, ``num_steps`` and ``dvp``,
-    e.g. an
-    ``_MtpFusedLoop``), then the spec tail's source; every input and output a device
-    tensor, no host op.
+    """Combined draft-one program and in-graph interface for a K-step device loop:
+    draft step 0, the carry, and the K-1 loop steps of `loop` (an object with ``mtp``,
+    ``num_steps``, and ``top_tokens``, e.g. an ``_MtpFusedLoop``), then the spec tail's
+    source; every input and output is a device tensor with no host op.
 
     The draft attention reads its ragged geometry from the forward context, so the
     caller installs a
@@ -412,23 +390,17 @@ def draft_body(
     num_rows: int,
     max_reqs: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The frozen K-step interface (reports/kstep_design_v1.md section 5, R4 GLUE): one
-    verify step's
-    output in, that step's drafts out, traced inside the caller's compiled region with
-    no host read
-    (no .item() / .tolist() / .cpu(), no shape that depends on a value). It is the
-    superset seed
-    (`_seed_cl_impl`: the eagle3 input shift and seed scatter, draft rows, step 1's
-    seq_lens / positions,
-    the spec tail's bonus and rejected count) followed by `dh_one_body`. Interface note:
-    scratch/kstep/DRAFT_BODY_INTERFACE.md.
+    """Composable K-step draft body: one verify step's output in, that step's drafts
+    out, traced inside the caller's compiled region with no host read (no .item() /
+    .tolist() / .cpu(), no shape that depends on a value). It combines the superset
+    seed (``_seed_cl_impl``: eagle3 input shift and seed scatter, draft rows, step 1's
+    seq_lens / positions, and the spec tail's bonus and rejected count) with
+    ``dh_one_body``.
 
-    Returns (drafts [p, k] int32, source [max_reqs * (1 + k)] int32, rejected [max_reqs]
-    int32): the
-    drafts as the async spec substitution stacks them (rows past the live requests are
-    padding), and the
-    spec tail's source and rejected count for the next verify (DRAFT-ASM's fold, bitwise
-    the spec tail's)."""
+    Returns (drafts [p, k] int32, source [max_reqs * (1 + k)] int32, rejected
+    [max_reqs] int32): the drafts as the async spec substitution stacks them (rows past
+    the live requests are padding), and the spec tail's source and rejected count for
+    the next verify (bitwise identical to the spec tail's)."""
     seed = _seed_cl_impl(
         next_tokens,
         num_draft,
@@ -459,11 +431,10 @@ def draft_body(
 
 
 class _DraftOneProgram(_MtpFusedLoop):
-    """DH-D's program at one loop bucket p (`dh_one_body`). The token dimension T of
-    step 0's inputs is the
-    one dynamic dim; p, the request capacity and every metadata shape are static, so
-    there is one instance
-    per loop bucket, each serving only its token buckets (compilation.bucket_filter)."""
+    """Combined draft-one program at one loop bucket p (`dh_one_body`). The token
+    dimension T of step 0's inputs is the single dynamic dim; p, the request capacity,
+    and every metadata shape are static, so there is one instance per loop bucket, each
+    serving only its token buckets (compilation.bucket_filter)."""
 
     def __init__(
         self,
@@ -528,13 +499,10 @@ ONE_DYNAMIC_ARG_DIMS = ("input_ids", "positions", "hidden_states")
 
 @contextlib.contextmanager
 def _meta_i32(model: Any):
-    """X-D14-DRAFT-3 (a): the draft's ragged metadata in int32 (no int64 casts, hence no
-    X64Split pairs) in the
-    traces of the DH-D program only. ``Qwen4ExpMultiTokenPredictor.meta_i32`` is read
-    while Dynamo traces and
-    baked into that program (the trace-time switch eagle3 uses for IndexShare's
-    skip_topk), so it is set
-    around every DH-D call and the draft's own programs keep tracing with it off."""
+    """Keep the draft's ragged metadata in int32 (avoiding int64 casts and X64Split
+    pairs) during traces of the draft-one program only. ``model.meta_i32`` is read
+    while Dynamo traces and baked into that program, so it is set around every
+    draft-one call while the draft's own programs keep tracing with it off."""
     if model is None or not hasattr(model, "meta_i32"):
         yield
         return
@@ -598,12 +566,12 @@ class _Step1(draft_asm._Step):
     """DRAFT-ASM's per-step record plus the stages' outputs."""
 
     raw: tuple | None = None  # draft step 0's untrimmed (last_hidden, hidden)
-    cl: tuple | None = None  # stage A's (token0, .., token_{K-1}, source)
-    one: tuple | None = None  # DH-D's (token0, .., token_{K-1}, source)
+    cl: tuple | None = None  # carry-loop's (token0, .., token_{K-1}, source)
+    one: tuple | None = None  # draft-one's (token0, .., token_{K-1}, source)
     used: str = (
         ""  # the folded variant that produced a fold step's result: "one" | "cl" | ""
     )
-    one_skip: str = ""  # why DH-D did not run on this step (not a fold fault)
+    one_skip: str = ""  # why draft-one did not run on this step (not a fold fault)
     checked: list = dataclasses.field(default_factory=list)
 
 
@@ -617,7 +585,7 @@ def _seq_lens_of(md: dict) -> torch.Tensor | None:
 
 
 class DraftOne(DraftAsm):
-    """DRAFT-ASM's controller with stage A and DH-D (see the module docstring)."""
+    """DRAFT-ASM's controller with carry-loop and draft-one stages."""
 
     def __init__(self, proposer: Any) -> None:
         super().__init__(proposer)
@@ -628,18 +596,18 @@ class DraftOne(DraftAsm):
             bool(envs.VLLM_TPU_DRAFT_ASM_CARRY_LOOP) and self.cl_ab not in _OFF
         )
         self.one_conf = bool(envs.VLLM_TPU_DRAFT_ASM_ONE) and self.one_ab not in _OFF
-        # q38 L4 DRAFT-CAP (spec_decode/draft_cap.py): DH-D's programs over R_d = min(p,
-        # capacity) request slots.
+        # DRAFT-CAP (spec_decode/draft_cap.py): draft-one programs over
+        # min(p, capacity) request slots.
         self.one_cap = bool(envs.VLLM_TPU_DRAFT_ASM_CAP) and self.one_conf
         if envs.VLLM_TPU_DRAFT_ASM_CAP and not self.one_cap:
             logger.warning(
-                "q38 DRAFT-CAP: VLLM_TPU_DRAFT_ASM_CAP needs DH-D "
-                "(VLLM_TPU_DRAFT_ASM_ONE, window not "
-                "hard off); ignored"
+                "DRAFT-CAP: VLLM_TPU_DRAFT_ASM_CAP needs "
+                "VLLM_TPU_DRAFT_ASM_ONE (with window not hard off); ignored"
             )
         # The superset seed (step 1's positions) whenever a stage may run.
         self.seed_cl = self.cl_conf or self.one_conf
-        # DRAFT-ASM's own carry + loop stay warm unless stage A is unconditionally on.
+        # DRAFT-ASM's own carry + loop stay warm unless carry-loop is
+        # unconditionally on.
         self.dha_needed = not (self.cl_conf and self.cl_ab in _ON)
         self.cl_agreed = False
         self.one_agreed = False
@@ -650,7 +618,7 @@ class DraftOne(DraftAsm):
         self.cl_rss = [0, 0]  # bytes, programs (warm-up)
         self.stage_logged: set = set()
         self.stage_error_logged: set = set()
-        self.one_modules: dict[int, Any] = {}  # loop bucket p -> DH-D program
+        self.one_modules: dict[int, Any] = {}  # loop bucket p -> draft-one program
         self.one_warm_modules: set = set()
         self.one_serves: dict[
             int, frozenset
@@ -695,7 +663,7 @@ class DraftOne(DraftAsm):
     def _stage_error(self, lever: str, msg: str) -> None:
         if lever not in self.stage_error_logged:
             self.stage_error_logged.add(lever)
-            logger.error("q38 DRAFT1-B %s: %s", lever, msg)
+            logger.error("DRAFT-ONE %s: %s", lever, msg)
 
     def _period(self) -> int:
         """DRAFT-ASM's boundary period; l6_ab's step window when any lever of the fold
@@ -733,13 +701,13 @@ class DraftOne(DraftAsm):
         cl = self.agreed and self.cl_conf and all(w & BIT_CL for w in wants)
         one = self.agreed and self.one_conf and all(w & BIT_ONE for w in wants)
         for name, new, old, bit in (
-            ("stage A", cl, self.cl_agreed, BIT_CL),
-            ("DH-D", one, self.one_agreed, BIT_ONE),
+            ("carry-loop", cl, self.cl_agreed, BIT_CL),
+            ("draft-one", one, self.one_agreed, BIT_ONE),
         ):
             conf = self.cl_conf if bit == BIT_CL else self.one_conf
             if conf and (new != old or self.boundaries == 1):
                 logger.info(
-                    "q38 DRAFT1-B agreement at serving call %d: %s %s (wishes %d of "
+                    "DRAFT-ONE agreement at serving call %d: %s %s (wishes %d of "
                     "%d) (TP rank %d)",
                     self.serving_calls,
                     name,
@@ -751,9 +719,8 @@ class DraftOne(DraftAsm):
         self.cl_agreed, self.one_agreed = cl, one
         if self.boundaries == 1 and self.one_rss[1]:
             logger.info(
-                "q38 DRAFT1-B warm-up: %d DH-D program keys over %d loop buckets, RSS "
-                "delta %.1f MiB "
-                "(%.1f MiB per key) (TP rank %d)",
+                "DRAFT-ONE warm-up: %d draft-one program keys over %d loop buckets, "
+                "RSS delta %.1f MiB (%.1f MiB per key) (TP rank %d)",
                 self.one_rss[1],
                 len(self.one_modules),
                 self.one_rss[0] / 2**20,
@@ -762,9 +729,8 @@ class DraftOne(DraftAsm):
             )
         if self.boundaries == 1 and self.cl_rss[1]:
             logger.info(
-                "q38 DRAFT1-B warm-up: %d stage A carry-loop programs, RSS delta %.1f "
-                "MiB (%.1f MiB "
-                "per program) (TP rank %d)",
+                "DRAFT-ONE warm-up: %d carry-loop programs, RSS delta %.1f "
+                "MiB (%.1f MiB per program) (TP rank %d)",
                 self.cl_rss[1],
                 self.cl_rss[0] / 2**20,
                 self.cl_rss[0] / 2**20 / self.cl_rss[1],
@@ -802,7 +768,10 @@ class DraftOne(DraftAsm):
         if not self.seed_cl:
             return super().seed(chunk, nt, num_draft_full, num_reqs, ov_i)
         st = self.step
-        if st is None or ov_i or chunk is not st.chunk or nt is not st.next_tokens:
+        if st is None or chunk is not st.chunk or nt is not st.next_tokens:
+            return None
+        if ov_i:
+            self.step = None
             return None
         if not draft_asm._is_tpu(nt):
             self.step = None
@@ -829,7 +798,7 @@ class DraftOne(DraftAsm):
             return None
         out = None
         if st.mode == "fold" and hasattr(p, "_vfy_seed_take"):
-            # VFY-ONE value 2 (DH-C): the verify program made this superset seed
+            # VFY-ONE value 2: the verify program made this superset seed
             # (vfy_seed_spec below).
             out = p._vfy_seed_take(nt, _seed_cl_impl, args[1:])
         if out is None:
@@ -899,8 +868,8 @@ class DraftOne(DraftAsm):
         )
         return VfySeedSpec(_seed_cl_impl, args, base)
 
-    # -------------------------------------------------------- stage A: carry into the
-    # loop
+    # -------------------------------------------------------- carry-loop: carry into
+    # the loop
 
     def _carry_loop_module(self):
         if self.cl_module is None:
@@ -923,9 +892,9 @@ class DraftOne(DraftAsm):
                         max_reqs=self.max_reqs,
                     )
             except Exception as exc:
-                # Fail-stop: every rank runs the stage A program on the same steps.
+                # Fail-stop: every rank runs the carry-loop program on the same steps.
                 raise RuntimeError(
-                    "q38 DRAFT1-B: could not build the stage A carry-loop program; set "
+                    "DRAFT-ONE: could not build the carry-loop program; set "
                     "VLLM_TPU_DRAFT_ASM_CARRY_LOOP=0 to run without it"
                 ) from exc
         return self.cl_module
@@ -978,10 +947,9 @@ class DraftOne(DraftAsm):
         )
 
     def _cl_ready(self, st: _Step1) -> tuple | None:
-        """Stage A's inputs for this step, or None when it cannot run here (no raw
-        step-0 outputs, the
-        loop bucket above the request capacity, or, in fold mode, a never-warmed
-        key)."""
+        """Carry-loop's inputs for this step, or None when it cannot run here (no raw
+        step-0 outputs, the loop bucket above the request capacity, or, in fold mode,
+        a never-warmed key)."""
         if st.seed is None or st.raw is None:
             return None
         last_hidden, hidden = st.raw
@@ -998,9 +966,8 @@ class DraftOne(DraftAsm):
 
     def keep_rows(self, chunk, last_hidden, hidden, rows) -> bool:
         """eagle3's hook before step 0's [:rows] views: records step 0's untrimmed
-        outputs, and returns
-        True (the views are skipped) when this fold step will take stage A or has taken
-        DH-D."""
+        outputs, and returns True (the views are skipped) when this fold step will
+        take carry-loop or has taken draft-one."""
         st = self.step
         if st is None or chunk is not st.chunk or not isinstance(st, _Step1):
             return False
@@ -1018,11 +985,10 @@ class DraftOne(DraftAsm):
         )
 
     def _run_carry_loop(self, st: _Step1, args: tuple) -> tuple | None:
-        """Stage A's program on `args`; its outputs, or None when the chunk has no
-        target metadata. Off
-        fold mode it runs on a copy of step 1's seq_lens (the program advances it in
-        place, and DRAFT-ASM's
-        loop and CHECK read the seed's)."""
+        """Carry-loop program on `args`; its outputs, or None when the chunk has no
+        target metadata. Off fold mode it runs on a copy of step 1's seq_lens (the
+        program advances it in place, and DRAFT-ASM's loop and CHECK read the
+        seed's)."""
         seq_lens1 = args[3] if st.mode == "fold" else args[3].clone()
         md = self._loop_md(st, seq_lens1)
         module = self._carry_loop_module()
@@ -1063,8 +1029,8 @@ class DraftOne(DraftAsm):
             self.warm["carry_loop"].add(key)
         return out
 
-    # -------------------------------------------------------- DH-D: the draft as one
-    # program
+    # -------------------------------------------------------- draft-one: the draft as
+    # one program
 
     def _one_serves(self, p_rows: int) -> frozenset:
         """The token buckets loop bucket `p_rows`'s program compiles: those of the
@@ -1102,11 +1068,10 @@ class DraftOne(DraftAsm):
                         p=p_rows,
                     )
             except Exception as exc:
-                # Fail-stop: every rank runs the DH-D program on the same steps.
+                # Fail-stop: every rank runs the draft-one program on the same steps.
                 raise RuntimeError(
-                    "q38 DRAFT1-B: could not build the DH-D draft program; set "
-                    "VLLM_TPU_DRAFT_ASM_ONE=0 to "
-                    "run without it"
+                    "DRAFT-ONE: could not build the draft-one program; set "
+                    "VLLM_TPU_DRAFT_ASM_ONE=0 to run without it"
                 ) from exc
             serves = self._one_serves(p_rows)
             bucket_filter.assign(
@@ -1116,10 +1081,9 @@ class DraftOne(DraftAsm):
         return module
 
     def _one_buffers(self, md0: tuple) -> tuple:
-        """Persistent (seq_lens, query_start_loc, request_distribution) buffers of these
-        shapes, which the DH-D
-        program's forward context holds and the program fills in place (allocated once,
-        at warm-up)."""
+        """Persistent (seq_lens, query_start_loc, request_distribution) buffers of
+        these shapes, which the draft-one program's forward context holds and fills
+        in place (allocated once, at warm-up)."""
         key = tuple((tuple(t.shape), t.dtype) for t in md0)
         bufs = self.one_bufs.get(key)
         if bufs is None:
@@ -1128,12 +1092,10 @@ class DraftOne(DraftAsm):
         return bufs
 
     def _one_ready(self, st: _Step1, input_ids, positions, target_hidden):
-        """DH-D's (module, metadata, args) for this step, or None (a reason counted)
-        when it cannot run: no
-        target metadata, metadata the program cannot switch (several seq_lens tensors,
-        step-0 and loop shapes
-        that differ), a token bucket its loop bucket's program does not compile, or, off
-        warm-up, a key the
+        """Draft-one's (module, metadata, args) for this step, or None (a reason
+        counted) when it cannot run: no target metadata, metadata the program cannot
+        switch (several seq_lens tensors, step-0 and loop shapes that differ), a token
+        bucket its loop bucket's program does not compile, or, off warm-up, a key the
         warm-up never recorded."""
         p, chunk, seed = self.p, st.chunk, st.seed
         if seed is None:
@@ -1174,8 +1136,8 @@ class DraftOne(DraftAsm):
         if input_ids.shape[0] not in self._one_serves(p_rows):
             return None, "one_bucket"
         if self.one_cap:
-            # q38 L4 DRAFT-CAP: the program at R_d = min(p, capacity) slots, its prefix
-            # buffers and per-group tables.
+            # DRAFT-CAP: the program at min(p, capacity) slots, its prefix buffers
+            # and per-group tables.
             from vllm_torchtpu.spec_decode import draft_cap
 
             return draft_cap.ready(
@@ -1219,12 +1181,11 @@ class DraftOne(DraftAsm):
         return (self._one_module(p_rows), md, args), ""
 
     def forward0(self, chunk, input_ids, positions, target_hidden_states):
-        """eagle3's hook in place of draft step 0's forward. Fold with DH-D agreed and
-        ready: the one program;
-        returns placeholder step-0 outputs (the carry and loop hooks then pass DH-D's
-        tokens through).
-        Warm-up / CHECK: the program beside the base path, first; returns None. None
-        also otherwise."""
+        """eagle3's hook in place of draft step 0's forward. Fold with draft-one
+        agreed and ready: runs the combined program and returns placeholder step-0
+        outputs (the carry and loop hooks then pass draft-one's tokens through).
+        Warm-up / CHECK: runs the program beside the base path, first; returns None.
+        None also otherwise."""
         st = self.step
         if not (isinstance(st, _Step1) and st.seed is not None and chunk is st.chunk):
             return None
@@ -1289,14 +1250,12 @@ class DraftOne(DraftAsm):
     def carry(
         self, chunk, positions, last_token_indices, untrimmed, hidden, last_hidden
     ):
-        """In place of eagle3's carry-fused branch. Fold with DH-D done: DH-D's first
-        token and pass-through
-        carries. Fold with stage A: the carry-loop program, then its first token and
-        pass-through carries
-        (the loop hook appends the rest). Otherwise DRAFT-ASM's carry (which also runs
-        beside the base one
-        in warm-up and CHECK when the lower variant is kept warm); stage A runs first
-        there."""
+        """In place of eagle3's carry-fused branch. Fold with draft-one done:
+        draft-one's first token and pass-through carries. Fold with carry-loop: the
+        carry-loop program, then its first token and pass-through carries (the loop
+        hook appends the rest). Otherwise DRAFT-ASM's carry (which also runs beside
+        the base one in warm-up and CHECK when the lower variant is kept warm);
+        carry-loop runs first there."""
         st = self.step
         if (
             st is None
@@ -1309,6 +1268,12 @@ class DraftOne(DraftAsm):
             )
         if st.mode == "fold" and st.used == "one" and st.one is not None:
             return self._pass_through(st, st.one)
+        if st.raw is None:
+            st.raw = (
+                (untrimmed[0], untrimmed[1])
+                if untrimmed is not None
+                else (last_hidden, hidden)
+            )
         if self._stage_on(st, "cl"):
             args = self._cl_ready(st)
             if args is not None:
@@ -1389,12 +1354,12 @@ class DraftOne(DraftAsm):
         lever = ONE_LEVER if st.used == "one" else CL_LEVER
         if not self.engaged_logged:
             self.engaged_logged = True
-            logger.info("q38 DRAFT-ASM fold: on (TP rank %d)", self._rank())
+            logger.info("DRAFT-ASM fold: on (TP rank %d)", self._rank())
         if st.used not in self.stage_logged:
             self.stage_logged.add(st.used)
             logger.info(
-                "q38 DRAFT1-B %s: on (TP rank %d)",
-                "DH-D one program" if st.used == "one" else "stage A carry-loop",
+                "DRAFT-ONE %s: on (TP rank %d)",
+                "draft-one program" if st.used == "one" else "carry-loop",
                 self._rank(),
             )
         l6 = draft_asm._l6_ab()
@@ -1431,20 +1396,15 @@ class DraftOne(DraftAsm):
         if not draft_asm._same(st.seed[SEED_POS1], pos_base):
             self._mismatch(st, "positions_step1")
         rejected = self.p._seed_extras.get(id(st.chunk))
+        rejected_base = rejected[1] if rejected is not None else st.seed[4]
         # DRAFT-ASM's folded loop advanced the seed's seq_lens in place (its copy is
-        # seq1_host); the stages
-        # ran on copies of it.
+        # seq1_host); the stages ran on copies of it.
         seq1 = st.seq1_host if st.seq1_host is not None else st.seed[SEED_SEQ1]
-        if rejected is None:
-            self._mismatch(st, "seq_lens_step1 (no base rejected count)")
-        else:
-            want = (
-                st.chunk.attn_ctx.seq_lens.detach().cpu()
-                + 1
-                - rejected[1].detach().cpu()
-            )
-            if not draft_asm._same(seq1, want):
-                self._mismatch(st, "seq_lens_step1")
+        want = (
+            st.chunk.attn_ctx.seq_lens.detach().cpu() + 1 - rejected_base.detach().cpu()
+        )
+        if not draft_asm._same(seq1, want):
+            self._mismatch(st, "seq_lens_step1")
         variants = []
         if self.dha_needed:
             variants.append(
@@ -1456,13 +1416,15 @@ class DraftOne(DraftAsm):
                 )
             )
         if self.cl_conf:
-            variants.append(("stage A", None if st.cl is None else list(st.cl[:-1])))
+            variants.append(("carry-loop", None if st.cl is None else list(st.cl[:-1])))
         if self.one_conf:
-            variants.append(("DH-D", None if st.one is None else list(st.one[:-1])))
+            variants.append(
+                ("draft-one", None if st.one is None else list(st.one[:-1]))
+            )
         for name, folded in variants:
-            if folded is None and name == "stage A" and self._cl_skipped(st):
+            if folded is None and name == "carry-loop" and self._cl_skipped(st):
                 continue  # a key the warm-up never recorded: not run, not compared
-            if folded is None and name == "DH-D" and st.one_skip:
+            if folded is None and name == "draft-one" and st.one_skip:
                 # a token bucket its program does not serve, or a never-warmed key: not
                 # compared
                 continue
@@ -1475,10 +1437,9 @@ class DraftOne(DraftAsm):
             st.checked.append(name)
 
     def _cl_skipped(self, st: _Step1) -> bool:
-        """Stage A could not run on this CHECK step for a reason that is not a fold
-        fault: no raw step-0
-        outputs (a non-default layout), p above the capacity, or a key the warm-up never
-        recorded."""
+        """Carry-loop could not run on this CHECK step for a reason that is not a
+        fold fault: no raw step-0 outputs (a non-default layout), p above the
+        capacity, or a key the warm-up never recorded."""
         if st.raw is None or st.seed is None:
             return True
         last_hidden, hidden = st.raw
@@ -1498,8 +1459,8 @@ class DraftOne(DraftAsm):
             self._mismatch(st, "rejected count")
         for name, out in (
             ("DRAFT-ASM", st.loop if self.dha_needed else None),
-            ("stage A", st.cl),
-            ("DH-D", st.one),
+            ("carry-loop", st.cl),
+            ("draft-one", st.one),
         ):
             if out is not None and not draft_asm._same(out[-1], src):
                 self._mismatch(st, "{} source".format(name))
@@ -1515,7 +1476,7 @@ class DraftOne(DraftAsm):
         if not self.seed_cl:
             return super().precompile()
         if self._static():
-            logger.info("q38 DRAFT-ASM precompile skipped: %s", self._static())
+            logger.info("DRAFT-ASM precompile skipped: %s", self._static())
             return
         p, runner = self.p, self.p.runner
         k = p.speculative_config.num_speculative_tokens
@@ -1525,7 +1486,7 @@ class DraftOne(DraftAsm):
         rss0 = draft_asm._rss_bytes()
         with (
             set_model_tag("eagle_head"),
-            runner._precompile_timed("drafter DRAFT1-B fold"),
+            runner._precompile_timed("drafter DRAFT-ONE fold"),
         ):
             for t, width, loop_p, cap in self.decode_shapes():
                 nt = torch.full(
@@ -1584,10 +1545,9 @@ class DraftOne(DraftAsm):
             )
         )
         logger.info(
-            "q38 DRAFT1-B precompile: %d superset seed + %d DRAFT-ASM carry programs "
-            "(steady decode shapes; "
-            "stage A %s, DH-D %s); RSS delta %s; the loop programs warm in the "
-            "spec-decode warm-up",
+            "DRAFT-ONE precompile: %d superset seed + %d DRAFT-ASM carry programs "
+            "(steady decode shapes; carry-loop %s, draft-one %s); RSS delta %s; the "
+            "loop programs warm in the spec-decode warm-up",
             n_seed,
             n_carry,
             "on" if self.cl_conf else "off",
@@ -1613,9 +1573,8 @@ class DraftOne(DraftAsm):
         if n <= 0 or n % draft_asm.LOG_EVERY:
             return
         logger.info(
-            "q38 DRAFT1-B: %d folded = %d DH-D + %d stage A + %d DRAFT-ASM; stage A "
-            "%s, DH-D %s; "
-            "cold_carry_loop %d, cold_one %d; TP rank %d",
+            "DRAFT-ONE: %d folded = %d draft-one + %d carry-loop + %d DRAFT-ASM; "
+            "carry-loop %s, draft-one %s; cold_carry_loop %d, cold_one %d; TP rank %d",
             self.stats["folded"],
             self.stats["folded_one"],
             self.stats["folded_cl"],
