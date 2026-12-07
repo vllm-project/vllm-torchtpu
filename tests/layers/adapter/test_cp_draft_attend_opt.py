@@ -70,7 +70,7 @@ def _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank):
 @pytest.mark.parametrize("dcp", [2, 4])
 @pytest.mark.parametrize("raw", [False, True])
 @pytest.mark.parametrize("opt", ["pagemask", "pf3", "pagemask+pf3", "pagemask+pf4"])
-@pytest.mark.parametrize("reqs", [1, 2, 8])
+@pytest.mark.parametrize("reqs", [1, 2, 3, 5, 8])
 def test_opt_bitwise(dcp, raw, opt, reqs):
     window = 1024
     # Cached lengths: none, inside one page, inside the window, past it,
