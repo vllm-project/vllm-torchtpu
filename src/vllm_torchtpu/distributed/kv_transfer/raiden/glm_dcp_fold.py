@@ -737,12 +737,12 @@ def _fold_program(forms: tuple[PoolForm, ...], geom: FoldGeometry):
     torch.compile specializes it per bucket (the length of ``iota``); the
     table and row shapes are the same for every bucket.
     """
-    import torch
+    from vllm_torchtpu.compilation.decorators import tpu_compile
 
     ops = [_pool_fold_op(form, geom) for form in forms]
     _raise_recompile_limit()
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def run(pools, table, row, iota):
         operands = select_fold_operands(table, row, iota)
         marker = None

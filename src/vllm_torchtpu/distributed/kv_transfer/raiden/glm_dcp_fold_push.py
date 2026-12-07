@@ -452,7 +452,7 @@ def _push_fold_step_program(
     is donated to its op and written back with ``copy_``, as in
     ``glm_dcp_fold._fold_program``; torch.compile specializes it per bucket
     (the length of ``iota``)."""
-    import torch
+    from vllm_torchtpu.compilation.decorators import tpu_compile
 
     ops = [
         _push_pool_fold_op(
@@ -469,7 +469,7 @@ def _push_fold_step_program(
     gf._raise_recompile_limit()
     fold = geom.fold
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def run(pools, table, row, iota, coords):
         num_land, *rest = gl.select_lane_fold_operands(table, row, iota, fold)
         marker = num_land
