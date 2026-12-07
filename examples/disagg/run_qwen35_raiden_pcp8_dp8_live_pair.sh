@@ -93,14 +93,18 @@ Options:
   --kv-layout LAYOUT       NHD (default: token-major FA cache) or HND
                            (seq-along-lane: VLLM_KV_CACHE_LAYOUT=HND on both
                            roles). Under HND the fingerprinted kernel page is
-                           vLLM's kernel block size, which the non-PCP decode
-                           kernel caps at 256 while the PCP prefill kernel
-                           takes the largest supported divisor of the block
-                           size; pass a --block-size that is an odd multiple
-                           of 256 (4352 clears the 397B GDN floor of 4224) so
-                           both roles land on 256, and --interleave 256.
+                           vLLM's kernel block size, so both roles pin it to
+                           --interleave (tpu_kv_transfer.kernel_page_tokens
+                           in --additional-config). Unpinned, the PCP prefill
+                           kernel takes the largest supported divisor of the
+                           block size, while the non-PCP decode kernel caps
+                           it at 256 and the Qwen3.5 config hook sets 128 on
+                           a 397B decode. Pass a --block-size that is a
+                           multiple of --interleave (4352 clears the 397B GDN
+                           floor of 4224) and --interleave 128 or 256, the
+                           pages the decode kernel runs.
   --interleave TOKENS      Prefill cp_kv_cache_interleave_size (default: 256).
-                           Under HND it must equal the kernel page.
+                           Under HND it is also both roles' kernel page.
   --num-gpu-blocks-override N
                            vLLM --num-gpu-blocks-override for both roles when
                            --block-size is given (default: 64, the pinned
@@ -893,6 +897,13 @@ PY
     if ((NUM_GPU_BLOCKS_OVERRIDE > 0)); then
       common_args+=(--num-gpu-blocks-override "${NUM_GPU_BLOCKS_OVERRIDE}")
     fi
+  fi
+  # The seq-along-lane fingerprint pins the attention kernel page, and on
+  # their own the roles can pick different pages (see --kv-layout), which
+  # refuses every transfer, so both get the interleave as their page.
+  if [[ "${KV_LAYOUT}" == HND ]]; then
+    common_args+=(--additional-config
+      '{"tpu_kv_transfer": {"kernel_page_tokens": '"${INTERLEAVE}"'}}')
   fi
   # vLLM >= 0.32 serves /v1/completions/render (which the oracle and the
   # benchmark client use to tokenize prompts) only with --enable-scale-out.

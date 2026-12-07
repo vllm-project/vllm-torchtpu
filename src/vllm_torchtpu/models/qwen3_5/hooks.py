@@ -33,7 +33,9 @@ keeps main's behaviour.
   (see ``attention.kv_transfer_kernel_page``). A PCP prefill engine, an
   engine on another layout (whose page the transfer does not carry), an
   engine whose only connector offloads (``kv_both``, no peer) and other
-  checkpoints keep vLLM's page choice, as on main.
+  checkpoints keep vLLM's page choice, as on main. To pair a PCP prefill
+  engine with a decode engine that gets the default, give both engines the
+  same page explicitly.
 """
 
 from __future__ import annotations

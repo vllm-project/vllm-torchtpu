@@ -108,6 +108,10 @@ same page:
 Prefill (`kv_producer`) and decode (`kv_consumer`) engines of the
 `Qwen/Qwen3.5-397B-A17B` checkpoint shape (its BF16 and FP8 releases) with the
 seq-along-lane layout and no prefill context parallelism default to 128.
+A prefill engine with prefill context parallelism keeps vLLM's page, so when
+one feeds a decode engine of that checkpoint, give both engines the same page,
+as `examples/disagg/run_qwen35_raiden_pcp8_dp8_live_pair.sh` does with
+`--kv-layout HND`.
 
 ### Step 3: Launch Decode Instance (`kv_consumer`)
 

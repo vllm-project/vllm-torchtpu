@@ -26,7 +26,11 @@ destination"), which is what the pair below reproduces without the setting.
 
 import contextlib
 import copy
+import json
 import os
+import re
+import shlex
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -330,6 +334,50 @@ def test_pcp_prefill_and_its_decode_page_alike_on_mains_runs(monkeypatch):
         monkeypatch, 2304, kv_role="kv_consumer", shape=SHAPE_35B
     )
     assert prefill_page == decode_page == 256
+
+
+# The live pair script's HND mode (--kv-layout HND --block-size 4352): a PCP8
+# prefill engine and a TP1 or TP2 decode engine of Qwen3.5-397B-A17B-FP8, both
+# with 4352-token blocks.
+LIVE_PAIR_SCRIPT = (
+    Path(__file__).resolve().parents[2]
+    / "examples"
+    / "disagg"
+    / "run_qwen35_raiden_pcp8_dp8_live_pair.sh"
+)
+LIVE_PAIR_BLOCK = 4352
+
+
+def _live_pair_hnd_section(interleave):
+    """The tpu_kv_transfer section the live pair script adds to both roles'
+    arguments under --kv-layout HND, for --interleave `interleave`."""
+    match = re.search(
+        r'if \[\[ "\$\{KV_LAYOUT\}" == HND \]\]; then\n'
+        r"\s+common_args\+=\(--additional-config\s+(.+?)\)\n",
+        LIVE_PAIR_SCRIPT.read_text(),
+    )
+    assert match, "the script gives the two roles no common page under HND"
+    (value,) = shlex.split(match.group(1))
+    config = json.loads(value.replace("${INTERLEAVE}", str(interleave)))
+    return config["tpu_kv_transfer"]
+
+
+@pytest.mark.parametrize("interleave", [128, 256])
+def test_the_live_pair_scripts_hnd_legs_page_alike(monkeypatch, interleave):
+    """The hook pages a Qwen3.5-397B-A17B decode engine at 128 tokens but
+    leaves a PCP prefill engine to vLLM, which takes the largest page that
+    divides its block (256 for 4352 tokens), so the live pair script's HND
+    legs page apart unless both carry the same page. The script gives both
+    roles --interleave as their page."""
+    prefill = dict(kv_role="kv_producer", pcp=8)
+    decode = dict(kv_role="kv_consumer")
+    assert _kernel_page(monkeypatch, LIVE_PAIR_BLOCK, **prefill) == 256
+    assert _kernel_page(monkeypatch, LIVE_PAIR_BLOCK, **decode) == 128
+    section = _live_pair_hnd_section(interleave)
+    assert section == {"kernel_page_tokens": interleave}
+    for leg in (prefill, decode):
+        page = _kernel_page(monkeypatch, LIVE_PAIR_BLOCK, section=section, **leg)
+        assert page == interleave
 
 
 def _section(engine):
