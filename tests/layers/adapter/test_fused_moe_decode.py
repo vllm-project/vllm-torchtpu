@@ -101,7 +101,7 @@ class DeepseekV2MLP(torch.nn.Module):
         return torch.full_like(x, 10.0)
 
 
-def _glm_runner(mlp, *, n=2, h=256, i=128, e=4, dtype=torch.bfloat16):
+def _glm_runner(mlp, *, n=2, h=512, i=128, e=4, dtype=torch.bfloat16):
     """A GLM-5.2-like EP layer: ungated shared expert, routed_scaling_factor 2.5."""
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     qm._tpu_activation_str = "silu"
@@ -135,14 +135,14 @@ def test_glm_admission(monkeypatch):
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
     shared, expert_parallel, routed_scale = bridge._admit(
-        _glm_runner(DeepseekV2MLP(256, 128)), 2
+        _glm_runner(DeepseekV2MLP(512, 128)), 2
     )
     assert shared[4] is None and expert_parallel and routed_scale == 2.5
     # FP16 vLLM divides the shared output instead; an ungated MLP of another
     # class is not known to be gate_up -> SiluAndMul -> down.
-    fp16 = _glm_runner(DeepseekV2MLP(256, 128), dtype=torch.float16)
+    fp16 = _glm_runner(DeepseekV2MLP(512, 128), dtype=torch.float16)
     assert bridge._admit(fp16, 2) is None
-    other = DeepseekV2MLP(256, 128)
+    other = DeepseekV2MLP(512, 128)
     other.act_fn = torch.nn.GELU()
     assert bridge._admit(_glm_runner(other), 2) is None
 
@@ -155,7 +155,7 @@ def test_admission_declines_silu_bf16(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     runner._quant_method._tpu_activation_str = "silu_bf16"
     assert bridge._admit(runner, 2) is None
@@ -169,7 +169,7 @@ def test_admission_declines_topk_weights_float32(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     runner._quant_method._tpu_topk_weights_float32 = True
     assert bridge._admit(runner, 2) is None
 
@@ -182,7 +182,7 @@ def test_admission_declines_attention_narrower_than_mesh(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    assert bridge._admit(_glm_runner(DeepseekV2MLP(256, 128)), 2) is None
+    assert bridge._admit(_glm_runner(DeepseekV2MLP(512, 128)), 2) is None
 
 
 def test_glm_fallback_scales_routed_only(monkeypatch):
@@ -441,21 +441,169 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
     assert armed == [(runner.model, "target model")]
 
 
+def test_admit_tp1_single_rank(monkeypatch):
+    """A TP=1 non-EP FP8 MoE layer is admitted with n_ranks=1 when h % 512 == 0."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    runner = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
+    runner.moe_config.moe_parallel_config.use_ep = False
+    admitted = bridge._admit(runner, 1)
+    assert admitted is not None
+    shared, expert_parallel, routed_scale = admitted
+    assert shared[4] is None and not expert_parallel and routed_scale == 2.5
+
+
+@pytest.mark.parametrize(
+    ("n_ranks", "h"),
+    [(1, 256), (1, 768), (2, 256)],
+)
+def test_admission_declines_hidden_not_multiple_of_q_block(monkeypatch, n_ranks, h):
+    """The kernel quantizes hidden states in blocks of Q_BLOCK (512) columns;
+    _admit must decline hidden sizes that divide n_ranks * 128 but not 512 so
+    the layer stays on GMM instead of crashing at trace time."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
+    )
+    runner = _glm_runner(DeepseekV2MLP(h, 128), n=n_ranks, h=h)
+    runner.moe_config.moe_parallel_config.use_ep = False
+    assert bridge._admit(runner, n_ranks) is None
+
+
+def _make_single_rank_fake_runner():
+    """Minimal VllmMoERunner stand-in for single-rank TP=1 arming tests."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    class _FakeMoERunner(VllmMoERunner):
+        @property
+        def _quant_method(self):
+            return self._qm
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            base = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
+            base.moe_config.moe_parallel_config.use_ep = False
+            base.moe_config.moe_parallel_config.pcp_size = 1
+            base.moe_config.experts_per_token = 2
+            self.moe_config = base.moe_config
+            self._qm = base._quant_method
+            self.routed_experts = torch.nn.Module()
+            self.routed_experts.moe_config = base.moe_config
+            for attr in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale_inv",
+                "w2_weight_scale_inv",
+            ):
+                setattr(self.routed_experts, attr, getattr(base.routed_experts, attr))
+            self.routed_input_transform = None
+            self.routed_output_transform = None
+            self.routed_scaling_factor = 1.0
+            self.shared_expert_gate = None
+            self._shared_experts = base._shared_experts
+
+        def _select_forward(self):
+            return lambda *a, **k: None
+
+    return _FakeMoERunner()
+
+
+def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
+    """When build_ep_mesh() returns None at TP=1, arm_fused_moe_decode falls
+    back to build_single_rank_mesh() and uses mesh index 0."""
+    import vllm.distributed
+    from jax.sharding import Mesh
+
+    class _Dev:
+        id = 1
+        process_index = 0
+        device_kind = "TPU7x"
+
+    fake_mesh = Mesh(np.array([_Dev()]), axis_names=(EP_AXIS_NAME,))
+    model = torch.nn.ModuleList([_make_single_rank_fake_runner()])
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
+    monkeypatch.setattr(bridge, "build_single_rank_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_build_op", lambda *a, **k: "fake_op")
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_START", 0)
+    monkeypatch.setattr(bridge, "_RANK_BUFFER_INDEX", None)
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.moe_routing.get_experts_start", lambda _: 0
+    )
+
+    armed = bridge.arm_fused_moe_decode(model, "target model")
+    assert armed == 1
+    assert bridge._RANK_BUFFER_INDEX == 0
+    assert bridge._RANK_BUFFER.tolist() == [[0, 0]]
+    assert getattr(model[0]._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR) == "fake_op"
+
+
+def test_arm_fused_moe_decode_skips_when_single_rank_mesh_raises(monkeypatch, caplog):
+    """When build_single_rank_mesh() raises (e.g. global_device_id unavailable),
+    arm_fused_moe_decode catches it, logs 'not armed: no mesh', declines to arm,
+    and leaves ep_device_placement_key empty."""
+    import logging
+    from unittest.mock import Mock
+
+    from torch_tpu._internal.distributed import tpu_distributed
+    from vllm.distributed import parallel_state
+
+    import vllm_torchtpu.distributed.ep_mesh as ep_mesh
+
+    monkeypatch.setattr(ep_mesh, "_SINGLE_RANK_MESH_CACHE", {})
+    monkeypatch.setattr(ep_mesh, "_GATHERED_DEVICE_IDS", {})
+    monkeypatch.setattr(ep_mesh, "_PLACEMENT_KEY_READ", False)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        tpu_distributed,
+        "global_device_id",
+        Mock(side_effect=RuntimeError("PJRT not initialized")),
+    )
+    monkeypatch.setenv("FUSED_MOE_DECODE_KERNEL", "1")
+    monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
+    monkeypatch.setattr(bridge, "_check_same_arming_on_every_rank", lambda *a: None)
+
+    runner = _make_single_rank_fake_runner()
+    model = torch.nn.ModuleList([runner])
+    with caplog.at_level(logging.WARNING, logger=bridge.logger.name):
+        armed = bridge.arm_fused_moe_decode(model, "target model")
+
+    assert armed == 0
+    assert "Fused MoE decode kernel not armed: no mesh" in caplog.text
+    assert "PJRT not initialized" in caplog.text
+    assert ep_mesh.ep_device_placement_key() == ()
+    assert not hasattr(runner._quant_method, bridge.FUSED_MOE_DECODE_OP_ATTR)
+
+
 def test_shared_slice_declines_bias_and_reduce_results(monkeypatch):
     import vllm.distributed
 
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    mlp_bias = DeepseekV2MLP(256, 128)
-    mlp_bias.down_proj.bias = torch.zeros(256)
+    mlp_bias = DeepseekV2MLP(512, 128)
+    mlp_bias.down_proj.bias = torch.zeros(512)
     assert bridge._admit(_glm_runner(mlp_bias), 2) is None
 
-    mlp_gate_up_bias = DeepseekV2MLP(256, 128)
+    mlp_gate_up_bias = DeepseekV2MLP(512, 128)
     mlp_gate_up_bias.gate_up_proj.bias = torch.zeros(256)
     assert bridge._admit(_glm_runner(mlp_gate_up_bias), 2) is None
 
-    mlp_reduced = DeepseekV2MLP(256, 128)
+    mlp_reduced = DeepseekV2MLP(512, 128)
     mlp_reduced.down_proj.reduce_results = True
     assert bridge._admit(_glm_runner(mlp_reduced), 2) is None
 
@@ -469,7 +617,7 @@ def test_admission_declines_hash_routing(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     runner.routed_experts.hash_indices_table = torch.zeros((16, 2), dtype=torch.int32)
     assert bridge._admit(runner, 2) is None
@@ -487,7 +635,7 @@ def test_admission_declines_adaptive_and_fused_ep(monkeypatch, kernel):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     if kernel == "adaptive":
         runner._quant_method._use_adaptive_fused_moe = True
@@ -514,16 +662,16 @@ def test_admission_declines_hidden_dim_padding_and_transforms(monkeypatch, case)
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
-    runner.moe_config.hidden_dim = 256
-    for unpadded in (None, 0, 256):
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
+    runner.moe_config.hidden_dim = 512
+    for unpadded in (None, 0, 512):
         runner.moe_config.hidden_dim_unpadded = unpadded
         assert bridge._admit(runner, 2) is not None
 
     if case == "hidden_dim_padded":
-        runner.moe_config.hidden_dim = 384
+        runner.moe_config.hidden_dim = 640
     elif case == "hidden_dim_unpadded_mismatch":
-        runner.moe_config.hidden_dim_unpadded = 192
+        runner.moe_config.hidden_dim_unpadded = 384
     elif case == "has_unpadded_output":
         monkeypatch.setattr(
             VllmFp8MoEMethodTPU, "has_unpadded_output", property(lambda self: True)
@@ -877,7 +1025,7 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
         lambda *a, **k: built_calls.append((a, k)) or _DECODE_UNGATED_OP,
     )
 
-    mlp = DeepseekV2MLP(256, 128)
+    mlp = DeepseekV2MLP(512, 128)
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     qm._tpu_activation_str = "silu"
     qm._tpu_topk_weights_float32 = False
@@ -892,8 +1040,8 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
     runner.moe_config = SimpleNamespace(
         moe_parallel_config=par,
         in_dtype=torch.bfloat16,
-        hidden_dim=256,
-        hidden_dim_unpadded=256,
+        hidden_dim=512,
+        hidden_dim_unpadded=512,
         skip_final_all_reduce=False,
         experts_per_token=8,
         num_experts=8,
@@ -904,10 +1052,10 @@ def test_arm_static_dispatch_preserves_shared_experts_and_scaling(monkeypatch, c
         quant_method=qm,
         moe_config=runner.moe_config,
         global_num_experts=8,
-        w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-        w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
+        w13_weight=torch.zeros((4, 512, 256), dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros((4, 128, 512), dtype=torch.float8_e4m3fn),
         w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
+        w2_weight_scale_inv=torch.ones((4, 1, 1, 512)),
         _experts_start=torch.tensor(0, dtype=torch.int32),
     )
     runner.routed_input_transform = None
@@ -970,7 +1118,7 @@ def test_arm_and_forward_declines_when_moe_owns_collectives(monkeypatch, flag):
         lambda *a, **k: built_calls.append((a, k)) or _DECODE_UNGATED_OP,
     )
 
-    mlp = DeepseekV2MLP(256, 128)
+    mlp = DeepseekV2MLP(512, 128)
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     qm._tpu_activation_str = "silu"
     qm._tpu_topk_weights_float32 = False
@@ -984,8 +1132,8 @@ def test_arm_and_forward_declines_when_moe_owns_collectives(monkeypatch, flag):
     runner.moe_config = SimpleNamespace(
         moe_parallel_config=par,
         in_dtype=torch.bfloat16,
-        hidden_dim=256,
-        hidden_dim_unpadded=256,
+        hidden_dim=512,
+        hidden_dim_unpadded=512,
         skip_final_all_reduce=False,
         experts_per_token=8,
         num_experts=8,
@@ -996,10 +1144,10 @@ def test_arm_and_forward_declines_when_moe_owns_collectives(monkeypatch, flag):
         quant_method=qm,
         moe_config=runner.moe_config,
         global_num_experts=8,
-        w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-        w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
+        w13_weight=torch.zeros((4, 512, 256), dtype=torch.float8_e4m3fn),
+        w2_weight=torch.zeros((4, 128, 512), dtype=torch.float8_e4m3fn),
         w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-        w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
+        w2_weight_scale_inv=torch.ones((4, 1, 1, 512)),
         _experts_start=torch.tensor(0, dtype=torch.int32),
     )
     runner.routed_input_transform = None
@@ -1522,8 +1670,8 @@ def test_upstream_forward_signature_canary(monkeypatch):
         runner.moe_config = SimpleNamespace(
             moe_parallel_config=par,
             in_dtype=torch.bfloat16,
-            hidden_dim=256,
-            hidden_dim_unpadded=256,
+            hidden_dim=512,
+            hidden_dim_unpadded=512,
             skip_final_all_reduce=False,
             experts_per_token=8,
             num_experts=8,
@@ -1534,10 +1682,10 @@ def test_upstream_forward_signature_canary(monkeypatch):
             quant_method=qm,
             moe_config=runner.moe_config,
             global_num_experts=8,
-            w13_weight=torch.zeros((4, 256, 256), dtype=torch.float8_e4m3fn),
-            w2_weight=torch.zeros((4, 128, 256), dtype=torch.float8_e4m3fn),
+            w13_weight=torch.zeros((4, 512, 256), dtype=torch.float8_e4m3fn),
+            w2_weight=torch.zeros((4, 128, 512), dtype=torch.float8_e4m3fn),
             w13_weight_scale_inv=torch.ones((4, 1, 1, 256)),
-            w2_weight_scale_inv=torch.ones((4, 1, 1, 256)),
+            w2_weight_scale_inv=torch.ones((4, 1, 1, 512)),
             _experts_start=torch.tensor(0, dtype=torch.int32),
             register_buffer=lambda *a, **k: None,
         )
@@ -1545,7 +1693,7 @@ def test_upstream_forward_signature_canary(monkeypatch):
         runner.routed_output_transform = None
         runner.routed_scaling_factor = 2.5
         runner.shared_expert_gate = None
-        runner._shared_experts = SimpleNamespace(_layer=DeepseekV2MLP(256, 128))
+        runner._shared_experts = SimpleNamespace(_layer=DeepseekV2MLP(512, 128))
         model = torch.nn.Module()
         model.add_module("runner", runner)
         return model
