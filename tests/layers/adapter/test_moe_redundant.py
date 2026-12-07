@@ -641,3 +641,165 @@ def test_kernels_map_large_batches_to_native_copies():
     table = jnp.asarray(rx.copies_table(plan).numpy())
     old = replica_assign(jnp.asarray(ids), table, ep=8, slots=plan.slots_total)
     assert np.asarray(old).reshape(-1).tolist() == want
+
+
+# --------------------------------------------------------------------------
+# Augmenting paths after the moves walk (TPU_MOE_REPLICA_MOVES_REFINE)
+# --------------------------------------------------------------------------
+
+
+def _moves_refine_rule(ids, plan, rounds, depth=3):
+    """Independent restatement: the moves walk, then per round a search from
+    the first busiest rank A through touched copies (``depth`` in-place passes
+    over the copies in move order), and the copies on the path to the first
+    reached rank with load <= max - 2 switch."""
+    local, ep, slots = plan.local_native, plan.ep, plan.slots
+    hit = {e for e in ids.reshape(-1).tolist() if e >= 0}
+    load = [0] * ep
+    for e in hit:
+        load[e // local] += 1
+    order = [r * slots + j for j in range(slots) for r in range(ep)]
+    exp = [plan.rep_logical[i] for i in order]
+    home = [e // local for e in exp]
+    alt = [plan.alt_rank(i) for i in order]
+    on = [False] * len(order)
+    for c, e in enumerate(exp):
+        if e in hit and load[home[c]] > load[alt[c]] + 1:
+            load[home[c]] -= 1
+            load[alt[c]] += 1
+            on[c] = True
+    for _ in range(rounds):
+        m = max(load)
+        a = load.index(m)
+        reach, pred = [False] * ep, [-1] * ep
+        reach[a] = True
+        for _ in range(depth):
+            for c, e in enumerate(exp):
+                cur, oth = (alt[c], home[c]) if on[c] else (home[c], alt[c])
+                if e in hit and reach[cur] and not reach[oth]:
+                    reach[oth], pred[oth] = True, c
+        end = next((b for b in range(ep) if reach[b] and load[b] <= m - 2), -1)
+        if end < 0:
+            continue
+        v = end
+        while v != a:
+            c = pred[v]
+            v = alt[c] if on[c] else home[c]
+            on[c] = not on[c]
+        load[a] -= 1
+        load[end] += 1
+    pick = {e: plan.native_physical(e) for e in range(plan.num_logical)}
+    for c, i in enumerate(order):
+        if on[c]:
+            pick[exp[c]] = plan.alt_physical(i)
+    pick[-1] = -1
+    return np.vectorize(pick.get)(ids)
+
+
+def _check_moves_refine(ids, plan, refine):
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_moves
+
+    moves = jnp.asarray(rx.moves_tensor(plan).numpy())
+    kw = dict(num_experts=plan.num_logical, ep=plan.ep, local=plan.local_native,
+              slots=plan.slots_total)
+    want = _moves_refine_rule(ids, plan, refine)
+    host = np.asarray(replica_moves(jnp.asarray(ids), moves, refine=refine, **kw))
+    np.testing.assert_array_equal(host, want)
+    p2l = np.array(plan.physical_to_logical() + [-1])
+    np.testing.assert_array_equal(p2l[host], ids)
+    for e in set(ids.reshape(-1).tolist()) - {-1}:
+        assert len(set(host[ids == e].tolist())) == 1
+    if (ids >= 0).any():
+        walk = np.asarray(replica_moves(jnp.asarray(ids), moves, **kw))
+        assert _max_load(host, plan.slots_total) <= _max_load(walk, plan.slots_total)
+    try:
+        got = replica_moves(jnp.asarray(ids), moves, refine=refine, interpret=True, **kw)
+    except Exception as exc:  # pragma: no cover - no Pallas interpreter here
+        pytest.skip(f"pallas interpret unavailable: {exc}")
+    np.testing.assert_array_equal(np.asarray(got), want)
+    return host
+
+
+@pytest.mark.parametrize(
+    "tokens,slots,padded,refine",
+    [(1, 1, 0, 1), (8, 2, 0, 2), (24, 4, 8, 2), (96, 2, 16, 1), (96, 2, 0, 4), (512, 2, 0, 2)],
+)
+def test_moves_refine_matches_rule_and_keeps_experts_whole(tokens, slots, padded, refine):
+    plan = rx.compute_placement(128, 8, slots, list(range(0, 48, 2)))
+    rng = np.random.default_rng(tokens + refine)
+    hot = [rng.choice(48, 2, replace=False) for _ in range(tokens)]
+    cold = [rng.choice(80, 2, replace=False) + 48 for _ in range(tokens)]
+    ids = np.concatenate([np.stack(hot), np.stack(cold)], axis=1).astype(np.int32)
+    if padded:
+        ids[-padded:] = -1
+    _check_moves_refine(ids, plan, refine)
+
+
+def test_moves_refine_finds_a_three_copy_chain():
+    # EP4, 4 experts/rank, 1 copy/rank. Copies: e0 (rank 0) on rank 1, e4
+    # (rank 1) on rank 2, e8 (rank 2) on rank 3, e12 (rank 3) on rank 0.
+    plan = rx.explicit_placement(16, 4, 1, [12, 0, 4, 8])
+    # Loads 4, 3, 3, 2: no copy's rank is two below its home, so the walk moves
+    # nothing; only the path e0 -> r1, e4 -> r2, e8 -> r3 lowers rank 0.
+    ids = np.array([[0, 1, 2, 3], [4, 5, 6, -1], [8, 9, 10, -1], [13, 14, -1, -1]], np.int32)
+    walk = _moves_refine_rule(ids, plan, 0)
+    assert _max_load(walk, plan.slots_total) == 4
+    got = _check_moves_refine(ids, plan, 1)
+    assert _max_load(got, plan.slots_total) == 3
+    p2l = np.array(plan.physical_to_logical() + [-1])
+    assert {int(got[0, 0]) // plan.slots_total, int(got[1, 0]) // plan.slots_total,
+            int(got[2, 0]) // plan.slots_total} == {1, 2, 3}
+    np.testing.assert_array_equal(p2l[got], ids)
+
+
+@pytest.mark.parametrize("tokens", [16, 32, 48, 96, 128])
+def test_moves_refine_c32_served_placement(tokens):
+    """The served c32 config: 128 experts, EP8, top-4, builtin
+    minimax_m31_agentx_perm_rx2 (2 copies per rank), refine 2, every layer."""
+    src = rx._load_source("builtin:minimax_m31_agentx_perm_rx2")
+    keys = [k for k in src if k.startswith("L")]
+    assert len(keys) == 57
+    rng = np.random.default_rng(tokens)
+    gains = 0
+    for key in keys[:: 7]:
+        plan = rx.explicit_placement(128, 8, 2, src[key]["rep"])
+        # Popular experts concentrated on a few ranks, as on the served trace.
+        pop = rng.dirichlet(np.full(128, 0.3))
+        ids = np.stack([rng.choice(128, 4, replace=False, p=pop) for _ in range(tokens)]).astype(np.int32)
+        got = _check_moves_refine(ids, plan, 2)
+        gains += _max_load(_moves_refine_rule(ids, plan, 0), plan.slots_total) - _max_load(got, plan.slots_total)
+    assert gains >= 0
+
+
+def test_moves_refine_zero_is_the_walk():
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_moves
+
+    plan = rx.compute_placement(128, 8, 2, list(range(0, 48, 2)))
+    rng = np.random.default_rng(3)
+    ids = rng.integers(-1, 128, size=(48, 4)).astype(np.int32)
+    moves = jnp.asarray(rx.moves_tensor(plan).numpy())
+    kw = dict(num_experts=128, ep=8, local=plan.local_native, slots=plan.slots_total)
+    a = np.asarray(replica_moves(jnp.asarray(ids), moves, refine=0, **kw))
+    np.testing.assert_array_equal(a, _moves_rule(ids, plan))
+
+
+def test_moves_refine_env_reaches_the_op(monkeypatch):
+    import importlib
+
+    from vllm_torchtpu import envs
+
+    for env, val in (("VLLM_TPU_MOE_REDUNDANT_EXPERTS", "2"),
+                     ("TPU_MOE_REPLICA_ASSIGN_MOVES", "1"),
+                     ("TPU_MOE_REPLICA_MOVES_REFINE", "2")):
+        monkeypatch.setenv(env, val)
+    try:
+        assert envs.TPU_MOE_REPLICA_MOVES_REFINE == 2
+        mod = importlib.reload(rx)
+        assert mod.MOVES and mod.MOVES_REFINE == 2
+        monkeypatch.setenv("TPU_MOE_REPLICA_ASSIGN_MOVES", "0")
+        assert importlib.reload(rx).MOVES_REFINE == 0
+    finally:
+        monkeypatch.undo()
+        importlib.reload(rx)
