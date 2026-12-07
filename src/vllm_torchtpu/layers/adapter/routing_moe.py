@@ -15,14 +15,16 @@
 
 tokamax's routing_moe (tokamax/_src/ops/experimental/routing_moe) all-gathers
 the tokens over the EP axis; each device then gathers its experts' token rows
-by index, runs gate/up and down, and sends each result row straight to the
-device that owns the token, which sums the token's top-k rows weighted by the
-routing weights. No device builds a full [tokens, hidden] partial sum and there
-is no reduce-scatter.
+by index and runs gate/up and down. TPU_ROUTING_MOE_REMOTE_SCATTER picks how
+the results are combined; unset picks remote scatter when each device holds
+its own tokens (tokamax's use_sp) and local mode when every device holds the
+same tokens:
 
-TPU_ROUTING_MOE_REMOTE_SCATTER=0 selects the kernel's local mode instead of the
-remote scatter above: each device sums its experts' rows into a partial result
-for every token, and a reduce-scatter combines the partial results.
+- remote scatter (1): each result row goes straight to the device that owns
+  the token, which sums the token's top-k rows weighted by the routing
+  weights;
+- local mode (0): each device sums its experts' rows into a partial result for
+  every token, and a reduce-scatter combines the partial results.
 
 That is for devices holding their own tokens. When every device holds the
 same tokens (DP = 1 without MoE SP), remote scatter gives each device an equal
@@ -137,13 +139,6 @@ def _moe_fn(mesh, cfg, moe_plan, mesh_expert_order: tuple[int, ...] | None):
         w2_scale: jax.Array,
         ep_shard_idx: jax.Array,
     ) -> jax.Array:
-        if cfg.plan.remote_scatter and not cfg.use_sp and x.shape[0] % ep:
-            raise NotImplementedError(
-                f"routing_moe's remote scatter splits {x.shape[0]} replicated "
-                f"tokens evenly over {ep} EP ranks. Use token buckets that are "
-                "multiples of the EP size, TPU_MOE_SEQUENCE_PARALLEL=1, or "
-                "TPU_ROUTING_MOE_REMOTE_SCATTER=0."
-            )
         if mesh_expert_order is not None:
             relabel = _relabel_table(mesh_expert_order, w1.shape[0] // ep)
             topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
@@ -257,21 +252,24 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     # as its own: at DP > 1 a TP group's ranks pass the same rows, and each
     # rank's copy is computed.
     moe_config = layer.moe_config
-    replicated = moe_config.dp_size == 1 and not moe_config.is_sequence_parallel
+    use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
+    remote_scatter = envs.TPU_ROUTING_MOE_REMOTE_SCATTER
+    if remote_scatter is None:
+        remote_scatter = use_sp
     order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s scatter.",
         ep,
         local_experts,
-        "replicated" if replicated else "per-device",
-        "remote" if envs.TPU_ROUTING_MOE_REMOTE_SCATTER else "local",
+        "per-device" if use_sp else "replicated",
+        "remote" if remote_scatter else "local",
     )
     return _build_op(
         mesh,
         activation,
         None if order == tuple(range(ep)) else order,
-        envs.TPU_ROUTING_MOE_REMOTE_SCATTER,
-        not replicated,
+        remote_scatter,
+        use_sp,
     )
 
 

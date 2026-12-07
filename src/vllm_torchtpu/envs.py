@@ -114,7 +114,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
-    TPU_ROUTING_MOE_REMOTE_SCATTER: bool = True
+    TPU_ROUTING_MOE_REMOTE_SCATTER: bool | None = None
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -910,8 +910,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
     # routing_moe sends each result row straight to the token's device (1), or
-    # sums partial results per device and reduce-scatters them (0).
-    "TPU_ROUTING_MOE_REMOTE_SCATTER": env_bool("TPU_ROUTING_MOE_REMOTE_SCATTER", True),
+    # sums partial results per device and reduces them (0). Unset picks remote
+    # scatter when each device holds its own tokens.
+    "TPU_ROUTING_MOE_REMOTE_SCATTER": env_optional_bool(
+        "TPU_ROUTING_MOE_REMOTE_SCATTER"
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

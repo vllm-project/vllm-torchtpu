@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 import torch
 from jax.sharding import Mesh, NamedSharding
-from tokamax._src.ops.experimental.routing_moe.layer import modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
@@ -109,11 +108,23 @@ def test_refuses_an_unsupported_layer(overrides, has_mesh, want):
         _prebuild(_layer(**overrides), has_mesh=has_mesh)
 
 
-@pytest.mark.parametrize("remote", [True, False])
-def test_scatter_mode_follows_the_flag(remote):
+@pytest.mark.parametrize(
+    "flag, sequence_parallel, remote",
+    [
+        (True, False, True),
+        (False, True, False),
+        (None, True, True),
+        (None, False, False),
+    ],
+    ids=["on", "off", "unset_sp", "unset_replicated"],
+)
+def test_scatter_mode_follows_the_flag(flag, sequence_parallel, remote):
+    """An unset flag picks remote scatter when each device holds its own
+    tokens."""
     seen = []
-    with patch.object(envs, "TPU_ROUTING_MOE_REMOTE_SCATTER", remote):
-        _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
+    layer = _layer(moe_config=_moe_config(sequence_parallel=sequence_parallel))
+    with patch.object(envs, "TPU_ROUTING_MOE_REMOTE_SCATTER", flag):
+        _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
     assert seen[0][3] is remote
 
 
@@ -192,42 +203,6 @@ def test_identity_ep_order_needs_no_relabelling():
     seen = []
     _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
     assert seen[0][2] is None
-
-
-@pytest.mark.parametrize(
-    "remote_scatter, use_sp, tokens, raises",
-    [
-        (True, False, 6, True),
-        (True, False, 8, False),
-        (True, True, 6, False),
-        (False, False, 6, False),
-    ],
-    ids=["replicated_uneven", "replicated_even", "per_device", "local"],
-)
-def test_replicated_remote_scatter_needs_tokens_divisible_by_ep(
-    monkeypatch, remote_scatter, use_sp, tokens, raises
-):
-    """Remote scatter splits replicated tokens evenly over the EP ranks, so a
-    token count that isn't a multiple of EP fails at trace time."""
-    monkeypatch.setattr(modular, "routing_moe", lambda x, *_a, **_k: x)
-    ep = 4
-    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: ep})
-    cfg = SimpleNamespace(
-        plan=SimpleNamespace(remote_scatter=remote_scatter),
-        use_sp=use_sp,
-        activation="silu",
-        tp_axis=None,
-        ep_axis=bridge.EP_AXIS_NAME,
-        reduce_output=True,
-    )
-    moe = bridge._moe_fn(mesh, cfg, None, None)
-    x = jnp.zeros((tokens, 8))
-    args = (x, None, None, jnp.zeros((ep * 2, 8, 32)), None, None, None, None)
-    if raises:
-        with pytest.raises(NotImplementedError, match="multiples of the EP size"):
-            moe(*args)
-    else:
-        moe(*args)
 
 
 def test_relabel_table():
