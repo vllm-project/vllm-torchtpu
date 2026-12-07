@@ -4803,7 +4803,9 @@ class TPUModelRunner(GPUModelRunner):
                             logits_indices.shape[0],
                         )
                     elif split_head and self._verify_split_head_applies(
-                        spec_decode_metadata
+                        spec_decode_metadata,
+                        hidden_states.shape[0],
+                        logits_indices.shape[0],
                     ):
                         assert spec_decode_metadata is not None
                         logits = self._verify_split_logits(
@@ -5387,11 +5389,23 @@ class TPUModelRunner(GPUModelRunner):
             and not self._min_tokens.any_in(self.input_batch.req_id_to_index)
         )
 
-    def _verify_split_head_applies(self, md: SpecDecodeMetadata | None) -> bool:
-        """Whether this verify chunk's rows divide over the TP ranks."""
+    def _verify_split_head_applies(
+        self,
+        md: SpecDecodeMetadata | None,
+        hidden_rows: int,
+        logits_rows: int,
+    ) -> bool:
+        """Whether this verify chunk's rows divide over the TP ranks, at a
+        shape `_precompile_split_verify` warmed: a decode-only chunk, whose
+        hidden rows, logits rows and target rows are one bucket. A mixed
+        step (a prefill tail in the token bucket, e.g. 95 tokens in the 96
+        bucket over 56 verify rows) keeps the gathered head, which is warmed
+        at every (token bucket, logits rows) pair; the split head there would
+        compile a new graph mid-serving (fatal under skip_guard_eval)."""
         if md is None or self.rejection_sampler is None:
             return False
-        return self._verify_rows_split(md.target_logits_indices.shape[0])
+        rows = md.target_logits_indices.shape[0]
+        return hidden_rows == logits_rows == rows and self._verify_rows_split(rows)
 
     def _verify_rows_split(self, rows: int) -> bool:
         """Whether the rejection sampler splits a verify of ``rows`` rows
