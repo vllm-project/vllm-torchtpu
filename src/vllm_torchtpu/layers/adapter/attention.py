@@ -1191,6 +1191,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_head_replicas: int,
         max_query_len: int,
         uniform_blocks: bool = False,
+        rank_buffer: torch.Tensor | None = None,
     ) -> None:
         """Keep this (drafter, sliding-window) layer's KV DCP-sharded like the
         target's (`cp_draft_attention`) instead of whole on every rank.
@@ -1198,15 +1199,22 @@ class PallasAttentionBackendImpl(AttentionImpl):
         per request (`cp_draft_attention.attend_cached`).
 
         The rank is a buffer of `layer`, so every rank traces one program.
+        ``rank_buffer``: another draft layer's ``draft_dcp_rank`` to share, so
+        the compiled draft step holds one rank input and XLA computes the
+        layers' identical window page lists once.
         """
         if self.sliding_window is None:
             raise NotImplementedError("sharded draft DCP needs a sliding-window layer")
         self.kv_replicated_over_dcp = True
-        layer.register_buffer(
-            "draft_dcp_rank",
-            torch.tensor([dcp_rank], dtype=torch.int32, device=layer._k_scale.device),
-            persistent=False,
-        )
+        if rank_buffer is None:
+            rank_buffer = torch.tensor(
+                [dcp_rank], dtype=torch.int32, device=layer._k_scale.device
+            )
+        elif int(rank_buffer[0]) != dcp_rank:
+            raise ValueError(
+                f"rank_buffer holds {rank_buffer.tolist()}, not {dcp_rank}"
+            )
+        layer.register_buffer("draft_dcp_rank", rank_buffer, persistent=False)
         quantized = bool(self.kv_cache_quantized_dtype)
         k_scale = layer._k_scale_float if quantized else None
         v_scale = layer._v_scale_float if quantized else None
