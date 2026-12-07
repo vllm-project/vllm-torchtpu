@@ -240,7 +240,13 @@ def test_candidates_dcp_routes_prefill_classes(monkeypatch):
         jnp.array([0, 0, 1], jnp.int32),
     )
     kw = dict(block_size=BLOCK_SIZE, topk=TOPK, init_blocks=1, local_blocks=2)
-    for depth, want in ((6, msa_dcp._prefill_candidates), (0, msa_dcp.local_candidates)):
+    monkeypatch.setattr(
+        msa_dcp.envs, "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX", 65536
+    )
+    for depth, want in (
+        (6, msa_dcp._prefill_candidates),
+        (0, msa_dcp.local_candidates),
+    ):
         monkeypatch.setattr(
             msa_dcp.envs, "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS", depth
         )
@@ -248,3 +254,76 @@ def test_candidates_dcp_routes_prefill_classes(monkeypatch):
         assert seen["candidates"].func is want
         if depth:
             assert seen["candidates"].keywords["depth"] == depth
+            assert seen["candidates"].keywords["min_ctx"] == 65536
+
+
+def _gated(scores, pos, min_ctx, live_rows=None, mark=False):
+    """`_prefill_candidates` with the ctx gate; ``mark`` offsets the slot
+    kernel's scores by +1 so the output shows which branch ran."""
+    kw = dict(
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        init_blocks=1,
+        local_blocks=2,
+        rank=1,
+        dcp=4,
+        interpret=True,
+    )
+    real = msa_dcp.prefill_slot_candidates
+
+    def marked(*a, **k):
+        sc, bl = real(*a, **k)
+        return sc + 1.0, bl
+
+    lr = None if live_rows is None else jnp.int32(live_rows)
+    with mock.patch.object(
+        msa_dcp, "prefill_slot_candidates", marked if mark else real
+    ):
+        out = msa_dcp._prefill_candidates(
+            jnp.asarray(np.ascontiguousarray(scores.T)),
+            jnp.asarray(pos),
+            depth=6,
+            min_ctx=min_ctx,
+            live_rows=lr,
+            **kw,
+        )
+    return np.asarray(msa_dcp.pack_candidates(*out))
+
+
+@pytest.mark.parametrize("live_rows", [None, 130])
+def test_ctx_gate_picks_the_branch_by_the_longest_live_row(live_rows):
+    """Below `min_ctx` the served kernel runs, at or above it the slot
+    lists; padded rows past `live_rows` do not open the gate."""
+    scores, pos = _inputs(256, 128, dcp=4, seed=11)
+    pos = np.minimum(pos, 4000).astype(np.int32)
+    rows = 256 if live_rows is None else live_rows
+    _, base = _both(
+        scores, pos, 6, live_rows=live_rows, init_blocks=1, local_blocks=2,
+        rank=1, dcp=4,
+    )  # fmt: skip
+    top = int(pos[:rows].max())
+    below = _gated(scores, pos, top + 1, live_rows, mark=True)
+    np.testing.assert_array_equal(
+        below[:rows].view(np.uint32), base[:rows].view(np.uint32)
+    )
+    at = _gated(scores, pos, top, live_rows, mark=True)
+    finite = np.isfinite(base[:rows, :TOPK])
+    np.testing.assert_array_equal(
+        at[:rows, :TOPK][finite], base[:rows, :TOPK][finite] + 1
+    )
+    if live_rows is not None:
+        far = pos.copy()
+        far[live_rows:] = 10**6  # padded rows only
+        pad = _gated(scores, far, top + 1, live_rows, mark=True)
+        np.testing.assert_array_equal(
+            pad[:rows].view(np.uint32), base[:rows].view(np.uint32)
+        )
+
+
+@pytest.mark.parametrize("min_ctx", [0, 1, 1 << 30])
+def test_ctx_gate_is_bitwise_either_way(min_ctx):
+    """Unmarked: every gate setting returns the served candidates."""
+    scores, pos = _inputs(300, 256, dcp=4, seed=12, crowd=True)
+    _, base = _both(scores, pos, 6, init_blocks=1, local_blocks=2, rank=1, dcp=4)
+    got = _gated(scores, pos, min_ctx)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
