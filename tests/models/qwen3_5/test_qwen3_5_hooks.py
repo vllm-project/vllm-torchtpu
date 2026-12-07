@@ -209,6 +209,22 @@ def test_unknown_setting_fails_at_engine_start():
         _run_hook(_vllm_config(additional={"qwen3_5": {"typo": True}}))
 
 
+@pytest.mark.parametrize("field", ["num_experts", "hidden_size", "num_hidden_layers"])
+def test_a_text_config_without_a_shape_field_fails_at_engine_start(field):
+    """The kernel page default reads the shape fields directly, so on a KV
+    producer or consumer a text config that lacks one (an upstream rename)
+    fails at engine start instead of silently keeping vLLM's page on the
+    calibrated checkpoint. An engine without KV transfer never reads them."""
+    for kv_role in ("kv_producer", "kv_consumer"):
+        cfg = _vllm_config(kv_role=kv_role)
+        delattr(cfg.model_config.hf_text_config, field)
+        with pytest.raises(AttributeError, match=field):
+            _run_hook(cfg)
+    cfg = _vllm_config()
+    delattr(cfg.model_config.hf_text_config, field)
+    _run_hook(cfg)
+
+
 def _snapshot(obj):
     if isinstance(obj, SimpleNamespace):
         return {k: _snapshot(v) for k, v in vars(obj).items()}
