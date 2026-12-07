@@ -49,10 +49,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner.steady_decode_metadata import (
-    SteadyWalkProducts,
-    mamba_offsets_stable,
-)
 
 from .. import plan
 
@@ -753,50 +749,7 @@ def _issue_walk_products(
     # (read-only device tensors) are still exact: derive only the mamba
     # indices, which follow seq_lens, instead of re-emitting every table.
     cached = runner.__dict__.get("_block_table_stage_tables")
-    # VLLM_TPU_STEADY_DECODE_METADATA: a steady-decode target walk over an
-    # outright reused upload whose rows all stay in their mamba blocks yields
-    # exactly the previous walk's products; reuse them and skip the program.
-    # Steady-decode candidates schedule at most K + 1 tokens per request, so
-    # their internal prefill checkpoint offsets are all zero and the walk's
-    # checkpoint ids all -1: those products repeat as well.
-    steady_bounds = getattr(ctx, "steady_walk_bounds", None)
-    steady_hit = getattr(ctx, "steady_hit", False)
-    steady_geom = None
-    steady_prev = None
-    if steady_bounds is not None and mamba_geom:
-        steady_geom = (
-            table_geom_t,
-            mamba_geom_t,
-            ctx.mamba_ckpt_window,
-            class_gather,
-            tuple(gid for gid, _, _ in entries),
-        )
-        steady_prev = runner.__dict__.get("_steady_walk_products")
-    steady_cache = runner.__dict__.get("_steady_decode_cache")
-    if steady_geom is not None and steady_cache is not None:
-        steady_cache.walks += 1
-    steady_walk_reused = False
     if (
-        steady_prev is not None
-        and steady_hit
-        and reused_key is not None
-        and steady_prev.stage_key == reused_key
-        and steady_prev.geometry == steady_geom
-        and steady_bounds is not None
-        and mamba_offsets_stable(steady_prev.bounds, steady_bounds, tuple(mamba_geom))
-    ):
-        ctx.staged_block_tables = steady_prev.staged_block_tables
-        products = steady_prev.products
-        n_tables = steady_prev.n_tables
-        steady_walk_reused = True
-        ctx.steady_walk_reused = True
-        # Each step's bounds overlap the previous one's offsets, so chaining
-        # them keeps every reused step equal to the walk that ran.
-        steady_prev.bounds = steady_bounds
-        if steady_cache is not None:
-            steady_cache.walk_skips += 1
-        steady_geom = None
-    elif (
         reused_key is not None
         and mamba_geom
         and cached is not None
@@ -818,52 +771,30 @@ def _issue_walk_products(
             elif mamba_geom:
                 # Dummy runs warm the tables-free variant serving reuses.
                 walk(*args, False, class_gather)
-    if steady_geom is not None:
-        # The walk ran: seed the next steady-decode step.
-        key = reused_key if reused_key is not None else stage_key
-        runner._steady_walk_products = (
-            None
-            if key is None or steady_bounds is None
-            else SteadyWalkProducts(
-                stage_key=key,
-                geometry=steady_geom,
-                bounds=steady_bounds,
-                staged_block_tables=ctx.staged_block_tables,
-                products=products,
-                n_tables=n_tables,
-            )
-        )
     n_mamba = len(mamba_geom)
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
-        reused = runner.__dict__.get("_steady_mamba_products")
-        if steady_walk_reused and reused is not None and reused[0] is products:
-            # Same products tuple as the walk that built this dict.
-            ctx.staged_mamba_products = reused[1]
+        rest = products[n_tables + n_mamba :]
+        if ctx.mamba_ckpt_window > 1:
+            ckpts = rest[:n_mamba]
+            rest = rest[n_mamba:]
         else:
-            rest = products[n_tables + n_mamba :]
-            if ctx.mamba_ckpt_window > 1:
-                ckpts = rest[:n_mamba]
-                rest = rest[n_mamba:]
-            else:
-                ckpts = (None,) * n_mamba
-            # Prefill checkpoint ids follow, one per group that declares them.
-            prefill_ckpts = iter(rest)
-            ctx.staged_mamba_products = {}
-            for j, ei in enumerate(mamba_entry_indices):
-                prefill_ckpt = (
-                    next(prefill_ckpts)
-                    if ctx.mamba_prefill_ckpt_offsets is not None
-                    and mamba_geom[j][3] is not None
-                    else None
-                )
-                ctx.staged_mamba_products[entries[ei][0]] = (
-                    states[j],
-                    ckpts[j],
-                    prefill_ckpt,
-                )
-            if plan.value("VLLM_TPU_STEADY_METADATA_REUSE"):
-                runner._steady_mamba_products = (products, ctx.staged_mamba_products)
+            ckpts = (None,) * n_mamba
+        # Prefill checkpoint ids follow, one per group that declares them.
+        prefill_ckpts = iter(rest)
+        ctx.staged_mamba_products = {}
+        for j, ei in enumerate(mamba_entry_indices):
+            prefill_ckpt = (
+                next(prefill_ckpts)
+                if ctx.mamba_prefill_ckpt_offsets is not None
+                and mamba_geom[j][3] is not None
+                else None
+            )
+            ctx.staged_mamba_products[entries[ei][0]] = (
+                states[j],
+                ckpts[j],
+                prefill_ckpt,
+            )
         _record_ro_group_shapes(runner, ctx, states)
 
 
