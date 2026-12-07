@@ -115,6 +115,7 @@ def _hermetic(monkeypatch):
         "BQ_TABLE",
         "CI_RUNNER",
         "CREATED_BY",
+        "DISAGG_PROXY_KIND",
         "DOCKER_IMAGE",
         "GCP_INSTANCE_NAME",
         "REPOSITORY",
@@ -322,6 +323,18 @@ def test_gke_row_carries_the_cell(tmp_path, capsys):
 
     assert returncode == 0
     assert rows == [_GKE_ROW]
+
+
+@pytest.mark.parametrize("proxy_kind", ["router", "toy"])
+def test_gke_row_records_proxy_kind(tmp_path, capsys, monkeypatch, proxy_kind):
+    monkeypatch.setenv("DISAGG_PROXY_KIND", proxy_kind)
+
+    returncode, rows = _parse_gke(capsys, tmp_path)
+
+    assert returncode == 0
+    assert rows == [
+        {**_GKE_ROW, "config": {**_GKE_ROW["config"], "proxy_kind": proxy_kind}}
+    ]
 
 
 def test_gke_row_counts_both_pools_of_the_disaggregated_fleet(tmp_path, capsys):

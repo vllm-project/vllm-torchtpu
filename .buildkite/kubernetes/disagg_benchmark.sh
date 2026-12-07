@@ -83,6 +83,9 @@ mkdir -p "$ARTIFACTS_DIR"
 ARTIFACTS_DIR="$(cd "$ARTIFACTS_DIR" && pwd)"
 export ARTIFACTS_DIR
 
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disagg_proxy_lib.sh"
+
 # JobSet's per-pod DNS; ${WORKLOAD_NAME} is unique to this run.
 prefill_host="${PREFILL_HOST:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
 decode_host="${DECODE_HOST:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
@@ -96,11 +99,35 @@ case "$proxy_kind" in
     exit 2
     ;;
 esac
+export DISAGG_PROXY_KIND="$proxy_kind"
 # run_eval_flow.sh refuses an empty --eval-suites, but only after the speed
 # cells have run for hours; refuse it before the health wait instead.
 if [ -n "${DISAGG_EVAL_SUITES+set}" ] && [ -z "${DISAGG_EVAL_SUITES//[[:space:],]/}" ]; then
   echo "ERROR: DISAGG_EVAL_SUITES cannot be empty (use 'none' to run no accuracy suites)" >&2
   exit 2
+fi
+disagg_perf_suites="${DISAGG_PERF_SUITES:-none}"
+disagg_run_bench_serve=0
+if [ -n "${DISAGG_PERF_SUITES+set}" ]; then
+  if [ -z "${DISAGG_PERF_SUITES//[[:space:]]/}" ]; then
+    echo "ERROR: DISAGG_PERF_SUITES cannot be empty (expected bench_serve, all, or none)" >&2
+    exit 2
+  fi
+  IFS=',' read -r -a _disagg_perf_items <<< "$DISAGG_PERF_SUITES"
+  for _raw_item in "${_disagg_perf_items[@]}"; do
+    _item="${_raw_item//[[:space:]]/}"
+    case "$_item" in
+      none) ;;
+      all|bench_serve) disagg_run_bench_serve=1 ;;
+      *)
+        echo "ERROR: unknown DISAGG_PERF_SUITES item '$_item' (expected bench_serve, all, or none)" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [ "$disagg_run_bench_serve" -eq 0 ]; then
+    disagg_perf_suites="none"
+  fi
 fi
 
 proxy_pid=""
@@ -148,44 +175,8 @@ echo "Both prefill and decode servers are HEALTHY!"
 
 proxy_log="$ARTIFACTS_DIR/proxy.log"
 echo "Starting $proxy_kind proxy server on port $proxy_port..."
-if [ "$proxy_kind" = "router" ]; then
-  vllm-router --host 0.0.0.0 --port "$proxy_port" \
-    --vllm-pd-disaggregation \
-    --prefill "http://${prefill_host}:${engine_port}" \
-    --decode "http://${decode_host}:${engine_port}" \
-    --policy consistent_hash \
-    --request-timeout-secs 5000 \
-    --worker-startup-timeout-secs 300 \
-    --health-check-interval-secs 30 \
-    --disable-retries \
-    --prometheus-host 0.0.0.0 --prometheus-port "$((proxy_port + 1))" \
-    >"$proxy_log" 2>&1 &
-  proxy_pid=$!
-  proxy_health="health"
-else
-  python3 "$REPO_DIR/examples/disagg/toy_proxy_server.py" \
-    --host 0.0.0.0 \
-    --port "$proxy_port" \
-    --prefiller-host "$prefill_host" \
-    --prefiller-port "$engine_port" \
-    --decoder-host "$decode_host" \
-    --decoder-port "$engine_port" \
-    >"$proxy_log" 2>&1 &
-  proxy_pid=$!
-  proxy_health="healthcheck"
-fi
-
-proxy_tries=0
-until curl -fsS -m 5 "http://127.0.0.1:${proxy_port}/${proxy_health}" >/dev/null 2>&1; do
-  require_proxy
-  proxy_tries=$((proxy_tries + 1))
-  if [ "$proxy_tries" -gt 60 ]; then
-    echo "ERROR: proxy did not become healthy on port $proxy_port"
-    tail -50 "$proxy_log" || true
-    exit 1
-  fi
-  sleep 2
-done
+start_disagg_proxy "$proxy_kind" "$REPO_DIR" "$prefill_host" "$decode_host" \
+  "$engine_port" "$proxy_port" "$proxy_log" || exit 1
 
 bench_results_dir="${BENCHMARK_RESULTS_DIR:-/tmp/benchmark_results}"
 mkdir -p "$bench_results_dir"
@@ -267,12 +258,11 @@ run_cell() {
 
 disagg_config="${DISAGG_CONFIG:-qwen3.5-397b-fp8-1p1d}"
 disagg_baseline_config="${DISAGG_BASELINE_CONFIG:-qwen3.5-397b-fp8-tp1-dp8-ep}"
-disagg_perf_suites="${DISAGG_PERF_SUITES:-none}"
 
 # Default runs the existing pd_disagg_* cells once and passes --perf-suites none
 # to run_eval_flow.sh; setting DISAGG_PERF_SUITES (e.g. bench_serve) delegates
 # both speed and accuracy to run_eval_flow.sh without duplicating TPU time.
-if [ -z "$disagg_perf_suites" ] || [ "$disagg_perf_suites" = "none" ]; then
+if [ "$disagg_run_bench_serve" -eq 0 ]; then
   # Warms the prefill + transfer + decode path before any measured cell.
   run_cell "pd_disagg_decode_smoke_c8_i8192_o32.json" 8 8192 32 8 "ttft,tpot,itl,e2el"
 
@@ -302,14 +292,14 @@ run_eval_flow=0
 if [ -z "${DISAGG_EVAL_SUITES+set}" ] || [ "$DISAGG_EVAL_SUITES" != "none" ]; then
   run_eval_flow=1
 fi
-if [ -n "$disagg_perf_suites" ] && [ "$disagg_perf_suites" != "none" ]; then
+if [ "$disagg_run_bench_serve" -eq 1 ]; then
   run_eval_flow=1
 fi
 
 eval_rc=0
 if [ "$run_eval_flow" = "1" ]; then
   require_proxy
-  echo "Running unified evaluation flow against router at http://127.0.0.1:${proxy_port}..."
+  echo "Running unified evaluation flow against $proxy_kind proxy at http://127.0.0.1:${proxy_port}..."
   eval_args=(
     --config "$disagg_config"
     --baseline-config "$disagg_baseline_config"

@@ -85,6 +85,8 @@ DECODE_HOST="${DECODE_HOST:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
 # For ix_export_topology; the pod keeps its own log tag.
 # shellcheck source=/dev/null
 source "$IX_DIR/sweep_lib.sh"
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disagg_proxy_lib.sh"
 log() { echo "[k3-agentx-client-pod] $*"; }
 
 if [ -z "${ARTIFACTS_DIR:-}" ]; then
@@ -211,6 +213,10 @@ SMOKE="${AGENTX_EVAL_SMOKE:-0}"
 case "$SMOKE" in 0|1) ;; *) log "FATAL: AGENTX_EVAL_SMOKE must be 0 or 1, not '$SMOKE'"; exit 2 ;; esac
 # run_eval_flow.sh's accuracy suites. A smoke promises minutes and a replay-only
 # run promises throughput, so neither runs them.
+if [ -n "${K3_EVAL_SUITES+set}" ] && [ -z "${K3_EVAL_SUITES//[[:space:],]/}" ]; then
+    log "FATAL: K3_EVAL_SUITES cannot be empty (use 'none' to run no accuracy suites)"
+    exit 2
+fi
 FLOW_EVAL_SUITES="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
 if [ "$SMOKE" = 1 ] || [ "${AGENTX_SKIP_POST_EVAL:-0}" = 1 ]; then
     FLOW_EVAL_SUITES=none
@@ -218,13 +224,13 @@ fi
 K3_PERF_SUITES_EFFECTIVE="${K3_PERF_SUITES:-none}"
 K3_RUN_BENCH_SERVE=0
 if [ -n "${K3_PERF_SUITES+set}" ]; then
-    if [ -z "${K3_PERF_SUITES// /}" ]; then
+    if [ -z "${K3_PERF_SUITES//[[:space:]]/}" ]; then
         log "FATAL: K3_PERF_SUITES cannot be empty (expected bench_serve, all, or none)"
         exit 2
     fi
     IFS=',' read -r -a _k3_perf_items <<< "$K3_PERF_SUITES"
     for _raw_item in "${_k3_perf_items[@]}"; do
-        _item="${_raw_item// /}"
+        _item="${_raw_item//[[:space:]]/}"
         case "$_item" in
             none) ;;
             all|bench_serve) K3_RUN_BENCH_SERVE=1 ;;
@@ -234,6 +240,13 @@ if [ -n "${K3_PERF_SUITES+set}" ]; then
                 ;;
         esac
     done
+    if [ "$K3_RUN_BENCH_SERVE" = 0 ]; then
+        K3_PERF_SUITES_EFFECTIVE="none"
+    fi
+fi
+if [ "$EVAL_ONLY" = 1 ] && [ "$K3_RUN_BENCH_SERVE" = 1 ]; then
+    log "FATAL: K3_PERF_SUITES='$K3_PERF_SUITES' is not allowed when AGENTX_EVAL_JOB=1 (eval-only job)"
+    exit 2
 fi
 EVAL_JOB_SUITES="$CFG_EVAL_JOB_SUITES"
 GSM8K_LIMIT_ARG=""
@@ -297,34 +310,8 @@ done
 export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${PORT}/metrics,http://${DECODE_HOST}:${PORT}/metrics"
 
 log "starting the $CFG_PROXY proxy on port $PROXY_PORT"
-if [ "$CFG_PROXY" = router ]; then
-    # The request timeout covers a full decode; retries off so a failed hop
-    # fails the request instead of prefilling it twice.
-    vllm-router --host 0.0.0.0 --port "$PROXY_PORT" \
-        --vllm-pd-disaggregation \
-        --prefill "http://${PREFILL_HOST}:${PORT}" \
-        --decode "http://${DECODE_HOST}:${PORT}" \
-        --policy consistent_hash \
-        --request-timeout-secs 5000 --worker-startup-timeout-secs 300 \
-        --health-check-interval-secs 30 --disable-retries \
-        --prometheus-host 0.0.0.0 --prometheus-port $((PROXY_PORT + 1)) \
-        >"$RESULTS_DIR/proxy.log" 2>&1 &
-    proxy_pid=$!
-    proxy_health="health"
-else
-    python3 examples/disagg/toy_proxy_server.py \
-        --host 0.0.0.0 --port "$PROXY_PORT" \
-        --prefiller-hosts "$PREFILL_HOST" --prefiller-ports "$PORT" \
-        --decoder-hosts "$DECODE_HOST" --decoder-ports "$PORT" \
-        >"$RESULTS_DIR/proxy.log" 2>&1 &
-    proxy_pid=$!
-    proxy_health="healthcheck"
-fi
-if ! timeout 120 bash -c "until curl -sf -o /dev/null http://127.0.0.1:${PROXY_PORT}/${proxy_health}; do sleep 2; done"; then
-    log "FATAL: the proxy did not come up"
-    tail -50 "$RESULTS_DIR/proxy.log" || true
-    exit 1
-fi
+start_disagg_proxy "$CFG_PROXY" "$REPO_DIR" "$PREFILL_HOST" "$DECODE_HOST" \
+    "$PORT" "$PROXY_PORT" "$RESULTS_DIR/proxy.log" || exit 1
 
 run_unified_eval_flow() {
     local eval_suites="$FLOW_EVAL_SUITES"

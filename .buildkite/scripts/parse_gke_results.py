@@ -119,6 +119,10 @@ def parse_and_upload(
                 config_dict["prefill_chips"] = prefill_chips
                 config_dict["decode_chips"] = decode_chips
 
+            proxy_kind = os.getenv("DISAGG_PROXY_KIND")
+            if proxy_kind:
+                config_dict["proxy_kind"] = proxy_kind
+
             metrics = [("vllm_bench", bq_utils.extract_bench_metrics(data))]
             derived = bench_metrics.bench_derived_metrics(
                 data, prefill_chips=prefill_chips, decode_chips=decode_chips

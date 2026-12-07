@@ -205,9 +205,9 @@ RUN apt-get update && apt-get install -y apt-transport-https ca-certificates gnu
     apt-get update && apt-get install -y google-cloud-cli gcsfuse && \
     rm -rf /var/lib/apt/lists/*
 
-# The P/D router the disaggregated benchmark clients start when the serve
-# config asks for it (AGENTX_PROXY=router). A client-side tool, so ci and
-# dev only; prod serves and does not route.
+# The P/D router the disaggregated benchmark clients start by default
+# (DISAGG_PROXY=toy / AGENTX_PROXY=toy fall back to the toy proxy). A
+# client-side tool, so ci and dev only; prod serves and does not route.
 COPY --from=router-build /usr/local/bin/vllm-router /usr/local/bin/vllm-router
 
 # Start from an empty PYTHONPATH; the dev and prod stages set their own.
