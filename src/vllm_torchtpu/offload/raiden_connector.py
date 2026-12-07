@@ -346,13 +346,16 @@ class _IncrementalScan:
         per step; at least 1, at most _INCREMENTAL_MAX_PERIOD."""
         a = self.alloc_per_step or 0.0
         self.window_len = window_len
-        if a <= 0:
-            # Nothing allocated lately: no block is leaving the window.
-            self.runway = float("inf")
+        runway = window_len / a if a > 0 else float("inf")
+        if runway >= 4 * _INCREMENTAL_MAX_PERIOD:
+            # Nothing allocated lately: no block is leaving the window. The
+            # average only decays toward 0 (x0.9 per idle call), so after a
+            # long lull window_len / a overflows to inf, and inf // 4 is nan.
+            self.runway = runway
             self.period = _INCREMENTAL_MAX_PERIOD
             return
-        self.runway = window_len / a
-        self.period = max(1, min(_INCREMENTAL_MAX_PERIOD, int(self.runway // 4)))
+        self.runway = runway
+        self.period = max(1, int(runway // 4))
 
     def forget(self, lost: set[OffloadKey]) -> None:
         cached = self.probed_at
