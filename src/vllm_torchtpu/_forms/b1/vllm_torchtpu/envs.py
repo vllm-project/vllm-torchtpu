@@ -513,6 +513,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_PROGRAM: str = ""
     TPU_MK_PROGRAM_ROOT: str = ""
     VLLM_TPU_W0_DRY_BOUND_MS: float = 1000.0
+    VLLM_TPU_W0_PLANT_COMPILE_FAILURE: int = -1
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -3374,6 +3375,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (stock's step waits behind it); a dry run over it is counted and
     # disarms W0.
     "VLLM_TPU_W0_DRY_BOUND_MS": env_float("VLLM_TPU_W0_DRY_BOUND_MS", 1000.0),
+    # q38 W0 test switch: the TP rank whose compile of the W0 program raises in
+    # place of the backend (a planted failure; the other ranks read it from the
+    # rank's published marker). -1 or unset: off.
+    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE": env_int(
+        "VLLM_TPU_W0_PLANT_COMPILE_FAILURE", -1
+    ),
     # Metadata walk: reuse the previous step's staged block-table upload when
     # its geometry and contents are unchanged (layers/core/attention_metadata.py
     # stage_block_table_uploads).

@@ -17,6 +17,7 @@ import os
 import pickle
 import re
 import shutil
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -154,6 +155,88 @@ def wait_for_peer_artifact(timeout_s: float):
         yield
     finally:
         _peer_wait.timeout_s = 0.0
+
+
+# Model tags whose failed compile the compiling rank publishes next to the
+# artifact, so a rank waiting for that artifact stops at once instead of after
+# PEER_WAIT_S (q38 W0's program, runner/w0_step.py). The value is the message a
+# planted failure raises on this rank in place of the backend (a test switch),
+# or None. Every other tag waits as it always has.
+_PUBLISHED_FAILURES: dict[str, str | None] = {}
+# The failure marker sits at the artifact's own path plus this suffix.
+FAILED_SUFFIX = ".compile_failed"
+_FAILURE_CHARS = 4000
+# The failed compile of a published tag this process met last, by tag.
+_compile_failures: dict[str, "CompileFailure"] = {}
+_ignored_markers: set[str] = set()
+
+
+def _process_start() -> float:
+    """This process's start in epoch seconds (/proc), or now where /proc does
+    not say. A failure marker written before it is an earlier process's."""
+    try:
+        with open("/proc/self/stat") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(ln.split()[1]) for ln in f if ln.startswith("btime "))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return time.time()
+
+
+_PROCESS_START = _process_start()
+
+
+def _this_rank() -> int:
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("LOCAL_RANK", "-1"))
+
+
+@dataclasses.dataclass(frozen=True)
+class CompileFailure:
+    """A failed compile of an artifact of a published tag: this rank's own, or
+    the one the compiling rank published (``peer``), with its class and
+    error. ``path`` is the marker ("" where none was written)."""
+
+    prefix: str
+    key: str
+    rank: int
+    cls: str
+    error: str
+    path: str
+    peer: bool
+
+
+class PeerCompileFailed(RuntimeError):
+    """The rank compiling this artifact published that its compile failed."""
+
+    def __init__(self, failure: CompileFailure):
+        super().__init__(
+            f"rank {failure.rank}'s compile of {failure.prefix} ({failure.key}) "
+            f"failed, published at {failure.path}: {failure.error}"
+        )
+        self.failure = failure
+
+
+def publish_compile_failures(prefix: str, plant: str | None = None) -> None:
+    """Has a failed compile of model tag ``prefix`` published by the rank that
+    ran it, so the ranks waiting for that artifact stop at once with its
+    reason. ``plant``: this rank's compiles of the tag raise it in place of
+    the backend (a test switch)."""
+    _PUBLISHED_FAILURES[prefix] = plant
+
+
+def take_compile_failure(prefixes) -> CompileFailure | None:
+    """The failed compile of one of ``prefixes`` this process met last (its
+    own, or the one a peer published), cleared."""
+    for prefix in prefixes:
+        failure = _compile_failures.pop(prefix, None)
+        if failure is not None:
+            return failure
+    return None
 
 
 def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
@@ -401,6 +484,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 W0: a host-side bound on a shadow step's wall time; no program reads
     # it.
     "VLLM_TPU_W0_DRY_BOUND_MS",
+    # q38 W0 test switch: the rank whose compile of the W0 program raises in
+    # place of the backend; no program is built differently.
+    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).
@@ -1136,16 +1222,136 @@ class TpuCompilerAdaptor(CompilerInterface):
         runnable and the peer's path, or None to compile: nothing appeared in
         time, or what appeared was built from a different graph -- then the
         ranks do not trace the same program and waiting on would not help.
+        For a published tag (`publish_compile_failures`) the wait ends at the
+        first poll that reads the compiling rank's failure marker, by raising
+        PeerCompileFailed.
         """
         deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
         paths = self._peer_paths(key)
         while not paths and time.monotonic() < deadline:
+            if self.prefix in _PUBLISHED_FAILURES:
+                self._raise_if_published(key, fingerprint)
             time.sleep(_PEER_POLL_S)
             paths = self._peer_paths(key)
         if not paths:
             return None
         compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
         return None if compiled_fn is None else (compiled_fn, paths[0])
+
+    def _publish_failure(
+        self, key: str | None, fingerprint: str | None, e: Exception
+    ) -> None:
+        """Records this rank's failed compile of a published tag, and where
+        peers may be waiting for the artifact (`fingerprint` set), writes the
+        failure marker at the artifact's path plus FAILED_SUFFIX: the class,
+        the error, the graph's fingerprint, this host, this process's start
+        and the time written, which a peer checks before it honours it."""
+        error = f"{type(e).__name__}: {e}"[:_FAILURE_CHARS]
+        rank = _this_rank()
+        path = ""
+        if fingerprint is not None and key is not None and self.cache_dir is not None:
+            path = os.path.join(self.cache_dir, key + FAILED_SUFFIX)
+            marker = {
+                "prefix": self.prefix,
+                "key": key,
+                "class": "compile",
+                "error": error,
+                "fingerprint": fingerprint,
+                "rank": rank,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "process_start": _PROCESS_START,
+                "written": time.time(),
+            }
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(tmp, "w") as f:
+                    json.dump(marker, f)
+                os.replace(tmp, path)
+                logger.error(
+                    "[TpuCompilerAdaptor] Compile of %s (%s) failed on rank %d; "
+                    "published to the ranks waiting for it at %s: %s",
+                    self.prefix,
+                    key,
+                    rank,
+                    path,
+                    error,
+                )
+            except Exception as w:
+                logger.warning(
+                    "[TpuCompilerAdaptor] Could not publish the failed compile of "
+                    "%s (%s) at %s, its peers wait up to %.0f s: %s",
+                    self.prefix,
+                    key,
+                    path,
+                    PEER_WAIT_S,
+                    w,
+                )
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                path = ""
+        _compile_failures[self.prefix] = CompileFailure(
+            prefix=self.prefix,
+            key=key or "",
+            rank=rank,
+            cls="compile",
+            error=error,
+            path=path,
+            peer=False,
+        )
+
+    def _raise_if_published(self, key: str, fingerprint: str) -> None:
+        """Raises PeerCompileFailed when another rank published its failed
+        compile of `key` in this run: a marker for this graph (its
+        fingerprint), from this host, written after this process started. A
+        marker of an earlier process, another host or another graph is
+        logged once and not honoured."""
+        for path in self._peer_paths(key + FAILED_SUFFIX):
+            try:
+                with open(path) as f:
+                    m = json.load(f)
+                written, host, fp = float(m["written"]), m["host"], m["fingerprint"]
+            except Exception:
+                continue  # being replaced, or not a marker: read again next poll
+            why = None
+            if written < _PROCESS_START:
+                why = (
+                    f"written at {written:.0f}, before this process started "
+                    f"({_PROCESS_START:.0f})"
+                )
+            elif host != socket.gethostname():
+                why = f"written on host {host}"
+            elif fp != fingerprint:
+                why = f"for another graph ({fp} vs {fingerprint})"
+            if why is not None:
+                if path not in _ignored_markers:
+                    _ignored_markers.add(path)
+                    logger.warning(
+                        "[TpuCompilerAdaptor] Ignoring failure marker %s: %s",
+                        path,
+                        why,
+                    )
+                continue
+            failure = CompileFailure(
+                prefix=self.prefix,
+                key=key,
+                rank=int(m["rank"]),
+                cls=str(m["class"]),
+                error=str(m["error"]),
+                path=path,
+                peer=True,
+            )
+            _compile_failures[self.prefix] = failure
+            logger.error(
+                "[TpuCompilerAdaptor] Rank %d published its failed compile of %s "
+                "(%s); not waiting for the artifact: %s",
+                failure.rank,
+                self.prefix,
+                key,
+                failure.error,
+            )
+            raise PeerCompileFailed(failure)
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
@@ -1255,7 +1461,17 @@ class TpuCompilerAdaptor(CompilerInterface):
             _note_range(size, backend=False)  # q38 PSTEP-WARMTWIN
             return compiled_fn, handle
 
-        compiled_fn, entry = self._run_backend(graph, example_inputs)
+        if self.prefix in _PUBLISHED_FAILURES:
+            try:
+                plant = _PUBLISHED_FAILURES[self.prefix]
+                if plant is not None:
+                    raise RuntimeError(plant)
+                compiled_fn, entry = self._run_backend(graph, example_inputs)
+            except Exception as e:
+                self._publish_failure(key, fingerprint, e)
+                raise
+        else:
+            compiled_fn, entry = self._run_backend(graph, example_inputs)
         _note_range(size, backend=True)  # q38 PSTEP-WARMTWIN
 
         if was_wrapped:
