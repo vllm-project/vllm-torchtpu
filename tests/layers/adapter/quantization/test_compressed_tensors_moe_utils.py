@@ -18,7 +18,32 @@ import torch
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
     get_cpu_weight_loader_hook,
+    requantize_int4_to_fp4_weights,
+    requantize_int4_weights,
 )
+
+_NIBBLE_SHIFTS = torch.arange(8, dtype=torch.int32) * 4
+
+
+def _pack_int4(signed: torch.Tensor) -> torch.Tensor:
+    """Signed int4 values [N, K] -> packed int32 [N, K/8]."""
+    nibbles = ((signed + 8) & 0xF).to(torch.int32).reshape(signed.shape[0], -1, 8)
+    return (nibbles << _NIBBLE_SHIFTS).sum(dim=-1, dtype=torch.int32)
+
+
+def _unpack_int4(packed: torch.Tensor) -> torch.Tensor:
+    nibbles = (packed.unsqueeze(-1) >> _NIBBLE_SHIFTS) & 0xF
+    return (nibbles - 8).reshape(packed.shape[0], -1)
+
+
+def _tiny_and_normal_blocks() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    signed = torch.zeros(2, 32, dtype=torch.int32)
+    # Row 0: one non-zero next to zeros, with a scale so small that the
+    # requantized block scale is a float32 subnormal and 1 / scale overflows.
+    signed[0, 0] = 1
+    signed[1] = torch.arange(32, dtype=torch.int32) % 15 - 7
+    scale = torch.tensor([[1e-40], [0.5]], dtype=torch.float32)
+    return signed, _pack_int4(signed), scale
 
 
 class TestGetTpuCpuWeightLoaderHook(unittest.TestCase):
@@ -81,6 +106,27 @@ class TestGetTpuCpuWeightLoaderHook(unittest.TestCase):
 
         # offset for w3 is scratch.shape[1] // 2 = 16 // 2 = 8
         self.assertEqual(scratch.data[1, 8:16, :].mean().item(), 3.0)
+
+
+def test_requantize_int4_subnormal_block_scale_quantizes_to_zeros():
+    signed, packed, scale = _tiny_and_normal_blocks()
+
+    out, new_scale = requantize_int4_weights(packed, scale, 32, 32)
+
+    assert torch.isfinite(new_scale).all()
+    assert torch.equal(_unpack_int4(out)[0], torch.zeros(32, dtype=torch.int32))
+    assert torch.equal(_unpack_int4(out)[1], signed[1])
+
+
+def test_requantize_int4_to_fp4_subnormal_block_scale_keeps_zeros():
+    _, packed, scale = _tiny_and_normal_blocks()
+
+    out, fp4_scale = requantize_int4_to_fp4_weights(packed, scale, 32, 32)
+
+    assert torch.isfinite(fp4_scale).all()
+    # Zero elements times an overflowed 1 / scale were NaN, which mapped to
+    # the largest FP4 code instead of zero.
+    assert not out.view(torch.uint8)[0].any()
 
 
 if __name__ == "__main__":
