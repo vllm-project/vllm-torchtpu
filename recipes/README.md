@@ -7,7 +7,7 @@ These recipes serve Kimi-K3.1-Pro on TPU7x 2x2x4 slices (4 hosts, 16 chips, 32 d
 | [Aggregate](kimi_k31_pro_tpu7x_agg.md) | One slice; one engine runs the prefill and the decode | c1, c4, c8 |
 | [DCP32 prefill, DCP32 decode](kimi_k31_pro_tpu7x_1p1d_dcp32_prefill_dcp32_decode.md) | 1P1D: one slice per role | c1, c8, c16, c32 |
 | [DCP32 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_dcp32_prefill_dp2_decode.md) | 1P1D | c48 |
-| [PP4 × PCP8 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md) | 1P1D | c48, c72, c150, c200 |
+| [PP4 × PCP8 prefill, attention DP2 decode](kimi_k31_pro_tpu7x_1p1d_pp4_prefill_dp2_decode.md) | 1P1D to 1P3D | c32 to c200; 1P2D c60, 1P3D c48 |
 | [PP8 × PCP8 prefill, attention DP2 decodes](kimi_k31_pro_tpu7x_1pxd_pp8_prefill_dp2_decode.md) | 1P2D to 1P4D: a 2x4x4 prefill slice and one 2x2x4 slice per decode | c200, c236, c240, c264, c300 |
 
 DSpark here uses synthetic acceptance (`rejection_sample_method: synthetic`): the decoder accepts drafts at a fixed mean length per draft width (4.16 with 7 drafts, 3.08 with 3 drafts: the [golden acceptance length distribution of `Inferact/Kimi-K3.1-Pro-DSpark`](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml)) instead of verifying them against the target, so throughput does not depend on the prompts. Remove those fields to verify drafts for real.

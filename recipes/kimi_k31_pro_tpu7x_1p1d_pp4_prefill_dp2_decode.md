@@ -1,4 +1,4 @@
-# Kimi-K3.1-Pro on TPU7x: 1P1D, PP4 × PCP8 prefill and attention DP2 decode, AgentX at concurrency 32 to 200
+# Kimi-K3.1-Pro on TPU7x: 1P1D to 1P3D, PP4 × PCP8 prefill and attention DP2 decodes, AgentX at concurrency 32 to 200
 
 This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instance (1P1D), each on its own TPU7x 2x2x4 slice: 4 hosts, 16 chips, 32 devices per role. Both roles use the Kimi-K3 megakernel backend of the vllm-torchtpu plugin with presharded weights, an FP8 KV cache and the Raiden prefill-to-decode KV transfer. The prefill is pipeline parallel: PP4 × PCP8 × TP1, one stage of 24, 24, 24 and 21 layers per host, the 8 devices of a host context parallel, 2048-token rank blocks, async scheduling and 512-token prefix matching. The prefill keeps a host-memory KV store that registers with a global registry on the prefill head, and a store node on each decode host lends host memory to that store as a second tier. The decode runs TP32 with attention DP2 × DCP16 in 512-token blocks, up to 128 requests at a time (up to 64 per attention group). The c72 server decodes without speculative decoding; the c32, c48 and c64 servers run DSpark on a per-batch-size draft schedule, 7 drafts per step at 1 or 2 requests and 3 drafts at 3 to 32, with at most 32 requests decoding at once. The draft count follows the engine's whole batch, so both attention groups verify the same width; at startup the engine checks that each range's widest batch fits one group's verify rows (128 rows with up to 3 drafts, 64 with more). Each run ends with a one-hour AgentX benchmark through the router.
 
@@ -12,6 +12,8 @@ This recipe serves Kimi-K3.1-Pro with one prefill instance and one decode instan
 | c100 | 100 | DSpark, 7 drafts at 1-2 requests, 3 at 3-64, none above 64 | computed again on the prefill | 512 GiB per host |
 | c150 | 150 | no drafts | computed again on the prefill | 512 GiB per host |
 | c200 | 200 | no drafts | computed again on the prefill | 512 GiB per host |
+| 1P2D c60 | 60 | two c64 decodes | computed again on the prefill | 448 GiB per host |
+| 1P3D c48 | 48 | three c64 decodes | computed again on the prefill | 448 GiB per host |
 
 All keep 34 GiB of KV cache per rank on the decode and 30 GiB on the prefill, the most that runs, except the c32, c48, c64 and c200 servers' prefills, which keep 28 GiB so they can admit 16 requests, and the c32, c48 and c64 servers' decodes, which keep 27.5 GiB beside their hot-expert replicas. The commands below are the c72 server; [Other servers](#other-servers) lists what the others change.
 
@@ -97,6 +99,12 @@ The c100 server makes only the draft and DSpark changes above (the prefill loads
 
 The c150 server runs the c72 server's commands. The c200 server changes the prefill to `--kv-cache-memory-bytes 30064771072` (28 GiB): on #54, at 30 GiB a stage could not load its window program for 16 requests. The c72 and c150 runs below booted at 30 GiB.
 
+## 1P2D and 1P3D servers
+
+The 1P2D c60 and 1P3D c48 servers run the c64, v2 prefill MoE server's prefill and two or three copies of its decode, each decode on its own 2x2x4 slice (48 and 64 chips). Each decode host runs a store node as in 1P1D, and the router spreads requests over the decodes with `--policy consistent_hash`, as in the [PP8 recipe](kimi_k31_pro_tpu7x_1pxd_pp8_prefill_dp2_decode.md). Nothing else changes.
+
+At c32 one decode serves about 1.3 requests a second and the prefill runs well below its limit; the prefill starts to queue at about 3.2 requests a second. With two decodes, c60 serves 2.8 requests a second with about 6 requests running on each decode. With three, c48 serves 2.1 requests a second with about 3 on each, for higher interactivity.
+
 With `--max-num-seqs 16` the prefill fills each pipeline window with up to 8 requests (#73). The chunk scheduler sizes chunks with a per-step cost model; it prices each query's attention at min(context, 2048), the DSA top-k, so chunks behind a long cached prefix are not clipped. A request holds its prefill slot for its chunks plus the three stage steps its last chunk takes to leave the pipeline; with 4 slots the prefill admitted 1.5 to 2.1 requests a second, and from 150 sessions on requests queued in front of it.
 
 ## Reference numbers
@@ -113,6 +121,8 @@ Measured results of the one-hour AgentX benchmark with each server (columns defi
 | c100 | current | 10,233 | 8.10 | 28.3 | 63.30 | 321,801 | 10,056.3 |
 | c150 | current | 10,877 | 29.90 | 24.3 | 95.66 | 329,142 | 10,285.7 |
 | c200 | current | 7,471 | 159.19 | 19.6 | 214.34 | 233,613 | 7,300.4 |
+| 1P2D c60 | current | 9,995 | 2.41 | 194.1 | 12.06 | 424,439 | 8,842.5 |
+| 1P3D c48 | current | 7,427 | 2.04 | 256.8 | 9.88 | 337,917 | 5,280.0 |
 
 The c32 run served 6ae1f956b (#152). It had no failed requests. Its P50 TTFT was 0.87 s and its P50 and P90 TPOT were 4.46 and 6.06 ms. The prefill served 97.3% of the queried prompt tokens from its HBM prefix cache and 0.1% from the host store, and computed 2.6%.
 
@@ -125,5 +135,7 @@ The c64, v2 prefill MoE run served 6ae1f956b (#152) with #117 merged. It had no 
 The c100 run served 32242943 (#113) with #108, #115 and #116. It had no failed requests. Its P50 TTFT was 2.12 s and its P50 TPOT 28.26 ms. Above c100 the prefill limits the server: on the same code, c128 served 10,130.3 and c150 10,186.5 tok/s per chip at P90 TTFT 23.7 and 44.6 s.
 
 The c72 and c150 runs served 1072c089 (#103) with this change. Neither had failed requests. P50 TTFT was 1.46 s (c72) and 11.05 s (c150), and P50 and P90 TPOT were 23.66 and 28.62 ms (c72) and 38.85 and 41.23 ms (c150). In the same window, the c72 server with the old `--max-num-seqs 4` and cost model served 7,928 requests at 8,152.9 tok/s per chip, P90 TTFT 5.24 s.
+
+The 1P2D c60 and 1P3D c48 runs served beb2bd1c0 (#169). Neither had failed requests. P50 TTFT was 1.32 s (c60) and 1.10 s (c48), and P50 and P90 TPOT were 4.23 and 5.15 ms (c60) and 3.20 and 3.89 ms (c48). Eval-only runs of the same servers (drafts verified against the target) scored GSM8K 0.9810 (strict) on both and `kimi_tool_call_schema_full` 0.9902 (c60) and 0.9951 (c48).
 
 The c200 run served #54 (2f75a918) with `--max-num-seqs 16` and the old cost model; #49, #55 to #57, #59 to #62 and #64 to #69 have since changed the prefill and the decode. It had no failed requests in the measured hour. P50 TTFT was 73.29 s, and P50 and P90 TPOT were 42.03 and 50.92 ms.
