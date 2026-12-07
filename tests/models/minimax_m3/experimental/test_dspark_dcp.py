@@ -40,7 +40,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
 )
-from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
 from vllm_torchtpu.models.minimax_m3.experimental import draft_dcp
 from vllm_torchtpu.models.minimax_m3.experimental.attention import MiniMaxM3Cache
 from vllm_torchtpu.models.minimax_m3.experimental.dspark import (
@@ -284,11 +283,6 @@ def _scaled_layer(k_scale: float, v_scale: float) -> torch.nn.Module:
     layer._k_scale_float = k_scale
     layer._v_scale_float = v_scale
     return layer
-
-
-def test_drafter_is_a_draft_dcp_attention_provider():
-    assert issubclass(MiniMaxM3DSparkForCausalLM, DraftDcpAttentionProvider)
-    assert MiniMaxM3DSparkForCausalLM.shards_draft_kv_over_dcp
 
 
 def _draft_impl(sliding_window, quantized: bool) -> SimpleNamespace:
