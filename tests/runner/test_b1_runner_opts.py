@@ -19,6 +19,7 @@ import gc
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
@@ -140,6 +141,89 @@ class TestPamIncr:
             r_incr._input_staging_fence = object()
             _assert_equal(num_reqs=2)
             assert r_incr._pam_incr["stats"]["fallback"] == 1
+        finally:
+            am._pack_and_upload = orig_pack
+            for m, fn in orig_muts.items():
+                setattr(BlockTable, m, fn)
+            if not orig_patched and hasattr(BlockTable, pam_incr._PATCH_FLAG):
+                delattr(BlockTable, pam_incr._PATCH_FLAG)
+
+    def test_qwen_metadata_delegates_to_pam_incr_and_updates_upload_reuse(
+        self, monkeypatch
+    ):
+        qwen_md = pytest.importorskip(
+            "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata"
+        )
+
+        monkeypatch.setenv("VLLM_TPU_PAM_INCR", "1")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", "1")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_PACK_DELTA", "1")
+        orig_pack = am._pack_and_upload
+        orig_muts = {m: getattr(BlockTable, m) for m in pam_incr._MUTATORS}
+        orig_patched = getattr(BlockTable, pam_incr._PATCH_FLAG, False)
+        try:
+            assert pam_incr.patch_pam_incr() is True
+            bt = BlockTable(
+                block_size=16,
+                max_num_reqs=8,
+                max_num_blocks_per_req=6,
+                max_num_batched_tokens=64,
+                pin_memory=False,
+                device=torch.device("cpu"),
+                cp_kv_cache_interleave_size=1,
+                slot_mapping_mode=SlotMappingMode.NONE,
+            )
+            entries = [(0, bt, 6)]
+            table_geom = [(0, 8, 6)]
+            runner = SimpleNamespace(
+                device=torch.device("cpu"),
+                pcp_manager=None,
+                _profiler_rank=0,
+                _unfenced_h2d_sources=[],
+                _free_h2d_sources={},
+                _registered_h2d_sources=set(),
+            )
+            ctx = SimpleNamespace(num_reqs=2, start_index=0, position_ids_override=None)
+
+            bt.add_row([1, 2], 0)
+            bt.add_row([3, 4], 1)
+            k1 = ("k1",)
+            d1 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k1)
+            assert runner._pam_incr["stats"]["full"] == 1
+            assert runner._block_table_stage_prev[0] == table_geom
+            assert runner._block_table_stage_prev[2] is d1
+            assert runner._block_table_stage_prev[3] == k1
+
+            # Second pack warms alternating buffer; third is incremental.
+            bt.append_row([5], 0)
+            k2 = ("k2",)
+            d2 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k2)
+            assert runner._pam_incr["stats"]["full"] == 2
+            assert runner._block_table_stage_prev[2] is d2
+            assert runner._block_table_stage_prev[3] == k2
+
+            bt.append_row([6], 1)
+            k3 = ("k3",)
+            d3 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k3)
+            assert runner._pam_incr["stats"]["incr"] == 1
+            assert runner._block_table_stage_prev[2] is d3
+            assert runner._block_table_stage_prev[3] == k3
+            # Verify packed tensor matches stock bytes.
+            want = orig_pack(
+                SimpleNamespace(
+                    device=torch.device("cpu"),
+                    pcp_manager=None,
+                    _unfenced_h2d_sources=[],
+                    _free_h2d_sources={},
+                    _registered_h2d_sources=set(),
+                ),
+                ctx,
+                entries,
+                8,
+                table_geom,
+                k3,
+            )
+            assert torch.equal(d3, want)
         finally:
             am._pack_and_upload = orig_pack
             for m, fn in orig_muts.items():
