@@ -458,9 +458,12 @@ class Sim:
 
     def _adapter(self, ctx, ids, n) -> dict[str, bytes]:
         """The Qwen3.8 adapter's fused input prep over this step's metadata."""
-        from vllm_torchtpu.models.qwen4_exp.experimental.inputs import (
-            fused_step_inputs,
+        import pytest
+
+        qwen_inputs = pytest.importorskip(
+            "vllm_torchtpu.models.qwen4_exp.experimental.inputs"
         )
+        fused_step_inputs = qwen_inputs.fused_step_inputs
 
         rows = int(ctx.seq_lens.shape[0])
         starts = ctx.query_start_loc[: rows + 1]

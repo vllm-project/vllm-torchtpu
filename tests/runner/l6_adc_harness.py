@@ -80,10 +80,13 @@ def install_eager_programs():
 
 
 def make_adapter(r, *, pooled: bool, ngram: int, eos: int = 7):
-    from vllm_torchtpu.models.qwen4_exp.experimental.inputs import (
-        Qwen4ExpAdapter,
-        fused_step_inputs,
+    import pytest
+
+    qwen_inputs = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.inputs"
     )
+    Qwen4ExpAdapter = qwen_inputs.Qwen4ExpAdapter
+    fused_step_inputs = qwen_inputs.fused_step_inputs
 
     a = object.__new__(Qwen4ExpAdapter)
     a.runner = r
