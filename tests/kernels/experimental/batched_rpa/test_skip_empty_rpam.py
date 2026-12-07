@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for skipping dead VMEM init and schedule flush on empty batched RPA steps."""
 
+import functools
 from unittest import mock
 
 import jax
@@ -74,11 +75,14 @@ def _make_dummy_inputs(
     return q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution
 
 
-def test_rpa_kernel_guards_vmem_init_on_actual_steps():
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout):
     """VMEM scratch and Q/KV initialization must be gated by actual_steps > 0."""
-    inputs = _make_dummy_inputs()
+    inputs = _make_dummy_inputs(kv_layout=kv_layout)
     with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(wrapper.ragged_paged_attention)(*inputs)
+        closed = jax.make_jaxpr(
+            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
+        )(*inputs)
 
     rpa_eqns = [
         eqn
@@ -127,11 +131,16 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps():
         assert any(e.primitive.name == "swap" for e in true_branch.jaxpr.eqns)
 
 
-def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps():
-    """When count == 0, schedule flush must only DMA actual_steps to HBM."""
-    inputs = _make_dummy_inputs()
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps(
+    kv_layout: configs.KVLayout,
+):
+    """When count == 0, schedule flush must only DMA scalar leaves to HBM."""
+    inputs = _make_dummy_inputs(kv_layout=kv_layout)
     with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(wrapper.ragged_paged_attention)(*inputs)
+        closed = jax.make_jaxpr(
+            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
+        )(*inputs)
 
     sched_eqns = [
         eqn
@@ -141,8 +150,22 @@ def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps():
     assert len(sched_eqns) == 2
 
     for eqn in sched_eqns:
-        conds = [e for e in eqn.params["jaxpr"].eqns if e.primitive.name == "cond"]
+        sched_eqns_inner = eqn.params["jaxpr"].eqns
+        conds = [e for e in sched_eqns_inner if e.primitive.name == "cond"]
         assert len(conds) >= 1
+
+        # Verify the final flush cond predicate is strictly `count > 0`.
+        producer = {e.outvars[0]: e for e in sched_eqns_inner if len(e.outvars) == 1}
+        pred_eqn = producer[conds[-1].invars[0]]
+        if pred_eqn.primitive.name == "convert_element_type":
+            pred_eqn = producer[pred_eqn.invars[0]]
+        assert pred_eqn.primitive.name == "gt", (
+            f"schedule flush cond predicate is {pred_eqn.primitive.name}, "
+            "expected 'gt' (count > 0)"
+        )
+        _, rhs = pred_eqn.invars
+        assert isinstance(rhs, jax_core.Literal) and rhs.val == 0
+
         false_branch, true_branch = conds[-1].params["branches"]
         false_prims = [e.primitive.name for e in false_branch.jaxpr.eqns]
         true_prims = [e.primitive.name for e in true_branch.jaxpr.eqns]
