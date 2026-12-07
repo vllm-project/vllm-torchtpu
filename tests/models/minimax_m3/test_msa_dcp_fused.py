@@ -163,6 +163,34 @@ def test_fused_first_copies_before_query_wait(kind, modes):
     _run(kind, _T96, "8", "0", modes)
 
 
+@pytest.mark.parametrize(
+    "kind,modes",
+    [
+        # Index reuse: Full ("return") and Shared ("given") layers.
+        ("fp4", "reuse,maxfree,pps128,opt=rows+mt+rls+one"),
+        ("fp8", "reuse,maxfree,pps128,opt=rows+mt"),
+        # Served options (pv1 / g32: close to the unfused call, bit for bit
+        # the earlier merge order), 4-bit on a shared scale page; fp8.
+        ("fp4", "shared,maxfree,close,prechange,pps128,opt=rows+mt+rls+one+pv1+g32"),
+        ("fp4", "shared,maxfree,prechange,checksems,pps128,opt=rows+mt+rls+one"),
+        ("fp8", "maxfree,prechange,checksems,pps128,opt=rows+mt"),
+        # Per-tile sends ("et" / "es"): the late tiles' own semaphores.
+        ("fp4", "shared,maxfree,prechange,checksems,pps128,opt=rows+mt+rls+one+et"),
+        ("fp4", "shared,maxfree,prechange,checksems,opt=rows+mt+es"),
+        # "pair" (sends after the attention): split the same way.
+        ("fp4", "shared,maxfree,prechange,checksems,pps128,opt=pair+rows+mt+rls+one"),
+        ("fp4", "shared,maxfree,close,prechange,checksems,pps128,opt=pair+rows+mt+rls+one+pv1+g32"),
+        ("fp4", "reuse,maxfree,pps128,opt=pair+rows+mt+rls+one"),
+    ],
+)
+def test_fused_merges_earlier_tiles_first(kind, modes):
+    """The LSE merge merges the earlier tiles' rows while the last
+    `msa_dcp_fused._LATE_TILES` tiles' partials are in flight: fused ==
+    unfused bit for bit (pv1 / g32: close) and == the merge after every
+    tile's partials bit for bit, at T96 (11 requests and a padding tile)."""
+    _run(kind, _T96, "8", "0", modes)
+
+
 def test_eligible():
     e = msa_dcp_fused.eligible
     assert e(8, 32, dcp=2, kv_heads=1)
