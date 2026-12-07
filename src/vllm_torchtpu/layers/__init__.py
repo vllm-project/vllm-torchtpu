@@ -30,4 +30,3 @@ def register_layers() -> None:
     register_models()
     register_model_directories()
     register_tokenizers()
-    patch_registry.apply("general_plugin")

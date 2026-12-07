@@ -14,6 +14,7 @@
 """Single-host multi-port DP (additional_config["tpu_multiport_dp"]): each duty
 that a DPSupervisor child needs, and that nothing changes with the option off."""
 
+import inspect
 import os
 import subprocess
 import sys
@@ -371,17 +372,19 @@ def test_registration_lets_core_indexed_device_ids_through(
     """DPSupervisor hands rank 2 of DP4 x TP2 --device-ids [4, 5]; with four
     chips in TPU_VISIBLE_CHIPS, vLLM rejects that unless the platform stops
     consulting the variable. The general plugin installs the patch through the
-    registry's general_plugin stage."""
+    registry's plugin_load stage."""
     import vllm.engine.arg_utils as arg_utils
 
     from vllm_torchtpu.layers import register_layers
 
     monkeypatch.setattr(TpuPlatform, "device_control_env_var", "TPU_VISIBLE_CHIPS")
     monkeypatch.setattr(arg_utils, "current_platform", TpuPlatform)
+    # vLLM's own method, also when an earlier test in this process installed
+    # the patch, so that the install below starts fresh.
     monkeypatch.setattr(
         arg_utils.EngineArgs,
         "_resolve_device_ids",
-        arg_utils.EngineArgs._resolve_device_ids,
+        inspect.unwrap(arg_utils.EngineArgs._resolve_device_ids),
     )
     monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,1,2,3")
 
@@ -409,10 +412,12 @@ def test_registration_lets_core_indexed_device_ids_through(
 def test_device_ids_patch_is_installed_once(monkeypatch):
     import vllm.engine.arg_utils as arg_utils
 
+    # vLLM's own method, also when an earlier test in this process installed
+    # the patch, so that the install below starts fresh.
     monkeypatch.setattr(
         arg_utils.EngineArgs,
         "_resolve_device_ids",
-        arg_utils.EngineArgs._resolve_device_ids,
+        inspect.unwrap(arg_utils.EngineArgs._resolve_device_ids),
     )
     mpdp.install_device_ids_patch()
     first = arg_utils.EngineArgs._resolve_device_ids

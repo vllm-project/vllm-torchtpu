@@ -44,13 +44,13 @@ supervisor copies its arguments, this option included, into every child. Off
   port and the slicebuilder list for the whole N*TP slice; the cross-host
   rendezvous is not run.
 * ``resolve_device_ids`` (wraps vLLM's ``EngineArgs._resolve_device_ids``,
-  installed at the patch registry's ``general_plugin`` stage, which the
-  package's general plugin applies and vLLM loads in
-  ``EngineArgs.__post_init__``): the supervisor's ``--device-ids``
-  count TPU cores, not the chips ``TPU_VISIBLE_CHIPS`` lists. Chip binding on
-  this path is owned by the TPU worker binding, so vLLM's device-control
-  variable is not consulted, which is what expert parallelism already does in
-  ``check_and_update_config``.
+  installed at the patch registry's ``plugin_load`` stage, which the
+  package's general plugin applies; vLLM loads it in
+  ``EngineArgs.__post_init__``, before ``create_engine_config``): the
+  supervisor's ``--device-ids`` count TPU cores, not the chips
+  ``TPU_VISIBLE_CHIPS`` lists. Chip binding on this path is owned by the TPU
+  worker binding, so vLLM's device-control variable is not consulted, which
+  is what expert parallelism already does in ``check_and_update_config``.
 * ``engine_core_kwargs`` (from ``_run_engine_core_with_tpu_patches``, in each
   engine core): ``local_dp_rank = dp_rank % N`` and
   ``data_parallel_size_local = N``, so workers bind chips by their real slot

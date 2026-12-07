@@ -257,9 +257,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
-    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
+    assert stages["plugin_load"] == [
+        "_patch_vllm_gqa_dcp_limit",
+        "install_device_ids_patch",
+    ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
-    assert stages["general_plugin"] == ["install_device_ids_patch"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
