@@ -982,8 +982,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a shipped layout's name, a path or a gs:// URI naming, per MoE layer,
     # which global experts each EP rank holds and in what slot order, with
     # spare slots holding replicas. Harness alias of
-    # additional_config.deepseek_v41.expert_layout. Empty: the checkpoint's
-    # contiguous blocks.
+    # additional_config.deepseek_v41.expert_layout. Set but empty, or
+    # "contiguous": the checkpoint's contiguous blocks; unset: the policy's
+    # default (deepseek_v41/config.py default_expert_layout).
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
     # Dynamic expert re-layout (expert_relayout.py): on every clean window of
     # WINDOW_STEPS coordinated steps, re-solve the layout from the kernel's

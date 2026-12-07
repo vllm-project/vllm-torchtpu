@@ -3,8 +3,9 @@
 
 Starts the decode server the way the server-steps harness does (the same
 launcher, TP1/DP8/EP8, DSpark K5, buckets [288, 2048]), sends a fixed set of
-prompts at temperature 0 and records the completions. Run once without a
-layout and once with one; the completions must be byte-identical for the
+prompts at temperature 0 and records the completions. Run once with
+TPU_EXPERT_PLACEMENT=contiguous (fused_ep_w4a8 at EP8 otherwise takes the
+default layout) and once with a layout; the completions must be byte-identical for the
 prompts sent one at a time (a single in-flight request gives both arms the
 same batch composition and the same speculative acceptance). The concurrent
 batch is informational: C384-style serving is not run-to-run deterministic

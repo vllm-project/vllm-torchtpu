@@ -26,13 +26,21 @@ class MoEBackend(StrEnum):
     FUSED_EP_W4A8 = "fused_ep_w4a8"
 
 
+# The fused EP MoE's default expert layout at EP8 (40 layers x 384 experts): a
+# per-layer permutation fitted on served AgentX decode routing so the experts
+# one decode step selects together sit on different ranks (see the file's
+# "meta"). Applied router-ordered, so it costs nothing per step.
+EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode"
+
+
 @dataclass(frozen=True)
 class DeepseekV41Config:
     execution: ExecutionMode = ExecutionMode.FULL
     moe: MoEBackend = MoEBackend.GMM
     # A static expert layout for the fused EP MoE path: a shipped layout's
-    # name, a path or a gs:// URI (vllm_torchtpu/expert_placement.py). None
-    # keeps the checkpoint's contiguous expert blocks.
+    # name, a path or a gs:// URI (vllm_torchtpu/expert_placement.py), or
+    # "contiguous" for the checkpoint's contiguous expert blocks. Left unset,
+    # fused_ep_w4a8 at EP8 takes EP8_EXPERT_LAYOUT (`default_expert_layout`).
     expert_layout: str | None = None
 
     @classmethod
@@ -67,6 +75,10 @@ class DeepseekV41Config:
             # validate_environment rejects a value that disagrees with one it
             # did set.
             policy = replace(policy, expert_layout=envs.TPU_EXPERT_PLACEMENT)
+        if policy.expert_layout is None and "TPU_EXPERT_PLACEMENT" not in os.environ:
+            # An exported but empty alias asks for the contiguous blocks.
+            default = default_expert_layout(policy, config)
+            policy = replace(policy, expert_layout=default)
         return policy
 
     @classmethod
@@ -90,6 +102,47 @@ class DeepseekV41Config:
             del resolved["expert_layout"]
         config.additional_config["deepseek_v41"] = resolved
         logger.info("[DSV41] resolved serving policy: %s", resolved)
+
+
+def default_expert_layout(
+    policy: DeepseekV41Config, config: "VllmConfig"
+) -> str | None:
+    """EP8_EXPERT_LAYOUT for the topology it was fitted for, else None.
+
+    Only the fused EP op is router-ordered (DeepseekV41MoE); Dynamic EPLB owns
+    the layout when it is on; and every case verify_and_update_config refuses
+    a layout for keeps the contiguous blocks."""
+    parallel = getattr(config, "parallel_config", None)
+    model_config = getattr(config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    text = (
+        getattr(model_config, "hf_text_config", None)
+        or getattr(hf_config, "text_config", None)
+        or hf_config
+    )
+    fits = (
+        policy.moe == MoEBackend.FUSED_EP_W4A8
+        and not envs.TPU_MOE_EPLB_DYNAMIC
+        and not envs.TPU_MOE_HIERARCHICAL_EP
+        and not getattr(parallel, "enable_eplb", False)
+        and getattr(parallel, "expert_placement_strategy", "linear") == "linear"
+        and getattr(parallel, "enable_expert_parallel", False)
+        # vLLM's EP width (FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp)
+        and getattr(parallel, "data_parallel_size", 1)
+        * getattr(parallel, "prefill_context_parallel_size", 1)
+        * getattr(parallel, "tensor_parallel_size", 1)
+        == 8
+        and getattr(text, "n_routed_experts", None) == 384
+        and getattr(text, "num_hidden_layers", None) == 40
+    )
+    if not fits:
+        return None
+    logger.info_once(
+        "[DSV41] expert_layout defaults to %s (fused_ep_w4a8 at EP8; "
+        'expert_layout="contiguous" keeps the checkpoint blocks)',
+        EP8_EXPERT_LAYOUT,
+    )
+    return EP8_EXPERT_LAYOUT
 
 
 def validate_environment(policy: DeepseekV41Config) -> None:
@@ -205,7 +258,7 @@ def verify_and_update_config(config: "VllmConfig") -> None:
         assert config.model_config is not None
         if config.model_config.hf_config.expert_dtype != "fp4":
             raise ValueError("fused_ep_w4a8 requires FP4 expert weights")
-    if policy.expert_layout is not None:
+    if policy.expert_layout not in (None, "contiguous"):
         from vllm_torchtpu import expert_placement
 
         if policy.moe != MoEBackend.FUSED_EP_W4A8:
@@ -225,8 +278,9 @@ def verify_and_update_config(config: "VllmConfig") -> None:
                 "TPU_MOE_HIERARCHICAL_EP"
             )
         # Resolve and parse now, so a bad name or table fails at configuration
-        # rather than inside a worker's weight load.
-        expert_placement.static_placement(config)
+        # rather than inside a worker's weight load. The policy's value, not
+        # the published one: a default is not published yet.
+        expert_placement.load_layout(policy.expert_layout)
     if policy.execution == ExecutionMode.CED:
         if parallel.prefill_context_parallel_size != 1:
             raise ValueError("CED requires prefill-context-parallel-size=1")

@@ -232,3 +232,45 @@ def test_content_hash_tracks_table_bytes(tmp_path, monkeypatch):
     path.write_text(json.dumps(_table(layers={"3": [[0, 1, 2, 3], [4, 5, 6, 7]]})))
     expert_placement._read_once.cache_clear()
     assert expert_placement.content_hash() != first
+
+
+def test_a_permutation_is_router_ordered_inside_the_context(placement_file):
+    layer = _fake_layer("model.layers.3.ffn.experts", rank=1)
+    with expert_placement.router_ordered_layouts():
+        assert expert_placement.apply_to_layer(layer)
+    assert expert_placement.expert_slot_table(layer) is None
+    assert expert_placement.router_order(layer) == (7, 0, 5, 2, 1, 6, 3, 4)
+    # The weights load into the same slots a slot table would address.
+    assert layer._expert_map.tolist() == [-1, 0, -1, 2, 3, -1, 1, -1]
+    assert layer.local_num_experts == 4
+    assert expert_placement.physical_experts(layer) is None
+    assert expert_placement.fetch_filter_ids(
+        "layers.3.ffn.experts.0.w1.weight", 1
+    ) == frozenset({1, 6, 3, 4})
+    assert expert_placement.apply_to_layer(layer)  # idempotent
+    outside = _fake_layer("model.layers.3.ffn.experts", rank=1)
+    assert expert_placement.apply_to_layer(outside)
+    assert expert_placement.router_order(outside) is None
+    assert expert_placement.expert_slot_table(outside) is not None
+
+
+def test_replicas_keep_the_slot_table_inside_the_context(tmp_path, monkeypatch):
+    path = tmp_path / "replicas.json"
+    path.write_text(
+        json.dumps(_table(layers={"3": [[7, 0, 5, 2, 3], [1, 6, 3, 4, 7]]}))
+    )
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+    layer = _fake_layer("model.layers.3.ffn.experts", rank=0)
+    with expert_placement.router_ordered_layouts():
+        assert expert_placement.apply_to_layer(layer)
+    assert expert_placement.router_order(layer) is None
+    assert expert_placement.expert_slot_table(layer) is not None
+
+
+def test_contiguous_selects_no_layout(monkeypatch):
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    config = SimpleNamespace(
+        additional_config={"deepseek_v41": {"expert_layout": "contiguous"}}
+    )
+    assert expert_placement.configured_value(config) is None
+    assert expert_placement.static_placement(config) is None
