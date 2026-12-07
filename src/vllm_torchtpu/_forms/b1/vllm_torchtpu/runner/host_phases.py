@@ -23,6 +23,9 @@ _last: int | None = None
 # Called as hook(name, start_ns, end_ns) for every mark (host_admit_probe).
 _hook = None
 _samples: dict[str, list[int]] = {}
+# This step's phases so far and the last step's, ns by phase (``step_phases``).
+_cur: dict[str, int] = {}
+_prev: dict[str, int] = {}
 _steps = 0
 _rank = -1
 
@@ -46,9 +49,10 @@ def span(name: str, start_ns: int, end_ns: int) -> None:
 
 
 def begin_step() -> None:
-    global _steps
+    global _steps, _cur, _prev
     if not _EVERY:
         return
+    _prev, _cur = _cur, {}
     if _last is not None:
         mark("idle")
     else:
@@ -70,9 +74,22 @@ def mark(name: str) -> None:
     now = time.perf_counter_ns()
     if _last is not None:
         _samples.setdefault(name, []).append(now - _last)
+        _cur[name] = _cur.get(name, 0) + now - _last
         if _hook is not None:
             _hook(name, _last, now)
     _last = now
+
+
+def step_phases() -> tuple[dict[str, int], dict[str, int]] | None:
+    """(this step's phases so far, the last step's), microseconds by phase,
+    as the HOSTPHASES report sums them; None with the phases off."""
+    if not _EVERY:
+        return None
+
+    def us(d):
+        return {k: round(v / 1e3) for k, v in d.items()}
+
+    return us(_cur), us(_prev)
 
 
 def _report() -> None:

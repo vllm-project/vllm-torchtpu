@@ -78,6 +78,9 @@ class Schedule:
     # (front, table fill, program call) so each is timed apart (Ruling 132
     # L620); a second executable then holds the program.
     pieces: int = 0
+    # 1: a refusal at or after arm raises (validation legs fail loudly); 0:
+    # it disarms W0 and stock serves (Flash Ruling 193 L902).
+    strict: int = 0
 
     def shadow(self, k: int) -> bool:
         return k < self.first or (self.every > 0 and k % self.every == 0)
@@ -97,9 +100,9 @@ class Schedule:
 def parse_options(raw: str) -> tuple[str, Schedule]:
     """``VLLM_TPU_W0``: ``mode[,key=value...]``; mode ``shadow`` or
     ``serve``, keys ``shadow_first``, ``shadow_every``, ``readback_every``,
-    ``plant``, ``pieces``. ``;`` separates options as ``,`` does (a recipe's
-    comma-separated server environment cannot carry a comma). An empty or
-    ``0`` value is ``off``."""
+    ``plant``, ``pieces``, ``strict`` (``strict`` alone is ``strict=1``).
+    ``;`` separates options as ``,`` does (a recipe's comma-separated server
+    environment cannot carry a comma). An empty or ``0`` value is ``off``."""
     parts = [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
     if not parts or parts[0].lower() in ("0", "off", "false", "no", "none"):
         return "off", Schedule()
@@ -112,9 +115,13 @@ def parse_options(raw: str) -> tuple[str, Schedule]:
         "readback_every": "readback",
         "plant": "plant",
         "pieces": "pieces",
+        "strict": "strict",
     }
     kw: dict[str, int] = {}
     for p in parts[1:]:
+        if p == "strict":
+            kw["strict"] = 1
+            continue
         k, sep, v = p.partition("=")
         if not sep or k not in keys:
             raise ValueError(
@@ -930,6 +937,20 @@ def replay_count(per_rank: Sequence[dict[str, str]]) -> tuple[int, int]:
         for rel, ino in inodes.items():
             files.setdefault(rel, set()).add(ino)
     return len(files), sum(len(v) - 1 for v in files.values())
+
+
+def own_compile_ranks(per_rank: Sequence[dict[str, str]]) -> list[int]:
+    """The ranks past the first that hold an artifact of their own compile
+    (Flash Ruling 193 L897, gate 5 on every pod): a file not rank 0's under
+    the same name, or a name rank 0 does not hold."""
+    if not per_rank:
+        return []
+    first = per_rank[0]
+    return [
+        r
+        for r, inodes in enumerate(per_rank)
+        if r > 0 and any(first.get(rel) != ino for rel, ino in inodes.items())
+    ]
 
 
 def hash_verdict(hashes: Sequence[str]) -> tuple[str, str]:

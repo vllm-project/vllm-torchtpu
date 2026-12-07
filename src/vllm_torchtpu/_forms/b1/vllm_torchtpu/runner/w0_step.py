@@ -1180,6 +1180,10 @@ class W0:
         self.watch = w0_check.StepWatch(dry_bound_ms=envs.VLLM_TPU_W0_DRY_BOUND_MS)
         # Serving read-backs (gate 4) by verdict: {True: passed, False: failed}.
         self.readbacks = {True: 0, False: 0}
+        # Refusals at or after arm by class (Flash Ruling 193 L902), and under
+        # ``strict`` the first one's message.
+        self.refusals: dict[str, int] = {}
+        self.strict_error: str | None = None
         self.times = w0_check.ProgramTimes()
         # Roles of the step model's outputs past the rows and the sink.
         self.other_roles: list[str] = []
@@ -1895,25 +1899,37 @@ class W0:
         if self.hash_state == "differ":
             self._count(d.phase, "stock:hash_differ")
             return False, None
-        self._drain()
-        if self.watch.disarmed is not None:
-            self._count(d.phase, "stock:disarmed")
-            return False, None
         try:
+            self._drain()
+            if self.watch.disarmed is not None:
+                self._count(d.phase, "stock:disarmed")
+                return False, None
             return self._program_step(
                 runner, input_ids, positions, model_kwargs, d, shadow
             )
         except Exception as e:
-            if d.phase == "warmup":
-                raise
-            self.watch.device_error(f"{type(e).__name__}: {e}")
-            logger.exception(
-                "q38 W0 disarmed for the life of the process: %s; stock serves "
-                "this step and every later one",
-                self.watch.disarmed,
-            )
+            self._step_failed(d.phase, e)
             self._count(d.phase, "stock:device_error")
             return False, None
+
+    def _step_failed(self, phase: str, e: Exception) -> None:
+        """A W0 call that raised (a device error, or a check inside the step):
+        W0 is disarmed for the life of the process, on this rank at once (the
+        call did not finish, so the ranks cannot agree first), and stock
+        serves; under ``strict`` it raises (a refusal, ``_refuse``)."""
+        self.watch.device_error(f"{type(e).__name__}: {e}")
+        if self.schedule.strict:
+            self.strict_error = self.strict_error or (
+                f"{ENV} strict, refusal step_error at {phase}: {type(e).__name__}: {e}"
+            )
+            raise e
+        self.refusals["step_error"] = self.refusals.get("step_error", 0) + 1
+        logger.exception(
+            "q38 W0 REFUSED (step_error, %s): disarmed for the life of the process: "
+            "%s; stock serves this step and every later one",
+            phase,
+            self.watch.disarmed,
+        )
 
     def _program_step(self, runner, input_ids, positions, model_kwargs, d, shadow):
         """The step through the program: a shadow step, or a served one with
@@ -1988,9 +2004,12 @@ class W0:
             plain = line.startswith("META ") and "NOT LIVE" not in line
             log = logger.info if plain else logger.warning
             log("q38 W0 %s (rank %d)", line, rank)
+        before = self.watch.disarmed
         self.watch.disarm(self._any_rank(self.watch.seen is not None))
         if self.watch.disarmed is not None and lines:
             logger.error("q38 W0 disarmed: %s", self.watch.disarmed)
+        if before is None and self.watch.disarmed is not None:
+            self._refuse("watch", self.watch.disarmed)
 
     def _any_rank(self, seen: bool) -> bool:
         """Whether any TP rank saw ``seen`` (a max over the TP CPU group; the
@@ -2274,8 +2293,10 @@ class W0:
     def _bound_dry_run(self, d: Pending, times: dict) -> None:
         """Disarms W0 on every rank once a serving shadow step's dry run (the
         step model, or its front and program call apart) took longer than the
-        bound on any rank (Flash Ruling 170 L814); the step itself completes,
-        stock serving it."""
+        bound on any rank (Flash Ruling 170 L814), a refusal (``_refuse``);
+        the step itself completes, stock serving it. The rank over the bound
+        logs the step's pieces and its host phases (Flash Ruling 193 L897:
+        whether the excess coincided with a host stall)."""
         if d.phase != "serving" or self.watch.dry_bound_ms is None:
             return
         keys = ("dry",) if "dry" in times else ("front", "call")
@@ -2283,9 +2304,23 @@ class W0:
         self.watch.dry_ms.append(ms)
         why = self.watch.dry_run(d.phase, self.shadows, ms)
         if why is not None:
-            logger.warning("q38 W0 %s; W0 is disarmed", why)
+            from vllm_torchtpu.runner import host_phases
+
+            pieces = {k: round((e - b) / 1e6, 3) for k, (b, e) in times.items()}
+            phases = host_phases.step_phases()
+            logger.warning(
+                "q38 W0 DRY RUN OVER BOUND (rank %d): %s; the step's pieces (ms) %s; "
+                "host phases (us) %s",
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                why,
+                pieces,
+                "not recorded (VLLM_TPU_HOST_PHASES=0)"
+                if phases is None
+                else f"this step before the forward {phases[0]}, the step before "
+                f"{phases[1]}",
+            )
         if self._any_rank(why is not None):
-            self.watch.disarm_for(why or "a dry run over its bound on another rank")
+            self._refuse("dry_bound", why or "a dry run over its bound on another rank")
 
     def _log_times(self, d: Pending, times: dict) -> None:
         """One line a shadow step on every rank: each piece's time from
@@ -2406,17 +2441,23 @@ class W0:
                 runner._warmup_spec_batch(r, small, short=True, **kw)
         counts = dict(sorted(self.counts["warmup"].items()))
         logger.info("q38 W0 warm-up steps %s", counts)
+        if self.strict_error is not None:
+            raise RuntimeError(self.strict_error)
         # A served program step's words wait for the next program step; the
         # warm-up's last one is read here.
-        self._drain()
+        try:
+            self._drain()
+        except Exception as e:
+            self._step_failed("warmup", e)
         self.check_timeouts("after warm-up")
         self.check_reset_flags("after warm-up")
-        # The runner's spec warm-up logs a failed batch and goes on, so a step
-        # model that raises would leave W0 armed with nothing compiled.
+        # A warm-up whose eligible steps all went to stock (a W0 call that
+        # raised disarms W0 for the process) compiled nothing to serve.
         if not any(not k.startswith("stock:") for k in counts):
             self._refuse(
+                "warmup_no_step",
                 f"{ENV}: the warm-up ran no W0 program step ({counts}); the W0 "
-                "shadow lines and spec-decode warm-up errors above say why"
+                "shadow lines and spec-decode warm-up errors above say why",
             )
         self.log_hash()
         info = hbm_info(runner.device)
@@ -2431,17 +2472,28 @@ class W0:
                 (limit - used) / 2**30,
             )
 
-    def _refuse(self, why: str) -> None:
-        """Refuses to arm W0 for serving; once W0 is disarmed it runs no
-        program step again in this process, so the refusal is logged and
-        stock serves (the server is not stopped for a program it never
-        calls)."""
-        if self.watch.disarmed is None:
-            raise RuntimeError(why)
+    def _refuse(self, cls: str, why: str) -> None:
+        """A refusal at or after arm (Flash Ruling 193 L902: a W0 refusal never
+        stops the server), counted by class: under the ``strict`` option it
+        raises, so a validation leg fails loudly; otherwise W0 is disarmed
+        for the process with ``why`` and stock serves every step."""
+        self.refusals[cls] = self.refusals.get(cls, 0) + 1
+        before = self.watch.disarmed
+        self.watch.disarm_for(why)
+        if self.schedule.strict:
+            # The runner's spec warm-up logs a failed batch and goes on, so the
+            # warm-up raises the first one again at its end.
+            msg = f"{ENV} strict, refusal {cls}: {why}"
+            self.strict_error = self.strict_error or msg
+            raise RuntimeError(msg)
         logger.error(
-            "q38 W0 already disarmed: %s; not raised: %s; stock serves every step",
-            self.watch.disarmed,
+            "q38 W0 REFUSED (%s, rank %d): %s; %s; stock serves every step",
+            cls,
+            0 if self.tp is None else int(self.tp.rank_in_group),
             why,
+            "W0 disarmed for the process"
+            if before is None or before == why
+            else f"already disarmed: {before}",
         )
 
     def check_timeouts(self, when: str) -> None:
@@ -2457,10 +2509,11 @@ class W0:
         steps, last = self.watch.timeout_steps, self.watch.last_timeout
         if self._any_rank(steps > 0):
             self._refuse(
+                "timeout_after_warmup",
                 f"{ENV}: timed-out hand-off polls {when}: {steps} program steps on "
                 f"this rank read meta[{lane}] non-zero (last {last}, counted since "
                 "bind; 0 steps here: another rank read them). The warm-up's calls "
-                "are clean, so W0 is not armed (Flash Ruling 190 L887)"
+                "are clean, so W0 is not armed (Flash Ruling 190 L887)",
             )
             return
         if self.tp is None or int(self.tp.rank_in_group) == 0:
@@ -2486,14 +2539,16 @@ class W0:
             t = self.ops.scratch.get(name)
             if t is None:
                 self._refuse(
-                    f"{ENV}: the program's reset flag {name} is not a scratch operand"
+                    "reset_flag",
+                    f"{ENV}: the program's reset flag {name} is not a scratch operand",
                 )
                 return
             flat = t.reshape(-1).cpu()
             if word is not None and word >= flat.numel():
                 self._refuse(
+                    "reset_flag",
                     f"{ENV}: the program's reset flag {name} has {flat.numel()} "
-                    f"words, its protocol word is {word}"
+                    f"words, its protocol word is {word}",
                 )
                 return
             at = torch.nonzero(flat == value).reshape(-1)
@@ -2519,7 +2574,7 @@ class W0:
                 "; ".join(stray),
             )
         if bad:
-            self._refuse(f"{ENV}: reset flags {when}: " + "; ".join(bad))
+            self._refuse("reset_flag", f"{ENV}: reset flags {when}: " + "; ".join(bad))
             return
         if flags and rank == 0:
             logger.info(
@@ -2563,12 +2618,10 @@ class W0:
                 hashes,
                 files,
             )
-        if state == "differ":
-            logger.error(
-                "q38 W0: the ranks hold different step-model executables; W0 declined"
-            )
-        # Flash L870: the ranks past the first replay its artifact (a hard link
-        # to its file), so the step model compiles once on the host.
+        # Flash L870, on every pod (Ruling 193 L897): the ranks past the first
+        # replay rank 0's artifact (a hard link to its file), so the step model
+        # compiles once on the host; a rank holding its own compile declines W0
+        # on every rank (D8).
         import json
 
         inodes = w0_check.gather_strings(
@@ -2576,19 +2629,34 @@ class W0:
             group=self.tp.cpu_group,
             world=int(self.tp.world_size),
         )
-        artifacts, extra = w0_check.replay_count([json.loads(v) for v in inodes])
+        per_rank = [json.loads(v) for v in inodes]
+        artifacts, extra = w0_check.replay_count(per_rank)
+        own = w0_check.own_compile_ranks(per_rank)
         if rank == 0:
             logger.info(
                 "q38 W0 ARTIFACT REPLAY: %d %s artifacts over %d ranks; %d compiles "
-                "past the first (0: every rank links one compiled file)",
+                "past the first (0: every rank links one compiled file); ranks with "
+                "their own compile %s",
                 artifacts,
                 TAG,
                 len(inodes),
                 extra,
+                own,
+            )
+        declines = []
+        if state == "differ":
+            declines.append("the ranks hold different step-model executables")
+        if own:
+            declines.append(
+                f"ranks {own} hold their own compile of the step model ({extra} "
+                "compiles past the first; gate 5 reads 0 on every rank past the "
+                "first)"
             )
         if state == "unverified" and self.mode == "serve":
+            declines.append("W0=serve and no compiled artifact to hash")
+        if declines:
             self.hash_state = "differ"
-            logger.error("q38 W0=serve: no compiled artifact to hash; W0 declined")
+            self._refuse("gate5", "gate 5: " + "; ".join(declines) + "; W0 declined")
 
     # Counters -----------------------------------------------------------------------
 
@@ -2608,7 +2676,8 @@ class W0:
             "bound %d (wall ms p50 / p99 / max %s over %d); meta not live on %d; "
             "ex.fin not live on %d of %d "
             "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
-            "largest expert-list entries %d, sorted rows %d (rank 0); disarmed %s",
+            "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
+            "class %s (strict %d); disarmed %s",
             when,
             self.mode,
             dict(sorted(self.counts["serving"].items())),
@@ -2637,6 +2706,8 @@ class W0:
             self.watch.rowfinite_rows,
             self.watch.max_entries,
             self.watch.max_sorted,
+            dict(sorted(self.refusals.items())),
+            self.schedule.strict,
             self.watch.disarmed,
         )
 
