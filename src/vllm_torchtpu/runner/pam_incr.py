@@ -353,6 +353,12 @@ def make_pack_and_upload(stock: Any) -> Any:
             s["incr"] += 1
             s["incr_ns"] += dt
             s["rows"] += nrows
+        # Keep the upload-reuse cache populated without cloning: the alternating
+        # buffer holds these bytes until the pack after next, and every pack
+        # through here replaces _block_table_stage_prev before that.
+        if len(extra) >= 2 and envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE:
+            table_geom, stage_key = extra[0], extra[1]
+            runner._block_table_stage_prev = (table_geom, flat, staged_dev, stage_key)
         _tick(runner, st)
         return staged_dev
 
