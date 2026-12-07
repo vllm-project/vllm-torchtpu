@@ -16,6 +16,8 @@ DCP decode attention call against `msa_dcp.attend_and_merge`, bit for bit.
 
     dcp_fused_spmd.py <fp8|fp4> <ctx,ctx,...> <padding rows> <control 0|1> [maxfree|shared|close]
 
+``prechange``: also bit for bit the fused call in its order before the
+latest scheduling changes (`msa_dcp_fused` test flags).
 ``shared`` (4-bit): the fused call reads the layer's K/V scales at rows 6 / 7
 of a scale page shared with three other layers (whose rows hold other
 values; TPU_MINIMAX_M3_KV4_SHARED_SCALES) and must match the unfused call
@@ -249,6 +251,14 @@ def main():
         assert same
     else:
         got = run(msa_dcp_fused.fused_attend_and_merge, cand)
+    if "prechange" in modes:
+        # The fused call in its earlier order (the first page copies in the
+        # attention body, after the query wait): the same bits, with any OPT
+        # (pv1 / g32 included).
+        msa_dcp_fused._EARLY_FIRST_COPIES = False
+        pre = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
+        msa_dcp_fused._EARLY_FIRST_COPIES = True
+        assert np.array_equal(pre, got), "prechange: output differs"
     rows = np.arange(DCP * num_tokens) % num_tokens
     assert np.isfinite(want).all(), "non-finite"
     assert np.abs(want[rows < num_real]).max() > 0, "all-zero output"

@@ -132,6 +132,37 @@ def test_fused_takes_index_split_parts_pair():
     )  # fmt: skip
 
 
+# 11 requests and a padding tile: the 96-row step (index split, 9-12 requests).
+_T96 = ",".join(str(1500 + 300 * i) for i in range(11))
+
+
+@pytest.mark.parametrize(
+    "kind,modes",
+    [
+        # Full ("return") and Shared ("given") layers of an index-reuse step.
+        ("fp4", "reuse,maxfree,pps128,opt=rows+mt+rls+one"),
+        ("fp8", "reuse,maxfree,pps128,opt=rows+mt"),
+        # The served options: within bf16 rounding of the unfused call (pv1 /
+        # g32), bit for bit the call's earlier order; 4-bit shared scales.
+        ("fp4", "shared,maxfree,close,prechange,pps128,opt=rows+mt+rls+one+pv1+g32"),
+        ("fp4", "shared,maxfree,prechange,checksems,pps128,opt=rows+mt+rls+one"),
+        ("fp8", "maxfree,prechange,checksems,pps128,opt=rows+mt"),
+        # Our early-send / early-window items with the earlier first copies.
+        ("fp4", "shared,maxfree,prechange,checksems,opt=rows+mt+es"),
+        ("fp4", "shared,maxfree,prechange,checksems,bigtable,opt=rows+mt+pk+rp+et"),
+        # "pair" starts its own first copies (`_pair_loop`): the call keeps
+        # them there, every semaphore 0 at exit.
+        ("fp4", "shared,maxfree,prechange,checksems,pps128,opt=pair+rows+mt+rls+one"),
+        ("fp4", "reuse,maxfree,checksems,pps128,opt=pair+rows+mt+rls+one"),
+    ],
+)
+def test_fused_first_copies_before_query_wait(kind, modes):
+    """The first groups' page copies start before the wait for the partner's
+    query heads (`msa_dcp_fused` `first_copies`): fused == unfused bit for
+    bit (pv1 / g32: close) and == the earlier order bit for bit, at T96."""
+    _run(kind, _T96, "8", "0", modes)
+
+
 def test_eligible():
     e = msa_dcp_fused.eligible
     assert e(8, 32, dcp=2, kv_heads=1)

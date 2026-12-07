@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_PREFILL_LEGACY: bool = False
+    TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES: bool = False
     TPU_MINIMAX_M3_MSA_PAGE_WHOLE_ROWS: bool = True
     TPU_MINIMAX_M3_REASONING_FAST_SEARCH: bool = True
     TPU_DRAFT_DCP_SHARED_RANK_BUFFER: bool = True
@@ -1260,6 +1261,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SP norm tiling and one-piece packed scales.
     "TPU_MINIMAX_M3_SP_PREFILL_LEGACY": env_bool(
         "TPU_MINIMAX_M3_SP_PREFILL_LEGACY", default=False
+    ),
+    # Fused DCP-2 decode: start the attention's first page copies as soon as the
+    # work list is in SMEM, ahead of the wait for the partner's query heads. Same
+    # copies, bitwise. Default off (the c4 / c16 points); the c32 point
+    # (20261208d) sets 1.
+    "TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES": env_bool(
+        "TPU_MINIMAX_M3_DCP_FUSED_EARLY_COPIES", default=False
     ),
     # The folded decode MoE kernel's epilogue combine steps through a whole
     # (or half a) weight chunk of columns up to 256 tokens instead of 512
