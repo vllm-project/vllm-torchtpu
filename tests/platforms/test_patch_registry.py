@@ -273,6 +273,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_block_pool",
         "patch_block_pool_victims",
+        "patch_producer_draft_cache",
+        "patch_draft_tier",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (

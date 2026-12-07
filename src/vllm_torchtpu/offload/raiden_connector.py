@@ -741,8 +741,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for chunk in range(first, stop)
             ]
 
-        for group in groups:
-            if group.sliding_window_size_in_chunks is not None:
+        # Draft-KV prefix caching: cached draft groups never shrink the target
+        # estimate (empty unless QWEN4_EXP_PD_DRAFT_CACHE=1).
+        draft = self.__dict__.get("_q38_draft_tier_cfg", ())
+        for index, group in enumerate(groups):
+            if group.sliding_window_size_in_chunks is not None or index in draft:
                 continue
             tpc = group.tokens_per_chunk
             first = num_local_tokens // tpc
@@ -786,6 +789,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         manager = self.__dict__.get("_raiden_manager")
         if isinstance(manager, TieredOffloadingManager):
             line += " " + manager.telemetry_line()
+        # Draft-KV prefix caching: draft tier lookup counters on this scheduler.
+        e_tel = self.__dict__.get("_q38_draft_tier_tel")
+        if e_tel:
+            line += " e_draft_tier=" + ",".join(f"{k}:{v}" for k, v in e_tel.items())
         if self.__dict__.get("_excl", False) and manager is not None:
             stats = manager.excl_stats()
             if isinstance(stats, dict):
@@ -1224,7 +1231,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else:
                 assert finished_job.req_id is not None
                 finished_loads[finished_job.job_id] = finished_job.req_id
-                if not finished_job.success:
+                if self._q38_is_failed_load(finished_job):
                     failed_load_req_ids.add(finished_job.req_id)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
@@ -1239,7 +1246,52 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    # Log the first 20 failed host-tier loads, then every 100th, with cumulative counts.
+    _Q38_FAIL_LOG_FIRST = 20
+    _Q38_FAIL_LOG_EVERY = 100
+
+    def _q38_is_failed_load(self, finished_job) -> bool:
+        """Return True if ``finished_job`` should be reported as a failed load
+        on its request (``failed_recving``).
+
+        Runs the draft-failure hook (``_q38_draft_failure_hook``) on every
+        finished load and drains ``take_failed_load_groups``; a failure confined
+        to the draft window is diverted so the target load still succeeds.
+        """
+        hook = self.__dict__.get("_q38_draft_failure_hook")
+        diverted = bool(hook(self, finished_job)) if hook is not None else False
+        manager = self.__dict__.get("_raiden_manager")
+        if isinstance(manager, TieredOffloadingManager):
+            manager.take_failed_load_groups(finished_job.job_id)
+        if finished_job.success:
+            return False
+        tel = self.__dict__.setdefault("_q38_fixh_tel", {"failed_load_jobs": 0})
+        if diverted:
+            tel["draft_only_failures"] = tel.get("draft_only_failures", 0) + 1
+            return False
+        tel["failed_load_jobs"] += 1
+        n = tel["failed_load_jobs"]
+        if n <= self._Q38_FAIL_LOG_FIRST or n % self._Q38_FAIL_LOG_EVERY == 0:
+            logger.warning(
+                "Offload-tier load job %d (req %s) failed: %d device "
+                "blocks, reported per request (failed_recving) | cumulative %s",
+                finished_job.job_id,
+                finished_job.req_id,
+                len(getattr(finished_job, "failed_device_block_ids", ())),
+                tel,
+            )
+        return True
+
     def request_finished(self, request: Request, *args, **kwargs):
+        draft_jobs = self.__dict__.get("_q38_draft_jobs")
+        if draft_jobs:
+            stale = [
+                jid
+                for jid, (req, _, _) in draft_jobs.items()
+                if req.request_id == request.request_id
+            ]
+            for jid in stale:
+                draft_jobs.pop(jid, None)
         tracker = self.__dict__.get("_superseded_tracker")
         if tracker is not None:
             prompt = int(
