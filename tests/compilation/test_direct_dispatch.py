@@ -189,7 +189,9 @@ def test_tpu_compile_picks_the_path_at_first_call(monkeypatch):
     monkeypatch.setattr(torch, "compile", fake_compile)
     turn_on(monkeypatch)
     region = direct_dispatch.tpu_compile(_scatter)
-    assert seen == []
+    # Built: the feature-off path's tpu_compile wrapper; nothing picked yet.
+    assert seen == [dict(backend="tpu", fullgraph=True, dynamic=False)]
+    assert region._compiled is None
     turn_on(monkeypatch, direct_dispatch=True)
     a = torch.zeros(4, dtype=torch.int64)
     region(a, torch.tensor([1, 2]), torch.tensor([5, 6]))
@@ -209,9 +211,17 @@ def test_tpu_compile_first_call_inside_a_compiled_region(monkeypatch, enabled):
     `fn` and picks no path; the next eager call picks it."""
 
     turn_on(monkeypatch, direct_dispatch=enabled)
+    real_compile = torch.compile
+    monkeypatch.setattr(
+        torch,
+        "compile",
+        lambda fn, backend, **kw: real_compile(
+            fn, backend="aot_eager" if backend == "tpu" else backend, **kw
+        ),
+    )
     inner = direct_dispatch.tpu_compile(_spec_tail_like)
 
-    @torch.compile(backend="aot_eager", fullgraph=True, dynamic=False)
+    @real_compile(backend="aot_eager", fullgraph=True, dynamic=False)
     def outer(a, b):
         src, rejected = inner(a, b, 2, 16)
         return src + 1, rejected
@@ -222,14 +232,6 @@ def test_tpu_compile_first_call_inside_a_compiled_region(monkeypatch, enabled):
     assert torch.equal(src, ref_src + 1)
     assert torch.equal(rejected, ref_rejected)
     assert inner._compiled is None
-    real_compile = torch.compile
-    monkeypatch.setattr(
-        torch,
-        "compile",
-        lambda fn, backend, **kw: real_compile(
-            fn, backend="aot_eager" if backend == "tpu" else backend, **kw
-        ),
-    )
     got = inner(a, b, 2, 16)
     assert torch.equal(got[0], ref_src)
     assert isinstance(inner._compiled, DirectDispatch) == enabled

@@ -371,12 +371,26 @@ class _CallTimeCompile:
     `model_features.configure`) still follows the configured feature. A first
     call traced by Dynamo (from inside another compiled region) runs `fn`
     itself, which Dynamo inlines as it does a `torch.compile`d function, and
-    picks nothing yet."""
+    picks nothing yet.
+
+    The feature-off path, `decorators.tpu_compile(fn)`, is built here, as at
+    any import-time `tpu_compile` site (`torch.compile` only wraps `fn`; it
+    compiles at the first call), so the region carries that wrapper's
+    fast-dispatch state (`_fast_dispatch_state`)."""
 
     def __init__(self, fn: Callable):
         functools.update_wrapper(self, fn)
         self._fn = fn
+        # The package's compiled region: torch.compile(fn, backend="tpu",
+        # fullgraph=True, dynamic=False) behind fast_dispatch (disarmed by
+        # default).
+        self._tpu_compiled = decorators.tpu_compile(fn)
         self._compiled: Callable | None = None
+
+    @property
+    def _fast_dispatch_state(self) -> dict[str, Any]:
+        """The fast-dispatch state of the feature-off path."""
+        return self._tpu_compiled._fast_dispatch_state  # type: ignore[attr-defined]
 
     def __get__(self, obj, objtype=None):
         return self if obj is None else types.MethodType(self, obj)
@@ -389,10 +403,7 @@ class _CallTimeCompile:
             if model_features.current().direct_dispatch:
                 compiled = DirectDispatch(self._fn)
             else:
-                # The package's compiled region: torch.compile(fn,
-                # backend="tpu", fullgraph=True, dynamic=False) behind
-                # fast_dispatch (disarmed by default).
-                compiled = decorators.tpu_compile(self._fn)
+                compiled = self._tpu_compiled
             self._compiled = compiled
         return compiled(*args, **kwargs)
 
