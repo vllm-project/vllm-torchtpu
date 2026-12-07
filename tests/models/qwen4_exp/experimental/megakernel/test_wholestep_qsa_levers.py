@@ -192,3 +192,81 @@ def test_idx_twin_on_at_most_half_the_ranks(R, B, on):
     assert blk._runs(ex) == (R // 2 if on else R)
     names = {s.name for s in blk.scratch(G4.inner(R, 4), ex, None)}
     assert ("qtw_recv" in names) is on
+
+
+# ----------------------------------------------------------------- HXSCAN
+
+
+def _scores(seed: int, n: int, S: int, nv: list[int], ties: bool):
+    import jax.numpy as jnp
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    hi = 7 if ties else 1 << 30  # tie-heavy: few distinct score bit patterns
+    bits = rng.integers(0, hi, size=(n, S, 128)).astype(np.int32)
+    ids = np.arange(S * 128, dtype=np.int32).reshape(1, S, 128)
+    nvv = np.asarray(nv, np.int32).reshape(n, 1, 1)
+    bits = np.where(ids < nvv, bits, -1)
+    return jnp.asarray(bits), jnp.asarray(np.broadcast_to(ids, bits.shape)), nvv
+
+
+@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize(
+    "nv",
+    [[5, 70, 64, 1], [8000, 8192, 1500, 300], [64, 65, 2000, 8191]],
+)
+def test_scan_bound_thresholds_identical(nv, ties):
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_idx as qi,
+    )
+
+    K, S = 64, 64  # G = 8192 groups: 8 classes of 8 sublane rows
+    G = S * 128
+    bits, ids, nvv = _scores(len(nv) + int(ties), len(nv), S, nv, ties)
+    nvv = jnp.asarray(nvv)
+    want = qi.thresholds_radix2(bits, ids, nvv, K, G)
+    for got in (
+        qi.thresholds_radix2_rolled(bits, ids, nvv, K, G),
+        qi.thresholds_radix2_bounded(bits, ids, nvv, K, G),
+    ):
+        for a, b in zip(got, want, strict=True):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    assert qi.scan_rows(S) == 8 and qi.SCAN_TRACES[(len(nv), S, 8)] >= 1
+
+
+def test_scan_bound_option_and_refusals(monkeypatch):
+    wsc = _wholestep_call(monkeypatch)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_INDEXER_FAST_THR", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_SCAN_BOUND", "0")
+    assert wsc.scan_bound_on({"radix_bits": 2}) is False
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_SCAN_BOUND", "1")
+    assert wsc.scan_bound_on({"radix_bits": 2}) is True
+    assert wsc._scan_options({"radix_bits": 2}) == {"scan_bound": 1}
+    with pytest.raises(ValueError, match="VLLM_TPU_MK_SELECT_RADIX=2"):
+        wsc.scan_bound_on({})
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_INDEXER_FAST_THR", True)
+    with pytest.raises(ValueError, match="VLLM_TPU_MK_INDEXER_FAST_THR"):
+        wsc.scan_bound_on({"radix_bits": 2})
+    assert "VLLM_TPU_MK_SCAN_BOUND" in envs.compile_key_factors()["mk_env"]
+
+
+def test_scan_bound_routes_to_the_bounded_thresholds(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_idx as qi,
+    )
+
+    off = _qsa_block(SERVED)
+    assert off.scan_bound == 0
+    blk = _qsa_block(dict(SERVED, scan_bound=1))
+    assert type(blk) is QSAFullStepGroupIdxQxBlock and blk.scan_bound == 1
+    calls = []
+    monkeypatch.setattr(
+        qi, "thresholds_radix2_bounded", lambda *a: calls.append(a) or (0, 0)
+    )
+    blk._idx_thresholds(None, None, None, 64, 1024)
+    assert len(calls) == 1
+    with pytest.raises(AssertionError, match="radix-2"):
+        _qsa_block(dict(SERVED, scan_bound=1, radix_bits=1))
