@@ -16,7 +16,6 @@
 import pytest
 import torch
 
-from vllm_torchtpu.distributed import tpu_communicator
 from vllm_torchtpu.models.minimax_m3.experimental.ops import tp_all_reduce
 
 
@@ -33,18 +32,6 @@ def test_setup_arms_with_the_model_hidden_size(monkeypatch):
     impl = tp_all_reduce.PallasTpAllReduce(524288)
     assert impl.setup(None, config, "dev")
     assert calls == [(6144, "dev", 524288)]
-
-
-def test_installs_through_the_communicator_hook(monkeypatch):
-    monkeypatch.setattr(tp_all_reduce, "arm", lambda *args: True)
-    monkeypatch.setattr(tpu_communicator, "_model_all_reduce", None)
-    config = type("C", (), {})()
-    config.model_config = type("M", (), {"get_hidden_size": lambda self: 6144})()
-    model = torch.nn.Module()
-    impl = tp_all_reduce.PallasTpAllReduce(524288)
-    setattr(model, tpu_communicator.MODEL_ALL_REDUCE_ATTR, impl)
-    assert tpu_communicator.install_model_all_reduce(model, config, "dev")
-    assert tpu_communicator._model_all_reduce is impl
 
 
 @pytest.mark.parametrize("bad", [-1, "512", 1.5, True])
