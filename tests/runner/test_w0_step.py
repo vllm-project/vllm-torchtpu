@@ -42,6 +42,10 @@ def test_switch_modes_and_options():
     assert mode == "serve"
     assert (s.first, s.every, s.readback, s.plant, s.pieces) == (8, 128, 64, 3, 0)
     assert w0_check.parse_options("shadow,pieces=1")[1].pieces == 1
+    # A recipe's comma-separated server environment carries ";" instead.
+    assert w0_check.parse_options("shadow;plant=33;pieces=1")[1] == Schedule(
+        plant=33, pieces=1
+    )
 
 
 @pytest.mark.parametrize(
