@@ -19,6 +19,7 @@ import ast
 import dataclasses
 import gzip
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -27,6 +28,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from tests.megakernel.advisor_test_helpers import (
+    build_preset_workload,
+    find_regime_by_label_prefix,
+)
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
     calibrate,
@@ -1342,7 +1347,11 @@ def test_calibrated_trace_round_trip_conservation_across_models_and_phases(
                 _build_perfetto_trace(xla_module=spec),
             )
         out_json = tmp_path / f"{model_slug}_{phase}_{trace_format}_{idle_scale}.json"
-        batch_size = 1 if phase == "prefill" else 16
+        batch_size = (
+            max(1, decode_layout.dp)
+            if phase == "prefill"
+            else specs.align_batch_to_dp(16, decode_layout.dp)
+        )
         payload = advisor.calibrate_trace(
             trace_file,
             out_json,
@@ -1378,19 +1387,16 @@ def test_calibrated_trace_round_trip_conservation_across_models_and_phases(
 
     out_1x_json = tmp_path / f"{model_slug}_{phase}_{trace_format}_1.0.json"
     calibrated = advisor.load_measurements(out_1x_json)
-    workload = advisor.WorkloadSpec(
-        phase=phase,
+    workload = build_preset_workload(
+        model_slug,
+        phase,
+        use_decode_layout=True,
         batch=1 if phase == "prefill" else 16,
         isl=4096,
         chunk_size=1024 if phase in ("prefill", "mixed") else 0,
         spec_tokens=(
             (decode_layout.spec_tokens or 3) if phase in ("verify", "mixed") else 0
         ),
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
-        pp=decode_layout.pp,
-        dcp=decode_layout.dcp,
         pcp=2 if phase in ("prefill", "mixed") else 1,
         layer_groups=(num_layers,),
     )
@@ -2586,7 +2592,9 @@ def test_calibrated_round_trip_and_strict_step_time_across_presets(
     gap_us = 2.0
     expected_idle_us = (boundaries - 1) * gap_us
 
-    phase_batch = 1 if phase == "prefill" else batch_size
+    phase_batch = specs.align_batch_to_dp(
+        1 if phase == "prefill" else batch_size, decode_layout.dp
+    )
     phase_spec = (
         decode_layout.spec_tokens or constants.DEFAULT_SPEC_TOKENS
         if phase in ("verify", "mixed")
@@ -2633,17 +2641,15 @@ def test_calibrated_round_trip_and_strict_step_time_across_presets(
         expected_idle_us, abs=QUANTILE_TOL_US
     )
     loaded = advisor.load_measurements(out_json)
-    workload = advisor.WorkloadSpec(
-        phase=phase,
+    workload = build_preset_workload(
+        model_slug,
+        phase,
+        use_decode_layout=True,
         batch=phase_batch,
         isl=constants.DEFAULT_PREFILL_ISL,
         chunk_size=phase_chunk,
         spec_tokens=phase_spec,
-        tp=decode_layout.tp,
-        ep=decode_layout.ep,
-        dp=decode_layout.dp,
         pp=pp_degree,
-        dcp=decode_layout.dcp,
         pcp=1,
     )
     chip_spec = advisor.resolve_chip_spec("tpu7x")
@@ -3235,7 +3241,7 @@ def test_measurements_validate_model_aliases_and_phase_isolation_in_sweeps(
         advisor.advise("qwen3.5-397b", prefill_wl, "tpu7x", measurements=cal_file)
 
     sweep = advisor.advise_regimes("qwen3.5-397b", "tpu7x", measurements=cal_file)
-    decode_med = sweep.regimes[constants.DECODE_MED_REF_INDEX]
+    decode_med = find_regime_by_label_prefix(sweep)
     decode_small = next(
         entry for entry in sweep.regimes if entry.label.startswith("Decode Small")
     )
@@ -4599,3 +4605,324 @@ def test_calibrate_scope_layout_overlap_and_strict_json(tmp_path: Path) -> None:
     _assert_calibration_source_clearing_and_gcd_ep()
     _assert_overlapping_and_straddling_step_windows(tmp_path)
     _assert_strict_json_and_source_metadata_strings(tmp_path)
+
+
+def test_calibrate_warns_dropped_collectives_and_matches_zero_byte_ar(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify dropped-group warnings, byte stat aliases, and 0-byte AR matching."""
+    no_group_events: list[dict[str, object]] = [
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 1,
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 1,
+            "args": {"name": "Steps"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+        {
+            "ph": "X",
+            "name": "Step 0",
+            "cat": "step",
+            "pid": 1,
+            "tid": 1,
+            "ts": 0.0,
+            "dur": 100.0,
+            "args": {"phase": "decode"},
+        },
+        {
+            "ph": "X",
+            "name": "Step 1",
+            "cat": "step",
+            "pid": 1,
+            "tid": 1,
+            "ts": 200.0,
+            "dur": 100.0,
+            "args": {"phase": "decode"},
+        },
+        {
+            "ph": "X",
+            "name": "all-reduce.0",
+            "cat": "xla_op",
+            "pid": 1,
+            "tid": 2,
+            "ts": 210.0,
+            "dur": 500.0,
+            "args": {},
+        },
+    ]
+    no_group_trace = _write_json_trace(
+        tmp_path,
+        "no_group_or_bytes.json",
+        _build_perfetto_trace(events=no_group_events),
+    )
+    with caplog.at_level(logging.WARNING):
+        dropped_payload = advisor.calibrate_trace(no_group_trace)
+    assert dropped_payload["collectives"] == []
+    assert any("group_size" in rec.message for rec in caplog.records)
+    assert "warnings" in dropped_payload
+    assert any("group_size" in msg for msg in dropped_payload["warnings"])
+
+    zero_byte_out = tmp_path / "zero_byte_meas.json"
+    zero_byte_payload = advisor.calibrate_trace(
+        no_group_trace,
+        zero_byte_out,
+        options=advisor.CalibrateOptions(tp=8),
+    )
+    assert len(zero_byte_payload["collectives"]) == 1
+    assert zero_byte_payload["collectives"][0]["bytes"] == 0
+    assert "warnings" not in zero_byte_payload
+
+    qwen = advisor.resolve_model_profile("qwen3.5-397b")
+    wl = advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8)
+    uncal = advisor.advise(qwen, wl, "tpu7x")
+    cal_zero = advisor.advise(qwen, wl, "tpu7x", measurements=zero_byte_out)
+    assert cal_zero.metrics["collective_call_us_xla"]["tag"] == "MEASURED"
+    assert cal_zero.metrics["collective_call_us_xla"]["value"] == pytest.approx(500.0)
+    assert cal_zero.scopes[0].comm_us > uncal.scopes[0].comm_us
+
+    # Verify byte stat alias extraction across trace event args.
+    for stat_idx, stat_key in enumerate(
+        ("bytes_accessed", "tensor_bytes", "all_reduce_bytes")
+    ):
+        alias_events = [
+            *no_group_events[:5],
+            {
+                "ph": "X",
+                "name": f"all-reduce.alias_{stat_idx}",
+                "cat": "xla_op",
+                "pid": 1,
+                "tid": 2,
+                "ts": 210.0,
+                "dur": 25.0,
+                "args": {"group_size": 8, stat_key: ALL_REDUCE_BYTES},
+            },
+        ]
+        alias_trace = _write_json_trace(
+            tmp_path,
+            f"alias_{stat_key}.json",
+            _build_perfetto_trace(events=alias_events),
+        )
+        alias_payload = advisor.calibrate_trace(alias_trace)
+        assert alias_payload["collectives"][0]["bytes"] == ALL_REDUCE_BYTES
+
+    # Explicit group_size=1 is a single-rank no-op: drop without warning or tp reprice.
+    singleton_events = [
+        *no_group_events[:5],
+        {
+            "ph": "X",
+            "name": "all-reduce.singleton",
+            "cat": "xla_op",
+            "pid": 1,
+            "tid": 2,
+            "ts": 210.0,
+            "dur": 25.0,
+            "args": {"group_size": 1, "bytes": 4096},
+        },
+    ]
+    singleton_trace = _write_json_trace(
+        tmp_path,
+        "singleton_group.json",
+        _build_perfetto_trace(events=singleton_events),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        singleton_no_tp = advisor.calibrate_trace(singleton_trace)
+    assert singleton_no_tp["collectives"] == []
+    assert "warnings" not in singleton_no_tp
+    assert not any("group_size" in rec.message for rec in caplog.records)
+
+    singleton_tp8 = advisor.calibrate_trace(
+        singleton_trace, options=advisor.CalibrateOptions(tp=8)
+    )
+    assert singleton_tp8["collectives"] == []
+    assert "warnings" not in singleton_tp8
+
+    mixed_group_events = [
+        *singleton_events,
+        {
+            "ph": "X",
+            "name": "all-reduce.missing",
+            "cat": "xla_op",
+            "pid": 1,
+            "tid": 2,
+            "ts": 250.0,
+            "dur": 30.0,
+            "args": {"bytes": 4096},
+        },
+    ]
+    mixed_group_trace = _write_json_trace(
+        tmp_path,
+        "mixed_singleton_and_missing.json",
+        _build_perfetto_trace(events=mixed_group_events),
+    )
+    mixed_no_tp = advisor.calibrate_trace(mixed_group_trace)
+    assert mixed_no_tp["collectives"] == []
+    assert len(mixed_no_tp["warnings"]) == 1
+    assert "Dropped 1 collective event(s)" in mixed_no_tp["warnings"][0]
+    mixed_tp8 = advisor.calibrate_trace(
+        mixed_group_trace, options=advisor.CalibrateOptions(tp=8)
+    )
+    assert len(mixed_tp8["collectives"]) == 1
+    assert mixed_tp8["collectives"][0]["group_size"] == TP_GROUP_SIZE
+    assert mixed_tp8["collectives"][0]["n"] == 1
+    assert "warnings" not in mixed_tp8
+
+
+def test_calibrate_perfetto_multihost_dedupes_steps_and_caps_xplane_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-host Perfetto step deduplication and XPlane MAX_TRACE_BYTES cap."""
+    events: list[dict[str, object]] = [
+        {"ph": "M", "name": "process_name", "pid": 10, "args": {"name": "/host:CPU:0"}},
+        {"ph": "M", "name": "process_name", "pid": 11, "args": {"name": "/host:CPU:1"}},
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 1,
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 2,
+            "args": {"name": "/device:TPU:1"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 10,
+            "tid": 1,
+            "args": {"name": "python"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 11,
+            "tid": 1,
+            "args": {"name": "python"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 2,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+    ]
+    num_steps = 6
+    expected_steady_steps_total = (num_steps - 1) * 2
+    expected_collectives_total = expected_steady_steps_total
+    ts_cursor = 0.0
+    for step_idx in range(num_steps):
+        op_start = ts_cursor + 2.0
+        for dev_pid in (1, 2):
+            events.extend(
+                [
+                    {
+                        "ph": "X",
+                        "name": f"fusion.{step_idx}",
+                        "cat": "xla_op",
+                        "pid": dev_pid,
+                        "tid": 2,
+                        "ts": op_start,
+                        "dur": 20.0,
+                    },
+                    {
+                        "ph": "X",
+                        "name": f"all-reduce.{step_idx}",
+                        "cat": "xla_op",
+                        "pid": dev_pid,
+                        "tid": 2,
+                        "ts": op_start + 25.0,
+                        "dur": 20.0,
+                        "args": {"group_size": 8, "bytes": ALL_REDUCE_BYTES},
+                    },
+                ]
+            )
+        step_dur = 50.0
+        events.append(
+            {
+                "ph": "X",
+                "name": "step",
+                "cat": "step",
+                "pid": 10,
+                "tid": 1,
+                "ts": ts_cursor,
+                "dur": step_dur,
+                "args": {"step_num": step_idx, "phase": "decode"},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "name": "step",
+                "cat": "step",
+                "pid": 11,
+                "tid": 1,
+                "ts": ts_cursor + 3.0,
+                "dur": step_dur,
+                "args": {"step_num": step_idx, "phase": "decode"},
+            }
+        )
+        ts_cursor += 100.0
+
+    multi_host_trace = _write_json_trace(
+        tmp_path, "multihost_perfetto.json", _build_perfetto_trace(events=events)
+    )
+    payload = advisor.calibrate_trace(multi_host_trace)
+    assert payload["step_time_us"]["n"] == expected_steady_steps_total
+    assert len(payload["collectives"]) == 1
+    assert payload["collectives"][0]["n"] == expected_collectives_total
+
+    events_no_step_num = [
+        (
+            {
+                **ev,
+                "args": {
+                    k: v
+                    for k, v in cast("dict[str, object]", ev["args"]).items()
+                    if k != "step_num"
+                },
+            }
+            if ev.get("cat") == "step" and isinstance(ev.get("args"), dict)
+            else ev
+        )
+        for ev in events
+    ]
+    no_step_num_trace = _write_json_trace(
+        tmp_path,
+        "multihost_perfetto_overlap_only.json",
+        _build_perfetto_trace(events=events_no_step_num),
+    )
+    payload_overlap = advisor.calibrate_trace(no_step_num_trace)
+    assert payload_overlap["step_time_us"]["n"] == expected_steady_steps_total
+    assert len(payload_overlap["collectives"]) == 1
+    assert payload_overlap["collectives"][0]["n"] == expected_collectives_total
+
+    oversized_pb = tmp_path / "oversized.xplane.pb"
+    oversized_pb.write_bytes(_build_xplane_bytes(synthetic_default=True))
+    monkeypatch.setattr(calibrate, "MAX_TRACE_BYTES", 64)
+    with pytest.raises(errors.MegakernelConfigError, match="exceeds maximum size"):
+        advisor.calibrate_trace(oversized_pb)

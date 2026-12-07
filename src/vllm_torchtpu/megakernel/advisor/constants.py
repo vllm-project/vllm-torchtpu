@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -41,100 +42,155 @@ CALIBRATION_DIR = Path(__file__).resolve().parent / "data" / "calibration"
 PRESETS_DIR = Path(__file__).resolve().parent / "data" / "presets"
 MEASUREMENTS_SCHEMA = "advisor.measurements.v1"
 MAX_TRACE_BYTES = 64 * 1024 * 1024
+BYTES_PER_MB = 1e6
 BYTES_PER_GB = 1e9
+MICROSECONDS_PER_SECOND = 1e6
 TFLOPS_DIVISOR = 1e12
 PERCENT_SCALE = 100.0
 
 FP8_DTYPES: frozenset[str] = frozenset({"fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2"})
+INT_QUANT_DTYPES: frozenset[str] = frozenset({"int8", "int4"})
 # ASSUME: FP32 matmul peak = 0.5x BF16 peak; replace with a measured FP32 matmul rate.
 FP32_TO_BF16_FLOPS_RATIO: float = 0.5
-DTYPE_BYTES: Mapping[str, float] = {
-    "fp32": 4.0,
-    "bf16": 2.0,
-    "fp16": 2.0,
-    "fp8": 1.0,
-    "fp8_e4m3": 1.0,
-    "fp8_e4m3fn": 1.0,
-    "fp8_e5m2": 1.0,
-    "int8": 1.0,
-    "int4": 0.5,
-    "nvfp4": 0.5625,
-    "mxfp4": 0.53125,
-    "fp4": 0.5625,
-}
-EFFICIENCY_BRACKETS: Mapping[str, tuple[float, float]] = {
-    "eta_hbm": (0.70, 0.90),
-    "eta_dense": (0.60, 0.85),
-    "eta_moe_grouped": (0.35, 0.70),
-    "eta_ici": (0.60, 0.90),
-}
+DTYPE_BYTES: Mapping[str, float] = MappingProxyType(
+    {
+        "fp32": 4.0,
+        "bf16": 2.0,
+        "fp16": 2.0,
+        "fp8": 1.0,
+        "fp8_e4m3": 1.0,
+        "fp8_e4m3fn": 1.0,
+        "fp8_e5m2": 1.0,
+        "int8": 1.0,
+        "int4": 0.5,
+        "int4_per_token_head": 0.5,
+        # `_nc` denotes norm-corrected 4-bit TurboQuant keys (turboquant.py).
+        "turboquant_4bit_nc": 0.5,
+        "nvfp4": 0.5625,
+        "mxfp4": 0.53125,
+        "fp4": 0.5625,
+    }
+)
+KV_ONLY_DTYPES: frozenset[str] = frozenset(
+    {"int4_per_token_head", "turboquant_4bit_nc"}
+)
+KV_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "auto": "bf16",
+        "bfloat16": "bf16",
+        "float16": "fp16",
+        "float32": "fp32",
+        "fp8_e4m3": "fp8",
+        "fp8_e4m3fn": "fp8",
+    }
+)
+
+
+def canonical_kv_dtype(kv_dtype: str) -> str:
+    """Return the canonical normalized KV cache dtype identifier."""
+    normalized = kv_dtype.strip().lower()
+    return KV_DTYPE_ALIASES.get(normalized, normalized)
+
+
+EFFICIENCY_BRACKETS: Mapping[str, tuple[float, float]] = MappingProxyType(
+    {
+        "eta_hbm": (0.70, 0.90),
+        "eta_dense": (0.60, 0.85),
+        "eta_moe_grouped": (0.35, 0.70),
+        "eta_ici": (0.60, 0.90),
+    }
+)
 
 MEGACORE_CORES = 2
 USABLE_VMEM_RESERVE_BYTES = 2 << 20
 
-TPU7X_TOPOLOGIES: Mapping[int, str] = {
-    8: "2x2x1 (1 host, 4 chips, 8 cores)",
-    16: "2x2x2 (2 hosts, 8 chips, 16 cores)",
-    32: "2x2x4 (4 hosts, 16 chips, 32 cores)",
-    64: "2x4x4 (8 hosts, 32 chips, 64 cores)",
-    128: "4x4x4 (16 hosts, 64 chips, 128 cores)",
-}
-TPU6E_TOPOLOGIES: Mapping[int, str] = {
-    1: "1x1 (1 host, 1 chip, 1 core)",
-    4: "2x2 (1 host, 4 chips, 4 cores)",
-    8: "2x4 (2 hosts, 8 chips, 8 cores)",
-    16: "4x4 (4 hosts, 16 chips, 16 cores)",
-    32: "4x8 (8 hosts, 32 chips, 32 cores)",
-    64: "8x8 (16 hosts, 64 chips, 64 cores)",
-}
-CHIP_ALIASES: Mapping[str, str] = {
-    "7x": "tpu7x",
-    "v7x": "tpu7x",
-    "tpu7x": "tpu7x",
-    "6e": "v6e",
-    "v6e": "v6e",
-    "tpu6e": "v6e",
-}
+TPU7X_TOPOLOGIES: Mapping[int, str] = MappingProxyType(
+    {
+        8: "2x2x1 (1 host, 4 chips, 8 cores)",
+        16: "2x2x2 (2 hosts, 8 chips, 16 cores)",
+        32: "2x2x4 (4 hosts, 16 chips, 32 cores)",
+        64: "2x4x4 (8 hosts, 32 chips, 64 cores)",
+        128: "4x4x4 (16 hosts, 64 chips, 128 cores)",
+    }
+)
+TPU6E_TOPOLOGIES: Mapping[int, str] = MappingProxyType(
+    {
+        1: "1x1 (1 host, 1 chip, 1 core)",
+        4: "2x2 (1 host, 4 chips, 4 cores)",
+        8: "2x4 (2 hosts, 8 chips, 8 cores)",
+        16: "4x4 (4 hosts, 16 chips, 16 cores)",
+        32: "4x8 (8 hosts, 32 chips, 32 cores)",
+        64: "8x8 (16 hosts, 64 chips, 64 cores)",
+    }
+)
+CHIP_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "7x": "tpu7x",
+        "v7x": "tpu7x",
+        "tpu7x": "tpu7x",
+        "6e": "v6e",
+        "v6e": "v6e",
+        "tpu6e": "v6e",
+    }
+)
 
-SHARED_DEFAULT_CHIP_SOURCES: Mapping[str, str] = {
-    "collective_latency_s": (
-        "ASSUMED: [1.0, 5.0] us/hop floor prior; calibrate via trace"
-    ),
-    "collective_latency_us_bracket": (
-        "ASSUMED: [1.0, 5.0] us/hop bracket; calibrate via trace"
-    ),
-    "dcn_bw_gbps": "ASSUMED: 100 Gbps/chip nominal host DCN egress prior",
-    "dcn_bw_gbps_bracket": "ASSUMED: [50.0, 200.0] Gbps/chip host DCN prior",
-}
+SHARED_DEFAULT_CHIP_SOURCES: Mapping[str, str] = MappingProxyType(
+    {
+        "collective_latency_s": (
+            "ASSUMED: [1.0, 5.0] us/hop floor prior; calibrate via trace"
+        ),
+        "collective_latency_us_bracket": (
+            "ASSUMED: [1.0, 5.0] us/hop bracket; calibrate via trace"
+        ),
+        "dcn_bw_gbps": "ASSUMED: 100 Gbps/chip nominal host DCN egress prior",
+        "dcn_bw_gbps_bracket": "ASSUMED: [50.0, 200.0] Gbps/chip host DCN prior",
+    }
+)
 SCALING_BOOK_VECTOR_URL = (
     "ASSUMED: pre-v7x baseline from How To Scale Your Model, TPU chapter "
     "(jax-ml.github.io/scaling-book/tpus), vector unit section"
 )
-DEFAULT_SOURCES_7X: Mapping[str, str] = {
-    **SHARED_DEFAULT_CHIP_SOURCES,
-    "vmem_usable_bytes": "CHOSEN: 64 MiB physical minus 2 MiB reserve (62 MiB/core)",
-    "vmem_fit_headroom_bytes": (
-        "FACT: megakernel/core/dma/vmem.py FIT_VMEM_HEADROOM_MIB=6 (56 MiB fit budget)"
-    ),
-    "ici_egress_bw_bytes_per_s": "ASSUMED: 300 GB/s/core unidirectional ICI egress",
-    "ici_link_bw_bytes_per_s": "ASSUMED: 100 GB/s/link unidirectional ICI link",
-    "min_slice_cores": "FACT: smallest TPU v7x 2x2x1 cube has 4 chips (8 cores)",
-    "vector_register_bytes": f"{SCALING_BOOK_VECTOR_URL}: 8 x 128 words x 4 bytes",
-    "vector_loads_per_cycle": f"{SCALING_BOOK_VECTOR_URL}: 3 loads per cycle",
-    "clock_hz": f"{SCALING_BOOK_VECTOR_URL}: clock of about 2.2 GHz",
-}
-DEFAULT_SOURCES_PUBLIC: Mapping[str, str] = {
-    **SHARED_DEFAULT_CHIP_SOURCES,
-    "vmem_usable_bytes": "CHOSEN: physical VMEM capacity minus 2 MiB reserve",
-    "vmem_fit_headroom_bytes": "CHOSEN: 0 (no core-planner headroom configured)",
-    "ici_egress_bw_bytes_per_s": "ASSUMED: Cloud TPU unidirectional ICI egress prior",
-    "ici_link_bw_bytes_per_s": "ASSUMED: Cloud TPU unidirectional per-link ICI prior",
-    "min_slice_cores": "FACT: minimum slice core count from Cloud TPU topology docs",
-    **dict.fromkeys(
-        ("vector_register_bytes", "vector_loads_per_cycle", "clock_hz"),
-        "CHOSEN: 0 (unset); no public vector register figure used for this chip",
-    ),
-}
+DEFAULT_SOURCES_7X: Mapping[str, str] = MappingProxyType(
+    {
+        **SHARED_DEFAULT_CHIP_SOURCES,
+        "vmem_usable_bytes": (
+            "CHOSEN: 64 MiB physical minus 2 MiB reserve (62 MiB/core)"
+        ),
+        "vmem_fit_headroom_bytes": (
+            "FACT: megakernel/core/dma/vmem.py FIT_VMEM_HEADROOM_MIB=6 "
+            "(56 MiB fit budget)"
+        ),
+        "ici_egress_bw_bytes_per_s": "ASSUMED: 300 GB/s/core unidirectional ICI egress",
+        "ici_link_bw_bytes_per_s": "ASSUMED: 100 GB/s/link unidirectional ICI link",
+        "min_slice_cores": "FACT: smallest TPU v7x 2x2x1 cube has 4 chips (8 cores)",
+        "vector_register_bytes": f"{SCALING_BOOK_VECTOR_URL}: 8 x 128 words x 4 bytes",
+        "vector_loads_per_cycle": f"{SCALING_BOOK_VECTOR_URL}: 3 loads per cycle",
+        "clock_hz": f"{SCALING_BOOK_VECTOR_URL}: clock of about 2.2 GHz",
+    }
+)
+DEFAULT_SOURCES_PUBLIC: Mapping[str, str] = MappingProxyType(
+    {
+        **SHARED_DEFAULT_CHIP_SOURCES,
+        "vmem_usable_bytes": "CHOSEN: physical VMEM capacity minus 2 MiB reserve",
+        "vmem_fit_headroom_bytes": (
+            "CHOSEN: 14 MiB below 126 MiB usable "
+            "(112.0 MiB fit budget = 87.5% of 128 MiB)"
+        ),
+        "ici_egress_bw_bytes_per_s": (
+            "ASSUMED: Cloud TPU unidirectional ICI egress prior"
+        ),
+        "ici_link_bw_bytes_per_s": (
+            "ASSUMED: Cloud TPU unidirectional per-link ICI prior"
+        ),
+        "min_slice_cores": (
+            "FACT: minimum slice core count from Cloud TPU topology docs"
+        ),
+        **dict.fromkeys(
+            ("vector_register_bytes", "vector_loads_per_cycle", "clock_hz"),
+            "CHOSEN: 0 (unset); no public vector register figure used for this chip",
+        ),
+    }
+)
 
 MIN_INTERVAL = 2
 BITS_FP8 = 8
@@ -160,8 +216,24 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
     }
 )
 KDA_MODEL_TYPES: frozenset[str] = frozenset({"kimi_linear"})
+# Checkpoint/serving configs storing FP32 recurrent state (see
+# gdn_pool_layout.DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32" for
+# pooled GDN/KDA architectures).
+FP32_RECURRENT_STATE_MODEL_TYPES: frozenset[str] = KDA_MODEL_TYPES | frozenset(
+    {"qwen4_exp"}
+)
 SUPPORTED_ONCHIP_FAMILIES: frozenset[str] = frozenset(
-    {"gqa", "mla", "dsa", "gdn", "kda", "dense_mlp", "moe"}
+    {
+        "gqa",
+        "mla",
+        "dsa",
+        "gdn",
+        "kda",
+        "dense_mlp",
+        "moe",
+        "hyper_connection",
+        "mhc",
+    }
 )
 # Layer families that megakernel/core ships a module package for.
 CORE_MODULE_FAMILIES: frozenset[str] = frozenset({"gqa", "gdn", "moe"})
@@ -169,6 +241,11 @@ CORE_MODULE_FAMILIES: frozenset[str] = frozenset({"gqa", "gdn", "moe"})
 CORE_SUPPORTED_DTYPES: frozenset[str] = frozenset({"fp8", "bf16"})
 # Entries of `ModelProfile.layer_families` that describe stack structure.
 STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe"})
+
+# Hyper-connection variants: lowrank or Manifold-Constrained Hyper-Connections (mhc).
+HyperConnectionKind = Literal["lowrank", "mhc"]
+DcpSpan = Literal["kv_heads", "tp_group"]
+FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 
 
 CORE_DEFAULT_TILES: core_exec_spec.Tiles = core_exec_spec.Tiles()
@@ -216,19 +293,23 @@ PUBLIC_MEASUREMENT_ALIASES: frozenset[str] = frozenset({"bundled", "auto"})
 INDEXER_SCALE_BLOCK_SIZE: int = 128
 WORD_ALIGN_BYTES: int = 4
 
-CHIP_KIND_MAP: Mapping[str, str] = {"tpu7x": "TPU7x"}
+CHIP_KIND_MAP: Mapping[str, str] = MappingProxyType({"tpu7x": "TPU7x"})
 # core/pool/layout.py:PoolLayout enforces float8_e4m3fn for KV pages.
-CORE_KV_DTYPE_ALIASES: Mapping[str, str] = {
-    "fp8": "float8_e4m3fn",
-    "fp8_e4m3": "float8_e4m3fn",
-    "fp8_e4m3fn": "float8_e4m3fn",
-}
+CORE_KV_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "fp8": "float8_e4m3fn",
+        "fp8_e4m3": "float8_e4m3fn",
+        "fp8_e4m3fn": "float8_e4m3fn",
+    }
+)
 CORE_SUPPORTED_KV_DTYPES: frozenset[str] = frozenset(CORE_KV_DTYPE_ALIASES)
 # core/pool/layout.py and core/modules/gdn/decls.py store recurrent state in BF16.
-CORE_STATE_DTYPE_ALIASES: Mapping[str, str] = {
-    "bf16": "bfloat16",
-    "bfloat16": "bfloat16",
-}
+CORE_STATE_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+    }
+)
 CORE_SUPPORTED_STATE_DTYPES: frozenset[str] = frozenset(CORE_STATE_DTYPE_ALIASES)
 # Match measured all-reduce latency within 1 octave [0.5x, 2.0x] of analytical bytes.
 AR_BYTE_MATCH_MIN_RATIO: float = 0.5
@@ -263,7 +344,8 @@ VECTOR_SUB_BYTE_ELEMENTS_PER_WORD = 8
 RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM = 8.0
 SWIGLU_ACT_VEC_OPS_PER_ELEM = 4.0
 SUB_BYTE_UNPACK_VEC_OPS_PER_ELEM = 2.0
-SUB_BYTE_EXPERT_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4", "int4"})
+FP4_WEIGHT_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4"})
+SUB_BYTE_EXPERT_DTYPES: frozenset[str] = FP4_WEIGHT_DTYPES | {"int4"}
 DEFAULT_MAX_ICI_SLICE_CORES = 128
 DEFAULT_LAUNCH_GAP_VAL_US = 2.0
 DEFAULT_LAUNCH_GAP_UPPER_US = 8.0
@@ -330,6 +412,8 @@ DECODER_COVERAGE_STATEMENT: str = (
     "decoder layer stack; excludes embedding, LM head, sampling, "
     "draft heads and modality towers"
 )
+# Phases in which decode tokens attend over a KV cache sharded across DCP ranks.
+DCP_ELIGIBLE_PHASES: tuple[str, ...] = ("decode", "verify", "mixed")
 # Fused scopes that execute across stacked layers in one kernel call.
 MULTI_LAYER_FUSED_SCOPES: tuple[str, ...] = ("layer_group", "whole_step")
 EQUAL_SPLIT_GROUP_COUNTS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
@@ -353,60 +437,117 @@ DEFAULT_PREFILL_OSL = 0
 DEFAULT_DECODE_OSL = 1024
 TP_CANDIDATE_DEGREES: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 MAX_DCP_POWER_BITS = 16
-DECODE_MED_REF_INDEX = 2
 MIN_PROVENANCE_BAND_LEN = 2
 MAX_TABLE_BLOCKERS = 2
-MOE_MODE_SHORT_HINTS: Mapping[str, str] = {
-    "masked_on_chip": "Routed experts stream into VMEM; token rows are masked "
-    "per expert inside the fused call; no reordering",
-    "grouped_on_chip": "Tokens are grouped by expert inside VMEM, then each "
-    "expert runs on its rows inside the fused call",
-    "grouped_in_hbm": "Tokens are sorted by expert in HBM; the MoE is its own "
-    "call, so the kernel boundary falls at each MoE",
-    "dense_mlp": "Dense feed-forward; no routed experts",
-}
+MOE_MODE_SHORT_HINTS: Mapping[str, str] = MappingProxyType(
+    {
+        "masked_on_chip": "Routed experts stream into VMEM; token rows are masked "
+        "per expert inside the fused call; no reordering",
+        "grouped_on_chip": "Tokens are grouped by expert inside VMEM, then each "
+        "expert runs on its rows inside the fused call",
+        "grouped_in_hbm": "Tokens are sorted by expert in HBM; the MoE is its own "
+        "call, so the kernel boundary falls at each MoE",
+        "dense_mlp": "Dense feed-forward; no routed experts",
+    }
+)
 SVG_MIN_FONT_PX = 13
 # Width of one glyph as a fraction of font size, a conservative upper bound for
 # the system sans-serif stack on digits, Latin letters, and punctuation.
 SVG_GLYPH_EM = 0.62
 SVG_TICKS: tuple[int, ...] = (1, 8, 64, 512, 4096, 32768)
 # Okabe-Ito colorblind-safe palette; each scope also has its own marker shape.
-SCOPE_MARKS: Mapping[str, tuple[str, str]] = {
-    "whole_step": ("#009E73", "circle"),
-    "layer_group": ("#56B4E9", "diamond"),
-    "single_layer": ("#E69F00", "triangle"),
-    "per_op": ("#CC79A7", "square"),
-}
+SCOPE_MARKS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "whole_step": ("#009E73", "circle"),
+        "layer_group": ("#56B4E9", "diamond"),
+        "single_layer": ("#E69F00", "triangle"),
+        "per_op": ("#CC79A7", "square"),
+    }
+)
 PROVENANCE_TAGS: tuple[str, ...] = ("DERIVED", "ASSUMED", "MEASURED")
-MEGAKERNEL_LABELS: Mapping[str, str] = {
-    "whole_step": "WHOLE-STEP MEGAKERNEL",
-    "layer_group": "LAYER-GROUP MEGAKERNEL",
-}
+MEGAKERNEL_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "whole_step": "WHOLE-STEP MEGAKERNEL",
+        "layer_group": "LAYER-GROUP MEGAKERNEL",
+    }
+)
 DECISION_TABLE_COLS = 12
 BYTES_PER_MIB: float = float(1 << 20)
-PHASE_SORT_ORDER: Mapping[str, int] = {
-    "decode": 0,
-    "verify": 1,
-    "mixed": 2,
-    "prefill": 3,
-}
-STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = {
-    "pipeline": "1-stage",
-    "microbatch": "1-microbatch",
-}
-STEP_FLOOR_E2E_LABELS: Mapping[str, str] = {
-    "pipeline": "E2E pipeline",
-    "microbatch": "E2E microbatch",
-}
+PHASE_SORT_ORDER: Mapping[str, int] = MappingProxyType(
+    {
+        "decode": 0,
+        "verify": 1,
+        "mixed": 2,
+        "prefill": 3,
+    }
+)
+STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "pipeline": "1-stage",
+        "microbatch": "1-microbatch",
+    }
+)
+STEP_FLOOR_E2E_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "pipeline": "E2E pipeline",
+        "microbatch": "E2E microbatch",
+    }
+)
 INFEASIBLE_DIMMED_COLOR = "#64748B"
 INVALID_STATUS_COLOR = "#EF4444"
 INVALID_STATUS_TEXT_COLOR = "#FCA5A5"
 OVERFLOW_STATUS_COLOR = "#F59E0B"
-SCOPE_HINTS: Mapping[str, str] = {
-    "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
-    "max_rows_per_call run as separate calls that stream weights again; "
-    "tiling inside each layer past the VMEM ceiling is not implemented",
-    "layer_group": "one call per group of N layers, tiled like whole_step",
-    "single_layer": "one call per layer",
-    "per_op": "one call per operator; activations hand off through HBM",
-}
+SCOPE_HINTS: Mapping[str, str] = MappingProxyType(
+    {
+        "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
+        "max_rows_per_call run as separate calls that stream weights again; "
+        "tiling inside each layer past the VMEM ceiling is not implemented",
+        "layer_group": "one call per group of N layers, tiled like whole_step",
+        "single_layer": "one call per layer",
+        "per_op": "one call per operator; activations hand off through HBM",
+    }
+)
+
+VALID_ACT_DTYPES: frozenset[str] = frozenset(
+    dtype
+    for dtype in DTYPE_BYTES
+    if dtype not in SUB_BYTE_EXPERT_DTYPES and dtype not in KV_ONLY_DTYPES
+)
+# NVFP4 expert checkpoint scale group width (quantization_config.group_size).
+NVFP4_BLOCK_K: int = 16
+# OCP MXFP4 checkpoint scale group width (layers/core/quantization.py:MXFP4_BLOCK_SIZE).
+MXFP4_BLOCK_K: int = 32
+# OCP MXFP8 scale block width across K elements (weight_block_size=[1, 32]).
+MXFP8_BLOCK_K: int = 32
+CANONICAL_WEIGHT_BLOCK_K: Mapping[str, int] = MappingProxyType(
+    {
+        **dict.fromkeys(VALID_ACT_DTYPES | {"int4"}, 0),
+        "mxfp4": MXFP4_BLOCK_K,
+        "nvfp4": NVFP4_BLOCK_K,
+        "fp4": NVFP4_BLOCK_K,
+    }
+)
+
+# 8 FP32 scale rows * 128 lanes / 128 tokens per page -> 32 B/stored token.
+# Each local KV head uses 2 FP32 scale rows (K and V), fitting up to 4 heads.
+INT4_SCALE_PAGE_BYTES_PER_TOK: int = 32
+INT4_SCALE_PAGE_MAX_KV_HEADS: int = 4
+# Packed 4-bit TurboQuant page geometry (layers/core/turboquant.py:TQLayout):
+# 3 BF16 metadata scalars (value scale, value zero, key norm) per token slot.
+TURBOQUANT_HEADER_BYTES: int = 3 * BF16_BYTES
+# Bytes per TPU vector register row (`_WORD_SIZE`).
+TURBOQUANT_WORD_BYTES: int = 128
+# Sublane tile height in 128-byte words (`_SUBLANE_WORDS` for `T(8, 128)`).
+TURBOQUANT_SUBLANE_WORDS: int = 8
+# Default KV page size in tokens for 4-bit TurboQuant caches.
+TURBOQUANT_DEFAULT_PAGE_SIZE: int = 64
+# Minimum power-of-two head_dim (`TQLayout.__post_init__` requires >= `_WORD_SIZE`).
+TURBOQUANT_MIN_HEAD_DIM: int = 128
+# Valid page sizes for MSE 4-bit keys (`TQLayout.supported_page_sizes`).
+TURBOQUANT_SUPPORTED_PAGE_SIZES: tuple[int, ...] = (16, 64)
+# 2 axes * (sum-reduce + eps add + normalize div) = 6 ops per S*S entry/iter
+# (kernels/deepseek_v4/mhc/utils.py).
+SINKHORN_VECTOR_OPS_PER_ENTRY_ITERATION: int = 6
+# Pre-layer and post-layer dynamic scalar projection terms per stream alongside the
+# M*M stream mixer (models/vllm/deepseek_v4/model.py: mix_hc = (2 + M) * M).
+MHC_DYNAMIC_PROJ_TERMS: int = 2
