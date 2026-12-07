@@ -419,6 +419,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M: int = 0
     TPU_DCP_INDEXER_BITMASK_A2A: bool = False
     XCLIMB_SCHED_KV_PREFETCH_WAITING: int | None = None
+    XCLIMB_SCHED_MAX_DECODE_ACTIVE: int | None = None
     XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
     XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S: str = ""
     TPU_FUSED_PROJECT_UV: bool = True
@@ -2791,6 +2792,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compile-cache key unchanged (core/kv_prefetch_scheduler.py; None: unset).
     "XCLIMB_SCHED_KV_PREFETCH_WAITING": env_optional_int(
         "XCLIMB_SCHED_KV_PREFETCH_WAITING"
+    ),
+    # Host-only: on a prefetching decode, the most running plus held requests
+    # a KV load is started for (unset: max_num_running_reqs + the waiting slack).
+    "XCLIMB_SCHED_MAX_DECODE_ACTIVE": env_optional_int(
+        "XCLIMB_SCHED_MAX_DECODE_ACTIVE"
     ),
     # Host-only: GLM producers register Stage-3 KV transfers ahead of the
     # forward (distributed/kv_transfer/tpu_connector.py).
