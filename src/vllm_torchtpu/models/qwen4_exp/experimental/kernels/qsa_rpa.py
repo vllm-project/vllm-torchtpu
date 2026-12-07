@@ -1037,7 +1037,7 @@ def _union_walk_applies(
         and cache.dtype == jnp.float8_e4m3fn
         and cache.shape[1] % 128 == 0
         and tuple(cache.shape[2:]) == (1, 4, 256)
-        and (query.shape[1], kv_heads) in ((24, 2), (12, 1), (6, 1), (3, 1))
+        and (query.shape[1], kv_heads) == (24, 2)
         and query.shape[2] == 256
         and query.shape[0] % union_group == 0
         and query.shape[0] >= 1024
