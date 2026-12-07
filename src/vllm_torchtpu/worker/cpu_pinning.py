@@ -40,7 +40,8 @@ and for the whole lifetime, including warmup. Pinning here runs after warmup,
 so the warmup's many parallel compiles keep every CPU of the host, and it
 leaves memory placement alone. When ``--numa-bind`` is set, the worker skips
 this pinning so the two never fight; setting the key to false also turns it
-off.
+off. The worker skips it under ``tpu_worker.numa_bind`` too
+(``vllm_torchtpu.worker.worker_options``).
 """
 
 import glob

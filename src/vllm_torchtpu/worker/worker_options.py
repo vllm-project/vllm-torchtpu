@@ -44,8 +44,16 @@ class WorkerOptions:
     DEBUG_TPU_LOCAL_RANK_OFFSET, VLLM_TPU_DEVICE_ORDER, or
     TPU_MULTIHOST_BACKEND=ray, which runs each worker on the chip Ray assigned
     it). The inherited CPU set is only ever narrowed. Cannot be combined with
-    vLLM's ``--numa-bind``, which binds the same workers through numactl. Off
-    by default."""
+    vLLM's ``--numa-bind``, which binds the same workers through numactl.
+
+    ``tpu_cpu_pinning`` (``vllm_torchtpu.worker.cpu_pinning``) also limits
+    each worker to its chip's node, but only after warmup, so that compiles
+    use every host CPU, and it finds the node from the worker's open VFIO
+    group rather than by PCI address order. With this option on, the worker
+    skips that pinning, as it does under ``--numa-bind``, so a model
+    directory that turns ``tpu_cpu_pinning`` on by default does not bind its
+    workers twice, possibly to two different nodes. It skips it also for a
+    worker this bind leaves where it is. Off by default."""
 
 
 def parse(raw: Any) -> WorkerOptions:

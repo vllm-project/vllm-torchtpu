@@ -265,6 +265,44 @@ def test_bind_counts_the_hosts_workers(dp_size, dp_local, expected_ranks):
     bind.assert_called_once_with(3, expected_ranks)
 
 
+@pytest.mark.parametrize("numa_bind_on, pinned", [(True, []), (False, [(3, 1)])])
+def test_warmup_pinning_steps_aside_for_this_bind(monkeypatch, numa_bind_on, pinned):
+    """A model directory can turn tpu_cpu_pinning on by default. With
+    tpu_worker.numa_bind on, the worker was bound before warmup, so it does
+    not pin again after warmup, as under vLLM's --numa-bind."""
+    from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    applied = []
+    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        speculative_config=None,
+        vllm_config=SimpleNamespace(
+            additional_config={
+                cpu_pinning.KEY: True,
+                "tpu_worker": {"numa_bind": numa_bind_on},
+            }
+        ),
+        parallel_config=SimpleNamespace(numa_bind=False),
+        rank=3,
+        local_rank=1,
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch("vllm_torchtpu.worker.tpu_worker.logger") as logger,
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert applied == pinned
+    skipped = [
+        c.args[0] for c in logger.info.call_args_list if "CPU pin skipped" in c.args[0]
+    ]
+    assert skipped == (
+        ["CPU pin skipped: tpu_worker.numa_bind is set"] if numa_bind_on else []
+    )
+
+
 def test_bind_leaves_an_engine_with_a_rank_offset_alone():
     """With TPU_LOCAL_RANK_OFFSET=4 the engine's local ranks 0-3 run on chips
     past the first four, so mapping them as the host's first ranks would bind
