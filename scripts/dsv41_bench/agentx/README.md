@@ -59,6 +59,7 @@ Compare against GPUs only at 3600 s.
 | + `--api-server-count 4`, sharing one prefix table | 900 | 846.4 | 118.3 |
 | the same recipe, this README's one command | 3600 | 1061.1 | 119.0 |
 | + `DSV41_EXTRA_COMPILE_SIZES=96,160` (the full recipe) | 900 | 854.1 | 119.5 |
+| the full recipe, this README's one command | 3600 | 1069.7 | 120.5 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
