@@ -1378,12 +1378,15 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         x = jax.random.normal(jax.random.key(53), (n_v, d_k, d_v))
         packed = compute_mod._pack_v_head_pairs(x, v_per_kq)
         self.assertEqual(packed.shape, (n_v // 2, d_k, 2 * d_v))
-        for g in range(n_kq):
+        for group_idx in range(n_kq):
             for j in range(half_v):
-                p = g * half_v + j
-                np.testing.assert_array_equal(packed[p, :, :d_v], x[g * v_per_kq + j])
+                pair_idx = group_idx * half_v + j
                 np.testing.assert_array_equal(
-                    packed[p, :, d_v:], x[g * v_per_kq + half_v + j]
+                    packed[pair_idx, :, :d_v], x[group_idx * v_per_kq + j]
+                )
+                np.testing.assert_array_equal(
+                    packed[pair_idx, :, d_v:],
+                    x[group_idx * v_per_kq + half_v + j],
                 )
         unpacked = compute_mod._unpack_v_head_pairs(packed, v_per_kq)
         self.assertEqual(unpacked.shape, x.shape)
@@ -1443,18 +1446,20 @@ class GDNChunkedComputeTest(parameterized.TestCase):
         state_prev = jax.random.normal(k1, (n_v, d_k, d_v))
         dim_nums = (((2,), (1,)), ((0,), (0,)))
 
-        def fn(a, b):
+        def fn(lhs, rhs):
             return compute_mod._dot_kq_with_v_heads(
-                a, b, dim_nums, pair_v_heads=cfg.pair_v_heads
+                lhs, rhs, dim_nums, pair_v_heads=cfg.pair_v_heads
             )
 
         jaxpr = jax.make_jaxpr(fn)(kq_op, state_prev)
-        dot_eqns = [e for e in jaxpr.eqns if e.primitive.name == "dot_general"]
+        dot_eqns = [eqn for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"]
         self.assertLen(dot_eqns, 1)
         expected_rhs_shape = (
             (n_v // 2, d_k, 2 * d_v) if expect_paired else (n_v, d_k, d_v)
         )
-        self.assertEqual(dot_eqns[0].invars[1].aval.shape, expected_rhs_shape)
+        rhs_aval = dot_eqns[0].invars[1].aval
+        self.assertIsInstance(rhs_aval, jax.core.ShapedArray)
+        self.assertEqual(rhs_aval.shape, expected_rhs_shape)
 
         with jax.default_matmul_precision("float32"):
             actual = fn(kq_op, state_prev)

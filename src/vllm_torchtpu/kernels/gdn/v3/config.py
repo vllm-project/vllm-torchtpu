@@ -82,8 +82,9 @@ class GDNConfig:
     window_size: int = 1
     # Indicate the use of unified pool.
     is_shared: bool = False
-    # Hardware vector/MXU geometry populated by the TPU wrapper.
+    # Number of vector lanes on the target TPU (128 on current chips).
     num_lanes: int = 128
+    # Column width of the target TPU matrix unit (MXU).
     mxu_column_size: int = 256
 
     @property

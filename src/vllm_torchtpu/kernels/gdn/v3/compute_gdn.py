@@ -119,20 +119,26 @@ def _pack_v_head_pairs(x: jax.Array, v_per_kq_head: int) -> jax.Array:
     """
     half_v = v_per_kq_head // 2
     group_starts = range(0, x.shape[0], v_per_kq_head)
-    first_half = jnp.concat([x[s : s + half_v] for s in group_starts], axis=0)
+    first_half = jnp.concat(
+        [x[start : start + half_v] for start in group_starts], axis=0
+    )
     second_half = jnp.concat(
-        [x[s + half_v : s + v_per_kq_head] for s in group_starts], axis=0
+        [x[start + half_v : start + v_per_kq_head] for start in group_starts],
+        axis=0,
     )
     return jnp.concat([first_half, second_half], axis=-1)
 
 
 def _unpack_v_head_pairs(x_pairs: jax.Array, v_per_kq_head: int) -> jax.Array:
-    """Unpacks `[num_v_heads // 2, ..., 2 * d_v]` back to `[num_v_heads, ..., d_v]`."""
+    """Unpacks `[num_v_heads // 2, ..., 2 * d_v]` to `[num_v_heads, ..., d_v]`."""
     half_v = v_per_kq_head // 2
     first_half, second_half = jnp.split(x_pairs, 2, axis=-1)
     heads = []
-    for s in range(0, x_pairs.shape[0], half_v):
-        heads += [first_half[s : s + half_v], second_half[s : s + half_v]]
+    for start in range(0, x_pairs.shape[0], half_v):
+        heads += [
+            first_half[start : start + half_v],
+            second_half[start : start + half_v],
+        ]
     return jnp.concat(heads, axis=0)
 
 
