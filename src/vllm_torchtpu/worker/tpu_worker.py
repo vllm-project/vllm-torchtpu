@@ -941,6 +941,13 @@ class TPUWorker(WorkerBase):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        if getattr(self, "speculative_config", None) is not None:
+            # KV init precompiles the Raiden staging pack/unpack and the mamba
+            # state copies, which serving reuses. Dynamo guards on the thread
+            # count, so set the serving count first: determine_available_memory
+            # does it before profile_run, but returns early (no profile_run)
+            # when kv_cache_memory_bytes is given.
+            set_torch_threads_for_runtime()
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
