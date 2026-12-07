@@ -367,6 +367,7 @@ if TYPE_CHECKING:
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
     TPU_OFFLOAD_HOST_ORDER_DMA: bool = False
+    TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2853,6 +2854,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # host-block order (one offloaded KV cache group only), so runs consecutive
     # on host and device move as one copy. Host-only; default off.
     "TPU_OFFLOAD_HOST_ORDER_DMA": env_bool("TPU_OFFLOAD_HOST_ORDER_DMA", default=False),
+    # Raiden offload: above 1, the scheduler's block pool hands out fresh blocks
+    # as the longest runs of consecutive ids among the oldest
+    # min(factor x n, max(n, lazy window)) free blocks, so loads and stores
+    # into them coalesce. 1 (default) leaves the pool alone. Host-only.
+    "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
+        "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 1
+    ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
     "VLLM_TORCHTPU_IPC_KEY": lambda: os.getenv("VLLM_TORCHTPU_IPC_KEY", ""),
