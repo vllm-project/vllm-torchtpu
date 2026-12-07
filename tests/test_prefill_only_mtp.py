@@ -24,8 +24,10 @@ draft token. vLLM builds the draft config from the target's ``config.json``,
 so a two-layer GLM-4-MoE config with one MTP layer serves, with no
 checkpoint. The trailing prefix-cache block drop is off
 (``disable_eagle_block_drop``, which ``VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1``
-sets); with the drop on, the hit stops one block short and nothing is
-padded.
+sets), and each request hashes its blocks as vLLM's engine core does, with
+the config's ``num_hash_lookahead_tokens``. With the drop on, the hit stops
+one block short and nothing is padded
+(``test_only_an_engine_without_the_block_drop_is_left_one_prompt_token``).
 """
 
 import ast
@@ -118,6 +120,8 @@ def _config(
     pcp: int = 1,
     async_scheduling: bool = False,
     chunked_prefill: bool = True,
+    disable_eagle_block_drop: bool = True,
+    disable_lookahead_block_hashes: bool = False,
 ) -> VllmConfig:
     """The engine's config with vLLM's one-token MTP draft."""
     model_config = ModelConfig(
@@ -135,7 +139,8 @@ def _config(
             num_speculative_tokens=1,
             target_model_config=model_config,
             target_parallel_config=parallel_config,
-            disable_eagle_block_drop=True,
+            disable_eagle_block_drop=disable_eagle_block_drop,
+            disable_lookahead_block_hashes=disable_lookahead_block_hashes,
         ),
         scheduler_config=SchedulerConfig(
             max_num_seqs=4,
@@ -192,30 +197,30 @@ def _scheduler(cls, vllm_config: VllmConfig) -> Scheduler:
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK_SIZE,
     )
-    # Both from the config: the one-token MTP draft, and a prefix hit that
-    # keeps its trailing block.
+    # The one-token MTP draft, from the config.
     assert scheduler.num_spec_tokens == 1
-    assert scheduler.use_eagle_block_drop is False
     init_none_hash(sha256)
     return scheduler
 
 
-def _request(request_id: str, prompt: list[int]) -> Request:
+def _request(scheduler: Scheduler, request_id: str, prompt: list[int]) -> Request:
     params = SamplingParams(max_tokens=1, ignore_eos=True)
     params.update_from_generation_config({}, EOS_TOKEN_ID)
+    # Block hashes as vLLM's engine core computes them for this config.
+    lookahead = scheduler.vllm_config.num_hash_lookahead_tokens
     return Request(
         request_id,
         prompt,
         params,
         None,
-        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256, lookahead),
     )
 
 
 def _cache_prompt(scheduler: Scheduler, prompt: list[int]) -> list[int]:
     """Compute ``prompt`` through ``schedule()`` and finish it, leaving its
     blocks in the prefix cache. Returns each step's chunk."""
-    seed = _request("seed", prompt)
+    seed = _request(scheduler, "seed", prompt)
     scheduler.add_request(seed)
     chunks = []
     while seed.num_computed_tokens < len(prompt):
@@ -228,10 +233,10 @@ def _last_prompt_token_step(scheduler: Scheduler):
     shared = list(range(10, 58))
     # One step: the cut leaves a whole prefill chunk alone.
     assert _cache_prompt(scheduler, shared) == [48]
-    last = _request("last", [*shared, 99])
+    last = _request(scheduler, "last", [*shared, 99])
     scheduler.add_request(last)
     out = scheduler.schedule()
-    # The 48-token prefix hit leaves one prompt token.
+    # The 48-token prefix hit keeps its last block and leaves one prompt token.
     assert last.num_computed_tokens - out.num_scheduled_tokens["last"] == 48
     return out.num_scheduled_tokens, out.scheduled_spec_decode_tokens
 
@@ -338,6 +343,41 @@ def test_an_engine_that_verifies_keeps_vllms_padding(tiny_model):
     assert spec == {"last": [-1]}
 
 
+@pytest.mark.parametrize(
+    "disable_drop,disable_lookahead,lookahead,drops,hit,scheduled",
+    [
+        (True, False, 0, False, 48, 2),
+        (False, False, 1, False, 32, 17),
+        (False, True, 0, True, 32, 17),
+    ],
+    ids=["drop-off", "drop-on-lookahead-hashes", "drop-on-trailing-block"],
+)
+def test_only_an_engine_without_the_block_drop_is_left_one_prompt_token(
+    tiny_model, disable_drop, disable_lookahead, lookahead, drops, hit, scheduled
+):
+    # vLLM's own behaviour (one stage, so no cut). With the drop on, vLLM
+    # hashes each block with the token after it when it can (here: no KV
+    # connector), or else drops the trailing block from each hit, as with the
+    # TPU connector. Either way a request that extends a cached prompt by one
+    # token hits one block short, so nothing is padded.
+    config = _config(
+        tiny_model,
+        disable_eagle_block_drop=disable_drop,
+        disable_lookahead_block_hashes=disable_lookahead,
+    )
+    scheduler = _scheduler(Scheduler, config)
+    assert config.num_hash_lookahead_tokens == lookahead
+    assert scheduler.use_eagle_block_drop is drops
+    shared = list(range(10, 58))
+    assert _cache_prompt(scheduler, shared) == [48]
+    last = _request(scheduler, "last", [*shared, 99])
+    scheduler.add_request(last)
+    out = scheduler.schedule()
+    assert last.num_computed_tokens - out.num_scheduled_tokens["last"] == hit
+    assert out.num_scheduled_tokens == {"last": scheduled}
+    assert ("last" in out.scheduled_spec_decode_tokens) is disable_drop
+
+
 def _resolve(monkeypatch, config, *, chunk_policies: bool):
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_LONE_PROMPT_CHUNKS", chunk_policies)
     monkeypatch.setattr(tpu_platform.envs, "TPU_PP_EQUAL_COST_CHUNKS", chunk_policies)
@@ -411,7 +451,7 @@ def test_the_cut_still_runs_vllms_mamba_split(tiny_model):
     cut.install_prompt_end_cut(scheduler)
     # vLLM's split stops the first chunk at the last cacheable block.
     assert _cache_prompt(scheduler, list(range(10, 58))) == [32, 16]
-    last = _request("last", [*range(10, 58), 99])
+    last = _request(scheduler, "last", [*range(10, 58), 99])
     scheduler.add_request(last)
     out = scheduler.schedule()
     assert out.num_scheduled_tokens == {"last": 1}
@@ -427,8 +467,10 @@ def test_the_cut_is_installed_before_any_engine_core_builds_a_scheduler():
     assert {"platform_activation", "engine_core"} <= set(entry.stages)
 
 
-def _past_prompt_request(num_outputs: int, num_computed: int) -> Request:
-    request = _request("r", list(range(10, 59)))
+def _past_prompt_request(
+    scheduler: Scheduler, num_outputs: int, num_computed: int
+) -> Request:
+    request = _request(scheduler, "r", list(range(10, 59)))
     for token in range(num_outputs):
         request.append_output_token_ids(100 + token)
     request.num_computed_tokens = num_computed
@@ -446,7 +488,7 @@ def test_a_request_past_its_prompt_is_passed_through(
     tiny_model, num_outputs, num_computed
 ):
     scheduler = _scheduler(Scheduler, _config(tiny_model, pp=2))
-    request = _past_prompt_request(num_outputs, num_computed)
+    request = _past_prompt_request(scheduler, num_outputs, num_computed)
     # One token plus one draft row, as vLLM schedules a decode step.
     assert scheduler._mamba_block_aligned_split(request, 2) == 2
 
@@ -455,7 +497,7 @@ def test_a_resumed_request_is_in_its_prefill_until_its_last_token(tiny_model):
     # A preempted request replays its output tokens as prompt: vLLM's prefill
     # end is num_tokens - 1, past num_prompt_tokens.
     scheduler = _scheduler(Scheduler, _config(tiny_model, pp=2))
-    request = _past_prompt_request(num_outputs=3, num_computed=50)
+    request = _past_prompt_request(scheduler, num_outputs=3, num_computed=50)
     assert (request.num_prompt_tokens, request.num_tokens) == (49, 52)
     assert scheduler._mamba_block_aligned_split(request, 5) == 2
     request.num_computed_tokens = 51
@@ -473,7 +515,7 @@ def test_the_cut_hands_the_schedulers_split_both_offsets(tiny_model):
     scheduler._mamba_block_aligned_split = own_split
     scheduler.need_mamba_block_aligned_split = True
     cut.install_prompt_end_cut(scheduler)
-    request = _request("r", list(range(10, 59)))
+    request = _request(scheduler, "r", list(range(10, 59)))
     # 32 tokens hit locally and 16 load externally: one prompt token left.
     assert scheduler._mamba_block_aligned_split(request, 9, 32, 16) == 1
     assert calls == [(1, 32, 16)]
