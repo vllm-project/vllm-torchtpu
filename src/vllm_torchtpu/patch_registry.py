@@ -130,16 +130,15 @@ PATCHES = (
     # scheduler binds with contiguous_alloc.install (off by default).
     Patch("vllm_torchtpu.offload.contiguous_alloc:patch_block_pool", _ENGINE),
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
-    # q38 DKV-E producer draft-KV caching and (stage 2) its host-tier lookup
-    # and load window in the connector scheduler (both inert unless
-    # QWEN4_EXP_PD_DRAFT_CACHE=1).
+    # Producer draft-KV prefix caching and host-tier lookup/load window in the
+    # connector scheduler (both inert unless QWEN4_EXP_PD_DRAFT_CACHE=1).
     Patch(
         "vllm_torchtpu.core.producer_draft_cache:patch_producer_draft_cache",
         _ENGINE,
     ),
     Patch(
         "vllm_torchtpu.core.producer_draft_cache:patch_draft_tier",
-        ("engine_core",),
+        _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.

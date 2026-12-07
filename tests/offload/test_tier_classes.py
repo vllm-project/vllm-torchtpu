@@ -750,3 +750,21 @@ def test_exclusive_restore_tiered_defers_until_parent_verdict():
     assert _sub(a2) in stores["main"].entries
     assert tier.managers[0].excl_stats()["abandoned"] == 1
     assert tier.managers[0].excl_stats()["evicted"] == 1
+
+
+def test_take_failed_load_groups_records_only_failed_class_once():
+    tier, stores = _tier()
+    keys = [_key(1, MAIN), _key(1, KEYS)]
+    _resident(stores["main"], keys[0])
+    _resident(stores["keys"], keys[1])
+
+    spec = tier.prepare_load(keys, _ctx("r-part-fail"))
+    assert spec.pinned
+    tier.submit_load_job(7, spec.keys, [31, 32], "r-part-fail", pinned=True)
+    stores["main"].complete_load([_sub(keys[0])], success=True)
+    stores["keys"].complete_load([_sub(keys[1])], success=False)
+
+    (done,) = tier.poll_finished_jobs()
+    assert not done.success
+    assert tier.take_failed_load_groups(7) == frozenset({KEYS})
+    assert tier.take_failed_load_groups(7) is None

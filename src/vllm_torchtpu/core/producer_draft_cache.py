@@ -1,41 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): the F2 producer prefix-caches its MTP
-draft KV (engine core; design scratch/dkve/design_v1.md s2-s3, s13).
+"""Producer draft-KV prefix caching (``QWEN4_EXP_PD_DRAFT_CACHE``).
 
-With the flag on, the producer's draft main KV and compressed keys are
-bucketed prefix-cacheable specs (config.draft_cacheable_bucketed): vLLM hashes
-their blocks per scheduled chunk like the target's and frees them into the
-LRU queue (draft after target at each position, mamba_checkpoint_retention).
-This module keeps the target unaffected and never caches unwritten draft rows:
+In a disaggregated prefill/decode (PD) deployment, the **producer** (the
+prefill engine) can prefix-cache its Multi-Token Prediction (MTP) draft KV
+alongside target KV. When enabled, the producer's draft main KV and compressed
+keys use prefix-cacheable KV specs carrying the producer draft bucket tag
+(``_BUCKET``), so vLLM hashes their blocks per scheduled chunk and frees them
+into the LRU queue.
 
-- The draft groups leave the coordinator's hit lookup (``attention_groups``),
-  so every target hit (divergent or upstream, incl. the scheduler's reconcile
-  fallback) is the target-only hit of today (Invariant 1). Their own run Dl is
-  computed separately (``draft_runs``) and their blocks are filled into the
-  lookup's result (``get_computed_blocks``; the divergent patch does the same).
-- ``allocate_slots``: on a request's first allocation (new or resumed), the
-  draft groups' adopted blocks are trimmed to the target hit Hp (the producer
-  never writes into an adopted block) and the draft end Dp = min(Hp, the
-  adopted draft run) is measured from those blocks and stashed on the request
-  (``request._q38_producer_draft_hit``; the PD connector records it in
-  update_state_after_alloc, so a resumed request overwrites its first value).
-  When Dp < Hp (a hole: draft rows [Dp, Hp) were never written), the draft
-  managers' ``cache_blocks`` is clipped to Dp for the life of the request, so
-  no draft block at or above Dp is ever hashed (Invariant 2).
-- ``free`` / ``pop_blocks_for_free`` (finish and preemption) drop the clip.
-- Stage 2 (host tier, ``patch_draft_tier``): the draft groups are offloaded
-  like the target's (their own tier classes, tier_classes
-  SERVED_CLASSES_DRAFT_CACHE) and stay out of the connector's target lookup,
-  so the target external run is today's. The draft's own tier run Dx is then
-  looked up from min(Dl, Hp) (Dl = the draft's HBM run at this lookup) and
-  capped at Hp; a load with target external tokens also loads the draft
-  window [min(Dl, Hp), Dx), and Dp = Dx. Zero target external tokens never
-  load the draft (vLLM loads nothing then).
-- Fail closed (b1, scratch/dkve/fix_b1_v1.md): with the flag on, a KV cache
-  manager without cached draft groups and a host tier without draft groups
-  refuse (ValueError naming the facts); a manager built before the patch gets
-  its state at first use; the PD connector refuses to publish a request that
-  was never measured.
+Notation used throughout this module:
+- ``Hp``: target cached prefix length (local HBM hits + external host-tier hits).
+- ``Dl``: draft HBM cached prefix length at lookup time.
+- ``Dx``: draft host-tier cached prefix length at lookup time.
+- ``Dp``: effective draft cached prefix length for the request (``<= Hp``).
+
+Design invariants:
+- Target-only hits: draft KV groups are removed from the coordinator's
+  ``attention_groups`` so every target prefix hit is computed identically to
+  when draft caching is off. Draft runs ``Dl`` are computed separately
+  (``draft_runs``) and merged into ``get_computed_blocks``.
+- Hole guard (never hash unwritten draft rows): on a request's first
+  allocation (new or resumed), adopted draft blocks are trimmed to ``Hp``, and
+  ``Dp = min(Hp, adopted draft run)`` is recorded on the request
+  (``REQUEST_ATTR``). Whenever ``Dp < Hp`` (draft rows ``[Dp, Hp)`` were never
+  written), the draft managers' ``cache_blocks`` is clipped to ``Dp`` for the
+  life of the request so no unwritten draft block is ever hashed. ``free`` and
+  ``pop_blocks_for_free`` clear the clip.
+- Host-tier stage (``patch_draft_tier``): draft groups are offloaded in their
+  own tier classes (``SERVED_CLASSES_DRAFT_CACHE``) and excluded from the
+  connector's target lookup. The draft's own tier run ``Dx`` is looked up from
+  ``min(Dl, Hp)`` and capped at ``Hp``; a load with target external tokens also
+  loads the draft window ``[min(Dl, Hp), Dx)``, setting ``Dp = Dx``. Draft
+  pin-race or draft-only load failures drop the draft window and lower ``Dp``
+  without failing the target load.
+- Fail-closed startup: when enabled on a producer config, a KV cache manager
+  without cached draft groups or an incompatible host tier raises
+  ``ValueError``; a manager created before patching initializes lazily on first
+  use.
 
 Off (the default) installs nothing.
 """
@@ -51,14 +52,14 @@ _PATCH_FLAG = "_tpu_producer_draft_cache_patch"
 _STATE = "_q38_draft_cache"
 _BUCKET = "q38-f2-producer-draft"
 REQUEST_ATTR = "_q38_producer_draft_hit"
-# Stage 2: the draft's HBM run Dl at the latest lookup (fill_draft_blocks), and
-# the draft tier window (start, Dx) of the latest connector lookup, rewritten by
-# the first allocation to the window the load uses (start, Dp).
+# Host-tier draft state: draft HBM run Dl at the latest lookup
+# (fill_draft_blocks), and the draft tier window (start, Dx) of the latest
+# connector lookup, rewritten by the first allocation to (start, Dp).
 LOCAL_ATTR = "_q38_draft_local"
 TIER_ATTR = "_q38_draft_tier"
-# q38 FIX-H: the draft end of a request whose draft window was dropped (its
-# pins lost at prepare): its draft managers hash no block at or above it
-# (_clip_cache_blocks). Cleared by the next first allocation (a resume).
+# Draft end cap after a dropped draft window (pin race or draft-only load
+# failure): draft managers hash no block at or above this token count
+# (_clip_cache_blocks). Cleared on the next first allocation (a resume).
 CAP_ATTR = "_q38_draft_load_cap"
 _TIER = "_q38_draft_tier_cfg"
 _TIER_TEL = "_q38_draft_tier_tel"
@@ -77,24 +78,21 @@ def _enabled() -> bool:
     kv = os.environ.get("QWEN4_EXP_PD_DRAFT_KV", "").strip().lower()
     if kv not in ("1", "true", "yes", "on"):
         raise ValueError(
-            "QWEN4_EXP_PD_DRAFT_CACHE=1 caches the F2 producer's draft KV: it needs "
+            "QWEN4_EXP_PD_DRAFT_CACHE=1 caches the producer's draft KV and requires "
             "QWEN4_EXP_PD_DRAFT_KV=1 on this engine"
         )
     return True
 
 
 def draft_group_ids(kv_cache_config) -> tuple[int, ...]:
-    """The producer's cached draft groups: prefix-cacheable specs with the F2
-    draft bucket (only config.draft_cacheable_bucketed makes them), and draft
+    """Return KV cache group IDs for the producer's cached draft groups:
+    prefix-cacheable specs carrying the producer draft bucket tag, with draft
     layers only wherever the group names a layer.
 
-    The spec decides, not the layer names: under pipeline parallelism the
-    engine core's scheduler config is worker 0's (vLLM
-    generate_scheduler_kv_cache_config deep-copies kv_cache_configs[0]), and
-    worker 0 is a stage without the MTP layers, so there the draft groups keep
-    their spec but name no layer (_project_kv_cache_groups_to_worker). A names
-    requirement found no draft group on the engine core, and E never engaged
-    (T36r; DKVE-2 P-E1)."""
+    The spec decides rather than layer names: under pipeline parallelism the
+    engine core's scheduler config is copied from worker 0, which may not host
+    MTP layers and therefore has empty ``layer_names`` on draft groups while
+    retaining their spec."""
     out = []
     for gid, group in enumerate(kv_cache_config.kv_cache_groups):
         spec = group.kv_cache_spec
@@ -109,19 +107,13 @@ def draft_group_ids(kv_cache_config) -> tuple[int, ...]:
 
 
 def producer_config(kv_cache_config) -> bool:
-    """q38 P-E1b (B1-CLIMB-2's b1 role gate, on b3): whether this KV cache
-    config is the F2 producer's, i.e. some group's spec carries the F2 draft
-    bucket. Only the producer's draft owners are made with it
-    (config.native_cache_specs: draft_cacheable_bucketed, and
-    non_prefix_cacheable for the raw ring); a decode's own MTP specs never
-    carry it. The spec survives vLLM's PP projection of the engine core's
-    config (only layer names are filtered), so this holds there too.
+    """Return whether ``kv_cache_config`` belongs to a producer engine (i.e. at
+    least one group spec carries the producer draft bucket tag).
 
-    With QWEN4_EXP_PD_DRAFT_CACHE=1 the b3 decode runs the flag as well (it
-    lands the producer's draft rows below Dp), so the producer patches below
-    install nothing on a config without the bucket. A producer always has it
-    with the flag on, so the fail-closed refusals (H1 / H4) still bind there;
-    an engine that is neither is refused by the PD connector."""
+    Decode engines do not carry this bucket tag on their MTP specs, so the
+    producer hooks install nothing there even when ``QWEN4_EXP_PD_DRAFT_CACHE=1``
+    is set on both legs. The spec survives PP projection of the engine core's
+    config (only layer names are filtered)."""
     return any(
         getattr(group.kv_cache_spec, "q38_kv_bucket", None) == _BUCKET
         for group in kv_cache_config.kv_cache_groups
@@ -212,30 +204,34 @@ def fill_draft_blocks(manager, request, computed, max_length: int):
 
 def _install_state(manager) -> None:
     if not producer_config(manager.kv_cache_config):
-        # q38 P-E1b: the b3 decode leg (no F2 draft bucket): no producer state.
+        # Decode leg (no producer draft bucket): no producer state needed.
         manager.__dict__["_q38_dkve_install_tried"] = True
         logger.info(
-            "q38 DKV-E: no F2 draft bucket on this KV cache config (%d groups): "
-            "a decode leg, producer draft state not installed",
+            "Producer draft cache: no draft bucket on this KV cache config "
+            "(%d groups); treating as decode leg, producer draft state not installed",
             len(manager.kv_cache_config.kv_cache_groups),
         )
         return
+    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+
     gids = draft_group_ids(manager.kv_cache_config)
     coordinator = manager.coordinator
-    groups = getattr(coordinator, "attention_groups", None)
+    groups = (
+        coordinator.attention_groups
+        if isinstance(coordinator, HybridKVCacheCoordinator)
+        else None
+    )
     named = sorted(_offloaded_draft_ids(manager.kv_cache_config))
     if not gids or groups is None:
-        # q38 DKV-E b1 (fix_b1_v1 H1): with the flag on, a producer whose KV cache
-        # manager cannot carry the draft state must not run without it (it would
-        # publish Dp = 0 for every request with no other symptom, T36r). The
-        # message names the facts that split the cause.
+        # Fail closed: a producer whose KV cache manager cannot carry draft
+        # state must not silently run without it (would publish Dp = 0).
         kinds = {
             g: type(manager.kv_cache_config.kv_cache_groups[g].kv_cache_spec).__name__
             for g in named
         }
         raise ValueError(
-            "QWEN4_EXP_PD_DRAFT_CACHE=1 (q38 DKV-E): the producer KV cache manager "
-            f"has no cached draft groups: bucketed cacheable gids {list(gids)}, "
+            "QWEN4_EXP_PD_DRAFT_CACHE=1: producer KV cache manager has no cached "
+            f"draft groups: bucketed cacheable gids {list(gids)}, "
             f"mtp.* gids by name {named} {kinds}, "
             f"coordinator {type(coordinator).__name__}, attention_groups "
             f"{'none' if groups is None else len(groups)}"
@@ -255,28 +251,29 @@ def _install_state(manager) -> None:
     for gid in gids:
         _clip_cache_blocks(coordinator.single_type_managers[gid], state.limits)
     logger.info(
-        "q38 DKV-E: producer draft groups by bucket %s, by name %s", list(gids), named
+        "Producer draft cache: draft groups by bucket %s, by name %s",
+        list(gids),
+        named,
     )
     # 0 names = a stage-projected engine-core config (draft_group_ids).
     logger.info(
-        "q38 DKV-E: draft group layer-name counts on this config %s",
+        "Producer draft cache: draft group layer-name counts on this config %s",
         {
             gid: len(manager.kv_cache_config.kv_cache_groups[gid].layer_names)
             for gid in gids
         },
     )
     logger.info(
-        "q38 DKV-E: producer draft KV cached in groups %s "
+        "Producer draft cache: producer draft KV cached in groups %s "
         "(hit lookup target-only; hole guard on)",
         list(gids),
     )
 
 
 def _ensure_state(manager) -> None:
-    """q38 DKV-E b1 (fix_b1_v1 H2): install the state at first use when the
-    manager was built before the patch (the ``__init__`` hook stays the normal
-    path), so the patch order cannot leave a producer without it. One attempt
-    per manager: ``_install_state`` raises if it cannot install."""
+    """Install draft state lazily on first use if the manager was built before
+    patching (``__init__`` hook is the normal path). Attempted once per manager;
+    ``_install_state`` raises if a producer cannot install."""
     if state_of(manager) is None and not manager.__dict__.get(
         "_q38_dkve_install_tried"
     ):
@@ -289,7 +286,7 @@ def _clip_cache_blocks(single, limits) -> None:
 
     def cache_blocks(request, num_tokens, *args, **kwargs):
         limit = limits.get(request.request_id)
-        cap = getattr(request, CAP_ATTR, None)  # q38 FIX-H (drop_draft_window)
+        cap = getattr(request, CAP_ATTR, None)  # set by drop_draft_window
         if cap is not None and (limit is None or cap < limit):
             limit = cap
         if limit is not None and num_tokens > limit:
@@ -330,7 +327,7 @@ def _first_allocation(
     # stale or missing lookup loads nothing). update_state_after_alloc reads
     # the window back from TIER_ATTR.
     if getattr(request, CAP_ATTR, None) is not None:
-        setattr(request, CAP_ATTR, None)  # q38 FIX-H: a fresh measurement
+        setattr(request, CAP_ATTR, None)  # clear cap for fresh measurement
     tier = getattr(request, TIER_ATTR, None)
     window = (dp, dp)
     if (
@@ -358,7 +355,7 @@ def _first_allocation(
     if dp < hp:
         c["holes"] += 1
         c["hp_minus_dp"] += hp - dp
-    if int(getattr(request, "num_preemptions", 0) or 0) > 0:
+    if int(request.num_preemptions or 0) > 0:
         c["resumes"] += 1
         if dp < hp:
             c["resume_holes"] += 1
@@ -367,7 +364,7 @@ def _first_allocation(
     if now - state.logged >= 60.0:
         state.logged = now
         logger.info(
-            "Qwen PD F2 producer draft cache: last Hp=%d Dp=%d | cumulative %s",
+            "Producer draft cache: last Hp=%d Dp=%d | cumulative %s",
             hp,
             dp,
             c,
@@ -375,28 +372,8 @@ def _first_allocation(
     return new_computed_blocks
 
 
-def _decode_fast_path_leg() -> bool:
-    """q38 P-E1b: VLLM_TPU_KV_DECODE_FAST_PATH is on, which with the flag only a
-    decode leg runs (the F2 producer refuses it with the flag,
-    config.check_draft_cache_config)."""
-    from vllm_torchtpu import envs as tpu_envs
-
-    return bool(tpu_envs.VLLM_TPU_KV_DECODE_FAST_PATH)
-
-
 def patch_producer_draft_cache() -> None:
     if not _enabled():
-        return
-    if _decode_fast_path_leg():
-        # q38 P-E1b: the KV decode fast path installs only over an unwrapped
-        # KVCacheManager (kv_decode_fast_path.patch_kv_decode_fast_path, applied
-        # after this patch), so wrapping it here would turn the decode's fast path
-        # off; the decode needs none of these hooks (_install_state installs
-        # nothing there).
-        logger.info(
-            "q38 DKV-E: VLLM_TPU_KV_DECODE_FAST_PATH=1 (a decode leg): "
-            "producer draft-KV caching patch not installed"
-        )
         return
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
@@ -500,44 +477,45 @@ def patch_producer_draft_cache() -> None:
     KVCacheManager.free = free
     KVCacheManager.pop_blocks_for_free = pop_blocks_for_free
     logger.info(
-        "Applied TPU patch: q38 DKV-E producer draft-KV prefix caching "
+        "Applied TPU patch: producer draft-KV prefix caching "
         "(hole guard, target-only hits)."
     )
 
 
 def draft_tier_config_indices(sched) -> tuple[int, ...]:
-    """Offloading-config indices of the cached draft groups (empty with E off
-    or when the scheduler was built without them)."""
+    """Offloading-config indices of the cached draft groups (empty when draft
+    caching is off or the scheduler was built without them)."""
     return tuple(sched.__dict__.get(_TIER, ()) or ())
 
 
 def _install_tier(sched, kv_cache_config) -> None:
-    """Stage 2: the draft groups leave the target lookup of a host-tier
-    scheduler; refuses the forms this window logic was not built for."""
+    """Remove draft groups from the host-tier scheduler's target lookup and
+    refuse unsupported configurations."""
     if not producer_config(kv_cache_config):
-        # q38 P-E1b: the b3 decode leg (no F2 draft bucket): its host tier, if
-        # any, stays today's (draft_tier_config_indices is empty).
+        # Decode leg (no producer draft bucket): leave its host tier unchanged.
         logger.info(
-            "q38 DKV-E stage 2: no F2 draft bucket on this KV cache config: "
-            "a decode leg, draft tier not installed"
+            "Producer draft cache (host tier): no draft bucket on this KV cache "
+            "config; treating as decode leg, draft tier not installed"
         )
         return
     gids = set(draft_group_ids(kv_cache_config))
     configs = sched.config.kv_group_configs
     draft = tuple(i for i, g in enumerate(configs) if g.group_idx in gids)
     if not draft:
-        # q38 DKV-E b1 (fix_b1_v1 H4): with the flag on, a host tier without the
-        # draft groups would leave the draft out of the tier silently.
+        # Fail closed: a host tier without the draft groups would silently
+        # leave draft KV out of the tier.
         raise ValueError(
             "QWEN4_EXP_PD_DRAFT_CACHE=1 host tier refused: no draft group in "
             f"the offloading plan (draft gids {sorted(gids)}, "
             f"config groups {[g.group_idx for g in configs]})"
         )
     problems = []
-    if getattr(sched.config, "supports_partial_tail", False):
+    if sched.config.supports_partial_tail:
         problems.append(
             "the partial-tail lookup is on (its boundary covers every group)"
         )
+    if sched.__dict__.get("_staged") is not None:
+        problems.append("staged offload is enabled")
     for i in draft:
         if (
             configs[i].sliding_window_size_in_chunks is not None
@@ -564,11 +542,11 @@ def _install_tier(sched, kv_cache_config) -> None:
         loads=0,
         load_tokens=0,
         inflight_cuts=0,
-        pin_drops=0,  # q38 FIX-H
+        pin_drops=0,
     )
-    sched.__dict__["_q38_draft_failure_hook"] = divert_draft_load_failure  # q38 FIX-H2
+    sched.__dict__["_q38_draft_failure_hook"] = divert_draft_load_failure
     logger.info(
-        "q38 DKV-E stage 2: draft groups %s in the host tier "
+        "Producer draft cache (host tier): draft groups %s in the host tier "
         "(target lookup groups %s; draft run looked up from min(Dl, Hp))",
         [configs[i].group_idx for i in draft],
         list(sched._lookup_groups),
@@ -576,13 +554,12 @@ def _install_tier(sched, kv_cache_config) -> None:
 
 
 def _inflight_cut(sched, keys, n: int, tel) -> int:
-    """q38 FIX-H: the draft run ends at its first chunk another request's
-    load has in flight. vLLM's own check (OffloadingConnectorScheduler.
-    _lookup_complete_chunks over _chunks_being_loaded) covers only each
-    group's [Hl, Hp), and this window starts at min(Dl, Hp), below Hl when the
-    draft's HBM run is shorter than the target's; uncut, two requests could
-    load the same draft chunks at once."""
-    loading = getattr(sched, "_chunks_being_loaded", None)
+    """Stop the draft run at its first chunk another request's load has in
+    flight. vLLM's own check (``_lookup_complete_chunks`` over
+    ``_chunks_being_loaded``) covers only ``[Hl, Hp)``, whereas the draft window
+    starts at ``min(Dl, Hp)``, below ``Hl`` when the draft HBM run is shorter
+    than the target's."""
+    loading = sched._chunks_being_loaded
     if not loading or n <= 0:
         return n
     for j, key in enumerate(keys[:n]):
@@ -632,24 +609,32 @@ def draft_tier_lookup(sched, req_status, ext: int) -> tuple[int, int]:
 def update_state_after_alloc_e(
     sched, request, blocks, num_external_tokens: int
 ) -> None:
-    """vLLM's OffloadingConnectorScheduler.update_state_after_alloc (pinned
-    v0.31.0, scheduler.py:1096-1210) with one change: each draft group loads
-    its own window [start, Dp) (TIER_ATTR, set by the first allocation)
-    instead of [num_locally_computed_tokens, Hp). Target groups are unchanged
-    line for line."""
+    """vLLM's ``OffloadingConnectorScheduler.update_state_after_alloc`` (pinned
+    v0.34.0, ``scheduler.py:1504-1653``) with one change: each draft group loads
+    its own window ``[start, Dp)`` (``TIER_ATTR``, set by the first allocation)
+    instead of ``[num_locally_computed_tokens, Hp)``. Target groups are
+    unchanged."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         scheduler as osched,
     )
 
+    from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
     cdiv = osched.cdiv
+    for group_blocks in blocks.blocks:
+        sched._current_batch_allocated_block_ids.update(
+            block.block_id for block in group_blocks if block.block_id != 0
+        )
+
+    sched._acquire_step()
+
     req_status = sched._req_status[request.request_id]
+    req_status.loaded_from_offload = True
+    sync_load = request.request_id in sched._current_batch_sync_loads
+
     num_locally_computed_tokens = req_status.num_locally_computed_tokens
     num_cached_tokens = num_locally_computed_tokens + num_external_tokens
-    partial_tail_boundary = req_status.partial_tail_boundary
-    # L3-b (VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT, offload/prompt_tail.py): a matched tail
-    # record is the only per-request partial boundary (native one refused at install).
-    tail = sched.__dict__.get("_tail")
-    assert partial_tail_boundary is None or tail is not None
+    assert req_status.partial_tail_boundary is None
     draft = set(draft_tier_config_indices(sched))
     d_start, d_end = getattr(request, TIER_ATTR, None) or (
         num_cached_tokens,
@@ -658,11 +643,13 @@ def update_state_after_alloc_e(
     d_start, d_end = int(d_start), min(int(d_end), num_cached_tokens)
 
     keys_to_load = []
+    req_status.load_key_ranges.clear()
     dst_block_ids: list[int] = []
     group_sizes: list[int] = []
     block_indices: list[int] = []
-    # q38 FIX-H: where the draft groups' keys, blocks and group entries sit
-    # in the job's lists (prepared after the target's: _prepare_load_e).
+    # Track where draft groups' keys, blocks, and group entries sit in the
+    # job's lists so _prepare_load_e can prepare target keys first and drop
+    # draft keys cleanly on a draft pin race.
     draft_key_pos: list[int] = []
     draft_block_pos: list[int] = []
     draft_group_pos: list[tuple[int, int]] = []
@@ -670,10 +657,7 @@ def update_state_after_alloc_e(
         zip(sched.config.kv_group_configs, req_status.group_states)
     ):
         group_blocks = blocks.blocks[group_config.group_idx]
-        k0, b0 = len(keys_to_load), len(dst_block_ids)  # q38 FIX-H
-        sched._current_batch_allocated_block_ids.update(
-            block.block_id for block in group_blocks if block.block_id != 0
-        )
+        k0, b0 = len(keys_to_load), len(dst_block_ids)
         tokens_per_block = group_config.tokens_per_block
         tokens_per_chunk = group_config.tokens_per_chunk
         offload_keys = group_state.offload_keys
@@ -687,7 +671,7 @@ def update_state_after_alloc_e(
         load_start_gpu_block_idx = num_gpu_blocks
         for i in range(first_fresh_gpu_block_idx, num_gpu_blocks):
             block = group_blocks[i]
-            if not block.is_null and block.block_hash is None:
+            if not block.is_null and (sync_load or block.block_hash is None):
                 load_start_gpu_block_idx = i
                 break
         assert lo % tokens_per_block == 0
@@ -696,32 +680,28 @@ def update_state_after_alloc_e(
         if num_pending_gpu_blocks:
             start_chunk_idx = load_start_gpu_block_idx // sched.config.blocks_per_chunk
             end_chunk_idx = num_chunks
-            tail_key = None
-            if partial_tail_boundary is not None and hi % tokens_per_chunk:
-                # The window ends inside the tail block: its last block reads the
-                # record (R4: the draft's window there ends at t - 1).
-                tail_key = tail.boundary_key(
-                    request.request_id, group_config.group_idx, partial_tail_boundary
-                )
-                assert tail_key is not None and hi <= partial_tail_boundary, (
-                    hi,
-                    partial_tail_boundary,
-                )
-                end_chunk_idx -= 1
             assert len(offload_keys) >= end_chunk_idx
-            keys_to_load.extend(offload_keys[start_chunk_idx:end_chunk_idx])
-            if tail_key is not None:
-                req_status.req_context.set_offload_key_position(
-                    tail_key, partial_tail_boundary
+            group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
+            keys_to_load.extend(group_keys_to_load)
+            if isinstance(group_config.kv_cache_spec, osched.MambaSpec):
+                req_status.load_key_ranges.extend(
+                    (lo, hi, key) for key in group_keys_to_load
                 )
-                keys_to_load.append(tail_key)
+            else:
+                for chunk_idx, key in enumerate(group_keys_to_load, start_chunk_idx):
+                    range_start = max(
+                        load_start_gpu_block_idx * tokens_per_block,
+                        chunk_idx * tokens_per_chunk,
+                    )
+                    range_end = min(hi, (chunk_idx + 1) * tokens_per_chunk)
+                    req_status.load_key_ranges.append((range_start, range_end, key))
         dst_block_ids.extend(
             block.block_id
             for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks]
         )
         group_sizes.append(num_pending_gpu_blocks)
         block_indices.append(load_start_gpu_block_idx)
-        if config_idx in draft:  # q38 FIX-H
+        if config_idx in draft:
             draft_key_pos.extend(range(k0, len(keys_to_load)))
             draft_block_pos.extend(range(b0, len(dst_block_ids)))
             draft_group_pos.append((len(group_sizes) - 1, first_fresh_gpu_block_idx))
@@ -736,6 +716,7 @@ def update_state_after_alloc_e(
     if d_end > d_start:
         tel["loads"] += 1
         tel["load_tokens"] += d_end - d_start
+    orig_num_keys = len(keys_to_load)
     src_spec, keys_to_load, dst_block_ids = _prepare_load_e(
         sched,
         request,
@@ -750,25 +731,39 @@ def update_state_after_alloc_e(
         d_start,
         d_end,
     )
+    if len(keys_to_load) < orig_num_keys:
+        kept_keys = set(keys_to_load)
+        req_status.load_key_ranges = [
+            entry for entry in req_status.load_key_ranges if entry[2] in kept_keys
+        ]
     dst_spec = osched.GPULoadStoreSpec(
         dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
     )
     load_job_id = sched._generate_job_id()
     sched._current_batch_load_jobs[load_job_id] = osched.TransferJob(
-        req_id=request.request_id, src_spec=src_spec, dst_spec=dst_spec
+        req_id=request.request_id,
+        src_spec=src_spec,
+        dst_spec=dst_spec,
+        sync=sync_load,
     )
     assert not req_status.transfer_jobs
     req_status.transfer_jobs.add(load_job_id)
     sched._jobs[load_job_id] = osched.TransferJobStatus(
         req_id=request.request_id,
         pending_count=sched.config.num_workers,
-        keys=set(keys_to_load),
+        keys=tuple(dict.fromkeys(keys_to_load)),
         is_store=False,
+        is_sync_load=sync_load,
     )
-    if sched._chunks_being_loaded is not None:
+    if sched._chunks_being_loaded is not None and not sync_load:
         sched._chunks_being_loaded.update(keys_to_load)
-    if draft_key_pos and src_spec.pinned and getattr(request, CAP_ATTR, None) is None:
-        # q38 FIX-H2: this job loads a draft window (divert_draft_load_failure).
+    if (
+        draft_key_pos
+        and src_spec.pinned
+        and getattr(request, CAP_ATTR, None) is None
+        and isinstance(sched.__dict__.get("_raiden_manager"), TieredOffloadingManager)
+    ):
+        # Track jobs loading a draft window for divert_draft_load_failure.
         sched.__dict__.setdefault(_DRAFT_JOBS, {})[load_job_id] = (
             request,
             d_start,
@@ -778,11 +773,10 @@ def update_state_after_alloc_e(
 
 
 def drop_draft_window(sched, request, d_start: int, d_end: int, why: str) -> None:
-    """q38 FIX-H: the draft window [d_start, d_end) of ``request`` is not
-    loaded; the target's load goes ahead. The request's draft end Dp falls to
-    d_start, as if the tier had held no draft run there: no draft block at or
-    above it is hashed (CAP_ATTR, read by _clip_cache_blocks) or published (the
-    PD connector publishes min(recorded Dp, REQUEST_ATTR))."""
+    """Drop the draft window ``[d_start, d_end)`` of ``request`` while letting
+    the target load proceed. Lowers ``Dp`` to ``d_start`` so no draft block at
+    or above it is hashed (``CAP_ATTR``, read by ``_clip_cache_blocks``) or
+    published."""
     setattr(request, TIER_ATTR, (d_start, d_start))
     dp = getattr(request, REQUEST_ATTR, None)
     setattr(request, REQUEST_ATTR, d_start if dp is None else min(int(dp), d_start))
@@ -794,8 +788,8 @@ def drop_draft_window(sched, request, d_start: int, d_end: int, why: str) -> Non
     tel[key] = tel.get(key, 0) + 1
     if tel[key] <= 20 or tel[key] % 100 == 0:
         logger.warning(
-            "q38 FIX-H: draft window [%d, %d) of request %s dropped (%s): Dp -> %d, "
-            "target load kept | stage-2 %s",
+            "Producer draft cache: draft window [%d, %d) of request %s dropped "
+            "(%s): Dp -> %d, target load kept | host-tier %s",
             d_start,
             d_end,
             request.request_id,
@@ -805,26 +799,28 @@ def drop_draft_window(sched, request, d_start: int, d_end: int, why: str) -> Non
         )
 
 
-# q38 FIX-H2: load job id -> (request, d_start, d_end) for fix-E draft-window loads.
+# load job id -> (request, d_start, d_end) for active draft-window loads.
 _DRAFT_JOBS = "_q38_draft_jobs"
 
 
 def divert_draft_load_failure(sched, finished_job) -> bool:
-    """q38 FIX-H2: the offload scheduler's hook for every finished load job
-    (TPURaidenOffloadingScheduler._q38_failed_load_blocks). True = a failure
-    confined to the draft window: every failed child belongs to a draft tier
-    class (TieredOffloadingManager.take_failed_load_groups), so the target's
-    children landed. The window is dropped (drop_draft_window, Dp -> d_start)
-    and nothing is reported: the request goes on with its target load. Any
-    other failure, or a manager that cannot name the failed groups, is False
-    (reported for the request)."""
+    """Hook called on every finished load job by
+    ``TPURaidenOffloadingScheduler._q38_is_failed_load``. Returns True when a
+    failure is confined to draft tier classes
+    (``TieredOffloadingManager.take_failed_load_groups``), dropping the draft
+    window (``Dp -> d_start``) so the target load succeeds. Returns False for
+    any target failure or non-tiered manager."""
+    from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
     rec = sched.__dict__.get(_DRAFT_JOBS, {}).pop(finished_job.job_id, None)
     if rec is None or finished_job.success:
         return False
-    take = getattr(
-        sched.__dict__.get("_raiden_manager"), "take_failed_load_groups", None
+    manager = sched.__dict__.get("_raiden_manager")
+    groups = (
+        manager.take_failed_load_groups(finished_job.job_id)
+        if isinstance(manager, TieredOffloadingManager)
+        else None
     )
-    groups = take(finished_job.job_id) if take is not None else None
     draft = {
         sched.config.kv_group_configs[i].group_idx
         for i in draft_tier_config_indices(sched)
@@ -834,6 +830,36 @@ def divert_draft_load_failure(sched, finished_job) -> bool:
     request, d_start, d_end = rec
     drop_draft_window(sched, request, d_start, d_end, "fail")
     return True
+
+
+def _merge_host_block_ids(
+    num_keys: int,
+    in_draft: set[int],
+    num_target_keys: int,
+    target_ids: list[int] | None,
+    num_draft_keys: int,
+    draft_ids: list[int] | None,
+) -> list[int] | None:
+    """Reassemble per-sub-hash ``host_block_ids`` in original ``keys`` order."""
+    if num_target_keys == 0:
+        return draft_ids
+    if num_draft_keys == 0:
+        return target_ids
+    if target_ids is None or draft_ids is None:
+        return None
+    t_stride = len(target_ids) // num_target_keys
+    d_stride = len(draft_ids) // num_draft_keys
+    out: list[int] = []
+    t_off = 0
+    d_off = 0
+    for i in range(num_keys):
+        if i in in_draft:
+            out.extend(draft_ids[d_off : d_off + d_stride])
+            d_off += d_stride
+        else:
+            out.extend(target_ids[t_off : t_off + t_stride])
+            t_off += t_stride
+    return out
 
 
 def _prepare_load_e(
@@ -850,17 +876,13 @@ def _prepare_load_e(
     d_start,
     d_end,
 ):
-    """q38 FIX-H: prepare_load of one fix-E load job, the target's keys first
-    and the draft window's on their own after them. Returns (spec, keys, dst).
+    """Prepare a load job in two parts: target keys first, then draft-window
+    keys. Returns ``(spec, keys, dst)``.
 
-    A target that loses its pin race fails the whole job as before (the
-    manager gave back every pin it took; nothing of the draft is pinned yet).
-    A draft window that loses its own (each manager gives back its partial
-    pins) is dropped: its keys and blocks leave the job, its groups load
-    nothing (group size 0 at the index an empty window has), and
-    drop_draft_window lowers Dp. One prepare per part pins what one prepare of
-    the whole job pins: pins and peer slices are per sub-hash, and the draft
-    groups' keys are disjoint from the target's."""
+    A target pin race fails the whole job as before (nothing of the draft is
+    pinned yet). A draft pin race drops only the draft window: its keys and
+    blocks leave the job, its group sizes become 0, and ``drop_draft_window``
+    lowers ``Dp`` while returning ``target_spec`` intact."""
     from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
 
     ctx = req_status.req_context
@@ -871,22 +893,37 @@ def _prepare_load_e(
     target_spec = sched.manager.prepare_load(target_keys, ctx)
     if not target_spec.pinned:
         return RaidenLoadStoreSpec(keys, pinned=False), keys, dst
-    draft_spec = sched.manager.prepare_load([keys[i] for i in draft_key_pos], ctx)
+    draft_keys = [keys[i] for i in draft_key_pos]
+    draft_spec = sched.manager.prepare_load(draft_keys, ctx)
     if draft_spec.pinned:
-        return RaidenLoadStoreSpec(keys), keys, dst
+        key_sources = {**target_spec.key_sources, **draft_spec.key_sources}
+        host_block_ids = _merge_host_block_ids(
+            len(keys),
+            in_draft,
+            len(target_keys),
+            target_spec.host_block_ids,
+            len(draft_keys),
+            draft_spec.host_block_ids,
+        )
+        return (
+            RaidenLoadStoreSpec(
+                keys, key_sources=key_sources, host_block_ids=host_block_ids
+            ),
+            keys,
+            dst,
+        )
     in_draft_blocks = set(draft_block_pos)
     dst = [b for i, b in enumerate(dst) if i not in in_draft_blocks]
     for pos, empty_idx in draft_group_pos:
         group_sizes[pos] = 0
         block_indices[pos] = empty_idx
     drop_draft_window(sched, request, d_start, d_end, "pin")
-    return RaidenLoadStoreSpec(target_keys), target_keys, dst
+    return target_spec, target_keys, dst
 
 
 def patch_draft_tier() -> None:
-    """Stage 2 of DKV-E: the cached draft groups in the host tier (engine
-    core scheduler; the workers need nothing: the load spec carries every
-    group's window)."""
+    """Install host-tier draft-KV lookup and load-window hooks on
+    ``TPURaidenOffloadingScheduler``."""
     if not _enabled():
         return
     from vllm_torchtpu.offload.raiden_connector import (
@@ -924,6 +961,6 @@ def patch_draft_tier() -> None:
     cls._lookup = _lookup
     cls.update_state_after_alloc = update_state_after_alloc
     logger.info(
-        "Applied TPU patch: q38 DKV-E stage 2 draft groups in the host tier "
+        "Applied TPU patch: producer draft groups in the host tier "
         "(own lookup + load window)."
     )
