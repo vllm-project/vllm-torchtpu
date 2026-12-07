@@ -2407,6 +2407,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             table = tables.get(req_id)
             if not table:
                 continue
+            table = self._stage3_computed_tables(table, computed_tokens)
             fa_block_ids = table[self._stage3_fa_group_index]
             mamba_block_ids = [
                 table[group_index] for group_index in self._stage3_mamba_group_indices
@@ -2425,6 +2426,25 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             )
             if delay_free_blocks:
                 self._stage3_early_sends[req_id] = int(params["uuid"])
+
+    def _stage3_computed_tables(
+        self, table: Sequence[Sequence[int]], computed_tokens: int
+    ) -> list[list[int]]:
+        """Clips each token group's table to the pages its computed tokens cover.
+
+        The finish's tables come clipped the same way, by vLLM's
+        get_block_ids_for_computed_tokens. The scheduler allocates slots past
+        the scheduled tokens for the speculative lookahead, so when the
+        computed tokens end on a page boundary the table carries one more
+        page, holding none of them. Request-state tables keep their layout.
+        """
+        clipped = [list(ids) for ids in table]
+        for group in self._stage3_transfer_groups:
+            index = group.cache_group_index
+            if group.request_state or index >= len(clipped):
+                continue
+            clipped[index] = clipped[index][: group.page_count(computed_tokens)]
+        return clipped
 
     def request_finished(
         self,
