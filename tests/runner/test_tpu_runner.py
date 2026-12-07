@@ -504,6 +504,7 @@ def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
         _pre_async_results=SimpleNamespace(
             req_id_to_index_copy=req_id_to_index_copy,
             spec_decode_num_rejected_tokens=(None if spec_k is None else object()),
+            has_spec_rejections=spec_k is not None,
         ),
         speculative_config=(
             None if spec_k is None else SimpleNamespace(num_speculative_tokens=spec_k)
@@ -3214,9 +3215,10 @@ def test_bucketed_drafts_preserve_real_request_offsets_across_chunks(verify):
                 None,
             ],
         )
-        chunks, indices, rejected, counts = runner._assemble_async_spec_substitution(
-            drafts, next_tokens, state
+        chunks, indices, rejected, counts, deferred = (
+            runner._assemble_async_spec_substitution(drafts, next_tokens, state)
         )
+        assert deferred is None  # two chunks: computed in this step
     else:
         chunks, indices, rejected, counts = runner._assemble_async_prefill_bootstrap(
             drafts, selected, [1, 1]
@@ -3228,6 +3230,68 @@ def test_bucketed_drafts_preserve_real_request_offsets_across_chunks(verify):
     assert source[indices[1]].tolist() == [8, 22, 22]
     assert rejected.tolist() == ([2, 0, 0, 0, 0, 0] if verify else [0] * 6)
     assert counts == ({0: 2} if verify else {0: 0, 1: 0})
+
+
+def test_lone_verify_chunk_defers_its_next_inputs_to_the_next_step():
+    from vllm_torchtpu.runner.tpu_runner_async_output import spec_chunk_next_inputs
+
+    runner = object.__new__(TPUModelRunner)
+    runner.drafter = SimpleNamespace(bucketed_drafts=True)
+    runner.max_num_reqs = 4
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    drafts = [torch.full((4, 2), 11)]
+    next_tokens = [torch.tensor([[7, 9, -1], [0, -1, -1], [0, -1, -1], [0, -1, -1]])]
+    draft_lengths = torch.tensor([2, 0, 0, 0])
+    state = SimpleNamespace(
+        num_reqs_list=[1],
+        spec_decode_metadata_list=[
+            SimpleNamespace(
+                draft_lengths=draft_lengths, draft_lengths_cpu=np.array([2])
+            )
+        ],
+    )
+    chunks, indices, rejected, counts, deferred = (
+        runner._assemble_async_spec_substitution(drafts, next_tokens, state)
+    )
+    assert chunks == [] and rejected is None
+    assert indices == {0: 0} and counts == {0: 2}
+    src, num_rejected = deferred.compute()
+    want_src, want_rejected = spec_chunk_next_inputs(
+        next_tokens[0], drafts[0], draft_lengths, 4, None, 4 * 3
+    )
+    assert torch.equal(src, want_src) and torch.equal(num_rejected, want_rejected)
+    assert src.tolist()[:3] == [9, 11, 11]
+
+
+def test_spec_step_input_pairs_warm_every_previous_and_current_shape(monkeypatch):
+    """Every previous-step shape is compiled with every step shape the warmup
+    saw, except pairs already compiled; the in-place input ids are copies."""
+    previous = {
+        rows: (torch.zeros(rows, 3), torch.zeros(rows, 2), torch.zeros(rows))
+        + (rows, None, 12)
+        for rows in (2, 4)
+    }
+    # seq_lens, positions, two index tensors, input ids, four index tensors.
+    current = {n: tuple(torch.zeros(n) for _ in range(9)) for n in (8, 16)}
+    calls = []
+
+    class Program:
+        num_specializations = 0
+
+        def compiled_for(self, *args):
+            return args[3] == 2 and args[6].shape[0] == 8
+
+        def __call__(self, *args):
+            calls.append(args)
+            return args
+
+    monkeypatch.setattr(tpu_runner, "_spec_step_inputs", Program())
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    runner = SimpleNamespace(_precompile_timed=lambda name: contextlib.nullcontext())
+    TPUModelRunner._warm_spec_step_input_pairs(runner, previous, current)
+    assert sorted((a[3], a[6].shape[0]) for a in calls) == [(2, 16), (4, 8), (4, 16)]
+    for args in calls:
+        assert all(args[10] is not cur[4] for cur in current.values())
 
 
 @pytest.mark.cpu_test

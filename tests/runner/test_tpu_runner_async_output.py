@@ -302,3 +302,76 @@ def test_fused_spec_next_inputs_match_eager(device):
     ref_seq, ref_pos = subtract_num_rejected_tokens(*args, num_rejected, *idx)
     assert torch.equal(new_seq.cpu(), ref_seq.cpu())
     assert torch.equal(new_pos.cpu(), ref_pos.cpu())
+
+
+def test_spec_step_inputs_match_the_separate_programs(device):
+    # The decode step's one input program computes what the deferred next
+    # inputs, the rejected-count correction and the substitution with its
+    # drafts compute as separate programs, bit for bit.
+    from vllm_torchtpu.runner.tpu_runner import (
+        _spec_step_inputs,
+        _substitute_placeholder_and_drafts,
+    )
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        DeferredSpecNextInputs,
+        subtract_num_rejected_tokens_fused,
+    )
+
+    gen = torch.Generator().manual_seed(1)
+    rows, num_reqs, k, tokens = 8, 3, 5, 48
+    bound = 64 * (k + 1)
+    num_valid = torch.randint(1, k + 2, (rows,), generator=gen)
+    next_tokens = torch.randint(0, 1 << 17, (rows, k + 1), generator=gen)
+    next_tokens[torch.arange(k + 1) >= num_valid[:, None]] = INVALID_TOKEN_ID
+    next_tokens = next_tokens.to(torch.int32).to(device)
+    drafts = torch.randint(0, 1 << 17, (rows, k), generator=gen).to(device)
+    num_draft = torch.full((rows,), k, dtype=torch.int32).to(device)
+    deferred = DeferredSpecNextInputs(next_tokens, drafts, num_draft, rows, None, bound)
+
+    def ints(high, shape, low=0):
+        values = torch.randint(low, high, shape, generator=gen)
+        return values.to(torch.int32).to(device)
+
+    seq_lens, positions = ints(9000, (64,), 100), ints(9000, (tokens,), 100)
+    seq_idx, pos_idx = ints(num_reqs, (64,), -1), ints(num_reqs, (tokens,), -1)
+    real = num_reqs * (1 + k)
+    cur = torch.randperm(tokens, generator=gen).to(torch.int32).to(device)
+    pre = torch.cat(
+        [torch.randperm(real, generator=gen), torch.full((tokens - real,), -1)]
+    )
+    pre = pre.to(torch.int32).to(device)
+    logits_indices, target = ints(tokens, (tokens,)), ints(tokens - 1, (tokens,))
+    input_ids = ints(1 << 17, (tokens,))
+
+    src, num_rejected = deferred.compute()
+    ref = (
+        src,
+        num_rejected,
+        *subtract_num_rejected_tokens_fused(
+            seq_lens, positions, num_rejected, seq_idx, pos_idx
+        ),
+        *_substitute_placeholder_and_drafts(
+            input_ids.clone(), cur, pre, src, logits_indices, target
+        ),
+    )
+    fused = _spec_step_inputs if device.type == "tpu" else _spec_step_inputs.__wrapped__
+    out = fused(
+        next_tokens,
+        drafts,
+        num_draft,
+        rows,
+        None,
+        bound,
+        seq_lens,
+        positions,
+        seq_idx,
+        pos_idx,
+        input_ids.clone(),
+        cur,
+        pre,
+        logits_indices,
+        target,
+    )
+    assert len(out) == len(ref) == 6
+    for got, want in zip(out, ref):
+        assert torch.equal(got.cpu(), want.cpu())

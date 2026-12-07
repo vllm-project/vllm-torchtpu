@@ -92,6 +92,16 @@ class DirectCompiled:
         self._direct: dict[tuple, Callable] = {}
         functools.update_wrapper(self, fn)
 
+    @property
+    def num_specializations(self) -> int:
+        return len(self._direct)
+
+    def compiled_for(self, *args: Any) -> bool:
+        """Whether a call with these arguments runs a compiled specialization
+        directly, compiling nothing."""
+        key = _call_key(args)
+        return key is not None and key in self._direct
+
     def __call__(self, *args: Any) -> Any:
         key = _call_key(args)
         direct = self._direct.get(key) if key is not None else None

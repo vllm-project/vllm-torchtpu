@@ -48,6 +48,17 @@ def test_key_separates_aliased_and_strided_inputs():
     assert len(fn._direct) == 3
 
 
+def test_compiled_for_reports_the_compiled_specializations():
+    fn = DirectCompiled(_scaled_sum, backend="eager")
+    x, y = torch.arange(6.0), torch.ones(6)
+    assert not fn.compiled_for(x, y, 3)
+    fn(x, y, 3)
+    assert fn.compiled_for(torch.randn(6), torch.randn(6), 3)
+    assert not fn.compiled_for(x, y, 2)
+    assert not fn.compiled_for(x, x, 3)
+    assert fn.num_specializations == 1
+
+
 def test_unkeyable_arguments_go_through_torch_compile():
     fn = DirectCompiled(lambda x, opts: x * opts["scale"], backend="eager")
     out = fn(torch.ones(2), {"scale": 2.0})

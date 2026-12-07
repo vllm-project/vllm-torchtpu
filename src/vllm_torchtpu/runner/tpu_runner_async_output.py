@@ -140,9 +140,38 @@ class AsyncTPUCopyState:
 
 
 @dataclass
+class DeferredSpecNextInputs:
+    """A lone verify chunk's ``spec_chunk_next_inputs`` arguments, run when the
+    next step first needs its outputs.
+
+    The next step's input program computes them together with its own inputs
+    (``_spec_step_inputs`` in tpu_runner.py): one device program where there
+    were two, and each program boundary costs device time on a decode step.
+    """
+
+    next_tokens: torch.Tensor
+    drafts: torch.Tensor
+    num_draft: torch.Tensor
+    rows: int
+    num_reqs: int | None
+    pad_to: int
+
+    def compute(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return spec_chunk_next_inputs(
+            self.next_tokens,
+            self.drafts,
+            self.num_draft,
+            self.rows,
+            self.num_reqs,
+            self.pad_to,
+        )
+
+
+@dataclass
 class AsyncPreResults:
     req_ids: list[str]
-    next_tokens_tpu: torch.Tensor
+    # None while `deferred_next_inputs` holds what computes it.
+    next_tokens_tpu: torch.Tensor | None
     request_seq_lens: list[tuple[int, Any, int, str]]
     discard_sampled_tokens_req_indices: list[int]
     req_id_to_index_copy: dict[str, int]
@@ -156,6 +185,26 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # Spec decode, lone verify chunk: what computes `next_tokens_tpu` and
+    # `spec_decode_num_rejected_tokens` (both None until then).
+    deferred_next_inputs: DeferredSpecNextInputs | None = None
+
+    @property
+    def has_spec_rejections(self) -> bool:
+        return (
+            self.deferred_next_inputs is not None
+            or self.spec_decode_num_rejected_tokens is not None
+        )
+
+    def resolve_next_inputs(self) -> None:
+        """Compute the deferred source and rejected counts, if still deferred."""
+        if self.deferred_next_inputs is not None:
+            self.set_next_inputs(*self.deferred_next_inputs.compute())
+
+    def set_next_inputs(self, src: torch.Tensor, num_rejected: torch.Tensor) -> None:
+        self.next_tokens_tpu = src
+        self.spec_decode_num_rejected_tokens = num_rejected
+        self.deferred_next_inputs = None
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:

@@ -387,8 +387,7 @@ def _substitute_placeholder(
 _substitute_placeholder_token = direct_compile(_substitute_placeholder, backend="tpu")
 
 
-@direct_compile(backend="tpu")
-def _substitute_placeholder_token_and_drafts(
+def _substitute_placeholder_and_drafts(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: torch.Tensor,
     token_in_tpu_pre_next_tokens_indices: torch.Tensor,
@@ -396,8 +395,6 @@ def _substitute_placeholder_token_and_drafts(
     logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The substitution and `extract_draft_token_ids` on its output, as one
-    program: the draft gather is otherwise an eager program of its own."""
     from vllm_torchtpu.runner.tpu_runner_async_output import (
         extract_draft_token_ids,
     )
@@ -410,6 +407,88 @@ def _substitute_placeholder_token_and_drafts(
     )
     drafts = extract_draft_token_ids(input_ids, logits_indices, target_logits_indices)
     return input_ids, drafts
+
+
+@direct_compile(backend="tpu")
+def _substitute_placeholder_token_and_drafts(
+    input_ids: torch.Tensor,
+    token_in_tpu_cur_input_indices: torch.Tensor,
+    token_in_tpu_pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The substitution and `extract_draft_token_ids` on its output, as one
+    program: the draft gather is otherwise an eager program of its own."""
+    return _substitute_placeholder_and_drafts(
+        input_ids,
+        token_in_tpu_cur_input_indices,
+        token_in_tpu_pre_next_tokens_indices,
+        next_tokens,
+        logits_indices,
+        target_logits_indices,
+    )
+
+
+def _shape_signature(args: tuple) -> tuple:
+    return tuple(
+        (tuple(a.shape), a.stride(), a.dtype) if isinstance(a, torch.Tensor) else a
+        for a in args
+    )
+
+
+@direct_compile(backend="tpu")
+def _spec_step_inputs(
+    prev_next_tokens: torch.Tensor,
+    prev_drafts: torch.Tensor,
+    prev_num_draft: torch.Tensor,
+    rows: int,
+    num_reqs: int | None,
+    pad_to: int,
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    token_in_tpu_cur_input_indices: torch.Tensor,
+    token_in_tpu_pre_next_tokens_indices: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """A spec decode step's device inputs as one program.
+
+    The previous step's substitution source and rejected counts
+    (``spec_chunk_next_inputs``), the rejected-count correction of seq_lens and
+    positions (``subtract_num_rejected_tokens_fused``) and the substitution
+    with the drafts it verifies (``_substitute_placeholder_token_and_drafts``)
+    are otherwise three programs, and a decode step pays a device-time cost per
+    program boundary. Returns ``(src, num_rejected, seq_lens, positions,
+    input_ids, drafts)``.
+    """
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        _spec_chunk_next_inputs,
+        _subtract_num_rejected_tokens_lookup,
+    )
+
+    src, num_rejected = _spec_chunk_next_inputs(
+        prev_next_tokens, prev_drafts, prev_num_draft, rows, num_reqs, pad_to
+    )
+    seq_lens, positions = _subtract_num_rejected_tokens_lookup(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+    input_ids, drafts = _substitute_placeholder_and_drafts(
+        input_ids,
+        token_in_tpu_cur_input_indices,
+        token_in_tpu_pre_next_tokens_indices,
+        src,
+        logits_indices,
+        target_logits_indices,
+    )
+    return src, num_rejected, seq_lens, positions, input_ids, drafts
 
 
 logger = init_logger(__name__)
@@ -625,6 +704,11 @@ class TPUModelRunner(GPUModelRunner):
     # The language model whose vocab-parallel heads compute the target's
     # logits, set after load (`_init_vocab_parallel_logits`).
     _vocab_parallel_model: torch.nn.Module | None = None
+    # While `_warmup_spec_decode` runs: the operands its `_spec_step_inputs`
+    # calls saw, the previous step's and this step's, by shape signature
+    # (`_warm_spec_step_input_pairs`). Serving runs that program only at
+    # shapes the warmup compiled.
+    _spec_step_warmup: tuple[dict, dict] | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -990,6 +1074,9 @@ class TPUModelRunner(GPUModelRunner):
         self.mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         self.execute_model_state: ExecuteModelState | None = None
         self._pre_async_results: AsyncPreResults | None = None
+        # This chunk's substituted input ids and verified drafts, when
+        # `_prepare_inputs` computed them (`_spec_step_inputs`).
+        self._step_substitution: tuple[torch.Tensor, torch.Tensor] | None = None
         # 1 on TP rank 0, else 0; built lazily on first use by
         # _sync_replicated_drafts_across_tp (needs the TP group initialized).
         self._tp_rank0_mask: torch.Tensor | None = None
@@ -2317,7 +2404,7 @@ class TPUModelRunner(GPUModelRunner):
         stride = 1
         if (
             self.speculative_config is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
+            and self._pre_async_results.has_spec_rejections
         ):
             stride = 1 + self.speculative_config.num_speculative_tokens
 
@@ -2354,6 +2441,64 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
+    def _substitution_indices(
+        self,
+        num_tokens: int,
+        token_in_tpu_cur_input_indices: np.ndarray,
+        token_in_tpu_pre_next_tokens_indices: np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Device index operands of `_substitute_placeholder` for a bucket of
+        `num_tokens`: real slots then every other slot (destinations), and
+        the real sources then -1 sentinels."""
+        idx_pad_len = num_tokens - len(token_in_tpu_cur_input_indices)
+        _missing_mask = np.ones(num_tokens, dtype=bool)
+        _missing_mask[token_in_tpu_cur_input_indices] = False
+        missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
+        padded_token_in_tpu_cur_input_indices = np.concatenate(
+            (token_in_tpu_cur_input_indices, missing_values)
+        )
+        padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+            token_in_tpu_pre_next_tokens_indices,
+            (0, idx_pad_len),
+            mode="constant",
+            constant_values=-1,
+        )
+        cur_input_indices = _upload_unchanged(
+            self, "substitution_cur", padded_token_in_tpu_cur_input_indices
+        )
+        pre_next_tokens_indices = _upload_unchanged(
+            self,
+            "substitution_pre_next",
+            padded_token_in_tpu_pre_next_tokens_indices,
+        )
+        return cur_input_indices, pre_next_tokens_indices
+
+    def _combined_substitution_inputs(
+        self,
+        token_in_tpu_cur_input_indices: np.ndarray,
+        token_in_tpu_pre_next_tokens_indices: np.ndarray,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """The operands after the source of the chunk's
+        `_substitute_placeholder_token_and_drafts` call, when
+        `_apply_async_token_substitution` would make that call; else None."""
+        if (
+            spec_decode_metadata is None
+            or len(token_in_tpu_cur_input_indices) == 0
+            or getattr(self, "_fast_token_substitution", False)
+            or spec_decode_metadata.final_logits_indices.shape != self.input_ids.shape
+        ):
+            return None
+        return (
+            *self._substitution_indices(
+                len(self.input_ids),
+                token_in_tpu_cur_input_indices,
+                token_in_tpu_pre_next_tokens_indices,
+            ),
+            spec_decode_metadata.final_logits_indices,
+            spec_decode_metadata.target_logits_indices,
+        )
+
     def _apply_async_token_substitution(
         self,
         input_ids: torch.Tensor,
@@ -2377,9 +2522,17 @@ class TPUModelRunner(GPUModelRunner):
                 return ids, None
             return ids, extract_draft_token_ids(ids, *draft_rows)
 
+        substituted = getattr(self, "_step_substitution", None)
+        if substituted is not None:
+            # `_prepare_inputs` computed it in the step's input program.
+            self._step_substitution = None
+            return substituted
+
         if len(token_in_tpu_cur_input_indices) == 0:
             return with_drafts(input_ids)
 
+        if self._pre_async_results is not None:
+            self._pre_async_results.resolve_next_inputs()
         if (
             self._pre_async_results is None
             or self._pre_async_results.next_tokens_tpu is None
@@ -2449,28 +2602,10 @@ class TPUModelRunner(GPUModelRunner):
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
         else:
-            idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
-            _missing_mask = np.ones(len(input_ids), dtype=bool)
-            _missing_mask[token_in_tpu_cur_input_indices] = False
-            missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
-            padded_token_in_tpu_cur_input_indices = np.concatenate(
-                (token_in_tpu_cur_input_indices, missing_values)
-            )
-
-            padded_token_in_tpu_pre_next_tokens_indices = np.pad(
+            cur_input_indices, pre_next_tokens_indices = self._substitution_indices(
+                len(input_ids),
+                token_in_tpu_cur_input_indices,
                 token_in_tpu_pre_next_tokens_indices,
-                (0, idx_pad_len),
-                mode="constant",
-                constant_values=-1,
-            )
-
-            cur_input_indices = _upload_unchanged(
-                self, "substitution_cur", padded_token_in_tpu_cur_input_indices
-            )
-            pre_next_tokens_indices = _upload_unchanged(
-                self,
-                "substitution_pre_next",
-                padded_token_in_tpu_pre_next_tokens_indices,
             )
 
         # The combined program is warmed where the verify's padded logits
@@ -2882,9 +3017,13 @@ class TPUModelRunner(GPUModelRunner):
         ``[bonus, draft_1..K]`` substitution source and the stride-``1+K``
         ``next_token_indices``, and computes the per-request rejected count.
         Returns ``(next_tokens_tpu_chunks, next_token_indices,
-        spec_decode_num_rejected_tokens, num_draft_per_req)``.
+        spec_decode_num_rejected_tokens, num_draft_per_req, deferred)``: a lone
+        verified chunk's source and rejected counts are left to the next step
+        (``deferred``, a ``DeferredSpecNextInputs``; the chunk list is then
+        empty and the counts None).
         """
         from vllm_torchtpu.runner.tpu_runner_async_output import (
+            DeferredSpecNextInputs,
             assemble_spec_next_tokens,
             compute_num_rejected,
             spec_chunk_next_inputs,
@@ -2905,6 +3044,7 @@ class TPUModelRunner(GPUModelRunner):
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
         num_draft_per_req: dict[int, int] = {}
+        deferred = None
         req_offset = 0
         padded_req_offset = 0
         # Uniform `1+K` source span per request: req position `p` maps to source
@@ -2920,7 +3060,7 @@ class TPUModelRunner(GPUModelRunner):
             chunk_padded_num_reqs = nt_chunk.shape[0] if bucketed else num_reqs
             num_rejected = None
             if md is not None and envs.TPU_FUSED_SPEC_NEXT_INPUTS:
-                src, num_rejected = spec_chunk_next_inputs(
+                next_inputs = (
                     nt_chunk,
                     drafts_chunk,
                     md.draft_lengths,
@@ -2928,17 +3068,24 @@ class TPUModelRunner(GPUModelRunner):
                     None if bucketed else num_reqs,
                     pad_to,
                 )
+                if len(next_tokens_per_chunk) == 1:
+                    # The next step's input program computes them (see
+                    # `_spec_step_inputs`).
+                    deferred = DeferredSpecNextInputs(*next_inputs)
+                else:
+                    src, num_rejected = spec_chunk_next_inputs(*next_inputs)
             else:
                 drafts_chunk = fit_rows(drafts_chunk, chunk_padded_num_reqs)
                 src = assemble_spec_next_tokens(
                     nt_chunk, drafts_chunk, None if bucketed else num_reqs
                 )
             if md is not None:
-                if num_rejected is None:
-                    num_rejected = compute_num_rejected(
-                        nt_chunk, fit_rows(md.draft_lengths, chunk_padded_num_reqs)
-                    )
-                num_rejected_chunks.append(num_rejected)
+                if deferred is None:
+                    if num_rejected is None:
+                        num_rejected = compute_num_rejected(
+                            nt_chunk, fit_rows(md.draft_lengths, chunk_padded_num_reqs)
+                        )
+                    num_rejected_chunks.append(num_rejected)
                 for r in range(num_reqs):
                     num_draft_per_req[req_offset + r] = int(md.draft_lengths_cpu[r])
             else:
@@ -2949,7 +3096,8 @@ class TPUModelRunner(GPUModelRunner):
                         chunk_padded_num_reqs, dtype=torch.int32, device=nt_chunk.device
                     )
                 )
-            next_tokens_tpu_chunks.append(src)
+            if deferred is None:
+                next_tokens_tpu_chunks.append(src)
             for r in range(num_reqs):
                 next_token_indices[req_offset + r] = padded_req_offset + r
             req_offset += num_reqs
@@ -2965,6 +3113,7 @@ class TPUModelRunner(GPUModelRunner):
             next_token_indices,
             spec_num_rejected,
             num_draft_per_req,
+            deferred,
         )
 
     def _assemble_async_prefill_bootstrap(
@@ -3270,56 +3419,6 @@ class TPUModelRunner(GPUModelRunner):
             )
             target_num_reqs = self.num_reqs_most_model_len
 
-        # Async spec: seq_lens/positions were advanced optimistically (every
-        # draft from the previous step assumed accepted). Subtract the real
-        # per-request rejected count on-device, keyed by req position.
-        if (
-            self.scheduler_config.async_scheduling
-            and self.speculative_config
-            and self._pre_async_results is not None
-            and self._pre_async_results.spec_decode_num_rejected_tokens is not None
-        ):
-            from vllm_torchtpu.runner.tpu_runner_async_output import (
-                subtract_num_rejected_tokens,
-                subtract_num_rejected_tokens_fused,
-            )
-
-            subtract = (
-                subtract_num_rejected_tokens_fused
-                if envs.TPU_FUSED_SPEC_NEXT_INPUTS
-                else subtract_num_rejected_tokens
-            )
-
-            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
-            seq_lens, self.position_ids = subtract(
-                seq_lens,
-                self.position_ids,
-                self._pre_async_results.spec_decode_num_rejected_tokens,
-                _upload_unchanged(self, "rejected_seq_idx", seq_idx_np),
-                _upload_unchanged(self, "rejected_pos_idx", pos_idx_np),
-            )
-
-        # For decode-only case, cache constant device tensors to skip H2D.
-        # query_start_loc, logits_indices, and request_distribution don't
-        # change between decode steps for a given (num_reqs, padded_num_reqs).
-        is_decode_only = max_num_scheduled_tokens_all_reqs == 1
-        decode_cache_key = (
-            num_reqs,
-            padded_num_reqs,
-            use_max_model_len,
-            layout_plan.descriptor.cache_key,
-        )
-
         # Prepare token substitution indices
         cur_input_indices, pre_next_tokens_indices = (
             self._prepare_async_token_substitution_indices(
@@ -3350,6 +3449,105 @@ class TPUModelRunner(GPUModelRunner):
                         and len(cur_input_indices) > 0,
                     )
                 )
+
+        # Async spec: seq_lens/positions were advanced optimistically (every
+        # draft from the previous step assumed accepted). Subtract the real
+        # per-request rejected count on-device, keyed by req position.
+        self._step_substitution = None
+        pre = self._pre_async_results
+        if (
+            self.scheduler_config.async_scheduling
+            and self.speculative_config
+            and pre is not None
+            and pre.has_spec_rejections
+        ):
+            from vllm_torchtpu.runner.tpu_runner_async_output import (
+                subtract_num_rejected_tokens,
+                subtract_num_rejected_tokens_fused,
+            )
+
+            subtract = (
+                subtract_num_rejected_tokens_fused
+                if envs.TPU_FUSED_SPEC_NEXT_INPUTS
+                else subtract_num_rejected_tokens
+            )
+
+            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
+            acc = 0
+            for i in range(num_reqs):
+                req_id = self.input_batch.req_ids[start_index + i]
+                n_sched = int(num_scheduled_tokens_per_req[i])
+                pos = pre.req_id_to_index_copy.get(req_id)
+                if pos is not None:
+                    seq_idx_np[i] = pos
+                    pos_idx_np[acc : acc + n_sched] = pos
+                acc += n_sched
+            seq_idx = _upload_unchanged(self, "rejected_seq_idx", seq_idx_np)
+            pos_idx = _upload_unchanged(self, "rejected_pos_idx", pos_idx_np)
+            deferred = pre.deferred_next_inputs
+            substitution = (
+                None
+                if deferred is None
+                else self._combined_substitution_inputs(
+                    cur_input_indices, pre_next_tokens_indices, spec_decode_metadata
+                )
+            )
+            step_inputs = (
+                None
+                if deferred is None or substitution is None
+                else (
+                    deferred.next_tokens,
+                    deferred.drafts,
+                    deferred.num_draft,
+                    deferred.rows,
+                    deferred.num_reqs,
+                    deferred.pad_to,
+                    seq_lens,
+                    self.position_ids,
+                    seq_idx,
+                    pos_idx,
+                    self.input_ids,
+                    *substitution,
+                )
+            )
+            warmup = self._spec_step_warmup
+            if step_inputs is not None and warmup is not None:
+                for seen, args in zip(warmup, (step_inputs[:6], step_inputs[6:])):
+                    seen.setdefault(_shape_signature(args), args)
+            if step_inputs is not None and (
+                warmup is not None or _spec_step_inputs.compiled_for(*step_inputs)
+            ):
+                # The previous step's lone verify chunk left its next inputs
+                # to this step: compute them, the correction and this chunk's
+                # substitution in one program. Serving runs it only at shapes
+                # the spec-decode warmup compiled (`_warm_spec_step_input_pairs`),
+                # else the separate programs.
+                src, num_rejected, seq_lens, self.position_ids, *substituted = (
+                    _spec_step_inputs(*step_inputs)
+                )
+                pre.set_next_inputs(src, num_rejected)
+                self._step_substitution = tuple(substituted)
+            else:
+                pre.resolve_next_inputs()
+                seq_lens, self.position_ids = subtract(
+                    seq_lens,
+                    self.position_ids,
+                    pre.spec_decode_num_rejected_tokens,
+                    seq_idx,
+                    pos_idx,
+                )
+
+        # For decode-only case, cache constant device tensors to skip H2D.
+        # query_start_loc, logits_indices, and request_distribution don't
+        # change between decode steps for a given (num_reqs, padded_num_reqs).
+        is_decode_only = max_num_scheduled_tokens_all_reqs == 1
+        decode_cache_key = (
+            num_reqs,
+            padded_num_reqs,
+            use_max_model_len,
+            layout_plan.descriptor.cache_key,
+        )
 
         # Default decode layouts keep logits_indices stable for a fixed
         # (num_reqs, padded_num_reqs) bucket. PCP streaming layouts provide
@@ -5257,12 +5455,14 @@ class TPUModelRunner(GPUModelRunner):
             # and the per-request rejected count to park.
             spec_num_rejected = None
             num_draft_per_req = None
+            deferred_next_inputs = None
             if is_spec_step:
                 (
                     next_tokens_tpu_chunks,
                     next_token_indices,
                     spec_num_rejected,
                     num_draft_per_req,
+                    deferred_next_inputs,
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
@@ -5294,7 +5494,19 @@ class TPUModelRunner(GPUModelRunner):
                     next_token_indices,
                     num_draft_per_req,
                 )
-            if next_tokens_tpu_chunks and (
+            if deferred_next_inputs is not None:
+                # Its source comes out padded to the bound below already.
+                self._pre_async_results = AsyncPreResults(
+                    req_ids=req_ids,
+                    next_tokens_tpu=None,
+                    request_seq_lens=request_seq_lens,
+                    discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                    req_id_to_index_copy=req_id_to_index_copy,
+                    copy_state=copy_state,
+                    num_draft_per_req=num_draft_per_req,
+                    deferred_next_inputs=deferred_next_inputs,
+                )
+            elif next_tokens_tpu_chunks and (
                 request_seq_lens or spec_num_rejected is not None
             ):
                 if len(next_tokens_tpu_chunks) == 1:
@@ -6896,7 +7108,38 @@ class TPUModelRunner(GPUModelRunner):
                     # dispatch fuses them differently, so the first real
                     # request would otherwise compile new graphs. Warm those
                     # through the real two-phase spec-decode path.
-                    self._warmup_spec_decode()
+                    self._spec_step_warmup = ({}, {})
+                    try:
+                        self._warmup_spec_decode()
+                        self._warm_spec_step_input_pairs(*self._spec_step_warmup)
+                    finally:
+                        self._spec_step_warmup = None
+
+    def _warm_spec_step_input_pairs(self, previous: dict, current: dict) -> None:
+        """Compile `_spec_step_inputs` for every pair of a previous step's and a
+        step's operand shapes the spec-decode warmup saw: serving pairs any
+        two consecutive steps, the warmup only some."""
+        with self._precompile_timed("spec_step_inputs"):
+            for prev in previous.values():
+                for cur in current.values():
+                    if _spec_step_inputs.compiled_for(*prev, *cur):
+                        continue
+                    # The program substitutes into its input ids in place.
+                    seq_lens, positions, seq_idx, pos_idx, input_ids, *rest = cur
+                    out = _spec_step_inputs(
+                        *prev,
+                        seq_lens,
+                        positions,
+                        seq_idx,
+                        pos_idx,
+                        input_ids.clone(),
+                        *rest,
+                    )
+                    synchronize_tensors(out)
+        logger.info(
+            "Spec decode step input program warmed at %d shapes",
+            _spec_step_inputs.num_specializations,
+        )
 
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.

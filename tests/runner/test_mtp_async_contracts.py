@@ -349,9 +349,12 @@ def test_proposed_drafts_reach_next_inputs(device, k, mode):
                 None,
             ],
         )
-        chunks, _indices, rejected, counts = runner._assemble_async_spec_substitution(
-            drafts, [verified, newly_sampled], state
+        chunks, _indices, rejected, counts, deferred = (
+            runner._assemble_async_spec_substitution(
+                drafts, [verified, newly_sampled], state
+            )
         )
+        assert deferred is None
         ids = ["verify", "new"]
     else:
         newly_sampled = torch.tensor([[200]], dtype=torch.int32, device=device)

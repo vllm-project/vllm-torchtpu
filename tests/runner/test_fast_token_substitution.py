@@ -3,6 +3,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,6 +12,13 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+
+def _previous_results(next_tokens_tpu):
+    """The previous step's async results, with its next inputs computed."""
+    return SimpleNamespace(
+        next_tokens_tpu=next_tokens_tpu, resolve_next_inputs=lambda: None
+    )
 
 
 def test_env_flag_parsing(monkeypatch):
@@ -35,7 +43,7 @@ def test_substitution_disabled_by_default():
     runner = SimpleNamespace(
         _fast_token_substitution=False,
         device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
+        _pre_async_results=_previous_results(
             next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
         ),
     )
@@ -60,7 +68,7 @@ def test_substitution_enabled_fast_path():
     runner = SimpleNamespace(
         _fast_token_substitution=True,
         device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
+        _pre_async_results=_previous_results(
             next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
         ),
     )
@@ -92,10 +100,11 @@ def test_substitution_gathers_drafts_in_the_same_program():
     runner = SimpleNamespace(
         _fast_token_substitution=False,
         device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens),
+        _pre_async_results=_previous_results(next_tokens_tpu=next_tokens),
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
     )
+    runner._substitution_indices = partial(TPUModelRunner._substitution_indices, runner)
     cur_indices = np.array([0, 1, 2], dtype=np.int32)
     pre_indices = np.array([3, 4, 5], dtype=np.int32)
 
@@ -125,12 +134,13 @@ def test_substitution_with_a_shorter_logits_bucket_gathers_separately():
     runner = SimpleNamespace(
         _fast_token_substitution=False,
         device=torch.device("cpu"),
-        _pre_async_results=SimpleNamespace(
+        _pre_async_results=_previous_results(
             next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
         ),
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
     )
+    runner._substitution_indices = partial(TPUModelRunner._substitution_indices, runner)
     rows = (
         torch.tensor([0, 1], dtype=torch.int32),
         torch.tensor([0, 0], dtype=torch.int32),

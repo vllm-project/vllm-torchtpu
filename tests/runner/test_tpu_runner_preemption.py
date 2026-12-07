@@ -46,6 +46,7 @@ def test_async_results_do_not_overwrite_recomputed_request(transition, num_draft
         request_seq_lens=[(i, states[rid], 16, rid) for i, rid in enumerate(states)],
         discard_sampled_tokens_req_indices=[],
         spec_decode_num_rejected_tokens=rejected if num_drafts else None,
+        has_spec_rejections=bool(num_drafts),
         num_draft_per_req={0: num_drafts, 1: num_drafts},
         wait_for_copy=lambda: copied,
     )
