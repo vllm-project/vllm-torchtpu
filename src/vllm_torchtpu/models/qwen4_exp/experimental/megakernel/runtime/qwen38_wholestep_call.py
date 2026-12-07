@@ -629,6 +629,28 @@ def expand_gdn_meta(args: Any, k: int, n_gdn: int) -> list[Any]:
     return [*args[:k], *per, *args[k + GDN_META_SHARED + 2 * n_gdn :]]
 
 
+def _l47f_options(L: int, att_every: int) -> dict[str, Any]:
+    from .qwen38_l47fold import l47f_options
+
+    return l47f_options(L, att_every)
+
+
+def _l47f_sink_out(L: int, att_every: int) -> bool:
+    on = bool(_l47f_options(L, att_every))
+    assert not (on and union_stats_on()), (
+        "q38 L1-L47F: the sink export and wholestats share the call's third output"
+    )
+    return on
+
+
+def _l47f_outs(L: int, att_every: int) -> tuple[str, ...]:
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_l47f import (  # noqa: E501
+        SINK_IDS,
+    )
+
+    return (SINK_IDS,) if _l47f_sink_out(L, att_every) else ()
+
+
 def _kvw_kval() -> bool:
     return qsa_write_kval_enabled()
 
@@ -717,6 +739,7 @@ def build_wholestep_call(
                 carrier="fp8",
                 n_layers=n_layers,
                 **indexed_options(B),
+                **(_l47f_options(layers, g.att_every) if layers == L else {}),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
@@ -724,14 +747,15 @@ def build_wholestep_call(
         )
 
     spec = spec_for(L, n_att)
-    stats = union_stats_on()
+    stats = union_stats_on() or _l47f_sink_out(L, g.att_every)
     kvw_extra = () if tail else _kvw_extra_outs()
     fn, k_specs, _, n_w = make_flat_segment_step(
         mesh,
         spec,
         ex,
         extra_outs=(KV_NEW, KR_NEW, IR_NEW)
-        + ((UNION_STATS,) if stats else ())
+        + ((UNION_STATS,) if union_stats_on() else ())
+        + _l47f_outs(L, g.att_every)
         + kvw_extra,
     )
     M, NS = ex.M, B // T

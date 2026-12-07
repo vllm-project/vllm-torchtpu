@@ -81,7 +81,7 @@ def wholestep_spec(
     gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
-        from .qsa_full_idx import lean_step_block
+        from .qsa_full_l47f import lean_step_block
         from .qsa_full_twin import twin_step_block
 
         qsa_block: Any = twin_step_block(indexed, qsa) or lean_step_block(indexed, qsa)
