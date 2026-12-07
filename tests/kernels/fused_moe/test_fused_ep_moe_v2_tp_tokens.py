@@ -33,7 +33,7 @@ from vllm_torchtpu.kernels.fused_moe.v2 import AXIS, WeightFormat, fused_ep_moe_
 from vllm_torchtpu.kernels.fused_moe.v2.host import U32_SUBLANE_TILE
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
 
-pytestmark = pytest.mark.multichip
+pytestmark = [pytest.mark.multichip, pytest.mark.nightly]
 
 _TP2_PERMUTED = ((6, 1), (4, 3), (0, 7), (2, 5))
 _TP4_PERMUTED = ((7, 1, 4, 2), (6, 0, 5, 3))
