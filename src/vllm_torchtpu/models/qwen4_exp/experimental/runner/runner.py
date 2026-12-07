@@ -137,6 +137,7 @@ from vllm_torchtpu.runner import (
     gc_worker,
     greedy_top_tokens,
     hostdiet,
+    pp_last_async_drafter,
     prompt_logprobs,
     spec_boundary_state,
     step_buckets,
@@ -3444,6 +3445,8 @@ class Qwen38Runner(TPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if pp_last_async_drafter.enabled():
+            pp_last_async_drafter.take_roots(self)
         if self._mtp_prefill_only:
             scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
@@ -4830,6 +4833,12 @@ class Qwen38Runner(TPUModelRunner):
         # keeps proposing from the host-materialized output in the sync block
         # below.
         is_async = bool(self.scheduler_config.async_scheduling)
+        if pp_last_async_drafter.enabled() and self._pp_last_async_output:
+            # Under PP last async output the prefill-only drafter returns its
+            # device drafts (the async return form), so its graph is not forced
+            # through a blocking host copy; the copy-gate fence below enqueues
+            # it without waiting. is_async selects only the return form here.
+            is_async = True
         eagle3_drafts = None
         if (
             self._is_async_drafter
@@ -4898,7 +4907,32 @@ class Qwen38Runner(TPUModelRunner):
             # barrier does not materialize their writes before Raiden reads.
             synchronize_tensors()
 
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
+        if (
+            copy_state is not None
+            and pp_last_async_drafter.enabled()
+            and self._copygate_registers_ahead
+        ):
+            # Copy-gate fence: enqueue without waiting the drafter's graph
+            # (through its bucketed per-chunk drafts, one call each, as the
+            # synchronous .cpu() materializes them) and every KV-writing root
+            # registered for this step, then re-arm the gate before the
+            # unwaited return. Applies to every producer that registers ahead,
+            # with or without a drafter.
+            drafter_drafts = (
+                [eagle3_drafts]
+                if isinstance(eagle3_drafts, torch.Tensor)
+                else list(eagle3_drafts or ())
+            )
+            drafter_roots = pp_last_async_drafter.take_roots(self)
+            pp_last_async_drafter.fence(
+                copy_state,
+                drafter_drafts,
+                drafter_roots,
+                synchronize=lambda ts: synchronize_tensors(ts, wait=False),
+                skip_dispatch=False,
+                skip_fence=False,
+            )
+        elif copy_state is not None and self._fence_spec_kv_under_token_copy:
             # A Raiden producer registers a request's KV blocks ahead of its
             # finish, so a consumer may pull as soon as the first token is
             # out, while the drafter's KV writes above are still deferred.
