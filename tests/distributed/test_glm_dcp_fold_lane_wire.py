@@ -39,6 +39,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
 )
 
 from .test_glm_dcp_fold import _writer_positions
+from .test_glm_dcp_fold_connector import _unpin_switches
 from .test_glm_dcp_identity import _dcp_worker
 from .test_glm_dcp_spans import _global_span_pieces
 from .test_tpu_connector import _MOD, _flush_stage3_submits
@@ -406,6 +407,7 @@ def test_lane_table_rows_cut_back_into_each_batch_lists():
 
 @pytest.fixture
 def lane_env(monkeypatch):
+    _unpin_switches(monkeypatch)
     monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
     monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
     # On this tree the fold rides on the identity switch (fold_envs).

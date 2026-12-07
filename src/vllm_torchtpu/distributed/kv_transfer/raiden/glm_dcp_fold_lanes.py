@@ -305,13 +305,13 @@ def _lane_fold_step_program(
     ``glm_dcp_fold._fold_program``; torch.compile specializes it per bucket
     (the length of ``iota``). ``chained`` feeds each op's ``num_land`` result
     to the next op."""
-    import torch
+    from vllm_torchtpu.compilation.decorators import tpu_compile
 
     ops = [_lane_pool_fold_op(form, geom, mesh, chained) for form in forms]
     gf._raise_recompile_limit()
     fold = geom.fold
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def run(pools, table, row, iota):
         num_land, *rest = select_lane_fold_operands(table, row, iota, fold)
         marker = num_land

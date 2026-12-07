@@ -26,14 +26,27 @@ import numpy as np
 import pytest
 from vllm.v1.request import RequestStatus
 
+from vllm_torchtpu import envs, fold_envs
 from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
 
 from .test_glm_dcp_identity import _dcp_worker, _load_params
 from .test_tpu_connector import _MOD, _make_raiden_scheduler
 
 
+def _unpin_switches(monkeypatch):
+    """Makes every switch of envs and fold_envs read the environment again."""
+    # Both modules compute a switch in their module __getattr__. A
+    # monkeypatch.setattr on one restores it at undo as a plain module
+    # attribute, which shadows os.environ for the rest of the process; drop
+    # those entries here, and monkeypatch puts them back at teardown.
+    for mod in (envs, fold_envs):
+        for name in mod.environment_variables:
+            monkeypatch.delitem(vars(mod), name, raising=False)
+
+
 @pytest.fixture
 def fold_env(monkeypatch):
+    _unpin_switches(monkeypatch)
     monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
     monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
     # On this tree the fold rides on the identity switch (fold_envs).
