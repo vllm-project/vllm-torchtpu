@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
+from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -98,6 +99,9 @@ def _make_scheduler(
     s._held = set()
     s._held_last_step = set()
     s._carriers = set()
+    s._long_withheld = set()
+    s.max_long_running = 0
+    s.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
     s.WINDOW = window
     s._paw_n = 0
     s._paw_cold_tokens = 0
@@ -1044,3 +1048,156 @@ def test_the_hold_needs_prefix_caching(monkeypatch):
     monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1")
     with pytest.raises(NotImplementedError, match="--enable-prefix-caching"):
         make_scheduler(prefix_caching=False)
+
+
+# The long-prefill cap (TPU_PREFIX_AWARE_MAX_LONG_RUNNING): long prefills run
+# shortest first, N at a time; shorter prompts bypass them.
+
+LONG = 2 * CHUNK
+
+
+def capped_scheduler(monkeypatch, cap: int = 1, **kwargs) -> PrefixAwareScheduler:
+    monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", str(cap))
+    monkeypatch.setenv("TPU_PREFIX_AWARE_LONG_TOKENS", str(LONG))
+    return short_first_scheduler(monkeypatch, **kwargs)
+
+
+def giants_then_a_turn(scheduler, giant2_admitted: bool):
+    """Two giant prefills arrive one step apart, then a shorter long turn."""
+    add(scheduler, "giant1", 2000, first_token=20_000)
+    assert step(scheduler) == {"giant1": 2 * CHUNK}
+    add(scheduler, "giant2", 1500, first_token=40_000)
+    assert step(scheduler) == (
+        {"giant1": CHUNK, "giant2": CHUNK}
+        if giant2_admitted
+        # The running giant fills the step while only longer prompts wait.
+        else {"giant1": 2 * CHUNK}
+    )
+    add(scheduler, "turn", 6 * CHUNK, first_token=60_000)
+
+
+def finish_order(scheduler) -> list[str]:
+    order = []
+    for _ in range(200):
+        step(scheduler)
+        order += [
+            r
+            for r in ("giant1", "giant2", "turn")
+            if r not in scheduler.requests and r not in order
+        ]
+        if len(order) == 3:
+            return order
+    raise AssertionError("a request did not finish")
+
+
+@pytest.mark.parametrize("short_first", [False, True])
+def test_long_prefills_run_one_at_a_time_shortest_first(monkeypatch, short_first):
+    """Without the cap both giants run and the turn admitted after them waits
+    for one to end; with it the turn runs before the second giant."""
+    off = capped_scheduler(monkeypatch, cap=0, on=short_first)
+    giants_then_a_turn(off, giant2_admitted=True)
+    on = capped_scheduler(monkeypatch, on=short_first)
+    giants_then_a_turn(on, giant2_admitted=False)
+    assert finish_order(off)[-1] == "turn"
+    assert finish_order(on) == ["giant1", "turn", "giant2"]
+
+
+def test_a_shorter_prompt_bypasses_a_running_long_prefill(monkeypatch):
+    scheduler = capped_scheduler(monkeypatch, on=False)
+    giants_then_a_turn(scheduler, giant2_admitted=False)
+    add(scheduler, "warm", LONG, first_token=80_000)
+    assert step(scheduler) == {"giant1": CHUNK, "warm": CHUNK}
+
+
+def test_the_next_long_prefill_starts_once_the_running_one_is_nearly_done(
+    monkeypatch,
+):
+    """A long prefill frees its place when it has at most LONG prompt tokens
+    left, so the next one starts beside its last chunks."""
+    scheduler = capped_scheduler(monkeypatch, on=False)
+    add(scheduler, "first", 4 * CHUNK + CHUNK // 2, first_token=20_000)
+    add(scheduler, "second", 6 * CHUNK, first_token=40_000)
+    assert step(scheduler) == {"first": 2 * CHUNK}
+    assert step(scheduler) == {"first": 2 * CHUNK}
+    assert step(scheduler) == {"first": CHUNK // 2, "second": 2 * CHUNK - CHUNK // 2}
+
+
+@pytest.mark.parametrize("hold", [False, True])
+@pytest.mark.parametrize("short_first", [False, True])
+@pytest.mark.parametrize("seed", range(6))
+def test_the_cap_keeps_every_read_correct(monkeypatch, seed, short_first, hold):
+    """Every request finishes and every chunk reads blocks of its own prefix
+    written by an earlier step."""
+    scheduler = capped_scheduler(monkeypatch, on=short_first, budget=BUDGET, hold=hold)
+    run = run_engine(tree_arrivals(seed), scheduler=scheduler)
+    assert run.reads_checked > 0
+    assert not scheduler._uncached_admitted
+
+
+@pytest.mark.parametrize("short_first", [False, True])
+def test_every_prompt_token_is_computed_once_under_the_cap(monkeypatch, short_first):
+    rng = random.Random(1)
+    sizes = [2, 59, CHUNK + 1, LONG, LONG + 1, 600, 937]
+    prompts = {f"r{i}": rng.choice(sizes) for i in range(24)}
+    scheduler = capped_scheduler(monkeypatch, on=short_first, max_num_seqs=6)
+    computed = dict.fromkeys(prompts, 0)
+    pending = list(prompts.items())
+    for n in range(2000):
+        if pending and n % 2 == 0:
+            request_id, num_tokens = pending.pop(0)
+            add(
+                scheduler,
+                request_id,
+                num_tokens,
+                first_token=10_000 * int(request_id[1:]),
+            )
+        scheduled = step(scheduler)
+        assert sum(scheduled.values()) <= 2 * CHUNK
+        running_long = [
+            r
+            for r in scheduler.running
+            if r.num_prompt_tokens - r.num_computed_tokens > LONG
+        ]
+        assert len(running_long) <= 1
+        for request_id, tokens in scheduled.items():
+            computed[request_id] += tokens
+        if not pending and not scheduler.requests:
+            break
+    assert computed == prompts
+
+
+@pytest.mark.parametrize("tier_holds_turn", [False, True])
+def test_a_long_turn_the_offload_tier_holds_bypasses_the_cap(
+    monkeypatch, tier_holds_turn
+):
+    """A turn whose prompt the offload tier holds needs little compute, so it
+    starts beside the running giant instead of waiting behind it."""
+    scheduler = capped_scheduler(monkeypatch, on=False)
+    giants_then_a_turn(scheduler, giant2_admitted=False)
+    turn = scheduler.requests["turn"]
+    held = (
+        {make_offload_key(h, 0) for h in turn.block_hashes}
+        if tier_holds_turn
+        else set()
+    )
+
+    def probe_warm_chunks(keys):
+        warm = 0
+        for key in keys:
+            if key not in held:
+                break
+            warm += 1
+        return warm
+
+    group = SimpleNamespace(
+        tokens_per_chunk=BLOCK, hashes_per_chunk=1, group_idx=0, is_eagle_group=False
+    )
+    tier = SimpleNamespace(
+        config=SimpleNamespace(kv_group_configs=[group]),
+        _raiden_manager=SimpleNamespace(probe_warm_chunks=probe_warm_chunks),
+    )
+    monkeypatch.setattr(scheduler, "_offload_scheduler", lambda: tier)
+    expected = (
+        {"giant1": CHUNK, "turn": CHUNK} if tier_holds_turn else {"giant1": 2 * CHUNK}
+    )
+    assert step(scheduler) == expected

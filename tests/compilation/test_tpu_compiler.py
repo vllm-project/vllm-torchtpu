@@ -601,6 +601,8 @@ class TestTpuCompilerCache:
             "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
             "TPU_DEFER_STEP",
             "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
+            "TPU_PREFIX_AWARE_LONG_TOKENS",
+            "TPU_PREFIX_AWARE_MAX_LONG_RUNNING",
             "TPU_PREFIX_AWARE_SHORT_PROMPTS",
         }
 

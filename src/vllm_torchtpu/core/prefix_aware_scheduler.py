@@ -69,15 +69,32 @@ first token sooner. Its size is the smallest compiled step size
 (compilation_config.compile_sizes) that holds one full chunk
 (long_prefill_token_threshold) and is smaller than the full step.
 
+vLLM gives a step's tokens to running requests in admission order, and a step
+holds a few chunks, so long prefills admitted together take every step until
+the first of them ends and a long turn admitted after them gets no tokens
+meanwhile. With TPU_PREFIX_AWARE_MAX_LONG_RUNNING = N > 0, a prompt with more
+than TPU_PREFIX_AWARE_LONG_TOKENS uncached tokens is admitted only while fewer
+than N long prefills have more than that many prompt tokens left, and the one
+admitted is the waiting long prompt with the fewest uncached tokens (preempted
+first), so long prefills run shortest first, N at a time. Prompts with fewer
+uncached tokens are never held by it. Uncached here means held neither by the
+HBM prefix cache nor by the run of chunks right past it that the offload tier
+can load, so a session the tier still holds is not held behind cold prompts.
+While no shorter prompt runs or waits, the chunk limit rises to step // N so
+the long prefills fill the step.
+
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX=1 (optional)
+    TPU_PREFIX_AWARE_MAX_LONG_RUNNING=1 (optional)
+    TPU_PREFIX_AWARE_LONG_TOKENS=8192 (optional, with MAX_LONG_RUNNING)
     TPU_PREFIX_AWARE_SHORT_PROMPTS=first or first-short-step (optional)
     TPU_PREFIX_AWARE_SHORT_TOKENS=2048 (optional, with short prompts)
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK=1 (optional, with short prompts)
 """
 
 import enum
+import time
 from itertools import islice
 from typing import cast
 
@@ -89,6 +106,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
 )
+from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
@@ -98,6 +116,7 @@ from vllm_torchtpu.core.short_prompts_first import (
     ShortPromptsFirstScheduler,
     fit_short_prompts,
 )
+from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
 logger = init_logger("vllm." + __name__)
 
@@ -122,6 +141,10 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
+    #: Chunks past the HBM hit the long-prefill cap asks the offload tier about.
+    TIER_PROBE_MAX_CHUNKS = 512
+    #: Seconds a tier probe answer stays valid for a waiting request.
+    TIER_PROBE_TTL_S = 1.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -153,6 +176,16 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._held: set[str] = set()
         self._held_last_step: set[str] = set()
         self._carriers: set[str] = set()
+        self.max_long_running = envs.TPU_PREFIX_AWARE_MAX_LONG_RUNNING
+        self.long_prefill_tokens = envs.TPU_PREFIX_AWARE_LONG_TOKENS
+        # Waiting long prompts this step may admit, and those it keeps out.
+        self._long_admits: set[str] = set()
+        self._long_withheld: set[str] = set()
+        self._tier_resolved = False
+        self._tier_scheduler: TPURaidenOffloadingScheduler | None = None
+        self._tier_probe_broken = False
+        # request_id -> (probe time, HBM-hit tokens probed from, tier tokens)
+        self._tier_cache: dict[str, tuple[float, int, int]] = {}
 
         if self.hold_shared_prefix and not self.kv_cache_manager.enable_caching:
             raise NotImplementedError(
@@ -176,10 +209,13 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, hold shared prefix: %s, "
-            "short prompts first: %s; short step: %s; short prompts take the "
-            "oldest long chunk: %s)",
+            "max long running: %s, short prompts first: %s; short step: %s; "
+            "short prompts take the oldest long chunk: %s)",
             self.WINDOW,
             "on" if self.hold_shared_prefix else "off",
+            "off"
+            if self.max_long_running <= 0
+            else f"{self.max_long_running} (> {self.long_prefill_tokens} tokens)",
             "off"
             if self.short_prompt_tokens is None
             else f"at most {self.short_prompt_tokens} uncached tokens",
@@ -282,7 +318,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         if self.hold_shared_prefix:
             self._forget_blocks_hashed_last_step()
             self._hold_prompts_behind_running_prefixes()
+        chunk = self.scheduler_config.long_prefill_token_threshold
         try:
+            if self.max_long_running > 0:
+                self._forget_blocks_hashed_last_step()
+                self._cap_long_prefills()
             if self.short_prompt_tokens is None:
                 # vLLM 0.34 calls no waiting-queue hook while it admits, so the
                 # warmest-first promotion runs once here, per step.
@@ -291,15 +331,72 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             else:
                 self._forget_blocks_hashed_last_step()
                 output = self._schedule_short_prompts_first(throttle_prefills)
-                self._note_admitted_prompts(output)
         finally:
+            self.scheduler_config.long_prefill_token_threshold = chunk
             self._carriers.clear()
+        if self.short_prompt_tokens is not None or self.max_long_running > 0:
+            self._note_admitted_prompts(output)
+        elif self.hold_shared_prefix:
+            self._forget_requests_that_left_waiting()
         if self.hold_shared_prefix:
             self._held_last_step = self._held
             self._held = set()
-            if self.short_prompt_tokens is None:
-                self._forget_requests_that_left_waiting()
         return output
+
+    def _cap_long_prefills(self) -> None:
+        """Choose the waiting long prompts this step may admit, the fewest
+        uncached tokens first up to the long prefills free to start, and keep
+        the other waiting long prompts out. With no shorter prompt running or
+        waiting, the long prefills fill the step."""
+        # A long prompt kept out may have turned warm since its lookup.
+        for request_id in self._long_withheld:
+            self._uncached_by_request.pop(request_id, None)
+        self._long_admits = set()
+        self._long_withheld = set()
+        if self._tier_cache:
+            requests = self.requests
+            for request_id in [r for r in self._tier_cache if r not in requests]:
+                del self._tier_cache[request_id]
+        if self._pause_state != PauseState.UNPAUSED:
+            return
+        limit = self.long_prefill_tokens
+        running_long = sum(
+            1
+            for r in self.running
+            if r.num_prompt_tokens - r.num_computed_tokens > limit
+        )
+        free = max(self.max_long_running - running_long, 0)
+        if not self.running:
+            free = max(free, 1)
+        ranked: list[tuple[tuple[int, float, float], str]] = []
+        short_waiting = False
+        for queue in (self.kv_holding_waiting, self.waiting):
+            for request in islice(queue, self.WINDOW):
+                need = self._compute_need(request)
+                if need is None:
+                    continue
+                if need > limit:
+                    ranked.append((self._rank_key(request, need), request.request_id))
+                else:
+                    short_waiting = True
+        ranked.sort()
+        self._long_admits = {request_id for _, request_id in ranked[:free]}
+        self._long_withheld = {request_id for _, request_id in ranked[free:]}
+
+        shorter_prefill = any(
+            self._computes_prompt(r)
+            and self._uncached_admitted.get(
+                r.request_id, r.num_prompt_tokens - r.num_computed_tokens
+            )
+            <= limit
+            for r in self.running
+        ) or (short_waiting and self._free_sequence_slots() > 0)
+        chunk = self.scheduler_config.long_prefill_token_threshold
+        step = self.max_num_scheduled_tokens
+        if not shorter_prefill and 0 < chunk < step:
+            self.scheduler_config.long_prefill_token_threshold = max(
+                chunk, step // self.max_long_running
+            )
 
     @staticmethod
     def _computes_prompt(request: Request) -> bool:
@@ -330,23 +427,115 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._held = held
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
-        """Also skip, for this step, a prompt the hold keeps waiting, and one
-        whose first uncached block a prefill admitted earlier in this step has
-        to compute (vLLM admits it in the same pass, before either is
-        running)."""
+        """Also skip, for this step, a prompt the shared-prefix hold keeps
+        waiting, one whose first uncached block a prefill admitted earlier in
+        this step has to compute (vLLM admits it in the same pass, before
+        either is running), and a long prompt the long-prefill cap keeps out."""
         if not super()._handle_blocked_waiting_request(request):
             return False
-        if not self.hold_shared_prefix:
-            return True
-        if request.request_id in self._held:
-            return False
-        prefills = [r for r in self.running if self._computes_prompt(r)]
-        carrier = self._carrier_of(request, prefills) if prefills else None
-        if carrier is None:
-            return True
-        self._held.add(request.request_id)
-        self._carriers.add(carrier)
-        return False
+        request_id = request.request_id
+        if self.hold_shared_prefix:
+            if request_id in self._held:
+                return False
+            prefills = [r for r in self.running if self._computes_prompt(r)]
+            carrier = self._carrier_of(request, prefills) if prefills else None
+            if carrier is not None:
+                self._held.add(request_id)
+                self._carriers.add(carrier)
+                return False
+        if self.max_long_running > 0 and request_id not in self._long_admits:
+            if request_id in self._long_withheld:
+                return False
+            need = self._compute_need(request)
+            if need is not None and need > self.long_prefill_tokens:
+                self._long_withheld.add(request_id)
+                return False
+        return True
+
+    def _compute_need(self, request: Request) -> int | None:
+        """Prompt tokens a waiting request still has to compute: those past
+        its HBM hit and past the run of chunks the offload tier can load right
+        after it, or None when the waiting loop would not schedule it now. The
+        tier is asked only about a prompt longer than the long-prefill limit."""
+        uncached = self._uncached_waiting_tokens(request)
+        if (
+            uncached is None
+            or uncached <= self.long_prefill_tokens
+            or request.num_computed_tokens > 0
+        ):
+            return uncached
+        return uncached - self._tier_tokens(request, request.num_tokens - uncached)
+
+    def _offload_scheduler(self) -> TPURaidenOffloadingScheduler | None:
+        """The Raiden offloading connector's scheduler side, or None."""
+        if not self._tier_resolved:
+            self._tier_resolved = True
+            connector = self.connector
+            children = getattr(connector, "_connectors", None) or (
+                (connector,) if connector is not None else ()
+            )
+            for child in children:
+                scheduler = getattr(child, "connector_scheduler", None)
+                if isinstance(scheduler, TPURaidenOffloadingScheduler):
+                    self._tier_scheduler = scheduler
+                    break
+        return self._tier_scheduler
+
+    def _tier_tokens(self, request: Request, hbm_tokens: int) -> int:
+        """Prompt tokens past the HBM hit the offload tier can load: the run
+        of whole chunks it holds or is storing from the chunk the hit ends in.
+        The store's probe pins, reorders and stashes nothing."""
+        scheduler = self._offload_scheduler()
+        if scheduler is None or self._tier_probe_broken:
+            return 0
+        groups = scheduler.config.kv_group_configs
+        if len(groups) != 1:
+            return 0
+        group = groups[0]
+        chunk_tokens = int(group.tokens_per_chunk)
+        hashes_per_chunk = int(group.hashes_per_chunk)
+        if chunk_tokens <= 0 or hashes_per_chunk <= 0:
+            return 0
+        first = hbm_tokens // chunk_tokens
+        # A hit covers at most num_tokens - 1 tokens.
+        stop = min(
+            (request.num_tokens - 1) // chunk_tokens,
+            len(request.block_hashes) // hashes_per_chunk,
+            first + self.TIER_PROBE_MAX_CHUNKS,
+        )
+        if stop <= first:
+            return 0
+        now = time.monotonic()
+        cached = self._tier_cache.get(request.request_id)
+        if (
+            cached is not None
+            and cached[1] == hbm_tokens
+            and now - cached[0] < self.TIER_PROBE_TTL_S
+        ):
+            return cached[2]
+        try:
+            block_hashes = request.block_hashes
+            keys = [
+                make_offload_key(
+                    block_hashes[(chunk + 1) * hashes_per_chunk - 1], group.group_idx
+                )
+                for chunk in range(first, stop)
+            ]
+            chunks = scheduler._raiden_manager.probe_warm_chunks(keys)
+        except Exception:
+            self._tier_probe_broken = True
+            logger.exception(
+                "PrefixAwareScheduler: offload-tier probe failed; the long-prefill "
+                "cap counts HBM hits only."
+            )
+            return 0
+        if group.is_eagle_group:
+            # The offloading scheduler drops the trailing chunk of a drafter
+            # group's tier hit.
+            chunks = max(chunks - 1, 0)
+        tokens = max((first + chunks) * chunk_tokens - hbm_tokens, 0)
+        self._tier_cache[request.request_id] = (now, hbm_tokens, tokens)
+        return tokens
 
     def _carrier_of(self, request: Request, prefills: list[Request]) -> str | None:
         """The prefill that has still to compute this waiting prompt's first
@@ -576,7 +765,10 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     def _is_admittable_waiting_request(self, request: Request) -> bool:
         """Whether ``Scheduler.schedule`` can admit ``request`` from a waiting
         queue in this step."""
-        if request.request_id in self._held:
+        if (
+            request.request_id in self._held
+            or request.request_id in self._long_withheld
+        ):
             return False
         if request.num_stale_output_tokens > 0 and not request.drop_stale_output:
             return False
@@ -641,16 +833,18 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW,
-        among those the shared-prefix hold lets in this step."""
+        among those the shared-prefix hold and the long-prefill cap let in this
+        step."""
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
             return
 
         window = list(islice(queue, self.WINDOW))
         head = window[0]
+        kept_out = self._held | self._long_withheld
         scored = [
             (self._rank_and_warmth(r), r)
             for r in window
-            if r.request_id not in self._held
+            if r.request_id not in kept_out
         ]
         if not scored:
             return

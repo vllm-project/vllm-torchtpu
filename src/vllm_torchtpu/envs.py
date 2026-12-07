@@ -197,6 +197,8 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
     TPU_PREFIX_AWARE_SHORT_TOKENS: int = 0
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
+    TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -1966,6 +1968,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # admits it at once.
     "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": env_bool(
         "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX"
+    ),
+    # PrefixAwareScheduler: how many long prefills (more than
+    # TPU_PREFIX_AWARE_LONG_TOKENS HBM-uncached prompt tokens at admission) may
+    # be in prefill at once; the next one admitted is the waiting long prompt
+    # with the fewest uncached tokens, and shorter or warm prompts bypass
+    # them (core/prefix_aware_scheduler.py). 0 keeps admission unlimited.
+    "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler: HBM-uncached prompt tokens above which a prompt is
+    # long for TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
+    "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_LONG_TOKENS", 8192
     ),
     # PrefixAwareScheduler with short prompts first: while a short prompt
     # waits or is in prefill, the oldest running long prefill gets only the
