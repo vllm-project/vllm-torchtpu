@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import inspect
 from types import SimpleNamespace
 from unittest import mock
@@ -41,7 +42,9 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu import _patch_dflash_drafting_slot_budget
+from vllm_torchtpu.layers.adapter import attention as attention_module
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
 from vllm_torchtpu.platforms.tpu_platform import _get_token_paddings
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
@@ -147,6 +150,87 @@ def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypa
         )
         assert draft.lm_head is not target.lm_head
         assert torch.equal(draft.lm_head.weight, target.lm_head.weight)
+
+
+def _sharded_draft_layer():
+    """A sliding-window draft attention layer whose impl takes the sharded
+    draft DCP path (`enable_sharded_draft_dcp`)."""
+    impl = PallasAttentionBackendImpl.__new__(PallasAttentionBackendImpl)
+    impl.sliding_window = 64
+    impl.kv_cache_quantized_dtype = None
+    impl.scale = 1.0
+    impl.initialize_kernel = lambda layer: None
+    layer = torch.nn.Module()
+    layer.register_buffer("_k_scale", torch.ones(()))
+    layer.impl = impl
+    return SimpleNamespace(self_attn=SimpleNamespace(attn=layer))
+
+
+@pytest.fixture
+def no_draft_dcp_ops(monkeypatch):
+    """`enable_sharded_draft_dcp` without building the DCP kernels."""
+    monkeypatch.setattr(attention_module, "get_dcp_kv_head_group", lambda n: None)
+    monkeypatch.setattr(
+        attention_module._cp_draft_attention, "build_ops", lambda **kwargs: None
+    )
+
+
+def test_load_model_sharded_draft_layers_share_one_rank_buffer(
+    monkeypatch, no_draft_dcp_ops
+):
+    """Every sharded draft layer holds the first layer's draft_dcp_rank, so the
+    compiled draft step takes one rank input (and XLA builds the layers'
+    identical window page lists once), not one per layer."""
+    proposer = _make_proposer()
+    proposer.vllm_config.parallel_config.decode_context_parallel_size = 2
+    draft, target = _make_vocab_models()
+    draft.model.layers = [_sharded_draft_layer() for _ in range(5)]
+    draft.get_draft_attn_causal = lambda: [False] * 5
+
+    def load_draft_model():
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    proposer._shards_draft_kv_over_dcp = lambda impl: True
+    proposer._draft_kv_head_replicas = lambda: 4
+    monkeypatch.setattr(
+        spec_decode_utils, "gather_sharded_weight", _fake_gather_sharded_weight
+    )
+    monkeypatch.setattr(
+        dflash_module, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1)
+    )
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **kwargs: contextlib.nullcontext(),
+    )
+
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    attns = [layer.self_attn.attn for layer in draft.model.layers]
+    first = attns[0].draft_dcp_rank
+    assert first.tolist() == [1] and first.dtype == torch.int32
+    for attn in attns:
+        assert "draft_dcp_rank" in dict(attn.named_buffers())
+        assert attn.draft_dcp_rank is first
+        assert attn.impl.sharded_draft_dcp is not None
+
+
+def test_enable_sharded_draft_dcp_rejects_another_ranks_buffer(no_draft_dcp_ops):
+    attn = _sharded_draft_layer().self_attn.attn
+    attn.impl.use_causal_mask = False
+    with pytest.raises(ValueError, match="rank_buffer"):
+        attn.impl.enable_sharded_draft_dcp(
+            attn,
+            dcp=2,
+            dcp_rank=1,
+            kv_head_replicas=4,
+            max_query_len=8,
+            rank_buffer=torch.tensor([0], dtype=torch.int32),
+        )
 
 
 def test_propose_empty_batch():
