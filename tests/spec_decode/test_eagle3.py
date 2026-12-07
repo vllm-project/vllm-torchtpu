@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import contextlib
+import inspect
+import types
 from types import SimpleNamespace
 from unittest import mock
 
@@ -607,6 +609,11 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
         _dp_lockstep_enabled=lambda: False,
     )
     proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    # Run the compiled sampler-seed region eagerly so its ops are recorded
+    # too: they must not depend on the request count either.
+    proposer._draft_seed_from_sampler = types.MethodType(
+        inspect.unwrap(type(proposer)._draft_seed_from_sampler), proposer
+    )
 
     def seed_ops(num_reqs, discard):
         # Requests 1.. of the batch, two tokens each: start_index offsets

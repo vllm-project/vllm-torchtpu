@@ -1293,6 +1293,62 @@ class Eagle3Proposer:
             (last_token_indices,), next_token_ids.to(input_ids.dtype)
         )
 
+    @_static_shape_args
+    @tpu_compile
+    def _draft_seed_from_sampler(
+        self,
+        next_tokens: torch.Tensor,
+        num_draft: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        overrides_and_count: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Async first-pass seed from the on-device rejection output, as one
+        compiled region.
+
+        Run raw, these were ~15 eager ops per chunk and step (each its own
+        dispatched program; ~0.1 ms of device time plus idle gaps between
+        them). Values are unchanged: see `_prepare_draft_inputs`.
+
+        `next_tokens` is the rejection output `[width, K+1]` (accepted prefix
+        + bonus, padded with INVALID_TOKEN_ID), `num_draft` the scheduled
+        draft count per row `[width]`, `query_start_loc` the chunk's
+        on-device query start offsets, and `overrides_and_count` `[width + 1]`
+        int32: the per-row seed overrides (INVALID_TOKEN_ID where the device
+        seed stands) followed by the chunk's real request count. Rows at or
+        past that count repeat the last real request's seed position and
+        token and report no rejections. Returns `(last_token_indices,
+        next_token_ids, num_rejected)`.
+        """
+        width = next_tokens.shape[0]
+        num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+        last_valid_col = num_valid - 1
+        bonus = next_tokens.gather(1, last_valid_col.unsqueeze(1)).squeeze(1)
+        next_token_ids = bonus.to(torch.int32)
+        num_draft = num_draft.to(torch.int64)
+        accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft)
+        num_rejected = (num_draft - accepted_drafts).to(torch.int32)
+        qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+        if qsl_end.shape[0] < width:
+            qsl_end = torch.cat(
+                [qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])]
+            )
+        last_token_indices = qsl_end - 1 - num_rejected.to(torch.int64)
+        overrides = overrides_and_count[:width]
+        next_token_ids = torch.where(
+            overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+        )
+        n_dev = overrides_and_count[width:].to(torch.int64)
+        valid = torch.arange(width, device=next_tokens.device) < n_dev
+        last = n_dev - 1
+        last_token_indices = torch.where(
+            valid, last_token_indices, last_token_indices.index_select(0, last)
+        )
+        next_token_ids = torch.where(
+            valid, next_token_ids, next_token_ids.index_select(0, last)
+        )
+        num_rejected = torch.where(valid, num_rejected, torch.zeros_like(num_rejected))
+        return last_token_indices, next_token_ids, num_rejected
+
     def propose(
         self,
         sampled_token_ids: list[list[int]] | None,
@@ -1567,6 +1623,20 @@ class Eagle3Proposer:
         rows: np.ndarray,
         discard_set: set[int],
     ) -> torch.Tensor:
+        return torch.from_numpy(
+            self._seed_override_values(
+                scheduler_output, req_ids, start, rows, discard_set
+            )
+        ).to(self.runner.device)
+
+    def _seed_override_values(
+        self,
+        scheduler_output,
+        req_ids: list[str],
+        start: int,
+        rows: np.ndarray,
+        discard_set: set[int],
+    ) -> np.ndarray:
         """Per output row, the seed token of request `rows[r]` taken from
         the host, or INVALID_TOKEN_ID where the device seed stands.
 
@@ -1584,7 +1654,7 @@ class Eagle3Proposer:
                     req_state.num_computed_tokens
                     + scheduler_output.num_scheduled_tokens[req_id]
                 )
-        return torch.from_numpy(overrides[rows]).to(runner.device)
+        return overrides[rows]
 
     def _prepare_draft_inputs(
         self,
@@ -1678,18 +1748,10 @@ class Eagle3Proposer:
             # fused programs are keyed on the request-padding bucket and not
             # on num_reqs; the rows past num_reqs are masked below.
             width = next_tokens_device.shape[0]
-            nt = next_tokens_device
-            num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
-            last_valid_col = num_valid - 1
-            next_token_ids = (
-                nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
-            )
-            # Anchor the seed position at qsl_end-1 (like the sync path) using
-            # the REAL per-request draft count.
             # num_draft is read on-device from the chunk's draft_lengths snapshot
             # draft_lengths is None for a chunk with no spec metadata.
             if chunk.draft_lengths is not None:
-                num_draft_dev = chunk.draft_lengths[:width].to(torch.int64)
+                num_draft_dev = chunk.draft_lengths[:width]
             else:
                 num_draft_np = np.zeros(width, dtype=np.int64)
                 num_draft_np[:num_reqs] = [
@@ -1697,46 +1759,27 @@ class Eagle3Proposer:
                     for rid in req_ids
                 ]
                 num_draft_dev = torch.from_numpy(num_draft_np).to(runner.device)
-            accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
-            num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
-            # qsl_end already lives on-device in the chunk's attn context (the
-            # same tensor _build_draft_attn_metadata reads at step_idx=0); slice
-            # it instead of a fresh H2D of query_start_loc_np. The upload is
-            # sized by the chunk's request cap, which can sit below the
-            # request-padding bucket; the rows past it take the last end.
-            qsl_end = chunk.attn_ctx.query_start_loc[1 : width + 1].to(torch.int64)
-            if qsl_end.shape[0] < width:
-                qsl_end = torch.cat(
-                    [qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])]
-                )
-            last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
-            overrides = self._seed_overrides(
+            # The seed overrides and the real request count travel in one H2D;
+            # num_reqs enters as a value, not a shape. Seed position anchored at
+            # qsl_end-1 (like the sync path) using the REAL per-request draft
+            # count; qsl_end is the chunk's on-device attn-context offsets.
+            overrides_and_count = np.empty(width + 1, dtype=np.int32)
+            overrides_and_count[:width] = self._seed_override_values(
                 scheduler_output,
                 req_ids,
                 start,
                 np.minimum(np.arange(width), num_reqs - 1),
                 discard_set,
             )
-            next_token_ids = torch.where(
-                overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+            overrides_and_count[width] = num_reqs
+            last_token_indices, next_token_ids, num_rejected_out = (
+                self._draft_seed_from_sampler(
+                    next_tokens_device,
+                    num_draft_dev,
+                    chunk.attn_ctx.query_start_loc,
+                    torch.from_numpy(overrides_and_count).to(runner.device),
+                )
             )
-            if width > num_reqs:
-                # Padding rows repeat the last real request's seed position and
-                # token (after its partial-prefill override, so the duplicate
-                # scatter writes the same value), and report no rejections.
-                # num_reqs enters as a value, not a shape.
-                n_dev = torch.tensor(num_reqs, dtype=torch.int64, device=runner.device)
-                valid = torch.arange(width, device=runner.device) < n_dev
-                last = (n_dev - 1).view(1)
-                last_token_indices = torch.where(
-                    valid, last_token_indices, last_token_indices.index_select(0, last)
-                )
-                next_token_ids = torch.where(
-                    valid, next_token_ids, next_token_ids.index_select(0, last)
-                )
-                num_rejected_out = torch.where(
-                    valid, num_rejected_out, torch.zeros_like(num_rejected_out)
-                )
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->
@@ -2219,6 +2262,7 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        self._precompile_draft_seed_from_sampler()
         self._precompile_compute_logits()
 
     def _draft_hidden_size(self) -> int:
@@ -2354,6 +2398,30 @@ class Eagle3Proposer:
                     lti = torch.zeros(p, dtype=torch.int64).to(runner.device)
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
+                    synchronize_tensors(out)
+
+    def _precompile_draft_seed_from_sampler(self) -> None:
+        """Warm `_draft_seed_from_sampler` for every sampler request-padding
+        width and both attention-context request caps."""
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        qsl_lens = sorted(
+            {
+                n + 1
+                for n in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+                if n is not None
+            }
+        )
+        with runner._precompile_timed("drafter seed_from_sampler"):
+            for width in sorted(set(runner.num_reqs_paddings)):
+                for qsl_len in qsl_lens:
+                    nt = torch.zeros((width, K + 1), dtype=torch.int32).to(
+                        runner.device
+                    )
+                    num_draft = torch.zeros(width, dtype=torch.int32).to(runner.device)
+                    qsl = torch.zeros(qsl_len, dtype=torch.int32).to(runner.device)
+                    oc = torch.ones(width + 1, dtype=torch.int32).to(runner.device)
+                    out = self._draft_seed_from_sampler(nt, num_draft, qsl, oc)
                     synchronize_tensors(out)
 
     def _precompile_compute_logits(self) -> None:
