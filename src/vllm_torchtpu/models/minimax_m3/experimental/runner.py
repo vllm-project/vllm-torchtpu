@@ -441,6 +441,7 @@ class MiniMaxM3Hooks(ModelHooks):
                     rates,
                 )
             )
+            # pyrefly: ignore[missing-attribute]
             md.synthetic_verify = (accepted_count, recover_draft)
             return rows
         accept_u = torch.rand(
@@ -460,6 +461,7 @@ class MiniMaxM3Hooks(ModelHooks):
             accept_u,
             rates,
         )
+        # pyrefly: ignore[missing-attribute]
         md.synthetic_verify = (accepted_count, recover_draft)
         return rows
 
@@ -525,8 +527,10 @@ class MiniMaxM3Hooks(ModelHooks):
         (`compute_selected_logit_rows`, marked on ``md``)."""
         rows = self._plan_synthetic_verify(runner, md)
         if not self.synthetic_rows_split(rows.shape[0]):
+            # pyrefly: ignore[missing-attribute]
             md.synthetic_row_rank = None
             return runner.compute_selected_logits(hidden_states, rows)
+        # pyrefly: ignore[missing-attribute]
         md.synthetic_row_rank = self.synthetic_row_rank
         return compute_selected_logit_rows(runner.model, hidden_states, rows)
 
@@ -595,6 +599,7 @@ class MiniMaxM3Hooks(ModelHooks):
             apply_topk_topp,
             apply_top_k,
         )
+        # pyrefly: ignore[missing-attribute]
         md.synthetic_output = out
         return out
 
@@ -609,8 +614,10 @@ class MiniMaxM3Hooks(ModelHooks):
     ) -> torch.Tensor:
         """`sample_verify_chunk` for a chunk planned by
         `_plan_synthetic_verify`: ``logits`` holds one row per request."""
+        # pyrefly: ignore[missing-attribute]
         assert md.synthetic_verify is not None and md.draft_token_ids is not None
         assert runner.speculative_config is not None
+        # pyrefly: ignore[not-iterable]
         accepted_count, recover_draft = md.synthetic_verify
         padded_num_reqs = md.draft_lengths.shape[0]
         temperatures, top_k, top_p = runner._build_padded_sampling_params(
@@ -627,6 +634,7 @@ class MiniMaxM3Hooks(ModelHooks):
         k = runner.speculative_config.num_speculative_tokens
         # The in-graph draw covers the gathered (unsplit) rows; a TP row
         # split keeps the generator's uniforms (synthetic_sample_rows_and_assemble).
+        # pyrefly: ignore[missing-attribute]
         if envs.TPU_SPEC_SYNTHETIC_INGRAPH_RNG and md.synthetic_row_rank is None:
             out, self.synthetic_rng_counter = synthetic_sample_and_assemble_rng(
                 logits,
@@ -653,6 +661,7 @@ class MiniMaxM3Hooks(ModelHooks):
             device=logits.device,
             generator=sampling_generator,
         )
+        # pyrefly: ignore[missing-attribute]
         if md.synthetic_row_rank is None:
             sample, rows_args = synthetic_sample_and_assemble, ()
         else:
@@ -980,7 +989,9 @@ class MiniMaxM3Hooks(ModelHooks):
             out = sample(
                 sample_logits,
                 *rows_args,
+                # pyrefly: ignore[unbound-name]
                 recover_draft,
+                # pyrefly: ignore[unbound-name]
                 accepted_count,
                 temps,
                 top_k,

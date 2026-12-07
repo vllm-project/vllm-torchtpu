@@ -307,7 +307,9 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             )
             return
         self._one_kv_write_op = cp_draft_attention.write_layers_op(
-            *configs.pop(), len(self.layers)
+            # pyrefly: ignore[not-iterable]
+            *configs.pop(),
+            len(self.layers),
         )
         logger.info(
             "MiniMax DSpark: one sharded context K/V write for %d draft layers.",

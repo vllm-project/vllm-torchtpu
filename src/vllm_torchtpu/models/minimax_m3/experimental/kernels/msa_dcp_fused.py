@@ -147,6 +147,7 @@ def _kernel(*refs, fp4: bool, **kwargs):
     return _body(
         *prefetch,
         *inputs,
+        # pyrefly: ignore[bad-argument-count]
         None,
         None,
         out,
@@ -301,12 +302,14 @@ def _body(
         sem_ref,
         *fp4_scratch,
         sm_scale=sm_scale,
+        # pyrefly: ignore[bad-argument-type]
         **fp4_rows,
         block_start_ref=work.at[pl.ds(offsets[3], 2)],
         tiles_per_step=tiles,
         groups_per_tile=groups_per_tile,
         transposed=False,
         carry_full_width=msa_dcp.decode_g24(),
+        # pyrefly: ignore[bad-argument-type]
         **({"step_widths": msa_dcp.DECODE_STEP_WIDTHS} if msa_dcp.decode_g24() else {}),
         pages_per_step=pages_per_step,
         precision=msa_attention_lse.max_free_levers(),

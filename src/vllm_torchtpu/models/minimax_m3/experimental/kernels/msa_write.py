@@ -150,7 +150,9 @@ def _kernel(
         if has_lanes and not staged:
             copies.append(
                 pltpu.make_async_copy(
+                    # pyrefly: ignore[missing-attribute]
                     lanes_hbm.at[rows],
+                    # pyrefly: ignore[missing-attribute]
                     lane_window.at[slot, pl.ds(page_size, window)],
                     in_sem.at[slot],
                 )
@@ -174,6 +176,7 @@ def _kernel(
         # [lane value, slot]: the run's lane values, one row per value.
         by_slot = None
         if has_lanes:
+            # pyrefly: ignore[missing-attribute]
             lane_rows = lane_window.at[0 if staged else slot]
             by_slot = lane_rows[pl.ds(row0, page_size), :].T
         staging_left = iter(staging)
@@ -187,6 +190,7 @@ def _kernel(
                 take = (row < spec.row0 + spec.num_values) & (lane >= lo) & (lane < hi)
                 if spec.row0:
                     take &= row >= spec.row0
+                # pyrefly: ignore[unsupported-operation]
                 values = pltpu.bitcast(by_slot[:rows], jnp.float32)
                 out_buf[slot] = jnp.where(take, values, page)
                 continue
@@ -222,6 +226,7 @@ def _kernel(
                 merged = (words & keep) | (new << jnp.uint32(spec.bits * j))
                 words = jnp.where(take, merged, words)
             if spec.scale_lane is not None:  # last word row: one scale per slot (lane)
+                # pyrefly: ignore[unsupported-operation]
                 bits = by_slot[spec.scale_lane : spec.scale_lane + 1]
                 if width > _LANES:
                     bits = jnp.pad(bits, ((0, 0), (0, width - _LANES)))
@@ -413,6 +418,7 @@ def write_runs(
         raise ValueError(f"per-slot values need {_LANES}-slot pages, got {page_size}")
     padded = max(-(-num_tokens // _ROW_ALIGN) * _ROW_ALIGN, _ROW_ALIGN)
     # A batch shorter than a window is every run's window: no rows to pad.
+    # pyrefly: ignore[bad-argument-type]
     window = min(_window(page_size), padded)
     pad = ((0, padded - num_tokens), (0, 0))
     inputs = [jnp.pad(w, pad) for w in words]
@@ -426,6 +432,7 @@ def write_runs(
             lanes = jnp.where(lane == i, bits[:, None], lanes)
         inputs.append(jnp.pad(lanes, pad))
     caches = [t.cache for t in targets]
+    # pyrefly: ignore[unsupported-operation]
     buffer_rows = 2 * page_size + window + 8
     scratch = [pltpu.VMEM((_DEPTH, window) + w.shape[1:], w.dtype) for w in words]
     scratch += [
@@ -460,7 +467,9 @@ def write_runs(
             pltpu.SMEM((max_runs,), jnp.int32) for _ in range(4)
         ]
     else:
+        # pyrefly: ignore[bad-argument-type]
         kernel = functools.partial(_kernel, **kernel_kw)
+        # pyrefly: ignore[unbound-name]
         scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
     first_cache = len(scalars) + len(inputs)
     return tight_vmem.pallas_call(

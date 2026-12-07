@@ -188,6 +188,7 @@ def wrap_weight_loaders(layer: Any) -> None:
                 return_success=return_success,
             )
 
+        # pyrefly: ignore[missing-attribute]
         loader._tpd_wrapped = True
         param.weight_loader = loader
 

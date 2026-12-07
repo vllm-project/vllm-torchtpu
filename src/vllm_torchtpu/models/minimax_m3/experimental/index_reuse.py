@@ -106,6 +106,7 @@ def plan_from_env(num_layers: int, spec: str | None = None) -> IndexReusePlan | 
     None when off. Logged once per pattern."""
     if spec is None:
         spec = envs.TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE
+    # pyrefly: ignore[bad-argument-type]
     plan = IndexReusePlan(num_layers, parse_pattern(spec, num_layers))
     if not plan.active:
         return None
