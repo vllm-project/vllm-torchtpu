@@ -34,8 +34,16 @@ EP weights' values.
 The decision between the two paths is static (token count of the traced
 bucket) and made inside one custom op that takes both weight sets, so every
 bucket's graph has the same inputs.
+
+``TPU_MOE_TP_DENSE_FP4_LAYERS=<start>:<end>`` (end exclusive) keeps the copy to
+the backbone's decoder layers in that range: the copy costs a 1/ep slice of
+every expert per layer and rank, so a range spends less KV memory on it. The
+other layers take no copy and keep the EP path at every step; everything that
+reads the copy (nvfp4 apply, Kernel A, qkvn) already decides per layer by
+``active``.
 """
 
+import re
 from typing import Any
 
 import jax
@@ -59,6 +67,37 @@ _RAW = ("w13_weight", "w13_weight_scale", "w13_weight_scale_2",
 _STATS = {"layers": 0, "bytes": 0}
 
 
+def parse_layers(spec: str) -> tuple[int, int] | None:
+    """TPU_MOE_TP_DENSE_FP4_LAYERS: "<start>:<end>" -> (start, end), end
+    exclusive; "" -> None (every layer)."""
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    m = re.fullmatch(r"(\d+):(\d+)", spec)
+    if m is None or int(m.group(1)) >= int(m.group(2)):
+        raise ValueError(f"TPU_MOE_TP_DENSE_FP4_LAYERS={spec!r}: expected '<start>:<end>' "
+                         "with start < end (decoder layer indices, end exclusive)")
+    return int(m.group(1)), int(m.group(2))
+
+
+LAYERS: tuple[int, int] | None = parse_layers(envs.TPU_MOE_TP_DENSE_FP4_LAYERS)
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def layer_index(layer: Any) -> int | None:
+    """Decoder layer index from the layer's name ("model.layers.<i>.…"), or None."""
+    m = _LAYER_INDEX.search(str(getattr(layer, "layer_name", "") or ""))
+    return int(m.group(1)) if m else None
+
+
+def in_layer_range(layer: Any) -> bool:
+    """Whether TPU_MOE_TP_DENSE_FP4_LAYERS lets this layer take the copy."""
+    if LAYERS is None:
+        return True
+    idx = layer_index(layer)
+    return idx is not None and LAYERS[0] <= idx < LAYERS[1]
+
+
 def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
     """From create_weights: decide whether this layer gets a TP copy."""
     if not ENABLED:
@@ -77,6 +116,10 @@ def prepare(layer: Any, hidden_size: int, intermediate_size: int) -> None:
         reason = f"graph {moe_redundant._model_tag()!r} is traced once for every bucket"
     if reason is not None:
         logger.warning_once("[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_MAX_TOKENS ignored: %s.", reason)
+        return
+    if not in_layer_range(layer):
+        logger.info_once("[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_LAYERS=%d:%d: layers outside the range keep "
+                         "the EP path (first: %s)", LAYERS[0], LAYERS[1], getattr(layer, "layer_name", "?"))
         return
     moe_redundant._widen_ep_weight_filter()
     layer._tpd = {
@@ -255,9 +298,13 @@ def finalize(layer: Any, ep_w13_scale: torch.Tensor, activation: str) -> None:
         logger.info(
             "[moe-tp-dense] TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=%d on: E=%d ep=%d rank=%d "
             "slice I/ep=%d w13/s13/w2/s2=%s packed w=%s s=%s bytes/layer=%d row_align=%d first_layer=%s "
-            "TPU_MOE_TP_DENSE_FP4_BD2=%s TPU_MOE_TP_DENSE_FUSED_PROLOGUE=%s",
+            "TPU_MOE_TP_DENSE_FP4_BD2=%s TPU_MOE_TP_DENSE_FUSED_PROLOGUE=%s TPU_MOE_TP_DENSE_FP4_LAYERS=%s",
             MAX_TOKENS, E, ep, st["rank"], i_s, shapes, list(w.shape), list(s.shape), nbytes,
-            ROW_ALIGN, getattr(layer, "layer_name", "?"), BD2, FUSED_PROLOGUE)
+            ROW_ALIGN, getattr(layer, "layer_name", "?"), BD2, FUSED_PROLOGUE,
+            "%d:%d" % LAYERS if LAYERS else "all")
+    if LAYERS is not None:
+        logger.info("[moe-tp-dense] copy built on %d layers (%s), %d bytes total",
+                    _STATS["layers"], getattr(layer, "layer_name", "?"), _STATS["bytes"])
 
 
 _PACK_OP = None

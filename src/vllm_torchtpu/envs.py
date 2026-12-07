@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: int = 0
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
+    TPU_MOE_TP_DENSE_FP4_LAYERS: str = ""
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
@@ -1665,6 +1666,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scan + in-kernel one-hot) instead of the XLA one-hot, broadcast, sort
     # and count that ran before it. Same output bits.
     "TPU_MOE_TP_DENSE_FUSED_PROLOGUE": env_bool("TPU_MOE_TP_DENSE_FUSED_PROLOGUE"),
+    # With TPU_MOE_TP_DENSE_FP4_MAX_TOKENS: "<start>:<end>" (end exclusive,
+    # decoder layer indices of the backbone) builds the TP-dense copy only for
+    # the MoE layers in that range; the others keep the EP path at every step
+    # (and so never run Kernel A, TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS). Each
+    # layer's copy costs one 1/ep slice of its routed experts per rank, so a
+    # range trades decode time on fewer layers for KV memory. "" = every layer.
+    "TPU_MOE_TP_DENSE_FP4_LAYERS": env_str("TPU_MOE_TP_DENSE_FP4_LAYERS", ""),
     # MiniMax-M3 MoE layers with the TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS):
     # steps of up to this many tokens (<= 32) run the post-attention block
     # (o_proj all-reduce, residual add + RMSNorm, router, shared expert, routed
