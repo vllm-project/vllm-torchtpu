@@ -699,9 +699,27 @@ def _maybe_requantize_completed_moe_layer(layer: torch.nn.Module) -> bool:
         for p in params
     ):
         return False
+    loaders = [getattr(p, "weight_loader", None) for p in params]
     del params
     if not qm.requantize_moe_layer_weights(layer):
         return False
+    # The requantized Parameters replace the checkpoint ones. vLLM's
+    # AutoWeightsLoader calls a module's load_weights once per run of
+    # consecutive names with its prefix, so a stream that interleaves another
+    # top-level module (lm_head) rebuilds params_dict from these Parameters.
+    # Checkpoint tensors of experts on other ranks (scales the EP weight
+    # filter keeps) still reach them; carry the loader over so those tensors
+    # take its non-local early return.
+    new_names = (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale_inv",
+        "w2_weight_scale_inv",
+    )
+    for name, loader in zip(new_names, loaders):
+        new_param = getattr(layer, name, None)
+        if loader is not None and new_param is not None:
+            new_param.weight_loader = loader
     gc.collect()
     return True
 
@@ -853,6 +871,17 @@ def patch_moe_expert_write_staging() -> None:
         expert_id,
         return_success=False,
     ):
+        # A layer requantized during load holds runtime FP4 tensors; a local
+        # expert arriving after it would be written into them.
+        if (
+            getattr(self, "_tpu_moe_weights_requanted", None) is not None
+            and self._map_global_expert_id_to_local_expert_id(expert_id) != -1
+        ):
+            raise RuntimeError(
+                f"{weight_name}: expert {expert_id} arrived after its MoE layer "
+                "was requantized during load (VLLM_TPU_MOE_EARLY_REQUANT=0 "
+                "requantizes after loading instead)."
+            )
         # Experts of other ranks and parameters already written early take
         # the direct path, which skips or writes them as before.
         if (
