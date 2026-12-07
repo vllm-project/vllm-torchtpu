@@ -13,12 +13,13 @@
 # limitations under the License.
 
 # Test wheels: build the vllm-torchtpu-core and vllm-torchtpu wheels (and the
-# vllm-torchtpu sdist) from this commit with the release's own scripts, and
-# check that they resolve together from PyPI. Stage 0, beside the CI image
-# build. No step of another lane depends on these steps. On a build with a
-# second stage (PR, merge queue, /ci run) the TPU lanes go up only after every
-# stage-0 step passes, these included; on a one-stage build a failure here
-# fails the build and holds back no TPU step. In the
+# vllm-torchtpu sdist) from this commit with the release's own scripts, check
+# that they resolve together from PyPI, then install them into a new venv on a
+# TPU and serve from it. Stage 0, beside the CI image build, which the last
+# step waits for. No step of another lane depends on these steps. On a build
+# with a second stage (PR, merge queue, /ci run) the TPU lanes go up only after
+# every stage-0 step passes, these included; on a one-stage build a failure
+# here fails the build and holds back no TPU step. In the
 # vllm-torchtpu-canary-vllm pipeline the LKG promotion (pipeline_promote.yml)
 # runs after a `wait`, so it needs these steps to pass too.
 #
@@ -74,3 +75,28 @@ steps:
         <<: *wheel_step
         commands:
           - bash .buildkite/release/check_wheels.sh --annotation-context test-wheels
+
+      # The wheels installed into a new venv on a TPU and served from it
+      # (release/smoke_test_wheels.sh). The pod runs the CI image, so the step
+      # waits for the image build too. The shape and the chip type are v7x's
+      # (scripts/tpu_generations.py).
+      - label: ":rocket: Smoke test the wheels on a TPU"
+        key: "smoke_test_wheels"
+        depends_on:
+          - "check_wheels"
+          - "build_docker"
+        agents:
+          queue: "kube"
+        # Covers the wait for a TPU as well as the run.
+        timeout_in_minutes: 60
+        env:
+          SHAPE: "tpu7x-standard-1t/1x1x1"
+          # The server reads the chip from it.
+          TPU_ACCELERATOR_TYPE: "tpu7x"
+          # The pod uploads what the script writes under it.
+          ARTIFACTS_DIR: "perf_eval_results"
+        plugins:
+          - kubernetes:
+              podTemplate: tpu-launcher
+        commands:
+          - .buildkite/kubernetes/run.sh bash .buildkite/release/smoke_test_wheels.sh

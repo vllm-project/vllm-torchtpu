@@ -448,8 +448,8 @@ class Suite:
 
 
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
-# on build_docker themselves; build_wheels depends on no other lane, and no
-# step of another lane depends on it.
+# on build_docker themselves, and so does build_wheels' last step, the smoke
+# test on a TPU. No step of another lane depends on build_wheels.
 _CPU_STAGE = ("build", "cpu", "build_wheels")
 _DEFAULT_TPU = ("tests", "integration", "verify")
 _FULL_TPU = ("tests", "integration", "perf", "verify")

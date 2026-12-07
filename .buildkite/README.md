@@ -69,8 +69,11 @@ priority.
 `pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
 wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
 release's scripts, on the `cpu_64_core` agents that build the CI image, and
-checks that they resolve together from PyPI (`release/check_wheels.sh`). vLLM
-is built at the ref the CI image is built from: the `pyproject.toml` pin,
+checks that they resolve together from PyPI (`release/check_wheels.sh`). Its
+last step (`release/smoke_test_wheels.sh`) then installs the wheels into a new
+venv in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
+completes; the pod runs the CI image, so the step waits for the image build.
+vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
 runs beside the image build in every suite but `perf`. No step of another lane
