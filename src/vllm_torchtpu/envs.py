@@ -2088,21 +2088,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_DRAFT_ASM_CHECK_STEPS", 0
     ),
     # Optional Draft ASM window switch ("", "0", "1"). Host-only.
-    "VLLM_TPU_DRAFT_ASM_AB": env_str("VLLM_TPU_DRAFT_ASM_AB", ""),
-    # Draft ASM stage A (spec_decode/draft_one.py): fuse step-0 carry into the
-    # fused draft-loop program. Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed.
+    "VLLM_TPU_DRAFT_ASM_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    # Fold draft step 0's carry into the fused draft-loop program
+    # (spec_decode/draft_one.py). Requires VLLM_TPU_DRAFT_ASM_FOLD.
+    # Compile-keyed.
     "VLLM_TPU_DRAFT_ASM_CARRY_LOOP": env_bool(
         "VLLM_TPU_DRAFT_ASM_CARRY_LOOP", default=False
     ),
-    # Draft ASM DH-D (spec_decode/draft_one.py): run draft step 0, carry, and
-    # K-1 loop steps as one compiled program per loop bucket. Requires
-    # VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed.
+    # Run draft step 0, the hidden/position carry, and the K-1 fused loop
+    # steps as one compiled program per loop bucket (spec_decode/draft_one.py).
+    # Requires VLLM_TPU_DRAFT_ASM_FOLD. Compile-keyed.
     "VLLM_TPU_DRAFT_ASM_ONE": env_bool("VLLM_TPU_DRAFT_ASM_ONE", default=False),
-    # Optional Draft ASM stage window switches. Host-only.
-    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB": env_str("VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB", ""),
-    "VLLM_TPU_DRAFT_ASM_ONE_AB": env_str("VLLM_TPU_DRAFT_ASM_ONE_AB", ""),
-    # Draft ASM CAP (spec_decode/draft_cap.py): run each DH-D program over
-    # R_d = min(p, capacity) request slots instead of full request capacity.
+    # Optional Draft ASM stage window switches ("", "0", "1"). Host-only.
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    "VLLM_TPU_DRAFT_ASM_ONE_AB": env_with_choices(
+        "VLLM_TPU_DRAFT_ASM_ONE_AB", "", ["", "0", "1"], case_sensitive=False
+    ),
+    # Run each combined draft-one program over min(loop_bucket, capacity)
+    # request slots instead of full request capacity (spec_decode/draft_cap.py).
     # Requires VLLM_TPU_DRAFT_ASM_ONE. Compile-keyed.
     "VLLM_TPU_DRAFT_ASM_CAP": env_bool("VLLM_TPU_DRAFT_ASM_CAP", default=False),
     # Ship only the trailing W prompt tokens (from num_computed_tokens - W) in
