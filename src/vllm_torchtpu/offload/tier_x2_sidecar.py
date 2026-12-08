@@ -39,6 +39,7 @@ watcher process).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -266,31 +267,50 @@ def _tpu_sync_version() -> str | None:
         return None
 
 
+_LOGGED_EXISTING_LOCKS: set[str] = set()
+
+
+def start_sidecar() -> None:
+    """Patch-registry callback for engine_core: start sidecar once if configured."""
+    maybe_start()
+
+
 def maybe_start(env: Mapping[str, str] | None = None) -> bool:
-    """Start the pod's sidecar watcher once if requested; never raises."""
+    """Start the pod's sidecar watcher once if requested; raises ValueError on bad
+    config."""
     env_map: Mapping[str, str] = os.environ if env is None else env
     if not (
         env_map.get(REGISTRY_PORT) or env_map.get(NODES) or env_map.get(NODES_BY_DECODE)
     ):
         return False
-    try:
-        if env_map.get(NODES_BY_DECODE):
-            resolved = resolve_nodes(env_map)
-            i, source = decode_index(env_map)
+    if env_map.get(NODES_BY_DECODE):
+        resolved = resolve_nodes(env_map)
+        i, source = decode_index(env_map)
+        _say(
+            f"Q38X2_SIDECAR decode index {i} from {source}: "
+            f"shards {resolved.get(NODES) or 'none'}",
+            resolved,
+        )
+        env_map = resolved
+        if not (env_map.get(REGISTRY_PORT) or env_map.get(NODES)):
             _say(
-                f"Q38X2_SIDECAR decode index {i} from {source}: "
-                f"shards {resolved.get(NODES) or 'none'}",
-                resolved,
+                "Q38X2_SIDECAR no shards for this decode pod (Q38X2_NODES_BY_DECODE)",
+                env_map,
             )
-            env_map = resolved
-            if not (env_map.get(REGISTRY_PORT) or env_map.get(NODES)):
-                _say(
-                    "Q38X2_SIDECAR no shards for this decode pod "
-                    "(Q38X2_NODES_BY_DECODE)",
-                    env_map,
-                )
-                return False
+            return False
+    if env_map.get(REGISTRY_PORT):
+        try:
+            port = int(env_map[REGISTRY_PORT])
+        except ValueError as e:
+            raise ValueError(
+                f"{REGISTRY_PORT}={env_map[REGISTRY_PORT]!r}: must be a positive port"
+            ) from e
+        if port <= 0:
+            raise ValueError(f"{REGISTRY_PORT}={port}: must be a positive port")
+    try:
         return _start(env_map)
+    except ValueError:
+        raise
     except Exception as e:
         _say(f"Q38X2_SIDECAR not started: {type(e).__name__}: {e}", env_map)
         return False
@@ -313,22 +333,43 @@ def _start(env: Mapping[str, str]) -> bool:
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
+        if lock not in _LOGGED_EXISTING_LOCKS:
+            _LOGGED_EXISTING_LOCKS.add(lock)
+            try:
+                with open(lock) as f:
+                    holder = f.read().strip() or "unknown"
+            except OSError:
+                holder = "unknown"
+            _say(
+                f"Q38X2_SIDECAR skipping start: lock {lock} already held "
+                f"by pid {holder}",
+                env,
+            )
         return False
-    os.write(fd, f"{os.getpid()}\n".encode())
-    os.close(fd)
-    out_dir = os.path.join(env.get("CDK_OUTPUT_DIR") or "/tmp", "q38x2")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "sidecar_procs.log")
-    with open(out_path, "ab") as out:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", os.path.abspath(__file__), "--watch", root],
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=out,
-            start_new_session=True,
-            close_fds=True,
-        )
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode())
+        os.close(fd)
+        fd = -1
+        out_dir = os.path.join(env.get("CDK_OUTPUT_DIR") or "/tmp", "q38x2")
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, "sidecar_procs.log")
+        with open(out_path, "ab") as out:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", os.path.abspath(__file__), "--watch", root],
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=out,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except Exception:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(lock)
+        raise
     _say(
         f"Q38X2_SIDECAR watcher pid {proc.pid} started by pid {os.getpid()} "
         f"(tpu_sync {root}; process output {out_path})",

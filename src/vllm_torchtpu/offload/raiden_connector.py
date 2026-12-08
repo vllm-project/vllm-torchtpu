@@ -950,7 +950,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def _enable_prompt_tail(self, u: int) -> None:
-        """L3-b compact prompt-end tail records in the host tier."""
+        """Compact prompt-end tail records in the host tier."""
         manager = self._raiden_manager
         configs = self.config.kv_group_configs
         probe = b"\x02" * 32
@@ -977,7 +977,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if isinstance(manager, TieredOffloadingManager) and any(
             getattr(c, "shard_of", None) is not None for c in manager.classes
         ):
-            problems.append("TIER-X2 shards hold the classes")
+            problems.append("remote host-tier store shards hold the classes")
         if (
             bytes(make_offload_key(probe, 3))[:-4] != probe
             or get_offload_group_idx(make_offload_key(probe, 3)) != 3
@@ -1038,7 +1038,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self.__dict__["_lookup"] = _lookup
         self.__dict__["_make_boundary_key"] = _make_boundary_key
         logger.info(
-            "TPURaidenOffloadingConnector: L3-b prompt-tail records on "
+            "TPURaidenOffloadingConnector: prompt-tail records on "
             "(unit %d, block %d, state groups %s, groups %s)",
             u,
             block,
@@ -1061,6 +1061,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         job_id = self._generate_job_id()
         manager.submit_store_job(job_id, todo, [source[k] for k in todo])
         done = manager.drain_jobs({job_id})
+        if self.__dict__.get("_fatal_drain", False) and not any(
+            f.job_id == job_id for f in done
+        ):
+            raise RuntimeError(
+                f"TPURaidenOffloadingConnector: prompt-tail store job {job_id} "
+                f"({len(todo)} keys) did not finish within the drain timeout; "
+                "its source blocks are about to be reused under a live "
+                "transfer, so the engine stops before this step's metadata "
+                "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
+            )
         return any(f.job_id == job_id and f.success for f in done)
 
     def _enable_victim_async(self, reserve: int) -> None:
@@ -1216,9 +1226,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         """The scheduler's block pool (vLLM binds it on every connector):
         write-back reads its free queue, and with ``late_store`` the block
         hashes that tell a reallocated held block from a prefix hit."""
-        if self._write_back is None:
-            return
-        self._write_back.bind_block_pool(gpu_block_pool)
+        if self._write_back is not None:
+            self._write_back.bind_block_pool(gpu_block_pool)
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            tail.pool = gpu_block_pool
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""

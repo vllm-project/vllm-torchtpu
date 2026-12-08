@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""L3-b: compact prompt-end tail records in the host tier.
+"""Prompt-tail records: compact prompt-end KV/state records in the host tier.
 
 Controlled by ``VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT`` (``128`` or ``640``;
 unset / empty disables the feature and leaves every path unreached).
@@ -86,7 +86,7 @@ def unit() -> int | None:
     if value not in UNITS:
         raise ValueError(
             f"{ENV}={raw!r}: the tail unit must be one of {UNITS} "
-            "(unset turns L3-b off)"
+            "(unset disables prompt-tail records)"
         )
     return value
 
@@ -124,6 +124,43 @@ def layout_salt(u: int, block: int, groups: Sequence[tuple[int, str]]) -> bytes:
         f"{g}:{kind}" for g, kind in groups
     )
     return hashlib.sha256(text.encode()).digest()[:16]
+
+
+def _root_for(request: Any) -> bytes:
+    """Root parent hash for f == 0, incorporating LoRA and cache_salt isolation."""
+    if request is None:
+        return ROOT
+    lora_req = getattr(request, "lora_request", None)
+    lora_name = getattr(lora_req, "lora_name", None) if lora_req is not None else None
+    cache_salt = getattr(request, "cache_salt", None)
+    if not lora_name and not cache_salt:
+        return ROOT
+    return hashlib.sha256(
+        b"q38-tail-root\x00"
+        + str(lora_name or "").encode()
+        + b"\x00"
+        + str(cache_salt or "").encode()
+    ).digest()
+
+
+def _has_mm_or_embeds(request: Any, start: int, end: int) -> bool:
+    """True if prompt embeds exist or any multimodal feature overlaps [start, end)."""
+    if getattr(request, "prompt_embeds", None) is not None:
+        return True
+    mm_features = getattr(request, "mm_features", None)
+    if not mm_features:
+        return False
+    for feat in mm_features:
+        pos = getattr(feat, "mm_position", None)
+        if pos is None:
+            return True
+        offset = getattr(pos, "offset", None)
+        length = getattr(pos, "length", None)
+        if offset is None or length is None:
+            return True
+        if offset < end and offset + length > start:
+            return True
+    return False
 
 
 class TailRecord(NamedTuple):
@@ -203,10 +240,12 @@ class PromptTail:
     def keys(self, record: TailRecord, idx: Sequence[int]) -> list:
         return [self.make_key(record.rec_hash, self.configs[i].group_idx) for i in idx]
 
-    def parent_of(self, block_hashes: Sequence[bytes], boundary: int) -> bytes | None:
-        """The block hash a tail starting at ``boundary`` hangs off (ROOT at 0)."""
+    def parent_of(
+        self, block_hashes: Sequence[bytes], boundary: int, request: Any = None
+    ) -> bytes | None:
+        """The block hash a tail starting at ``boundary`` hangs off (root at 0)."""
         if boundary == 0:
-            return ROOT
+            return _root_for(request)
         index = boundary // self.block * self.step - 1
         if index >= len(block_hashes):
             return None
@@ -295,7 +334,7 @@ class PromptTail:
             room = min(room, local + int(max_num_new_tokens) - h)
         if req_status.max_load_tokens is not None:
             room = min(room, local + int(req_status.max_load_tokens) - h)
-        parent = self.parent_of(req.block_hashes, h)
+        parent = self.parent_of(req.block_hashes, h, req)
         records = self.index.get(parent) if parent is not None else None
         if not records:
             return hit
@@ -308,6 +347,9 @@ class PromptTail:
                 continue
             if length > room:
                 counts["tail_refused_len"] += 1
+                continue
+            if _has_mm_or_embeds(req, h, h + length):
+                counts["tail_refused_hash"] += 1
                 continue
             if token_hash(tokens[h : h + length]) != record.tok_hash:
                 counts["tail_refused_hash"] += 1
@@ -388,8 +430,6 @@ class PromptTail:
     def plan_capture(self, sched: Any, scheduler_output: Any) -> None:
         """Copy each state group's running block at t into a fresh block."""
         self.ticks += 1
-        if self.pool is None:
-            self.pool = bound_pool()
         self._free_aged()
         self.sync(sched)
         scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
@@ -483,7 +523,10 @@ class PromptTail:
             self.counts["tail_capture_skipped"] += 1
             return
         req_status = sched._req_status.get(request.request_id)
-        parent = self.parent_of(request.block_hashes, f)
+        if _has_mm_or_embeds(request, f, t):
+            self.counts["tail_capture_skipped"] += 1
+            return
+        parent = self.parent_of(request.block_hashes, f, request)
         if req_status is None or parent is None:
             self.counts["tail_capture_skipped"] += 1
             return
@@ -555,9 +598,8 @@ def patch_prompt_tail_split() -> None:
             num_new_local_computed_tokens,
             num_external_computed_tokens,
         )
-        bind_pool(self)
         prompt = int(request.num_prompt_tokens)
-        t = split_stop(prompt, u, int(self.cache_config.block_size))
+        t = split_stop(prompt, u, int(self.block_size))
         lookahead = max(int(getattr(self, "num_prefill_lookahead", 1) or 1), 1)
         if not t or prompt - t < lookahead:
             return n
@@ -575,22 +617,8 @@ def patch_prompt_tail_split() -> None:
     from vllm_torchtpu.logger import init_logger
 
     init_logger(__name__).info(
-        "Applied TPU patch: L3-b prompt-tail chunk stop at the prompt's last "
+        "Applied TPU patch: prompt-tail chunk stop at the prompt's last "
         "%d boundary (%s)",
         u,
         ENV,
     )
-
-
-_BOUND: dict[str, Any] = {}
-
-
-def bind_pool(scheduler: Any) -> None:
-    if "pool" not in _BOUND:
-        pool = getattr(getattr(scheduler, "kv_cache_manager", None), "block_pool", None)
-        if pool is not None:
-            _BOUND["pool"] = pool
-
-
-def bound_pool() -> Any:
-    return _BOUND.get("pool")

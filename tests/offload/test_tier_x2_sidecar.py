@@ -191,3 +191,79 @@ def test_maybe_start_version_wait_and_single_lock(tmp_path, monkeypatch):
     # Second call sees the lock and is a no-op.
     assert x2.maybe_start(env) is False
     assert len(launched) == 1
+
+
+def test_maybe_start_validates_config_and_cleans_lock_on_popen_error(
+    tmp_path, monkeypatch
+):
+    # Bad Q38X2_REGISTRY_PORT raises ValueError instead of silently returning False.
+    with pytest.raises(ValueError, match=x2.REGISTRY_PORT):
+        x2.maybe_start({x2.REGISTRY_PORT: "not-a-port", x2.LOCK_DIR: str(tmp_path)})
+
+    # Bad Q38X2_NODES raises ValueError.
+    with pytest.raises(ValueError, match="not <shard>:<bytes>"):
+        x2.maybe_start(
+            {
+                x2.NODES: "main.r1:0",
+                x2.NODE_REGISTRY: "127.0.0.1:31600",
+                x2.NODE_IP: "127.0.0.1",
+                x2.LOCK_DIR: str(tmp_path),
+                x2.TPU_SYNC_DIR: str(tmp_path),
+            }
+        )
+
+    # Popen failure unlinks the lock file so later starts are not permanently blocked.
+    reg = (
+        tmp_path
+        / "tpu_sync"
+        / "kv_cache"
+        / "global_registry"
+        / "global_registry_server"
+    )
+    reg.parent.mkdir(parents=True)
+    reg.write_text("#!/bin/sh\nexit 0\n")
+
+    def boom(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(x2.subprocess, "Popen", boom)
+    env = {
+        x2.REGISTRY_PORT: "31600",
+        x2.LOCK_DIR: str(tmp_path / "locks"),
+        x2.TPU_SYNC_DIR: str(tmp_path / "tpu_sync"),
+        "CDK_OUTPUT_DIR": str(tmp_path / "out"),
+    }
+    (tmp_path / "locks").mkdir()
+    assert x2.maybe_start(env) is False
+    assert not (tmp_path / "locks" / "q38x2_sidecar.lock").exists()
+
+
+def test_watch_launches_stub_registry_and_store_nodes(tmp_path):
+    sync_dir = tmp_path / "tpu_sync"
+    reg_argv = tmp_path / "reg.argv"
+    node_argv = tmp_path / "node.argv"
+
+    reg = sync_dir / "kv_cache" / "global_registry" / "global_registry_server"
+    reg.parent.mkdir(parents=True)
+    reg.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{reg_argv}"\nexit 0\n')
+
+    node = sync_dir / "store_node" / "kv_cache_host_store_node_main"
+    node.parent.mkdir(parents=True, exist_ok=True)
+    node.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{node_argv}"\nexit 0\n')
+
+    env = {
+        x2.REGISTRY_PORT: "31600",
+        x2.NODES: "main.r1:1024",
+        x2.NODE_REGISTRY: "127.0.0.1:31600",
+        x2.NODE_IP: "127.0.0.1",
+        x2.NODE_GROUP_PREFIX: "grp",
+        x2.NODE_PORT_BASE: "31700",
+        x2.BIN_DIR: str(tmp_path / "bin"),
+        "CDK_OUTPUT_DIR": str(tmp_path / "out"),
+    }
+    x2.watch(str(sync_dir), env=env, poll_s=0.05, stop_after_s=5.0)
+    assert "--port=31600" in reg_argv.read_text().splitlines()
+    node_lines = node_argv.read_text().splitlines()
+    assert "--raiden_controller_port=31700" in node_lines
+    assert "--global_registry_address=127.0.0.1:31600" in node_lines
+    assert "--kv_pool_group=grp-main.r1" in node_lines

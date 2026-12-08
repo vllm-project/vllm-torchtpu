@@ -27,6 +27,7 @@ from tests.offload.test_raiden_store_offload import FAKE_STORE_TYPES, FakeKVCach
 from tests.offload.test_tier_classes import (
     GDN_A,
     GDN_C,
+    KEYS,
     MAIN,
     _evictable_tier,
     _EvictableFakeStore,
@@ -264,12 +265,18 @@ def test_tier_routes_demotion_by_class_and_sums_counters():
     tier, stores = _evictable_tier()
     tier.set_demote(True)
     main = _key(1, MAIN)
+    keys = _key(1, KEYS)
     tier.managers[0].submit_store_job(1, [main], [3])
     stores["main"].complete_save([_sub(main)])
     tier.managers[0].poll_finished_jobs()
-    assert tier.holds(main)
-    assert tier.demote([main]) == 1
-    assert tier.demote_stats()["demote_keys"] == 1
+    tier.managers[1].submit_store_job(2, [keys], [4])
+    stores["keys"].complete_save([_sub(keys)])
+    tier.managers[1].poll_finished_jobs()
+    assert tier.holds(main) and tier.holds(keys)
+    assert tier.demote([main, keys]) == 2
+    assert tier.managers[0].demote_stats()["queued"] == 1
+    assert tier.managers[1].demote_stats()["queued"] == 1
+    assert tier.demote_stats()["demote_keys"] == 2
     plain, _ = _tier()
     with pytest.raises(ValueError, match="evict"):
         plain.set_demote(True)
@@ -394,3 +401,60 @@ def test_scheduler_skips_superseded_victims_and_counts_finishes(monkeypatch):
     assert sched.telemetry["ck_skip_superseded"] == 1
     line = sched.telemetry_line()
     assert "supersede=map:" in line and "tier_demote=" in line
+
+
+def test_hbm_has_bypasses_same_step_unwritten_filter():
+    from vllm_torchtpu.offload.supersede import SupersedeTracker
+
+    h = b"H" * 32
+
+    class _SameStepPool:
+        def __init__(self):
+            self._tpu_unwritten_block_ids = {42}
+
+        def get_cached_block(self, block_hash, groups):
+            if block_hash != h or groups != [GDN_A]:
+                return None
+            if 42 in self.__dict__.get("_tpu_unwritten_block_ids", ()):
+                return None
+            return NS(block_id=42)
+
+    pool = _SameStepPool()
+    # Direct lookup is filtered out while block 42 is marked unwritten this step.
+    assert pool.get_cached_block(h, [GDN_A]) is None
+
+    tracker = SupersedeTracker(
+        [GDN_A], 1, make_offload_key, lambda _k: False, lambda _ks: 0
+    )
+    tracker.pool = pool
+    assert tracker.hbm_has(h, GDN_A) is True
+    # Filter set is restored after the probe.
+    assert pool._tpu_unwritten_block_ids == {42}
+
+
+def test_supersede_follows_multi_hop_chain():
+    from vllm_torchtpu.offload.supersede import SupersedeTracker
+
+    ha, hc, he = _hashes(3)
+    held: set = set()
+    tracker = SupersedeTracker(
+        [GDN_A], 1, make_offload_key, lambda k: k in held, lambda _ks: 0
+    )
+    # Turn 1 records A -> C, turn 2 records C -> E (while A, C are in HBM);
+    # then C is evicted and only E is resident in the tier.
+    tracker.pool = _Pool({(ha, GDN_A), (hc, GDN_A)})
+    held.add(make_offload_key(hc, GDN_A))
+    tracker.on_finished([ha, hc])
+    held.clear()
+    held.add(make_offload_key(he, GDN_A))
+    tracker.on_finished([hc, he])
+    tracker.pool = _Pool()
+
+    ka = make_offload_key(ha, GDN_A)
+    keep, skipped = tracker.filter_victims([(ka, 10)], get_offload_group_idx)
+    assert keep == [] and skipped == 1
+
+    # When nothing in the chain is resident, A must be kept.
+    held.clear()
+    keep2, skipped2 = tracker.filter_victims([(ka, 10)], get_offload_group_idx)
+    assert keep2 == [(ka, 10)] and skipped2 == 0
