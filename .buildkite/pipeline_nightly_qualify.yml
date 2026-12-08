@@ -14,9 +14,9 @@
 
 # Steps 2-4 of vllm-torchtpu-nightly (see pipeline_nightly.yml).
 # scripts/build_candidate_images.sh uploads this file with CANDIDATE_DEV_IMAGE
-# (<registry>/vllm-torchtpu-dev@sha256:...) and NIGHTLY_OWNS_REPORT in its
-# environment; the upload interpolates them and the BUILDKITE_* variables
-# below ($$ is a literal $).
+# (<registry>/vllm-torchtpu-dev@sha256:...), NIGHTLY_COMMIT (the resolved SHA;
+# BUILDKITE_COMMIT can read "HEAD") and NIGHTLY_OWNS_REPORT in its environment;
+# the upload interpolates them and the BUILDKITE_* variables below.
 
 steps:
   # Both children test this exact commit with the candidate dev image. Each
@@ -26,9 +26,9 @@ steps:
     label: ":test_tube: Functional (unit, integration, verify, light perf)"
     key: qualify_functional
     build:
-      commit: "${BUILDKITE_COMMIT}"
+      commit: "${NIGHTLY_COMMIT}"
       branch: "${BUILDKITE_BRANCH}"
-      message: "Nightly functional qualification of ${BUILDKITE_COMMIT}"
+      message: "Nightly functional qualification of ${NIGHTLY_COMMIT}"
       env:
         CI_SUITE: functional
         NIGHTLY: "1"
@@ -41,9 +41,9 @@ steps:
     label: ":racing_car: Performance (light and heavy perf/eval)"
     key: qualify_performance
     build:
-      commit: "${BUILDKITE_COMMIT}"
+      commit: "${NIGHTLY_COMMIT}"
       branch: "${BUILDKITE_BRANCH}"
-      message: "Nightly performance qualification of ${BUILDKITE_COMMIT}"
+      message: "Nightly performance qualification of ${NIGHTLY_COMMIT}"
       env:
         CI_SUITE: performance
         # NIGHTLY=1 so the perf dashboard tags these rows as nightly

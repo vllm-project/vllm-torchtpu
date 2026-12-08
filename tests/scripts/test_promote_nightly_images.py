@@ -38,7 +38,7 @@ _DOCKERHUB = _REPO_ROOT / ".buildkite" / "release" / "promote_nightly_dockerhub.
 _GAR = "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
 _DIGEST = {t: "sha256:" + c * 64 for t, c in (("ci", "1"), ("dev", "2"), ("prod", "3"))}
 _DEV_REF = f"{_GAR}/vllm-torchtpu-dev@{_DIGEST['dev']}"
-_PUBLISH_ENV = "PROMOTED_DEV_IMAGE,NIGHTLY_DATE,NIGHTLY_VLLM_REF"
+_PUBLISH_ENV = "PROMOTED_DEV_IMAGE,NIGHTLY_DATE,NIGHTLY_VLLM_REF,NIGHTLY_COMMIT"
 
 _AGENT = """
 meta = json.loads(os.environ.get("TEST_META", "{}"))
@@ -66,19 +66,27 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
 """
 
 
+def _git_env() -> dict[str, str]:
+    # No GIT_* from the caller and no global config (say commit.gpgsign).
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {
+        **env,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+
+
 def _git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         check=True,
         capture_output=True,
         text=True,
-        env={
-            **os.environ,
-            "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-        },
+        env=_git_env(),
     ).stdout.strip()
 
 
@@ -150,9 +158,10 @@ class TestPromoteNightlyImages(_ScriptTest):
     }
 
     def promote(self, commit, lkg, **env):
-        return self.run_script(
-            _PROMOTE, commit, lkg, TEST_META=json.dumps(self.META), **env
-        )
+        meta = {**self.META, "nightly-commit": commit}
+        # BUILDKITE_COMMIT reads "HEAD" on a scheduled build; the script uses
+        # the SHA build_candidate_images.sh stored.
+        return self.run_script(_PROMOTE, "HEAD", lkg, TEST_META=json.dumps(meta), **env)
 
     def test_promotes_newer_commit_and_moves_dev_lkg_last(self) -> None:
         for lkg in ("", self.commits[0], self.commits[2]):
@@ -194,6 +203,7 @@ class TestPromoteNightlyImages(_ScriptTest):
                         "PROMOTED_DEV_IMAGE": _DEV_REF,
                         "NIGHTLY_DATE": "20261203",
                         "NIGHTLY_VLLM_REF": "f" * 40,
+                        "NIGHTLY_COMMIT": self.commits[2],
                     },
                 )
 
@@ -218,6 +228,44 @@ class TestPromoteNightlyImages(_ScriptTest):
         self.assertEqual(_creates(calls), [])
         self.assertEqual(agent_calls(calls, "pipeline", "upload"), [])
 
+    def test_shallow_checkout_is_deepened_to_order_commits(self) -> None:
+        # A CI checkout is shallow: it has neither an older lkg commit nor a
+        # newer one from origin until promote fetches them.
+        origin = self.repo
+        shallow = self.tmp / "shallow"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-local",
+                "--branch",
+                _git(origin, "rev-parse", "--abbrev-ref", "HEAD"),
+                f"file://{origin}",
+                str(shallow),
+            ],
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+        )
+        tip = self.commits[2]
+        self.repo = shallow
+        self.assertEqual(_git(shallow, "rev-parse", "--is-shallow-repository"), "true")
+        # An older lkg, outside the shallow history: promoted after --unshallow.
+        proc, calls = self.promote(tip, self.commits[0])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(len(_creates(calls)), 6)
+        self.assertEqual(_git(shallow, "rev-parse", "--is-shallow-repository"), "false")
+        # A newer lkg that only origin has: fetched, then this run is skipped.
+        _git(origin, "commit", "-q", "--allow-empty", "-m", "newer")
+        newer = _git(origin, "rev-parse", "HEAD")
+        proc, calls = self.promote(tip, newer)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("lkg is already the newer", proc.stdout)
+        self.assertEqual(_creates(calls), [])
+
     def test_diverged_history_fails(self) -> None:
         _git(self.repo, "checkout", "-q", "--orphan", "other")
         _git(self.repo, "commit", "-q", "--allow-empty", "-m", "orphan")
@@ -236,6 +284,7 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
             hub_commit,
             **{
                 "NIGHTLY_DOCKERHUB_IMAGE": _DEV_REF,
+                "NIGHTLY_COMMIT": commit,
                 "NIGHTLY_DATE": "20261203",
                 "NIGHTLY_VLLM_REF": "f" * 40,
                 "DOCKERHUB_TOKEN_VLLM_TORCHTPU": "secret",

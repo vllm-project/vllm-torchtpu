@@ -38,10 +38,11 @@ REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci
 if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   die "NIGHTLY_REGISTRY must be a GAR (*.pkg.dev/*) registry, got '${REGISTRY}'."
 fi
-COMMIT="${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}"
+# The SHA build_candidate_images.sh resolved (BUILDKITE_COMMIT can read "HEAD").
+COMMIT="$(buildkite-agent meta-data get nightly-commit)"
+[[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "nightly-commit '${COMMIT}' is not a full commit SHA."
 DATE="$(buildkite-agent meta-data get nightly-date)"
 VLLM_REF="$(buildkite-agent meta-data get nightly-vllm-ref)"
-REVISION_LABEL="org.opencontainers.image.revision"
 LKG_DEV="${REGISTRY}/vllm-torchtpu-dev:lkg"
 # dev last: it is the ordering pointer (see above).
 TARGETS=(ci prod dev)
@@ -58,10 +59,10 @@ candidate() {
 }
 
 echo "--- :mag: Checking ${COMMIT:0:12} against the current lkg"
-LKG_COMMIT="$(image_label "${LKG_DEV}" "${REVISION_LABEL}")"
+LKG_COMMIT="$(image_label "${LKG_DEV}" "${IMAGE_REVISION_KEY}")"
 ORDER="$(commit_order "${COMMIT}" "${LKG_COMMIT}")"
 case "${ORDER}" in
-  first) echo "No lkg (or no ${REVISION_LABEL} label on it) yet; promoting." ;;
+  first) echo "No lkg (or no ${IMAGE_REVISION_KEY} label on it) yet; promoting." ;;
   same) echo "lkg is already ${COMMIT:0:12}; promoting again (a retry)." ;;
   newer) echo "lkg ${LKG_COMMIT:0:12} is an ancestor of ${COMMIT:0:12}; promoting." ;;
   older)
@@ -101,5 +102,6 @@ EOF
 PROMOTED_DEV_IMAGE="$(candidate dev)"
 NIGHTLY_DATE="${DATE}"
 NIGHTLY_VLLM_REF="${VLLM_REF}"
-export PROMOTED_DEV_IMAGE NIGHTLY_DATE NIGHTLY_VLLM_REF
+NIGHTLY_COMMIT="${COMMIT}"
+export PROMOTED_DEV_IMAGE NIGHTLY_DATE NIGHTLY_VLLM_REF NIGHTLY_COMMIT
 buildkite-agent pipeline upload "${REPO_ROOT}/.buildkite/pipeline_nightly_publish.yml"

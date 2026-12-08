@@ -36,13 +36,16 @@ REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci
 if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   die "NIGHTLY_REGISTRY must be a GAR (*.pkg.dev/*) registry, got '${REGISTRY}'."
 fi
-# Only main is qualified and promoted. Fail rather than pass an empty build:
-# release/ci_gate.py accepts a green vllm-torchtpu-nightly status.
+# Only main is qualified and promoted. Fail rather than pass an empty build, so
+# a green vllm-torchtpu-nightly build always means main was qualified.
 if [[ -n "${BUILDKITE_BRANCH:-}" && "${BUILDKITE_BRANCH}" != "main" ]]; then
   die "vllm-torchtpu-nightly qualifies main only, not '${BUILDKITE_BRANCH}'."
 fi
-COMMIT="${BUILDKITE_COMMIT:-$(git -C "${REPO_ROOT}" rev-parse HEAD)}"
-[[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "BUILDKITE_COMMIT '${COMMIT}' is not a full commit SHA."
+# The checked-out commit: BUILDKITE_COMMIT reads "HEAD" on a scheduled or
+# hand-started build. Every later step and trigger gets this exact SHA
+# (meta-data nightly-commit, NIGHTLY_COMMIT), so the children test this commit
+# even if main moves on.
+COMMIT="$(image_revision "${REPO_ROOT}")"
 DATE="$(date +%Y%m%d)"
 # The pyproject.toml pin, which build_image.sh builds with.
 VLLM_REF="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)"
@@ -58,7 +61,7 @@ for target in ci dev prod; do
   image="${REGISTRY}/vllm-torchtpu-${target}:${CANDIDATE_TAG}"
   echo "--- :docker: Building ${image}"
   ./docker/build_image.sh --target "${target}" -t "${image}" -c "${VLLM_REF}" \
-    --label "org.opencontainers.image.revision=${COMMIT}" \
+    --label "$(image_revision_label "${COMMIT}")" \
     --label "org.opencontainers.image.source=https://github.com/vllm-project/vllm-torchtpu" \
     --label "io.vllm.torchtpu.vllm-ref=${VLLM_REF}"
 
@@ -84,6 +87,7 @@ print("vllm_torchtpu", vllm_torchtpu.__file__, "vllm", md.version("vllm"))
   docker rmi "${image}" >/dev/null 2>&1 || true
 done
 
+buildkite-agent meta-data set nightly-commit "${COMMIT}"
 buildkite-agent meta-data set nightly-date "${DATE}"
 buildkite-agent meta-data set nightly-vllm-ref "${VLLM_REF}"
 buildkite-agent annotate --style info --context nightly-candidates <<EOF
@@ -102,5 +106,6 @@ if [[ "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
 fi
 
 echo "--- :pipeline: Uploading the qualification steps for ${CANDIDATE_DEV_IMAGE}"
-export CANDIDATE_DEV_IMAGE NIGHTLY_OWNS_REPORT
+NIGHTLY_COMMIT="${COMMIT}"
+export CANDIDATE_DEV_IMAGE NIGHTLY_OWNS_REPORT NIGHTLY_COMMIT
 buildkite-agent pipeline upload "${REPO_ROOT}/.buildkite/pipeline_nightly_qualify.yml"

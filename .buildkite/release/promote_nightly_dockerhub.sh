@@ -20,7 +20,7 @@
 #   NIGHTLY_DOCKERHUB_IMAGE  the promoted dev image, <repo>@sha256:...
 #   NIGHTLY_DATE             its nightly date, YYYYMMDD
 #   NIGHTLY_VLLM_REF         the vLLM ref it was built with
-# and BUILDKITE_COMMIT the commit it was built from.
+#   NIGHTLY_COMMIT           the commit it was built from (a full SHA)
 #
 # A commit older than the one Docker Hub nightly already has (its
 # org.opencontainers.image.revision label) is skipped, so a slow run never moves
@@ -34,8 +34,8 @@ SRC="${NIGHTLY_DOCKERHUB_IMAGE:?NIGHTLY_DOCKERHUB_IMAGE must be set}"
 [[ "${SRC}" == *@sha256:* ]] || die "NIGHTLY_DOCKERHUB_IMAGE '${SRC}' is not a digest reference."
 DATE="${NIGHTLY_DATE:?NIGHTLY_DATE must be set}"
 VLLM_REF="${NIGHTLY_VLLM_REF:?NIGHTLY_VLLM_REF must be set}"
-COMMIT="${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}"
-[[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "BUILDKITE_COMMIT '${COMMIT}' is not a full commit SHA."
+COMMIT="${NIGHTLY_COMMIT:?NIGHTLY_COMMIT must be set}"
+[[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "NIGHTLY_COMMIT '${COMMIT}' is not a full commit SHA."
 DEST="docker.io/${RELEASE_DOCKERHUB_REPO}"
 if [[ "${VLLM_REF}" =~ ^[0-9a-f]{40}$ ]]; then
     VLLM_REF="${VLLM_REF:0:7}"
@@ -54,7 +54,7 @@ trap 'exit 143' TERM
 dockerhub_login "${DOCKER_CONFIG}" "${RELEASE_DOCKERHUB_USERNAME}"
 
 echo "--- :mag: Checking ${COMMIT:0:12} against ${DEST}:nightly"
-CURRENT="$(image_label "${DEST}:nightly" org.opencontainers.image.revision)"
+CURRENT="$(image_label "${DEST}:nightly" "${IMAGE_REVISION_KEY}")"
 if [[ "$(commit_order "${COMMIT}" "${CURRENT}")" == older ]]; then
     msg="Not moving \`${DEST}:nightly\`: it is already the newer \`${CURRENT:0:12}\`."
     echo "${msg}"
