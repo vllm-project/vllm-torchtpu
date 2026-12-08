@@ -34,9 +34,10 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.worker import tpu_worker
+from vllm_torchtpu.worker import cpu_pinning, tpu_worker
 from vllm_torchtpu.worker.tpu_worker import (
     TPUWorker,
     _configure_tpu_process_env,
@@ -604,6 +605,8 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=lambda: None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        # CPU pinning is off (the default), so no pinning runs.
+        vllm_config=SimpleNamespace(additional_config={}),
     )
     calls = []
 
@@ -720,7 +723,7 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     )
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
-    worker.model_runner = MagicMock(is_pooling_model=False)
+    worker.model_runner = MagicMock(is_pooling_model=False, model_adapter=None)
     # No KV connector, no LoRA and no buffered hand-off, so nothing is reserved.
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
         kv_connector=0, lora_slot_write=0, pp_handoff=0, routed_experts=0
@@ -781,6 +784,40 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
     )
 
     assert worker.determine_available_memory() == 6 * utils.GBYTES
+
+
+@pytest.mark.parametrize(
+    "sized, expected",
+    [
+        # None keeps the measured budget (7 GiB minus the 1 GiB reserve).
+        (None, 6),
+        # The adapter's number is the budget as is.
+        (5, 5),
+        (20, 20),
+    ],
+)
+def test_determine_available_memory_takes_the_model_adapter_budget(
+    monkeypatch, sized, expected
+):
+    """A model adapter that owns its cache may size it itself; its number
+    replaces the measured budget."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
+    )
+
+    class Adapter(ModelAdapter):
+        bind_model = begin_step = prepare_inputs = dummy_run = None
+        get_kv_cache_spec = initialize_kv_cache = None
+
+        def kv_cache_memory_budget(self):
+            return None if sized is None else sized * utils.GBYTES
+
+    worker.model_runner.model_adapter = Adapter()
+
+    assert worker.determine_available_memory() == expected * utils.GBYTES
 
 
 def test_out_of_memory_error_shows_the_lora_reserve(monkeypatch):
@@ -1010,6 +1047,34 @@ def test_kv_connector_handshake_metadata_uses_pp_tp_rank_key(
     assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
 
 
+def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
+    applied = []
+    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+
+    def worker(pin, numa_bind=False):
+        return SimpleNamespace(
+            model_runner=SimpleNamespace(capture_model=lambda: None),
+            compilation_config=SimpleNamespace(compilation_time=0.0),
+            speculative_config=None,
+            vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
+            parallel_config=SimpleNamespace(numa_bind=numa_bind),
+            rank=3,
+            local_rank=1,
+        )
+
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker(False))
+        assert applied == []
+        # --numa-bind is the user's choice: no second pinning on top of it.
+        TPUWorker.compile_or_warm_up_model(worker(True, True))
+        assert applied == []
+        TPUWorker.compile_or_warm_up_model(worker(True))
+    assert applied == [(3, 1)]
+
+
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
 def test_load_model_patches_loads_releases_then_sets_runtime_threads(
     monkeypatch, managed_by_vllm, runtime_threads
@@ -1059,6 +1124,8 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        # CPU pinning is off (the default).
+        vllm_config=SimpleNamespace(additional_config={}),
     )
     with (
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,

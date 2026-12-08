@@ -359,18 +359,25 @@ def _write_schedule_to_hbm(
     dma_sem: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
+    scalars_only: bool = False,
 ):
-    """Writes `num_steps` of metadata from `schedule_smem` to
-    `schedule_hbm` at `hbm_offset`."""
-    hbm_offset_aligned = pl.multiple_of(
-        cast(jax.Array, hbm_offset), 128
-    )  # pytype: disable=bad-argument-type
+    """Writes `num_steps` of metadata from `schedule_smem` to `schedule_hbm`
+    at `hbm_offset`, or only the scalar leaves when `scalars_only` is True."""
+    hbm_offset_aligned = (
+        0
+        if scalars_only
+        else pl.multiple_of(
+            cast(jax.Array, hbm_offset), 128
+        )  # pytype: disable=bad-argument-type
+    )
     flat_hbm = jax.tree_util.tree_leaves(schedule_hbm)
     flat_smem = jax.tree_util.tree_leaves(schedule_smem)
     dma_list = []
     for h, s in zip(flat_hbm, flat_smem):
         element_size = s.shape[0] // cfgs.max_steps_ub
         if h.shape[0] > 1:
+            if scalars_only:
+                continue
             write_size = num_steps * element_size
             write_size = utils.align_to(write_size, 128)
             output_offset = hbm_offset_aligned * element_size
@@ -465,6 +472,27 @@ def _compute_waits(
         ) // dma_chunk_size
 
     jax.lax.fori_loop(start_step, end_step, body, None)
+
+
+def get_end_k_idx(
+    *,
+    q_offset: jax.Array | int,
+    q_idx: jax.Array | int,
+    q_sz_task: jax.Array | int,
+    num_k: jax.Array | int,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """Returns one past the last KV block a Q block attends to.
+
+    Causal attention stops at the block holding the Q block's last query
+    position. Non-causal attention reads all of the sequence's KV blocks.
+    """
+    if not cfgs.model.causal:
+        return jnp.asarray(num_k)
+    end_k_idx_causal = (
+        q_offset + q_idx * cfgs.bq_sz + q_sz_task - 1
+    ) // cfgs.bkv_sz + 1
+    return jnp.minimum(num_k, end_k_idx_causal)
 
 
 def flush_to_hbm(
@@ -643,8 +671,9 @@ class BaseMetadataComputer:
         bkv_sz_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
         new_sz = jnp.minimum(cfgs.bkv_sz - bkv_sz_cache, kv_left_frm_new)
 
-        # Writeback logic: each new k block is written back by the first q block
-        # that attends to it.
+        # Writeback logic: each new k block is written back by the q block that
+        # holds its first new token. With causal attention that is the first q
+        # block that attends to it; non-causal q blocks all attend to it.
         q_wb = jnp.maximum(0, (kv_len_start - kv_cache_len)) // cfgs.bq_sz
         do_writeback = jnp.where((new_sz > 0) & (q_idx == q_wb), 1, 0)
         schedule.do_writeback[step, target_lane] = do_writeback
@@ -762,10 +791,13 @@ class BaseMetadataComputer:
             sw_start_idx = q_offset + q_idx * cfgs.bq_sz - sliding_window + 1
             start_k_idx = jnp.maximum(0, sw_start_idx) // cfgs.bkv_sz
 
-        end_k_idx_causal = (
-            q_offset + q_idx * cfgs.bq_sz + q_sz_task - 1
-        ) // cfgs.bkv_sz + 1
-        end_k_idx = jnp.minimum(num_k, end_k_idx_causal)
+        end_k_idx = get_end_k_idx(
+            q_offset=q_offset,
+            q_idx=q_idx,
+            q_sz_task=q_sz_task,
+            num_k=num_k,
+            cfgs=cfgs,
+        )
         if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
             start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
         k_loop_fn = functools.partial(
@@ -938,15 +970,33 @@ def rpa_metadata_schedule_kernel(
     hbm_offset = loop_carry.hbm_offset
     steps = pl.cdiv(count, cfgs.batch_size) + hbm_offset
     schedule_ref.actual_steps[0] = steps
-    # Step 3: Mask out unvisited steps.
-    flush_to_hbm(
-        count,
-        schedule_ref,
-        schedule_hbm_ref,
-        hbm_offset,
-        dma_sem,
-        cfgs=cfgs,
-    )
+
+    def _flush_steps():
+        flush_to_hbm(
+            count,
+            schedule_ref,
+            schedule_hbm_ref,
+            hbm_offset,
+            dma_sem,
+            cfgs=cfgs,
+        )
+
+    def _flush_scalars_only():
+        _write_schedule_to_hbm(
+            schedule_ref,
+            schedule_hbm_ref,
+            0,
+            0,
+            dma_sem,
+            cfgs=cfgs,
+            scalars_only=True,
+        )
+
+    # Step 3: Mask out unvisited steps and flush to HBM. When no new entries
+    # remain in SMEM (`count == 0`, e.g. empty RPAm on pure-decode steps or an
+    # exact chunk boundary), only DMA the scalar leaves (e.g. `actual_steps`)
+    # so we avoid flushing an unused `max_steps_ub` schedule chunk.
+    jax.lax.cond(count > 0, _flush_steps, _flush_scalars_only)
 
 
 def generate_rpa_metadata(

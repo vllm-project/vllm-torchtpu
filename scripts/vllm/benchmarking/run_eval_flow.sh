@@ -602,10 +602,10 @@ if [ "$BOOT_SERVER" = "1" ] && [ "$RUN_BENCH_SERVE" = "0" ] && [ "$CONFIG_BENCHM
 fi
 
 # Perf baselines are per chip: baselines/perf/<chip>/<config>.baseline.json,
-# <chip> read from TPU_ACCELERATOR_TYPE (or GCE metadata). Without a baseline
-# the run reports without the perf gate and says so in a ::warning::, so an
-# uncalibrated run is not mistaken for a gated one; without a readable chip it
-# stops.
+# <chip> read from TPU_ACCELERATOR_TYPE, then local VFIO sysfs, then GCE
+# metadata. Without a baseline the run reports without the perf gate and says
+# so in a ::warning::, so an uncalibrated run is not mistaken for a gated one;
+# without a readable chip it stops.
 # --skip-perf-check and a run without bench_serve have no perf gate and need
 # no chip, so the chip is read here: once the suites are resolved, and before
 # the cleanup below kills whatever is serving.

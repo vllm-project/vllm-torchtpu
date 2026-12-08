@@ -516,7 +516,7 @@ def execute_manifest(
             out[dst_k] = out[src_k]
 
     if mesh is not None:
-        from vllm_torchtpu.rl.weight_installer import (
+        from vllm_torchtpu.weight_sync.weight_installer import (
             extract_sharding_map,
             slice_tensor_for_shard,
             validate_stripes,
