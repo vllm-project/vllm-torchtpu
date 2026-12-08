@@ -95,6 +95,8 @@ def _worker(*, pp: int = 8, spec: object | None = object()) -> TPURaidenConnecto
     worker._stage3_terminal_loads = set()
     worker._stage3_finished_loads_pending_cleanup = set()
     worker._stage3_destination_waits = {}
+    worker._stage3_send_park_decided = False
+    worker._stage3_send_park = None
     worker._stage3_reported_sends = set()
     worker._done_sending = set()
     worker._done_recving = set()

@@ -23,7 +23,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from vllm.logger import init_logger
+
 from vllm_torchtpu import envs
+
+logger = init_logger(__name__)
 
 # Read once (envs reads are not free); tests patch this module attribute.
 SUBMARKS: bool = bool(envs.VLLM_TPU_S3_SUBMARKS)
@@ -42,6 +46,10 @@ def charge(name: str, ns: int) -> None:
 
             _CHARGE_FN = _hp.charge
         except ImportError:
+            logger.warning(
+                "VLLM_TPU_S3_SUBMARKS=1 is set, but vllm_torchtpu.runner.host_phases "
+                "is unavailable; Stage-3 sub-mark timings will not be recorded."
+            )
             _CHARGE_FN = None
     if _CHARGE_FN is not None:
         _CHARGE_FN(name, ns)
