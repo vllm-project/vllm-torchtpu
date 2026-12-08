@@ -405,10 +405,20 @@ def test_apply_converted_weights_guards_megakernel_and_syncs_per_param(
     # Non-contiguous CPU shard -> TPU param.data syncs each parameter in loop.
     cpu_shard = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4).t()
     assert not cpu_shard.is_contiguous()
+    events: list[str] = []
     p1_data = MagicMock(spec=torch.Tensor)
     p1_data.device = SimpleNamespace(type="tpu")
     p2_data = MagicMock(spec=torch.Tensor)
     p2_data.device = SimpleNamespace(type="tpu")
+    p1_data.copy_.side_effect = lambda _src: events.append("copy:p1")
+    p2_data.copy_.side_effect = lambda _src: events.append("copy:p2")
+
+    def _record_sync(tensors: list[object], *, wait: bool = False) -> None:
+        assert wait is True
+        assert len(tensors) == 1
+        tag = "p1" if tensors[0] is p1_data else "p2"
+        events.append(f"sync:{tag}")
+
     with (
         _mock_parallel_state(),
         patch(
@@ -418,16 +428,12 @@ def test_apply_converted_weights_guards_megakernel_and_syncs_per_param(
                 (SimpleNamespace(data=p2_data), t2),
             ],
         ),
-        patch.object(_TW_MOD.utils, "synchronize_tensors") as mock_sync,
+        patch.object(_TW_MOD.utils, "synchronize_tensors", side_effect=_record_sync),
     ):
         _make_worker(model).apply_converted_weights(weights_path, manifest_json=m)
         assert p1_data.copy_.call_args.args[0].is_contiguous()
         assert torch.equal(p1_data.copy_.call_args.args[0], cpu_shard)
-        assert mock_sync.call_count == 2
-        assert mock_sync.call_args_list[0].args == ([p1_data],)
-        assert mock_sync.call_args_list[0].kwargs == {"wait": True}
-        assert mock_sync.call_args_list[1].args == ([p2_data],)
-        assert mock_sync.call_args_list[1].kwargs == {"wait": True}
+        assert events == ["copy:p1", "sync:p1", "copy:p2", "sync:p2"]
 
 
 def test_resolve_sharding_coords_uses_binding_and_ep_dp_group() -> None:

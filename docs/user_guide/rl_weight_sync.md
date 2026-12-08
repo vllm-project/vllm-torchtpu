@@ -31,11 +31,11 @@ Local test/debug RPC that loads converted global CPU tensors from `weights_path`
 
 ## Manifest JSON Schema
 
-The manifest is a JSON object with `schema_version: 1`:
+The manifest is a JSON object with `schema_version: "weight_mapping"`:
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `schema_version` | `int` | Protocol schema version (`1`). |
+| `schema_version` | `str` | Protocol schema version (`"weight_mapping"`). |
 | `expert_axis_grouped` | `bool` | Whether MoE expert rules expect grouped expert tensors or per-expert keys. |
 | `stripes` | `dict[str, int]` | Worker parallelism metadata (`tp_size`, and under EP: `ep_size`, `moe_tp_size`). Verified against worker coordinates at install time. |
 | `tied_keys` | `list[list[str]]` | `[primary_key, alias_key]` pairs for parameters sharing a single `nn.Parameter` object (e.g., `embed_tokens.weight` and `lm_head.weight`). |
@@ -44,10 +44,10 @@ The manifest is a JSON object with `schema_version: 1`:
 
 Each rule has:
 
-- `source_keys` (`list[str]`): HF checkpoint keys (or `__tmp__.*` intermediate keys chained from earlier rules).
-- `target_keys` (`list[str]`): Live post-PWAL `named_parameters()` keys (or `__tmp__.*` intermediates).
-- `ops` (`list[dict]`): Ordered sequence of single-key op objects from the 12-op vocabulary (`reshape`, `transpose`, `concat`, `split`, `slice`, `pad`, `pad_to_multiple`, `repeat_interleave`, `cast`, `squeeze`, `unsqueeze`, `stack`).
-- `sharding` (`list[str | None] | None`): Per-dimension sharding axes (`"tp"`, `"ep"`, `"moe_tp"`, or `null` for replicated).
+- `source_keys` (`list[str]`): HF checkpoint keys (or `__tmp__:*` intermediate keys chained from earlier rules).
+- `target_keys` (`list[str]`): Live post-PWAL `named_parameters()` keys (or `__tmp__:*` intermediates).
+- `ops` (`list[dict]`): Ordered sequence of single-key op objects from the 12-op vocabulary (`reshape`, `transpose`, `split`, `concat`, `stack`, `unstack`, `unpad`, `pad`, `repeat`, `unrepeat`, `scale`, `cast`).
+- `sharding` (optional `list[str | None]`): Per-dimension sharding axes (`"tp"`, `"ep"`, `"moe_tp"`, or `null` for replicated). Omitted on intermediate rules; `null` for the field itself is rejected.
 
 ## Caller Duties
 

@@ -640,14 +640,24 @@ def test_install_converted_weights_from_safetensors_and_per_param_sync(
     # TPU destination parameters synchronize once per parameter inside the loop.
     import vllm_torchtpu
 
-    fake_sync = MagicMock()
-    fake_utils = SimpleNamespace(synchronize_tensors=fake_sync)
-    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", fake_utils)
-    monkeypatch.setattr(vllm_torchtpu, "utils", fake_utils, raising=False)
+    events: list[str] = []
     p1_data = MagicMock(spec=torch.Tensor)
     p1_data.device = SimpleNamespace(type="tpu")
     p2_data = MagicMock(spec=torch.Tensor)
     p2_data.device = SimpleNamespace(type="tpu")
+    p1_data.copy_.side_effect = lambda _src: events.append("copy:p1")
+    p2_data.copy_.side_effect = lambda _src: events.append("copy:p2")
+
+    def _record_sync(tensors: list[Any], *, wait: bool = False) -> None:
+        assert wait is True
+        assert len(tensors) == 1
+        tag = "p1" if tensors[0] is p1_data else "p2"
+        events.append(f"sync:{tag}")
+
+    fake_sync = MagicMock(side_effect=_record_sync)
+    fake_utils = SimpleNamespace(synchronize_tensors=fake_sync)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", fake_utils)
+    monkeypatch.setattr(vllm_torchtpu, "utils", fake_utils, raising=False)
     fake_staged = [
         (SimpleNamespace(data=p1_data), w1.t()),
         (SimpleNamespace(data=p2_data), w2),
@@ -658,8 +668,4 @@ def test_install_converted_weights_from_safetensors_and_per_param_sync(
     )
     install_converted_weights(model, str(path), m, ShardingCoords())
     assert p1_data.copy_.call_args.args[0].is_contiguous()
-    assert fake_sync.call_count == 2
-    assert fake_sync.call_args_list[0].args == ([p1_data],)
-    assert fake_sync.call_args_list[0].kwargs == {"wait": True}
-    assert fake_sync.call_args_list[1].args == ([p2_data],)
-    assert fake_sync.call_args_list[1].kwargs == {"wait": True}
+    assert events == ["copy:p1", "sync:p1", "copy:p2", "sync:p2"]
