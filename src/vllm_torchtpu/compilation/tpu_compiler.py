@@ -303,6 +303,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
+    # And the routing MoE op (`pallas::routing_moe`), whose body this module
+    # builds with `jax_op` around tokamax's kernel.
+    "vllm_torchtpu/layers/adapter/routing_moe.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -576,6 +579,8 @@ def compute_tpu_compilation_hash(
         "jax": importlib_metadata.version("jax"),
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
+        # routing_moe.py exports tokamax's routing MoE kernel into the program.
+        "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
         # vLLM env vars that pick a different TPU program without changing

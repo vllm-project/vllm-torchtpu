@@ -25,6 +25,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import torch
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.activation import SwigluStepAndMul
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
@@ -89,6 +92,28 @@ def test_apply_act_fn_dispatches_situ(monkeypatch, linear_beta):
 
     actual = apply_act_fn(interleave_lane(gate, up), f"situ:4.0:{linear_beta}")
     _assert_allclose(actual, expected)
+
+
+@pytest.fixture
+def swiglustep():
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+        yield SwigluStepAndMul
+
+
+@pytest.mark.parametrize("limit", [4.0, 5.0, 7.0, 10.0])
+def test_apply_act_fn_swiglustep_matches_vllm(monkeypatch, limit, swiglustep):
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: SimpleNamespace(num_lanes=1),
+    )
+    gate = torch.tensor([-20.0, -1.0, 0.0, limit, limit + 1, 20.0])
+    up = torch.tensor([-20.0, -limit, 2.0, limit, 20.0, -20.0])
+    expected = swiglustep(limit).forward_native(torch.cat((gate, up)))
+    actual = apply_act_fn(
+        interleave_lane(jnp.asarray(gate.numpy()), jnp.asarray(up.numpy())),
+        f"swiglustep:{limit}",
+    )
+    _assert_allclose(actual, expected.numpy())
 
 
 def test_apply_act_fn_silu_bf16_rounds_intermediates_to_bfloat16(monkeypatch):
@@ -211,6 +236,36 @@ def reference_gmm(
         start = end
 
     return jnp.concat(gmm_out, axis=0)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("limit", [4.0, 10.0])
+@pytest.mark.parametrize("weight_dtype", [jnp.bfloat16, jnp.float8_e4m3fn])
+def test_gmm_swiglustep_matches_vllm(limit, weight_dtype, swiglustep):
+    _require_tpu()
+    lhs = jnp.eye(128, 512, dtype=jnp.bfloat16)
+    gate = np.resize(np.array([-20, -1, 0, limit, limit + 1, 20]), (512, 256))
+    up = np.resize(np.array([-20, -limit, 2, limit, 20]), (512, 256))
+    weights = np.stack([np.concatenate((gate, up), axis=-1)] * 2)
+    rhs = jnp.asarray(weights, dtype=weight_dtype)
+    scales = (
+        jnp.ones((2, 4, 1, 512), jnp.float32)
+        if weight_dtype == jnp.float8_e4m3fn
+        else None
+    )
+    actual = gmm_v2(
+        lhs,
+        rhs,
+        jnp.array([64, 64], jnp.int32),
+        rhs_scale=scales,
+        maybe_quantize_lhs=False,
+        fuse_act=f"swiglustep:{limit}",
+    )
+    projections = torch.from_numpy(weights[0, :128].astype(np.float32))
+    expected = swiglustep(limit).forward_native(projections)
+    expected = expected.to(torch.bfloat16).float().numpy()
+    assert actual.shape == (128, 256)
+    _assert_allclose(actual.astype(jnp.float32), expected, atol=0.01, rtol=0.01)
 
 
 @pytest.mark.tpu_test
