@@ -262,7 +262,7 @@ def _admit(
     _, ar_fp_pieces, ar_flat_opt, ar_small_fold = fp8_decode._resolve_ar_opts(
         rs_pairs, ar_fast_pairs
     )
-    nvfp4_opt = fp8_decode._env_bool("TPU_MOE_TP_DECODE_NVFP4_OPT")
+    nvfp4_opt = bool(envs.TPU_MOE_TP_DECODE_NVFP4_OPT)
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
     compact = bool(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT)
     compact_min_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS)

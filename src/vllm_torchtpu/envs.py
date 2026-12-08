@@ -407,6 +407,20 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VOCAB_PARALLEL_TARGET: bool = False
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
+    TPU_SAMPLER_VP_SMALL_COLL: bool = False
+    TPU_SAMPLER_VP_SHARD_RNG: bool = False
+    TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_FP_PIECES: int = 1
+    TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_SMALL_FOLD: str = ""
+    TPU_MOE_TP_DECODE_NVFP4_OPT: bool = False
+    TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: bool = False
+    TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y: bool = False
+    TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M: int = 0
+    TPU_DCP_INDEXER_BITMASK_A2A: bool = False
+    XCLIMB_SCHED_KV_PREFETCH_WAITING: int | None = None
+    XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
+    XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S: str = ""
     TPU_FUSED_PROJECT_UV: bool = True
     TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
 
@@ -2733,6 +2747,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the in-graph draw's bits-to-f32 convert fuses into it, so it runs on
     # the shard's columns only. Same uniforms, same output. Read at load.
     "TPU_SAMPLER_VP_UNIFORM_SLICE": env_bool("TPU_SAMPLER_VP_UNIFORM_SLICE"),
+    # With TPU_SAMPLER_VOCAB_PARALLEL_TARGET: run the vocab-parallel verify's
+    # cross-rank reductions through the small-collective kernels.
+    "TPU_SAMPLER_VP_SMALL_COLL": env_bool("TPU_SAMPLER_VP_SMALL_COLL"),
+    # With TPU_SAMPLER_VOCAB_PARALLEL_TARGET: every rank draws its shard's
+    # uniforms from one shared 4-word key instead of gathering a full-vocab
+    # draw (vocab_parallel_verify.py).
+    "TPU_SAMPLER_VP_SHARD_RNG": env_bool("TPU_SAMPLER_VP_SHARD_RNG"),
+    # moe_tp_decode all-reduce schedule options (layers/adapter/moe_tp_decode.py
+    # _resolve_ar_opts), all off by default. HOP_OPT: on a 2x2 chip layout,
+    # pair the first hop with the diagonal neighbour.
+    "TPU_MOE_TP_DECODE_AR_HOP_OPT": env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT"),
+    # Pieces the chip-paired fast all-reduce splits a row block into; used only
+    # with TPU_MOE_TP_DECODE_AR_FAST_PAIRS and RS_PAIRS > 0, values < 2 mean 1.
+    "TPU_MOE_TP_DECODE_AR_FP_PIECES": env_int("TPU_MOE_TP_DECODE_AR_FP_PIECES", 1),
+    # Flat (single-stage) all-reduce for the small row counts.
+    "TPU_MOE_TP_DECODE_AR_FLAT_OPT": env_bool("TPU_MOE_TP_DECODE_AR_FLAT_OPT"),
+    # Fold schedule of the small all-reduce ("" keeps the default; e.g. "flat").
+    "TPU_MOE_TP_DECODE_AR_SMALL_FOLD": lambda: (
+        os.getenv("TPU_MOE_TP_DECODE_AR_SMALL_FOLD", "").strip().lower()
+    ),
+    # USE_MOE_TP_DECODE_NVFP4_KERNEL: the kernel's optimized dequant/schedule
+    # variant (layers/adapter/moe_tp_decode_nvfp4.py).
+    "TPU_MOE_TP_DECODE_NVFP4_OPT": env_bool("TPU_MOE_TP_DECODE_NVFP4_OPT"),
+    # With TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: the fused q_b/absorb decode op
+    # exchanges over chip pairs (layers/adapter/rmsnorm.py).
+    "TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS": env_bool(
+        "TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS"
+    ),
+    # With TPU_FUSED_NORM_QKVA: skip writing the norm output y where no
+    # consumer reads it (layers/adapter/rmsnorm.py).
+    "TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y": env_bool("TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y"),
+    # With TPU_FUSED_OPROJ_AR_FAST_PAIRS: o_proj all-reduces of at most this
+    # many rows use the one-shot chip-pair schedule (0 = off;
+    # layers/adapter/small_all_reduce_op.py).
+    "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M": env_nonnegative_int(
+        "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M", 0
+    ),
+    # DCP indexer top-k with A2A merge (not hist merge): exchange a bitmask of
+    # the selected tokens when it fits (streamindex_topk.py).
+    "TPU_DCP_INDEXER_BITMASK_A2A": env_bool("TPU_DCP_INDEXER_BITMASK_A2A"),
+    # Host-only override of TPU_SCHED_KV_PREFETCH_WAITING that leaves the
+    # compile-cache key unchanged (core/kv_prefetch_scheduler.py; None: unset).
+    "XCLIMB_SCHED_KV_PREFETCH_WAITING": env_optional_int(
+        "XCLIMB_SCHED_KV_PREFETCH_WAITING"
+    ),
+    # Host-only: GLM producers register Stage-3 KV transfers ahead of the
+    # forward (distributed/kv_transfer/tpu_connector.py).
+    "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD": env_bool(
+        "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD"
+    ),
+    # Host-only: minimum seconds between deferred Stage-3 registration retries
+    # per parked request ("" keeps the connector's default; invalid or negative
+    # values fall back to it). Read raw; the connector parses it.
+    "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S": lambda: os.getenv(
+        "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", ""
+    ).strip(),
     # With TPU_SAMPLER_FUSED_CHAIN: the fused verify chain draws its three
     # uniforms (bonus_u, accept_u, recover_u) inside the compiled program
     # instead of as six eager programs before it. Dynamo cannot take a

@@ -198,6 +198,11 @@ def _deserialize_entry(entry: Any) -> Callable[..., Any]:
 _TPU_COMPILE_ENV_IGNORED = {
     # Startup, diagnostics, and orchestration only; these do not affect the
     # compiled model or custom-kernel lowering.
+    # Host-only scheduler / KV-transfer knobs (their docstrings promise an
+    # unchanged compile-cache key).
+    "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD",
+    "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S",
+    "XCLIMB_SCHED_KV_PREFETCH_WAITING",
     "DP_SCHED_ENABLED",
     "PYTHON_TRACER_LEVEL",
     "RAY_USAGE_STATS_ENABLED",

@@ -1048,12 +1048,8 @@ class TPUModelRunner(GPUModelRunner):
         self._vp_target = bool(envs.TPU_SAMPLER_VOCAB_PARALLEL_TARGET)
         self._vp_radix_bits = int(envs.TPU_SAMPLER_VP_RADIX_BITS)
         self._vp_uniform_slice = bool(envs.TPU_SAMPLER_VP_UNIFORM_SLICE)
-        self._vp_small_coll = os.environ.get(
-            "TPU_SAMPLER_VP_SMALL_COLL", "0"
-        ).strip().lower() in ("1", "true", "yes")
-        self._vp_shard_rng = os.environ.get(
-            "TPU_SAMPLER_VP_SHARD_RNG", "0"
-        ).strip().lower() in ("1", "true", "yes")
+        self._vp_small_coll = bool(envs.TPU_SAMPLER_VP_SMALL_COLL)
+        self._vp_shard_rng = bool(envs.TPU_SAMPLER_VP_SHARD_RNG)
         self._vp_head: vocab_parallel_target.VocabShardHead | None = None
         self._vp_fuse_lm_head: bool = False
         self._sampling_params_fast_cache: tuple | None = None

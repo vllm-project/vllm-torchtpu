@@ -45,7 +45,6 @@ scales) where the layer's experts fit whole.
 import dataclasses
 import faulthandler
 import hashlib
-import os
 import weakref
 from collections.abc import Callable
 from typing import Any
@@ -172,7 +171,7 @@ class _OpStatics:
     # rs_pairs rows run a 2-stage chip-paired reduce-scatter (0: flat RS).
     rs_pairs: int = 0
     ar_fast_pairs: bool = False
-    # Opt-in all-reduce schedule knobs (read via os.getenv, default off).
+    # Opt-in all-reduce schedule knobs (TPU_MOE_TP_DECODE_AR_*, default off).
     ar_hop_xor: int = 0
     ar_fp_pieces: int = 1
     ar_flat_opt: bool = False
@@ -187,20 +186,15 @@ def _resolve_rs_pairs() -> int:
     return int(envs.TPU_MOE_TP_DECODE_RS_PAIRS)
 
 
-def _env_bool(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def _resolve_ar_opts(rs_pairs: int, ar_fast_pairs: bool) -> tuple[bool, int, bool, str]:
-    """Resolve opt-in all-reduce schedule overrides via os.getenv without
-    registering new envs.py keys (preserves compile caches when unset)."""
-    ar_hop_opt = _env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT")
-    raw_fp_pieces = os.getenv("TPU_MOE_TP_DECODE_AR_FP_PIECES", "").strip()
-    ar_fp_pieces = int(raw_fp_pieces) if raw_fp_pieces else 1
+    """Resolve the opt-in all-reduce schedule overrides (TPU_MOE_TP_DECODE_AR_*).
+    They are envs.py keys, so they are part of the compile-cache key."""
+    ar_hop_opt = bool(envs.TPU_MOE_TP_DECODE_AR_HOP_OPT)
+    ar_fp_pieces = int(envs.TPU_MOE_TP_DECODE_AR_FP_PIECES)
     if not (ar_fast_pairs and rs_pairs > 0) or ar_fp_pieces < 2:
         ar_fp_pieces = 1
-    ar_flat_opt = _env_bool("TPU_MOE_TP_DECODE_AR_FLAT_OPT")
-    ar_small_fold = os.getenv("TPU_MOE_TP_DECODE_AR_SMALL_FOLD", "").strip().lower()
+    ar_flat_opt = bool(envs.TPU_MOE_TP_DECODE_AR_FLAT_OPT)
+    ar_small_fold = str(envs.TPU_MOE_TP_DECODE_AR_SMALL_FOLD)
     return ar_hop_opt, ar_fp_pieces, ar_flat_opt, ar_small_fold
 
 

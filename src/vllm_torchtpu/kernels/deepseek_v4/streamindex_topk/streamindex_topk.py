@@ -17,7 +17,6 @@ import dataclasses
 import functools
 import logging
 import math
-import os
 from typing import Any
 
 import jax
@@ -2545,10 +2544,7 @@ def streamindex_topk_dcp(
     bitmask_a2a = (
         a2a_merge
         and not hist_merge
-        and (
-            os.getenv("TPU_DCP_INDEXER_BITMASK_A2A", "0").strip().lower()
-            in ("1", "true", "yes", "on")
-        )
+        and _envs.TPU_DCP_INDEXER_BITMASK_A2A
         and bitmask_a2a_fits(q.shape[0] // dcp_size, dcp_size, k)
     )
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND

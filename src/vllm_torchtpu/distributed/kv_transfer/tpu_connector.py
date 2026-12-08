@@ -21,7 +21,6 @@ import dataclasses
 import importlib
 import json
 import logging
-import os
 import queue
 import threading
 import time
@@ -135,14 +134,12 @@ _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled
 
 def _xclimb_glm_stage3_register_ahead_enabled() -> bool:
     """Opt-in compile-cache-invariant knob enabling Stage-3 register-ahead for GLM."""
-    return os.environ.get(
-        "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD", ""
-    ).strip().lower() in ("1", "true", "yes", "on")
+    return bool(tpu_envs.XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD)
 
 
 def _xclimb_stage3_reattempt_min_interval_s() -> float:
     """Optional compile-cache-invariant override for deferred-submit retry cadence."""
-    raw = os.environ.get("XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", "").strip()
+    raw = tpu_envs.XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S
     if not raw:
         return _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
     try:

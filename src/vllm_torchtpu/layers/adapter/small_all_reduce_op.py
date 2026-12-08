@@ -61,7 +61,6 @@ layer's own forward.
 
 import contextlib
 import faulthandler
-import os
 
 import jax
 import torch
@@ -757,8 +756,7 @@ def prebuild(hidden_size: int = 0) -> None:
         _VALID_TILE_ROWS = int(info.get_sublane_tiling(jax.numpy.bfloat16))
         _AR_VALID_OP = _build_valid_rows_all_reduce(mesh, _VALID_TILE_ROWS)
     oproj_fast_pairs = bool(envs.TPU_FUSED_OPROJ_AR_FAST_PAIRS)
-    raw_oneshot_max_m = os.getenv("TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M", "0").strip()
-    oneshot_max_m = max(0, int(raw_oneshot_max_m)) if raw_oneshot_max_m else 0
+    oneshot_max_m = int(envs.TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M)
     oproj_oneshot_pairs_max_m = oneshot_max_m if _PAIR_ROWS > 0 else 0
     fused_pair_rows = (
         _PAIR_ROWS if (_PAIR_ROWS > 0 and envs.TPU_FUSED_OPROJ_AR_CHIP_PAIRS) else 0

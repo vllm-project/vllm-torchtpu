@@ -25,7 +25,6 @@ Imported only when the flag is set, so the flag-off model builds the stock
 """
 
 import contextlib
-import os
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, cast
@@ -51,10 +50,6 @@ logger = init_logger(__name__)
 
 _ops: dict[tuple[float, bool], Callable[..., Any]] = {}
 _ops_lock = Lock()
-
-
-def _env_bool(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _slice_rows() -> int:
@@ -659,7 +654,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
     max_rows = fused_norm_qkva.MAX_ROWS
     _retain_buffers = retain_buffers
     if (
-        _env_bool("TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS")
+        envs.TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS
         and envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS > 0
     ):
         from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
@@ -743,7 +738,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             )
         emit_y = (
             True
-            if not _env_bool("TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y")
+            if not envs.TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y
             else (w._reads_indexer_keys() or w.g_proj is not None)
         )
         skip_qc_ok = (

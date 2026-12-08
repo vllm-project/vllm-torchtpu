@@ -41,7 +41,6 @@ TPU_SCHED_KV_PREFETCH_WAITING. The variable is host-only: it is not in the
 plugin's compile environment and the compile-cache keys skip ``XCLIMB_*``.
 """
 
-import os
 import time
 from typing import TYPE_CHECKING
 
@@ -66,8 +65,8 @@ _SchedulerBase = Scheduler if TYPE_CHECKING else object
 def _prefetch_waiting_override() -> int | None:
     """XCLIMB_SCHED_KV_PREFETCH_WAITING (None when unset or empty): host-only
     override of TPU_SCHED_KV_PREFETCH_WAITING that preserves compile-cache keys."""
-    raw = os.getenv("XCLIMB_SCHED_KV_PREFETCH_WAITING", "").strip()
-    return max(0, int(raw)) if raw else None
+    raw = envs.XCLIMB_SCHED_KV_PREFETCH_WAITING
+    return max(0, raw) if raw is not None else None
 
 
 class _KvPrefetchMixin(_SchedulerBase):
