@@ -39,7 +39,11 @@ except ImportError:
         allow_module_level=True,
     )
 
+# set_features patches the HC constants (VLLM_TPU_HC_UP_PRETRANSPOSE,
+# TPU_QWEN4_HC_DECODE_FUSED) only on imported modules: hyperconnection is imported
+# here, before the first test, or the result depends on which test ran first.
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
+from vllm_torchtpu.models.qwen4_exp.experimental import hyperconnection  # noqa: F401
 
 H, NHC, LR = 256, 4, 32
 
@@ -135,10 +139,10 @@ def test_pretranspose_off_by_default(monkeypatch):
     hc.transpose_up_weight()
     assert not hc._up_transposed
     assert hc.input_mix_weight_up.weight is before
-    # Unset follows TPU_QWEN4_HC_DECODE_FUSED.
+    # The flag alone decides: the fused HC decode does not turn it on.
     set_features(monkeypatch, TPU_QWEN4_HC_DECODE_FUSED=True)
     hc.transpose_up_weight()
-    assert hc._up_transposed
+    assert not hc._up_transposed
 
 
 @pytest.mark.usefixtures("cpu_vllm_config")

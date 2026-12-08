@@ -63,6 +63,10 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec impor
     wholestep_spec,
 )
 
+# Every case interprets whole-step megakernel programs on CPU: 2-6 min and ~6 GiB
+# each, far past the PR CPU step's budget. They run in the nightly step.
+pytestmark = pytest.mark.nightly
+
 _TILES = Tiles(bank=1 << 20, nbd=10, nbe=8, ebank=512 << 10, vmem_mib=64)
 G = qwen38.TINY
 BUDGET, PAGES, L = 64, 8, 8

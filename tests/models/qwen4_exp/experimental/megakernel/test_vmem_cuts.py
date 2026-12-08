@@ -128,6 +128,9 @@ def _child(case: str) -> None:
     print(f"VMEM_CUTS_OK {case} ({len(a)} outputs)", flush=True)
 
 
+# Each case interprets two served megakernel programs on CPU (3-6 min, ~6 GiB):
+# nightly only, past the PR CPU step's budget.
+@pytest.mark.nightly
 @pytest.mark.parametrize("case", CASES)
 def test_vmem_cuts_bitwise(case):
     env = dict(os.environ)
