@@ -26,6 +26,7 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.scheduler_options import SECTION as SCHEDULER_OPTIONS_SECTION
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -39,6 +40,7 @@ from vllm_torchtpu.runner.utils import (
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
@@ -149,6 +151,16 @@ def test_diagnostic_key_is_dropped_next_to_live_keys(patched_compile_factors):
     ) == patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
 
 
+def test_tpu_compile_section_changes_the_factors(patched_compile_factors):
+    """``tpu_compile`` is not one of the diagnostics-only keys the patch
+    carves out, so turning one of its options on changes the compile-cache
+    key, as any other section does."""
+    assert compile_options.SECTION not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert patched_compile_factors(
+        _StubVllmConfig({compile_options.SECTION: {"fast_compiled_call": True}})
+    ) != patched_compile_factors(_StubVllmConfig({}))
+
+
 def test_untouched_configs_keep_their_upstream_factors(patched_compile_factors):
     config = _StubVllmConfig({"some_plugin_knob": 1})
 
@@ -204,6 +216,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
+        cpu_pinning.KEY,
         SCHEDULER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
@@ -216,6 +229,12 @@ def test_artifact_store_setting_reuses_compile_cache(patched_compile_factors):
     looked up, not what is compiled, so it keeps vLLM's cache directory."""
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({STORE_KEY: True})) == baseline
+
+
+def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    pinned = _StubVllmConfig({cpu_pinning.KEY: True})
+    assert patched_compile_factors(pinned) == baseline
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
