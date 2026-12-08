@@ -115,7 +115,6 @@ def _hermetic(monkeypatch):
         "BQ_TABLE",
         "CI_RUNNER",
         "CREATED_BY",
-        "DISAGG_PROXY_KIND",
         "DOCKER_IMAGE",
         "GCP_INSTANCE_NAME",
         "REPOSITORY",
@@ -326,10 +325,8 @@ def test_gke_row_carries_the_cell(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("proxy_kind", ["router", "toy"])
-def test_gke_row_records_proxy_kind(tmp_path, capsys, monkeypatch, proxy_kind):
-    monkeypatch.setenv("DISAGG_PROXY_KIND", proxy_kind)
-
-    returncode, rows = _parse_gke(capsys, tmp_path)
+def test_gke_row_records_proxy_kind(tmp_path, capsys, proxy_kind):
+    returncode, rows = _parse_gke(capsys, tmp_path, "--proxy-kind", proxy_kind)
 
     assert returncode == 0
     assert rows == [

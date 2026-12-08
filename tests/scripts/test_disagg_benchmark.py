@@ -39,10 +39,13 @@ _MANIFEST = _SCRIPT.parent / "manifests" / "workloads" / "qwen3.5-397b-1p1d.yaml
 _BASH = shutil.which("bash")
 
 
-def _check_args(tmp_path, *args) -> tuple[int, str]:
+def _check_args(tmp_path, *args, env_extra: dict | None = None) -> tuple[int, str]:
+    env = {"PATH": str(tmp_path)}
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.run(
         [_BASH, str(_SCRIPT), *args, "--check-args"],
-        env={"PATH": str(tmp_path)},
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
@@ -50,7 +53,7 @@ def _check_args(tmp_path, *args) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def _publish_output(*chip_args) -> str:
+def _publish_output(*chip_args, proxy_kind: str = "router") -> str:
     """What --check-args prints: the command publish_result runs for a cell,
     one argument per line, with placeholders for the file and record id."""
     argv = [
@@ -59,9 +62,18 @@ def _publish_output(*chip_args) -> str:
         "RESULT_FILE",
         "RECORD_ID",
         *chip_args,
+        f"--proxy-kind={proxy_kind}",
     ]
     return "Arguments are valid; each cell is published with:\n" + "".join(
         f"{arg}\n" for arg in argv
+    )
+
+
+@pytest.mark.parametrize("proxy_kind", ["router", "toy"])
+def test_check_args_includes_proxy_kind_flag(tmp_path, proxy_kind):
+    assert _check_args(tmp_path, env_extra={"DISAGG_PROXY": proxy_kind}) == (
+        0,
+        _publish_output(proxy_kind=proxy_kind),
     )
 
 

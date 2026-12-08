@@ -22,6 +22,8 @@
 # built from that name.
 #
 # Usage: disagg_benchmark.sh [--prefill-chips=N --decode-chips=N] [--check-args]
+#   [--repo-dir=DIR] [--prefill-host=HOST] [--decode-host=HOST]
+#   [--engine-port=PORT] [--proxy-port=PORT] [--benchmark-results-dir=DIR]
 # The physical chips of each engine, which the manifest states beside the
 # engines it sizes. Each published row divides output throughput by the decode
 # chips, input throughput by the prefill chips, and total throughput by their
@@ -31,7 +33,12 @@
 
 set -euo pipefail
 
-REPO_DIR="${REPO_DIR:-/workspace/vllm-torchtpu}"
+REPO_DIR="/workspace/vllm-torchtpu"
+prefill_host=""
+decode_host=""
+engine_port="8000"
+proxy_port="10000"
+bench_results_dir="/tmp/benchmark_results"
 
 # These checks run when this pod starts, because parse_gke_results.py would
 # reject the same values only after the first cell has run. The manifest's
@@ -43,6 +50,12 @@ for arg in "$@"; do
   case "$arg" in
     --prefill-chips=*) prefill_chips=${arg#*=} ;;
     --decode-chips=*) decode_chips=${arg#*=} ;;
+    --repo-dir=*) REPO_DIR=${arg#*=} ;;
+    --prefill-host=*) prefill_host=${arg#*=} ;;
+    --decode-host=*) decode_host=${arg#*=} ;;
+    --engine-port=*) engine_port=${arg#*=} ;;
+    --proxy-port=*) proxy_port=${arg#*=} ;;
+    --benchmark-results-dir=*) bench_results_dir=${arg#*=} ;;
     --check-args) check_args=1 ;;
     *) echo "ERROR: unknown argument: $arg"; exit 1 ;;
   esac
@@ -61,12 +74,20 @@ if [ -n "${prefill_chips+set}" ]; then
     chip_args+=("$flag")
   done
 fi
+proxy_kind="${DISAGG_PROXY:-router}"
+case "$proxy_kind" in
+  router|toy) ;;
+  *)
+    echo "ERROR: DISAGG_PROXY must be 'router' or 'toy', got '$proxy_kind'" >&2
+    exit 2
+    ;;
+esac
 # Sets parser_cmd to the command that publishes one result file under a record
 # id. publish_result runs it and --check-args prints it, so the tests read the
 # command that writes the rows.
 build_parser_cmd() {
   parser_cmd=(python3 "$REPO_DIR/.buildkite/scripts/parse_gke_results.py"
-    "$1" "$2" "${chip_args[@]}")
+    "$1" "$2" "${chip_args[@]}" "--proxy-kind=$proxy_kind")
 }
 if [ "$check_args" -eq 1 ]; then
   build_parser_cmd RESULT_FILE RECORD_ID
@@ -87,47 +108,21 @@ export ARTIFACTS_DIR
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disagg_proxy_lib.sh"
 
 # JobSet's per-pod DNS; ${WORKLOAD_NAME} is unique to this run.
-prefill_host="${PREFILL_HOST:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
-decode_host="${DECODE_HOST:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
-engine_port="${ENGINE_PORT:-8000}"
-proxy_port="${PROXY_PORT:-10000}"
-proxy_kind="${DISAGG_PROXY:-router}"
-case "$proxy_kind" in
-  router|toy) ;;
-  *)
-    echo "ERROR: DISAGG_PROXY must be 'router' or 'toy', got '$proxy_kind'" >&2
-    exit 2
-    ;;
-esac
-export DISAGG_PROXY_KIND="$proxy_kind"
+prefill_host="${prefill_host:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
+decode_host="${decode_host:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
 # run_eval_flow.sh refuses an empty --eval-suites, but only after the speed
 # cells have run for hours; refuse it before the health wait instead.
 if [ -n "${DISAGG_EVAL_SUITES+set}" ] && [ -z "${DISAGG_EVAL_SUITES//[[:space:],]/}" ]; then
   echo "ERROR: DISAGG_EVAL_SUITES cannot be empty (use 'none' to run no accuracy suites)" >&2
   exit 2
 fi
-disagg_perf_suites="${DISAGG_PERF_SUITES:-none}"
+disagg_perf_suites="none"
 disagg_run_bench_serve=0
 if [ -n "${DISAGG_PERF_SUITES+set}" ]; then
-  if [ -z "${DISAGG_PERF_SUITES//[[:space:]]/}" ]; then
-    echo "ERROR: DISAGG_PERF_SUITES cannot be empty (expected bench_serve, all, or none)" >&2
-    exit 2
-  fi
-  IFS=',' read -r -a _disagg_perf_items <<< "$DISAGG_PERF_SUITES"
-  for _raw_item in "${_disagg_perf_items[@]}"; do
-    _item="${_raw_item//[[:space:]]/}"
-    case "$_item" in
-      none) ;;
-      all|bench_serve) disagg_run_bench_serve=1 ;;
-      *)
-        echo "ERROR: unknown DISAGG_PERF_SUITES item '$_item' (expected bench_serve, all, or none)" >&2
-        exit 2
-        ;;
-    esac
-  done
-  if [ "$disagg_run_bench_serve" -eq 0 ]; then
-    disagg_perf_suites="none"
-  fi
+  parse_disagg_perf_suites DISAGG_PERF_SUITES "$DISAGG_PERF_SUITES" || exit $?
+  disagg_perf_suites="$DISAGG_EFFECTIVE_PERF_SUITES"
+  # shellcheck disable=SC2153  # set by parse_disagg_perf_suites in disagg_proxy_lib.sh
+  disagg_run_bench_serve="$DISAGG_RUN_BENCH_SERVE"
 fi
 
 proxy_pid=""
@@ -178,7 +173,6 @@ echo "Starting $proxy_kind proxy server on port $proxy_port..."
 start_disagg_proxy "$proxy_kind" "$REPO_DIR" "$prefill_host" "$decode_host" \
   "$engine_port" "$proxy_port" "$proxy_log" || exit 1
 
-bench_results_dir="${BENCHMARK_RESULTS_DIR:-/tmp/benchmark_results}"
 mkdir -p "$bench_results_dir"
 model="Qwen/Qwen3.5-397B-A17B-FP8"
 
@@ -300,24 +294,9 @@ eval_rc=0
 if [ "$run_eval_flow" = "1" ]; then
   require_proxy
   echo "Running unified evaluation flow against $proxy_kind proxy at http://127.0.0.1:${proxy_port}..."
-  eval_args=(
-    --config "$disagg_config"
-    --baseline-config "$disagg_baseline_config"
-    --base-url "http://127.0.0.1:${proxy_port}"
-    --perf-suites "${disagg_perf_suites:-none}"
-    --skip-db-upload
-  )
-  if [ -n "${DISAGG_EVAL_SUITES+set}" ]; then
-    eval_args+=(--eval-suites "$DISAGG_EVAL_SUITES")
-  fi
-  if [ -n "$disagg_perf_suites" ] && [ "$disagg_perf_suites" != "none" ]; then
-    eval_args+=(--skip-perf-check)
-  fi
-  (
-    # set -e is off left of "||", so chain the cd explicitly.
-    cd "$REPO_DIR" &&
-    bash "./scripts/vllm/benchmarking/run_eval_flow.sh" "${eval_args[@]}"
-  ) || eval_rc=$?
+  run_disagg_eval_flow "$REPO_DIR" "$disagg_config" "$disagg_baseline_config" \
+    "$proxy_port" "${disagg_perf_suites:-none}" "${DISAGG_EVAL_SUITES:-}" \
+    || eval_rc=$?
 fi
 
 # A sweep whose numbers are missing from the table looks identical to a sweep

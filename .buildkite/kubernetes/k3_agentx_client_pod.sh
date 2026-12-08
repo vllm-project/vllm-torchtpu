@@ -68,15 +68,39 @@
 #   K3_PERF_SUITES   bench_serve, all or none (default); anything but none
 #                    runs run_eval_flow.sh's speed cells in place of the replay
 #   K3_BASELINE_CONFIG  its --baseline-config; default kimi-k3-tp32-ep
-# Tests also override IX_DIR, PORT, PROXY_PORT, PREFILL_HOST and DECODE_HOST.
+# CLI flags (for tests and local overrides):
+#   --repo-dir=DIR --ix-dir=DIR --prefill-host=HOST --decode-host=HOST
+#   --engine-port=PORT --proxy-port=PORT
 set -uo pipefail
 
-REPO_DIR="${REPO_DIR:-/workspace/vllm-torchtpu}"
+REPO_DIR="/workspace/vllm-torchtpu"
+IX_DIR=""
+PREFILL_HOST=""
+DECODE_HOST=""
+ENGINE_PORT="8000"
+PROXY_PORT="8100"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repo-dir=*)     REPO_DIR="${1#*=}"; shift ;;
+        --repo-dir)       REPO_DIR="$2"; shift 2 ;;
+        --ix-dir=*)       IX_DIR="${1#*=}"; shift ;;
+        --ix-dir)         IX_DIR="$2"; shift 2 ;;
+        --prefill-host=*) PREFILL_HOST="${1#*=}"; shift ;;
+        --prefill-host)   PREFILL_HOST="$2"; shift 2 ;;
+        --decode-host=*)  DECODE_HOST="${1#*=}"; shift ;;
+        --decode-host)    DECODE_HOST="$2"; shift 2 ;;
+        --engine-port=*)  ENGINE_PORT="${1#*=}"; shift ;;
+        --engine-port)    ENGINE_PORT="$2"; shift 2 ;;
+        --proxy-port=*)   PROXY_PORT="${1#*=}"; shift ;;
+        --proxy-port)     PROXY_PORT="$2"; shift 2 ;;
+        *) echo "ERROR: unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+
 IX_DIR="${IX_DIR:-$REPO_DIR/scripts/vllm/benchmark/inferencex}"
 CONFIG_DIR="$REPO_DIR/scripts/vllm/benchmarking/configs"
 CONFIG="${K3_PD_CONFIG:-kimi-k3-tp8-dp4-ep-agentx}"
-PORT="${PORT:-8000}"
-PROXY_PORT="${PROXY_PORT:-8100}"
 
 : "${WORKLOAD_NAME:?the JobSet name is how the engines are addressed}"
 PREFILL_HOST="${PREFILL_HOST:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
@@ -113,6 +137,7 @@ CONFIG_FILE="$CONFIG_DIR/${CONFIG}.sh"
 # in CFG_<NAME>. The suite list travels comma joined, or as "-" when there is
 # none.
 _cfg=$(
+    unset AGENTX_PROXY
     export K3_1P1D_ROLE=decode
     # shellcheck source=/dev/null
     source "$CONFIG_FILE" >/dev/null || exit 3
@@ -146,8 +171,9 @@ done <<< "$_cfg"
 unset _k _v
 # What fronts the pair: vllm-router in its prefill/decode mode (the default;
 # the image carries the binary) or the toy proxy (examples/disagg,
-# AGENTX_PROXY=toy). Same two-hop protocol either way.
-case "$CFG_PROXY" in toy|router) ;; *) log "FATAL: $CONFIG sets AGENTX_PROXY='$CFG_PROXY'; expected toy or router"; exit 2 ;; esac
+# AGENTX_PROXY=toy). An env override wins over the config's own AGENTX_PROXY.
+PROXY="${AGENTX_PROXY:-$CFG_PROXY}"
+case "$PROXY" in toy|router) ;; *) log "FATAL: AGENTX_PROXY='$PROXY' (config $CONFIG); expected toy or router"; exit 2 ;; esac
 for _req in CFG_MODEL_PREFIX CFG_PRECISION; do
     [ -n "${!_req}" ] || { log "FATAL: $CONFIG declares no AGENTX_${_req#CFG_}"; exit 2; }
 done
@@ -221,28 +247,12 @@ FLOW_EVAL_SUITES="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
 if [ "$SMOKE" = 1 ] || [ "${AGENTX_SKIP_POST_EVAL:-0}" = 1 ]; then
     FLOW_EVAL_SUITES=none
 fi
-K3_PERF_SUITES_EFFECTIVE="${K3_PERF_SUITES:-none}"
+K3_PERF_SUITES_EFFECTIVE="none"
 K3_RUN_BENCH_SERVE=0
 if [ -n "${K3_PERF_SUITES+set}" ]; then
-    if [ -z "${K3_PERF_SUITES//[[:space:]]/}" ]; then
-        log "FATAL: K3_PERF_SUITES cannot be empty (expected bench_serve, all, or none)"
-        exit 2
-    fi
-    IFS=',' read -r -a _k3_perf_items <<< "$K3_PERF_SUITES"
-    for _raw_item in "${_k3_perf_items[@]}"; do
-        _item="${_raw_item//[[:space:]]/}"
-        case "$_item" in
-            none) ;;
-            all|bench_serve) K3_RUN_BENCH_SERVE=1 ;;
-            *)
-                log "FATAL: unknown K3_PERF_SUITES item '$_item' (expected bench_serve, all, or none)"
-                exit 2
-                ;;
-        esac
-    done
-    if [ "$K3_RUN_BENCH_SERVE" = 0 ]; then
-        K3_PERF_SUITES_EFFECTIVE="none"
-    fi
+    parse_disagg_perf_suites K3_PERF_SUITES "$K3_PERF_SUITES" || exit $?
+    K3_PERF_SUITES_EFFECTIVE="$DISAGG_EFFECTIVE_PERF_SUITES"
+    K3_RUN_BENCH_SERVE="$DISAGG_RUN_BENCH_SERVE"
 fi
 if [ "$EVAL_ONLY" = 1 ] && [ "$K3_RUN_BENCH_SERVE" = 1 ]; then
     log "FATAL: K3_PERF_SUITES='$K3_PERF_SUITES' is not allowed when AGENTX_EVAL_JOB=1 (eval-only job)"
@@ -257,7 +267,7 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 log "config=$CONFIG concs=${CONCS[*]} max_num_seqs=$CFG_MAX_NUM_SEQS chips=$CHIPS ranks=$RANKS spec=$CFG_SPEC_METHOD" \
-    "prefill=$PREFILL_HOST decode=$DECODE_HOST proxy=$CFG_PROXY eval_only=$EVAL_ONLY smoke=$SMOKE" \
+    "prefill=$PREFILL_HOST decode=$DECODE_HOST proxy=$PROXY eval_only=$EVAL_ONLY smoke=$SMOKE" \
     "post_eval_suites=$POST_EVAL_SUITES"
 
 proxy_pid=""
@@ -295,23 +305,23 @@ wait_health() {
     done
     log "$what is ready"
 }
-wait_health "http://${PREFILL_HOST}:${PORT}/health" "the prefill head" || exit 1
-wait_health "http://${DECODE_HOST}:${PORT}/health" "the decode head" || exit 1
+wait_health "http://${PREFILL_HOST}:${ENGINE_PORT}/health" "the prefill head" || exit 1
+wait_health "http://${DECODE_HOST}:${ENGINE_PORT}/health" "the decode head" || exit 1
 
 # The block geometry each engine settled on: the pair only transfers KV when the
 # two agree.
-for url in "http://${PREFILL_HOST}:${PORT}" "http://${DECODE_HOST}:${PORT}"; do
+for url in "http://${PREFILL_HOST}:${ENGINE_PORT}" "http://${DECODE_HOST}:${ENGINE_PORT}"; do
     log "cache config at $url:"
     curl -sf --max-time 30 "$url/metrics" | grep -m1 '^vllm:cache_config_info' || true
 done
 
 # Both engines, prefill first, as srt_agentic.sh orders them: the proxy fronting
 # the pair has no /metrics of its own, so aiperf reads each engine's.
-export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${PORT}/metrics,http://${DECODE_HOST}:${PORT}/metrics"
+export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${ENGINE_PORT}/metrics,http://${DECODE_HOST}:${ENGINE_PORT}/metrics"
 
-log "starting the $CFG_PROXY proxy on port $PROXY_PORT"
-start_disagg_proxy "$CFG_PROXY" "$REPO_DIR" "$PREFILL_HOST" "$DECODE_HOST" \
-    "$PORT" "$PROXY_PORT" "$RESULTS_DIR/proxy.log" || exit 1
+log "starting the $PROXY proxy on port $PROXY_PORT"
+start_disagg_proxy "$PROXY" "$REPO_DIR" "$PREFILL_HOST" "$DECODE_HOST" \
+    "$ENGINE_PORT" "$PROXY_PORT" "$RESULTS_DIR/proxy.log" || exit 1
 
 run_unified_eval_flow() {
     local eval_suites="$FLOW_EVAL_SUITES"
@@ -322,19 +332,9 @@ run_unified_eval_flow() {
         return 0
     fi
     log "running run_eval_flow.sh (--eval-suites ${eval_suites:-none} --perf-suites ${perf_suites:-none}) against the proxy"
-    local flow_args=(
-        --config "$CONFIG"
-        --baseline-config "$baseline_cfg"
-        --base-url "http://127.0.0.1:$PROXY_PORT"
-        --eval-suites "${eval_suites:-none}"
-        --perf-suites "${perf_suites:-none}"
-        --skip-db-upload
-    )
-    if [ -n "$perf_suites" ] && [ "$perf_suites" != "none" ]; then
-        flow_args+=(--skip-perf-check)
-    fi
     K3_1P1D_ROLE=decode AGENTX_CHIPS="$CHIPS" \
-        bash "$REPO_DIR/scripts/vllm/benchmarking/run_eval_flow.sh" "${flow_args[@]}"
+        run_disagg_eval_flow "$REPO_DIR" "$CONFIG" "$baseline_cfg" \
+            "$PROXY_PORT" "${perf_suites:-none}" "${eval_suites:-none}"
 }
 
 # --server-url is the proxy, so every request takes the prefill-then-decode path,
@@ -347,7 +347,7 @@ if [ "$EVAL_ONLY" = 1 ]; then
     log "running the AgentX evals ($EVAL_JOB_SUITES) against the proxy"
     bash "$IX_DIR/agentx_eval_client.sh" \
         --server-url "http://127.0.0.1:$PROXY_PORT" \
-        --engine-url "http://${DECODE_HOST}:${PORT}" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
         --suites "$EVAL_JOB_SUITES" \
         --eval-conc "$MAX_CONC" \
         --chips "$CHIPS" \
@@ -379,7 +379,7 @@ if [ "$K3_RUN_BENCH_SERVE" = 0 ] && [ "${AGENTX_SKIP_REPLAY:-0}" != "1" ]; then
     log "running the AgentX client against the proxy"
     bash "$IX_DIR/agentx_client.sh" \
         --server-url "http://127.0.0.1:$PROXY_PORT" \
-        --engine-url "http://${DECODE_HOST}:${PORT}" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
         --conc-list "$CONC_LIST" \
         --chips "$CHIPS" \
         --results-dir "$RESULTS_DIR" \
@@ -419,7 +419,7 @@ if [ "$POST_EVAL_SUITES" != "-" ]; then
     log "running the post-replay evals ($POST_EVAL_SUITES) against the proxy"
     bash "$IX_DIR/agentx_eval_client.sh" \
         --server-url "http://127.0.0.1:$PROXY_PORT" \
-        --engine-url "http://${DECODE_HOST}:${PORT}" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
         --suites "$POST_EVAL_SUITES" \
         --eval-conc "$MAX_CONC" \
         --chips "$CHIPS" \
