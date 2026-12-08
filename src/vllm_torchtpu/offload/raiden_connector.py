@@ -419,8 +419,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         needs every child to agree before Stage-3 suffix loads can run. Gated
         on the prefix-aware flag so standalone offload keeps today's lookup.
         """
-        # Deferred: tpu_connector is heavy and only this property needs it.
-        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
             _prefix_aware_load_enabled,
         )
 

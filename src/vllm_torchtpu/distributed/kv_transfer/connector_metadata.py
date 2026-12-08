@@ -78,8 +78,10 @@ class LoadMeta:
     group_block_ids: list[list[int]] | None = None
     # Prefix-aware load: tokens satisfied by the decode-local prefix cache
     # and excluded from the transfer. local_block_ids then holds only the
-    # suffix pages; the source store clips its plan at
-    # skip_tokens * token_bytes of the FA global destination byte space.
+    # suffix pages. A single-group load clips the source store's plan at
+    # skip_tokens * token_bytes of the FA global destination byte space. A
+    # multi-group (DSv4) load keeps group_block_ids whole, and the worker
+    # clips each tag at the pages of the hit that its group keeps.
     skip_tokens: int = 0
     # Full local hit: nothing to transfer; the worker only releases the
     # producer's request-block registration instead of pulling.

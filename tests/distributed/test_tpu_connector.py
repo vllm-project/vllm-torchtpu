@@ -45,6 +45,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
+from vllm_torchtpu.distributed.kv_transfer import raiden_pd_validation
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
     DEFAULT_LABEL_VALUE,
@@ -60,12 +61,21 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
+    RunLocalStateSpec,
+)
 
 from .raiden_test_utils import (
     dsv4_kv_cache_groups,
     dsv4_materialization,
     glm_named_kv_caches,
     uniform_type_group,
+)
+from .raiden_test_utils import (
+    make_raiden_worker as _make_raiden_worker,
+)
+from .raiden_test_utils import (
+    make_vllm_config as _make_vllm_config,
 )
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
@@ -91,6 +101,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
 # ---------------------------------------------------------------------------
 
 _MOD = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+_VAL_MOD = "vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation"
 # Drops a key from a kv_transfer_params fixture.
 _MISSING = object()
 
@@ -201,6 +212,28 @@ def test_stage3_transfer_groups_match_between_worker_and_scheduler_configs():
     assert [group.window_tokens for group in plan] == [None, None, 512]
 
 
+def test_stage3_transfer_groups_read_prefix_cacheable_off_the_group_spec():
+    # The HCA compressor state, which vLLM's prefix cache does not cover.
+    hca_state = KVCacheGroupSpec(
+        layer_names=["model.layers.2.self_attn.compressor.state_cache"],
+        kv_cache_spec=RunLocalStateSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            sliding_window=128,
+            alignment=None,
+        ),
+    )
+    groups = [*_make_stage3_dsv4_kv_cache_config().kv_cache_groups, hca_state]
+    worker_groups = [
+        uniform_type_group(group.layer_names, group.kv_cache_spec) for group in groups
+    ]
+    for kv_cache_groups in (groups, worker_groups):
+        plan = _stage3_transfer_groups(kv_cache_groups, multi_group=True)
+        assert [group.prefix_cacheable for group in plan] == [True, True, True, False]
+
+
 @pytest.mark.parametrize(
     "groups,multi_group,match",
     [
@@ -237,50 +270,6 @@ def test_select_committed_mamba_blocks(num_speculative_blocks, expected):
         [[10, 11, 12, 13, 14]],
         num_speculative_blocks,
     ) == [expected]
-
-
-def _make_vllm_config(
-    *,
-    is_producer: bool = True,
-    block_size: int = 16,
-    enable_prefix_caching: bool = False,
-    architecture: str | None = None,
-    dp_rank: int = 0,
-    dp_size: int = 1,
-    tp_size: int = 1,
-    pcp_size: int = 1,
-    interleave_size: int = 1,
-    pp_size: int = 1,
-):
-    cfg = MagicMock()
-    cfg.speculative_config = None
-    cfg.additional_config = {}
-    cfg.kv_transfer_config.kv_role = "kv_producer" if is_producer else "kv_consumer"
-    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
-    cfg.kv_transfer_config.is_kv_producer = is_producer
-    cfg.kv_transfer_config.kv_connector_extra_config = {}
-    cfg.cache_config.block_size = block_size
-    cfg.cache_config.enable_prefix_caching = enable_prefix_caching
-    cfg.model_config.max_model_len = 64
-    cfg.model_config.architecture = architecture
-    cfg.model_config.hf_config = SimpleNamespace(
-        num_key_value_heads=2,
-        linear_num_key_heads=16,
-        linear_num_value_heads=32,
-        linear_key_head_dim=2,
-        linear_value_head_dim=2,
-    )
-    cfg.model_config.hf_text_config = SimpleNamespace(
-        linear_attn_config={"num_heads": 96}
-    )
-    cfg.parallel_config.data_parallel_rank = dp_rank
-    cfg.parallel_config.data_parallel_size = dp_size
-    cfg.parallel_config.tensor_parallel_size = tp_size
-    cfg.parallel_config.prefill_context_parallel_size = pcp_size
-    cfg.parallel_config.decode_context_parallel_size = 1
-    cfg.parallel_config.cp_kv_cache_interleave_size = interleave_size
-    cfg.parallel_config.pipeline_parallel_size = pp_size
-    return cfg
 
 
 @pytest.fixture(autouse=True)
@@ -329,43 +318,6 @@ def _make_raiden_scheduler(
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
     return TPURaidenConnectorScheduler(cfg)
-
-
-def _make_raiden_worker(
-    *,
-    tp_rank: int = 1,
-    tp_size: int = 4,
-    is_producer: bool = True,
-    dp_rank: int = 0,
-    dp_size: int = 1,
-    pcp_size: int = 1,
-    interleave_size: int = 1,
-    block_size: int = 16,
-    architecture: str | None = None,
-    pp_size: int = 1,
-    send_completion: bool = False,
-    load_failure_policy: str = "recompute",
-) -> TPURaidenConnectorWorker:
-    cfg = _make_vllm_config(
-        is_producer=is_producer,
-        block_size=block_size,
-        architecture=architecture,
-        dp_rank=dp_rank,
-        dp_size=dp_size,
-        tp_size=tp_size,
-        pcp_size=pcp_size,
-        interleave_size=interleave_size,
-        pp_size=pp_size,
-    )
-    cfg.additional_config = {"raiden_pd_send_completion": send_completion}
-    cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
-    cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
-    with (
-        patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
-        patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
-        patch(f"{_MOD}.dist_utils.get_kv_transfer_port", return_value=9100),
-    ):
-        return TPURaidenConnectorWorker(cfg)
 
 
 @pytest.mark.parametrize("block_ids", [[41, 43], []])
@@ -543,7 +495,6 @@ class TestTPUConnector:
         raiden_pd_env,
         monkeypatch,
     ):
-        from vllm_torchtpu.distributed.kv_transfer import tpu_connector
         from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
             TPUMultiConnector,
         )
@@ -551,7 +502,9 @@ class TestTPUConnector:
 
         monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1" if prefix_aware else "0")
         monkeypatch.setattr(
-            tpu_connector, "_prefix_aware_load_supported", lambda: suffix_supported
+            raiden_pd_validation,
+            "_prefix_aware_load_supported",
+            lambda: suffix_supported,
         )
         cfg = _make_vllm_config(is_producer=kv_role != "kv_consumer")
         cfg.kv_transfer_config.kv_role = kv_role
@@ -598,12 +551,13 @@ class TestTPUConnector:
     ):
         # Standalone offload must keep the common-boundary lookup unless the
         # Stage-3 suffix loads it is composed with are on.
-        from vllm_torchtpu.distributed.kv_transfer import tpu_connector
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
         monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1" if prefix_aware else "0")
         monkeypatch.setattr(
-            tpu_connector, "_prefix_aware_load_supported", lambda: suffix_supported
+            raiden_pd_validation,
+            "_prefix_aware_load_supported",
+            lambda: suffix_supported,
         )
         # Capability lookup needs no store or worker resources.
         connector = object.__new__(TPURaidenOffloadingConnector)
@@ -1630,7 +1584,7 @@ class TestTPURaidenConnectorScheduler:
 
         with (
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
-            patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
+            patch(f"{_VAL_MOD}._prefix_aware_load_supported", return_value=True),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             consumer = _make_raiden_scheduler(
@@ -1680,7 +1634,7 @@ class TestTPURaidenConnectorScheduler:
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", requested, create=True
             ),
-            patch(f"{_MOD}._prefix_aware_load_supported", return_value=supported),
+            patch(f"{_VAL_MOD}._prefix_aware_load_supported", return_value=supported),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             consumer = _make_raiden_scheduler(
@@ -1725,7 +1679,7 @@ class TestTPURaidenConnectorScheduler:
 
         with (
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
-            patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
+            patch(f"{_VAL_MOD}._prefix_aware_load_supported", return_value=True),
         ):
             consumer = _make_raiden_scheduler(
                 is_producer=False, block_size=1024, enable_prefix_caching=True
@@ -1753,7 +1707,7 @@ class TestTPURaidenConnectorScheduler:
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", requested, create=True
             ),
-            patch(f"{_MOD}._prefix_aware_load_supported", return_value=supported),
+            patch(f"{_VAL_MOD}._prefix_aware_load_supported", return_value=supported),
         ):
             consumer = _make_raiden_scheduler(
                 is_producer=False, block_size=1024, enable_prefix_caching=True
@@ -1790,7 +1744,7 @@ class TestTPURaidenConnectorScheduler:
 
         with (
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
-            patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
+            patch(f"{_VAL_MOD}._prefix_aware_load_supported", return_value=True),
         ):
             consumer = _make_raiden_scheduler(
                 is_producer=False, block_size=1024, enable_prefix_caching=True
@@ -4022,6 +3976,120 @@ class TestTPURaidenConnectorWorker:
         assert unclipped["dst_device_block_ids"] == (
             [50, 51, 52, 53, 11, 11] if hybrid else [50, 51, 52, 53]
         )
+
+    @pytest.mark.parametrize(
+        (
+            "num_tokens",
+            "hca_pages",
+            "swa_table",
+            "csa_state_table",
+            "idx_state_table",
+            "hca_state_table",
+            "hca_state_dst",
+            "window_kept",
+        ),
+        [
+            # Every window has moved past the hit: each live page is pulled.
+            (
+                2047,
+                8,
+                [0] * 15 + [47],
+                [0, 51],
+                [0, 61],
+                [0] * 7 + [77],
+                [77],
+                0,
+            ),
+            # The hit ends inside the windows: SWA and CSA/idx state keep their
+            # live hit page, while HCA state (RunLocalStateSpec, not
+            # prefix-cacheable) is pulled whole including page 73 before the hit.
+            (
+                1100,
+                5,
+                [0] * 7 + [46, 47],
+                [50, 51],
+                [60, 61],
+                [0, 0, 0, 73, 74],
+                [73, 74],
+                1,
+            ),
+        ],
+        ids=["hit_behind_window", "hit_inside_window"],
+    )
+    def test_stage3_dsv4_consumer_clips_each_tag_at_its_groups_local_hit(
+        self,
+        raiden_pd_env,
+        num_tokens,
+        hca_pages,
+        swa_table,
+        csa_state_table,
+        idx_state_table,
+        hca_state_table,
+        hca_state_dst,
+        window_kept,
+    ):
+        """A 1024-token local hit over 1024-, 256- and 128-token pages."""
+        raiden_pd_env(
+            TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
+        )
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, block_size=1024
+        )
+        worker._stage3_dsv4_plan, _ = _dsv4_worker_plan(worker)
+        meta = LoadMeta(
+            uuid=997,
+            source_req_id="src-suffix",
+            local_block_ids=[11],
+            num_tokens=num_tokens,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=1,
+            group_block_ids=[
+                [10, 11],
+                [20, 21],
+                list(range(30, 30 + hca_pages)),
+                swa_table,
+                csa_state_table,
+                idx_state_table,
+                hca_state_table,
+            ],
+            skip_tokens=1024,
+        )
+
+        tags, dst_blocks, dst_counts, clip_kwargs, skip_tokens, fa_skip_bytes = (
+            worker._stage3_load_wire_args(meta, meta.local_block_ids, num_tokens)
+        )
+
+        assert tags == [pool.tag for pool in worker._stage3_dsv4_plan]
+        # Both g0 tags replay over group 0's one page past the hit.
+        assert dst_blocks == [
+            *[11, 11],
+            21,
+            *range(34, 30 + hca_pages),
+            47,
+            51,
+            61,
+            *hca_state_dst,
+        ]
+        assert dst_counts == [1, 1, 1, hca_pages - 4, 1, 1, 1, len(hca_state_dst)]
+        # Each cacheable tag skips its kept live pages; g6 (RunLocalStateSpec)
+        # is never skipped.
+        assert clip_kwargs == {
+            "dst_skip_bytes": [
+                131072,
+                32768,
+                33792,
+                4 * 262144,
+                window_kept * 131072,
+                window_kept * 131072,
+                window_kept * 33792,
+                0,
+            ]
+        }
+        assert skip_tokens == 1024
+        assert fa_skip_bytes == sum(clip_kwargs["dst_skip_bytes"])
 
     @pytest.mark.parametrize(("tp_rank", "tp_size"), [(0, 1), (0, 2), (1, 2)])
     @pytest.mark.parametrize("report_completion", [False, True])

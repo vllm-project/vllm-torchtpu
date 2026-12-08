@@ -92,11 +92,13 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-9216}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
 PREFILL_MAX_NUM_SEQS="${PREFILL_MAX_NUM_SEQS:-8}"
 DECODE_MAX_NUM_SEQS="${DECODE_MAX_NUM_SEQS:-8}"
-# DSv4 has no prefix-aware Stage-3 load. The connector pins skip_tokens to 0 on
-# a multi-group plan, so a decode-side prefix hit would leave Raiden writing the
-# producer payload over the adopted pages the hit is sharing. See the TODO in
-# TPURaidenConnectorScheduler._update_stage3_state_after_alloc.
+# Off by default. With 1 the decode replica keeps a decode-local prefix hit
+# and pulls only the rest of the request. That needs
+# TPU_RAIDEN_PREFIX_AWARE_LOAD=1: the replica refuses to start with prefix
+# caching on and that flag off. The flag follows ENABLE_PREFIX_CACHING unless
+# the caller sets it.
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
+TPU_RAIDEN_PREFIX_AWARE_LOAD="${TPU_RAIDEN_PREFIX_AWARE_LOAD:-${ENABLE_PREFIX_CACHING}}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-0}"
 # DSv4 runs DP attention: every rank owns whole requests, so no page is striped
 # and startup validation (validate_raiden_pd_config) rejects anything but 1.
@@ -183,6 +185,7 @@ export MAX_NUM_BATCHED_TOKENS
 export PREFILL_MAX_NUM_SEQS
 export DECODE_MAX_NUM_SEQS
 export ENABLE_PREFIX_CACHING
+export TPU_RAIDEN_PREFIX_AWARE_LOAD
 export ASYNC_SCHEDULING
 export STARTUP_TIMEOUT_S
 
@@ -362,6 +365,20 @@ case "${ROLE}" in
         --max-tokens 1 --logprob-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL}"
     else
       echo "RUN_PREFIX_CACHE_E2E_DIVERGENCE=${RUN_PREFIX_CACHE_E2E_DIVERGENCE}; skipping divergence smoke"
+    fi
+
+    # After a load the decode replica holds only the last window of each
+    # windowed group, so it gets a local hit only when an earlier request ended
+    # a few tokens past a page boundary of the largest group. This probe builds
+    # that case on one DP rank and compares the hit with the cold run. It
+    # reaches the decode server directly (DECODE_HOST, DECODE_PORT) for
+    # /tokenize and for the local-hit counter in /metrics.
+    if [[ "${ENABLE_PREFIX_CACHING}" == "1" ]]; then
+      run_probe prefix_hit \
+        "${PYTHON_BIN}" "${repo_root}/scripts/vllm/integration/smoke_dsv4_pd_prefix_hit.py" \
+        --proxy "http://${PROXY_HOST}:${PROXY_PORT}" \
+        --decode-url "http://${target_decode_host}:${DECODE_PORT}" \
+        --model "${SERVED_MODEL_NAME}"
     fi
 
     # --- did the transfer actually happen? --------------------------------

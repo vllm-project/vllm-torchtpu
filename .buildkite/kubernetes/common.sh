@@ -128,6 +128,8 @@ FORWARD=(
   # The config both engines of the pair and its client read, when a step serves
   # another than the manifest's default (a Kimi-K3 megakernel recipe point).
   K3_PD_CONFIG
+  # Passed to dsv4-pd-disagg.yaml for the nightly prefix-caching lane.
+  ENABLE_PREFIX_CACHING
 )
 
 # The `tests` plugin mints these on the agent and their two-hour life starts
