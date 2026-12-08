@@ -116,7 +116,8 @@ class _Event:
 def test_event_pending():
     assert gc_at_waits.event_pending(_Event(done=False))
     assert not gc_at_waits.event_pending(_Event(done=True))
-    assert not gc_at_waits.event_pending(_Event(raises=True))
+    with pytest.raises(RuntimeError, match="no query"):
+        gc_at_waits.event_pending(_Event(raises=True))
 
 
 def test_copy_wait_collects_only_while_pending(monkeypatch):

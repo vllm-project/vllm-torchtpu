@@ -193,11 +193,8 @@ def held_requests() -> int:
 
 
 def event_pending(event) -> bool:
-    """Whether a torch.tpu.Event has not completed; False when unknown."""
-    try:
-        return not event.query()
-    except Exception:
-        return False
+    """Whether a torch.tpu.Event has not completed."""
+    return not event.query()
 
 
 def patch_gc_at_waits() -> None:
@@ -499,11 +496,13 @@ def census(label: str, top: int = 30, time_gen2: bool = True) -> list[str]:
     running = len(eng.scheduler.running) if eng is not None else 0
     waiting = len(eng.scheduler.waiting) if eng is not None else 0
     lines = [
-        f"{label} held={held_requests()} running={running} waiting={waiting} "
-        f"tracked={tracked} refs={refs} frozen={gc.get_freeze_count()} "
-        f"thresholds={gc.get_threshold()} rss_mb={_rss_mb():.0f} "
-        f"count_ms={count_ms:.0f} owners_ms={owners_ms:.0f} "
-        f"gen2_ms={gen2_ms:.1f} gen2_collected={collected}"
+        (
+            f"{label} held={held_requests()} running={running} waiting={waiting} "
+            f"tracked={tracked} refs={refs} frozen={gc.get_freeze_count()} "
+            f"thresholds={gc.get_threshold()} rss_mb={_rss_mb():.0f} "
+            f"count_ms={count_ms:.0f} owners_ms={owners_ms:.0f} "
+            f"gen2_ms={gen2_ms:.1f} gen2_collected={collected}"
+        )
     ]
     rows = [(_type_name(tp), rec[0], rec[1], rec[2]) for tp, rec in table.items()]
     for name, sort_key in (
