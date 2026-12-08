@@ -109,6 +109,7 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off,
         # and the drafter is greedy (no draft-probs variants).
         _greedy_head_owner=None,
+        _shard_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
         drafter=None,
     )
@@ -349,6 +350,7 @@ def test_rotated_sweep_holds_no_collective(
         vocab_size=vocab_size,
         _greedy_head_owner=object() if optional_paths else None,
         drafter=_drafter(probabilistic, vocab_size),
+        _shard_head_owner=None,
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),

@@ -49,6 +49,13 @@ class _HeadShard(torch.nn.Module):
         self.weight = weight
         self.bias = bias
         self.tp_size = tp_size
+        self.num_embeddings_per_partition = weight.shape[0]
+        self.register_buffer(
+            "org_vocab_start_index", torch.tensor(start, dtype=torch.int32)
+        )
+        self.register_buffer(
+            "num_org_vocab_padding", torch.tensor(num_pad, dtype=torch.int32)
+        )
         self.shard_indices = SimpleNamespace(
             org_vocab_start_index=start, num_org_vocab_padding=num_pad
         )
@@ -430,6 +437,7 @@ def test_resolve_shard_head_owner_rejects_small_width_and_lora(monkeypatch):
         logits_processor=object.__new__(LogitsProcessorWithLoRA),
         lm_head=SimpleNamespace(
             weight=torch.empty(64, 4),
+            num_embeddings_per_partition=64,
             shard_indices=SimpleNamespace(num_org_vocab_padding=0),
         ),
     )
@@ -437,6 +445,15 @@ def test_resolve_shard_head_owner_rejects_small_width_and_lora(monkeypatch):
         tpu_runner.greedy_top_tokens, "resolve_head_owner", lambda m, dp: lora_owner
     )
     with pytest.raises(NotImplementedError, match="LoRA"):
+        runner._resolve_shard_head_owner()
+
+    def _raise_greedy(m, dp):
+        raise NotImplementedError("TPU_GREEDY_TOP_TOKENS: unsupported head")
+
+    monkeypatch.setattr(
+        tpu_runner.greedy_top_tokens, "resolve_head_owner", _raise_greedy
+    )
+    with pytest.raises(NotImplementedError, match="VLLM_TPU_VERIFY_SHARD_TOPK"):
         runner._resolve_shard_head_owner()
 
 
@@ -464,3 +481,85 @@ def test_shard_candidates_this_step_excludes_processors():
 
     runner._thinking_budget = SimpleNamespace(requests={"r0": object()})
     assert not runner._shard_candidates_this_step()
+
+
+def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkeypatch):
+    """Runner wiring in _sample_spec_verify_chunk(..., candidates=True) matches
+    verify_candidates_impl with the same seeded generator and accumulates ties."""
+    num_reqs = 2
+    rows = num_reqs * (K + 1)
+    _, packed = _logits_and_candidates(monkeypatch, rows=rows, seed=19)
+    bonus_idx = torch.tensor([K, 2 * K + 1], dtype=torch.int64)
+    target_idx = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int64)
+    draft_ids = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32)
+    draft_lens = torch.tensor([K, K], dtype=torch.int32)
+    seg_ids = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64)
+    grp_idx = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)
+    md = SimpleNamespace(
+        bonus_logits_indices=bonus_idx,
+        target_logits_indices=target_idx,
+        draft_token_ids=draft_ids,
+        draft_lengths=draft_lens,
+        segment_ids=seg_ids,
+        group_indices=grp_idx,
+    )
+    temps = torch.tensor([[0.8], [0.0]], dtype=torch.bfloat16)
+    top_k = torch.tensor([[16], [0]], dtype=torch.int32)
+    top_p = torch.tensor([[0.95], [1.0]], dtype=torch.float32)
+
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner._shard_topk = WIDTH
+    runner._shard_tie_counts = torch.zeros(2, dtype=torch.int32)
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=K)
+    runner.rejection_sampler = SimpleNamespace(
+        synthetic_mode=False, synthetic_conditional_rates=None
+    )
+    runner._padded_sampling_params = lambda s, e, n, dtype, dev: (temps, top_k, top_p)
+    monkeypatch.setattr(
+        tpu_runner,
+        "_verify_candidates_compiled",
+        vocab_shard_verify.verify_candidates_impl,
+    )
+
+    got = runner._sample_spec_verify_chunk(
+        packed,
+        md,
+        None,
+        SimpleNamespace(),
+        0,
+        num_reqs,
+        False,
+        torch.Generator().manual_seed(123),
+        candidates=True,
+    )
+
+    gen = torch.Generator().manual_seed(123)
+    bonus_u = torch.rand((num_reqs, WIDTH), dtype=torch.float32, generator=gen)
+    accept_u = torch.rand(draft_ids.shape, dtype=torch.float32, generator=gen)
+    recover_u = torch.rand(
+        (target_idx.shape[0], WIDTH), dtype=torch.float32, generator=gen
+    )
+    want, want_counts = vocab_shard_verify.verify_candidates_impl(
+        packed,
+        bonus_idx,
+        target_idx,
+        temps,
+        top_k,
+        top_p,
+        bonus_u,
+        accept_u,
+        recover_u,
+        draft_ids,
+        draft_lens,
+        seg_ids,
+        grp_idx,
+        None,
+        torch.zeros(2, dtype=torch.int32),
+        K,
+        False,
+        WIDTH,
+    )
+    assert torch.equal(got, want)
+    assert torch.equal(runner._shard_tie_counts, want_counts)
+    assert runner._shard_tie_counts[1].item() == 1 + K
