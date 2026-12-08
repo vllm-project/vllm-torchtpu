@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
+    TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: str = ""
@@ -2855,6 +2856,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # activation rounding does not add up in the sum. Default off.
     "TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16": env_bool(
         "TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16", default=False
+    ),
+    # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`), the
+    # reduce-scatter merge of steps below 1024 rows: every rank weights its
+    # partials by exp(lse - c) for one fixed offset c shared by all ranks, and
+    # the reduce-scatter carries the weight sums next to them (one 16-row tile
+    # per head), so no LSE all-gather is needed; the merged heads are divided
+    # by the summed weights. Refused at load when the model's bf16-query score
+    # bound is past the max-free softmax's limit
+    # (`msa_dcp_heads.check_fixed_offset_bound`). Not bitwise. Default off.
+    "TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE": env_bool(
+        "TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE", default=False
     ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0

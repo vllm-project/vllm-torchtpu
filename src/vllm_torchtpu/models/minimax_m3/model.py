@@ -55,7 +55,11 @@ from vllm_torchtpu.models.minimax_m3 import (
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
-from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    msa_attention_lse,
+    msa_dcp_heads,
+    sp_norm,
+)
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
@@ -699,10 +703,13 @@ class MiniMaxM3Model(nn.Module):
         return loaded_params
 
     def _configure_max_free(self) -> None:
-        """TPU_MINIMAX_M3_MSA_MAX_FREE=1: bounds every layer's MSA scores from
-        the loaded q / k norms and turns the max-free softmax on under the
-        kernels' limit (`msa_attention_lse.configure_max_free`). Off: no-op."""
-        if not envs.TPU_MINIMAX_M3_MSA_MAX_FREE:
+        """Bounds every layer's MSA scores from the loaded q / k norms:
+        TPU_MINIMAX_M3_MSA_MAX_FREE=1 turns the max-free softmax on under the
+        kernels' limit (`msa_attention_lse.configure_max_free`), and
+        TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE is refused past it. Both off:
+        no-op."""
+        fixed_offset = envs.TPU_MINIMAX_M3_DCP_FIXED_OFFSET_MERGE
+        if not (envs.TPU_MINIMAX_M3_MSA_MAX_FREE or fixed_offset):
             return
         attns = [
             layer.self_attn
@@ -711,10 +718,14 @@ class MiniMaxM3Model(nn.Module):
         ]
         if not attns:
             return
-        msa_attention_lse.configure_max_free(  # logs the bounds
-            max(a.score_bound() for a in attns),
-            bf16_query_bound=max(a.score_bound(fp8_queries=False) for a in attns),
-        )
+        bf16_query_bound = max(a.score_bound(fp8_queries=False) for a in attns)
+        if fixed_offset:
+            msa_dcp_heads.check_fixed_offset_bound(bf16_query_bound)
+        if envs.TPU_MINIMAX_M3_MSA_MAX_FREE:
+            msa_attention_lse.configure_max_free(  # logs the bounds
+                max(a.score_bound() for a in attns),
+                bf16_query_bound=bf16_query_bound,
+            )
 
 
 class MiniMaxM3SparseForCausalLM(nn.Module):
