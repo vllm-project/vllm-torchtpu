@@ -58,6 +58,9 @@ from vllm.transformers_utils.processor import get_processor_config
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
+
+# TODO(#4329): import from layers/adapter/ once multimodal_utils.py moves there
+# out of the legacy models/vllm/ package.
 from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
 from vllm_torchtpu.utils import (
     dp_engines_in_lockstep,
