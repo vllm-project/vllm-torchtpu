@@ -8027,7 +8027,10 @@ class TPUModelRunner(GPUModelRunner):
             next_lens.append(
                 self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
             )
-        with self._precompile_timed("substitute_placeholder_token"):
+        # Under no_grad like the serving call (execute_model): Dynamo guards
+        # the grad mode, and this runs from initialize_kv_cache with grad
+        # enabled, so no entry warmed here could hit in serving.
+        with self._precompile_timed("substitute_placeholder_token"), torch.no_grad():
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
                 cur_input_indices = torch.zeros(num_tokens, dtype=torch.int32).to(
