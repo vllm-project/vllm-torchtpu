@@ -1254,21 +1254,26 @@ def merge_head_candidates(
     if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
         rows = candidates.reshape(dcp, num_tokens * num_heads, 2 * topk)
         return merge_candidates(rows, topk).reshape(num_tokens, num_heads, topk)
-    block_t = min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
-    pad = -num_tokens % block_t
-    c = jnp.pad(candidates, ((0, 0), (0, pad), (0, 0)))
-    kernel = _merge_kernel_t if block_t % _TRANSPOSED_ROWS == 0 else _merge_kernel
+    # Whole-vreg token blocks, transposed, at every token count: a block of
+    # T rows fills lanes, and each pick reduces on the VPU. Row-major blocks
+    # (`_merge_kernel`, T not a multiple of 128) took 3.4-4.2 us per layer at
+    # the c48 decode buckets 64 / 96 / 192 against 0.6-0.9 us (tpu7x, anvil).
+    # A last block past T reads padding lanes, whose picks are not stored:
+    # the merge reduces within a token's lane only, so no padded copy.
+    block_t = min(
+        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+    )
     out = pl.pallas_call(
-        functools.partial(kernel, topk=topk),
-        grid=((num_tokens + pad) // block_t,),
+        functools.partial(_merge_kernel_t, topk=topk),
+        grid=(pl.cdiv(num_tokens, block_t),),
         in_specs=[pl.BlockSpec((dcp, block_t, width), lambda i: (0, i, 0))],
         out_specs=pl.BlockSpec((block_t, num_heads * topk), lambda i: (i, 0)),
-        out_shape=jax.ShapeDtypeStruct((num_tokens + pad, num_heads * topk), jnp.int32),
+        out_shape=jax.ShapeDtypeStruct((num_tokens, num_heads * topk), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_msa_dcp_merge",
-    )(c)
-    return out[:num_tokens].reshape(num_tokens, num_heads, topk)
+    )(candidates)
+    return out.reshape(num_tokens, num_heads, topk)
 
 
 def _class_candidates(

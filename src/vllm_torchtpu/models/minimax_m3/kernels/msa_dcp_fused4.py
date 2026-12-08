@@ -96,8 +96,9 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int) -> bool:
 
 
 def _merge_kernel(num_tokens: int):
-    """The candidate merge kernel `msa_dcp.merge_head_candidates` picks for a
-    one-block step of `num_tokens` rows (the same selection either way)."""
+    """The candidate merge kernel for a one-block step of `num_tokens` rows:
+    transposed when the rows fill whole vregs' lanes (the same selection
+    either way)."""
     if num_tokens % msa_dcp._TRANSPOSED_ROWS == 0:
         return msa_dcp._merge_kernel_t
     return msa_dcp._merge_kernel
