@@ -345,10 +345,13 @@ class Qwen4ExpExportableLLM:
             return
         cfg = self._vllm_config.model_config.hf_text_config
         g = qwen38.FULL
+        mk_max_rows = min(
+            _WHOLESTEP_MAX_ROWS, self._export_config.max_num_seqs * _T_VERIFY
+        )
         mk_buckets = tuple(
             b
             for b in self._export_config.token_buckets
-            if 0 < b <= _WHOLESTEP_MAX_ROWS and b % _T_VERIFY == 0
+            if 0 < b <= mk_max_rows and b % _T_VERIFY == 0
         )
         if not mk_buckets:
             return
@@ -569,10 +572,13 @@ class Qwen4ExpExportableLLM:
         self, bucket_size: int
     ) -> tuple[Callable[..., torch.Tensor], list[Any]] | None:
         """Composes ``[layer_fallback, megakernel]`` for small verify buckets."""
+        mk_max_rows = min(
+            _WHOLESTEP_MAX_ROWS, self._export_config.max_num_seqs * _T_VERIFY
+        )
         if (
             self._whole is None
             or self._segments is None
-            or bucket_size > _WHOLESTEP_MAX_ROWS
+            or bucket_size > mk_max_rows
             or bucket_size % _T_VERIFY != 0
             or self._export_config.recurrent_window < _T_VERIFY
         ):
@@ -1038,9 +1044,10 @@ class Qwen4ExpExportableLLM:
             if not name.startswith("mtp.")
         }
         bucket_size = int(input_ids.shape[0])
+        mk_max_rows = min(_WHOLESTEP_MAX_ROWS, cfg.max_num_seqs * _T_VERIFY)
         use_mk_draft = (
             self._mk_draft is not None
-            and bucket_size <= _WHOLESTEP_MAX_ROWS
+            and bucket_size <= mk_max_rows
             and bucket_size % STEP0_T == 0
         )
         if use_mk_draft:
