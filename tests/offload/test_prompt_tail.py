@@ -758,3 +758,25 @@ def test_patch_prompt_tail_split_uses_scheduler_block_size_under_pcp(monkeypatch
     )
     n = Scheduler._mamba_block_aligned_split(me, req, 1650, 0, 0)
     assert 3200 + n == 4736
+
+
+def test_connector_bind_gpu_block_pool_forwards_to_prompt_tail(monkeypatch):
+    """Outer TPURaidenOffloadingConnector.bind_gpu_block_pool must forward to
+    connector_scheduler so PromptTail.pool is wired in production."""
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT", "128")
+    h = _Harness(monkeypatch)
+    assert h.tail is not None
+    h.tail.pool = None
+
+    conn = object.__new__(TPURaidenOffloadingConnector)
+    conn.connector_scheduler = h.sched
+    conn.bind_gpu_block_pool(h.kvm.block_pool)
+    assert h.tail.pool is h.kvm.block_pool
+
+    # Worker-only connector (connector_scheduler is None) must be a safe no-op.
+    worker_conn = object.__new__(TPURaidenOffloadingConnector)
+    worker_conn.connector_scheduler = None
+    worker_conn.bind_gpu_block_pool(h.kvm.block_pool)
+
