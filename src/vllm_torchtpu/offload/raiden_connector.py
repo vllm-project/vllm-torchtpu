@@ -498,7 +498,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._scheduler_polls:
             # The next poll returns these to the scheduler, at the start of
             # the next schedule() and before it decides anything; failed
-            # jobs go through the worker echo.
+            # loads go through the worker echo.
             for finished_job in list(drained) + polled:
                 if _load_failed(finished_job):
                     self._pending_failed_jobs.append(finished_job)
@@ -507,12 +507,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._unreported_store_ids.extend(finished_store_ids)
             finished_store_ids = []
             for failed_job in self._pending_failed_jobs:
-                if failed_job.op == AdmissionOp.STORE:
-                    finished_store_ids.append(failed_job.job_id)
-                else:
-                    assert failed_job.req_id is not None
-                    finished_loads[failed_job.job_id] = failed_job.req_id
-                    failed_load_req_ids.add(failed_job.req_id)
+                assert failed_job.req_id is not None
+                finished_loads[failed_job.job_id] = failed_job.req_id
+                failed_load_req_ids.add(failed_job.req_id)
             self._pending_failed_jobs.clear()
         else:
             # Collect completed/drained jobs for the worker echo channel, with
