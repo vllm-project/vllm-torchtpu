@@ -204,7 +204,5 @@ class SiblingHoldScheduler(PrefixAwareScheduler):
             for r in leaders
         ):
             return False
-        # Main's PrefixAwareScheduler does not count connector-loadable
-        # prefixes as warm (#3177), so a block the connector could load is
-        # waited for like one the leader prefills.
-        return local < end
+        # The connector loads it: a DMA, not a prefill, so do not wait.
+        return local + self._external_warmth(request, local) < end

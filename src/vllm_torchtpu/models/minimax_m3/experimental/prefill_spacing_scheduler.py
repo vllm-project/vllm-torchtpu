@@ -230,10 +230,17 @@ class PrefillSpacingScheduler(SiblingHoldScheduler):
         self._window_key = []
         if self.policy != SchedulingPolicy.FCFS or not queue:
             return
+        # Upkeep PrefixAwareScheduler._promote_warmest does: the
+        # external-warmth cache pruned to the live window.
         window = list(islice(queue, self.WINDOW))
         scored = sorted(
             ((self._rank_and_warmth(r), r) for r in window), key=lambda t: t[0][0]
         )
+        cache = self._paw_external_cache
+        if cache and len(cache) > 4 * self.WINDOW:
+            live = {r.request_id for r in window}
+            for req_id in [k for k in cache if k not in live]:
+                del cache[req_id]
         ordered = [r for _, r in scored]
         if ordered != window:
             queue.remove_requests(window)
