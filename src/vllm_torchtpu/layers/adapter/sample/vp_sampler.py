@@ -22,10 +22,12 @@ the merged candidates.
 
 Optional per-row full-vocabulary fallback (``vp_verify_fb``) handles active
 non-greedy rows whose ``top_k`` falls outside ``[1, VP_KC]`` or that fail the
-exact sentinel completeness test, gathering full logits only for up to
-``fallback_rows`` rows. Optional in-graph counter-based uniforms (``draws``)
-compute only the uniform entries actually indexed, avoiding eager full-vocab
-``torch.rand`` allocations.
+sentinel completeness test, gathering full logits only for up to
+``fallback_rows`` rows (any flagged rows beyond ``fallback_rows``, including
+tie-flagged rows when ``fallback_rows == 0``, remain on candidate-only sampling
+and increment the ``uncovered`` stat). Optional in-graph counter-based uniforms
+(``draws``) compute only the uniform entries actually indexed, avoiding eager
+full-vocab ``torch.rand`` allocations.
 """
 
 from __future__ import annotations
@@ -888,7 +890,8 @@ def vp_verify_fb(
             u_t = _counter_rows(draws, num_bonus * draws[1] + na, t_idx)
         elif cand_draws:
             assert fb_u is not None and fb_u.shape[0] == fallback_rows
-            u_b, u_t = fb_u, fb_u
+            fb_u_used = fb_u[: order.shape[0]]
+            u_b, u_t = fb_u_used, fb_u_used
         else:
             assert bonus_u is not None and recover_u is not None
             u_b, u_t = bonus_u[b_idx], recover_u[t_idx]
