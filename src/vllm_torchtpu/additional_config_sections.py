@@ -36,7 +36,18 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
         "qwen3_5",  # models/qwen3_5/settings.py
+        "tpu_artifact_store",  # compilation/tpu_compiler.py
+        "tpu_auto_runai_memory_limit",  # model_loader_patches.py
+        "tpu_collectives",  # distributed/collectives_options.py
+        "tpu_compile",  # compilation/compile_options.py
+        "tpu_cpu_pinning",  # worker/cpu_pinning.py
+        "tpu_dense_sequence_parallel",  # additional_config_flags.py
+        "tpu_moe_silu_bf16",  # moe_reference_parity.py
+        "tpu_moe_topk_weights_float32",  # moe_reference_parity.py
         "tpu_online_fp8",  # layers/adapter/quantization/online_fp8.py
+        "tpu_rope_in_graph",  # rope_in_graph_flag.py
+        "tpu_sparse_mla_sc_gather_ring",  # layers/adapter/attention.py
+        "tpu_vocab_parallel_sampling",  # runner/distributed_sampling.py
         # keep-sorted end
     }
 )
