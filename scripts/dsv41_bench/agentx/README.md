@@ -62,6 +62,7 @@ Compare against GPUs only at 3600 s.
 | the full recipe, this README's one command | 3600 | 1069.7 | 120.5 |
 | + DSpark drafter rows in draft order, noise drawn in-program; `TPU_DEEPSEEK_V41_FP8_LM_HEAD=1` | 900 | 878.4 | 123.8 |
 | the full recipe, this README's one command | 3600 | 1084.9 | 124.8 |
+| + MoE scale lookup as a one-hot up to 256 verify rows (code default; decode step -0.11 ms, chunk p50 25.38 vs 25.65 ms; same-day run without it 880.7 at 122.7) | 900 | 868.8 | 123.5 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.

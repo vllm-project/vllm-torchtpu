@@ -118,9 +118,10 @@ def _row_routes(scores, gate_l):
 
 
 # Largest (lookups x mirror sublanes) one-hot the scale lookup builds; above
-# it the 2-D gather stays (only the DSpark draft envelope, 720 x 264, is
-# measured).
-_ONEHOT_SCALE_MAX_CELLS = 1 << 19
+# it (prefill chunks) the 2-D gather stays. 1 << 21 covers 256 verify rows x
+# top-6 = 1536 lookups x 784 sublanes; at 160 rows the one-hot saves 4.6 us
+# per MoE layer, 0.11 ms per decode step.
+_ONEHOT_SCALE_MAX_CELLS = 1 << 21
 
 
 def _lookup_row_scales(arrival_scales, scl, shift):
