@@ -562,8 +562,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if not blocks:
             return False
         self._wb_blocks[req_id] = blocks
+        # Thousands of blocks per finished request: no throwaway set per block.
+        owners = self._wb_owners
         for bid in blocks:
-            self._wb_owners.setdefault(bid, set()).add(req_id)
+            holders = owners.get(bid)
+            if holders is None:
+                owners[bid] = {req_id}
+            else:
+                holders.add(req_id)
         return True
 
     def _wb_near_eviction(self) -> list[str]:
