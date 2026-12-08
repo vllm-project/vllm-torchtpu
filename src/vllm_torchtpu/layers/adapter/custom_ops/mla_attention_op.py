@@ -568,11 +568,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self._streamidx_op = op
         return op
 
-    def _build_streamidx_dcp_op(
-        self,
-        dcp_size: int,
-        interleave_size: int,
-    ):
+    def _build_streamidx_dcp_op(self, dcp_size: int, interleave_size: int):
         """The DCP twin of `_build_streamidx_op`.
 
         DCP shards the KV cache and leaves the *queries*
