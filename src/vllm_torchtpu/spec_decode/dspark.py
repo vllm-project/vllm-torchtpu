@@ -284,15 +284,15 @@ class DSparkProposer(DFlashProposer):
         qs = [q for q, _, _ in self._draft_q]
         q_all = qs[0] if len(qs) == 1 else torch.cat(qs, dim=0)
         q_all = q_all.reshape(-1, q_all.shape[-1])
-        # Host-side bound (an out-of-range eager index_select halts the
-        # SparseCore): never expected after the mapping above.
+        # Host-side bound: never expected after the mapping above (the
+        # in-graph gather would clamp an out-of-range row silently).
         if idx and max(idx) >= q_all.shape[0]:
             logger.warning_once(
                 "DSpark probabilistic: q row out of range; verifying as one-hot."
             )
             return None
         index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
-        return draft_probs_softmax(q_all.index_select(0, index))
+        return _draft_probs_from_logits(q_all, index)
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -631,6 +631,14 @@ def _probabilistic_markov_shard(
         drafts.append(step)
         prev = step
     return torch.stack(drafts, dim=1)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _draft_probs_from_logits(q_logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """float32 q rows for the verifier: the gather and softmax in one compiled
+    program (an eager index_select runs on the SparseCore, which halted in
+    the spec-decode warm-up)."""
+    return torch.softmax(q_logits.index_select(0, index).to(torch.float32), dim=-1)
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

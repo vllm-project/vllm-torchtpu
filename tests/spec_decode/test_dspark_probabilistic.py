@@ -43,7 +43,7 @@ class _FakeDraft:
 
 
 def _probs_fn():
-    f = dspark.draft_probs_softmax
+    f = dspark._draft_probs_from_logits
     return getattr(f, "_torchdynamo_orig_callable", f)
 
 
@@ -93,7 +93,7 @@ def test_take_draft_probs_maps_rows_by_request(monkeypatch):
         _draft_q=[(q_chunk, 0, ["a", "b"])],
     )
     # Verify order differs from the proposal order; "b" verifies 1 draft.
-    monkeypatch.setattr(dspark, "draft_probs_softmax", _probs_fn())
+    monkeypatch.setattr(dspark, "_draft_probs_from_logits", _probs_fn())
     out = DSparkProposer.take_draft_probs(stub, ["b", "a"], [1, 2], 4)
     flat = q_chunk.reshape(-1, V).float()
     expect_rows = [1 * K + 0, 0 * K + 0, 0 * K + 1, 0]
@@ -208,3 +208,36 @@ def test_shard_draws_catch_wrong_shard():
     finally:
         _FakeDraftShard.__init__ = orig
     assert not torch.equal(outs[0], expect)
+
+
+@pytest.mark.parametrize("bucket_rows", [2, 4, 8, 16])
+@pytest.mark.parametrize("num_reqs", list(range(1, 8)))
+def test_take_draft_probs_warmup_shapes_stay_in_range(
+    monkeypatch, num_reqs, bucket_rows
+):
+    """Spec-decode warm-up shapes (R = 1..7 requests, draft buckets that can
+    hold fewer rows than requests): every gathered q row is inside the stored
+    q, and a request without a row falls back to one-hot (None)."""
+    K = 7
+    seen = {}
+
+    def bounded(q_all, index):
+        assert int(index.max()) < q_all.shape[0]
+        assert int(index.min()) >= 0
+        seen["rows"] = index.shape[0]
+        return torch.softmax(q_all.index_select(0, index).float(), -1)
+
+    monkeypatch.setattr(dspark, "_draft_probs_from_logits", bounded)
+    req_ids = [f"r{i}" for i in range(num_reqs)]
+    stub = SimpleNamespace(
+        probabilistic=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+        _draft_q=[(torch.randn(bucket_rows, K, V).to(torch.bfloat16), 0, req_ids)],
+    )
+    num_rows = -(-num_reqs * (K + 1) // 16) * 16
+    out = DSparkProposer.take_draft_probs(stub, req_ids, [K] * num_reqs, num_rows)
+    if num_reqs <= bucket_rows:
+        assert out is not None and out.shape == (num_rows, V)
+        assert seen["rows"] == num_rows
+    else:
+        assert out is None
