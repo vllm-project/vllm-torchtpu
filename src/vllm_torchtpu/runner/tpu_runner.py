@@ -359,17 +359,18 @@ def _sample_from_logits_impl(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
 ) -> torch.Tensor:
     """Non-greedy body of `TPUModelRunner.sample_from_logits`: temperature,
-    top-k/top-p, then the Gumbel-max draw on the caller's uniforms `u`."""
+    optional top-k/top-p, then the Gumbel-max draw on the caller's uniforms `u`."""
     is_greedy = temperatures <= SAMPLING_EPS
     scaled_logits = _apply_temperature_impl(logits, temperatures)
-    masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
-    u_clamped = torch.clamp(
-        u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
+    masked_logits = (
+        apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+        if apply_topk_topp
+        else scaled_logits
     )
-    gumbel_noise = -torch.log(-torch.log(u_clamped))
-    noisy_logits = masked_logits + gumbel_noise
+    noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
     final_logits = torch.where(is_greedy, logits, noisy_logits)
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
@@ -392,6 +393,7 @@ def _verify_fused_impl(
     max_draft_tokens: int,
     synthetic_mode: bool,
     topk_candidates: int,
+    apply_topk_topp: bool = True,
 ) -> torch.Tensor:
     """Non-greedy spec verify of one chunk as one program
     (VLLM_TPU_VERIFY_FUSED): the bonus/target logit gathers, the bonus-token
@@ -402,7 +404,13 @@ def _verify_fused_impl(
     bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
     target_logits = torch.index_select(logits, 0, target_logits_indices)
     bonus_token_ids = _sample_from_logits_impl(
-        bonus_logits, temperatures, bonus_u, top_k, top_p, topk_candidates
+        bonus_logits,
+        temperatures,
+        bonus_u,
+        top_k,
+        top_p,
+        topk_candidates,
+        apply_topk_topp=apply_topk_topp,
     ).view(-1)
     return _random_rejection_sample_impl(
         draft_token_ids,
@@ -420,6 +428,7 @@ def _verify_fused_impl(
         synthetic_conditional_rates,
         synthetic_mode,
         topk_candidates,
+        apply_topk_topp=apply_topk_topp,
     )
 
 
@@ -516,16 +525,10 @@ def mtp_prefill_warmup_block_ids(
     ids, most = [], 0
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
-        if vllm_config is None or not hasattr(spec, "max_num_blocks_per_req"):
-            # A stand-in spec / runner without a config (unit tests): the
-            # plain token count, as before this helper.
-            size = int(spec.block_size)
-            n = min(cdiv(max_pos, size), cdiv(max_model_len, size))
-        else:
-            n = min(
-                int(spec.max_num_blocks_per_req(vllm_config, max_pos)),
-                int(spec.max_num_blocks_per_req(vllm_config, max_model_len)),
-            )
+        n = min(
+            int(spec.max_num_blocks_per_req(vllm_config, max_pos)),
+            int(spec.max_num_blocks_per_req(vllm_config, max_model_len)),
+        )
         ids.append(list(range(top - n, top)))
         most = max(most, n)
     return ids, most
@@ -6072,6 +6075,7 @@ class TPUModelRunner(GPUModelRunner):
         topk_candidates = self._sampler_topk_candidates(
             cur_start_idx, cur_end_idx, None
         )
+        apply_topk_topp = self._sampler_applies_topk_topp()
         bonus_u = torch.rand(
             (padded_num_reqs, vocab),
             dtype=torch.float32,
@@ -6108,6 +6112,7 @@ class TPUModelRunner(GPUModelRunner):
             self.speculative_config.num_speculative_tokens,
             self.rejection_sampler.synthetic_mode,
             topk_candidates,
+            apply_topk_topp,
         )
 
     @torch.no_grad()
@@ -8338,10 +8343,9 @@ class TPUModelRunner(GPUModelRunner):
         bonus_u = torch.zeros((num_reqs, self.vocab_size), dtype=torch.float32).to(
             self.device
         )
-        candidates = [0]
-        if blocks := self._topk_candidate_blocks():
-            candidates.append(blocks)
-        for topk_candidates in candidates:
+        for topk_candidates, apply_topk_topp in random_sampler_variants(
+            self._topk_candidate_blocks()
+        ):
             out = _verify_fused_compiled(
                 dummy_logits,
                 bonus_logits_indices,
@@ -8360,6 +8364,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.speculative_config.num_speculative_tokens,
                 self.rejection_sampler.synthetic_mode,
                 topk_candidates,
+                apply_topk_topp,
             )
             synchronize_tensors(out)
 
@@ -8676,7 +8681,7 @@ class TPUModelRunner(GPUModelRunner):
         top = int(self.kv_cache_config.num_blocks)
         block_ids_per_group, max_nblk = mtp_prefill_warmup_block_ids(
             self.kv_cache_config.kv_cache_groups,
-            getattr(self, "vllm_config", None),
+            self.vllm_config,
             max_pos,
             self.max_model_len,
             top,

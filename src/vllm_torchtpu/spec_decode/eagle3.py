@@ -159,17 +159,6 @@ def _narrow_target_md(
     return result
 
 
-def _step0_gather_indices(
-    last_token_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(owner_mask, safe_gather_indices)` of step 0's per-request rows.
-
-    Clamped, not raw: a PCP-localized index is -1 for a row this rank does not
-    own, and -1 would wrap to the last row; the mask drops those rows later.
-    """
-    return last_token_indices.ge(0), last_token_indices.clamp_min(0)
-
-
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
