@@ -18,7 +18,11 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.vllm import set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluOAIAndMul
-from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEConfig,
+    FusedMoEFactory,
+    RoutedExperts,
+)
 
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
     VllmDeepseekV4Mxfp4MoEMethod,
@@ -211,8 +215,14 @@ def _build_gpt_oss_layer_and_method(device):
     )
 
 
-def test_gpt_oss_mxfp4_loads_all_experts_in_one_call(device):
+def test_gpt_oss_mxfp4_loads_all_experts_in_one_call(device, monkeypatch):
     """vLLM's gpt-oss loader passes every expert at once, without shard ids."""
+    # An earlier test in the process may have installed the expert staging
+    # patch, which defers device writes to the end of loading. Check the
+    # upstream loader it wraps.
+    stock = getattr(RoutedExperts.weight_loader, "__wrapped__", None)
+    if stock is not None:
+        monkeypatch.setattr(RoutedExperts, "weight_loader", stock)
     layer, _ = _build_gpt_oss_layer_and_method(device)
     layer.quant_config = VllmGptOssMxfp4Config()
     for name in ("w13_weight", "w13_bias"):
