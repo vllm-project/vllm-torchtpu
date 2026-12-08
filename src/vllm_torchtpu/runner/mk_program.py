@@ -2027,7 +2027,7 @@ class CutOp(ProgramOp):
         self.carried_cols = (
             0 if self.carried_short else int(getattr(sv, "carried_cols", 0))
         )
-        self.carried_width = int(sv.db.hidden)
+        self.carried_width = int(sv.db.hidden) if self.carried_cols else 0
         if self.carried_cols and self.res_form != "whole":
             raise ValueError(
                 f"cut step: the carried gather in column blocks with residual "
@@ -2091,7 +2091,7 @@ class CutOp(ProgramOp):
             (
                 i
                 for i, r in enumerate(self.roles)
-                if self.exit == "normed" and r[0] == self.pair[0]
+                if self.exit == "normed" and self.pair and r[0] == self.pair[0]
             ),
             None,
         )
