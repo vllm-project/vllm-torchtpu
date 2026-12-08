@@ -26,10 +26,17 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
+# Opt-in remote token-owner scatter in tokamax routing MoE (requires pure EP
+# and --enable-hc-sp). Off by default.
+# TODO: Which choice is faster depends on the TPU generation. Once each
+# generation has numbers, pick the default per generation and keep this key as
+# an override.
+MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
     """Returns `additional_config[key]` (default `False`); a non-bool raises."""
-    if vllm_config is None:
+    if vllm_config is None or vllm_config.additional_config is None:
         return False
     additional_config = cast("dict[str, Any]", vllm_config.additional_config)
     value = additional_config.get(key, False)

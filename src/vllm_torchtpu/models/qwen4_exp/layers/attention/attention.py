@@ -55,6 +55,7 @@ class Qwen4ExpAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.num_heads, self.num_kv_heads = _tp_head_counts(config)
@@ -79,6 +80,7 @@ class Qwen4ExpAttention(nn.Module):
             config.num_attention_heads * self.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )

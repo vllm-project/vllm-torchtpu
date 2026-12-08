@@ -20,13 +20,18 @@ echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
 TARGET="${1:-dev}"
-IMAGE_SUFFIX=""
-if [ "${TARGET}" = "omni" ]; then
-  IMAGE_SUFFIX="-omni"
-elif [ "${TARGET}" != "dev" ]; then
-  echo "[FATAL] Unsupported target '${TARGET}'; expected dev or omni." >&2
-  exit 1
-fi
+case "${TARGET}" in
+  dev)
+    IMAGE_SUFFIX=""
+    ;;
+  omni | prod)
+    IMAGE_SUFFIX="-${TARGET}"
+    ;;
+  *)
+    echo "[FATAL] Unsupported target '${TARGET}'; expected dev, omni, or prod." >&2
+    exit 1
+    ;;
+esac
 
 IMAGE_REPO="us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torchtpu"
 COMMIT_HASH="${BUILDKITE_COMMIT:-latest}"

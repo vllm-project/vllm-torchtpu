@@ -89,7 +89,7 @@ plain wheel; this repo injects TPU behavior through vLLM's
 **torch** (`TPUModelRunner` subclasses the V1 `GPUModelRunner` kept in
 `runner/vllm_v1/`, see R-3.1, running under
 `torch.compile(backend="tpu", fullgraph=True)`); kernels are **JAX/Pallas**,
-bridged into torch as custom ops via `torch_tpu._internal.pallas.jax_op`.
+bridged into torch as custom ops via `torch.tpu.pallas.jax_op`.
 This is **one example** of the bridge pattern — there are many call sites
 (`layers/adapter/custom_ops/*_op.py`, `fused_moe.py`, `linear_common.py`, …),
 not a single entry point:
@@ -208,6 +208,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   before use. Resolve backend class paths via the registry, never hard-coded
   module strings. Backend names describe functionality (mla/mha), not
   implementation tech.
+
+- **R-3.6** **Compile a plain TPU function with `tpu_compile`.** A new
+  compiled helper, that is, a plain function or method compiled with
+  `torch.compile(backend="tpu", fullgraph=True, dynamic=False)`, uses
+  `@tpu_compile` (or `tpu_compile(fn)`) from `compilation/decorators.py`.
+  It passes exactly those arguments and lets the `tpu_compile` options of
+  `--additional-config` act on the function
+  ([Compilation cache](../user_guide/compilation_cache.md)). A runner helper
+  whose graphs the helper cache keeps uses `@helper_compile(name)` from
+  `compilation/helper_cache.py`, which calls `tpu_compile` with its caching
+  backend. Exceptions:
+  `kernels/` (R-2.1 keeps it free of `compilation/`), a compile of a bound
+  method or module (the decorator takes plain functions), and a call that
+  needs more arguments, such as backend `options=`; name such a call in
+  `NAMED_EXCEPTIONS` of `tests/compilation/test_tpu_compile_sites.py`, with
+  the reason. A function whose signature takes `*args` or `**kwargs` is never
+  dispatched directly; list it in that test's `THROUGH_DYNAMO`. The test
+  fails on any other `torch.compile` call that passes those three arguments.
 
 ## 4. Derive, don't declare
 
