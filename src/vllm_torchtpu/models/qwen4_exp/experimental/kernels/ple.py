@@ -134,18 +134,21 @@ def resident_lookup_raw(
         owned = (flat >= start) & (flat < start + local_rows)
         pos = jnp.cumsum(owned.astype(jnp.int32)) - 1
         count = pos[-1] + 1
-        slot = jnp.where(owned, pos, cap)
-        comp_ids = jnp.zeros((cap,), jnp.int32).at[slot].set(flat - start, mode="drop")
-        comp_src = (
-            jnp.full((cap,), rows, jnp.int32)
-            .at[slot]
-            .set(jnp.arange(rows, dtype=jnp.int32), mode="drop")
-        )
 
         def owned_only():
+            lanes = jnp.arange(rows, dtype=jnp.int32)
+            keep = owned & (pos < cap)
+            dest = jnp.where(keep, pos, cap + lanes)
+            comp_ids = (
+                jnp.zeros((cap + rows,), jnp.int32)
+                .at[dest]
+                .set(flat - start, unique_indices=True)[:cap]
+            )
             bits = compact_rows(table, comp_ids, head_dim=head_dim)
-            out = jnp.zeros((rows, head_dim), table.dtype)
-            return out.at[comp_src].set(bits, mode="drop")
+            safe_pos = jnp.where(keep, pos, 0)
+            return jnp.where(
+                owned[:, None], bits[safe_pos], jnp.zeros((), table.dtype)
+            )
 
         def masked():
             local = jnp.where(owned, flat - start, 0)

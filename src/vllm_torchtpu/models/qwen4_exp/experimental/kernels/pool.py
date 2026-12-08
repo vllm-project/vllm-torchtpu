@@ -56,7 +56,7 @@ WRITE_GROUP_ROWS = 32
 WRITE_GROUP_BYTES = 4 << 20
 
 
-def write_region(pool, values, ids, *, tok0=0):
+def write_region(pool, values, ids, *, tok0=0, interpret=False):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
 
     Each grid step stages a group of rows, starts all of their DMAs and then
@@ -66,9 +66,9 @@ def write_region(pool, values, ids, *, tok0=0):
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
     lanes = pool.shape[-1]
-    values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements))).reshape(
-        count, rows, lanes
-    )
+    if rows * lanes > elements:
+        values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements)))
+    values = values.reshape(count, rows, lanes)
     payload = tuple(pool.shape[2:])
     row_bytes = rows * lanes * values.dtype.itemsize
     group = max(1, min(count, WRITE_GROUP_ROWS, WRITE_GROUP_BYTES // row_bytes))
@@ -113,7 +113,101 @@ def write_region(pool, values, ids, *, tok0=0):
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={2: 0},
+        interpret=interpret,
     )(ids, values, pool)
+
+
+def write_region_window(
+    pool, extended, ids, *, state_len: int, tok0: int = 0, interpret=False
+):
+    """Write uniform-window checkpoints from ``extended`` ``[R, state_len + W, C]``."""
+    rows_req, ext_len, channels = extended.shape
+    token_count = ids.shape[0]
+    window = ext_len - state_len
+    assert token_count == rows_req * window
+    if token_count == 0:
+        return pool
+    elements = state_len * channels
+    ntok, rows = region_rows(pool, elements, extended.dtype)
+    assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
+    lanes = pool.shape[-1]
+    ch_rows = channels // lanes
+    assert channels % lanes == 0 and ch_rows % 8 == 0 and rows == state_len * ch_rows
+    payload = tuple(pool.shape[2:])
+    ext3 = extended.reshape(rows_req, ext_len * ch_rows, lanes)
+    depth = min(window, 4)
+
+    def kernel(indices, ext_ref, old, target):
+        r = pl.program_id(0)
+
+        def copy(*scratch):
+            *encoded, semaphores = scratch
+
+            def drain_slot(j: int):
+                slot = j % depth
+                b_prev = indices[r * window + j]
+
+                @pl.when(b_prev > 0)
+                def _w(*, slot=slot, b_prev=b_prev):
+                    pltpu.make_async_copy(
+                        encoded[slot],
+                        target.at[b_prev, pl.ds(tok0, ntok)],
+                        semaphores.at[slot],
+                    ).wait()
+
+            for j in range(window):
+                if j >= depth:
+                    drain_slot(j - depth)
+                slot = j % depth
+                block = indices[r * window + j]
+
+                @pl.when(block > 0)
+                def _s(*, j=j, slot=slot, block=block):
+                    src = ext_ref[0, pl.ds((j + 1) * ch_rows, rows)]
+                    typed_ldst.store_typed(encoded[slot], src)
+                    pltpu.make_async_copy(
+                        encoded[slot],
+                        target.at[block, pl.ds(tok0, ntok)],
+                        semaphores.at[slot],
+                    ).start()
+
+            for j in range(max(0, window - depth), window):
+                drain_slot(j)
+
+        pl.run_scoped(
+            copy,
+            *[pltpu.VMEM((ntok,) + payload, pool.dtype)] * depth,
+            pltpu.SemaphoreType.DMA((depth,)),
+        )
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(rows_req,),
+            in_specs=[
+                pl.BlockSpec((1, ext_len * ch_rows, lanes), lambda r, t: (r, 0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={2: 0},
+        interpret=interpret,
+        name="q38_ple_write_window",
+    )(ids, ext3, pool)
+
+
+def _can_write_window(
+    pool, state_len: int, channels: int, dtype=jnp.bfloat16
+) -> bool:
+    if wrdefer_depth():
+        return False
+    lanes = pool.shape[-1]
+    if channels % lanes or (channels // lanes) % 8:
+        return False
+    _, rows = region_rows(pool, state_len * channels, dtype)
+    return rows == state_len * (channels // lanes)
 
 
 def pooled_short_conv(
@@ -267,6 +361,11 @@ def uniform_cond_enabled() -> bool:
     return bool(envs.VLLM_TPU_PLE_UNIFORM_COND)
 
 
+def window_write_enabled() -> bool:
+    """VLLM_TPU_PLE_WINDOW_WRITE: direct extended-window checkpoint DMA."""
+    return bool(envs.VLLM_TPU_PLE_WINDOW_WRITE)
+
+
 def uniform_window_pred(starts: jax.Array, rows: int, window: int) -> jax.Array:
     """True iff every token sits in one of the L <= rows leading rows, each
     holding exactly ``window`` tokens."""
@@ -362,6 +461,67 @@ def pooled_short_conv_speculative(
             _note_uniform("cond", token_count, count, rows, window)
             pred = uniform_window_pred(starts, rows, window)
 
+            if window_write_enabled() and _can_write_window(
+                pool, state_len, channels, x.dtype
+            ):
+
+                def uniform_window(pool_arg):
+                    history = read_region(
+                        pool_arg,
+                        read_ids[:rows],
+                        elements=state_len * channels,
+                        dtype=jnp.bfloat16,
+                    ).reshape(rows, state_len, channels)
+                    output, extended, targets = _uniform_window_conv_extended(
+                        x,
+                        weight,
+                        history,
+                        starts[: rows + 1],
+                        ids[:rows],
+                        initial[:rows],
+                        ckpt_ids[:rows],
+                        windowed[:rows],
+                        dilation=dilation,
+                    )
+                    return (
+                        write_region_window(
+                            pool_arg,
+                            extended,
+                            targets,
+                            state_len=state_len,
+                        ),
+                        output,
+                    )
+
+                def stock_window(pool_arg):
+                    lengths = starts[1:] - starts[:-1]
+                    active = (ids > 0) & (lengths > 0)
+                    history = read_region(
+                        pool_arg,
+                        read_ids,
+                        elements=state_len * channels,
+                        dtype=jnp.bfloat16,
+                    ).reshape(count, state_len, channels)
+                    slots = jnp.where(
+                        active, jnp.arange(count, dtype=jnp.int32), -1
+                    )
+                    output, _final = short_conv(
+                        x,
+                        weight,
+                        history,
+                        starts,
+                        slots,
+                        initial,
+                        dilation=dilation,
+                        request_owned_history=True,
+                    )
+                    values, targets = token_checkpoints(
+                        x, history, starts, initial, active, ckpt_ids, windowed
+                    )
+                    return write_region(pool_arg, values, targets), output
+
+                return jax.lax.cond(pred, uniform_window, stock_window, pool)
+
             def uniform(_):
                 history = read_region(
                     pool,
@@ -440,6 +600,26 @@ def pooled_short_conv_speculative(
             history = read_region(
                 pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
             ).reshape(count, state_len, channels)
+            if window_write_enabled() and _can_write_window(
+                pool, state_len, channels, x.dtype
+            ):
+                output, extended, targets = _uniform_window_conv_extended(
+                    x,
+                    weight,
+                    history,
+                    starts,
+                    ids,
+                    initial,
+                    ckpt_ids,
+                    windowed,
+                    dilation=dilation,
+                )
+                return (
+                    write_region_window(
+                        pool, extended, targets, state_len=state_len
+                    ),
+                    output,
+                )
             output, values, targets = uniform_window_conv(
                 x,
                 weight,
@@ -543,10 +723,10 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     return values.reshape(token_count, -1), targets
 
 
-def uniform_window_conv(
+def _uniform_window_conv_extended(
     x, weight, history, starts, ids, initial, ckpt_ids, windowed, *, dilation
 ):
-    """``short_conv`` plus ``token_checkpoints`` for a uniform-window bucket."""
+    """``short_conv`` plus ``extended`` window state & targets for a uniform bucket."""
     token_count, channels = x.shape
     count, window = ckpt_ids.shape
     state_len = history.shape[1]
@@ -573,13 +753,26 @@ def uniform_window_conv(
     valid = (t < starts[-1]) & active[req]
     output = jnp.where(valid[:, None], output, 0)
 
-    values = jnp.stack(
-        [extended[:, j + 1 : j + 1 + state_len] for j in range(window)], axis=1
-    ).reshape(token_count, state_len * channels)
     win = windowed[req]
     write = valid & jnp.where(win, rel < window, rel == lengths[req] - 1)
     column = jnp.where(win, jnp.clip(rel, 0, window - 1), 0)
     targets = jnp.where(write, ckpt_ids[req, column], 0)
+    return output, extended, targets
+
+
+def uniform_window_conv(
+    x, weight, history, starts, ids, initial, ckpt_ids, windowed, *, dilation
+):
+    """``short_conv`` plus ``token_checkpoints`` for a uniform-window bucket."""
+    token_count, channels = x.shape
+    _count, window = ckpt_ids.shape
+    state_len = history.shape[1]
+    output, extended, targets = _uniform_window_conv_extended(
+        x, weight, history, starts, ids, initial, ckpt_ids, windowed, dilation=dilation
+    )
+    values = jnp.stack(
+        [extended[:, j + 1 : j + 1 + state_len] for j in range(window)], axis=1
+    ).reshape(token_count, state_len * channels)
     return output, values, targets
 
 
@@ -608,12 +801,12 @@ def wrdefer_depth() -> int:
     return int(envs.VLLM_TPU_PLE_WRDEFER or "0")
 
 
-def write_region(pool, values, ids, *, tok0=0):
+def write_region(pool, values, ids, *, tok0=0, interpret=False):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact."""
     depth = wrdefer_depth()
     if depth:
         return write_region_ring(pool, values, ids, tok0=tok0, depth=depth)
-    return _write_region_stock(pool, values, ids, tok0=tok0)
+    return _write_region_stock(pool, values, ids, tok0=tok0, interpret=interpret)
 
 
 def _note_wrdefer(count: int, ntok: int, depth: int) -> None:
@@ -648,9 +841,9 @@ def write_region_ring(pool, values, ids, *, tok0=0, depth=4):
         return pool
     depth = max(1, min(int(depth), count))
     lanes = pool.shape[-1]
-    values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements))).reshape(
-        count, rows, lanes
-    )
+    if rows * lanes > elements:
+        values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements)))
+    values = values.reshape(count, rows, lanes)
     payload = tuple(pool.shape[2:])
     _note_wrdefer(count, ntok, depth)
 

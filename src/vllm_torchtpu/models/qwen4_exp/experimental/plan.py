@@ -342,8 +342,10 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
         "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE",
         "VLLM_TPU_QSA_PREFILL_UNION_DOT16",
         "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE",
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT",
+        "VLLM_TPU_PLE_WINDOW_WRITE",
     ):
-        val = getattr(envs, flag)
+        val = getattr(envs, flag, False)
         if val:
             factors[flag] = val
     return factors

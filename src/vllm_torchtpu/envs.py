@@ -2747,6 +2747,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": env_bool(
         "VLLM_TPU_GDN_V3_SINGLE_LAUNCH", default=False
     ),
+    # PLE lookup: compact owned IDs into owned_pct% buffer before SparseCore gather.
+    "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
+    ),
+    # PLE pool: write uniform-window checkpoints directly from extended [R, S+W, C].
+    "VLLM_TPU_PLE_WINDOW_WRITE": env_bool(
+        "VLLM_TPU_PLE_WINDOW_WRITE", default=False
+    ),
 }
 
 

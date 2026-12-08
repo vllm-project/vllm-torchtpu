@@ -571,6 +571,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_WRDEFER": env_with_choices(
         "VLLM_TPU_PLE_WRDEFER", "0", ["0", "1", "2", "4", "8"]
     ),
+    "VLLM_TPU_PLE_WINDOW_WRITE": env_bool(
+        "VLLM_TPU_PLE_WINDOW_WRITE", default=False
+    ),
     "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8": env_bool(
         "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8", default=False
     ),
