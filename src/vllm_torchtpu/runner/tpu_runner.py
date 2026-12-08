@@ -6491,8 +6491,8 @@ class TPUModelRunner(GPUModelRunner):
         override would be skipped (the omni runner's
         `TPUARModelRunner.forward_model`, say).
         """
-        adapter = getattr(self, "model_adapter", None)
-        supports_pp = bool(getattr(adapter, "supports_pipeline_parallel", False))
+        adapter = self.model_adapter
+        supports_pp = adapter is not None and adapter.supports_pipeline_parallel
         pp_size = self.parallel_config.pipeline_parallel_size
         unsupported = []
         if type(self).forward_model is not TPUModelRunner.forward_model:
@@ -7025,7 +7025,7 @@ class TPUModelRunner(GPUModelRunner):
                     "profile_decode_query_lens"
                 )
             if through_handoff:
-                if not getattr(self.model_adapter, "supports_pipeline_parallel", False):
+                if not self.model_adapter.supports_pipeline_parallel:
                     raise NotImplementedError(
                         "A model adapter's dummy run does not support "
                         "through_handoff unless supports_pipeline_parallel is True"

@@ -785,25 +785,34 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "sized, expected",
+    "sized, pp_handoff, expected",
     [
         # None keeps the measured budget (7 GiB minus the 1 GiB reserve).
-        (None, 6),
-        # The adapter's number is the budget as is.
-        (5, 5),
-        (20, 20),
+        (None, 0, 6),
+        # With no PP hand-off reserve, the adapter's number is the budget as is.
+        (5, 0, 5),
+        (20, 0, 20),
+        # With a nonzero PP hand-off reserve (2 GiB; total reserves 3 GiB,
+        # leaving 4 GiB of the 7 GiB available), a larger adapter budget is
+        # capped while a smaller one keeps its own value.
+        (20, 2, 4),
+        (3, 2, 3),
     ],
 )
 def test_determine_available_memory_takes_the_model_adapter_budget(
-    monkeypatch, sized, expected
+    monkeypatch, sized, pp_handoff, expected
 ):
     """A model adapter that owns its cache may size it itself; its number
-    replaces the measured budget."""
+    replaces the measured budget, capped by remaining HBM when a PP hand-off
+    reserve is present."""
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
     )
     worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
-        kv_connector=utils.GBYTES, lora_slot_write=0, pp_handoff=0, routed_experts=0
+        kv_connector=utils.GBYTES,
+        lora_slot_write=0,
+        pp_handoff=pp_handoff * utils.GBYTES,
+        routed_experts=0,
     )
 
     class Adapter(ModelAdapter):
