@@ -346,6 +346,13 @@ TORCH_DTYPES = {
     "uint8": torch.uint8,
     "int8": torch.int8,
 }
+# Torch dtypes whose element holds several of the program's values along the
+# last axis (torch_tpu hands a float4_e2m1fn_x2 [..., n] to JAX as
+# float4_e2m1fn [..., 2 n]): the values an element holds.
+PACKED = {}
+if hasattr(torch, "float4_e2m1fn_x2"):
+    TORCH_DTYPES["float4_e2m1fn"] = torch.float4_e2m1fn_x2
+    PACKED[torch.float4_e2m1fn_x2] = 2
 
 
 def torch_dtype(dt: Any) -> torch.dtype:
@@ -1061,7 +1068,7 @@ class ProgramOp:
             if role == "pool":
                 li, what = det
                 t = pools[li][what]
-                if t.dtype != tdt or t.numel() != _numel(shp):
+                if t.dtype != tdt or _values(t) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(t.shape)} {t.dtype}, program {shp} {tdt}"
                     )
@@ -1092,7 +1099,7 @@ class ProgramOp:
                     "s2": "w2_weight_scale_inv",
                 }[what]
                 t = named[f"model.layers.{li}.mlp.experts.routed_experts.{key}"]
-                if t.dtype != tdt or t.numel() != _numel(shp):
+                if t.dtype != tdt or _values(t) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(t.shape)} {t.dtype}, program {shp} {tdt}"
                     )
@@ -1866,7 +1873,7 @@ class CutOp(ProgramOp):
             if role == "pool":
                 li, what = det
                 x = pools[li][what]
-                if x.dtype != tdt or x.numel() != _numel(shp):
+                if x.dtype != tdt or _values(x) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(x.shape)} {x.dtype}, step {shp} {tdt}"
                     )
@@ -1888,7 +1895,7 @@ class CutOp(ProgramOp):
                     "s2": "w2_weight_scale_inv",
                 }[what]
                 x = named[f"model.layers.{li}.mlp.experts.routed_experts.{key}"]
-                if x.dtype != tdt or x.numel() != _numel(shp):
+                if x.dtype != tdt or _values(x) != _numel(shp):
                     raise ValueError(
                         f"{n}: engine {tuple(x.shape)} {x.dtype}, step {shp} {tdt}"
                     )
@@ -1897,7 +1904,7 @@ class CutOp(ProgramOp):
                 # parameter, or the attention module's tensor, Serve.role)
                 li, src, _what = det
                 x = self._engine_source(src)
-                if x is None or x.dtype != tdt or x.numel() != _numel(shp):
+                if x is None or x.dtype != tdt or _values(x) != _numel(shp):
                     held = None if x is None else (tuple(x.shape), x.dtype)
                     raise ValueError(
                         f"{n}: the engine's {src} is {held}, the step takes {shp} {tdt}"
@@ -1923,7 +1930,7 @@ class CutOp(ProgramOp):
             if (
                 role in ("pool", "index", "expert", "engine")
                 and x is not None
-                and tuple(x.shape) != tuple(shp)
+                and _jax_shape(x) != tuple(int(v) for v in shp)
             ):
                 # The engine's tensor holds the step's elements in the step's
                 # order under another shape: the op reshapes it inside its
@@ -2545,7 +2552,7 @@ class CutOp(ProgramOp):
             for i, ((n, role, det, shp, tdt), a) in enumerate(
                 zip(self.roles, self.args)
             )
-            if a is not None and tuple(a.shape) != tuple(int(v) for v in shp)
+            if a is not None and _jax_shape(a) != tuple(int(v) for v in shp)
         }
 
         def placed(*a):
@@ -2569,10 +2576,8 @@ class CutOp(ProgramOp):
         )
         avals = []
         for (n, role, det, shp, tdt), a in zip(self.roles, self.args):
-            loc = tuple(a.shape) if a is not None else tuple(shp)
-            jdt = (
-                _np(torch.empty(0, dtype=tdt)).dtype if a is None else _np(a[:0]).dtype
-            )
+            loc = _jax_shape(a) if a is not None else tuple(shp)
+            jdt = _jax_dtype(tdt if a is None else a.dtype)
             avals.append(
                 jax.ShapeDtypeStruct(
                     (loc[0] * tp_ranks(),) + loc[1:], jdt, sharding=in_sharding
@@ -6052,8 +6057,30 @@ def check_bases(names: list[str], xs: list) -> None:
 
 def _fits(t: torch.Tensor | None, shp, dt: torch.dtype) -> bool:
     """Whether engine tensor `t` is the kernel's input of shape `shp` and
-    dtype `dt` in place (the same dtype and element count)."""
-    return t is not None and t.dtype == dt and t.numel() == _numel(shp)
+    dtype `dt` in place (the same dtype and count of values)."""
+    return t is not None and t.dtype == dt and _values(t) == _numel(shp)
+
+
+def _values(t: torch.Tensor) -> int:
+    """The program's values tensor `t` holds: its elements, times the values a
+    packed element holds (`PACKED`)."""
+    return t.numel() * PACKED.get(t.dtype, 1)
+
+
+def _jax_shape(t: torch.Tensor) -> tuple:
+    """Tensor `t`'s shape as JAX takes it: a packed dtype's last axis times the
+    values an element holds (`PACKED`)."""
+    shp = tuple(int(v) for v in t.shape)
+    k = PACKED.get(t.dtype, 1)
+    return shp[:-1] + (shp[-1] * k,) if k > 1 and shp else shp
+
+
+def _jax_dtype(dt: torch.dtype):
+    """The numpy (ml_dtypes) dtype JAX takes torch dtype `dt` as: a packed
+    float4_e2m1fn_x2 element's values as float4_e2m1fn."""
+    if PACKED.get(dt, 1) > 1:
+        return importlib.import_module("ml_dtypes").float4_e2m1fn
+    return _np(torch.empty(0, dtype=dt)).dtype
 
 
 def _numel(shp) -> int:
