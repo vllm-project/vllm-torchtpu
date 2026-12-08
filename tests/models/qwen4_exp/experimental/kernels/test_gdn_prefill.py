@@ -26,8 +26,8 @@ from vllm_torchtpu.models.qwen4_exp.experimental.gdn import prepare_gdn_input
 def test_qwen_prefill_then_decode_preserves_bf16_ssm_and_fp32_conv(tokens, monkeypatch):
     from vllm_torchtpu import envs
     from vllm_torchtpu.kernels import pool_adapters
-    from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
     from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import wrapper
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops import gdn_attention_op
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
 
