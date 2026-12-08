@@ -153,9 +153,10 @@ def replay_peer_group(
         from vllm.distributed.parallel_state import get_world_group
 
         group = get_world_group().cpu_group
-        fingerprint = _graph_fingerprint(graph)
-        if fingerprint is None:
-            return None
+        try:
+            fingerprint = _graph_fingerprint(graph)
+        except Exception:  # noqa: BLE001 - still join collective with None fp
+            fingerprint = None
         slot = int(os.environ.get("LOCAL_RANK", "0")) - envs.TPU_LOCAL_RANK_OFFSET
         host = os.uname().nodename
         mine = (dist.get_rank(), slot, host, fingerprint, rank_dir)
@@ -164,12 +165,14 @@ def replay_peer_group(
     except Exception as e:  # noqa: BLE001 - grouping is an optimization only
         logger.warning("[TpuCompilerAdaptor] peer grouping unavailable: %s", e)
         return None
+    if fingerprint is None:
+        return None
     peers = [
         (int(r), int(lr), rd)
         for item in gathered
         if item is not None
         for r, lr, h, fp, rd in (item,)
-        if h == host and fp == fingerprint
+        if fp is not None and h == host and fp == fingerprint
     ]
     peers.sort(key=lambda pair: pair[1])
     return peers or None

@@ -581,3 +581,209 @@ def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
     assert data["tier_ckpts"] == [6]
     assert data["union_attn"] == 6
     assert data["union_ckpt"] == 6
+
+
+def test_real_scheduler_get_num_new_matched_tokens_logs_prefix_lookup(monkeypatch):
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        _make_hashed_request,
+        _make_real_scheduler,
+        make_manager,
+        make_offload_key,
+        seed_host_entries,
+        seed_storage_entries,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_PREFIX_LOOKUP_LOG", "1")
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    store = FakeKVCacheStore()
+    manager = make_manager(store)
+    sched = _make_real_scheduler(manager, block_size=BS, hybrid=True)
+    req = _make_hashed_request("real-req", 4 * BS + 1, block_size=BS)
+    sched.on_new_request(req)
+    # Seed block 1 in host DRAM, block 2 in shared storage (both attention + state).
+    seed_host_entries(store, make_offload_key(req.block_hashes[1], 0))
+    seed_host_entries(store, make_offload_key(req.block_hashes[1], 1))
+    seed_storage_entries(store, make_offload_key(req.block_hashes[2], 0))
+    seed_storage_entries(store, make_offload_key(req.block_hashes[2], 1))
+
+    matched, _ = sched.get_num_new_matched_tokens(req, BS)
+    assert matched == 2 * BS
+    prefix_lines = [
+        json.loads(x.split(" ", 1)[1])
+        for x in lines
+        if x.startswith("prefix-lookup ")
+    ]
+    assert len(prefix_lines) == 1
+    data = prefix_lines[0]
+    assert data["req_id"] == "real-req"
+    assert data["local_tokens"] == BS
+    assert data["tier_tokens"] == 2 * BS
+    assert data["tier_attn"] == 3
+    assert data["tier_ckpts"] == [2, 3]
+
+
+def test_record_hbm_stores_per_group_presence_and_handles_mismatched_block_size(
+    monkeypatch,
+):
+    import torch
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+    from vllm.v1.request import Request
+
+    monkeypatch.setenv("VLLM_TPU_PREFIX_LOOKUP_LOG", "1")
+    for cls, name in (
+        (Scheduler, "add_request"),
+        (KVCacheManager, "get_computed_blocks"),
+    ):
+        monkeypatch.setattr(cls, name, getattr(cls, name))
+    lookup_log.patch_prefix_lookup_log()
+    init_none_hash(sha256)
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attn"],
+                FullAttentionSpec(
+                    block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["gdn"],
+                MambaSpec(
+                    block_size=BS,
+                    shapes=((2, 8),),
+                    dtypes=(torch.bfloat16,),
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ],
+    )
+    mgr = KVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=2048,
+        scheduler_block_size=BS,
+        hash_block_size=BS,
+        enable_caching=True,
+    )
+    tokens = list(range(3 * BS + 1))
+
+    def _req(rid: str):
+        return Request(
+            rid,
+            list(tokens),
+            SamplingParams(max_tokens=4),
+            None,
+            block_hasher=get_request_block_hasher(BS, sha256),
+        )
+
+    r1 = _req("hbm-1")
+    pool = mgr.block_pool
+    attn_blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(r1, attn_blocks, 0, 2, BS, 0)
+    pool.free_blocks(attn_blocks)
+    state_blocks = pool.get_new_blocks(2)
+    pool.cache_full_blocks(r1, state_blocks, 0, 2, BS, 1)
+    pool._maybe_evict_cached_block(state_blocks[0])
+    pool.free_blocks(state_blocks)
+    mgr.new_step_starts()
+
+    r2 = _req("hbm-2")
+    mgr.get_computed_blocks(r2)
+    attn, ckpt = getattr(r2, lookup_log._HBM_ATTR)
+    assert attn == [True, True, False]
+    assert ckpt == [False, True, False]
+
+    # When a group's block_size differs from hash_block_size, record_hbm
+    # stores (None, None).
+    r3 = _req("hbm-mismatch")
+    monkeypatch.setattr(
+        mgr.coordinator.single_type_managers[0],
+        "block_size",
+        BS * 2,
+    )
+    mgr.get_computed_blocks(r3)
+    assert getattr(r3, lookup_log._HBM_ATTR) == (None, None)
+
+
+def test_log_lookup_tier_classes_presence_runs_and_class_of(monkeypatch):
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    attn_spec, state_spec = object.__new__(FullAttentionSpec), object.__new__(MambaSpec)
+    configs = [
+        NS(group_idx=0, tokens_per_chunk=BS, kv_cache_spec=attn_spec),
+        NS(group_idx=1, tokens_per_chunk=BS, kv_cache_spec=state_spec),
+    ]
+    # Attention class holds blocks {1, 2, 4, 5} (gap at 3); state class holds {2, 5}.
+    attn_held = {"a1", "a2", "a4", "a5"}
+    state_held = {"s2", "s5"}
+
+    def _class_mgr(held):
+        def _hrp(ks):
+            n = 0
+            for k in ks:
+                if k in held:
+                    n += 1
+                else:
+                    break
+            return n
+
+        return NS(host_resident_prefix=_hrp)
+
+    attn_mgr = _class_mgr(attn_held)
+    state_mgr = _class_mgr(state_held)
+    tiered_mgr = NS(
+        classes=[
+            NS(name="attn", groups=(0,), per_checkpoint=False),
+            NS(name="state", groups=(1,), per_checkpoint=True),
+        ],
+        managers=[attn_mgr, state_mgr],
+        class_of=lambda k: 0 if k.startswith("a") else 1,
+    )
+    # Verify is_key_host_resident dispatches via class_of / managers.
+    assert lookup_log.is_key_host_resident(tiered_mgr, "a1")
+    assert not lookup_log.is_key_host_resident(tiered_mgr, "a3")
+    assert lookup_log.is_key_host_resident(tiered_mgr, "s5")
+    assert not lookup_log.is_key_host_resident(tiered_mgr, "s4")
+
+    sched = NS(
+        config=NS(kv_group_configs=configs),
+        _raiden_manager=tiered_mgr,
+        _req_status={
+            "r": NS(
+                group_states=(
+                    NS(offload_keys=[f"a{i}" for i in range(6)]),
+                    NS(offload_keys=[f"s{i}" for i in range(6)]),
+                )
+            )
+        },
+    )
+    req = NS(
+        request_id="r",
+        num_tokens=6 * BS + 1,
+        shared_prefix_boundary=0,
+        _tpu_hbm_lookup=([True, False, False, False, False, False], [False] * 6),
+    )
+    lookup_log.log_lookup(sched, req, local_tokens=BS, tier_tokens=2 * BS)
+    assert len(lines) == 1
+    data = json.loads(lines[0].split(" ", 1)[1])
+    assert data["tier_class"] == {"attn": 3, "state": [3, 6]}
+    assert data["tier_runs"] == {"attn": [[1, 3], [4, 6]]}

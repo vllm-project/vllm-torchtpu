@@ -52,7 +52,7 @@ def _clean_env(monkeypatch):
         "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("QWEN4_EXP_HOST_TIER_POLICY", "victim")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_POLICY", "victim")
     monkeypatch.setenv("VLLM_TPU_OFFLOAD_TELEMETRY_S", "0")
 
 
@@ -164,7 +164,6 @@ class _Harness:
             "_mamba_block_aligned_split",
             Scheduler._mamba_block_aligned_split,
         )
-        monkeypatch.setattr(prompt_tail, "_BOUND", {})
         if unit:
             monkeypatch.setenv("VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT", str(unit))
             prompt_tail.patch_prompt_tail_split()
@@ -644,3 +643,118 @@ def test_l3b_split_stop_rules_and_validation(monkeypatch):
     monkeypatch.setenv(prompt_tail.ENV, "100")
     with pytest.raises(ValueError, match="must be one of"):
         prompt_tail.unit()
+
+
+def test_prompt_tail_f0_lora_salt_and_mm_isolation(monkeypatch):
+    from vllm.v1.request import RequestStatus
+
+    h = _Harness(monkeypatch, unit=128)
+    tokens = list(range(1, 1001))  # f=0, t=896
+
+    # Request A with LoRA "lora-a" and cache_salt "s1" saves a tail at f=0.
+    ra = h.request("ra", tokens)
+    ra.lora_request = NS(lora_name="lora-a")
+    ra.cache_salt = "s1"
+    h.kvm.new_step_starts()
+    h.sched.on_new_request(ra)
+    h.prefill(ra, 0)
+    ra.status = RequestStatus.FINISHED_STOPPED
+    h.sched.request_finished(ra)
+    h.kvm.free(ra)
+    assert h.tail.counts["tail_stored"] == 1
+
+    # Request B with different LoRA / cache_salt must NOT match A's record.
+    rb = h.request("rb", tokens)
+    rb.lora_request = NS(lora_name="lora-b")
+    rb.cache_salt = "s1"
+    h.sched.on_new_request(rb)
+    assert h.tail.extend(h.sched, h.sched._req_status["rb"], 0) == 0
+
+    rc = h.request("rc", tokens)
+    rc.lora_request = NS(lora_name="lora-a")
+    rc.cache_salt = "s2"
+    h.sched.on_new_request(rc)
+    assert h.tail.extend(h.sched, h.sched._req_status["rc"], 0) == 0
+
+    # Same LoRA + cache_salt matches, unless mm_features overlaps [0, 896).
+    rd = h.request("rd", tokens)
+    rd.lora_request = NS(lora_name="lora-a")
+    rd.cache_salt = "s1"
+    h.sched.on_new_request(rd)
+    assert h.tail.extend(h.sched, h.sched._req_status["rd"], 0) == 896
+
+    re_mm = h.request("re-mm", tokens)
+    re_mm.lora_request = NS(lora_name="lora-a")
+    re_mm.cache_salt = "s1"
+    re_mm.mm_features = [NS(mm_position=NS(offset=100, length=16))]
+    h.sched.on_new_request(re_mm)
+    assert h.tail.extend(h.sched, h.sched._req_status["re-mm"], 0) == 0
+
+
+@pytest.mark.parametrize("mode", ["store_fails", "aborted"])
+def test_prompt_tail_failure_and_abort_return_free_blocks(monkeypatch, mode):
+    from vllm.v1.request import RequestStatus
+
+    h = _Harness(monkeypatch, unit=128)
+    baseline_free = h.kvm.block_pool.get_num_free_blocks()
+    tokens = list(range(1, 1001))  # f=0, t=896
+    req = h.request(f"r-{mode}", tokens)
+    h.kvm.new_step_starts()
+    h.sched.on_new_request(req)
+    h.prefill(req, 0)
+    assert h.tail.counts["tail_captures"] == 1
+
+    if mode == "store_fails":
+        monkeypatch.setattr(h.sched, "_tail_store", lambda keys, blocks: False)
+        req.status = RequestStatus.FINISHED_STOPPED
+    else:
+        req.status = RequestStatus.FINISHED_ABORTED
+
+    h.sched.request_finished(req)
+    h.kvm.free(req)
+    if mode == "store_fails":
+        assert h.tail.counts["tail_store_failed"] == 1
+        assert len(h.tail.poisoned) == 1
+    else:
+        assert h.tail.counts["tail_capture_skipped"] == 1
+
+    # Capture blocks are deferred for min_age ticks and returned to the pool.
+    for _ in range(h.tail.min_age):
+        h.tail.plan_capture(h.sched, NS(num_scheduled_tokens={}))
+    assert h.kvm.block_pool.get_num_free_blocks() == baseline_free
+
+
+def test_patch_prompt_tail_split_uses_scheduler_block_size_under_pcp(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_torchtpu.offload import prompt_tail
+
+    monkeypatch.setenv(prompt_tail.ENV, "128")
+    prompt_tail.patch_prompt_tail_split()
+
+    # Hybrid PCP (pcp=2): cache_config.block_size is rank-local physical 1600,
+    # while self.block_size is logical 3200. For N=4850, split_stop(4850, 128, 3200)
+    # is 4736, whereas split_stop(4850, 128, 1600) would wrongly be 0.
+    me = NS(
+        cache_config=NS(block_size=1600),
+        block_size=3200,
+        use_eagle_block_drop=False,
+        hash_block_size=3200,
+        mamba_has_prefill_checkpoint_blocks=False,
+        max_num_scheduled_tokens=16_384,
+        scheduler_config=NS(long_prefill_token_threshold=0),
+        mamba_partial_cache_hit=False,
+        mamba_shared_prefix_checkpoint=False,
+        mamba_prefill_checkpoint_alignment=None,
+        num_prefill_lookahead=1,
+        num_hash_lookahead_tokens=0,
+        connector=None,
+    )
+    req = NS(
+        num_prompt_tokens=4850,
+        num_computed_tokens=3200,
+        num_tokens=4850,
+        shared_prefix_boundary=0,
+    )
+    n = Scheduler._mamba_block_aligned_split(me, req, 1650, 0, 0)
+    assert 3200 + n == 4736

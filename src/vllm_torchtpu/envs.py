@@ -666,27 +666,6 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
     return _get_positive_int_or_none_env
 
 
-def _get_offload_tier_policy() -> str:
-    """Resolve ``VLLM_TPU_OFFLOAD_TIER_POLICY`` with fallback to the deprecated
-    ``QWEN4_EXP_HOST_TIER_POLICY`` alias."""
-    value = os.environ.get("VLLM_TPU_OFFLOAD_TIER_POLICY")
-    source = "VLLM_TPU_OFFLOAD_TIER_POLICY"
-    if value is None or value.strip() == "":
-        legacy = os.environ.get("QWEN4_EXP_HOST_TIER_POLICY", "")
-        if legacy.strip() != "":
-            value = legacy
-            source = "QWEN4_EXP_HOST_TIER_POLICY"
-        else:
-            return "write_through"
-    normalized = value.strip().lower()
-    choices = ("write_through", "victim")
-    if normalized not in choices:
-        raise ValueError(
-            f"Invalid value '{value}' for {source}. Valid options: {list(choices)}."
-        )
-    return normalized
-
-
 environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 MoE at TP > 1: reduce-scatter the attention output, run the
     # post-attention norm and router gate on the token shard, and fold the
@@ -1609,9 +1588,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
     # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
     # scan-resistant Segmented LRU on attention (token-block) classes / flat
-    # store. "slru_all": SLRU on all classes (state checkpoints require 2 reuse
-    # hits to promote so single-line turn-t checkpoints stay in probation).
-    # 100% lossless; requires no custom tpu_sync wheel. Host-only.
+    # store. "slru_all": SLRU on all classes (with per-class host tiers, state
+    # checkpoints require 2 reuse hits to promote; on a flat store, both enable
+    # the single SLRU tracker). 100% lossless; requires no custom tpu_sync wheel.
+    # Host-only.
     "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_with_choices(
         "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
         "",
@@ -1647,8 +1627,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED", default=False
     ),
-    # Compact prompt-end tail records in the host tier (128 or 640 token unit;
-    # empty disables L3-b). Host-only.
+    # Stop a prefill chunk at the prompt's last u-token boundary (128 or 640)
+    # and store the recurrent state there in the Raiden host tier as a compact
+    # prompt-tail record, so a later prompt with the same prefix resumes past
+    # the last full block. Empty disables prompt-tail records. Host-only.
     "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT": lambda: os.getenv(
         "VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT", ""
     ).strip(),
@@ -1662,9 +1644,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_OFFLOAD_DIVERGENT_HITS", default=False
     ),
     # Host-tier store policy for the Raiden offloading connector ("write_through"
-    # or "victim"). Checks VLLM_TPU_OFFLOAD_TIER_POLICY first and falls back to
-    # the deprecated QWEN4_EXP_HOST_TIER_POLICY alias. Host-only.
-    "VLLM_TPU_OFFLOAD_TIER_POLICY": _get_offload_tier_policy,
+    # or "victim"). Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_POLICY",
+        "write_through",
+        ["write_through", "victim"],
+        case_sensitive=False,
+    ),
     # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N
     # blocks per pool from the head of the free queue, stores them without
     # waiting, and holds them out of the free queue and prefix cache until each
@@ -2057,8 +2043,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_VPS_TOPK_KEYS": env_bool("VLLM_TPU_VPS_TOPK_KEYS", default=False),
     # "1": the VPS fallback verify's glue gathers run packed (one candidate-row
     # gather, one parameter gather per index vector, int32 flag math and
-    # accept-length sums); bitwise identical. Also in the megakernel registry
-    # (HXSMALL armed line).
+    # accept-length sums); bitwise identical.
     "VLLM_TPU_HXS_VERIFY_FUSE": env_with_choices(
         "VLLM_TPU_HXS_VERIFY_FUSE", "0", ["0", "1"]
     ),
@@ -2078,13 +2063,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_L4_VPS_STATS_ASYNC": env_bool(
         "VLLM_TPU_L4_VPS_STATS_ASYNC", default=False
     ),
-    # Precompile only the served VPS verify path (at its in-range fallback
-    # width) during rejection-sampler warmup. Host-only.
+    # Precompile only the served VPS verify path (at its in-range F=0 width)
+    # during rejection-sampler warmup; non-VPS or F>0 paths compile lazily if
+    # encountered at serving time.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY": env_bool(
         "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY", default=False
     ),
-    # Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap).
-    # Host-only.
+    # Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap);
+    # request buckets above the cap compile lazily if encountered at serving time.
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS": env_nonnegative_int(
         "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS", 0
     ),
@@ -2157,8 +2143,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_FAST_COMPILED_CALL": env_bool(
         "VLLM_TPU_FAST_COMPILED_CALL", default=False
     ),
-    # Memoize fast-call cache entry per argument signature ("", "1", or "check").
-    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Memoize fast-call cache entry per argument signature ("", "0", "1", or "check").
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_with_choices(
+        "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+        "",
+        ["", "0", "1", "check", "false", "off", "no"],
+        case_sensitive=False,
+    ),
     # Compile eligible helpers without Dynamo's GLOBAL_STATE guard.
     "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
         "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
@@ -2293,32 +2284,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
     # Worker CPU pinning mode ("off", "numa", "slice", or "core") + reserve cores
     # + skip CPUs + NUMA page migration + IRQ dump + probe.
-    "VLLM_TPU_CPU_PIN": lambda: os.getenv("VLLM_TPU_CPU_PIN", "off").strip().lower()
-    or "off",
+    "VLLM_TPU_CPU_PIN": env_with_choices(
+        "VLLM_TPU_CPU_PIN", "off", ["off", "numa", "slice", "core"]
+    ),
     "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
     # Pin EngineCore and API-server processes to the cores worker slices leave
     # free under VLLM_TPU_CPU_PIN=slice ("off", "reserved", or "reserved:<node>").
-    "VLLM_TPU_CPU_PIN_ENGINE": lambda: os.getenv(
-        "VLLM_TPU_CPU_PIN_ENGINE", "off"
-    ).strip()
-    or "off",
+    "VLLM_TPU_CPU_PIN_ENGINE": env_str("VLLM_TPU_CPU_PIN_ENGINE", "off"),
     # Move each pinned worker's private pages to its chip's NUMA node
     # (migrate_pages) and prefer that node for the step thread's new
     # allocations (worker/cpu_pinning.py, default off).
     "VLLM_TPU_CPU_PIN_MIGRATE": env_bool("VLLM_TPU_CPU_PIN_MIGRATE", default=False),
     # CPU list (e.g. "0", "0-23") whose physical cores are omitted from worker
     # slices and the engine reserve while keeping each slice's size.
-    "VLLM_TPU_CPU_PIN_SKIP_CPUS": lambda: os.getenv(
-        "VLLM_TPU_CPU_PIN_SKIP_CPUS", ""
-    ),
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS": env_str("VLLM_TPU_CPU_PIN_SKIP_CPUS", ""),
     # Rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64) every N s
     # (0 = off). Read-only, log-only.
-    "VLLM_TPU_CPU_IRQ_DUMP_S": lambda: max(
-        0.0, float(os.getenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0") or 0)
-    ),
-    "VLLM_TPU_CPU_PROBE_S": lambda: max(
-        0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
-    ),
+    "VLLM_TPU_CPU_IRQ_DUMP_S": env_nonnegative_float("VLLM_TPU_CPU_IRQ_DUMP_S", 0.0),
+    "VLLM_TPU_CPU_PROBE_S": env_nonnegative_float("VLLM_TPU_CPU_PROBE_S", 0.0),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False

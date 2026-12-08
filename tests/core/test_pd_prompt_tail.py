@@ -111,6 +111,10 @@ class TestEngineCoreTrimming:
         # Penalty set
         nrd_pen = _make_nrd(presence_penalty=0.5)
         assert pd_prompt_tail.eligible(nrd_pen) is False
+        # thinking_token_budget set
+        nrd_think = _make_nrd()
+        nrd_think.sampling_params.thinking_token_budget = 64
+        assert pd_prompt_tail.eligible(nrd_think) is False
         # Resumed request with generated output tokens
         nrd_resumed = _make_nrd(extra_output=3)
         assert pd_prompt_tail.eligible(nrd_resumed) is False
@@ -128,12 +132,60 @@ class TestEngineCoreTrimming:
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "0")
         assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "8")
-        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
+        with pytest.raises(ValueError, match="VLLM_TPU_PD_PROMPT_TAIL"):
+            pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg)
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
         assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
         cfg.kv_transfer_config.kv_role = "kv_consumer"
+        cfg.model_config.logits_processors = [object()]
+        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
+        cfg.model_config.logits_processors = None
         cfg.speculative_config = SimpleNamespace(method="ngram")
         assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is False
+
+    def test_patch_installs_wrapper_and_is_idempotent(self, monkeypatch):
+        from vllm.v1.core.sched import output as sched_output
+
+        cls = sched_output.NewRequestData
+        orig_from_request = cls.__dict__["from_request"]
+        monkeypatch.setattr(cls, "from_request", orig_from_request)
+        monkeypatch.delattr(cls, "_tpu_prompt_tail_patch", raising=False)
+        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
+
+        cfg = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+            model_config=SimpleNamespace(logits_processors=None),
+            speculative_config=None,
+        )
+        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is True
+        assert getattr(cls, "_tpu_prompt_tail_patch", False) is True
+        wrapped = cls.__dict__["from_request"]
+
+        # Second call is idempotent and does not wrap again.
+        assert pd_prompt_tail.patch_new_request_data_for_prompt_tail(cfg) is True
+        assert cls.__dict__["from_request"] is wrapped
+
+        # Driving NewRequestData.from_request returns a PromptTail for an
+        # eligible request.
+        from vllm.sampling_params import SamplingParams
+
+        req = SimpleNamespace(
+            request_id="req-wrap",
+            prompt_token_ids=list(range(1000, 1200)),
+            mm_features=[],
+            sampling_params=SamplingParams(max_tokens=16),
+            pooling_params=None,
+            lora_request=None,
+            prompt_embeds=None,
+            num_computed_tokens=180,
+            prefill_token_ids=list(range(1000, 1200)),
+            prompt_is_token_ids=None,
+            replay_start=0,
+        )
+        nrd = cls.from_request(req, ([1, 2],), req.prefill_token_ids)
+        assert isinstance(nrd.prompt_token_ids, PromptTail)
+        assert nrd.prompt_token_ids.start == 116
+        assert len(nrd.prompt_token_ids) == 200
 
 
 class TestWorkerPreparationAndStaging:
@@ -148,6 +200,9 @@ class TestWorkerPreparationAndStaging:
         check_admissible(nrd_ok, 180, "eagle3")
         with pytest.raises(PromptTailError, match="ngram"):
             check_admissible(nrd_ok, 180, "ngram")
+        nrd_ok.sampling_params.thinking_token_budget = 0
+        with pytest.raises(PromptTailError, match="thinking_token_budget"):
+            check_admissible(nrd_ok, 180, "eagle3")
 
     def test_runner_prepare_prompt_tails_and_add_request_wrapper(self, monkeypatch):
         class _FakeBatch:

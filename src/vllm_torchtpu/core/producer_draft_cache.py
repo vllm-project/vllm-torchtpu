@@ -652,7 +652,9 @@ def update_state_after_alloc_e(
 
     num_locally_computed_tokens = req_status.num_locally_computed_tokens
     num_cached_tokens = num_locally_computed_tokens + num_external_tokens
-    assert req_status.partial_tail_boundary is None
+    partial_tail_boundary = req_status.partial_tail_boundary
+    tail = sched.__dict__.get("_tail")
+    assert partial_tail_boundary is None or tail is not None
     draft = set(draft_tier_config_indices(sched))
     d_start, d_end = getattr(request, TIER_ATTR, None) or (
         num_cached_tokens,
@@ -698,8 +700,23 @@ def update_state_after_alloc_e(
         if num_pending_gpu_blocks:
             start_chunk_idx = load_start_gpu_block_idx // sched.config.blocks_per_chunk
             end_chunk_idx = num_chunks
+            tail_key = None
+            if partial_tail_boundary is not None and hi % tokens_per_chunk:
+                tail_key = tail.boundary_key(
+                    request.request_id, group_config.group_idx, partial_tail_boundary
+                )
+                assert tail_key is not None and hi <= partial_tail_boundary, (
+                    hi,
+                    partial_tail_boundary,
+                )
+                end_chunk_idx -= 1
             assert len(offload_keys) >= end_chunk_idx
-            group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
+            group_keys_to_load = list(offload_keys[start_chunk_idx:end_chunk_idx])
+            if tail_key is not None:
+                req_status.req_context.set_offload_key_position(
+                    tail_key, partial_tail_boundary
+                )
+                group_keys_to_load.append(tail_key)
             keys_to_load.extend(group_keys_to_load)
             if isinstance(group_config.kv_cache_spec, osched.MambaSpec):
                 req_status.load_key_ranges.extend(

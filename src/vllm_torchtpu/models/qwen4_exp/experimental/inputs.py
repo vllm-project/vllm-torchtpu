@@ -25,7 +25,6 @@ import torch
 from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
-from vllm_torchtpu import envs as top_envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -40,6 +39,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch imp
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
@@ -527,7 +527,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
             and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
-            and top_envs.VLLM_TPU_L6_ADAPT_CARRY.strip().lower() in ("", "0", "off")
+            and not _adapt_carry.on()
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
@@ -675,8 +675,6 @@ class Qwen4ExpAdapter(ModelAdapter):
 
         if self.__dict__.get("_host_ple") is not None:
             ple_offload.clear_host_ids()
-
-        from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 
         if _adapt_carry.on():
             adc_out = _adapt_carry.adapter_prepare(self, snapshot)

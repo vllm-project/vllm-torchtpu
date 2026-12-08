@@ -103,6 +103,7 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_bucket_filter", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
@@ -143,8 +144,10 @@ PATCHES = (
     # off by default).
     Patch("vllm_torchtpu:_patch_vllm_qsa_dcp_fine_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
-    # L3-b prompt-tail chunk stop (inert unless VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT).
+    # Prompt-tail chunk stop (inert unless VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT).
     Patch("vllm_torchtpu.offload.prompt_tail:patch_prompt_tail_split", _ENGINE),
+    # Host-tier sidecar launcher (inert unless Q38X2_REGISTRY_PORT / Q38X2_NODES).
+    Patch("vllm_torchtpu.offload.tier_x2_sidecar:start_sidecar", ("engine_core",)),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_fine_prefix_alignment", _ENGINE),
@@ -168,7 +171,7 @@ PATCHES = (
     Patch("vllm_torchtpu.core.kv_load_pacing:patch_kv_load_pacing", _ENGINE),
     Patch(
         "vllm_torchtpu.core.prefix_cache_policy:patch_demote_stale_checkpoints",
-        ("engine_core",),
+        _ENGINE,
     ),
     Patch(
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",

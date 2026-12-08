@@ -56,6 +56,14 @@ CHECK = "VLLM_TPU_L6_ENGINE_ALLOC_FAST_CHECK"
 def lever(monkeypatch):
     """Lever on (uniform) unless a test sets it otherwise; module state restored
     after."""
+    from vllm.v1.engine.core import EngineCore
+
+    orig_km_init = KVCacheManager.__init__
+    orig_km_flag = getattr(KVCacheManager, "_q38_engalloc_patch", None)
+    orig_ec_init = EngineCore.__init__
+    orig_ec_flag = getattr(EngineCore, "_q38_engalloc_patch", None)
+    orig_applied = set(patch_registry._applied)
+
     for k in list(os.environ):
         if k.startswith("VLLM_TPU_L6_") or k in (
             "VLLM_TPU_HOST_AB_PERIOD_MS",
@@ -65,12 +73,22 @@ def lever(monkeypatch):
     monkeypatch.setenv(ENV, "1")
     l6_ab._resolve()
     ea_mod._INSTANCES.clear()
-    yield monkeypatch
-    for k in list(os.environ):
-        if k.startswith("VLLM_TPU_L6_"):
-            monkeypatch.delenv(k, raising=False)
-    l6_ab._resolve()
-    ea_mod._INSTANCES.clear()
+    try:
+        yield monkeypatch
+    finally:
+        for k in list(os.environ):
+            if k.startswith("VLLM_TPU_L6_"):
+                monkeypatch.delenv(k, raising=False)
+        l6_ab._resolve()
+        ea_mod._INSTANCES.clear()
+        KVCacheManager.__init__ = orig_km_init
+        if hasattr(KVCacheManager, "_q38_engalloc_patch"):
+            KVCacheManager._q38_engalloc_patch = bool(orig_km_flag)
+        EngineCore.__init__ = orig_ec_init
+        if hasattr(EngineCore, "_q38_engalloc_patch"):
+            EngineCore._q38_engalloc_patch = bool(orig_ec_flag)
+        patch_registry._applied.clear()
+        patch_registry._applied.update(orig_applied)
 
 
 def _specs(kind):
@@ -1093,7 +1111,7 @@ def test_engine_core_hook_flushes_counts_and_begins_the_step(lever):
     assert ea_mod.install_engine_core(core)
     assert not ea_mod.install_engine_core(core)  # idempotent
     assert core.scheduler.schedule() == "out"
-    assert calls == [True] and l6_ab._state["role"] == "engine_core"
+    assert calls == [True] and l6_ab._role_state("engine_core")["role"] == "engine_core"
     core.scheduler.schedule()  # flushes the first call's counts into the window
     clock["t"] += 21000 * 1_000_000
     # next 20 s uniform log window: the line carries the counts
@@ -1188,3 +1206,19 @@ def test_install_skips_without_error_when_kv_decode_fast_path_installed(lever):
     assert ea_mod.install(m) is None
     assert not errs and not infos
     assert any("VLLM_TPU_KV_DECODE_FAST_PATH" in msg for msg in warns)
+
+
+def test_engine_core_and_worker_begin_step_are_isolated_in_single_process(lever):
+    """In a single-process (uni) executor, engine_core and worker both call
+    l6_ab.begin_step(); each role must keep its own step_seq and step count."""
+    lever.setenv(ENV, "1")
+    lever.setenv("VLLM_TPU_L6_DECODE_CARRY", "1")
+    l6_ab._resolve()
+
+    for expected_step in range(1, 5):
+        l6_ab.begin_step("engine_core")
+        l6_ab.begin_step("worker")
+        assert l6_ab.step_seq("worker") == expected_step
+        assert l6_ab.step_seq("engine_core") == expected_step
+        assert l6_ab.on("engalloc") is True
+        assert l6_ab.on("carry") is True

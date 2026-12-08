@@ -840,9 +840,9 @@ def test_async_rejections_seed_only_at_actual_state_crossing(
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
-        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([rejected]),
         wait_for_copy=lambda: sampled,
     )
@@ -872,9 +872,9 @@ def test_async_state_seed_away_from_boundary_does_not_wait():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
-        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([3]),
         wait_for_copy=unexpected_wait,
     )
@@ -895,9 +895,9 @@ def test_async_state_seed_uses_previous_request_order():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a"), (1, None, 0, "b")],
         req_id_to_index_copy={"a": 0, "b": 1},
         num_draft_per_req={0: 3, 1: 3},
-        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1], [77, 88, 99, 11]]),
     )
     before = fake.input_batch.num_computed_tokens_cpu.copy()
@@ -920,9 +920,9 @@ def test_async_state_seed_can_return_to_previous_column_after_rejection():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
-        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1]]),
     )
     _collect(fake, _sched({"a": 1}))
@@ -948,9 +948,9 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
     fake.scheduler_config = SimpleNamespace(async_scheduling=True)
     fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "a")],
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
-        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11]]),
     )
     _collect(fake, _sched({"a": 4}))
@@ -1108,3 +1108,34 @@ def test_precompile_mamba_rollback_helpers_warms_spec_seed_rows(monkeypatch):
 
     runner._precompile_mamba_rollback_helpers()
     assert warmed == [((8, 7), 2), ((32, 7), 2), ((128, 7), 2)]
+
+
+def test_async_correction_handles_multi_chunk_padded_previous_step():
+    """The rejection correction indexes the previous step's draft map and
+    sampled copy by the unpadded `request_seq_lens` row rather than the padded
+    `req_id_to_index_copy` position, so multi-chunk and bucketed previous steps
+    are corrected accurately."""
+    fake, _ = _make_self(
+        ["a"],
+        [383],
+        [[[5, 6, 7, 8, 9]]],
+        state_pos={"a": 0},
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=torch.zeros(NUM_BLOCKS, dtype=torch.int32),
+    )
+    fake.scheduler_config = SimpleNamespace(async_scheduling=True)
+    fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    # Chunk 0 had 1 real request ("z", row 0) padded to 4 rows, so "a" in
+    # chunk 1 has padded index 4 in `req_id_to_index_copy` but unpadded row 1
+    # in `request_seq_lens`, `num_draft_per_req`, and the trimmed sampled copy.
+    # All 3 drafts for "a" were rejected -> end_position stays in column 0.
+    fake._pre_async_results = SimpleNamespace(
+        request_seq_lens=[(0, None, 0, "z"), (1, None, 0, "a")],
+        req_id_to_index_copy={"z": 0, "a": 4},
+        num_draft_per_req={0: 3, 1: 3},
+        wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11], [77, -1, -1, -1]]),
+    )
+    _collect(fake, _sched({"a": 4}))
+    assert fake._mamba_state_pos["a"] == 0
+    assert fake._pending_mamba_state_copies == []

@@ -54,7 +54,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 POLICY_ENV = "VLLM_TPU_OFFLOAD_TIER_POLICY"
-LEGACY_POLICY_ENV = "QWEN4_EXP_HOST_TIER_POLICY"
 POLICIES = ("write_through", "victim")
 
 
@@ -178,7 +177,10 @@ def _patch_free_queue_stamps() -> None:
     for name in ("append", "append_n", "prepend_n"):
         orig = FreeKVCacheBlockQueue.__dict__.get(name)
         if orig is None:
-            continue
+            raise RuntimeError(
+                f"FreeKVCacheBlockQueue.{name} not found; cannot install "
+                "victim free-queue stamp"
+            )
 
         def wrapped(self, arg, _orig=orig, _many=name != "append"):
             out = _orig(self, arg)

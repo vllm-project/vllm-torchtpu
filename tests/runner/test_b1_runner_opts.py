@@ -19,6 +19,7 @@ import gc
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
@@ -147,16 +148,20 @@ class TestPamIncr:
             if not orig_patched and hasattr(BlockTable, pam_incr._PATCH_FLAG):
                 delattr(BlockTable, pam_incr._PATCH_FLAG)
 
-    def test_qwen_metadata_delegates_to_pam_incr_and_updates_upload_reuse(
+    def test_pam_incr_rejects_stage_inc_combination(self, monkeypatch):
+        monkeypatch.setenv("VLLM_TPU_PAM_INCR", "1")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_STAGE_INC", "1")
+        with pytest.raises(ValueError, match="VLLM_TPU_BLOCK_TABLE_STAGE_INC"):
+            pam_incr.patch_pam_incr()
+
+    def test_pam_incr_updates_upload_reuse_cache_when_extra_args_passed(
         self, monkeypatch
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
-            metadata as qwen_md,
-        )
-
         monkeypatch.setenv("VLLM_TPU_PAM_INCR", "1")
-        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", "1")
-        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_PACK_DELTA", "1")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_STAGE_INC", "0")
+        monkeypatch.setattr(
+            pam_incr.envs, "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", True, raising=False
+        )
         orig_pack = am._pack_and_upload
         orig_muts = {m: getattr(BlockTable, m) for m in pam_incr._MUTATORS}
         orig_patched = getattr(BlockTable, pam_incr._PATCH_FLAG, False)
@@ -187,7 +192,7 @@ class TestPamIncr:
             bt.add_row([1, 2], 0)
             bt.add_row([3, 4], 1)
             k1 = ("k1",)
-            d1 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k1)
+            d1 = am._pack_and_upload(runner, ctx, entries, 8, table_geom, k1)
             assert runner._pam_incr["stats"]["full"] == 1
             assert runner._block_table_stage_prev[0] == table_geom
             assert runner._block_table_stage_prev[2] is d1
@@ -196,14 +201,14 @@ class TestPamIncr:
             # Second pack warms alternating buffer; third is incremental.
             bt.append_row([5], 0)
             k2 = ("k2",)
-            d2 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k2)
+            d2 = am._pack_and_upload(runner, ctx, entries, 8, table_geom, k2)
             assert runner._pam_incr["stats"]["full"] == 2
             assert runner._block_table_stage_prev[2] is d2
             assert runner._block_table_stage_prev[3] == k2
 
             bt.append_row([6], 1)
             k3 = ("k3",)
-            d3 = qwen_md._pack_and_upload(runner, ctx, entries, 8, table_geom, k3)
+            d3 = am._pack_and_upload(runner, ctx, entries, 8, table_geom, k3)
             assert runner._pam_incr["stats"]["incr"] == 1
             assert runner._block_table_stage_prev[2] is d3
             assert runner._block_table_stage_prev[3] == k3

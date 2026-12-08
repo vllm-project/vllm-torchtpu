@@ -2051,6 +2051,7 @@ class TPUModelRunner(GPUModelRunner):
         # ragged paged attention (in-window query rows never attend).
         self._combined_request_distribution_cpu = torch.zeros(6, dtype=torch.int32)
         self._decode_device_cache_key: tuple | None = None
+        self.warmup_done: bool = False
         # Snapshot of the in-flight uploads from the host staging tensors
         # (input_ids_cpu, positions_cpu, seq_lens_cpu, ...); the next chunk
         # waits on it before rewriting them.
@@ -3339,6 +3340,14 @@ class TPUModelRunner(GPUModelRunner):
         sampled_cpu: torch.Tensor | None = None
         _l6_seedspec.resolve(self, previous)
         seedspec_pend = self.__dict__.get("_seedspec_pending")
+        # `req_id_to_index_copy` stores padded positions for bucketed drafters,
+        # whereas `num_draft_per_req` and the trimmed `sampled_cpu` rows are
+        # indexed by the unpadded `request_seq_lens` row index.
+        previous_rows = (
+            {rid: idx for idx, _, _, rid in previous.request_seq_lens}
+            if previous is not None and previous.num_draft_per_req
+            else None
+        )
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
@@ -3348,8 +3357,9 @@ class TPUModelRunner(GPUModelRunner):
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
-            if previous is not None and previous.num_draft_per_req:
-                previous_row = previous.req_id_to_index_copy.get(req_id)
+            if previous_rows is not None:
+                assert previous is not None and previous.num_draft_per_req is not None
+                previous_row = previous_rows.get(req_id)
                 drafts = (
                     previous.num_draft_per_req.get(previous_row, 0)
                     if previous_row is not None
@@ -4156,9 +4166,8 @@ class TPUModelRunner(GPUModelRunner):
         pre = np.pad(
             pre_np, (0, input_len - len(pre_np)), mode="constant", constant_values=-1
         )
-        _l6_fskip.S.n += 1
-        cur_dev = torch.from_numpy(cur).to(self.device, non_blocking=True)
-        pre_dev = torch.from_numpy(pre).to(self.device, non_blocking=True)
+        cur_dev = stage_h2d_upload(self, torch.from_numpy(cur))
+        pre_dev = stage_h2d_upload(self, torch.from_numpy(pre))
         self._postfwd_subst_cache = (key, cur_dev, pre_dev)
         return cur_dev, pre_dev
 
@@ -4222,7 +4231,7 @@ class TPUModelRunner(GPUModelRunner):
             )
             key = tuple((tuple(a.shape), a.dtype) for a in args)
             warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
-            if key not in warm and getattr(self, "warmup_done", False):
+            if key not in warm and self.warmup_done:
                 args = None
         stats = self.__dict__.setdefault("_postfwd_stats", [0, 0])
         if args is None:
@@ -6907,15 +6916,9 @@ class TPUModelRunner(GPUModelRunner):
                 None
             )
             use_candidates = False
-            vps_skip_topk = self._vps_fb_path and envs.VLLM_TPU_L4_SAMP_FB_ORDER
-            vps_chunk = (
-                vps_step
-                and not vps_skip_topk
-                and spec_decode_metadata is not None
-                and self._sampler_topk_candidates(start_index, end_index, None) > 0
-            )
+            vps_chunk = False
             vps_fb = 0
-            if vps_step and spec_decode_metadata is not None and self._vps_fb_path:
+            if vps_step and spec_decode_metadata is not None:
                 fb_rows = self._vps_fallback_rows(start_index, end_index)
                 vps_chunk = fb_rows is not None
                 vps_fb = fb_rows or 0
@@ -8487,6 +8490,14 @@ class TPUModelRunner(GPUModelRunner):
 
     def _log_vps_fallback(self, chunks: int, counts: list[int]) -> None:
         flagged, covered, uncovered = counts
+        if uncovered > 0:
+            logger.warning_once(
+                "VPS_FALLBACK encountered uncovered flagged rows "
+                "(uncovered_rows=%d, max_rows=%d); those rows fell back to "
+                "candidate-only sampling and may differ from full-vocab verify.",
+                uncovered,
+                self._vps_fb_max,
+            )
         logger.info(
             "VPS_FALLBACK chunks=%d flagged_rows=%d covered_rows=%d "
             "uncovered_rows=%d max_rows=%d draws=%s",
@@ -11638,6 +11649,14 @@ class TPUModelRunner(GPUModelRunner):
         max_reqs = self.max_num_reqs
         cap = int(envs.VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS or 0)
         if cap > 0:
+            if cap < max_reqs:
+                logger.warning(
+                    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS=%d < max_num_reqs=%d; "
+                    "verify buckets above %d will compile lazily if served.",
+                    cap,
+                    max_reqs,
+                    cap,
+                )
             max_reqs = min(max_reqs, cap)
         req_bucket = next(
             (b for b in self.num_reqs_paddings if b >= max_reqs),
@@ -12640,6 +12659,7 @@ class TPUModelRunner(GPUModelRunner):
                         _adapt_carry.precompile(self)
                 if self._adaptive_verification is not None:
                     self._init_adaptive_verification()
+        self.warmup_done = True
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.

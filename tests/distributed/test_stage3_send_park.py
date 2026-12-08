@@ -86,6 +86,7 @@ def _worker(*, pp: int = 8, spec: object | None = object()) -> TPURaidenConnecto
     worker._stage3_submitted_load_metas = {}
     worker._stage3_submitted_load_tokens = {}
     worker._stage3_load_start_times = {}
+    worker._stage3_load_deadlines = {}
     worker._stage3_source_req_ids = {}
     worker._stage3_destination_req_ids = {}
     worker._stage3_controller_accepted = set()
@@ -95,6 +96,8 @@ def _worker(*, pp: int = 8, spec: object | None = object()) -> TPURaidenConnecto
     worker._stage3_terminal_loads = set()
     worker._stage3_finished_loads_pending_cleanup = set()
     worker._stage3_destination_waits = {}
+    worker._stage3_send_park_decided = False
+    worker._stage3_send_park = None
     worker._stage3_reported_sends = set()
     worker._done_sending = set()
     worker._done_recving = set()

@@ -266,6 +266,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_qsa_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
         "patch_prompt_tail_split",
+        "start_sidecar",
         "_patch_vllm_offloading_config_build",
         "_patch_vllm_offload_all_ranks_kv_bytes",
         "_patch_vllm_offload_fine_prefix_alignment",

@@ -956,7 +956,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def _enable_prompt_tail(self, u: int) -> None:
-        """L3-b compact prompt-end tail records in the host tier."""
+        """Compact prompt-end tail records in the host tier."""
         manager = self._raiden_manager
         configs = self.config.kv_group_configs
         probe = b"\x02" * 32
@@ -983,7 +983,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if isinstance(manager, TieredOffloadingManager) and any(
             getattr(c, "shard_of", None) is not None for c in manager.classes
         ):
-            problems.append("TIER-X2 shards hold the classes")
+            problems.append("remote host-tier store shards hold the classes")
         if (
             bytes(make_offload_key(probe, 3))[:-4] != probe
             or get_offload_group_idx(make_offload_key(probe, 3)) != 3
@@ -1041,7 +1041,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self.__dict__["_lookup"] = _lookup
         self.__dict__["_make_boundary_key"] = _make_boundary_key
         logger.info(
-            "TPURaidenOffloadingConnector: L3-b prompt-tail records on "
+            "TPURaidenOffloadingConnector: prompt-tail records on "
             "(unit %d, block %d, state groups %s, groups %s)",
             u,
             block,
@@ -1064,6 +1064,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         job_id = self._generate_job_id()
         manager.submit_store_job(job_id, todo, [source[k] for k in todo])
         done = manager.drain_jobs({job_id})
+        if self.__dict__.get("_fatal_drain", False) and not any(
+            f.job_id == job_id for f in done
+        ):
+            raise RuntimeError(
+                f"TPURaidenOffloadingConnector: prompt-tail store job {job_id} "
+                f"({len(todo)} keys) did not finish within the drain timeout; "
+                "its source blocks are about to be reused under a live "
+                "transfer, so the engine stops before this step's metadata "
+                "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
+            )
         return any(f.job_id == job_id and f.success for f in done)
 
     def _enable_victim_async(self, reserve: int) -> None:
@@ -1219,6 +1229,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
         return out
 
+    def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+        tail = self.__dict__.get("_tail")
+        if tail is not None:
+            tail.pool = gpu_block_pool
+
     def request_finished(self, request: Request, *args, **kwargs):
         draft_jobs = self.__dict__.get("_q38_draft_jobs")
         if draft_jobs:
@@ -1231,15 +1246,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 draft_jobs.pop(jid, None)
         tracker = self.__dict__.get("_superseded_tracker")
         if tracker is not None:
-            prompt = int(
-                getattr(
-                    request,
-                    "num_prompt_tokens",
-                    getattr(request, "num_tokens", 0),
-                )
-                or 0
-            )
-            computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+            prompt = int(request.num_prompt_tokens)
+            computed = int(request.num_computed_tokens)
             completed_prompt = prompt > 0 and computed >= prompt
             tpc = self._state_checkpoint_tpc()
             new_boundary = (max(prompt - 1, 0) // tpc) * tpc if tpc > 0 else 0
@@ -1249,13 +1257,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 completed_prompt=completed_prompt,
             )
             if newly:
-                demote_fn = getattr(self._raiden_manager, "demote_keys", None)
-                if callable(demote_fn):
-                    demoted = int(demote_fn(newly))
-                    if demoted:
-                        self.telemetry["ck_demote_superseded"] = (
-                            self.telemetry.get("ck_demote_superseded", 0) + demoted
-                        )
+                demoted = int(self._raiden_manager.demote_keys(newly))
+                if demoted:
+                    self.telemetry["ck_demote_superseded"] = (
+                        self.telemetry.get("ck_demote_superseded", 0) + demoted
+                    )
         out = super().request_finished(request, *args, **kwargs)
         sup = self.__dict__.get("_supersede")
         if sup is not None:

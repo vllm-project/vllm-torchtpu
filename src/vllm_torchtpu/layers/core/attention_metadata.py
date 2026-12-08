@@ -943,20 +943,11 @@ def _patch_block_table_cls_dirty(block_table_cls: Any) -> None:
 
 
 def _install_block_table_dirty_tracking() -> None:
-    try:
-        from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
-            BlockTable as VendoredBlockTable,
-        )
+    from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+        BlockTable as VendoredBlockTable,
+    )
 
-        _patch_block_table_cls_dirty(VendoredBlockTable)
-    except ImportError:
-        pass
-    try:
-        from vllm.v1.worker.block_table import BlockTable as UpstreamBlockTable
-
-        _patch_block_table_cls_dirty(UpstreamBlockTable)
-    except ImportError:
-        pass
+    _patch_block_table_cls_dirty(VendoredBlockTable)
 
 
 _install_block_table_dirty_tracking()
