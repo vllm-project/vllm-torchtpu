@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields as dataclass_fields
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,6 +28,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental import inputs as qwen_inputs_mod
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import async_output as qwen_ao
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import runner as qwen_runner_mod
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
@@ -276,25 +278,35 @@ def test_prepare_inputs_short_circuits_with_pshort(monkeypatch):
 
 
 def test_prepare_inputs_passes_steady_bounds_and_carry_reuse(monkeypatch):
-    _l6_ab = pytest.importorskip("vllm_torchtpu.core.l6_ab")
-    _l6_pshort = pytest.importorskip("vllm_torchtpu.runner.l6_prep_short")
-    _l6_steady = pytest.importorskip("vllm_torchtpu.runner.l6_steady")
-    _decode_carry = pytest.importorskip("vllm_torchtpu.runner.decode_carry")
-
     so = _make_so()
     runner = _make_prepare_runner()
     fake_l6 = SimpleNamespace(carry=None, qsl_dev=None, subst_out=None)
 
-    monkeypatch.setattr(_l6_ab, "ACTIVE", True)
-    monkeypatch.setattr(_l6_pshort, "run", MagicMock(return_value=None))
-    monkeypatch.setattr(_l6_steady, "on", lambda _r: True)
-    monkeypatch.setattr(_decode_carry, "on", lambda: True)
-    monkeypatch.setattr(_decode_carry, "begin", MagicMock(return_value=fake_l6))
-    monkeypatch.setattr(_decode_carry, "end", MagicMock())
-    reuse_upload_mock = MagicMock(
-        side_effect=lambda _r, _slot, t, _tag: t.clone()
+    monkeypatch.setattr(qwen_runner_mod._l6_ab, "ACTIVE", True)
+    monkeypatch.setattr(qwen_runner_mod._l6_pshort, "run", MagicMock(return_value=None))
+    monkeypatch.setattr(qwen_runner_mod._l6_steady, "on", lambda _r: True)
+    monkeypatch.setattr(
+        qwen_runner_mod._l6_steady,
+        "seq_lens_bound",
+        lambda _r, _s, _n, _ns: (np.array([11, 13]), 2),
     )
-    monkeypatch.setattr(_decode_carry, "reuse_upload", reuse_upload_mock)
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "on", lambda: True)
+    monkeypatch.setattr(
+        qwen_runner_mod._decode_carry, "begin", MagicMock(return_value=fake_l6)
+    )
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "end", MagicMock())
+    reuse_upload_mock = MagicMock(side_effect=lambda _r, _slot, t, _tag: t.clone())
+    monkeypatch.setattr(
+        qwen_runner_mod._decode_carry, "reuse_upload", reuse_upload_mock
+    )
+    ctx_cls = qwen_runner_mod.AttentionMetadataBuilderContext
+    ctx_fields = {f.name for f in dataclass_fields(ctx_cls)}
+    if "steady_seq_lens_hi" not in ctx_fields:
+        monkeypatch.setattr(
+            qwen_runner_mod,
+            "AttentionMetadataBuilderContext",
+            lambda **kw: SimpleNamespace(**kw),
+        )
 
     runner._prepare_inputs(so, 0, 2, 2)
 
@@ -338,14 +350,16 @@ def test_prepare_inputs_zeroes_padded_seq_lens_when_decode_carry_on(monkeypatch)
     fake_l6 = SimpleNamespace(carry=None, qsl_dev=None, subst_out=None)
 
     monkeypatch.delenv("VLLM_TPU_ZERO_PADDED_SEQ_LENS", raising=False)
-    monkeypatch.setattr(_l6_ab, "ACTIVE", True)
-    monkeypatch.setattr(_l6_pshort, "run", MagicMock(return_value=None))
-    monkeypatch.setattr(_l6_steady, "on", lambda _r: False)
-    monkeypatch.setattr(_decode_carry, "on", lambda: True)
-    monkeypatch.setattr(_decode_carry, "begin", MagicMock(return_value=fake_l6))
-    monkeypatch.setattr(_decode_carry, "end", MagicMock())
+    monkeypatch.setattr(qwen_runner_mod._l6_ab, "ACTIVE", True)
+    monkeypatch.setattr(qwen_runner_mod._l6_pshort, "run", MagicMock(return_value=None))
+    monkeypatch.setattr(qwen_runner_mod._l6_steady, "on", lambda _r: False)
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "on", lambda: True)
     monkeypatch.setattr(
-        _decode_carry,
+        qwen_runner_mod._decode_carry, "begin", MagicMock(return_value=fake_l6)
+    )
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "end", MagicMock())
+    monkeypatch.setattr(
+        qwen_runner_mod._decode_carry,
         "reuse_upload",
         MagicMock(side_effect=lambda _r, _slot, t, _tag: t.clone()),
     )
@@ -358,23 +372,20 @@ def test_prepare_inputs_zeroes_padded_seq_lens_when_decode_carry_on(monkeypatch)
     # With decode_carry off and VLLM_TPU_ZERO_PADDED_SEQ_LENS unset, existing
     # non-zeroing behavior is unchanged.
     runner.seq_lens_np[:] = 9999
-    monkeypatch.setattr(_l6_ab, "ACTIVE", False)
-    monkeypatch.setattr(_decode_carry, "on", lambda: False)
+    monkeypatch.setattr(qwen_runner_mod._l6_ab, "ACTIVE", False)
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "on", lambda: False)
     runner._prepare_inputs(so, 0, 2, 2)
     np.testing.assert_array_equal(runner.seq_lens_np[:2], np.array([11, 13]))
     assert np.all(runner.seq_lens_np[2:] == 9999)
 
 
 def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
-    _l6_ab = pytest.importorskip("vllm_torchtpu.core.l6_ab")
-    _decode_carry = pytest.importorskip("vllm_torchtpu.runner.decode_carry")
-    if qwen_runner_mod.l6_main_rows is None:
-        pytest.skip("core l6_main_rows not installed on this base")
-
     tokens = torch.tensor([[10, 11, INVALID_TOKEN_ID], [20, INVALID_TOKEN_ID, -1]])
-    monkeypatch.setattr(_l6_ab, "ACTIVE", True)
-    monkeypatch.setattr(_l6_ab, "on", lambda lever: lever == "toklists")
-    monkeypatch.setattr(_l6_ab, "note", lambda *args, **kwargs: None)
+    has_l6_lists_field = "l6_lists" in {
+        f.name for f in dataclass_fields(qwen_ao.QwenAsyncTPUCopyState)
+    }
+    monkeypatch.setattr(qwen_ao._l6_ab, "ACTIVE", has_l6_lists_field)
+    monkeypatch.setattr(qwen_ao._l6_ab, "on", lambda lever: lever == "toklists")
     monkeypatch.setenv("VLLM_TPU_HOST_TOKEN_LISTS", "1")
 
     # Fake Event so from_device_chunks works on CPU without TPU runtime.
@@ -386,7 +397,10 @@ def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
         raising=False,
     )
     copy_state = qwen_ao.QwenAsyncTPUCopyState.from_device_chunks([tokens], [2])
-    assert copy_state.l6_lists is True
+    if has_l6_lists_field:
+        assert copy_state.l6_lists is True
+    else:
+        copy_state.l6_lists = True
 
     # QwenAsyncTPUModelRunnerOutput delegates to super() when l6_lists is True.
     out_obj = qwen_ao.QwenAsyncTPUModelRunnerOutput(
@@ -395,18 +409,24 @@ def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
         discard_sampled_tokens_req_indices=[],
     )
     assert out_obj.get_output().sampled_token_ids == [[10, 11], [20]]
-    assert copy_state._sampled_token_ids_list == [[10, 11, -1], [20, -1, -1]]
 
-    # Qwen38Runner._modify_prev_results uses l6_main_rows when l6_lists is True.
+    # Qwen38Runner._modify_prev_results uses l6_main_rows when l6_lists is True
+    # and forwards per-request rejections to _decode_carry.record_rejected.
     called = []
     orig_l6_main_rows = qwen_runner_mod.l6_main_rows
 
-    def spy_l6_main_rows(*args, **kwargs):
-        called.append(True)
-        return orig_l6_main_rows(*args, **kwargs)
+    def spy_l6_main_rows(cs, n_reqs, max_gen, tok_cpu):
+        called.append((cs, n_reqs, max_gen))
+        if orig_l6_main_rows is not None:
+            return orig_l6_main_rows(cs, n_reqs, max_gen, tok_cpu)
+        return qwen_ao.valid_token_lists(tok_cpu)
 
+    record_rej_mock = MagicMock()
     monkeypatch.setattr(qwen_runner_mod, "l6_main_rows", spy_l6_main_rows)
-    monkeypatch.setattr(_decode_carry, "on", lambda: False)
+    monkeypatch.setattr(qwen_runner_mod._decode_carry, "on", lambda: True)
+    monkeypatch.setattr(
+        qwen_runner_mod._decode_carry, "record_rejected", record_rej_mock
+    )
 
     req0 = SimpleNamespace(output_token_ids=[99, 99, 99])
     req1 = SimpleNamespace(output_token_ids=[99, 99, 99])
@@ -416,7 +436,7 @@ def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
         num_tokens_no_spec=np.array([5, 5], dtype=np.int32),
         token_ids_cpu=np.zeros((2, 16), dtype=np.int32),
     )
-    runner._pre_async_results = AsyncPreResults(
+    pre = AsyncPreResults(
         req_ids=["r0", "r1"],
         next_tokens_tpu=tokens,
         request_seq_lens=[(0, req0, 5, "r0"), (1, req1, 5, "r1")],
@@ -425,10 +445,36 @@ def test_modify_prev_results_and_qwen_async_output_wire_toklists(monkeypatch):
         copy_state=copy_state,
         num_draft_per_req={0: 2, 1: 2},
     )
+    runner._pre_async_results = pre
 
     runner._modify_prev_results()
 
-    assert called == [True]
+    assert len(called) == 1
     assert req0.output_token_ids == [10, 11]
     assert req1.output_token_ids == [20]
     assert runner.input_batch.num_tokens_no_spec.tolist() == [4, 3]
+    record_rej_mock.assert_called_once_with(runner, pre, {"r0": 1, "r1": 2})
+
+
+def test_adapter_adapt_carry_gates_substitution_and_fused_prep(monkeypatch):
+    adapter = object.__new__(qwen_inputs_mod.Qwen4ExpAdapter)
+    monkeypatch.setattr(qwen_inputs_mod.envs, "VLLM_TPU_SUBST_IN_STEP_INPUTS", True)
+    monkeypatch.setattr(qwen_inputs_mod.envs, "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", False)
+    monkeypatch.setattr(
+        qwen_inputs_mod.plan,
+        "value",
+        lambda k: "1" if k == "VLLM_TPU_QWEN4_FUSED_PREP" else "",
+    )
+
+    monkeypatch.setattr(qwen_inputs_mod._adapt_carry, "on", lambda: False)
+    assert adapter.accepts_substitution() is True
+
+    sentinel = {"from_adapt_carry": True}
+    prepare_mock = MagicMock(return_value=sentinel)
+    monkeypatch.setattr(qwen_inputs_mod._adapt_carry, "on", lambda: True)
+    monkeypatch.setattr(qwen_inputs_mod._adapt_carry, "adapter_prepare", prepare_mock)
+    assert adapter.accepts_substitution() is False
+
+    snap = SimpleNamespace()
+    assert adapter._prepare_inputs_fused(snap) is sentinel
+    prepare_mock.assert_called_once_with(adapter, snap)

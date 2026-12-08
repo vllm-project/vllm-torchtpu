@@ -25,8 +25,6 @@ import torch
 from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
-from vllm_torchtpu import envs as top_envs
-
 try:
     from vllm_torchtpu.core import l6_ab as _l6_ab
 except ImportError:
@@ -57,6 +55,21 @@ from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch imp
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+
+try:
+    from vllm_torchtpu.runner import adapt_carry as _adapt_carry
+except ImportError:
+
+    class _NoOpAdaptCarry:
+        @staticmethod
+        def on() -> bool:
+            return False
+
+        @staticmethod
+        def adapter_prepare(*args: object, **kwargs: object) -> None:
+            return None
+
+    _adapt_carry = _NoOpAdaptCarry()  # type: ignore[assignment]
 
 try:
     from vllm_torchtpu.runner import l6_fskip as _l6_fskip
@@ -536,8 +549,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             and plan.value("VLLM_TPU_QWEN4_FUSED_PREP")
             and plan.value("VLLM_TPU_QWEN4_NGRAM_WINDOW") != "check"
             and not envs.VLLM_TPU_QWEN4_FUSED_PREP_CHECK
-            and getattr(top_envs, "VLLM_TPU_L6_ADAPT_CARRY", "").strip().lower()
-            in ("", "0", "off")
+            and not _adapt_carry.on()
         )
 
     def _prepare_inputs_eager(self, snapshot, current_override=None):
@@ -652,12 +664,7 @@ class Qwen4ExpAdapter(ModelAdapter):
         one compiled program (``fused_step_inputs``) fed by at most two uploads."""
         import numpy as np
 
-        try:
-            from vllm_torchtpu.runner import adapt_carry as _adapt_carry
-        except ImportError:
-            _adapt_carry = None  # type: ignore[assignment]
-
-        if _adapt_carry is not None and _adapt_carry.on():
+        if _adapt_carry.on():
             adc_out = _adapt_carry.adapter_prepare(self, snapshot)
             if adc_out is not None:
                 return adc_out
