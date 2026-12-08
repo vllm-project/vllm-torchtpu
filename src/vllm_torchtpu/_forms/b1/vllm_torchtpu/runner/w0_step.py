@@ -2610,7 +2610,7 @@ class W0:
             sink_ratio=self.binding.ratio,
             judged=inputs.judged if inputs.left_out.size else None,
         )
-        self._log_shadow(d, verdict, planted)
+        self._log_shadow(d, verdict, planted, inputs)
         return mixed_s, streams_s
 
     def _judge(self, d: Pending, inputs, bad: dict, finite: str):
@@ -2768,6 +2768,9 @@ class W0:
         """A shadow step not judged (Flash Ruling 210 L968): no verdict, so it
         counts neither as a pass nor as a failure, and a plant on it is
         neither caught nor missed."""
+        counts = w0_check.gate3_counts(inputs, None)
+        if not planted:
+            self.watch.count_gate3(d.phase, counts)
         if self.tp is not None and int(self.tp.rank_in_group) != 0:
             return
         why = (
@@ -2777,11 +2780,12 @@ class W0:
             f"invalid, {int(inputs.both.size)} both non-finite)"
         )
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): %s, no compare",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s, no compare",
             f"PLANT UNJUDGED ({planted})" if planted else "UNJUDGED",
             d.phase,
             self.shadows,
             d.num_reqs,
+            w0_check.gate3_text(counts),
             why,
         )
 
@@ -3059,9 +3063,16 @@ class W0:
             "; ".join(parts),
         )
 
-    def _log_shadow(self, d: Pending, verdict, planted: str | None) -> None:
+    def _log_shadow(self, d: Pending, verdict, planted: str | None, inputs) -> None:
+        """A judged shadow step's verdict with gate 3's columns (Flash Ruling
+        213 L985): its requests judged and equal or judged and different (the
+        verdict places them all), left out for invalid inputs, left out as
+        both non-finite."""
         if d.phase == "serving":
             self.verdicts.append((self.shadows, verdict.passed, planted))
+        counts = w0_check.gate3_counts(inputs, verdict.passed)
+        if not planted:
+            self.watch.count_gate3(d.phase, counts)
         if self.tp is not None and int(self.tp.rank_in_group) != 0:
             return
         if planted:
@@ -3070,11 +3081,12 @@ class W0:
         else:
             state = "PASS" if verdict.passed else "FAIL"
         logger.info(
-            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): %s; metrics %s",
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s; %s; metrics %s",
             state,
             d.phase,
             self.shadows,
             d.num_reqs,
+            w0_check.gate3_text(counts),
             "; ".join(verdict.reasons) or "all within bounds",
             verdict.metrics,
         )

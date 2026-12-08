@@ -177,8 +177,9 @@ def test_step_with_every_request_both_nonfinite_is_not_judged(monkeypatch, cpu, 
     assert w.verdicts == [] and w.refusals == {}
     text = [m for _, m in lines]
     assert (
-        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): no request left to "
-        "compare (0 inputs invalid, 3 both non-finite), no compare"
+        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): gate 3 judged and "
+        "equal 0, judged and different 0, inputs invalid 0, both non-finite 3; no "
+        "request left to compare (0 inputs invalid, 3 both non-finite), no compare"
     ) in text
     (fault,) = [m for m in text if m.startswith("q38 W0 SERVED FAULT both")]
     assert "3 requests ['r0', 'r1', 'r2']" in fault
@@ -212,3 +213,115 @@ def test_program_only_row_still_refuses_beside_a_both_request(monkeypatch, cpu, 
     with pytest.raises(RuntimeError, match="strict, refusal rows_program_only"):
         _run(f, w, monkeypatch, cpu)
     assert w.watch.both_requests["serving"] == 1
+
+
+# Gate 3's four columns ---------------------------------------------------------------
+
+
+def _shadow_lines(lines):
+    """Each step's verdict line (not its SINK or TIMES lines)."""
+    states = tuple(f"q38 W0 SHADOW {s}" for s in ("PASS", "FAIL", "PLANT", "UNJUDGED"))
+    return [m for _, m in lines if m.startswith(states)]
+
+
+def test_shadow_line_and_standing_readout_carry_four_columns(monkeypatch, cpu, named):
+    """Request 1's entry row non-finite (inputs invalid), request 2 both
+    non-finite, request 0 judged: the step passes and its line reads judged
+    and equal 1, judged and different 0, inputs invalid 1, both non-finite 1;
+    the standing readout sums the columns by phase. A step whose judged
+    request differs reads FAIL, judged and different 1. Control: the old
+    classification judges request 2 and the same passing step reads FAIL with
+    judged and different 2, both non-finite 0."""
+    f = Fixture(PAGES_OK, live=LIVE)
+    f.x = _nan_rows(f.x, [W])
+    w = _w0(f, Schedule())
+    _both_rows(w, [9])
+    lines = _lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = _shadow_lines(lines)
+    assert line.startswith(
+        "q38 W0 SHADOW PASS (serving, shadow 1, 3 requests): gate 3 judged and "
+        "equal 1, judged and different 0, inputs invalid 1, both non-finite 1; all "
+        "within bounds; metrics "
+    )
+    # A second step, request 0's program row off by a finite amount.
+    step = w._step
+
+    def off(*a, **k):
+        mixed, *rest = step(*a, **k)
+        mixed = mixed.clone()
+        mixed[0] += 10.0
+        return (mixed, *rest)
+
+    f.pool.copy_(f.pool0)
+    w._step = off
+    lines.clear()
+    _run(f, w, monkeypatch, cpu)
+    (line,) = _shadow_lines(lines)
+    assert line.startswith(
+        "q38 W0 SHADOW FAIL (serving, shadow 2, 3 requests): gate 3 judged and "
+        "equal 0, judged and different 1, inputs invalid 1, both non-finite 1; "
+        "mixed row_max_rel "
+    )
+    assert w.verdicts == [(1, True, None), (2, False, None)]
+    assert w.watch.gate3 == {
+        "warmup": dict.fromkeys(w0_check.GATE3_COLUMNS, 0),
+        "serving": {
+            "judged and equal": 1,
+            "judged and different": 1,
+            "inputs invalid": 2,
+            "both non-finite": 2,
+        },
+    }
+    assert w.watch.inputs_line().startswith(
+        "gate 3 requests warmup (planted steps not counted): judged and equal 0, "
+        "judged and different 0, inputs invalid 0, both non-finite 0; gate 3 "
+        "requests serving (planted steps not counted): judged and equal 1, judged "
+        "and different 1, inputs invalid 2, both non-finite 2; warmup: "
+    )
+
+    # Control: the old classification.
+    f = Fixture(PAGES_OK, live=LIVE)
+    f.x = _nan_rows(f.x, [W])
+    w = _w0(f, Schedule())
+    _both_rows(w, [9])
+    monkeypatch.setattr(w0_step.w0_check, "both_nonfinite", _old_classes)
+    lines = _lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = _shadow_lines(lines)
+    assert line.startswith(
+        "q38 W0 SHADOW FAIL (serving, shadow 1, 3 requests): gate 3 judged and "
+        "equal 0, judged and different 2, inputs invalid 1, both non-finite 0; "
+    )
+
+
+def test_planted_step_is_not_counted_in_the_standing_columns(monkeypatch, cpu, named):
+    """A planted step's line carries its columns (its judged requests
+    different: the plant caught); the standing columns leave it out."""
+    f = Fixture(PAGES_OK, live=LIVE)
+    w = _w0(f, Schedule(plant=1))
+    lines = _lines(monkeypatch)
+    _run(f, w, monkeypatch, cpu)
+    (line,) = _shadow_lines(lines)
+    assert line.startswith(
+        "q38 W0 SHADOW PLANT CAUGHT (operand) (serving, shadow 1, 3 requests): gate "
+        "3 judged and equal 0, judged and different 3, inputs invalid 0, both "
+        "non-finite 0; "
+    )
+    assert w.watch.gate3["serving"] == dict.fromkeys(w0_check.GATE3_COLUMNS, 0)
+
+
+def test_gate3_counts_units():
+    s = w0_check.both_nonfinite(w0_check.step_inputs(np.array([5]), 16, 4), [9])
+    assert w0_check.gate3_counts(s, True) == {
+        "judged and equal": 2,
+        "judged and different": 0,
+        "inputs invalid": 1,
+        "both non-finite": 1,
+    }
+    assert w0_check.gate3_counts(s, False)["judged and different"] == 2
+    assert w0_check.gate3_counts(s, None)["judged and equal"] == 0
+    assert w0_check.gate3_text(w0_check.gate3_counts(s, None)) == (
+        "judged and equal 0, judged and different 0, inputs invalid 1, both "
+        "non-finite 1"
+    )

@@ -233,9 +233,10 @@ def test_step_with_every_input_invalid_is_unjudged_and_does_not_refuse(
     )
     assert any(m.startswith("q38 W0 PAGE0 (serving, shadow 1") for m in text)
     assert (
-        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): inputs "
-        in "\n".join(text)
-    )
+        "q38 W0 SHADOW UNJUDGED (serving, shadow 1, 3 requests): gate 3 judged and "
+        "equal 0, judged and different 0, inputs invalid 3, both non-finite 0; "
+        "inputs invalid, no compare"
+    ) in text
     assert not any("ALL ROWS NON-FINITE" in m or "META NOT LIVE" in m for m in text)
     assert w.watch.unjudged_steps == {"warmup": 0, "serving": 1}
     assert w.watch.invalid_rows["serving"] == LIVE * W

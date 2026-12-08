@@ -308,6 +308,13 @@ ROWS_STOCK_ONLY = "rows_stock_only"
 PAGE0_CHANGED = "page0"
 # Serving requests left out that the standing readout names.
 INPUT_NAMES_KEPT = 256
+# Gate 3's columns, a shadow step's requests by class (Flash Ruling 213 L985).
+# Only "judged and different" can refuse.
+GATE3_EQUAL = "judged and equal"
+GATE3_DIFFERENT = "judged and different"
+GATE3_INVALID = "inputs invalid"
+GATE3_BOTH = "both non-finite"
+GATE3_COLUMNS = (GATE3_EQUAL, GATE3_DIFFERENT, GATE3_INVALID, GATE3_BOTH)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -358,6 +365,24 @@ def both_nonfinite(inputs: StepInputs, rows: np.ndarray) -> StepInputs:
     ).astype(np.int64)
     judged = inputs.judged[~np.isin(inputs.judged // inputs.window, both)]
     return dataclasses.replace(inputs, both=both, judged=judged)
+
+
+def gate3_counts(inputs: StepInputs, passed: bool | None) -> dict[str, int]:
+    """A shadow step's requests in gate 3's columns. The judged requests are
+    compared together, so the step's verdict (``passed``; None on a step with
+    no verdict) places them all as equal or all as different."""
+    judged = inputs.live_rows // inputs.window - int(inputs.left_out.size)
+    return {
+        GATE3_EQUAL: judged if passed is True else 0,
+        GATE3_DIFFERENT: judged if passed is False else 0,
+        GATE3_INVALID: int(inputs.excluded.size),
+        GATE3_BOTH: int(inputs.both.size),
+    }
+
+
+def gate3_text(counts: dict[str, int]) -> str:
+    """Gate 3's four columns as one field of a line."""
+    return ", ".join(f"{c} {int(counts.get(c, 0))}" for c in GATE3_COLUMNS)
 
 
 def judged_sides(
@@ -976,6 +1001,14 @@ class StepWatch:
         default_factory=lambda: {"warmup": 0, "serving": 0}
     )
     both_names: dict = dataclasses.field(default_factory=dict)
+    # Gate 3's columns summed over the shadow steps without a plant, by phase
+    # (``gate3_counts``).
+    gate3: dict = dataclasses.field(
+        default_factory=lambda: {
+            "warmup": dict.fromkeys(GATE3_COLUMNS, 0),
+            "serving": dict.fromkeys(GATE3_COLUMNS, 0),
+        }
+    )
 
     def disarm(self, any_rank: bool) -> None:
         """Disarms the program when any rank read rows dropped at a cap or
@@ -1046,18 +1079,27 @@ class StepWatch:
                 if name in kept or len(kept) < INPUT_NAMES_KEPT:
                     kept[name] = kept.get(name, 0) + 1
 
+    def count_gate3(self, phase: str, counts: dict[str, int]) -> None:
+        """Adds a shadow step's gate 3 columns (``gate3_counts``)."""
+        for c in GATE3_COLUMNS:
+            self.gate3[phase][c] += int(counts[c])
+
     def inputs_line(self) -> str:
-        """The standing readout of the shadow steps' inputs, warm-up and
-        serving apart, the serving requests left out by name."""
-        parts = []
+        """The standing readout of the shadow steps' requests in gate 3's
+        columns and of their inputs, warm-up and serving apart, the serving
+        requests left out by name."""
+        parts = [
+            f"gate 3 requests {phase} (planted steps not counted): "
+            f"{gate3_text(self.gate3[phase])}"
+            for phase in ("warmup", "serving")
+        ]
         for phase in ("warmup", "serving"):
             parts.append(
                 f"{phase}: {self.unjudged_steps[phase]} shadow steps not judged "
                 f"(no request left to compare), "
                 f"{self.excluded_steps[phase]} judged with requests left out, "
                 f"{self.invalid_rows[phase]} live rows with a non-finite entry "
-                f"stream, {self.both_requests[phase]} requests both non-finite "
-                "(finite entry streams, stock and the program non-finite)"
+                "stream"
             )
         for what, names in (
             ("left out", self.excluded_names),
