@@ -1388,7 +1388,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
     # Engine core: seconds between generation-2 collections run at a
     # message-queue wait; 0 leaves generation 2 to CPython. Host-only.
-    "VLLM_TPU_GC_GEN2_PERIOD_S": env_float("VLLM_TPU_GC_GEN2_PERIOD_S", 0.0),
+    "VLLM_TPU_GC_GEN2_PERIOD_S": env_nonnegative_float(
+        "VLLM_TPU_GC_GEN2_PERIOD_S", 0.0
+    ),
     # Engine core: held-request counts separated by colons or commas
     # ("0:60:90:120"); the first wait at or above each logs a census of the
     # tracked heap and the length of one generation-2 pass. "" is off.
