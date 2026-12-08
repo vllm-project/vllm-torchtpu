@@ -279,6 +279,7 @@ def test_nonep_moe_config_rform_port_and_4026_fields(monkeypatch):
         sc_combine_dense: str = "off"
         dispatch_chunks: int = 1
         combine_presorted: bool = False
+        fp4_w4a8: bool = False
 
     monkeypatch.setattr(nonep_moe, "NonepMoEConfig", _AlignedNonepMoEConfig)
     for var in (
@@ -319,3 +320,20 @@ def test_nonep_moe_config_rform_port_and_4026_fields(monkeypatch):
     assert cfg.combine_presorted is True
     assert cfg.gather == "xla"
     assert cfg.permute == "sorts"
+
+
+def test_nonep_moe_config_avoids_runtime_dataclasses_fields_for_torchdynamo(
+    monkeypatch,
+):
+    import dataclasses
+
+    def _forbidden_fields(*_args, **_kwargs):
+        raise AssertionError(
+            "_nonep_moe_config() must use precomputed _NONEP_MOE_CONFIG_FIELDS "
+            "instead of calling dataclasses.fields() inside TorchDynamo tracing"
+        )
+
+    monkeypatch.setattr(dataclasses, "fields", _forbidden_fields)
+    cfg = moe_method._nonep_moe_config()
+    assert cfg is not None
+    assert cfg.fp4_w4a8 is False

@@ -80,7 +80,7 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
         dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
     )
-    config_fields = {f.name for f in dataclasses.fields(nonep_moe.NonepMoEConfig)}
+    config_fields = _NONEP_MOE_CONFIG_FIELDS
     if "dispatch_chunks" in config_fields:
         kwargs["dispatch_chunks"] = dispatch_chunks
     if "combine_presorted" in config_fields:
