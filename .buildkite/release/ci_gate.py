@@ -12,23 +12,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fail unless vllm-torchtpu-ci passed a full nightly-style run of a commit.
+"""Fail unless CI passed a full nightly-style run of a commit.
 
     ci_gate.py <commit sha>
 
-Reads the commit's GitHub statuses, which Buildkite posts for every
-vllm-torchtpu-ci build of it, so no Buildkite token is needed on the release
-agent. Passing means the newest buildkite/vllm-torchtpu-ci status is success
-and at least one nightly-only TPU v7x step passed in that same build: a
-PR-lane build alone doesn't run the nightly suites, so it can't vouch for a
-release.
+Reads the commit's GitHub statuses, which Buildkite posts for every build of
+it, so no Buildkite token is needed on the release agent. Any one of these
+vouches for a release, checked in this order:
 
-A step counts when its status context, after CONTEXT + "/", starts with
-V7X_STEP and contains "nightly", i.e. its label in the CI pipeline says
-"(Nightly)" and bootstrap.py put v7x's name before it (tpu_generations.py).
-A build without such a step - one that ran v6e alone (CI_EXTRAS=tpu-v6e), or
-the CPU checks alone - can't vouch for a release. Renaming those steps changes
-what this gate accepts.
+1. The newest buildkite/vllm-torchtpu-nightly status is success. That
+   aggregator passes only if its trigger steps, pinned to this commit and
+   waiting for the result, saw the functional and performance builds pass.
+2. The newest buildkite/vllm-torchtpu-functional status is success with a
+   nightly unit-test step passed on v7x in that build, and the newest
+   buildkite/vllm-torchtpu-performance status is success with a heavy perf
+   step passed on v7x in that build.
+3. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
+   unit-test step and a heavy perf step passed on v7x in that build (the
+   pipeline those two split from).
+
+A step is matched on its status context after the build's context + "/": the
+label with bootstrap.py's "v7x " prefix (tpu_generations.py), as GitHub names
+it. A nightly unit-test step starts with V7X_UNIT_TESTS and contains "nightly"
+(pipeline_tests.yml labels them "Unit Tests - ... (Nightly)"); a heavy perf
+step starts with V7X_PERF and contains "nightly" (pipeline_perf.yml labels the
+HEAVY_PERF steps "Perf...: Nightly ..."; the light ones aren't). So a
+performance-only build can't stand in for the unit tests, a functional build
+can't stand in for heavy perf, and a build that ran v6e alone
+(CI_EXTRAS=tpu-v6e) or the CPU checks alone can't vouch at all.
+tests/scripts/test_ci_gate.py reads those labels from the pipeline files, so
+renaming them fails the test instead of silently changing what this accepts.
 """
 
 import json
@@ -38,9 +51,28 @@ import urllib.request
 
 REPO = "vllm-project/vllm-torchtpu"
 CONTEXT = "buildkite/vllm-torchtpu-ci"
-# How a v7x step's status context starts after CONTEXT + "/": its label with
-# the "v7x " prefix, as GitHub names it.
+NIGHTLY_CONTEXT = "buildkite/vllm-torchtpu-nightly"
+FUNCTIONAL_CONTEXT = "buildkite/vllm-torchtpu-functional"
+PERFORMANCE_CONTEXT = "buildkite/vllm-torchtpu-performance"
+# How a v7x step's status context starts after the build's context + "/": its
+# label with the "v7x " prefix, as GitHub names it.
 V7X_STEP = "v7x-"
+V7X_UNIT_TESTS = V7X_STEP + "unit-tests-"
+V7X_PERF = V7X_STEP + "perf-"
+UNIT_TESTS = "a nightly unit-test step"
+HEAVY_PERF = "a heavy perf step"
+
+
+def step_kind(name):
+    """UNIT_TESTS or HEAVY_PERF for a step status name (the part after the
+    build's context + "/"), else None."""
+    if "nightly" not in name:
+        return None
+    if name.startswith(V7X_UNIT_TESTS):
+        return UNIT_TESTS
+    if name.startswith(V7X_PERF):
+        return HEAVY_PERF
+    return None
 
 
 def statuses(sha):
@@ -59,43 +91,88 @@ def statuses(sha):
     return out
 
 
-def check(sha, all_statuses):
-    """(build URL, None) if the statuses (newest first) vouch for a release,
-    else (None, the reason they don't)."""
-    build = next((s for s in all_statuses if s["context"] == CONTEXT), None)
+def _newest(all_statuses, context):
+    return next((s for s in all_statuses if s["context"] == context), None)
+
+
+def _check_build(sha, all_statuses, context, *, required=()):
+    """(build URL, None) if the newest `context` build passed with a passed v7x
+    step of each kind in `required` (UNIT_TESTS, HEAVY_PERF), else (None, the
+    reason it doesn't)."""
+    build = _newest(all_statuses, context)
     if build is None:
-        return None, (
-            f"no {CONTEXT} build of {sha}. Run a full build first: "
-            f"vllm-torchtpu-ci on this commit with NIGHTLY=1."
-        )
-    print(f"{CONTEXT}: {build['state']} ({build['target_url']})")
+        return None, f"no {context} build of {sha}."
+    print(f"{context}: {build['state']} ({build['target_url']})")
     if build["state"] != "success":
         return None, (
-            f"the newest {CONTEXT} build of {sha} is {build['state']}, not success."
+            f"the newest {context} build of {sha} is {build['state']}, not success."
         )
+    if not required:
+        return build["target_url"], None
     # Step statuses link to <build URL>#<job id>. Only the newest build's
-    # steps count: a nightly step that passed in another build of the commit
-    # (say a failed NIGHTLY=1 one) says nothing about this build.
+    # steps count: a step that passed in another build of the commit (say a
+    # failed NIGHTLY=1 one) says nothing about this build.
     latest = {}
     for s in all_statuses:
-        if s["context"].startswith(CONTEXT + "/") and (
+        if s["context"].startswith(context + "/") and (
             s.get("target_url") or ""
         ).startswith(build["target_url"] + "#"):
             latest.setdefault(s["context"], s)  # newest first, so the first one wins
-    nightly = [
-        c
+    passed = {
+        step_kind(c.removeprefix(context + "/"))
         for c, s in latest.items()
-        if c.removeprefix(CONTEXT + "/").startswith(V7X_STEP)
-        and "nightly" in c
-        and s["state"] == "success"
-    ]
-    print(f"nightly-only v7x steps passed: {len(nightly)}")
-    if not nightly:
+        if s["state"] == "success"
+    }
+    missing = [kind for kind in required if kind not in passed]
+    print(f"{context}: required v7x steps missing: {missing or 'none'}")
+    if missing:
         return None, (
-            f"{CONTEXT} passed on {sha}, but no nightly v7x step ran in that build. "
-            f"Run it again with NIGHTLY=1 so the release is tested by the full suite."
+            f"{context} passed on {sha}, but {' or '.join(missing)} didn't pass "
+            "on v7x in that build."
         )
     return build["target_url"], None
+
+
+def check(sha, all_statuses):
+    """(build URL, None) if the statuses (newest first) vouch for a release,
+    else (None, the reason they don't)."""
+    reasons = []
+    nightly_url, reason = _check_build(sha, all_statuses, NIGHTLY_CONTEXT)
+    if nightly_url:
+        return nightly_url, None
+    if _newest(all_statuses, NIGHTLY_CONTEXT):
+        reasons.append(reason)
+
+    if _newest(all_statuses, FUNCTIONAL_CONTEXT) or _newest(
+        all_statuses, PERFORMANCE_CONTEXT
+    ):
+        functional_url, reason = _check_build(
+            sha, all_statuses, FUNCTIONAL_CONTEXT, required=(UNIT_TESTS,)
+        )
+        performance_url, perf_reason = _check_build(
+            sha, all_statuses, PERFORMANCE_CONTEXT, required=(HEAVY_PERF,)
+        )
+        if functional_url and performance_url:
+            return f"{functional_url} and {performance_url}", None
+        reasons += [r for r in (reason, perf_reason) if r]
+
+    url, reason = _check_build(
+        sha, all_statuses, CONTEXT, required=(UNIT_TESTS, HEAVY_PERF)
+    )
+    if url:
+        return url, None
+    if reason.startswith(f"no {CONTEXT} build"):
+        reason = (
+            f"no {CONTEXT} build of {sha}. Run a full build first: "
+            "vllm-torchtpu-nightly, vllm-torchtpu-functional and "
+            "vllm-torchtpu-performance, or vllm-torchtpu-ci with NIGHTLY=1, "
+            "on this commit."
+        )
+    elif "didn't pass on v7x" in reason:
+        reason += (
+            " Run it again with NIGHTLY=1 so the release is tested by the full suite."
+        )
+    return None, " ".join([*reasons, reason])
 
 
 def main():

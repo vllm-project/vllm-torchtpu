@@ -16,15 +16,18 @@ branch, or committed to the branch directly for one-off debugging.
 
 ## Cut a release
 
-1. Get a full CI run of the release commit: a **vllm-torchtpu-ci** build of
-   `releases/vX.Y.Z` with `NIGHTLY=1`. It has to pass; the release checks.
+1. Get a full CI run of the release commit. It has to pass; the release
+   checks. Any one of these counts: a **vllm-torchtpu-nightly** build; a build
+   on each of the **vllm-torchtpu-functional** and
+   **vllm-torchtpu-performance** pipelines; or a **vllm-torchtpu-ci** build of
+   `releases/vX.Y.Z` with `NIGHTLY=1`.
 2. Start a **New Build** of **vllm-torchtpu-release** on `releases/vX.Y.Z`, at
    that commit. For a pre-release set `RELEASE_VERSION=vX.Y.Zrc1`.
 3. The build then, without anyone's help:
    - **preflight**: settles the version (branch or `RELEASE_VERSION`), checks
-     the checked-out commit's vllm-torchtpu-ci statuses on GitHub (passed,
-     with nightly tests-lane steps on TPU v7x), and checks PyPI doesn't have
-     the version yet;
+     the checked-out commit's statuses on GitHub (`ci_gate.py`: one of the
+     runs above passed, with the required nightly steps on TPU v7x), and
+     checks PyPI doesn't have the version yet;
    - **builds once**: the ci, dev and prod images, staged in GAR as
      `vllm-torchtpu-<target>:<version>` and `:<date>-<version>`, and both
      wheels;
@@ -45,7 +48,7 @@ Build env knobs, for when something is broken and you know why:
 | Env | Effect |
 |---|---|
 | `RELEASE_VERSION=vX.Y.Zrc1` | publish a pre-release under that version |
-| `RELEASE_SKIP_CI_GATE=1` | don't check vllm-torchtpu-ci (annotated as a warning) |
+| `RELEASE_SKIP_CI_GATE=1` | don't check CI (annotated as a warning) |
 | `RELEASE_APPROVER_TEAMS=a,b` | only these Buildkite teams can approve |
 
 ## Nightly images
