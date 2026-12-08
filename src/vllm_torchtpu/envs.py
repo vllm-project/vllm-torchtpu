@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
+    VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1277,6 +1278,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (core/mamba_checkpoint_retention.py). Default off. Host-only.
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT": env_bool(
         "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", default=False
+    ),
+    # Scheduler: a steady decode step skips the per-group KV cache
+    # bookkeeping when no group's state can change; the same blocks are
+    # allocated, cached and freed (core/kv_decode_fast_path.py). Host-only.
+    "VLLM_TPU_KV_DECODE_FAST_PATH": env_bool(
+        "VLLM_TPU_KV_DECODE_FAST_PATH", default=False
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
