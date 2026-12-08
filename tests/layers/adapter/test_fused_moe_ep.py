@@ -628,7 +628,36 @@ def test_forward_masks_padded_router_logits_when_enabled(monkeypatch):
         bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
         assert seen[-1][5] is logits
 
+        # Explicit skip_padded_tokens overrides the env var in both directions.
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            skip_padded_tokens=True,
+        )
+        masked_override = seen[-1][5]
+        assert torch.equal(masked_override[0], logits[0])
+        assert torch.isnan(masked_override[1]).all()
+        assert torch.equal(masked_override[2], logits[2])
+        assert torch.isnan(masked_override[3]).all()
+
         monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            skip_padded_tokens=False,
+        )
+        assert seen[-1][5] is logits
+
         bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
         masked = seen[-1][5]
         assert torch.equal(masked[0], logits[0])
@@ -1570,11 +1599,25 @@ def test_compressed_tensors_mxfp4_armed_dispatch_and_internal_mk(monkeypatch):
 
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     logits = torch.zeros(4, 4, dtype=torch.float32)
-    out = method.apply_monolithic(layer, x, logits)
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False)
+    pad_state = mod.token_padding.TokenPaddingState(
+        local_padding_mask=torch.tensor([False, True, False, True])
+    )
+    mod.token_padding.set_padding_state(pad_state)
+    try:
+        out = method.apply_monolithic(layer, x, logits)
+    finally:
+        mod.token_padding.set_padding_state(None)
     assert out is x
     assert len(seen) == 1
     assert seen[0][3].shape == (2, 2, 256)
     assert seen[0][4].shape == (2, 2, 128)
+    # Armed path must mask padded rows even when TPU_MOE_SKIP_PADDED_TOKENS=0,
+    # matching the method's GMM path.
+    assert torch.equal(seen[0][5][0], logits[0])
+    assert torch.isnan(seen[0][5][1]).all()
+    assert torch.equal(seen[0][5][2], logits[2])
+    assert torch.isnan(seen[0][5][3]).all()
     assert seen[0][7].shape == (4,)
 
     # SP prefill routes through apply_with_routing even when fused EP is armed.

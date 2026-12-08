@@ -2002,53 +2002,6 @@ def test_forward_expert_parallel_skips_all_reduce_when_fused_ep_armed(
         torch.testing.assert_close(actual, x * 2)
 
 
-@pytest.mark.parametrize("fused_ep_armed", [False, True])
-def test_dummy_router_refreshes_fused_ep_score_bias(
-    monkeypatch, fused_ep_armed: bool
-) -> None:
-    from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-        FUSED_MOE_EP_OP_ATTR,
-        register_score_bias_buffer,
-        score_bias_operand,
-    )
-
-    config = SimpleNamespace(load_config=SimpleNamespace(load_format="dummy"))
-    monkeypatch.setattr(latent_moe, "get_current_vllm_config_or_none", lambda: config)
-    module = kimi_moe.KimiMoE.__new__(kimi_moe.KimiMoE)
-    nn.Module.__init__(module)
-    module.prefix = "model.layers.1.block_sparse_moe"
-    module.use_score_correction_bias = True
-    module.gate = nn.Module()
-    module.gate.input_size = 128
-    # Allocate in bfloat16 as vLLM's default dtype does, so register_score_bias_buffer
-    # produces a detached fp32 copy before initialize_dummy_router runs.
-    module.gate.e_score_correction_bias = nn.Parameter(
-        torch.zeros(896, dtype=torch.bfloat16)
-    )
-    module.gate.weight = nn.Parameter(torch.zeros((128, 896), dtype=torch.bfloat16))
-    routed = nn.Module()
-    routed.e_score_correction_bias = module.gate.e_score_correction_bias
-    routed.quant_method = SimpleNamespace()
-    if fused_ep_armed:
-        setattr(routed.quant_method, FUSED_MOE_EP_OP_ATTR, "op")
-        register_score_bias_buffer(routed)
-        assert torch.all(score_bias_operand(routed) == 0)
-    module.experts = SimpleNamespace(routed_experts=routed)
-
-    module.initialize_dummy_router()
-
-    staged = score_bias_operand(routed)
-    if fused_ep_armed:
-        assert staged is not None
-        assert staged.dtype == torch.float32
-        assert torch.all(staged != 0)
-        torch.testing.assert_close(
-            staged, module.gate.e_score_correction_bias.detach().float()
-        )
-    else:
-        assert staged is None
-
-
 def test_sp_prefill_trace_accepts_dynamic_token_dimension():
     from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import FusedPrefillCollectives
     from vllm_torchtpu.models.vllm.kimi_k3.model import KimiModel

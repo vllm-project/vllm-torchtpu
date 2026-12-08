@@ -572,6 +572,7 @@ def fused_moe_ep(
     hash_ids: torch.Tensor | None = None,
     *,
     is_sequence_parallel: bool = False,
+    skip_padded_tokens: bool | None = None,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -587,6 +588,10 @@ def fused_moe_ep(
     thing on the layer -- prebuild built the op's signature around that.
     Getting it wrong is a torch arity error at the first call, not a wrong
     answer.
+
+    `skip_padded_tokens` overrides `envs.TPU_MOE_SKIP_PADDED_TOKENS` when not
+    None, so quant methods whose GMM path always drops padded rows can match
+    that behavior on the armed path.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     if w1.dtype == torch.float4_e2m1fn_x2:
@@ -603,7 +608,12 @@ def fused_moe_ep(
     router_logits, score_bias, hash_ids = _simulated_routing_operands(
         router_logits, score_bias, hash_ids
     )
-    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+    should_skip_padded = (
+        envs.TPU_MOE_SKIP_PADDED_TOKENS
+        if skip_padded_tokens is None
+        else skip_padded_tokens
+    )
+    if should_skip_padded:
         router_logits = token_padding.mask_router_logits_for_padding(
             router_logits, is_sequence_parallel
         )
@@ -1160,6 +1170,75 @@ def prebuild_w4a8_fused_moe_ep(
         device=device,
     )
     return op, block if op is not None else configured_block
+
+
+def validate_w4a8_fused_moe_ep_weights(
+    layer,
+    weights,
+    activation: str,
+    requant_block: int | None,
+    *,
+    format_label: str = "FP4",
+) -> None:
+    """Assert prepared W4A8 FP4 weights match the layout admitted at prebuild."""
+    assert requant_block is not None
+    reason = fused_moe_ep_unsupported_reason(
+        layer,
+        weights,
+        activation,
+        weight_format="fp4",
+        rhs_qb=requant_block,
+    )
+    assert reason is None, (
+        f"{format_label} fused EP prepared weights violate "
+        f"the admitted layout: {reason}"
+    )
+
+
+def arm_w4a8_fused_moe_ep(
+    owner,
+    layer,
+    op,
+    requant_block: int | None,
+    *,
+    format_label: str = "FP4",
+    op_attr: str = FUSED_MOE_EP_OP_ATTR,
+) -> bool:
+    """Record `op` on `owner` and stage bias/scale buffers when armed."""
+    setattr(owner, op_attr, op)
+    if op is None:
+        return False
+    register_score_bias_buffer(layer)
+    register_fused_scale_buffers(layer)
+    logger.info_once(
+        "%s fused EP W4A8 enabled: block-%d",
+        format_label,
+        requant_block,
+    )
+    return True
+
+
+def run_w4a8_fused_moe_ep(
+    owner,
+    layer,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    skip_padded_tokens: bool | None = None,
+) -> torch.Tensor:
+    """Dispatch an armed W4A8 FP4 layer to `fused_moe_ep`."""
+    return fused_moe_ep(
+        owner,
+        hidden_states,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer._tpu_fused_w13_scale,
+        layer._tpu_fused_w2_scale,
+        router_logits,
+        score_bias_operand(layer),
+        is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+        skip_padded_tokens=skip_padded_tokens,
+    )
 
 
 def fused_moe_ep_unsupported_reason(

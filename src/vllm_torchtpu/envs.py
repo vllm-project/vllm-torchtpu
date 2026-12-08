@@ -629,9 +629,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Specify requantization block size for MoE weights. When unset, NVFP4 and
     # compressed-tensors MXFP4 expert-parallel layers admitted with
     # USE_MOE_FUSED_EP_KERNEL and MOE_FUSED_EP_ENABLE_W4A8 use the kernel's
-    # smallest supported block. Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive
-    # also does this automatically. Other MoE paths retain their default,
-    # including explicit requantization.
+    # smallest supported block. For NVFP4 layers only, selecting
+    # MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically. Other
+    # MoE paths retain their default, including explicit requantization.
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,

@@ -216,10 +216,8 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         w2_scale = e8m0_to_fp32_bits(w2_weight_scale)
 
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-            FUSED_MOE_EP_OP_ATTR,
-            fused_moe_ep_unsupported_reason,
-            register_fused_scale_buffers,
-            register_score_bias_buffer,
+            arm_w4a8_fused_moe_ep,
+            validate_w4a8_fused_moe_ep_weights,
         )
 
         activation_str = self._set_tpu_activation(layer)
@@ -272,17 +270,12 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             w2_weight = load_kmajor_fp4(fresh_buffer(w2_weight_packed))
 
         if op is not None:
-            assert requant_block is not None
-            reason = fused_moe_ep_unsupported_reason(
+            validate_w4a8_fused_moe_ep_weights(
                 layer,
                 (w13_weight, w2_weight, w13_scale_4d, w2_scale_4d),
                 activation_str,
-                weight_format="fp4",
-                rhs_qb=requant_block,
-            )
-            assert reason is None, (
-                "Compressed-tensors MXFP4 fused EP prepared weights violate "
-                f"the admitted layout: {reason}"
+                requant_block,
+                format_label="Compressed-tensors MXFP4",
             )
 
         # Clean up CPU scratchpads
@@ -334,14 +327,13 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             skip_padded_tokens=True,
         )
 
-        setattr(self, FUSED_MOE_EP_OP_ATTR, op)
-        if op is not None:
-            register_score_bias_buffer(layer)
-            register_fused_scale_buffers(layer)
-            logger.info_once(
-                "Compressed-tensors MXFP4 fused EP W4A8 enabled: block-%d",
-                requant_block,
-            )
+        arm_w4a8_fused_moe_ep(
+            self,
+            layer,
+            op,
+            requant_block,
+            format_label="Compressed-tensors MXFP4",
+        )
 
     def apply_monolithic(
         self,
@@ -351,23 +343,18 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-            fused_moe_ep,
             fused_moe_ep_supported,
-            score_bias_operand,
+            run_w4a8_fused_moe_ep,
         )
 
         if fused_moe_ep_supported(self):
             tpu_layer = cast("TpuRoutedExperts", layer)
-            return fused_moe_ep(
+            return run_w4a8_fused_moe_ep(
                 self,
+                tpu_layer,
                 x,
-                tpu_layer.w13_weight,
-                tpu_layer.w2_weight,
-                tpu_layer._tpu_fused_w13_scale,
-                tpu_layer._tpu_fused_w2_scale,
                 router_logits,
-                score_bias_operand(tpu_layer),
-                is_sequence_parallel=tpu_layer.moe_config.is_sequence_parallel,
+                skip_padded_tokens=True,
             )
 
         # Quantization-independent routing decision (simulation override ->
