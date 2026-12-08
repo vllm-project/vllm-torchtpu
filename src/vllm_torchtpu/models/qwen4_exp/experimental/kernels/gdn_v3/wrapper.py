@@ -155,8 +155,8 @@ def _unpack_qkv_2d(
 def _picks_conv_state(cfg: config.GDNConfig) -> bool:
     """Whether a tile reads its conv state at its real size (`_pick_conv_state`)
     instead of `causal_conv1d`'s select over every row: one sequence, one
-    window position, conv input rows in an f32 VMEM ref. Part of the
-    VLLM_TPU_GDN_DIRECT_SOLVE prefill stack."""
+    window position, conv input rows in a VMEM ref (cast to f32 on read). Part
+    of the direct-solve prefill stack."""
     return (
         cfg.direct_solve
         and cfg.mode == config.GDNMode.PER_SEQ

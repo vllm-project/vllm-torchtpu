@@ -311,6 +311,8 @@ def _chunk_intra_direct(
     triangular inverse buffer `t_inv` (`fab1042538`). The gating columns keep
     the width `g_cum_sum_log` comes in (see `_lane_broadcast_cols`), or are
     `gating_cols` (forward, backward) when the caller laid them out.
+    gating_last and gating_backward come from the row form
+    `g_cum_sum_log_t` on every caller (same values as from the columns).
     """
     chunk = g_cum_sum_log_t.shape[-1]
     # [heads_v, chunk, chunk]

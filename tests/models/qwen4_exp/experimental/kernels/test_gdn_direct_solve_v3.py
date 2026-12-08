@@ -18,10 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
+    compute_conv1d,
     compute_gdn,
     config,
+    wrapper,
 )
 
 
@@ -218,3 +221,37 @@ def test_default_flag_off_keeps_kernel_name():
     assert "direct_solve" not in cfg_off.get_metadata()
     assert cfg_on.get_kernel_name() == f"{name_off}_ds"
     assert cfg_on.get_metadata().get("direct_solve") is True
+
+
+def test_pick_conv_state_matches_select_loop():
+    """`_pick_conv_state` equals `causal_conv1d`'s window-1 state for every
+    real size of a PER_SEQ tile, empty and full included."""
+    cfg = _make_cfg(
+        num_kq_heads=1,
+        num_v_heads=1,
+        kq_head_dim=8,
+        v_head_dim=112,
+        direct_solve=True,
+    )
+    chunk, kprev, dim = cfg.chunk_size, cfg.prev_kernel_size, cfg.dim_size
+    rng = np.random.default_rng(5)
+    prev = jnp.asarray(rng.standard_normal((1, kprev, 1, dim)).astype(np.float32))
+    rows = jnp.asarray(rng.standard_normal((1, chunk, 1, dim)).astype(np.float32))
+    weight = jnp.zeros((cfg.kernel_size, 1, dim), jnp.float32)
+
+    def pick(size_ref, prev_ref, rows_ref, out_ref):
+        out_ref[...] = wrapper._pick_conv_state(
+            size_ref[0], prev_ref[...], rows_ref, cfg
+        )
+
+    for real_size in range(chunk + 1):
+        size = jnp.asarray([real_size], jnp.int32)
+        got = pl.pallas_call(
+            pick,
+            out_shape=jax.ShapeDtypeStruct((1, 1, kprev, 1, dim), jnp.float32),
+            interpret=True,
+        )(size, prev, rows)
+        _, want = compute_conv1d.causal_conv1d(
+            size, jnp.concatenate([prev, rows], axis=1), weight, None, cfg
+        )
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
