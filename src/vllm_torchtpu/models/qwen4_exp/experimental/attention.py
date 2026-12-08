@@ -650,6 +650,13 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._dcp_op = None
         self._token_shard_dcp_op = None
         self._decode_token_shard_dcp_op = None
+        if ring_pool is not None and self.main_kv_dcp > 1:
+            from .ops.qsa_op import build_pooled_qsa_split_dcp_op
+
+            pair = main_kv_dcp_group(self.main_kv_dcp)
+            self._dcp_op = partial(
+                build_pooled_qsa_split_dcp_op(pair, self.main_kv_dcp), **keywords
+            )
         if ring_pool is None and self.main_kv_dcp > 1:
             from vllm.distributed import get_tp_group
 

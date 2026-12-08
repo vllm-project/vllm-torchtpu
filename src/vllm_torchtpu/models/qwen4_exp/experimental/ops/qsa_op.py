@@ -1060,6 +1060,86 @@ def build_pooled_qsa_dcp_op(pair_group, size: int):
 
 
 @functools.cache
+def _split_dcp_step_op():
+    from ..kernels.pooled_qsa import pooled_qsa_split_dcp_step
+
+    step = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_split_dcp",
+        pooled_qsa_split_dcp_step,
+        donate_argnums=(10, 11),
+    )
+
+    @step.register_fake
+    def step_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        ring_pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        tokens, head_dim = qgate.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        return (
+            torch.empty_like(pool),
+            torch.empty_like(ring_pool),
+            qgate.new_empty((tokens, heads, head_dim), dtype=torch.float32),
+            qgate.new_empty((tokens, heads), dtype=torch.float32),
+            positions.new_empty(
+                (tokens, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    return step
+
+
+def build_pooled_qsa_split_dcp_op(pair_group, size: int):
+    """``build_pooled_qsa_dcp_op`` with raw-key ring in ``ring_pool``."""
+    step = _split_dcp_step_op()
+    _, _, _, combine = _dcp_ops()
+
+    def run(*args, dcp_rank, **kwargs):
+        args = list(args)
+        for index in (8, 12, 13, 14, 15, 16):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        args[0] = pair_group.all_gather(qgate.contiguous(), dim=-1)
+        updated, updated_ring, out, lse, blocks = step(
+            *args, dcp_rank, dcp_size=size, **kwargs
+        )
+        args[10].copy_(updated)
+        args[11].copy_(updated_ring)
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+        ), blocks
+
+    return run
+
+
+@functools.cache
 def _dcp_draft_ops():
     """The MTP draft's DCP steps (VLLM_TPU_QSA_MTP_KV_DCP): ``rows``, ``shared``
     and ``shared_rows``, each returning ``(pool, out, lse, selected)``."""

@@ -2283,6 +2283,8 @@ def _attend(
             output = jnp.where(keep[:, None, None], output[picked], 0)
             lse = jnp.where(keep[:, None], lse[picked], -jnp.inf)
             selected = jnp.where(keep[:, None], selected[picked], -1)
+        if ring_pool is not None:
+            return pool, ring_pool, output, lse, selected
         return pool, output, lse, selected
     output, pool = result
     output = output.reshape(len(q), -1)
@@ -2902,6 +2904,68 @@ def pooled_qsa_dcp_step(
         main_slot,
         max_query_len=max_query_len,
         dcp=(dcp_rank, dcp_size),
+    )
+
+
+def pooled_qsa_split_dcp_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    ring_pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_dcp_step`` with raw-key ring in ``ring_pool``."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        dcp=(dcp_rank, dcp_size),
+        ring_pool=ring_pool,
     )
 
 
