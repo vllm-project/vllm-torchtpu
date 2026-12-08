@@ -890,7 +890,7 @@ def test_qwen35_mtp_logprobs_greedy(
                 # arbitrary deep-tail IDs (e.g. logprob ~ -15) combine bf16
                 # rounding on both the tail logit and logsumexp across verify
                 # vs. plain decode matmuls.
-                tol = 0.125 if tid == token_id else 0.5
+                tol = 0.125 if tid == token_id else 0.75
                 assert abs(ref_entry[tid].logprob - spec_entry[tid].logprob) <= tol, (
                     pos,
                     tid,

@@ -10520,8 +10520,10 @@ class TPUModelRunner(GPUModelRunner):
         # ops torch-tpu's DEFER_AND_FUSE fuses with the live per-step dispatch
         # into per-context programs (the cold target-side recompiles). index_select
         # is value-identical to logits[indices]. Same pattern as the draft wraps.
-        bonus_token_ids = torch.argmax(
-            torch.index_select(logits, 0, bonus_logits_indices), dim=-1
+        # Compute argmax before index_select so XLA does not fuse a wide bf16
+        # logits gather directly into VMEM (avoids scoped VMEM OOM on libtpu 0.0.53).
+        bonus_token_ids = torch.index_select(
+            torch.argmax(logits, dim=-1), 0, bonus_logits_indices
         )
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_token_ids, target_logits
