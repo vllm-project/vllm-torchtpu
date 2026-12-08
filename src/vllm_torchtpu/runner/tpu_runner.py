@@ -6870,6 +6870,13 @@ class TPUModelRunner(GPUModelRunner):
                                 # Unreachable while the block-major pool refuses
                                 # speculative decoding; right once it admits it.
                                 or impl._bm_kernel
+                                # Keep a K+1-wide Eagle/MTP decode tile so
+                                # reorder_batch_threshold stays at K+1;
+                                # DFlash/DSpark stay on the local kernel.
+                                or (
+                                    isinstance(self.drafter, Eagle3Proposer)
+                                    and impl.decode_query_size > 1
+                                )
                             )
                         )
                         replicated_draft = (
