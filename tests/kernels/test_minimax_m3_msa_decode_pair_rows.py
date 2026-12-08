@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows (paired decode tiles with the page
-table streamed into an SMEM row ring, `_pair_loop` ``rows``) gives the bits
+table streamed into an SMEM row ring, `_pair_loop` ``rows``), and its ``quad``
+(four tiles at a time, rows or not), give the bits
 of the served unpaired decode call, with the served 4-bit levers (max-free,
 MXU mask, K1, K16 defaults), one call over both KV heads and the work-list
 kernel, on tables large enough for the row windows and on small ones."""
@@ -121,8 +122,8 @@ def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
         np.random.default_rng(reqs * 100 + pool), heads, hg, reqs, pages_per_seq, pool
     )
     ref = _run(args, pps, served, "")
-    got = _run(args, pps, served, "pair+rows")
-    _same(ref, got)
+    for opt in ("pair+rows", "pair+quad+rows", "pair+quad"):
+        _same(ref, _run(args, pps, served, opt))
 
 
 def test_pair_rows_mutation_detected(served):
@@ -171,9 +172,11 @@ def test_pair_rows_limit_parse(monkeypatch):
     assert msa_attention_lse.decode_opt() == {
         "pair": True, "rows": 96, "step_widths": (4, 8, 16), "min_tokens": 65,
     }  # fmt: skip
+    assert not msa_attention_lse.decode_quad(512)
     assert msa_dcp.decode_opt_for(64) == {}
     assert msa_dcp.decode_opt_for(72)["step_widths"] == (4, 8, 16)
-    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+widths=4/8/16")
+    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+quad=128+widths=4/8/16")
+    assert msa_attention_lse.decode_quad(128) and not msa_attention_lse.decode_quad(96)
     assert msa_dcp.decode_opt_for(128) == {}
     assert msa_dcp.decode_opt_for(136)["step_widths"] == (4, 8, 16)
 

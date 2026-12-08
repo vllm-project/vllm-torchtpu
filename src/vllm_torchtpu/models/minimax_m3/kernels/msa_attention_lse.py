@@ -1970,18 +1970,21 @@ def _pair_loop(
     bound, ~2.5 ops per bundle); the pair's rows (an even tile's and the
     next) fill whole packed output tiles, so they store at once instead of
     each merging into a shared one. Other steps run their groups one by one.
-    Pages stream through a ring of 4 group slots, group ``g`` in slot
-    ``g % 4``: before the groups ``[w, w + n)`` run, groups ``w + 2 ..
-    w + n + 1`` start (2 groups in flight ahead of the running ones).
+    A ring of ``2 n`` group slots (``n = len(sem_ref) // 2``: 2, or 4 for
+    `decode_quad`, whose sets of four tiles interleave further) runs ``n``
+    tiles at a time: group ``g`` in slot ``g % 2n``; before the groups ``[w,
+    w + k)`` run, groups ``w + n .. w + n + k - 1`` start (``n`` groups in
+    flight ahead of the running ones).
 
     With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
     (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
-    table rows go to ring slot ``g % row_slots``: groups 0 and 1's at the
-    call's start, group ``g + 2``'s when group ``g``'s page copies start
+    table rows go to ring slot ``g % row_slots``: groups ``0 .. n - 1``'s at
+    the call's start, group ``g + n``'s when group ``g``'s page copies start
     (after they read their own rows), so every group's rows are in flight
-    for a group's start before they are waited on. The page copies are the
+    for ``n`` group starts before they are waited on. The page copies are the
     same: the same pages into the same slots."""
     ring = sem_ref.shape[0]
+    n_par = ring // 2  # groups run at once; as many in flight ahead
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
 
@@ -2040,9 +2043,9 @@ def _pair_loop(
 
         jax.lax.fori_loop(count - count % _START_UNROLL, count, start1, 0)
         if rows is not None:
-            # Slot (g + 2) % row_slots last held group g - 2's rows (started).
-            pl.when(group_id + 2 < num_groups)(
-                functools.partial(copy_rows, group_id + 2)
+            # Slot (g + n_par) % row_slots last held group g - n_par's rows (started).
+            pl.when(group_id + n_par < num_groups)(
+                functools.partial(copy_rows, group_id + n_par)
             )
 
     def start_if(group_id):
@@ -2062,13 +2065,13 @@ def _pair_loop(
     @pl.when(lo == 0)
     def _first():
         if rows is not None:
-            for d in range(2):
+            for d in range(n_par):
                 pl.when(d < num_groups)(functools.partial(copy_rows, d))
-        start_if(0)
-        start_if(1)
+        for d in range(n_par):
+            start_if(d)
 
     def one_by_one(w, carry):
-        start_if(w + 2)
+        start_if(w + n_par)
         wait(w)
         g = group(w, mode="setup")
         g.run_widths()
@@ -2077,51 +2080,52 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
-    def two_at_a_time(i, carry):
-        w = lo + 2 * i
-        start_if(w + 2)
-        start_if(w + 3)
-        wait(w)
-        wait(w + 1)
-        outs = ([], [])
-        ga = group(w, mode="setup", sink=outs[0])
-        gb = group(w + 1, mode="setup", sink=outs[1])
-        count = jnp.maximum(ga.count, gb.count)
+    def n_at_a_time(i, carry):
+        w = lo + n_par * i
+        for j in range(n_par):
+            start_if(w + n_par + j)
+        for j in range(n_par):
+            wait(w + j)
+        outs = tuple([] for _ in range(n_par))
+        gs = [group(w + j, mode="setup", sink=outs[j]) for j in range(n_par)]
+        count = functools.reduce(jnp.maximum, [g.count for g in gs])
         block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
+        rows = pl.ds(
+            pl.multiple_of(n_par * i * block_q, n_par * block_q), n_par * block_q
+        )
 
         def store():
             o_ref[:, rows, :] = jnp.concatenate(
-                [outs[0].pop(), outs[1].pop()], axis=1
+                [out.pop() for out in outs], axis=1
             ).astype(o_ref.dtype)
         for k, width in enumerate(widths):
             fits = count > (widths[k - 1] if k else 0)
             if width < pages_per_step:
                 fits = fits & (count <= width)
 
-            def both(width=width):
-                ga.attend(width, True)
-                gb.attend(width, True)
+            def run_all(width=width):
+                for g in gs:
+                    g.attend(width, True)
                 store()
 
-            pl.when(fits)(both)
+            pl.when(fits)(run_all)
 
         @pl.when(count == 0)
         def _empty():
-            ga.empty()
-            gb.empty()
+            for g in gs:
+                g.empty()
             store()
 
         return carry
 
-    if tiles_per_step % 2:  # no pairs in a step
+    if tiles_per_step % n_par:  # no full sets in a step
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
+        jax.lax.fori_loop(0, tiles_per_step // n_par, n_at_a_time, 0)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
@@ -2276,10 +2280,12 @@ def _attention_call(
     # stream use the cache's flat buffer, so no more VMEM up to its size).
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
-    # `pair` (decode, streamed): two running groups + two in flight.
+    # `pair` (decode, streamed): two (``"quad"``: four) running groups + as
+    # many in flight.
+    quad = pair == "quad" and tiles_per_step % 4 == 0  # else steps would run one by one
     pair = bool(pair) and not cache_size and not transposed and row_split == 1
     if pair:
-        ring = 4
+        ring = 2 * (4 if quad else 2)
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
     # stays out of SMEM, its rows copied a group ahead (two ahead measured the
     # same). A table copies in whole rows: a plain one is padded to them, a
@@ -3097,7 +3103,8 @@ DECODE_OPT_ENV = "TPU_MINIMAX_M3_MSA_DECODE_OPT"
 
 def decode_opt() -> dict:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` (read when the program is traced) for
-    decode batches of 8-token tiles of more than 128 tokens (`msa_dcp`),
+    decode batches of 8-token tiles (`msa_dcp.decode_opt_for`: ``widths`` /
+    ``pps`` from ``from`` tokens, default more than 128),
     items separated by "," or "+" (inside comma-separated env lists):
     ``widths=<w/w/...>`` the step widths below the full group (default
     `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
@@ -3110,7 +3117,10 @@ def decode_opt() -> dict:
     ring's per-group cost outgrows the prefetch with the tile count: DCP 8,
     256 KiB table, ~4 us a call at 192 tokens, ~3 us the other way at 32);
     ``from=<n>``: ``widths`` and ``pps`` apply from n tokens (default
-    `msa_dcp._DECODE_OPT_MIN_TOKENS`). Empty = off (the defaults)."""
+    `msa_dcp._DECODE_OPT_MIN_TOKENS`; any applicable item also keeps the DCP 2
+    fused call off from there, `msa_dcp_fused.eligible`); ``quad`` (with
+    ``pair``; ``quad=<n>``: from n tokens): paired calls run four one-group
+    tiles at a time (`_pair_loop`). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3121,6 +3131,8 @@ def decode_opt() -> dict:
             opt["pages_per_step"] = int(val)
         elif key == "pair" and not val:
             opt["pair"] = True
+        elif key == "quad" and (not val or val.isdigit()):
+            opt["quad"] = int(val) if val else True
         elif key == "rows" and (not val or val.isdigit()):
             opt["rows"] = int(val) if val else True
         elif key == "from" and val.isdigit():
@@ -3145,11 +3157,27 @@ def decode_pair() -> bool:
 def decode_pair_rows(num_tokens: int) -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``, or
     ``rows=<n>`` with `num_tokens` at most n."""
+    return "pair" in _decode_items() and _item_limit("rows", num_tokens, at_least=False)
+
+
+def decode_quad(num_tokens: int) -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``quad``, or ``quad=<n>`` with
+    `num_tokens` at least n."""
+    return _item_limit("quad", num_tokens, at_least=True)
+
+
+def _item_limit(key: str, num_tokens: int, at_least: bool) -> bool:
+    """Whether item `key` (bare) or ``key=<n>`` (`num_tokens` at least /
+    at most n) is in `TPU_MINIMAX_M3_MSA_DECODE_OPT`."""
     items = _decode_items()
-    if "pair" not in items:
-        return False
-    limits = [x[5:] for x in items if x.startswith("rows=") and x[5:].isdigit()]
-    return "rows" in items or any(num_tokens <= int(n) for n in limits)
+    limits = [
+        int(x[len(key) + 1 :])
+        for x in items
+        if x.startswith(key + "=") and x[len(key) + 1 :].isdigit()
+    ]
+    return key in items or any(
+        num_tokens >= n if at_least else num_tokens <= n for n in limits
+    )
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -3406,10 +3434,14 @@ def _chunked_call(
         rows = decode_pair_rows(num_tokens)
         _proof(
             DECODE_OPT_ENV,
-            "MSA decode tiles run two at a time (pair"
+            "MSA decode tiles run "
+            + ("four" if decode_quad(num_tokens) else "two")
+            + " at a time (pair"
             + (", table rows streamed)" if rows else ")"),
         )
-        call = functools.partial(call, pair=True, pair_rows=rows)
+        call = functools.partial(
+            call, pair="quad" if decode_quad(num_tokens) else True, pair_rows=rows
+        )
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         return _one_call_heads(
