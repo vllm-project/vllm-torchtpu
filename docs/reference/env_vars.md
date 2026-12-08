@@ -73,6 +73,9 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PP_CHUNK_SLACK` | `0.1` | With `TPU_PP_EQUAL_COST_CHUNKS`, the fraction above the time of a full prefix-free step that a step may take before its chunks are shortened. |
 | `TPU_PP_HANDOFF_DEPTH` | `2` | The forwards a pipeline stage may queue for sending to the next stage before it waits for room; each device holds up to this many outgoing buffers and up to 7 landing buffers for receives posted ahead of their forwards, each `--max-num-batched-tokens` x hidden size in the model dtype, and that memory is reserved before the KV cache is sized. |
 | `TPU_PP_WARM_FIRST_AGING` | `10000.0` | Aging rate in prompt tokens per second waited (`0` disables aging) for warm-first waiting-queue ordering in `TpuPipelineChunkScheduler._reorder_waiting_by_cached_prefix` when `--cache-aware-admission-window` is set. Removed once upstream vLLM supports aging in cache-aware admission or fixed once an on/off serving A/B confirms `10000.0` bounds tail TTFT across workloads without tuning. |
+| `TPU_PP_HANDOFF` | `"buffered"` | Selects the pipeline activation hand-off transport: `"buffered"` (default, point-to-point with depth `TPU_PP_HANDOFF_DEPTH`), `"wave"` (lockstep collective permute with engine-side `pp_push`/`pp_settle`), or `"ring"` (point-to-point with depth `TPU_PP_RING_DEPTH`). |
+| `TPU_PP_RING_DEPTH` | `2` | With `TPU_PP_HANDOFF=ring`, caps the forwards a stage queues for sending to the next stage before `end_forward` waits for room. |
+| `TPU_PP_EXTRA_STEPS_IN_FLIGHT` | `-1` | With `TPU_PP_HANDOFF=wave` or `ring`, overrides the extra steps the engine keeps in flight beyond the stage count (`-1` keeps each transport's default: `0` for `wave`, `stages // 2` for `ring`). |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
 | `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
 | `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
@@ -85,8 +88,6 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
-- `TPU_PP_HANDOFF`: the buffered point-to-point hand-off is the only one; unset it.
-- `TPU_PP_RING_DEPTH`: renamed to `TPU_PP_HANDOFF_DEPTH`.
 - `TPU_PP_LAZY_PUSH`: timed the pushes of the removed lockstep hand-off; unset it.
 - `TPU_PP_DYNAMIC_CHUNKS`: split into `TPU_PP_LONE_PROMPT_CHUNKS` and `TPU_PP_EQUAL_COST_CHUNKS`.
 

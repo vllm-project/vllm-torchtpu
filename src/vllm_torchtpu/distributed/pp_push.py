@@ -225,8 +225,8 @@ def ring_extra_steps(stages: int) -> int:
 def extra_steps_in_flight(stages: int) -> int:
     """Steps the engine keeps in flight beyond the stage count.
 
-    ``TPU_PP_EXTRA_STEPS_IN_FLIGHT`` sets it for either hand-off (the
-    Qwen3.5 branch's knob, there for the wave only). Unset (-1), each
+    ``TPU_PP_EXTRA_STEPS_IN_FLIGHT`` overrides the default for either hand-off.
+    Unset (-1), each
     hand-off keeps its own default: 0 for the wave, ``ring_extra_steps``
     for the ring.
     """
@@ -297,7 +297,7 @@ def widen_message_rings(vllm_config: Any) -> None:
         if extra:
             _raise_steps_in_flight(extra)
         # The engine core's own install line does not reach the pod log; a
-        # worker states the depth it was built for (q38 proof line).
+        # worker states the depth it was built for (per-worker startup log).
         logger.info(
             "PP %s hand-off: %d steps in flight (%d stages + %d), message "
             "rings %d chunks",
