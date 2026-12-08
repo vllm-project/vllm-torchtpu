@@ -31,6 +31,7 @@ on the per-head view instead.
 """
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -533,6 +534,9 @@ def fused_qb_absorb(
             jax.ShapeDtypeStruct((tokens, heads, pe_lanes), bf16),
         ]
     )
+    interpret_kw: dict[str, Any] = (
+        {"interpret": pltpu.InterpretParams(detect_races=True)} if interpret else {}
+    )
     return pl.pallas_call(
         _kern_flat if flat_out else _kern_3d,
         grid=(heads // grp, tokens // block_t),
@@ -549,9 +553,7 @@ def fused_qb_absorb(
             dimension_semantics=("parallel", "parallel"),
             vmem_limit_bytes=None if interpret else vmem_limit,
         ),
-        **(
-            {"interpret": pltpu.InterpretParams(detect_races=True)} if interpret else {}
-        ),
+        **interpret_kw,
         name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
     )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t)
 
@@ -704,7 +706,7 @@ def _qb_pairs_kernel(
     mate = jax.lax.bitwise_xor(me, 1)
     bsem = pltpu.get_barrier_semaphore()
 
-    def peer_id(j):
+    def peer_id(j) -> dict[str | tuple[str, ...], Any]:
         if lane_axis is not None:
             return {lane_axis: my_lane, axis: jnp.int32(j)}
         return {axis: jnp.int32(j)}

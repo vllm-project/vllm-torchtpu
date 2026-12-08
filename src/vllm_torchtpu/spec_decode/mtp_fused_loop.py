@@ -33,7 +33,7 @@ This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
 
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
 from torch import nn
@@ -101,7 +101,7 @@ class _MtpFusedLoop(nn.Module):
             from vllm_torchtpu.spec_decode.utils import draft_propose_token_vp
 
             return draft_propose_token_vp(
-                self.mtp, last_hidden, self.vocab_parallel_argmax
+                cast(nn.Module, self.mtp), last_hidden, self.vocab_parallel_argmax
             )
         return self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
 

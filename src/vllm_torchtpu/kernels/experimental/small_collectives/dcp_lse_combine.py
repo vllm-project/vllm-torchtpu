@@ -792,7 +792,7 @@ def _dcp_online_lse_combine_single(
         def peer_id(j):
             if not data_rank and lane_axis is None:
                 return (jnp.int32(j),)
-            ids = {axis: jnp.int32(j)}
+            ids: dict[str | tuple[str, ...], Any] = {axis: jnp.int32(j)}
             if lane_axis is not None:
                 ids[lane_axis] = my_lane
             return ids

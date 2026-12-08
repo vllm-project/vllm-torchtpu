@@ -775,10 +775,12 @@ def _quantize_x_routed_and_shared(
                 q_ref[pl.ds(0, m), pl.ds(k // 2, half)] = _pack_xq_block_u32(q_fp8)
             else:
                 q_ref[pl.ds(0, m), k : k + _Q_BLOCK] = q_fp8.astype(jnp.float32)
+            assert scales is not None  # set when use_lane_pack (compact)
             scales = jnp.where(lane == k // _Q_BLOCK, scale, scales)
         else:
             q_ref[:, k : k + _Q_BLOCK] = q_fp8
             if dense_packed:
+                assert scales is not None  # set when use_lane_pack (dense_packed)
                 scales = jnp.where(lane == k // _Q_BLOCK, scale, scales)
             else:
                 scale_ref[k // _Q_BLOCK] = jnp.broadcast_to(scale, (m, lanes))
@@ -1916,6 +1918,7 @@ def _kernel(
                     )
                     term2 = part2 * s2_ref[slot, k, c, :, n0:n1]
                     acc2 = term2 if acc2 is None else acc2 + term2
+                assert acc2 is not None  # i // bk2 == b2 >= 1 chunks
                 owner_ref[:, n0:n1] += acc2 * ms
             else:
                 acc2 = jnp.zeros((m, width), jnp.float32)

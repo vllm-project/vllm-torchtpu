@@ -852,7 +852,8 @@ class Eagle3Proposer:
         seq_lens_set = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
         if len(seq_lens_set) != 1:
             return None
-        (seq_lens,) = seq_lens_set.values()
+        (seq_lens_md,) = seq_lens_set.values()
+        seq_lens = cast(torch.Tensor, seq_lens_md)
         attn_ctx = getattr(chunk, "attn_ctx", None)
         if attn_ctx is not None and seq_lens is getattr(attn_ctx, "seq_lens", None):
             seq_lens = cast(torch.Tensor, seq_lens).clone()
@@ -1212,7 +1213,9 @@ class Eagle3Proposer:
             or not hasattr(self._mtp_kv_only_model, "cache_layer_names")
         ):
             return pass2_md
-        _, idx_prefix = self._mtp_kv_only_model.cache_layer_names()
+        _, idx_prefix = cast(
+            "MtpKvOnlyModel", self._mtp_kv_only_model
+        ).cache_layer_names()
         if idx_prefix not in pass2_md:
             return pass2_md
         result = dict(pass2_md)
@@ -1452,7 +1455,9 @@ class Eagle3Proposer:
                 pass2_md = self._pass2_attn_metadata(
                     chunk, target_md, num_rejected, loop_inputs
                 )
-                self._last_pass2_seq_lens = next(iter(pass2_md.values())).seq_lens
+                self._last_pass2_seq_lens = cast(
+                    torch.Tensor, next(iter(pass2_md.values())).seq_lens
+                )
             pass2_md = self._override_pass2_indexer_mixed(pass2_md, chunk.num_reqs)
             num_rows = gather_indices.shape[0]
             self._mtp_set_skip_topk(False)
@@ -2506,7 +2511,7 @@ class Eagle3Proposer:
                     last_hidden,
                     safe_gather_indices,
                     chunk.attn_ctx.seq_lens,
-                    num_rejected,
+                    cast(torch.Tensor, num_rejected),
                     self._mtp_topk_buffers[0],
                 )
                 saved_topk_per_chunk.append([saved_topk0])
@@ -2530,7 +2535,7 @@ class Eagle3Proposer:
                         last_hidden,
                         safe_gather_indices,
                         chunk.attn_ctx.seq_lens,
-                        num_rejected,
+                        cast(torch.Tensor, num_rejected),
                     )
                     step0_seq_lens_per_chunk.append(step0_sl)
                 else:

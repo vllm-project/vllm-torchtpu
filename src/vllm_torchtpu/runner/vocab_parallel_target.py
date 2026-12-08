@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+    from vllm_torchtpu.layers.adapter.lm_head_hbm import HbmLmHeadMethod
+
 logger = init_logger(__name__)
 
 
@@ -139,8 +141,9 @@ def shard_logits_and_verify_stats(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused HBM-streaming ``lm_head`` + per-shard softmax/argmax statistics."""
     assert head.verify_meta is not None
-    lm_head = head.owner.lm_head
-    return lm_head.quant_method.apply_with_verify_stats(
+    lm_head = cast(torch.nn.Module, head.owner.lm_head)
+    quant_method = cast("HbmLmHeadMethod", lm_head.quant_method)
+    return quant_method.apply_with_verify_stats(
         lm_head, hidden_states, divisor, head.verify_meta
     )
 

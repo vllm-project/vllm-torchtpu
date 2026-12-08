@@ -31,6 +31,8 @@ identical to ``lax.all_to_all(x.reshape(T, k), axis, split_axis=0,
 concat_axis=1, tiled=True).reshape(-1)``.
 """
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -190,7 +192,7 @@ def small_indexer_score_all_to_all(
             ) = refs_list
 
         def peer(j):
-            ids = {axis: jnp.int32(j)}
+            ids: dict[str | tuple[str, ...], Any] = {axis: jnp.int32(j)}
             if lane_axis is not None:
                 ids[lane_axis] = my_lane
             return ids

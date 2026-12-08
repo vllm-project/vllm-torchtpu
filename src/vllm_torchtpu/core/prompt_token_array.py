@@ -184,5 +184,7 @@ def patch_prompt_token_array() -> None:
         return new_request_data(data, request)
 
     functools.update_wrapper(from_request, orig_from_request)
+    # pyrefly types the attribute as the bound classmethod, not the descriptor.
+    # pyrefly: ignore[bad-assignment]
     NewRequestData.from_request = classmethod(from_request)
     logger.info("VLLM_TPU_PROMPT_TOKEN_ARRAY: new requests carry int32 prompt arrays")

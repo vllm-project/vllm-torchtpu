@@ -4799,7 +4799,9 @@ class TPUModelRunner(GPUModelRunner):
             return None
         self.execute_model_state = ExecuteModelState(
             scheduler_output=scheduler_output,
-            logits_list=logits_list,
+            # Fused vocab-parallel verify chunks hold (hidden_states, row map)
+            # pairs, which _sample_spec_verify_chunk_on_shard unpacks.
+            logits_list=cast(list[torch.Tensor], logits_list),
             pooler_output_list=pooler_output_list,
             num_reqs_list=num_reqs_list,
             spec_decode_metadata_list=spec_decode_metadata_list,

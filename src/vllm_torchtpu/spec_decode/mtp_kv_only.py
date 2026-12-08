@@ -698,7 +698,7 @@ def mtp_layer_hidden(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-) -> tuple[nn.Module, torch.Tensor]:
+) -> tuple[Any, torch.Tensor]:
     """The MTP decoder layer and its pre-input-norm residual tensor (after
     `embed_tokens`, `enorm`, `hnorm`, `eh_proj`), at draft step 0."""
     layer = _single_mtp_layer(mtp)
@@ -717,7 +717,7 @@ def mtp_layer_input(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-) -> tuple[nn.Module, torch.Tensor]:
+) -> tuple[Any, torch.Tensor]:
     """The MTP decoder layer and what its attention receives: the prefix of
     `DeepSeekMultiTokenPredictor.forward` -> `DeepSeekMultiTokenPredictorLayer
     .forward` -> `DeepseekV2DecoderLayer.forward` (residual None) up to the
@@ -807,7 +807,7 @@ class _MtpPass2Module(nn.Module):
         *,
         vllm_config: VllmConfig,
         prefix: str = "",
-        mtp: nn.Module,
+        mtp: Any,
         allow_fused_uv_oproj: bool = False,
     ) -> None:
         super().__init__()

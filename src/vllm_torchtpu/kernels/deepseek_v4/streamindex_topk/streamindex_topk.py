@@ -2696,6 +2696,8 @@ def streamindex_topk_dcp(
             return _ret(idxs)
 
         if a2a_merge:
+            # Not hist_merge (returned above), so the local top-k returned scores.
+            assert scores is not None
             tokens_per_core = q.shape[0] // dcp_size
             rank_1d = jnp.reshape(dcp_rank, (1,))
             merge_pinned = pin and merge_overlap_fn is not None

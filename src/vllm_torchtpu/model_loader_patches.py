@@ -758,7 +758,7 @@ class ExpertParamStager:
             if len(self._staged) >= _MAX_STAGED:
                 oldest = next(iter(self._staged.values()))[0]
                 self.written_early.add(id(oldest))
-                oldest._tpu_written_early = True
+                setattr(oldest, "_tpu_written_early", True)  # noqa: B010
                 self.flush(oldest)
             key = (tuple(param.shape), param.dtype)
             free = self._pool.get(key)
@@ -781,7 +781,7 @@ class ExpertParamStager:
             return False
         self.flush(param)
         if not getattr(param, "_tpu_written_early", False):
-            param._tpu_stager_complete = True
+            setattr(param, "_tpu_stager_complete", True)  # noqa: B010
         return True
 
     def flush(self, param: torch.nn.Parameter) -> None:

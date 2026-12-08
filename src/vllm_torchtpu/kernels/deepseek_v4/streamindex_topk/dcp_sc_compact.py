@@ -14,6 +14,8 @@
 """Left-pack the merged DCP top-k winners that one rank owns, on SparseCore."""
 
 import functools
+from collections.abc import Callable
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -397,7 +399,9 @@ def _pack_bitmask_body(
                 c_idx.wait()
                 c_mask.wait()
 
-            woff = jnp.int32(0)
+            # Typed so the carrying `parallel_loop` overload is picked:
+            # jnp.int32(0) is untyped in the stubs.
+            woff: jax.Array = jnp.int32(0)
             scan_bound = jnp.where(active, 32, 0)
             for v in range(word_vecs):
                 word_vec = mask_buf[pl.ds(m_base + v * lanes, lanes)]
@@ -474,7 +478,8 @@ def _pack_bitmask_body(
 
             idx_base = pl.multiple_of(slot * width, lanes)
             m_base = pl.multiple_of(slot * mask_words, lanes)
-            woff = jnp.int32(0)
+            # Typed so the carrying `parallel_loop` overload is picked.
+            woff: jax.Array = jnp.int32(0)
             for v in range(word_vecs):
                 word_vec = mask_buf[pl.ds(m_base + v * lanes, lanes)]
                 chunk_base = v * 32
@@ -560,7 +565,7 @@ def pack_owned_winners_bitmask(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    scratch_types: tuple[object, ...] = (
+    scratch_types: tuple[Any, ...] = (
         pltpu.VMEM((buf_count * width,), jnp.int32),
         pltpu.VMEM((buf_count * mask_words,), jnp.int32),
         pltpu.VMEM((out_buf_count * (width + lanes),), jnp.int32),
@@ -568,27 +573,33 @@ def pack_owned_winners_bitmask(
     )
     if out_async:
         scratch_types = scratch_types + (pltpu.SemaphoreType.DMA((2,)),)
-    out = pl.kernel(
-        functools.partial(
-            _pack_bitmask_body,
-            b=b,
-            width=width,
-            dcp_size=dcp_size,
-            tokens_per_core=tokens_per_core,
-            slot_words=slot_words,
-            num_waves=num_waves,
-            buf_count=buf_count,
-            out_async=out_async,
-            lanes=lanes,
-            num_cores=sc.num_cores,
-            num_subcores=sc.num_subcores,
+    # pl.kernel is unannotated and its inferred return includes the one-argument
+    # decorator-mode lambda; with `body` given it returns the kernel callable.
+    kernel = cast(
+        Callable[..., jax.Array],
+        pl.kernel(
+            functools.partial(
+                _pack_bitmask_body,
+                b=b,
+                width=width,
+                dcp_size=dcp_size,
+                tokens_per_core=tokens_per_core,
+                slot_words=slot_words,
+                num_waves=num_waves,
+                buf_count=buf_count,
+                out_async=out_async,
+                lanes=lanes,
+                num_cores=sc.num_cores,
+                num_subcores=sc.num_subcores,
+            ),
+            out_type=jax.ShapeDtypeStruct((b * width,), jnp.int32),
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True, needs_layout_passes=False
+            ),
+            scratch_types=scratch_types,
+            mesh=mesh,
+            name=f"sc_pack_bitmask_b{b}_w{width}",
         ),
-        out_type=jax.ShapeDtypeStruct((b * width,), jnp.int32),
-        compiler_params=pltpu.CompilerParams(
-            disable_bounds_checks=True, needs_layout_passes=False
-        ),
-        scratch_types=scratch_types,
-        mesh=mesh,
-        name=f"sc_pack_bitmask_b{b}_w{width}",
-    )(masks_1d, idxs.reshape(-1))
+    )
+    out = kernel(masks_1d, idxs.reshape(-1))
     return out.reshape(b, width)

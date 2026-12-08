@@ -746,7 +746,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             and getattr(w, "_qb_pairs_op_pq", None) is not None
             and not w._reads_indexer_keys()
         )
-        ln_in._nq_emit_y = emit_y
+        setattr(ln_in, "_nq_emit_y", emit_y)  # noqa: B010
         ln_in._nq_skip_qc_ok = skip_qc_ok
         ops_map: dict[tuple[bool, bool], Any] = {
             (False, False): _get_norm_qkva_op(

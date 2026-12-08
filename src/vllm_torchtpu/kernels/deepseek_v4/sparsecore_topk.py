@@ -475,12 +475,18 @@ def _topk_body(
                         )
                         return woff + plsc.all_reduce_population_count(surv)[0]
 
-                    n_comp = plsc.parallel_loop(
-                        0,
-                        jnp.where(do_compact, walk_chunks, 0),
-                        unroll=4,
-                        carry=jnp.int32(0),
-                    )(ref_body_compact)  # pytype: disable=bad-argument-type
+                    # jnp.int32(0) is untyped in the stubs, so the carry-less
+                    # overload (returning None) is picked; the loop returns
+                    # the final carry.
+                    n_comp = cast(
+                        jax.Array,
+                        plsc.parallel_loop(
+                            0,
+                            jnp.where(do_compact, walk_chunks, 0),
+                            unroll=4,
+                            carry=jnp.int32(0),
+                        )(ref_body_compact),  # pytype: disable=bad-argument-type
+                    )
                     new_cc = _cdiv_dyn(n_comp)
 
                     @pl.when(do_compact & (n_comp > 0))
@@ -715,12 +721,16 @@ def _topk_body(
                 col_offset = cand_col_vmem[pl.ds(i * LANES, LANES)]
                 return emit_with_col(woff, key, col_offset, key > gate)
 
-            m_whole_c = plsc.parallel_loop(
-                0,
-                jnp.where(whole_bucket, comp_emit_chunks, 0),
-                unroll=SCAN_UNROLL,
-                carry=jnp.int32(0),
-            )(emit_whole_comp)  # pytype: disable=bad-argument-type
+            # The loop returns the final carry (see `n_comp` above).
+            m_whole_c = cast(
+                jax.Array,
+                plsc.parallel_loop(
+                    0,
+                    jnp.where(whole_bucket, comp_emit_chunks, 0),
+                    unroll=SCAN_UNROLL,
+                    carry=jnp.int32(0),
+                )(emit_whole_comp),  # pytype: disable=bad-argument-type
+            )
 
             def emit_ranked_comp(i, carry):
                 woff, rank = carry
@@ -746,12 +756,15 @@ def _topk_body(
                 key = scores_vmem[pl.ds((score_chunk_base + i) * LANES, LANES)]
                 return emit(i, woff, key, key > gate)
 
-            m_whole_u = plsc.parallel_loop(
-                0,
-                jnp.where(whole_bucket, uncomp_emit_chunks, 0),
-                unroll=SCAN_UNROLL,
-                carry=jnp.int32(0),
-            )(emit_whole)  # pytype: disable=bad-argument-type
+            m_whole_u = cast(
+                jax.Array,
+                plsc.parallel_loop(
+                    0,
+                    jnp.where(whole_bucket, uncomp_emit_chunks, 0),
+                    unroll=SCAN_UNROLL,
+                    carry=jnp.int32(0),
+                )(emit_whole),  # pytype: disable=bad-argument-type
+            )
 
             def emit_ranked(i, carry):
                 woff, rank = carry

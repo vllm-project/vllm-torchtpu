@@ -23,6 +23,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm_torchtpu.layers.adapter.lm_head_hbm import HbmLmHeadMethod
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
@@ -586,7 +587,8 @@ def draft_propose_token_vp(
             if isinstance(normed, tuple):
                 normed = normed[0]
             if normed.dtype == torch.bfloat16:
-                pair = head.quant_method.apply_local_argmax(
+                quant_method = cast("HbmLmHeadMethod", head.quant_method)
+                pair = quant_method.apply_local_argmax(
                     head, normed, info.local_argmax_meta
                 )
                 return _exchange_pair_tensor(pair, info)[1]

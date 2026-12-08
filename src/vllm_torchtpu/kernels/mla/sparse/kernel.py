@@ -5439,7 +5439,9 @@ def sparse_attention_chunk(
         )
         q_pe_arg = q_pe
         q_pe_flat = False
-        if split_q and q_pe_arg.ndim == 2:
+        # split_q is `q_pe is not None`.
+        if split_q and cast(jax.Array, q_pe_arg).ndim == 2:
+            assert q_pe_arg is not None
             assert q_rope, "2D flat q_pe requires q_rope_table"
             pe_sublane_tile = 8 * get_dtype_packing(q_pe_arg.dtype)
             pe_stride = q_pe_arg.shape[-1] // num_q_heads
@@ -5728,6 +5730,7 @@ def sparse_attention_chunk(
         operands = [q_arg, cache_kv_nope, cache_kv_rope]
         roles = ["q", "kv", "kv"]
         if split_q:
+            assert q_pe_arg is not None
             operands.append(q_pe_arg)
             roles.append("q_pe")
         if q_rope:

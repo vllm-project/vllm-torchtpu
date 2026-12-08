@@ -201,7 +201,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     long_prefill_tokens = 8192
     step_fill = False
     _step_fill_defer_long = False
+    # Scheduler.__init__ sets these to sets; the frozenset class defaults only
+    # serve instances built without __init__ (tests).
+    # pyrefly: ignore[bad-override-mutable-attribute]
     finished_recving_kv_req_ids: frozenset[str] | set[str] = frozenset()
+    # pyrefly: ignore[bad-override-mutable-attribute]
     failed_recving_kv_req_ids: frozenset[str] | set[str] = frozenset()
 
     def __init__(self, *args, **kwargs) -> None:
