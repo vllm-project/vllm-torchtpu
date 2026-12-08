@@ -66,7 +66,9 @@ class Tiles:
     lazy: bool = True  # Refill module dense slots after their streams
     inplace: bool = False  # Alias state inputs to outputs where supported
     rsag: bool = False  # Two-round reduce-scatter + all-gather
-    hier: int = 0  # Hierarchical all-reduce on v7x-8 (0, 1, 2, 3)
+    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly, 4: reserved #4021,
+    # 5: exact-width uneven RS+AG, 6: 2D-torus AR2D for R=8)
+    hier: int = 0
     war: int = -1  # Unfolded [MR, H] all-reduce payload (-1: auto, 0: off, 1: on)
     mb8: int = 0  # Internal activation row count MB (0: M, 1: max(16, MR), 2: MR)
     # Per-bucket schedule threshold (rows). Modules never compare `B` to a
@@ -77,6 +79,25 @@ class Tiles:
     dense_acc_pair: bool = False  # Unrolled / paired dense matmul accumulation
     dmm_unroll: int = 0  # Max tiles to fully unroll in dmatmul (0: never)
     rel_fetch: bool = False  # Trace-time-decoded dense refills (fetch_rel/flush_rel)
+    # VMEM cuts (large buckets): the hidden input / output stay in HBM (DMA'd through
+    # `scr['xb']`) instead of two [M, H] bf16 VMEM windows.
+    hbm_io: bool = False
+    # > 0: the whole-[MB, H] prologue / epilogue ops (residual load, final norm) run in
+    # row chunks of this many rows (smaller register-allocator spill area).
+    io_chunk: int = 0
+    # The shared dense accumulator `acc` sized to the modules' declared widths only (no
+    # `[MB, H]` floor; a module reading past its declared width fails at trace time).
+    acc_fit: bool = False
+    # Skip scratch a build never touches (GDN `pg_raw*` staging under the chunk gather).
+    lean_scratch: bool = False
+    # Share disjoint SwitchSlot exact-tiled local VMEM scratch onto a single uint8 slab.
+    scratch_alias: bool = False
+    # Generalize HIER=4 AR2D from MR%64==0 to MR>=32 and MR%16==0.
+    ar2d_any16: bool = False
+    # Single-slot scratch/semaphores for synchronous HIER=4 AR2D.
+    ar2d_single_slot: bool = False
+    # Issue next-layer input DMAs during preceding layer all-reduce tail (exact).
+    xlayer_prefetch: bool = False
     # Per-module tunables (registered `Tunables` instances keyed by module name).
     modules: Mapping[str, Any] = TunablesMap()
 
@@ -140,6 +161,14 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "dense_acc_pair": "approx",  # paired dense accumulation
     "dmm_unroll": "approx",  # unrolled dense matmul accumulation
     "rel_fetch": "exact",  # trace-time-decoded dense refills (scheduling)
+    "hbm_io": "exact",  # hidden input / output memory space (same values)
+    "io_chunk": "exact",  # row chunking of row-independent ops
+    "acc_fit": "exact",  # `acc` buffer width (same values)
+    "lean_scratch": "exact",  # unused scratch not allocated
+    "scratch_alias": "exact",  # disjoint SwitchSlot VMEM scratch sharing
+    "ar2d_any16": "approx",  # selects HIER=4 AR2D for MR>=32, MR%16==0 (MR%64!=0)
+    "ar2d_single_slot": "exact",  # 1-slot buffer reuse for synchronous HIER=4 AR2D
+    "xlayer_prefetch": "exact",  # cross-layer DMA prefetch schedule only
 }
 
 
@@ -225,6 +254,9 @@ class ExecSpec:
     # using plain states without page tables; one equal to its own defaults is
     # stored as None). Core execution config never reads it.
     cache: Any = None
+    # Live-row mask mode (`live_rows.py`): 0 off; 1 the kernel takes the
+    # `live_rows` input and modules may skip pad rows' work.
+    live_rows: int = 0
 
     def __post_init__(self) -> None:
         cx = self.cache
