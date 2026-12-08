@@ -1286,6 +1286,16 @@ class TPUWorker(WorkerBase):
             sync.finalize_staged()
             if envs.VTT_RAIDEN_DIGEST:
                 sync.log_expert_digests("finish")
+            self._raiden_rounds = getattr(self, "_raiden_rounds", 0) + 1
+            if (
+                envs.VTT_RAIDEN_DUMP
+                and self._raiden_rounds == envs.VTT_RAIDEN_DUMP_ROUND
+            ):
+                sync.dump_installed(
+                    envs.VTT_RAIDEN_DUMP,
+                    round_index=self._raiden_rounds,
+                    scope=envs.VTT_RAIDEN_DUMP_SCOPE,
+                )
         self._raiden_staged_pending = False
         self._weight_update_active = False
 

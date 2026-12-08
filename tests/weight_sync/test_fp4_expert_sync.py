@@ -394,3 +394,34 @@ def test_fp4_packed_byte_ops_match_torch_x2_layout() -> None:
         np.asarray(back.astype(jnp.float32)), lut[codes].astype(np.float32)
     )
     assert float(packed_fp4_bytes_l1_sum(jnp.asarray(packed))) == float(fp4_l1_sum(w))
+
+
+def test_dump_installed_round_trips_through_load_dump(tmp_path) -> None:
+    import json
+
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    _quantize_experts(model)
+    with _patched_ws():
+        sync = _bound_fp4_sync(model)
+    experts = model.get_submodule(EXPERT)
+    want_w13 = experts.w13_weight.data.view(torch.uint8).clone()
+    want_s2 = experts.w2_weight_scale_inv.data.clone()
+
+    base = sync.dump_installed(str(tmp_path), round_index=3)
+    manifest = json.loads((tmp_path / "round3" / "rank1.json").read_text())
+    by_name = {e["name"]: e for e in manifest["tensors"]}
+    assert manifest["round"] == 3 and manifest["tp_rank"] == 1
+    assert by_name[f"{EXPERT}.w13_weight"]["kind"] == "fp4_x2_bytes"
+    assert len(by_name) == len(sync.variables)
+
+    experts.w13_weight.data.view(torch.uint8).zero_()
+    experts.w2_weight_scale_inv.data.zero_()
+    assert sync.load_dump(base + ".pt") == len(sync.variables)
+    assert torch.equal(experts.w13_weight.data.view(torch.uint8), want_w13)
+    assert torch.equal(experts.w2_weight_scale_inv.data, want_s2)
+
+    sync.dump_installed(str(tmp_path), round_index=4, scope="experts")
+    scoped = json.loads((tmp_path / "round4" / "rank1.json").read_text())
+    names = [e["name"] for e in scoped["tensors"]]
+    assert f"{EXPERT}.w13_weight" in names
+    assert not any(".linear_attn." in n for n in names)

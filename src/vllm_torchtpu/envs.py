@@ -68,6 +68,9 @@ if TYPE_CHECKING:
     TPU_RAIDEN_CONTROLLER_ADDRESS: str = ""
     TPU_RAIDEN_JOB_NAME: str = ""
     VTT_RAIDEN_DIGEST: bool = False
+    VTT_RAIDEN_DUMP: str = ""
+    VTT_RAIDEN_DUMP_ROUND: int = 2
+    VTT_RAIDEN_DUMP_SCOPE: str = "all"
     TPU_RAIDEN_ENGINE_ID: str = "0"
     TPU_RAIDEN_TRANSFER_PARALLELISM: int = 8
     TPU_RAIDEN_TRANSFER_STREAMS: int = 0
@@ -692,6 +695,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_JOB_NAME": lambda: os.getenv("TPU_RAIDEN_JOB_NAME", "").strip(),
     # Debug: after each RL weight update, log position-sensitive digests of
     # layers 0 and 39's routed experts as installed (see raiden_worker_sync).
+    # Debug: directory to dump every Raiden-bound tensor as installed (all
+    # ranks, with a manifest) at weight-update round VTT_RAIDEN_DUMP_ROUND
+    # (1-based count of raiden_h2d calls); VTT_RAIDEN_DUMP_SCOPE "all" or
+    # "experts" (routed experts + scales + a few bf16 tensors). Empty: off.
+    "VTT_RAIDEN_DUMP": lambda: os.getenv("VTT_RAIDEN_DUMP", "").strip(),
+    "VTT_RAIDEN_DUMP_ROUND": lambda: int(os.getenv("VTT_RAIDEN_DUMP_ROUND") or "2"),
+    "VTT_RAIDEN_DUMP_SCOPE": lambda: os.getenv("VTT_RAIDEN_DUMP_SCOPE", "all").strip(),
     "VTT_RAIDEN_DIGEST": lambda: os.getenv("VTT_RAIDEN_DIGEST", "0").strip().lower()
     in ("1", "true"),
     "TPU_RAIDEN_ENGINE_ID": lambda: os.getenv("TPU_RAIDEN_ENGINE_ID", "0").strip(),
