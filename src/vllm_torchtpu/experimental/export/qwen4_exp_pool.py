@@ -102,6 +102,13 @@ class Qwen4ExpPoolLayout:
         return self.ring_kb0 + self.n_qsa
 
     @property
+    def ple_mb0(self) -> int:
+        assert self.ple_kb0 % MANAGER_BLOCKS == 0, (
+            f"ple_kb0 ({self.ple_kb0}) must align to MANAGER_BLOCKS ({MANAGER_BLOCKS})"
+        )
+        return self.ple_kb0 // MANAGER_BLOCKS
+
+    @property
     def slot_kb(self) -> int:
         """Kernel blocks per recurrent state slot (multiple of MANAGER_BLOCKS)."""
         # Reserve space for PLE conv rows + 1 spare row for ngram_context.
@@ -122,7 +129,12 @@ class Qwen4ExpPoolLayout:
 
     @staticmethod
     def kernel_view(pool: torch.Tensor) -> torch.Tensor:
-        return pool.reshape(-1, KB, *ROW_SHAPE)
+        return pool.view(-1, KB, *ROW_SHAPE)
+
+    @staticmethod
+    def manager_view(pool: torch.Tensor) -> torch.Tensor:
+        """512-row manager-block view expected by pooled GDN and pooled PLE ops."""
+        return pool.view(-1, KB * MANAGER_BLOCKS, *ROW_SHAPE)
 
     def main_table(self, block_tables: torch.Tensor, qsa_idx: int) -> torch.Tensor:
         """``[S, P * nb]`` kernel block ids for QSA layer ``qsa_idx`` main KV."""
@@ -159,8 +171,8 @@ class Qwen4ExpPoolLayout:
         return state_indices.to(torch.int32) * self.slot_mb + gdn_idx
 
     def ple_block_ids(self, state_indices: torch.Tensor) -> torch.Tensor:
-        """First kernel-block id in ``state_pool`` of each slot's PLE region."""
-        return state_indices.to(torch.int32) * self.slot_kb + self.ple_kb0
+        """Manager-block id (512-row block) in ``state_pool`` of each slot's PLE region."""
+        return state_indices.to(torch.int32) * self.slot_mb + self.ple_mb0
 
     def mtp_tables(
         self, block_tables: torch.Tensor

@@ -68,7 +68,11 @@ def test_qsa_and_gdn_tables_are_disjoint() -> None:
         for r in range(2)
         for k in range(MANAGER_BLOCKS)
     }
-    ple_kbs = {int(lay.ple_block_ids(si)[r]) + k for r in range(2) for k in range(2)}
+    ple_kbs = {
+        int(lay.ple_block_ids(si)[r]) * MANAGER_BLOCKS + k
+        for r in range(2)
+        for k in range(MANAGER_BLOCKS)
+    }
     assert ring_blocks.isdisjoint(gdn_kbs)
     assert ring_blocks.isdisjoint(ple_kbs)
     assert gdn_kbs.isdisjoint(ple_kbs)
@@ -222,7 +226,11 @@ def test_valid_tokens_matches_indexing():
 
     qsl = torch.tensor([0, 4, 8, 12, 12, 12], dtype=torch.int32)
     req_dist = torch.tensor([0, 3, 3, 0, 3, 3], dtype=torch.int32)
-    assert int(qwen4_exp_adapter._valid_tokens(qsl, req_dist).item()) == 12
+    mask = qwen4_exp_adapter._valid_tokens(qsl, req_dist, 16)
+    assert mask.dtype == torch.bool
+    assert mask.shape == (16,)
+    assert int(mask.sum().item()) == 12
+    assert bool(mask[11].item()) and not bool(mask[12].item())
 
 
 def test_params_read_by_forward_unions_case_branches_and_min_max_buckets(monkeypatch):

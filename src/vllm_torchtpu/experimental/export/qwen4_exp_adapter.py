@@ -30,15 +30,15 @@ and host-prepared metadata onto the TPU Serving Artifact Contract v1:
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import torch
 import torch.nn as nn
-
-logger = logging.getLogger(__name__)
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -48,6 +48,8 @@ from vllm_torchtpu.experimental.export import (
     universal_adapter,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+logger = logging.getLogger(__name__)
 
 # Verified TPU7x XLA / libtpu flags matching the AgentX c8 baseline.
 QWEN4_EXP_COMPILE_ENV: dict[str, bool] = {
@@ -113,13 +115,85 @@ def apply_default_mk_env() -> None:
 
 
 def _valid_tokens(
-    query_start_loc: torch.Tensor, req_dist: torch.Tensor
+    query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
 ) -> torch.Tensor:
-    """Reads ``query_start_loc[req_dist[2]]`` without triggering ``local_scalar_dense``."""
+    """Returns ``[bucket_size]`` bool mask of valid tokens without ``local_scalar_dense``."""
     qsl = query_start_loc.to(torch.int32)
     num_seqs = req_dist[2].to(torch.int32).clamp(0, qsl.shape[0] - 1)
     qsl_idx = torch.arange(qsl.shape[0], device=qsl.device, dtype=torch.int32)
-    return (qsl * (qsl_idx == num_seqs).to(torch.int32)).sum()
+    num_valid = (qsl * (qsl_idx == num_seqs).to(torch.int32)).sum()
+    return torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
+
+
+@contextlib.contextmanager
+def _bind_all_weights(module: nn.Module, weights: Mapping[str, Any]) -> Iterator[None]:
+    """Rebinds parameters, buffers, and holder-object tensor refs to traced placeholders."""
+    bound: dict[int, torch.Tensor] = {}
+    for name, tensor in itertools.chain(
+        module.named_parameters(remove_duplicate=False),
+        module.named_buffers(remove_duplicate=False),
+    ):
+        value = weights.get(name)
+        if isinstance(value, torch.Tensor):
+            bound[id(tensor)] = value
+    sub_snapshots: list[
+        tuple[nn.Module, dict[str, Any], dict[str, Any], dict[str, Any]]
+    ] = []
+    restore: list[tuple[Any, str, Any]] = []
+    try:
+        for sub in module.modules():
+            sub_snapshots.append(
+                (
+                    sub,
+                    dict(sub._parameters),
+                    dict(sub._buffers),
+                    dict(vars(sub)),
+                )
+            )
+            for k, p in list(sub._parameters.items()):
+                if p is not None and id(p) in bound:
+                    sub._parameters[k] = nn.Parameter(bound[id(p)], requires_grad=False)
+            for k, b in list(sub._buffers.items()):
+                if b is not None and id(b) in bound:
+                    sub._buffers[k] = bound[id(b)]
+            for k, v in list(vars(sub).items()):
+                if isinstance(v, torch.Tensor) and id(v) in bound:
+                    sub.__dict__[k] = bound[id(v)]
+                elif isinstance(v, list) and any(
+                    isinstance(x, torch.Tensor) and id(x) in bound for x in v
+                ):
+                    sub.__dict__[k] = [
+                        bound.get(id(x), x) if isinstance(x, torch.Tensor) else x
+                        for x in v
+                    ]
+                elif isinstance(v, tuple) and any(
+                    isinstance(x, torch.Tensor) and id(x) in bound for x in v
+                ):
+                    sub.__dict__[k] = tuple(
+                        bound.get(id(x), x) if isinstance(x, torch.Tensor) else x
+                        for x in v
+                    )
+                elif not isinstance(v, (nn.Module, torch.Tensor)) and hasattr(
+                    v, "__dict__"
+                ):
+                    for attr, held in list(vars(v).items()):
+                        if isinstance(held, torch.Tensor) and id(held) in bound:
+                            restore.append((v, attr, held))
+                            setattr(v, attr, bound[id(held)])
+        yield
+    finally:
+        for holder, attr, held in reversed(restore):
+            setattr(holder, attr, held)
+        for sub, orig_params, orig_buffers, orig_vars in reversed(sub_snapshots):
+            sub._parameters.clear()
+            sub._parameters.update(orig_params)
+            sub._buffers.clear()
+            sub._buffers.update(orig_buffers)
+            sub_vars = vars(sub)
+            for k in list(sub_vars):
+                if k not in orig_vars:
+                    del sub_vars[k]
+            sub_vars.update(orig_vars)
 
 
 class _ForwardBranchProxy:
@@ -217,12 +291,10 @@ class Qwen4ExpExportableLLM:
         """Attaches Qwen38Segments (head 0..2), Qwen38WholeStep (L=45), and Qwen38Draft."""
         apply_default_mk_env()
         try:
-            import jax
-            import numpy as np
-            from jax.sharding import Mesh
+            from torch_tpu._internal.pallas import get_pallas_mesh
 
-            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
-                qwen38_geometry,
+            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+                qwen38,
             )
             from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver import (
                 Qwen38Segments,
@@ -238,12 +310,16 @@ class Qwen4ExpExportableLLM:
             return
 
         tp = self._export_config.tensor_parallel_size
-        devices = jax.devices()
-        if len(devices) < tp:
+        self._mesh = get_pallas_mesh(axis_names=("tp",))
+        if int(self._mesh.devices.size) != tp:
+            logger.warning(
+                "Qwen4Exp megakernel skipped: pallas mesh size %d != tp %d",
+                int(self._mesh.devices.size),
+                tp,
+            )
             return
-        self._mesh = Mesh(np.array(devices[:tp]), ("model",))
         cfg = self._vllm_config.model_config.hf_text_config
-        g = qwen38_geometry(cfg, tp=tp)
+        g = qwen38.FULL
         mk_buckets = tuple(
             b
             for b in self._export_config.token_buckets
@@ -254,13 +330,47 @@ class Qwen4ExpExportableLLM:
 
         max_groups = self._export_config.max_model_len // qwen4_exp_pool.COMPRESS_RATIO
         budget = int(getattr(cfg, "index_topk", 2048))
+
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+            qwen38_wholestep_call,
+        )
+
+        raw_mk = os.environ.get("VLLM_TPU_MEGAKERNEL", "")
+        mk_parts = set(raw_mk.split(","))
+        if "wholeshard=1" in mk_parts:
+            qwen38_wholestep_call.SHARD_INDEX = True
+        if "wholeunion=1" in mk_parts:
+            qwen38_wholestep_call.UNION_ATTN = True
+        if "wholephys=1" in mk_parts:
+            qwen38_wholestep_call.UNION_PHYS = True
+        if "wholeloop=1" in mk_parts:
+            qwen38_wholestep_call.LOOP_REQUESTS = True
+        if "wholekeylanes=128" in mk_parts:
+            qwen38_wholestep_call.KEY_LANES = 128
+        if "wholekeyslots=auto" in mk_parts:
+            qwen38_wholestep_call.KEY_SLOTS = qwen38_wholestep_call.KEY_SLOTS_AUTO
+
+        # Bind a tiny dummy pool before constructing Qwen38WholeStep so every
+        # QSA layer populates `_select_keywords` (norm_eps, rotary_dim, etc.).
+        dev = next(self._model.parameters()).device
+        dummy_qsa = torch.empty(
+            (4, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
+            dtype=torch.float8_e4m3fn,
+            device=dev,
+        )
+        dummy_state = torch.empty(
+            (4, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
+            dtype=torch.float8_e4m3fn,
+            device=dev,
+        )
+        self._bind_pools_for_layers(dummy_qsa, dummy_state)
+
         self._segments = Qwen38Segments(
             self._model,
             g,
             self._mesh,
             mk_buckets,
-            head_only=True,
-            hold="buffer",
+            head=True,
         )
         self._whole = Qwen38WholeStep(
             self._model,
@@ -290,7 +400,7 @@ class Qwen4ExpExportableLLM:
             mtp_attn.main_cache_name = mtp_attn.prefix
             mtp_attn.compressed_cache_name = mtp_attn.prefix + ".compressed_k"
             dummy_pool = torch.empty(
-                (2, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
+                (4, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
                 dtype=torch.float8_e4m3fn,
                 device=mtp_attn.k_norm.weight.device,
             )
@@ -300,7 +410,10 @@ class Qwen4ExpExportableLLM:
                 self._mtp_draft,
                 g,
                 self._mesh,
-                Qwen38GdnPoolLayout.from_pool(dummy_pool),
+                Qwen38GdnPoolLayout(
+                    pool_shape=tuple(int(d) for d in dummy_pool.shape),
+                    pool_dtype="float8_e4m3fn",
+                ),
                 dummy_pool,
                 budget=budget,
                 max_groups=max_groups,
@@ -469,6 +582,7 @@ class Qwen4ExpExportableLLM:
     def _build_attn_metadata(
         self,
         *,
+        positions: torch.Tensor,
         block_tables: torch.Tensor,
         kv_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
@@ -490,8 +604,8 @@ class Qwen4ExpExportableLLM:
         # metadata expects total seq_lens = context_len + query_len.
         seq_lens = kv_lens.to(torch.int32) + q_lens
         # Expand per-slot read offsets [num_state_slots] so indexing by physical
-        # GDN manager block (slot * slot_mb + l) or PLE block (slot * slot_kb + off)
-        # resolves back to mamba_slot_read_offsets[slot].
+        # GDN or PLE manager block (slot * slot_mb + off) resolves back to
+        # mamba_slot_read_offsets[slot].
         gdn_read_offsets = (
             mamba_slot_read_offsets.to(torch.int32)
             .unsqueeze(1)
@@ -500,14 +614,7 @@ class Qwen4ExpExportableLLM:
             if mamba_slot_read_offsets is not None
             else None
         )
-        ple_read_offsets = (
-            mamba_slot_read_offsets.to(torch.int32)
-            .unsqueeze(1)
-            .expand(-1, self._layout.slot_kb)
-            .reshape(-1)
-            if mamba_slot_read_offsets is not None
-            else None
-        )
+        ple_read_offsets = gdn_read_offsets
 
         backbone = self._model.model
         layers = list(backbone.layers)
@@ -516,12 +623,15 @@ class Qwen4ExpExportableLLM:
         for o, idx in enumerate(self._qsa_layer_ids):
             attn = layers[idx].self_attn
             md[attn.prefix + ".raw_ring"] = AttentionMetadata(
+                input_positions=positions,
                 block_tables=self._layout.ring_ids(mamba_state_indices, o).reshape(-1),
             )
             md[attn.main_cache_name] = AttentionMetadata(
+                input_positions=positions,
                 block_tables=self._layout.main_table(bt_2d, o).reshape(-1),
             )
             md[attn.compressed_cache_name] = AttentionMetadata(
+                input_positions=positions,
                 block_tables=self._layout.comp_table(bt_2d, o).reshape(-1),
             )
 
@@ -534,6 +644,7 @@ class Qwen4ExpExportableLLM:
                 else None
             )
             md[gdn.prefix] = AttentionMetadata(
+                input_positions=positions,
                 query_start_loc=qsl,
                 seq_lens=seq_lens,
                 request_distribution=attn_rd,
@@ -547,6 +658,7 @@ class Qwen4ExpExportableLLM:
             ple = layers[idx].ple
             ple_si = self._layout.ple_block_ids(mamba_state_indices)
             md[ple.prefix] = AttentionMetadata(
+                input_positions=positions,
                 query_start_loc=qsl,
                 seq_lens=seq_lens,
                 request_distribution=attn_rd,
@@ -558,8 +670,13 @@ class Qwen4ExpExportableLLM:
         return md
 
     def _bind_pools_for_layers(
-        self, qsa_pool_view: torch.Tensor, state_pool_view: torch.Tensor
+        self,
+        qsa_pool_view: torch.Tensor,
+        state_kb_view: torch.Tensor,
+        state_mb_view: torch.Tensor | None = None,
     ) -> None:
+        if state_mb_view is None:
+            state_mb_view = self._layout.manager_view(state_kb_view)
         backbone = self._model.model
         layers = list(backbone.layers)
         for o, idx in enumerate(self._qsa_layer_ids):
@@ -574,12 +691,23 @@ class Qwen4ExpExportableLLM:
                     f"pair_{self._layout.main_region(o)}",
                     self._layout.main_slot(o),
                 ),
-                ring_pool=state_pool_view,
+                ring_pool=state_kb_view,
             )
         for idx in self._gdn_layer_ids:
-            layers[idx].linear_attn.cache_owners = (state_pool_view,)
+            layers[idx].linear_attn.kv_cache = (state_mb_view,)
         for idx in self._ple_layer_ids:
-            layers[idx].ple.cache_owners = (state_pool_view,)
+            ple = layers[idx].ple
+            if not getattr(ple, "_finalized", True):
+                if hasattr(ple, "storage") and not getattr(
+                    ple.storage, "_finalized", True
+                ):
+                    if not getattr(ple.storage, "_owned_ranges", None):
+                        ple.storage._owned_ranges = [
+                            (0, ple.storage.shard_indices.num_org_elements)
+                        ]
+                    ple.storage.finalize_weights()
+                ple._finalized = True
+            ple.bind_pool(state_mb_view)
 
     def _forward_layers(
         self,
@@ -607,11 +735,12 @@ class Qwen4ExpExportableLLM:
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
-        valid_tokens = _valid_tokens(query_start_loc, req_dist)
+        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
         qsa_view = self._layout.kernel_view(qsa_pool)
         state_view = self._layout.kernel_view(state_pool)
         self._bind_pools_for_layers(qsa_view, state_view)
         attn_md = self._build_attn_metadata(
+            positions=positions,
             block_tables=block_tables,
             kv_lens=kv_lens,
             query_start_loc=query_start_loc,
@@ -621,9 +750,7 @@ class Qwen4ExpExportableLLM:
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         with (
-            universal_adapter._weights_bound_in_place(
-                self._model, self._expand_aliases(weights)
-            ),
+            _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
         ):
             out = self._model(
@@ -669,6 +796,9 @@ class Qwen4ExpExportableLLM:
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
 
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_driver import (
+            _SegmentKind,
+        )
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
             Qwen38GdnPoolLayout,
         )
@@ -683,14 +813,29 @@ class Qwen4ExpExportableLLM:
             mamba_ckpt_indices,
             mamba_slot_read_offsets,
         )
-        valid_tokens = _valid_tokens(query_start_loc, req_dist)
+        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
         qsa_view = self._layout.kernel_view(qsa_pool)
         state_view = self._layout.kernel_view(state_pool)
         self._bind_pools_for_layers(qsa_view, state_view)
-        gdn_layout = Qwen38GdnPoolLayout.from_pool(state_view)
-        self._segments.bind_pool(state_view, gdn_layout)
+        gdn_layout = Qwen38GdnPoolLayout(
+            pool_shape=tuple(int(d) for d in state_view.shape),
+            pool_dtype="float8_e4m3fn",
+        )
+        self._segments.pool = state_view
+        if self._segments.layout != gdn_layout or not self._segments.kinds:
+            self._segments.layout = gdn_layout
+            for length in sorted({len(gr) for gr in self._segments.head_groups}):
+                self._segments.kinds[(length, True)] = _SegmentKind(
+                    self._segments.mesh,
+                    self._segments.g,
+                    length,
+                    gdn_layout,
+                    self._segments.write_ckpts,
+                    head=True,
+                )
         self._whole.bind_pool(qsa_view, gdn_layout, state_pool=state_view)
         attn_md = self._build_attn_metadata(
+            positions=positions,
             block_tables=block_tables,
             kv_lens=kv_lens,
             query_start_loc=query_start_loc,
@@ -701,9 +846,7 @@ class Qwen4ExpExportableLLM:
         )
         backbone = self._model.model
         with (
-            universal_adapter._weights_bound_in_place(
-                self._model, self._expand_aliases(weights)
-            ),
+            _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
         ):
             out = type(backbone).forward_wholestep(
@@ -741,9 +884,7 @@ class Qwen4ExpExportableLLM:
     # ------------------------------------------------------------------ logits & sampling
     def compute_logits(self, hidden_states: Any, lm_head_weight: Any) -> Any:
         lm_head = self._model.lm_head
-        with universal_adapter._weights_bound_in_place(
-            lm_head, {"weight": lm_head_weight}
-        ):
+        with _bind_all_weights(lm_head, {"weight": lm_head_weight}):
             return self._model.compute_logits(hidden_states)
 
     def sample_tokens(
@@ -841,25 +982,34 @@ class Qwen4ExpExportableLLM:
         step0_seq_lens = kv_lens.to(torch.int32) + q_lens
         attn_md = {
             mtp_attn.prefix: AttentionMetadata(
+                input_positions=positions,
                 query_start_loc=qsl,
                 seq_lens=step0_seq_lens,
                 block_tables=main.reshape(-1),
             ),
             mtp_attn.prefix + ".raw_ring": AttentionMetadata(
+                input_positions=positions,
                 block_tables=ring.reshape(-1),
             ),
             mtp_attn.compressed_cache_name: AttentionMetadata(
+                input_positions=positions,
                 block_tables=comp.reshape(-1),
             ),
         }
 
+        all_weights = self._expand_aliases(weights)
+        draft_names = universal_adapter._draft_export_names(
+            self._model, universal_adapter.MTP_DRAFT_ATTR, "mtp."
+        )
         mtp_weights = {
-            name.removeprefix("mtp."): val
-            for name, val in weights.items()
-            if name.startswith("mtp.")
+            local_name: all_weights[export_name]
+            for local_name, export_name in draft_names.items()
+            if export_name in all_weights
         }
         target_weights = {
-            name: val for name, val in weights.items() if not name.startswith("mtp.")
+            name: val
+            for name, val in all_weights.items()
+            if not name.startswith("mtp.")
         }
         bucket_size = int(input_ids.shape[0])
         use_mk_draft = (
@@ -876,10 +1026,8 @@ class Qwen4ExpExportableLLM:
             cfg.max_num_seqs + 1, dtype=torch.int32, device=positions.device
         )
         with (
-            universal_adapter._weights_bound_in_place(
-                self._model, self._expand_aliases(target_weights)
-            ),
-            universal_adapter._weights_bound_in_place(mtp, mtp_weights),
+            _bind_all_weights(self._model, target_weights),
+            _bind_all_weights(mtp, mtp_weights),
             set_forward_context(attn_md, self._vllm_config),
         ):
             if use_mk_draft:
@@ -921,6 +1069,7 @@ class Qwen4ExpExportableLLM:
                     cur_pos = cur_pos + 1
                     cur_seq = cur_seq + 1
                     attn_md[mtp_attn.prefix] = AttentionMetadata(
+                        input_positions=cur_pos,
                         query_start_loc=loop_starts,
                         seq_lens=cur_seq,
                         block_tables=main.reshape(-1),

@@ -2228,6 +2228,7 @@ def _pooled_qsa(
         main_slot=main_slot,
         max_query_len=max_query_len,
         dcp=dcp,
+        ring_pool=ring_pool,
     )
 
 
@@ -2251,6 +2252,7 @@ def _attend(
     max_query_len,
     dcp=None,
     ascending=False,
+    ring_pool=None,
 ):
     """``dcp`` (see ``qsa_cache_writes``): returns ``(pool, out, lse, selected)``
     with this rank's partial, ungated attention for ``dcp_combine``.

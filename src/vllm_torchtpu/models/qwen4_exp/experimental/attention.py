@@ -629,8 +629,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # so neither is its megakernel select op.
         self._shard_select_op = None
         self._token_shard_op = None
-        if getattr(self, "token_shard", False) or getattr(
-            self, "replicated_token_shard", False
+        if ring_pool is None and (
+            getattr(self, "token_shard", False)
+            or getattr(self, "replicated_token_shard", False)
         ):
             from vllm.distributed import get_tp_group
 
@@ -649,7 +650,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._dcp_op = None
         self._token_shard_dcp_op = None
         self._decode_token_shard_dcp_op = None
-        if self.main_kv_dcp > 1:
+        if ring_pool is None and self.main_kv_dcp > 1:
             from vllm.distributed import get_tp_group
 
             from .ops.qsa_op import (
