@@ -19,7 +19,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     compute_gdn,
     config,
@@ -34,8 +33,11 @@ def _make_cfg(
     chunk_size: int = 32,
     compute_dtype: jnp.dtype = jnp.float32,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    direct_solve: bool = False,
+    chunk_pair: bool = False,
 ) -> config.GDNConfig:
     dim_size = 2 * num_kq_heads * kq_head_dim + num_v_heads * v_head_dim
+    tile_size = 2 * chunk_size if chunk_pair else chunk_size
     return config.GDNConfig(
         mode=config.GDNMode.PER_SEQ,
         dtypes=config.Dtypes(
@@ -45,15 +47,17 @@ def _make_cfg(
             recurrent_state=jnp.float32,
             conv_state=jnp.float32,
         ),
-        batch_size=chunk_size,
+        batch_size=tile_size,
         dim_size=dim_size,
         kernel_size=4,
-        tile_size=chunk_size,
+        tile_size=tile_size,
         num_kq_heads=num_kq_heads,
         num_v_heads=num_v_heads,
         kq_head_dim=kq_head_dim,
         v_head_dim=v_head_dim,
         attention_mode=attention_mode,
+        direct_solve=direct_solve,
+        chunk_pair=chunk_pair,
     )
 
 
@@ -76,8 +80,7 @@ def test_solve_triangular_rhs_matches_linalg_solve(chunk: int, block_size: int):
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=1e-5, atol=1e-5)
 
 
-def test_gdn_triangular_block_size_floor(monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_GDN_DIRECT_SOLVE", raising=False)
+def test_gdn_triangular_block_size_floor():
     for n_v, expected_off, expected_on in [
         (4, 16, 16),
         (8, 16, 16),
@@ -87,18 +90,23 @@ def test_gdn_triangular_block_size_floor(monkeypatch):
         (48, 2, 8),
         (64, 2, 8),
     ]:
-        cfg = _make_cfg(num_kq_heads=2, num_v_heads=n_v)
-        assert cfg.triangular_block_size == expected_off
-        with monkeypatch.context() as mp:
-            mp.setenv("VLLM_TPU_GDN_DIRECT_SOLVE", "1")
-            assert cfg.triangular_block_size == expected_on
-    kda_cfg = _make_cfg(
-        num_kq_heads=2, num_v_heads=32, attention_mode=config.AttentionMode.KDA
+        cfg_off = _make_cfg(num_kq_heads=2, num_v_heads=n_v, direct_solve=False)
+        cfg_on = _make_cfg(num_kq_heads=2, num_v_heads=n_v, direct_solve=True)
+        assert cfg_off.triangular_block_size == expected_off
+        assert cfg_on.triangular_block_size == expected_on
+    kda_off = _make_cfg(
+        num_kq_heads=2,
+        num_v_heads=32,
+        attention_mode=config.AttentionMode.KDA,
+        direct_solve=False,
     )
-    base_kda = kda_cfg.triangular_block_size
-    with monkeypatch.context() as mp:
-        mp.setenv("VLLM_TPU_GDN_DIRECT_SOLVE", "1")
-        assert kda_cfg.triangular_block_size == base_kda
+    kda_on = _make_cfg(
+        num_kq_heads=2,
+        num_v_heads=32,
+        attention_mode=config.AttentionMode.KDA,
+        direct_solve=True,
+    )
+    assert kda_on.triangular_block_size == kda_off.triangular_block_size
 
 
 @pytest.mark.parametrize("v_per_kq", [1, 2, 3, 4, 8])
@@ -122,43 +130,58 @@ def test_dot_kq_with_v_heads_matches_naive(v_per_kq: int, v_head_dim: int):
 
 
 @pytest.mark.parametrize(
-    "num_kq,num_v,kq_dim,v_dim,chunk,real_size",
+    "num_kq,num_v,kq_dim,v_dim,chunk,real_size,chunk_pair",
     [
-        (2, 16, 32, 128, 32, 32),  # Qwen3.8-like 8:1 group, paired V heads
-        (1, 8, 32, 128, 32, 20),  # Partial masked tail
-        (1, 8, 32, 128, 32, 12),  # Short real tail
-        (2, 6, 32, 64, 16, 16),  # Odd v_per_kq=3, non-128 v_head_dim guard
+        (2, 16, 32, 128, 32, 32, False),  # Qwen3.8-like 8:1 group, paired V heads
+        (1, 8, 32, 128, 32, 20, False),  # Partial masked tail
+        (1, 8, 32, 128, 32, 12, False),  # Short real tail
+        (2, 6, 32, 64, 16, 16, False),  # Odd v_per_kq=3, non-128 v_head_dim guard
+        (2, 16, 32, 128, 16, 32, True),  # chunk_pair full two chunks
+        (1, 8, 32, 128, 16, 22, True),  # chunk_pair with partly masked second chunk
     ],
 )
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 def test_chunked_gdn_direct_solve_matches_stock(
-    monkeypatch, num_kq, num_v, kq_dim, v_dim, chunk, real_size, dtype
+    num_kq, num_v, kq_dim, v_dim, chunk, real_size, chunk_pair, dtype
 ):
     aligned_v = 128
+    tile = 2 * chunk if chunk_pair else chunk
     seed = num_v * 31 + real_size * 7 + (1 if dtype == jnp.bfloat16 else 0)
     rng = np.random.default_rng(seed)
-    cfg = _make_cfg(
+    cfg_off = _make_cfg(
         num_kq_heads=num_kq,
         num_v_heads=num_v,
         kq_head_dim=kq_dim,
         v_head_dim=v_dim,
         chunk_size=chunk,
         compute_dtype=dtype,
+        direct_solve=False,
+        chunk_pair=chunk_pair,
+    )
+    cfg_on = _make_cfg(
+        num_kq_heads=num_kq,
+        num_v_heads=num_v,
+        kq_head_dim=kq_dim,
+        v_head_dim=v_dim,
+        chunk_size=chunk,
+        compute_dtype=dtype,
+        direct_solve=True,
+        chunk_pair=chunk_pair,
     )
     q = jnp.asarray(
-        rng.standard_normal((1, num_kq, chunk, kq_dim)).astype(np.float32) * 0.5
+        rng.standard_normal((1, num_kq, tile, kq_dim)).astype(np.float32) * 0.5
     )
     k = jnp.asarray(
-        rng.standard_normal((1, num_kq, chunk, kq_dim)).astype(np.float32) * 0.5
+        rng.standard_normal((1, num_kq, tile, kq_dim)).astype(np.float32) * 0.5
     )
     v = jnp.asarray(
-        rng.standard_normal((1, num_v, chunk, v_dim)).astype(np.float32) * 0.5
+        rng.standard_normal((1, num_v, tile, v_dim)).astype(np.float32) * 0.5
     )
     b = jnp.asarray(
-        rng.standard_normal((1, 1, chunk, aligned_v)).astype(np.float32) * 0.5
+        rng.standard_normal((1, 1, tile, aligned_v)).astype(np.float32) * 0.5
     )
     a = jnp.asarray(
-        rng.standard_normal((1, 1, chunk, aligned_v)).astype(np.float32) * 0.3
+        rng.standard_normal((1, 1, tile, aligned_v)).astype(np.float32) * 0.3
     )
     s0 = jnp.asarray(
         rng.standard_normal((1, num_v, kq_dim, v_dim)).astype(np.float32) * 0.2
@@ -167,16 +190,11 @@ def test_chunked_gdn_direct_solve_matches_stock(
     dt_bias = jnp.asarray(rng.uniform(-0.5, 0.5, size=(aligned_v,)).astype(np.float32))
     real_sizes = jnp.asarray([real_size], dtype=jnp.int32)
 
-    monkeypatch.delenv("VLLM_TPU_GDN_DIRECT_SOLVE", raising=False)
-    assert not envs.VLLM_TPU_GDN_DIRECT_SOLVE
     out_off, st_off = compute_gdn.chunked_gdn(
-        real_sizes, q, k, v, b, a, s0, a_log, dt_bias, cfg
+        real_sizes, q, k, v, b, a, s0, a_log, dt_bias, cfg_off
     )
-
-    monkeypatch.setenv("VLLM_TPU_GDN_DIRECT_SOLVE", "1")
-    assert envs.VLLM_TPU_GDN_DIRECT_SOLVE
     out_on, st_on = compute_gdn.chunked_gdn(
-        real_sizes, q, k, v, b, a, s0, a_log, dt_bias, cfg
+        real_sizes, q, k, v, b, a, s0, a_log, dt_bias, cfg_on
     )
 
     tol = 2e-2 if dtype == jnp.bfloat16 else 1e-4
@@ -188,14 +206,15 @@ def test_chunked_gdn_direct_solve_matches_stock(
     )
     assert np.isfinite(np.asarray(out_on)).all()
     assert np.isfinite(np.asarray(st_on)).all()
-    if real_size < chunk:
+    if real_size < tile:
         np.testing.assert_array_equal(np.asarray(out_on)[:, real_size:], 0.0)
 
 
-def test_default_flag_off_keeps_kernel_name(monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_GDN_DIRECT_SOLVE", raising=False)
-    cfg = _make_cfg(chunk_size=128)
-    name_off = cfg.get_kernel_name()
+def test_default_flag_off_keeps_kernel_name():
+    cfg_off = _make_cfg(chunk_size=128, direct_solve=False)
+    cfg_on = _make_cfg(chunk_size=128, direct_solve=True)
+    name_off = cfg_off.get_kernel_name()
     assert "_ds" not in name_off
-    monkeypatch.setenv("VLLM_TPU_GDN_DIRECT_SOLVE", "1")
-    assert cfg.get_kernel_name() == f"{name_off}_ds"
+    assert "direct_solve" not in cfg_off.get_metadata()
+    assert cfg_on.get_kernel_name() == f"{name_off}_ds"
+    assert cfg_on.get_metadata().get("direct_solve") is True

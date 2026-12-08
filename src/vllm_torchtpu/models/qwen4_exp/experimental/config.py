@@ -737,27 +737,18 @@ def validate_gdn_window_factored() -> None:
 def validate_gdn_window_log(cfg) -> None:
     """Validate VLLM_TPU_GDN_WINDOW_LOG constraints (MTP decode without megakernel)."""
     from vllm_torchtpu import (  # experimental-env-read: deployment config
-        envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
+        envs as shared_envs,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        is_megakernel_requested,
     )
 
-    transfer = getattr(cfg, "kv_transfer_config", None)
     reasons = []
     if num_speculative_tokens(cfg) < 1:
         reasons.append("it logs MTP draft positions and needs a speculative config")
-    if (
-        transfer is not None
-        and getattr(transfer, "kv_connector", None) == "Qwen4ExpRaidenConnector"
-        and (
-            getattr(transfer, "kv_role", None) != "kv_consumer"
-            or not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: shared Raiden pool tags  # noqa: E501
-            or cfg.parallel_config.tensor_parallel_size <= 1
-        )
+    if is_megakernel_requested(
+        shared_envs.VLLM_TPU_MEGAKERNEL, getattr(cfg, "additional_config", None)
     ):
-        reasons.append(
-            "of a PD pair it runs only on the staged decode (a TP>1 kv_consumer "
-            "with TPU_RAIDEN_POOL_TAGS_PER_LAYER=1)"
-        )
-    if shared_envs.VLLM_TPU_MEGAKERNEL:
         reasons.append(
             "the megakernel reads read offsets as checkpoint indices and writes "
             "full checkpoints"
@@ -769,10 +760,5 @@ def validate_gdn_window_log(cfg) -> None:
         reasons.append(
             f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
         )
-    if (
-        transfer is not None
-        and getattr(transfer, "kv_connector", None) == "TPURaidenOffloadingConnector"
-    ):
-        reasons.append("host offload moves GDN checkpoint pages")
     if reasons:
         raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))

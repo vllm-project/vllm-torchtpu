@@ -370,10 +370,21 @@ def test_stack_rows_follow_the_forward_layers():
 def test_lean_glue3_env_alias_matches_lean_glue(monkeypatch):
     """VLLM_TPU_GDN_LEAN_GLUE3=1 enables the same lean glue pieces as
     VLLM_TPU_GDN_LEAN_GLUE=1 (oxpd conc-4..64 alias)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
+
+    seen_cfgs = []
+    orig_get_metadata = config.GDNConfig.get_metadata
+
+    def _spy_get_metadata(self):
+        seen_cfgs.append(self)
+        return orig_get_metadata(self)
+
+    monkeypatch.setattr(config.GDNConfig, "get_metadata", _spy_get_metadata)
     monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE", "0")
     monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE3", "1")
     jax.clear_caches()
     got = _run_dense(None, [1] * 6, 6, 9)
+    assert seen_cfgs and any(c.zero_fill_rows and c.ba_packed for c in seen_cfgs)
     monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE3", "0")
     jax.clear_caches()
     ref = _run_dense(True, [1] * 6, 6, 9)

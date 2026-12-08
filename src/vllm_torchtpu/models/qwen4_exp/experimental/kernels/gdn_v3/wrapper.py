@@ -1582,6 +1582,7 @@ def fused_conv1d_gdn(
             log_positions=num_spec_tokens if window_log else 0,
             factored_window=factored_window and mode == config.GDNMode.BATCHED,
             ba_packed=ba_packed,
+            direct_solve=bool(envs.VLLM_TPU_GDN_DIRECT_SOLVE),
         )
         if mode != config.GDNMode.PER_SEQ and g1_body:
             if g1_select.g1_reason(cfg) is None:

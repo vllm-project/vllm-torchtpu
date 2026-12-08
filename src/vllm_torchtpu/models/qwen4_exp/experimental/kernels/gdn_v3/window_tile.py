@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Provenance: copied from src/vllm_torchtpu/kernels/gdn/v3/window_tile.py at
+# 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
+#   Owned by models/qwen4_exp from this copy on.
 """GDN verify-window tile, one window position and one value head at a time
 (VLLM_TPU_GDN_WINDOW_TILE / VLLM_TPU_GDN_V3_WINDOW_VERIFY; port of PR #2821).
 

@@ -33,7 +33,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
 
 
@@ -551,7 +550,7 @@ def chunked_gdn_per_seq(
     """Perform chunked GDN over input [num_heads, chunk, head_dim]."""
 
     g_cum_sum_log, g_cum_sum_log_t, beta_large = _chunk_gates(gating_log, beta, cfg)
-    if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+    if cfg.direct_solve:
         beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
         parts = _chunk_intra_direct(
             q_large, k_large, g_cum_sum_log, g_cum_sum_log_t, beta_t, cfg
@@ -595,7 +594,7 @@ def chunked_gdn_per_seq_pair(
         jnp.concat(halves(beta), axis=0),
         cfg,
     )
-    if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+    if cfg.direct_solve:
         beta_t = fused_transpose_broadcast(beta_large, src_dim=1, dst_dim=2)
         parts = _chunk_intra_direct(
             jnp.concat([q0, q1], axis=0),
