@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L6-H2 CF-2 AOTSKIP-AB: the AOT guard-check skip as a per-window l6_ab lever.
+"""Per-window AOT guard-check skip lever (``VLLM_TPU_L6_AOT_SKIP``).
 
-X-H14-AOTSKIP (compilation/aot_guard_skip.py, q38 L4) calls
-``AOTCompiledFunction.disable_guard_check()`` once, right after vLLM's fresh AOT
-compile, under ``VLLM_TPU_AOT_SKIP_GUARD_CHECK``. That flag is part of the hashed
-compile key, which kept it out of STACK-D v4. torch's ``AOTCompiledFunction``
-reads ``_guard_check_enabled`` on every call (``__call__``: ``if
-self._guard_check_enabled and not self.guard_check(...)``), so the same skip can
-be toggled per step with no recompile and no compile-key change:
+torch's ``AOTCompiledFunction`` reads ``_guard_check_enabled`` on every call
+(``__call__``: ``if self._guard_check_enabled and not self.guard_check(...)``),
+so skipping guard evaluation can be toggled per step with no recompile and no
+compile-key change:
 
 * ``install()`` (patch registry, only when ``VLLM_TPU_L6_AOT_SKIP`` is set) wraps
   vLLM's ``TorchCompileWithNoGuardsWrapper.aot_compile`` and
   ``decorators._try_load_aot_compiled_fn`` so every artifact they return (the
   whole-step forward, the draft's forward0 and loop, the stock backbone) is kept
   with the guard state it was returned with -- but only where vLLM itself does
-  not evaluate guards, the scope of X-H14-AOTSKIP: a fresh artifact whose
+  not evaluate guards: a fresh artifact whose
   ``compilation_config.dynamic_shapes_config.evaluate_guards`` is False (missing
   counts as True), and a cache-loaded artifact that vLLM left with its guard
   check off (it does that exactly when evaluate_guards is False). An artifact
@@ -88,17 +85,19 @@ def register(fn) -> None:
 
 
 def _evaluates_guards(owner) -> bool:
-    """vLLM's evaluate_guards for a fresh artifact's owner, read as X-H14-AOTSKIP reads
-    it
-    (compilation/aot_guard_skip.py); a missing config counts as evaluating."""
+    """Return vLLM's evaluate_guards setting for a fresh artifact's owner; a
+    missing compilation_config counts as evaluating guards."""
     config = getattr(owner, "compilation_config", None)
-    return bool(
-        getattr(getattr(config, "dynamic_shapes_config", None), "evaluate_guards", True)
-    )
+    if config is None:
+        return True
+    return bool(config.dynamic_shapes_config.evaluate_guards)
 
 
-def _not_kept() -> None:
+def _not_kept(reason: str = "evaluate_guards=True") -> None:
     _state["not_kept"] += 1
+    logger.warning_once(
+        "L6 aotskip: skipping artifact (%s); guard checks stay enabled", reason
+    )
 
 
 def _want() -> bool:
@@ -152,19 +151,6 @@ def install() -> None:
     Idempotent; a no-op unless ``VLLM_TPU_L6_AOT_SKIP`` is set."""
     if not flag_set():
         return
-    if (os.environ.get("VLLM_TPU_AOT_SKIP_GUARD_CHECK", "") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
-        # X-H14-AOTSKIP already turns the check off at compile; a lever-off window here
-        # would turn it back on.
-        logger.error(
-            "q38 L6 aotskip: not installed next to VLLM_TPU_AOT_SKIP_GUARD_CHECK "
-            "(one owner per artifact)"
-        )
-        return
     from vllm.compilation import decorators
     from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper as W
 
@@ -175,7 +161,7 @@ def install() -> None:
         def aot_compile(self, *args, **kwargs):
             compiled = original(self, *args, **kwargs)
             if _evaluates_guards(self):
-                _not_kept()  # vLLM evaluates this artifact's guards: never skip them
+                _not_kept("evaluate_guards=True")
             else:
                 register(compiled)
             return compiled
@@ -183,8 +169,8 @@ def install() -> None:
         aot_compile._l6_aotskip = True
         W.aot_compile = aot_compile
 
-    load = getattr(decorators, "_try_load_aot_compiled_fn", None)
-    if load is not None and not getattr(load, "_l6_aotskip", False):
+    load = decorators._try_load_aot_compiled_fn
+    if not getattr(load, "_l6_aotskip", False):
 
         @functools.wraps(load)
         def _try_load_aot_compiled_fn(model, *args, **kwargs):
@@ -193,7 +179,7 @@ def install() -> None:
                 loaded is not None
                 and getattr(loaded, "_guard_check_enabled", None) is True
             ):
-                _not_kept()  # vLLM left the check on (evaluate_guards): never skip it
+                _not_kept("cache-loaded with _guard_check_enabled=True")
             else:
                 register(loaded)
             return loaded
@@ -201,7 +187,6 @@ def install() -> None:
         _try_load_aot_compiled_fn._l6_aotskip = True
         decorators._try_load_aot_compiled_fn = _try_load_aot_compiled_fn
     logger.info(
-        "q38 L6 aotskip: AOT artifacts kept for the per-window guard-check skip "
-        "(pid %d)",
+        "L6 aotskip: AOT artifacts kept for the per-window guard-check skip (pid %d)",
         os.getpid(),
     )

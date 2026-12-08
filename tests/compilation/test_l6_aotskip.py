@@ -381,13 +381,6 @@ def test_registered_mid_run_takes_the_current_state(wrapped):
     assert late._guard_check_enabled is False  # register() applied the current state
 
 
-def test_not_installed_next_to_the_hashed_aotskip(wrapped):
-    wrapped.mp.setenv("VLLM_TPU_AOT_SKIP_GUARD_CHECK", "1")
-    before = wrapped.W.aot_compile
-    _arm(wrapped.mp, "1")
-    assert wrapped.W.aot_compile is before
-
-
 def test_flag_unset_installs_nothing(wrapped):
     before = wrapped.W.aot_compile
     load = wrapped.decorators._try_load_aot_compiled_fn
@@ -455,17 +448,47 @@ def test_registry_row_fresh_process_off_identity_and_on_install():
     }, on
 
 
-def test_worker_call_site_is_guarded():
-    import inspect
-
+def test_worker_call_site_is_guarded(monkeypatch):
+    """execute_model calls l6_aotskip.on_step() after _l6_begin_step and before
+    _update_states when handles are registered."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-    src = inspect.getsource(TPUModelRunner.execute_model)
-    i = src.index("self._l6_begin_step(")
-    j = src.index("self._update_states(scheduler_output)")
-    seg = src[i:j]
-    assert "if _l6_aot._handles:" in seg and "_l6_aot.on_step()" in seg, seg
-    assert seg.index("if _l6_aot._handles:") < seg.index("_l6_aot.on_step()")
+    class _Stop(RuntimeError):
+        pass
+
+    events: list[str] = []
+    monkeypatch.setattr(l6_ab, "ACTIVE", True)
+    la.reset()
+    la.register(NS(_guard_check_enabled=True))
+    monkeypatch.setattr(la, "on_step", lambda: events.append("on_step"))
+
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner._l6_begin_step = lambda _so: events.append("begin_step")
+    runner._update_states = lambda _so: (
+        events.append("update_states"),
+        (_ for _ in ()).throw(_Stop()),
+    )
+    runner.use_async_scheduling = False
+    runner.execute_model_state = None
+    runner._pre_async_results = None
+    runner.speculative_config = None
+    runner._spec_decode_manager = None
+    runner._stage_timing = None
+    runner.input_batch = NS(num_reqs=0, req_ids=[])
+
+    with pytest.raises(_Stop):
+        TPUModelRunner.execute_model(
+            runner,
+            NS(
+                total_num_scheduled_tokens=0,
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=NS(req_ids=[]),
+                finished_req_ids=set(),
+                num_scheduled_tokens={},
+                kv_connector_metadata=None,
+            ),
+        )
+    assert events == ["begin_step", "on_step", "update_states"]
 
 
 def test_lever_is_registered_and_compile_ignored():
