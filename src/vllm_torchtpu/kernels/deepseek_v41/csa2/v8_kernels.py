@@ -89,13 +89,57 @@ SC_FULL_UNROLL_STEPS = 9
 SC_MAX_DMA_SEMS = 64
 SC_SPMEM_MIN_TOKENS = 1024
 SC_SPMEM_MAX_BYTES = 256 * 1024
-SC_MP_MAX_ENTRIES = 32768  # flattened main page table held in each subcore's VMEM
+SC_MP_MAX_ENTRIES = 32768  # flattened main page table (or per-worker slice of it) held in each subcore's VMEM (128 KiB)
 
 
 def _sc_scales_mode(n_tokens: int, scales: jax.Array) -> str:
     """Scales are staged in subcore memory for large gathers, else read per row from HBM."""
     nbytes = int(scales.size) * scales.dtype.itemsize
     return "spmem" if (n_tokens >= SC_SPMEM_MIN_TOKENS and nbytes <= SC_SPMEM_MAX_BYTES) else "hbm"
+
+
+def _sc_tok_unit() -> int:
+    """Token multiple that makes ``tokens * 512`` divisible by workers * SC_STEP_ROWS."""
+    num_cores, num_subcores, _ = _sparse_core_geometry()
+    workers = num_cores * num_subcores
+    return max(4, math.lcm(workers * SC_STEP_ROWS, 512) // 512)
+
+
+def _sc_mp_window(T: int, B: int, C_m: int) -> tuple[bool, int]:
+    """Return ``(sliced, mp_win_len)``: the page-table entries each subcore keeps in VMEM.
+
+    Small tables are staged whole. Larger multi-request tables are sliced per worker: worker w only
+    touches the tokens of its row range, i.e. at most ``win_reqs`` consecutive requests (request ids
+    are non-decreasing in the token index), so it stages ``win_reqs * C_m`` entries starting at a
+    16-aligned offset (+16 slack when ``C_m`` is not a multiple of 16)."""
+    mp_full = ((B * C_m + 15) // 16) * 16
+    if mp_full <= SC_MP_MAX_ENTRIES or B <= 1:
+        return False, mp_full
+    num_cores, num_subcores, _ = _sparse_core_geometry()
+    workers = num_cores * num_subcores
+    unit = _sc_tok_unit()
+    t_pad = -(-T // unit) * unit
+    rows_per_worker = (t_pad * 512) // workers
+    max_toks = rows_per_worker // 512 if rows_per_worker % 512 == 0 else rows_per_worker // 512 + 2
+    win_reqs = min(B, max_toks)
+    if C_m % 16 == 0:
+        win = win_reqs * C_m
+    else:
+        win = ((win_reqs * C_m + 15) // 16 + 1) * 16
+    if win >= mp_full:
+        return False, mp_full
+    return True, win
+
+
+def _sc_worker_mp_off(rb_pad: jax.Array, t_pad: int, mp_len: int, mp_win_len: int) -> jax.Array:
+    """int32 [workers padded to 16]: 16-aligned start of each worker's page-table slice."""
+    num_cores, num_subcores, _ = _sparse_core_geometry()
+    workers = num_cores * num_subcores
+    rows_per_worker = (t_pad * 512) // workers
+    tok_first = (jnp.arange(workers, dtype=jnp.int32) * jnp.int32(rows_per_worker)) >> 9
+    r_lo = rb_pad[tok_first]
+    off = jnp.minimum((r_lo // 16) * 16, jnp.int32(mp_len - mp_win_len))
+    return _pad_1d_16(off.astype(jnp.int32))
 
 
 def _stage1_sc_gather_generic(
@@ -105,12 +149,14 @@ def _stage1_sc_gather_generic(
     sel_flat: jax.Array,
     tok_lim_pad: jax.Array,
     tok_rb_pad: Optional[jax.Array],
+    worker_mp_off: Optional[jax.Array],
     R: int,
     C_m: int,
     B: int,
     *,
     n_tok_pad: int,
     scales_mode: str = "hbm",
+    mp_win_len: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Stage 1 SparseCore gather of ``n_tok_pad`` tokens x 512 selected rows.
 
@@ -120,7 +166,9 @@ def _stage1_sc_gather_generic(
     ``-1.0`` scale sentinel and are never read from HBM. ``scales_mode`` "spmem"
     stages the whole scale vector in subcore memory; "hbm" gathers it per row.
     Returns words ``[M, 128]`` int32 and scales ``[M]`` float32 with M = n_tok_pad * 512.
-    ``n_tok_pad`` must make M divisible by workers * SC_STEP_ROWS.
+    ``n_tok_pad`` must make M divisible by workers * SC_STEP_ROWS. When ``worker_mp_off`` is given, each
+    worker stages only ``mp_flat_pad[off : off + mp_win_len]`` (``off = worker_mp_off[wid]``) and the
+    in-kernel page lookup is relative to it.
     """
     from jax.experimental.pallas import tpu_sc as plsc
 
@@ -146,20 +194,28 @@ def _stage1_sc_gather_generic(
         scales = _pad_1d_16(scales)
     n_sc = scales.shape[0]
     mp_len = mp_flat_pad.shape[0]
+    sliced = worker_mp_off is not None
+    mp_vmem_len = mp_win_len if sliced else mp_len
+    assert mp_vmem_len is not None and mp_vmem_len <= mp_len
     lim_len = tok_lim_pad.shape[0]
 
     inputs = [words, scales, mp_flat_pad, sel_flat, tok_lim_pad]
     if multi:
         assert tok_rb_pad is not None
         inputs.append(tok_rb_pad)
+    if sliced:
+        assert multi
+        inputs.append(worker_mp_off)
 
     def sc_kernel(*refs):
         it = iter(refs)
         words_hbm, scales_hbm, mp_hbm, sel_hbm, lim_hbm = (next(it) for _ in range(5))
         rb_hbm = next(it) if multi else None
+        off_hbm = next(it) if sliced else None
         out_w_hbm, out_s_hbm = next(it), next(it)
         mp_vmem, lim_vmem = next(it), next(it)
         rb_vmem = next(it) if multi else None
+        off_vmem = next(it) if sliced else None
         sc_vmem = next(it) if spmem else None
         sel_vmem, rec_vmem = next(it), next(it)
         w_vmem, s_vmem = next(it), next(it)
@@ -174,7 +230,13 @@ def _stage1_sc_gather_generic(
         shift_v = jnp.full((lanes,), r_shift, dtype=jnp.int32)
         mask_v = jnp.full((lanes,), r_mask, dtype=jnp.int32)
 
-        pltpu.sync_copy(mp_hbm, mp_vmem)
+        if sliced:
+            pltpu.sync_copy(off_hbm, off_vmem)
+            mp_off = pl.multiple_of(plsc.load_gather(off_vmem, [jnp.full((lanes,), wid, jnp.int32)])[0], 16)
+            pltpu.sync_copy(mp_hbm.at[pl.ds(mp_off, mp_vmem_len)], mp_vmem)
+        else:
+            mp_off = None
+            pltpu.sync_copy(mp_hbm, mp_vmem)
         pltpu.sync_copy(lim_hbm, lim_vmem)
         if multi:
             pltpu.sync_copy(rb_hbm, rb_vmem)
@@ -198,6 +260,8 @@ def _stage1_sc_gather_generic(
             tok_16 = jnp.zeros((lanes,), dtype=jnp.int32) + tok
             lim_16 = plsc.load_gather(lim_vmem, [tok_16])
             rb_16 = plsc.load_gather(rb_vmem, [tok_16]) if multi else None
+            if sliced:
+                rb_16 = rb_16 - mp_off
             for s in range(streams):
                 sel_k = sel_vmem[slot, pl.ds(s * lanes, lanes)]
                 ok_k = (sel_k >= zero_i32) & (sel_k < lim_16)
@@ -281,9 +345,11 @@ def _stage1_sc_gather_generic(
             for c in store_copies(last, last % slots, s):
                 c.wait()
 
-    scratch = [pltpu.VMEM((mp_len,), jnp.int32), pltpu.VMEM((lim_len,), jnp.int32)]
+    scratch = [pltpu.VMEM((mp_vmem_len,), jnp.int32), pltpu.VMEM((lim_len,), jnp.int32)]
     if multi:
         scratch.append(pltpu.VMEM((tok_rb_pad.shape[0],), jnp.int32))
+    if sliced:
+        scratch.append(pltpu.VMEM((worker_mp_off.shape[0],), jnp.int32))
     if spmem:
         scratch.append(pltpu.VMEM((n_sc,), jnp.float32))
     scratch += [
@@ -314,15 +380,8 @@ def _stage1_sc_gather_generic(
             needs_layout_passes=True,
             disable_bounds_checks=True,
         ),
-        name=f"csa2_sc_gather_{scales_mode}_b{B}_m{M}",
+        name=f"csa2_sc_gather_{scales_mode}{'_mpslice' if sliced else ''}_b{B}_m{M}",
     )(*inputs)
-
-
-def _sc_tok_unit() -> int:
-    """Token multiple that makes ``tokens * 512`` divisible by workers * SC_STEP_ROWS."""
-    num_cores, num_subcores, _ = _sparse_core_geometry()
-    workers = num_cores * num_subcores
-    return max(4, math.lcm(workers * SC_STEP_ROWS, 512) // 512)
 
 
 def _stage1_prep(query_start_loc, positions, compress_ratio: Optional[int], selected, main_pages, t_pad: int):
@@ -353,7 +412,8 @@ def _stage1_prep(query_start_loc, positions, compress_ratio: Optional[int], sele
     rb = None
     if req is not None:
         rb = req * jnp.int32(C_m)
-        rb = rb if pad == 0 else jnp.pad(rb, (0, pad), constant_values=0)
+        # Edge padding keeps rb non-decreasing over [0, t_pad), which the per-worker window relies on.
+        rb = rb if pad == 0 else jnp.pad(rb, (0, pad), mode="edge")
     return (sel.reshape((-1,)), _pad_1d_16(main_pages.reshape((B * C_m,))), _pad_1d_16(lim),
             None if rb is None else _pad_1d_16(rb), tok_lim, req)
 
@@ -1793,8 +1853,8 @@ def _has_sparse_core() -> bool:
 def can_use_sc_gather_v8(selected: jax.Array, main_pages: jax.Array, main_page_records: int) -> bool:
     """True if ``gather_csa2_kv_v8`` can use the SparseCore kernel.
 
-    Needs 512 selected rows per token, a 2D page table that fits one subcore's VMEM
-    (``SC_MP_MAX_ENTRIES``), and a power-of-two number of records per page.
+    Needs 512 selected rows per token, a 2D page table whose per-worker slice fits one subcore's VMEM
+    (``_sc_mp_window(...)[1] <= SC_MP_MAX_ENTRIES``), and a power-of-two number of records per page.
     """
     return (
         _has_sparse_core()
@@ -1806,7 +1866,7 @@ def can_use_sc_gather_v8(selected: jax.Array, main_pages: jax.Array, main_page_r
         and main_pages.shape[1] > 0
         and main_page_records > 0
         and (main_page_records & (main_page_records - 1)) == 0
-        and main_pages.size <= SC_MP_MAX_ENTRIES
+        and _sc_mp_window(selected.shape[0], main_pages.shape[0], main_pages.shape[1])[1] <= SC_MP_MAX_ENTRIES
     )
 
 
@@ -1843,9 +1903,11 @@ def gather_csa2_kv_v8(
         query_start_loc, positions, compress_ratio, selected, main_pages, t_pad
     )
     if use_sc:
+        sliced, mp_win_len = _sc_mp_window(T, B, C_m)
+        worker_off = _sc_worker_mp_off(rb_pad, t_pad, mp_flat_pad.shape[0], mp_win_len) if sliced else None
         g_words, g_scales = _stage1_sc_gather_generic(
-            words, scales, mp_flat_pad, sel_flat, lim_pad, rb_pad, main_page_records, C_m, B,
-            n_tok_pad=t_pad, scales_mode=_sc_scales_mode(t_pad, scales),
+            words, scales, mp_flat_pad, sel_flat, lim_pad, rb_pad, worker_off, main_page_records, C_m, B,
+            n_tok_pad=t_pad, scales_mode=_sc_scales_mode(t_pad, scales), mp_win_len=mp_win_len,
         )
         return g_words.reshape((t_pad, W, 128))[:T], g_scales.reshape((t_pad * 4, 128))[: T * 4]
     ok = (selected >= 0) & (selected < tok_lim[:, None])

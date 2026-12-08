@@ -272,6 +272,57 @@ def test_gather_for_csa2_physical_records_match_prepare_main_records(sparsecore_
     _check_physical_records_gather()
 
 
+def test_gather_for_csa2_1m_context_page_table(sparsecore_device):
+    """1M-context Decode: a (48, 2048) page table (98,304 entries, 384 KiB) over a small physical pool."""
+    tokens, requests, page_records, columns, pool_pages = 288, 48, 256, 2048, 512
+    rng = np.random.default_rng(23)
+    lengths = [6] * requests
+    starts = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+    positions = np.zeros((tokens,), np.int32)
+    for r in range(requests):
+        first = 1_000_000 + 37 * r
+        positions[starts[r] : starts[r + 1]] = first + np.arange(lengths[r])
+    limit = (positions + 1) // RATIO
+    main_pages = rng.integers(1, pool_pages, size=(requests, columns)).astype(np.int32)
+    selected = np.full((tokens, 512), -1, np.int32)
+    for t in range(tokens):
+        count = int(rng.integers(1, 513))
+        selected[t, :count] = rng.choice(int(limit[t]), count, replace=False)
+    latent = jnp.asarray(
+        rng.standard_normal((pool_pages * page_records, 512)) * 0.3, jnp.bfloat16
+    )
+    words, scales = encode_csa2_kv(latent)
+    words = words.at[0].set(-1)
+    selected, main_pages = jnp.asarray(selected), jnp.asarray(main_pages)
+    starts, positions = jnp.asarray(starts), jnp.asarray(positions)
+    assert main_pages.shape == (48, 2048) and words.shape == (512 * 256, 128)
+    assert v8_kernels.can_use_sc_gather_v8(selected, main_pages, page_records)
+
+    records, expected_counts = prepare_main_records(
+        selected, main_pages, starts, page_size=page_records
+    )
+    valid = records >= 0
+    safe = jnp.maximum(records, 0)
+    got_words, got_scales, counts = v8_kernels.gather_csa2_kv_v8_for_csa2(
+        words,
+        scales,
+        selected,
+        main_pages,
+        page_records,
+        starts,
+        positions,
+        compress_ratio=None,
+    )
+    np.testing.assert_array_equal(counts, expected_counts)
+    np.testing.assert_array_equal(
+        got_scales, jnp.where(valid, scales[safe], jnp.float32(0))
+    )
+    np.testing.assert_array_equal(
+        jnp.where(valid[:, :, None], got_words, 0),
+        jnp.where(valid[:, :, None], words[safe], 0),
+    )
+
+
 @pytest.mark.cpu_test
 def test_cpu_gather_for_csa2_physical_records():
     if jax.default_backend() == "tpu":
