@@ -1183,3 +1183,333 @@ def test_dsv4_heterogeneous_block_size_scheduler_worker_key_prefix_match(monkeyp
     finally:
         worker.shutdown()
         manager.shutdown()
+
+
+def test_dsv4_worker_cache_dtype_mutation_and_uniform_spec_key_prefix_match(
+    monkeypatch, caplog
+):
+    """Regression test for DeepSeek-V4 where `DeepseekV4Attention.__init__`
+    mutates `vllm_config.cache_config.cache_dtype` (`fp8_e4m3` -> `fp8_ds_mla`)
+    in worker subprocesses only, while EngineCore keeps `fp8_e4m3`, mutates
+    `cache_config.block_size` (`1024` -> `16`), and unwraps every
+    `UniformTypeKVCacheSpecs` to its first leaf spec.
+
+    Both sides MUST compute identical `key_prefix` and `key_fingerprint_src`
+    from the shared `kv_cache_config.kv_cache_groups` specs and log
+    `fingerprint_src=` at initialization.
+    """
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        KVQuantMode,
+        MambaSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+        UniformTypeKVCacheSpecs,
+    )
+
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    def _make_dsv4_vllm_cfg(*, dp_rank: int, cache_dtype: str, block_size: int):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(model="/models/model", dtype="torch.bfloat16"),
+            cache_config=SimpleNamespace(
+                cache_dtype=cache_dtype,
+                block_size=block_size,
+                mamba_cache_mode="none",
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_size=8,
+                data_parallel_size_local=8,
+                data_parallel_rank=dp_rank,
+                data_parallel_rank_local=dp_rank,
+                nnodes_within_dp=1,
+            ),
+        )
+
+    swa_spec = SlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        sliding_window=128,
+        cache_dtype_str="fp8_ds_mla",
+        model_version="deepseek_v4",
+    )
+    mla_spec = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+        cache_dtype_str="fp8_ds_mla",
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        model_version="deepseek_v4",
+    )
+    indexer_spec = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+    )
+    comp_spec = SlidingWindowMLASpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+        sliding_window=8,
+    )
+
+    # Worker holds UniformTypeKVCacheSpecs; EngineCore holds unwrapped first leaf
+    # specs produced by `generate_scheduler_kv_cache_config`.
+    worker_kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["layers.0.swa", "layers.1.swa"],
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=128,
+                    kv_cache_specs={"layers.0.swa": swa_spec, "layers.1.swa": swa_spec},
+                ),
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.2.swa"],
+                kv_cache_spec=swa_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.0.mla", "layers.0.indexer"],
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=1024,
+                    kv_cache_specs={
+                        "layers.0.mla": mla_spec,
+                        "layers.0.indexer": indexer_spec,
+                    },
+                ),
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.0.comp"],
+                kv_cache_spec=comp_spec,
+            ),
+        ],
+        hisparse_host_num_blocks=None,
+        prefix_cacheable_group_ids=(0, 1, 2, 3),
+    )
+    scheduler_kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["layers.0.swa", "layers.1.swa"],
+                kv_cache_spec=swa_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.2.swa"],
+                kv_cache_spec=swa_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.0.mla", "layers.0.indexer"],
+                kv_cache_spec=mla_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layers.0.comp"],
+                kv_cache_spec=comp_spec,
+            ),
+        ],
+        hisparse_host_num_blocks=None,
+        prefix_cacheable_group_ids=(0, 1, 2, 3),
+    )
+
+    dsv4_offload_cfg = SimpleNamespace(
+        extra_config={
+            "master_server_address": "10.0.0.1:50051",
+            "metadata_server": "P2PHANDSHAKE",
+            "host_segment_size": "16GB",
+            "local_buffer_size": "512MB",
+            "namespace": "",
+        },
+        cache=SimpleNamespace(blocks_per_chunk=1, tokens_per_hash=16),
+        groups=(
+            SimpleNamespace(group_id=0, tokens_per_block=128),
+            SimpleNamespace(group_id=1, tokens_per_block=128),
+            SimpleNamespace(group_id=2, tokens_per_block=1024),
+            SimpleNamespace(group_id=3, tokens_per_block=16),
+        ),
+        parallel=SimpleNamespace(
+            world_size=1,
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+        ),
+        enable_kv_cache_events=False,
+    )
+
+    # Exact w2s2_dsv4_mc_v2 divergence: worker mutates cache_dtype='fp8_ds_mla'
+    # and keeps block_size=1024; EngineCore keeps cache_dtype='fp8_e4m3' and
+    # mutates block_size=16.
+    worker_vllm_cfg = _make_dsv4_vllm_cfg(
+        dp_rank=0, cache_dtype="fp8_ds_mla", block_size=1024
+    )
+    scheduler_vllm_cfg = _make_dsv4_vllm_cfg(
+        dp_rank=4, cache_dtype="fp8_e4m3", block_size=16
+    )
+
+    shared_store = _FakeMooncakeStore()
+    worker_spec = TPUMooncakeStoreOffloadingSpec(
+        dsv4_offload_cfg,  # type: ignore[arg-type]
+        worker_vllm_cfg,  # type: ignore[arg-type]
+        worker_kv_cfg,  # type: ignore[arg-type]
+        store_factory=lambda: shared_store,
+        provider=object(),
+        mc_tpu_module=_FakeMooncakeTpu(),
+    )
+    scheduler_spec = TPUMooncakeStoreOffloadingSpec(
+        dsv4_offload_cfg,  # type: ignore[arg-type]
+        scheduler_vllm_cfg,  # type: ignore[arg-type]
+        scheduler_kv_cfg,  # type: ignore[arg-type]
+        manager_store=shared_store,
+    )
+
+    assert worker_spec.key_prefix == scheduler_spec.key_prefix
+    assert worker_spec.key_fingerprint_src == scheduler_spec.key_fingerprint_src
+    assert (
+        "|kv=0:fp8_ds_mla/torch.uint8,1:fp8_ds_mla/torch.uint8,"
+        "2:fp8_ds_mla/torch.uint8/fp8_per_tensor,3:torch.bfloat16|"
+        in worker_spec.key_fingerprint_src
+    )
+    assert "|bs=0:128,1:128,2:1024,3:16|" in worker_spec.key_fingerprint_src
+
+    # Incompatible spec dtypes or quantization modes stay isolated even when
+    # cache_config.cache_dtype is identical.
+    bf16_kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["attn.0"],
+                kv_cache_spec=FullAttentionSpec(
+                    block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+                ),
+            )
+        ],
+        prefix_cacheable_group_ids=(0,),
+    )
+    fp8_kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["attn.0"],
+                kv_cache_spec=FullAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=2,
+                    head_size=64,
+                    dtype=torch.float8_e4m3fn,
+                    kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+                ),
+            )
+        ],
+        prefix_cacheable_group_ids=(0,),
+    )
+    mamba_kv_cfg = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["mamba.0"],
+                kv_cache_spec=MambaSpec(
+                    shapes=((3, 32), (2, 16, 16)),
+                    dtypes=(torch.bfloat16, torch.float32),
+                    block_size=128,
+                ),
+            )
+        ],
+        prefix_cacheable_group_ids=(0,),
+    )
+    p_bf16 = build_mooncake_key_prefix(
+        scheduler_vllm_cfg,
+        kv_cache_config=bf16_kv_cfg,  # type: ignore[arg-type]
+    )
+    p_fp8 = build_mooncake_key_prefix(
+        scheduler_vllm_cfg,
+        kv_cache_config=fp8_kv_cfg,  # type: ignore[arg-type]
+    )
+    p_mamba = build_mooncake_key_prefix(
+        scheduler_vllm_cfg,
+        kv_cache_config=mamba_kv_cfg,  # type: ignore[arg-type]
+    )
+    assert len({p_bf16, p_fp8, p_mamba}) == 3
+
+    # Verify both manager and worker log fingerprint_src and share keys end-to-end.
+    pools = [torch.zeros(8, 128, dtype=torch.int8) for _ in range(4)]
+    canonical = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=p, page_size_bytes=128) for p in pools],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=i, page_size_bytes=128)] for i in range(4)
+        ],
+    )
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        worker = worker_spec.get_worker(canonical)
+        manager = scheduler_spec.get_manager()
+    try:
+        assert (
+            f"MooncakeStoreOffloadingWorker initialized: rank=0 dp=0/8 "
+            f"key_prefix={worker_spec.key_prefix} pools=4 groups=[0, 1, 2, 3] "
+            f"fingerprint_src={worker_spec.key_fingerprint_src}" in caplog.text
+        )
+        assert (
+            f"MooncakeOffloadingManager initialized: "
+            f"key_prefix={scheduler_spec.key_prefix} num_workers=1 "
+            f"master=10.0.0.1:50051 "
+            f"fingerprint_src={scheduler_spec.key_fingerprint_src}" in caplog.text
+        )
+
+        keys = [make_offload_key(f"dsv4_g{i}".encode(), i) for i in range(4)]
+        ctx = ReqContext(req_id="dsv4-fp8-ds-mla")
+        assert (
+            worker.submit_store(
+                1,
+                GPULoadStoreSpec(
+                    [1, 2, 3, 4],
+                    group_sizes=[1, 1, 1, 1],
+                    block_indices=[0, 0, 0, 0],
+                ),
+                MooncakeLoadStoreSpec(keys),
+            )
+            is True
+        )
+        assert _wait_for_results(worker, expected=1)[0].success is True
+
+        with manager.prefetch_lookup_scope(keys):
+            for key in keys:
+                assert manager.lookup(key, ctx) == LookupResult.HIT
+
+        dedup = manager.prepare_store(keys, ctx)
+        assert dedup is not None
+        assert dedup.keys_to_store == []
+
+        load_spec = manager.prepare_load(keys, ctx)
+        assert (
+            worker.submit_load(
+                2,
+                load_spec,
+                GPULoadStoreSpec(
+                    [4, 5, 6, 7],
+                    group_sizes=[1, 1, 1, 1],
+                    block_indices=[0, 0, 0, 0],
+                ),
+            )
+            is True
+        )
+        load_res = _wait_for_results(worker, expected=1)
+        assert load_res[0].success is True
+        assert load_res[0].transfer_size == 4 * 128
+    finally:
+        worker.shutdown()
+        manager.shutdown()

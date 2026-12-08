@@ -317,6 +317,130 @@ def parse_mooncake_offload_config(
     )
 
 
+def _resolve_selected_kv_group_ids(
+    offloading_config: OffloadingConfig | None,
+    kv_cache_config: KVCacheConfig,
+) -> list[int]:
+    """Return ordered KV cache group IDs participating in offloading."""
+    kv_groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    num_groups = len(kv_groups)
+    if num_groups == 0:
+        return []
+
+    raw_offload_groups = (
+        getattr(offloading_config, "groups", None)
+        if offloading_config is not None
+        else None
+    )
+    if raw_offload_groups:
+        return [
+            int(group.group_id)
+            for group in raw_offload_groups
+            if 0 <= int(group.group_id) < num_groups
+        ]
+
+    if hasattr(kv_cache_config, "prefix_cacheable_group_ids"):
+        if hasattr(kv_cache_config, "hisparse_host_num_blocks"):
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+                config as offloading_config_module,
+            )
+
+            selected_ids = offloading_config_module.get_offloading_group_ids(
+                kv_cache_config
+            )
+        else:
+            selected_ids = kv_cache_config.prefix_cacheable_group_ids
+        return [int(gid) for gid in selected_ids if 0 <= int(gid) < num_groups]
+
+    return [
+        gid
+        for gid, group in enumerate(kv_groups)
+        if bool(
+            getattr(
+                getattr(group, "kv_cache_spec", None),
+                "prefix_cacheable",
+                True,
+            )
+        )
+    ]
+
+
+def _unwrap_representative_spec(spec: Any) -> Any:
+    """Return the representative leaf `KVCacheSpec`, matching
+    `generate_scheduler_kv_cache_config`'s unwrapping of
+    `UniformTypeKVCacheSpecs` so workers and EngineCore inspect identical specs.
+    """
+    kv_cache_specs = getattr(spec, "kv_cache_specs", None)
+    if isinstance(kv_cache_specs, Mapping) and kv_cache_specs:
+        return next(iter(kv_cache_specs.values()))
+    return spec
+
+
+def _describe_spec_kv_dtype(spec: Any) -> str | None:
+    """Describe one KV cache group's storage dtype/quantization from its shared
+    `KVCacheSpec` (invariant to worker-only `cache_config.cache_dtype`
+    mutations such as DeepSeek-V4's `fp8_ds_mla` overwrite).
+    """
+    leaf = _unwrap_representative_spec(spec)
+    if leaf is None:
+        return None
+    parts: list[str] = []
+    cache_dtype_str = getattr(leaf, "cache_dtype_str", None)
+    if cache_dtype_str:
+        parts.append(str(cache_dtype_str))
+    dtype = getattr(leaf, "dtype", None)
+    if dtype is not None:
+        parts.append(str(dtype))
+    else:
+        dtypes = getattr(leaf, "dtypes", None)
+        if dtypes:
+            parts.append("+".join(str(d) for d in dtypes))
+    kv_quant_mode = getattr(leaf, "kv_quant_mode", None)
+    if kv_quant_mode is not None:
+        qname = getattr(kv_quant_mode, "name", str(kv_quant_mode))
+        if qname and qname != "NONE":
+            parts.append(str(qname).lower())
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
+def _resolve_key_prefix_kv_dtype(
+    vllm_config: VllmConfig,
+    *,
+    offloading_config: OffloadingConfig | None,
+    kv_cache_config: KVCacheConfig | None,
+) -> str:
+    """Derive a scheduler/worker-invariant KV cache dtype fingerprint.
+
+    Model layers such as `DeepseekV4Attention.__init__` mutate
+    `vllm_config.cache_config.cache_dtype` (e.g. `fp8_e4m3` -> `fp8_ds_mla`)
+    inside worker subprocesses only while EngineCore retains the original CLI
+    value. Derive the dtype tag from the shared `kv_cache_config.kv_cache_groups`
+    specs whenever available, falling back to `cache_config.cache_dtype` only
+    for standalone callers without typed KV specs.
+    """
+    if kv_cache_config is not None:
+        kv_groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+        if kv_groups:
+            selected_ids = _resolve_selected_kv_group_ids(
+                offloading_config, kv_cache_config
+            )
+            group_dtypes: list[tuple[int, str]] = []
+            for gid in selected_ids:
+                spec = getattr(kv_groups[gid], "kv_cache_spec", None)
+                desc = _describe_spec_kv_dtype(spec)
+                if desc is not None:
+                    group_dtypes.append((gid, desc))
+            if group_dtypes:
+                if len(group_dtypes) == 1 and group_dtypes[0][0] == 0:
+                    return group_dtypes[0][1]
+                return ",".join(f"{gid}:{desc}" for gid, desc in group_dtypes)
+
+    cc = vllm_config.cache_config
+    return str(getattr(cc, "cache_dtype", "auto"))
+
+
 def _resolve_key_prefix_block_size(
     vllm_config: VllmConfig,
     *,
@@ -355,26 +479,7 @@ def _resolve_key_prefix_block_size(
     elif kv_cache_config is not None:
         kv_groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
         if kv_groups:
-            if hasattr(kv_cache_config, "prefix_cacheable_group_ids"):
-                from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
-                    config as offloading_config_module,
-                )
-
-                selected_ids = offloading_config_module.get_offloading_group_ids(
-                    kv_cache_config
-                )
-            else:
-                selected_ids = tuple(
-                    gid
-                    for gid, group in enumerate(kv_groups)
-                    if bool(
-                        getattr(
-                            getattr(group, "kv_cache_spec", None),
-                            "prefix_cacheable",
-                            True,
-                        )
-                    )
-                )
+            selected_ids = _resolve_selected_kv_group_ids(None, kv_cache_config)
             for gid in selected_ids:
                 spec = getattr(kv_groups[gid], "kv_cache_spec", None)
                 bs = getattr(spec, "block_size", None)
@@ -394,26 +499,25 @@ def _resolve_key_prefix_block_size(
     return str(int(getattr(cc, "block_size", 0)))
 
 
-def build_mooncake_key_prefix(
+def _build_mooncake_key_prefix_and_source(
     vllm_config: VllmConfig,
     *,
     offloading_config: OffloadingConfig | None = None,
     kv_cache_config: KVCacheConfig | None = None,
     namespace: str = "",
     blocks_per_chunk: int = 1,
-) -> str:
-    """Build a deterministic compatibility prefix isolating incompatible KV
-    layouts across models, dtypes, block sizes, and parallelism topologies.
-
-    Intentionally excludes `data_parallel_size` and `data_parallel_rank` so
-    all DP replicas share the same Mooncake Store prefix cache keys.
-    """
+) -> tuple[str, str]:
+    """Return `(key_prefix, fingerprint_src)` for Mooncake Store objects."""
     pc = vllm_config.parallel_config
     mc = vllm_config.model_config
     cc = vllm_config.cache_config
     model_name = getattr(mc, "model", "")
     dtype = str(getattr(mc, "dtype", ""))
-    kv_dtype = str(getattr(cc, "cache_dtype", "auto"))
+    kv_dtype = _resolve_key_prefix_kv_dtype(
+        vllm_config,
+        offloading_config=offloading_config,
+        kv_cache_config=kv_cache_config,
+    )
     tp = int(getattr(pc, "tensor_parallel_size", 1))
     pp = int(getattr(pc, "pipeline_parallel_size", 1))
     pcp = int(getattr(pc, "prefill_context_parallel_size", 1))
@@ -442,7 +546,31 @@ def build_mooncake_key_prefix(
     if blocks_per_chunk != 1:
         fingerprint_src = f"{fingerprint_src}|bpc={blocks_per_chunk}"
     digest = hashlib.blake2b(fingerprint_src.encode("utf-8"), digest_size=8).hexdigest()
-    return f"vllm_tpu_mc:{digest}"
+    return f"vllm_tpu_mc:{digest}", fingerprint_src
+
+
+def build_mooncake_key_prefix(
+    vllm_config: VllmConfig,
+    *,
+    offloading_config: OffloadingConfig | None = None,
+    kv_cache_config: KVCacheConfig | None = None,
+    namespace: str = "",
+    blocks_per_chunk: int = 1,
+) -> str:
+    """Build a deterministic compatibility prefix isolating incompatible KV
+    layouts across models, dtypes, block sizes, and parallelism topologies.
+
+    Intentionally excludes `data_parallel_size` and `data_parallel_rank` so
+    all DP replicas share the same Mooncake Store prefix cache keys.
+    """
+    key_prefix, _ = _build_mooncake_key_prefix_and_source(
+        vllm_config,
+        offloading_config=offloading_config,
+        kv_cache_config=kv_cache_config,
+        namespace=namespace,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    return key_prefix
 
 
 def format_mooncake_block_key(prefix: str, rank: int, key: OffloadKey) -> str:
@@ -519,6 +647,7 @@ class MooncakeOffloadingManager(OffloadingManager):
         key_prefix: str,
         num_workers: int,
         enable_kv_cache_events: bool = False,
+        key_fingerprint_src: str = "",
         store: Any = None,
         store_factory: Callable[[], Any] | None = None,
     ):
@@ -526,6 +655,7 @@ class MooncakeOffloadingManager(OffloadingManager):
             raise ValueError(f"num_workers must be positive, got {num_workers}")
         self._config = config
         self._key_prefix = key_prefix
+        self._key_fingerprint_src = key_fingerprint_src
         self._num_workers = num_workers
         self._enable_kv_cache_events = enable_kv_cache_events
         self._inflight_stores: set[OffloadKey] = set()
@@ -568,10 +698,11 @@ class MooncakeOffloadingManager(OffloadingManager):
                 )
         logger.info(
             "MooncakeOffloadingManager initialized: key_prefix=%s "
-            "num_workers=%d master=%s",
+            "num_workers=%d master=%s fingerprint_src=%s",
             self._key_prefix,
             self._num_workers,
             config.master_server_address,
+            self._key_fingerprint_src,
         )
 
     def _all_rank_keys(self, key: OffloadKey) -> list[str]:
@@ -792,6 +923,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         dp_size: int = 1,
         blocks_per_chunk: int = 1,
         group_ids: Sequence[int] | None = None,
+        key_fingerprint_src: str = "",
         store: Any = None,
         store_factory: Callable[[], Any] | None = None,
         provider: Any = None,
@@ -806,6 +938,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
 
         self._config = config
         self._key_prefix = key_prefix
+        self._key_fingerprint_src = key_fingerprint_src
         self._rank = rank
         self._dp_rank = int(dp_rank)
         self._dp_size = max(1, int(dp_size))
@@ -920,13 +1053,14 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         self._last_stats_log = time.monotonic()
         logger.info(
             "MooncakeStoreOffloadingWorker initialized: rank=%d dp=%d/%d "
-            "key_prefix=%s pools=%d groups=%s",
+            "key_prefix=%s pools=%d groups=%s fingerprint_src=%s",
             self._rank,
             self._dp_rank,
             self._dp_size,
             self._key_prefix,
             len(self._shards),
             sorted(self._group_buffers),
+            self._key_fingerprint_src,
         )
 
     def get_transfer_stats(self) -> dict[str, int | float]:
@@ -1395,12 +1529,14 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
         self.mc_config = parse_mooncake_offload_config(
             self.extra_config, vllm_config=vllm_config
         )
-        self.key_prefix = build_mooncake_key_prefix(
-            vllm_config,
-            offloading_config=config,
-            kv_cache_config=kv_cache_config,
-            namespace=self.mc_config.namespace,
-            blocks_per_chunk=self.blocks_per_chunk,
+        self.key_prefix, self.key_fingerprint_src = (
+            _build_mooncake_key_prefix_and_source(
+                vllm_config,
+                offloading_config=config,
+                kv_cache_config=kv_cache_config,
+                namespace=self.mc_config.namespace,
+                blocks_per_chunk=self.blocks_per_chunk,
+            )
         )
         # Key rank grid is (pp, pcp, tp) only (NEVER multiplied by dp_size) so
         # DP replicas share identical shard keys (e.g. DP=8, TP=1 -> 1 rank: r0).
@@ -1474,6 +1610,7 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
             key_prefix=self.key_prefix,
             num_workers=self.num_workers,
             enable_kv_cache_events=self.kv_events_config.enable_kv_cache_events,
+            key_fingerprint_src=self.key_fingerprint_src,
             store=self._manager_store,
             store_factory=self._store_factory,
         )
@@ -1489,6 +1626,7 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
             dp_size=self._dp_topology.dp_size,
             blocks_per_chunk=self.blocks_per_chunk,
             group_ids=tuple(group.group_id for group in self.config.groups),
+            key_fingerprint_src=self.key_fingerprint_src,
             store_factory=self._store_factory,
             provider=self._provider,
             mc_tpu_module=self._mc_tpu_module,
