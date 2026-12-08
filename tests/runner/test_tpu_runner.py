@@ -5034,6 +5034,8 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
     manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
     manager_runner.num_tokens_paddings = pads
     manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
+    manager_runner._unfenced_h2d_sources = []
+    manager_runner._registered_h2d_sources = set()
     manager = SpeculativeDecodingManager(manager_runner)
 
     rows = runner._async_spec_source_rows()

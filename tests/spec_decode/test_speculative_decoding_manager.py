@@ -29,20 +29,13 @@ from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 @pytest.mark.tpu_test
 def test_speculative_decoding_manager_metadata_indices(device):
-    # Mock TPUModelRunner
-    mock_runner = MagicMock()
-    mock_runner.device = device
-    mock_runner.arange_np = np.arange(100, dtype=np.int32)
-    mock_runner.num_tokens_paddings = [8, 16, 32, 64]
-
     # Mock CPU input IDs tensor
     # Total length is logits indices size
     # E.g., 10 scheduled tokens
     input_ids_cpu = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.int32)
-    mock_runner.input_ids_cpu = input_ids_cpu
 
-    # Instantiate manager
-    manager = SpeculativeDecodingManager(mock_runner)
+    # Instantiate manager on a mock TPUModelRunner
+    manager = _fresh_metadata_manager(device, input_ids_cpu)
 
     # Mock input batch:
     # num_draft_tokens = [3, 2] (batch_size = 2)
