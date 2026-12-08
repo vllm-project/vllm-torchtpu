@@ -8255,7 +8255,7 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
-                if getattr(self, "_shard_head_owner", None) is not None:
+                if self._shard_head_owner is not None:
                     self._precompile_verify_candidates(
                         num_tokens,
                         bonus_logits_indices,
@@ -8983,9 +8983,7 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 # Greedy and non-greedy (do_sampling=True) verify+sample are
                 # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for kw in _warmup_sampling_kwargs(
-                    getattr(self, "_shard_head_owner", None) is not None
-                ):
+                for kw in _warmup_sampling_kwargs(self._shard_head_owner is not None):
                     if not self._warmup_one_spec_request(
                         int(P), idx=i, quiet=True, **kw
                     ):
@@ -9013,7 +9011,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 for R in sweep:
                     for kw in _warmup_sampling_kwargs(
-                        getattr(self, "_shard_head_owner", None) is not None
+                        self._shard_head_owner is not None
                     ):
                         self._warmup_spec_batch(
                             int(R), P_small, short=True, mixed=True, **kw
@@ -9033,9 +9031,7 @@ class TPUModelRunner(GPUModelRunner):
                     if self.scheduler_config.async_scheduling
                     else paddings
                 )
-                variants = _warmup_sampling_kwargs(
-                    getattr(self, "_shard_head_owner", None) is not None
-                )
+                variants = _warmup_sampling_kwargs(self._shard_head_owner is not None)
                 for R in counts:
                     for kw in variants:
                         self._warmup_spec_batch(R, prompt_buckets[0], **kw)
@@ -9281,8 +9277,10 @@ class TPUModelRunner(GPUModelRunner):
             for R, budget in plan:
                 manager.forced_budget = budget
                 try:
-                    for greedy in (True, False):
-                        self._warmup_spec_batch(R, P, greedy=greedy, short=True)
+                    for kw in _warmup_sampling_kwargs(
+                        self._shard_head_owner is not None
+                    ):
+                        self._warmup_spec_batch(R, P, short=True, **kw)
                 finally:
                     manager.forced_budget = None
         logger.info(
@@ -10303,9 +10301,14 @@ class TPUModelRunner(GPUModelRunner):
                 "VLLM_TPU_VERIFY_SHARD_TOPK: this sequence layout samples from "
                 "selected hidden states; unset VLLM_TPU_VERIFY_SHARD_TOPK."
             )
-        owner = greedy_top_tokens.resolve_head_owner(
-            self.model, self._dp_lockstep_enabled()
-        )
+        try:
+            owner = greedy_top_tokens.resolve_head_owner(
+                self.model, self._dp_lockstep_enabled()
+            )
+        except NotImplementedError as exc:
+            raise NotImplementedError(
+                str(exc).replace("TPU_GREEDY_TOP_TOKENS", "VLLM_TPU_VERIFY_SHARD_TOPK")
+            ) from exc
         if isinstance(cast(Any, owner).logits_processor, LogitsProcessorWithLoRA):
             raise NotImplementedError(
                 "VLLM_TPU_VERIFY_SHARD_TOPK is not supported with an lm_head "
@@ -10313,7 +10316,9 @@ class TPUModelRunner(GPUModelRunner):
                 "unset VLLM_TPU_VERIFY_SHARD_TOPK."
             )
         head = cast(Any, owner).lm_head
-        shard_width = head.weight.shape[0] - head.shard_indices.num_org_vocab_padding
+        shard_width = (
+            head.num_embeddings_per_partition - head.shard_indices.num_org_vocab_padding
+        )
         if width > shard_width:
             raise ValueError(
                 f"VLLM_TPU_VERIFY_SHARD_TOPK={width} exceeds the LM-head shard "
@@ -10354,15 +10359,26 @@ class TPUModelRunner(GPUModelRunner):
             self._log_shard_counters()
 
     def _log_shard_counters(self) -> None:
-        assert self._shard_tie_counts is not None
-        flagged, masked = self._shard_tie_counts.tolist()
+        import logging
+
+        # Avoid a blocking device-to-host sync on the hot execute_model path
+        # unless DEBUG logging is explicitly enabled.
+        if logger.isEnabledFor(logging.DEBUG) and self._shard_tie_counts is not None:
+            flagged, masked = self._shard_tie_counts.tolist()
+            logger.debug(
+                "VERIFY_SHARD spec_steps candidate=%d full_logits=%d "
+                "tie_flagged_rows=%d masked_rows=%d width=%d",
+                self._shard_steps[0],
+                self._shard_steps[1],
+                flagged,
+                masked,
+                self._shard_topk,
+            )
+            return
         logger.info(
-            "VERIFY_SHARD spec_steps candidate=%d full_logits=%d "
-            "tie_flagged_rows=%d masked_rows=%d width=%d",
+            "VERIFY_SHARD spec_steps candidate=%d full_logits=%d width=%d",
             self._shard_steps[0],
             self._shard_steps[1],
-            flagged,
-            masked,
             self._shard_topk,
         )
 
