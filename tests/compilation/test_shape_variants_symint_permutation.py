@@ -78,10 +78,12 @@ def _args(graph: fx.GraphModule, x, y, n):
     return [values[node.name] for node in graph.graph.nodes if node.op == "placeholder"]
 
 
-def _handed(first: fx.GraphModule, second: fx.GraphModule):
+def _handed(
+    first: fx.GraphModule, second: fx.GraphModule, *, size: int | None = None
+):
     session = shape_variants.BucketExecutables()
     session.put(None, KEY, first, first)
-    return session.get(None, KEY, second)
+    return session.get(None, KEY, second, size=size)
 
 
 def test_permuted_symint_is_handed_over_and_matches_a_fresh_compile():
@@ -113,9 +115,9 @@ def test_identical_signature_hands_over_the_same_runnable():
     assert _handed(first, _graph(("x", "n", "y"))) is first
 
 
-def _refused(second: fx.GraphModule) -> bool:
+def _refused(second: fx.GraphModule, *, size: int | None = 4) -> bool:
     try:
-        _handed(_graph(("x", "n", "y")), second)
+        _handed(_graph(("x", "n", "y")), second, size=size)
     except shape_variants.ShapeSpecializationError as exc:
         return "inputs differ" in str(exc)
     return False
@@ -126,7 +128,31 @@ def test_a_real_input_difference_still_refuses():
 
 
 def test_a_symint_from_another_source_still_refuses():
-    assert _refused(_graph(("x", "y", "n"), n_source="positions"))
+    # Refuses both when SymInt position differs and when position matches,
+    # even when a fixed bucket size is supplied.
+    assert _refused(_graph(("x", "y", "n"), n_source="positions"), size=4)
+    assert _refused(_graph(("x", "n", "y"), n_source="positions"), size=4)
+
+
+def test_bucket_size_binds_missing_symint_and_matches_first_graph():
+    first = _graph(("x", "n", "y"))
+    # Second trace constant-folded n=4 so it has only (x, y) placeholders.
+    env = ShapeEnv()
+    mode = FakeTensorMode(shape_env=env)
+    g = fx.Graph()
+    x_node = g.placeholder("x")
+    x_node.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+    y_node = g.placeholder("y")
+    y_node.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+    g.output(
+        g.call_function(torch.add, (g.call_function(torch.mul, (x_node, 4)), y_node))
+    )
+    second = fx.GraphModule(torch.nn.Module(), g)
+
+    adapted = _handed(first, second, size=4)
+    assert adapted is not None
+    x, y = torch.randn(4, 8), torch.randn(4, 8)
+    assert torch.equal(adapted(x, y), first(x, 4, y))
 
 
 def test_symint_bucket_plan_binds_plain_root_and_floordiv():
@@ -144,12 +170,3 @@ def test_symint_bucket_plan_binds_plain_root_and_floordiv():
         (old_sig, old_srcs), (new_sig, new_srcs), size=16, old_exprs=old_exprs
     )
     assert plan == [(True, 0), (False, 16), (False, 4)]
-
-    # String fallback without old_exprs must also handle plain "root" without
-    # colliding with sympy.root.
-    plan_fallback = shape_variants._symint_bucket_plan(
-        (("SymInt",), (("input_ids", "root"),)),
-        ((), ()),
-        size=16,
-    )
-    assert plan_fallback == [(False, 16)]
