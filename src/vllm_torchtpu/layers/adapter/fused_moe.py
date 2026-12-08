@@ -209,6 +209,9 @@ def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
 
     torch_tpu cannot concatenate ``float4_e2m1fn_x2`` tensors, so chunked
     load-time requantization joins the packed uint8 chunks and unpacks once.
+
+    TODO: drop the packed-uint8 join and unpack once torch_tpu supports
+    ``torch.cat`` on ``float4_e2m1fn_x2``; then join the fp4 chunks directly.
     """
     global _unpack_packed_fp4_kmajor_op
     if _unpack_packed_fp4_kmajor_op is None:
