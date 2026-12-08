@@ -143,10 +143,15 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     rls+one gain of the served-program twin, j-f41a8297 vs j-b9d46049).
 #     Not bitwise against the unfused call (whose 24-page groups add two
 #     partial sums): f32 rounding apart.
+#   ip (read in ops/msa.py): on index-split steps without index reuse, the
+#     call takes the lanes' packed candidate lists ([parts, T, 2 * topk]) and
+#     merges them itself (`_merge_parts`, ahead of the barrier) instead of
+#     the XLA `msa_dcp.split_merge` between the lane exchange and the call:
+#     the same candidates, so bitwise. Not with ai / cs (`takes_parts`).
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
-    "one", "pv1", "g32", "qx", "rk", "kr",
+    "one", "pv1", "g32", "qx", "rk", "kr", "ip",
 )
 
 
@@ -178,6 +183,14 @@ def effective_opt(num_tokens: int, spec: str | None = None) -> frozenset:
             FUSED_OPT_ENV, item, num_tokens, CS_MAX_TOKENS,
         )
     return opt - drop
+
+
+def takes_parts(num_tokens: int, spec: str | None = None) -> bool:
+    """fused_opt "ip": a non-reuse index-split step of `num_tokens` rows hands
+    the fused call its lanes' candidate lists unmerged (`_merge_parts` in the
+    call). Off with "ai" / "cs", whose candidates do not take parts."""
+    opt = effective_opt(num_tokens, spec)
+    return "ip" in opt and not opt & {"ai", "cs"}
 
 
 def fused_opt(spec: str | None = None) -> frozenset:

@@ -132,6 +132,34 @@ def test_fused_takes_index_split_parts_pair():
     )  # fmt: skip
 
 
+@pytest.mark.parametrize(
+    "modes",
+    [
+        "shared,maxfree,close,pps128,opt=rows+mt+rls+one+pv1+g32+ip,parts",
+        "shared,maxfree,checksems,pps128,opt=pair+rows+mt+rls+one+pv1+g32+ip,parts",
+    ],
+)
+def test_fused_takes_index_split_parts_no_reuse(modes):
+    """fused_opt "ip": a non-reuse index-split step's lane lists merged in the
+    fused "candidates" call (served c32 options, with and without pair): bit
+    for bit the call over the merged candidates, at T96."""
+    ctx = ",".join(str(1500 + 300 * i) for i in range(11))
+    _run("fp4", ctx, "8", "0", modes)
+
+
+def test_takes_parts_gate():
+    """"ip" alone turns the parts path on; ai / cs (no parts) and its absence
+    keep the XLA merge."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused as f
+
+    assert f.takes_parts(96, "rows+mt+rls+one+pv1+g32+ip")
+    assert f.takes_parts(96, "pair+rows+mt+rls+one+pv1+g32+ip")
+    assert not f.takes_parts(96, "rows+mt+rls+one+pv1+g32")
+    assert not f.takes_parts(96, "rows+mt+pk+ai+ip")
+    assert not f.takes_parts(96, "rows+mt+pk+cs+ip")
+    assert f.takes_parts(224, "rows+mt+pk+cs+ip")  # cs is off past 128 rows
+
+
 # 11 requests and a padding tile: the 96-row step (index split, 9-12 requests).
 _T96 = ",".join(str(1500 + 300 * i) for i in range(11))
 
