@@ -26,6 +26,8 @@ that needs it:
 
 - `kernels/`: Qwen3.5-only kernels and model-owned copies of reference kernels
   (each copy records its source path and commit hash in its header).
+- `ops/`: the torch custom-op bridges that run those kernels inside vLLM's
+  layers (see [Fused kernels](#fused-kernels)).
 - `settings.py`: settings that apply only to Qwen3.5. They are read from
   `--additional-config '{"qwen3_5": {...}}'` for
   `Qwen3_5MoeForConditionalGeneration`, whose config hook parses them at
@@ -36,7 +38,9 @@ that needs it:
   hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
   Qwen3.5 checks, validates the settings and the `qwen3_5` and `tpu_*`
   sections of `additional_config`, and fills TPU serving defaults the user
-  left unset where they were measured (see its docstring).
+  left unset where they were measured (see its docstring). It also holds the
+  rules that turn the fused kernels on, and the patches they need, which
+  `patch_registry.PATCHES` registers.
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs. The first entries are the
   serving configs of five benchmark points (prefill/decode
@@ -56,8 +60,49 @@ runner-side code that runs before the first compile, such as the runner's
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
 
-No setting exists yet. Each change that adds one adds its row here.
+Each change that adds a setting adds its row here.
+
+## Fused kernels
+
+Each fused kernel in `kernels/` runs through its bridge in `ops/` and has a
+setting. Unset, a kernel runs exactly on the validation entries' legs
+(`hooks.is_fused_kernel_leg`): Qwen3.5-397B-A17B on TPU7x, as a prefill leg
+(`kv_producer`) at TP1 without context parallelism, or as a decode leg
+(`kv_consumer`) at TP2 without decode context parallelism or at TP8 with
+DCP4. Every other engine, including C1 and both legs of C3 below, keeps
+vLLM's path unless the setting is `true`. Each layer decides when it is
+built, so the decisions enter the compile cache key as `model:qwen3_5`
+(`hooks.fused_kernel_cache_factors`), which the patch registers with
+`register_compile_cache_key`.
+
+### q/k norm + rope + gate (`fused_qk_norm_rope`)
+
+- **What it fuses:** `Qwen3NextAttention._project_qkv_gate`'s split of the
+  `[q | gate]` projection, the per-head q and k RMS norms and the partial NeoX
+  rope, in one Pallas call (`kernels/qk_norm_rope_gate/`, bridge
+  `ops/fused_qk_norm_rope.py`), in every attention layer including the MTP
+  draft's.
+- **Numerics:** the normed q and k are rounded to the activation dtype and
+  rotated in f32, as main's eager norm and TPU rope do. On the host, v and
+  the gate equal the eager path's bit for bit; q and k may differ in at most
+  1 element in 2,048 (at least 4), each by at most 4 bf16 steps of the
+  tensor's largest magnitude. The kernel's f32 norm (XLA:CPU) and torch's
+  differ in the last few bits, so a value next to a bf16 rounding tie can
+  round one step apart on the two paths.
+- **In-graph RoPE:** with `tpu_rope_in_graph`, and in an export, whose rope
+  sweep drops `cos_sin_cache`, the bridge computes the rope rows from the
+  rope's in-graph spec, as the rope's own forward does.
+- **When a layer keeps the eager path:** the attention has no output gate,
+  the rope is not NeoX style, the rope cache is narrower than the rotary
+  dims, the rotary width is odd, the head dim is not a multiple of 128, or
+  the positions are multimodal (serve with `--language-model-only`). A
+  warning names the reason.
+- **Log lines:** `[Attention] Fused q/k norm + rope: <n> query and <m> kv
+  heads per device run the fused q/k norm + rope + gate kernel.` when it
+  runs; `Qwen3.5 fused q/k norm + rope off: ...` on a Qwen3.5 engine where
+  the default leaves it off.
 
 ## Production Configs
 

@@ -208,6 +208,11 @@ PATCHES = (
         model_config=True,
         vllm_config=True,
     ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_5.hooks:maybe_install_fused_qk_norm_rope",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
 )
 
 _applied: set[str] = set()
