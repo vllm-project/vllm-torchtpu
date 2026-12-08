@@ -14,7 +14,40 @@
 2. **Convert weights** on the trainer or orchestrator side from Hugging Face format to the worker's post-PWAL layout using `vllm_torchtpu.weight_sync.from_hf(manifest_json, hf_weights)` (or a trainer-side manifest executor).
 3. **Pause generation and clear the prefix cache** (see [Caller Duties](#caller-duties)).
 4. **Install weights** into the live worker parameters:
+   - **High-bandwidth Raiden (`tpu_sync`) path:** configure `weight_transfer_config=WeightTransferConfig(backend="raiden")` and drive vLLM's `WeightTransferEngine` lifecycle (`init_weight_transfer_engine` → `start_weight_update` → trainer D2H+H2H → `update_weights({"uuid": uuid})` → `finish_weight_update`).
    - **Local / file-based test & debug path:** serialize converted CPU tensors to a `.safetensors` file and invoke `llm.collective_rpc("apply_converted_weights", args=(weights_path, manifest_json))`. Because `from_hf()` / `execute_manifest()` returns non-contiguous `permute` views for transposed weights and shared tensors for `tied_keys` pairs, callers must remove the `tied_keys` alias entries (the second key of each `[primary_key, alias_key]` pair) and call `.contiguous()` on each tensor before calling `safetensors.torch.save_file`.
+
+## Raiden (`tpu_sync`) Weight Transfer Engine
+
+`TpuPlatform.check_and_update_config()` registers `RaidenWeightTransferEngine` under backend name `"raiden"` in `vllm.distributed.weight_transfer.WeightTransferEngineFactory` and validates `tpu_raiden_rl_*` keys in `additional_config` at startup. When `weight_transfer_config=WeightTransferConfig(backend="raiden")` is set, `TPUWorker.load_model()` instantiates the engine automatically.
+
+### Call Order
+
+**Startup (once per rollout engine):**
+
+1. `get_weight_mapping_manifest()` — fetch the JSON layout manifest for trainer-side conversion.
+2. `init_weight_transfer_engine(init_info)` — bind live post-PWAL TPU `nn.Parameter` buffers to `tpu_sync.WeightSynchronizer` (`init_info` accepts optional `job_name`, `worker_index`, `parallelism`, `auto_h2d`, `bind_ip`, `verify_weights`).
+3. `get_weight_transfer_metadata()` — fetch per-worker `WorkUnitMetadata` (NUMA-local NIC endpoints and variable shard specs) for trainer rendezvous.
+
+**Per RL weight-update step:**
+
+1. Pause generation on the rollout engine and clear the prefix cache by calling `llm.reset_prefix_cache(reset_connector=True)` and verifying that it returns `True` (see [Caller Duties](#caller-duties)). `start_weight_update()` keeps the TPU KV cache allocated for in-place updates, so prefix-cache blocks from old weights remain valid unless the caller explicitly clears them.
+2. `start_weight_update()` — checks that all bound parameter storage pointers are unchanged before opening the session (if pointer drift occurred, this raises before the session opens so the caller can re-run `init_weight_transfer_engine` and retry without restarting the worker).
+3. Run trainer-side D2H + H2H transfer with a unique integer `uuid` in `(0, 2**64)`.
+4. `update_weights({"uuid": uuid})` — waits for transfer completion, triggers explicit H2D when `auto_h2d=False`, runs whole-device synchronization (`synchronize_device()`), and optionally computes per-worker L1 checksums when `verify_weights=True`.
+5. `finish_weight_update()` — closes the session. Refuses to close after a failed `update_weights()`. Also refuses to close if `update_weights()` never ran while `auto_h2d=True` (since `tpu_sync` may already have written live parameters out of band); pre-H2D aborts without `update_weights()` are permitted only when `auto_h2d=False`.
+6. Resume generation.
+
+**Teardown:**
+
+- Call `shutdown_weight_transfer_engine()` to release Raiden communicators without stopping inference (rejected while a weight-update session is active). `TPUWorker.shutdown()` also releases the engine automatically.
+
+### Raiden Configuration & Limits
+
+- **Runtime defaults:** Set `tpu_raiden_rl_auto_h2d`, `tpu_raiden_rl_parallelism`, `tpu_raiden_rl_bind_ip`, and `tpu_raiden_rl_verify_weights` in `--additional-config` (see [Environment Variables — Section 8](../reference/env_vars.md#8-rl-weight-synchronization)); all four are validated at startup and excluded from the TPU compile cache key.
+- **NIC allowlist:** `TPU_RAIDEN_DATA_NICS` is forwarded to Ray workers via `TpuPlatform.additional_env_vars` and read directly by native `tpu_sync`.
+- **Single-axis sharding:** Raiden supports at most one sharded axis per bound parameter (`tp`, or full-slice `ep` over `dp * tp`, or replicated). Multi-axis sharding or partial-slice EP raises `NotImplementedError`.
+- **Bindable tensors:** Bound parameters must be contiguous root TPU views with non-zero `data_ptr()` and supported dtypes (`bfloat16`, `float32`, `float16`). Tied parameters sharing a buffer are deduplicated automatically.
 
 ## Worker RPCs
 

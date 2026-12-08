@@ -228,17 +228,19 @@ log one warning at load and fall back to full logits.
 
 ## 8. RL Weight Synchronization
 
+See [RL Weight Sync](../user_guide/rl_weight_sync.md) for the full workflow, call order, supported layouts, and prefix-cache invalidation requirements.
+
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery (no Python constructor parameter exists on `tpu_sync.WeightSynchronizer` to pass a NIC allowlist, so it must travel via the worker process environment). |
 
-### `--additional-config` & RPC options
+### `--additional-config` & `WeightTransferEngine` options
 
-Runtime knobs for `RaidenWorkerSync` are passed through `init_weight_transfer_engine(init_info)` / `bind_raiden_sync(...)` or defaulted via `--additional-config` (all four keys are excluded from the TPU compile cache key):
+Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backend="raiden")`. Runtime defaults for `RaidenWeightTransferEngine` can be set via `--additional-config` (validated at startup in `TpuPlatform.check_and_update_config()` and excluded from the TPU compile cache key) and overridden per call in `init_weight_transfer_engine(init_info)` / `update_weights(update_info)`:
 
 | `--additional-config` key | Type / Default | Description |
 | :--- | :--- | :--- |
-| `tpu_raiden_rl_auto_h2d` | `bool` (`True`) | When `True`, `tpu_sync` runs H2D automatically on transfer arrival; set `False` for explicit two-phase H2H + H2D (`sync.h2d()`). |
-| `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when the RPC caller leaves `parallelism=None`. |
-| `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when the RPC caller leaves `bind_ip=None` (falls back to `get_ip()`). |
-| `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `bind_raiden_sync` and returns per-worker L1 checksums from `raiden_h2d`. |
+| `tpu_raiden_rl_auto_h2d` | `bool` (`True`) | When `True`, `tpu_sync` runs H2D automatically on transfer arrival; set `False` for explicit two-phase H2H + H2D (`sync.h2d()` during `update_weights`). |
+| `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
+| `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
+| `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |

@@ -4,17 +4,18 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     https://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for manifest-backed `RaidenWorkerSync`."""
+"""Unit and TPU tests for manifest-backed `RaidenWorkerSync` and engine."""
 
 from __future__ import annotations
 
+import importlib.util
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,6 +34,19 @@ from tests.weight_sync._fakes import (
 )
 from vllm_torchtpu.weight_sync import raiden_worker_sync
 from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest_dict
+from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+_HAS_TORCH_TPU_AND_TPU_SYNC = _has_module("torch_tpu") and _has_module(
+    "tpu_sync.api.torch.weight_synchronizer"
+)
 
 
 @contextmanager
@@ -101,8 +115,11 @@ def test_collect_variables_from_manifest_qwen35_moe_ep_and_tmp_rules() -> None:
     # Qwen3.5-MoE has __tmp__:* chained rules (GDN) + EP-sharded RoutedExperts.
     model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
     manifest = generate_manifest_dict(model, tp_size=2, dp_size=1, ep_size=2)
+    coords = ShardingCoords(
+        tp_rank=0, tp_size=2, dp_rank=0, dp_size=1, ep_rank=0, ep_size=2, moe_tp_size=1
+    )
     variables = raiden_worker_sync.collect_variables_from_manifest(
-        model, manifest=manifest
+        model, manifest=manifest, coords=coords
     )
     by_name = {v.name: v for v in variables}
 
@@ -128,6 +145,13 @@ def test_collect_variables_from_manifest_qwen35_moe_ep_and_tmp_rules() -> None:
     assert by_name["model.layers.0.linear_attn.conv1d.weight"].num_shards == 2
     assert by_name["model.layers.0.linear_attn.A_log"].shard_domain == "tp"
     assert by_name["model.layers.0.linear_attn.A_log"].shard_dim == 0
+
+    # validate_stripes rejects mismatched coords.
+    bad_coords = ShardingCoords(tp_size=4, ep_size=2, moe_tp_size=1)
+    with pytest.raises(ValueError, match="Manifest stripe tp_size=2"):
+        raiden_worker_sync.collect_variables_from_manifest(
+            model, manifest=manifest, coords=bad_coords
+        )
 
 
 def test_collect_variables_from_manifest_tp_only_moe() -> None:
@@ -220,6 +244,16 @@ def test_check_bindable_valid_and_invalid_tensors() -> None:
 
 def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums() -> None:
     model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    coords = ShardingCoords(
+        tp_rank=1,
+        tp_size=2,
+        dp_rank=0,
+        dp_size=1,
+        ep_rank=1,
+        ep_size=2,
+        moe_tp_rank=0,
+        moe_tp_size=1,
+    )
     with (
         _patched_ws() as (ws_cls, ws_inst),
         patch("vllm_torchtpu.utils.synchronize_device") as mock_sync,
@@ -227,10 +261,7 @@ def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums() -> None:
         sync = raiden_worker_sync.RaidenWorkerSync(
             "replica_rollout-0",
             worker_index=0,
-            tp_rank=1,
-            tp_size=2,
-            dp_rank=0,
-            dp_size=1,
+            coords=coords,
         )
         assert not sync.bound
         sync.bind(model)
@@ -348,6 +379,16 @@ def test_topology_and_config_validation() -> None:
 
 def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h() -> None:
     model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=4, moe_tp_size=1)
+    coords = ShardingCoords(
+        tp_rank=1,
+        tp_size=2,
+        dp_rank=1,
+        dp_size=2,
+        ep_rank=3,
+        ep_size=4,
+        moe_tp_rank=0,
+        moe_tp_size=1,
+    )
     with (
         _patched_ws(
             listener_port=0,
@@ -359,10 +400,7 @@ def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h() -> None:
         sync = raiden_worker_sync.RaidenWorkerSync(
             "replica_rollout-0",
             worker_index=0,
-            tp_rank=1,
-            tp_size=2,
-            dp_rank=1,
-            dp_size=2,
+            coords=coords,
             auto_h2d=False,
         )
         sync.bind(model)
@@ -402,3 +440,139 @@ def test_h2d_rejects_rebound_or_realiased_parameter_storage() -> None:
         with patch("vllm_torchtpu.utils.synchronize_device"):
             sync.h2d(uuid=2)
         ws_inst.wait_for_transfer_completion.assert_called_once_with(2)
+
+
+def test_raiden_weight_transfer_engine_session_abort_and_ptr_drift_recovery() -> None:
+    from vllm.config.weight_transfer import WeightTransferConfig
+
+    model = Qwen2ForCausalLM(tp_size=1)
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            eplb_config=None,
+        ),
+        model_config=SimpleNamespace(quantization=None, hf_config=None),
+        additional_config={},
+    )
+    wt_cfg = WeightTransferConfig(backend="raiden")
+    engine = raiden_worker_sync.RaidenWeightTransferEngine(
+        wt_cfg,
+        vllm_cfg,  # type: ignore[arg-type]
+        torch.device("cpu"),
+        model,
+    )
+    engine.set_sharding_coords(ShardingCoords())
+
+    with (
+        _patched_ws() as (_, ws_inst),
+        patch("vllm_torchtpu.utils.synchronize_device"),
+    ):
+        # auto_h2d=True: finish_weight_update without update_weights must raise.
+        engine.init_transfer_engine(
+            engine.parse_init_info({"job_name": "rollout", "auto_h2d": True})
+        )
+        engine.start_weight_update()
+        assert engine.has_incomplete_weight_update
+        with pytest.raises(RuntimeError, match="auto_h2d=True"):
+            engine.finish_weight_update()
+        assert engine.has_incomplete_weight_update
+
+        # Committing update_weights(uuid) allows finish_weight_update to succeed.
+        engine.update_weights({"uuid": 11, "verify_weights": True})
+        ws_inst.wait_for_transfer_completion.assert_called_once_with(11)
+        ws_inst.h2d.assert_not_called()
+        assert engine.last_checksums["__tensor_count__"] > 0
+        engine.finish_weight_update()
+        assert not engine.has_incomplete_weight_update
+
+        # Pointer drift is caught in start_weight_update BEFORE opening session,
+        # so caller can immediately rebind via init_transfer_engine and retry.
+        norm_param = model.model.norm.weight
+        norm_param.data = norm_param.data.clone()
+        with pytest.raises(RuntimeError, match="storage pointer changed since bind"):
+            engine.start_weight_update()
+        assert not engine.weight_update_active
+        assert not engine.has_incomplete_weight_update
+
+        engine.init_transfer_engine(
+            engine.parse_init_info({"job_name": "rollout", "auto_h2d": True})
+        )
+        engine.start_weight_update()
+        engine.update_weights({"uuid": 12})
+        engine.finish_weight_update()
+        assert not engine.has_incomplete_weight_update
+
+        # auto_h2d=False: pre-H2D abort without update_weights is permitted,
+        # and update_weights explicitly commits sync.h2d().
+        engine.init_transfer_engine(
+            engine.parse_init_info({"job_name": "rollout", "auto_h2d": False})
+        )
+        engine.start_weight_update()
+        engine.finish_weight_update()
+        assert not engine.has_incomplete_weight_update
+
+        engine.start_weight_update()
+        engine.update_weights({"uuid": 13})
+        ws_inst.wait_for_transfer_completion.assert_called_with(13)
+        ws_inst.h2d.assert_called_once_with()
+        engine.finish_weight_update()
+
+        engine.shutdown()
+        assert not engine.has_incomplete_weight_update
+
+
+@pytest.mark.tpu_test
+@pytest.mark.skipif(
+    not _HAS_TORCH_TPU_AND_TPU_SYNC,
+    reason="torch_tpu and tpu_sync are required for real WeightSynchronizer test",
+)
+def test_raiden_worker_sync_real_tpu_bind_ptr_check_and_shutdown() -> None:
+    """Bind real TPU parameters with unmocked WeightSynchronizer and check ptrs."""
+    import torch_tpu  # noqa: F401
+
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    model = nn.Module()
+    model.norm = RMSNorm(16)
+    model.to(torch.device("tpu"))
+    synchronize_tensors([p.data for p in model.parameters()], wait=True)
+
+    sync = raiden_worker_sync.RaidenWorkerSync(
+        "tpu_bind_test",
+        worker_index=0,
+        coords=ShardingCoords(),
+        parallelism=1,
+        auto_h2d=False,
+    )
+    try:
+        # Runs real _check_bindable and real tpu_sync WeightSynchronizer.
+        sync.bind(model)
+        assert sync.bound
+
+        meta = sync.metadata_dict()
+        assert meta["unit"] == {"job_name": "tpu_bind_test", "job_replica_id": "0"}
+        assert meta["shards"]
+        assert [v["name"] for v in meta["variables"]] == ["norm.weight"]
+
+        # Unchanged TPU storage pointer passes check.
+        sync.check_bound_ptrs_unchanged()
+
+        # Reallocating the parameter on TPU triggers pointer-drift error.
+        new_t = torch.ones(16, dtype=torch.bfloat16, device=torch.device("tpu"))
+        synchronize_tensors([new_t], wait=True)
+        model.norm.weight.data = new_t
+        with pytest.raises(RuntimeError, match="storage pointer changed since bind"):
+            sync.check_bound_ptrs_unchanged()
+
+        # Rebinding updates pointers and passes again.
+        sync.bind(model)
+        sync.check_bound_ptrs_unchanged()
+    finally:
+        sync.shutdown()
+    assert not sync.bound

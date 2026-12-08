@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     https://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -15,10 +15,12 @@
 
 Derives per-parameter shard layouts directly from the declarative
 ``weight_mapping`` manifest (``manifest_generator.generate_manifest_dict``),
-binds live post-load PyTorch TPU ``nn.Parameter`` buffers to
-``tpu_sync.api.torch.weight_synchronizer.WeightSynchronizer``, publishes
-``WorkUnitMetadata`` with NUMA-local NIC striping, and commits incoming weight
-generations in place on ``h2d(uuid)``.
+reusing ``extract_sharding_map`` and ``validate_stripes`` from
+``weight_installer.py``, binds live post-load PyTorch TPU ``nn.Parameter``
+buffers to ``tpu_sync.api.torch.weight_synchronizer.WeightSynchronizer``,
+publishes ``WorkUnitMetadata`` with NUMA-local NIC striping, and integrates
+with vLLM's ``WeightTransferEngine`` lifecycle via
+:class:`RaidenWeightTransferEngine`.
 """
 
 from __future__ import annotations
@@ -27,9 +29,14 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.distributed.weight_transfer.base import (
+    WeightTransferEngine,
+    WeightTransferInitInfo,
+    WeightTransferUpdateInfo,
+)
 from vllm.utils.network_utils import get_ip
 
 from vllm_torchtpu.logger import init_logger
@@ -41,6 +48,15 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
     TMP_KEY_PREFIX,
     validate_manifest,
 )
+from vllm_torchtpu.weight_sync.weight_installer import (
+    ShardingCoords,
+    extract_sharding_map,
+    validate_stripes,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.config.weight_transfer import WeightTransferConfig
 
 __all__ = [
     "BoundVariable",
@@ -49,7 +65,11 @@ __all__ = [
     "RAIDEN_RL_BIND_IP_KEY",
     "RAIDEN_RL_PARALLELISM_KEY",
     "RAIDEN_RL_VERIFY_WEIGHTS_KEY",
+    "RAIDEN_WEIGHT_TRANSFER_BACKEND",
     "RaidenSyncConfig",
+    "RaidenWeightTransferEngine",
+    "RaidenWeightTransferInitInfo",
+    "RaidenWeightTransferUpdateInfo",
     "RaidenWorkerSync",
     "collect_variables_from_manifest",
     "get_raiden_sync_config",
@@ -60,6 +80,7 @@ DOMAIN_TP = "tp"
 DOMAIN_REPLICATED = "replicated"
 
 DEFAULT_RAIDEN_PARALLELISM = 4
+RAIDEN_WEIGHT_TRANSFER_BACKEND = "raiden"
 
 RAIDEN_RL_AUTO_H2D_KEY = "tpu_raiden_rl_auto_h2d"
 RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
@@ -124,8 +145,8 @@ def get_raiden_sync_config(vllm_config: Any) -> RaidenSyncConfig:
     verify_weights = raw.get(RAIDEN_RL_VERIFY_WEIGHTS_KEY, False)
     if not isinstance(verify_weights, bool):
         raise ValueError(
-            f"additional_config[{RAIDEN_RL_VERIFY_WEIGHTS_KEY!r}] must be a "
-            f"bool, got {verify_weights!r}"
+            f"additional_config[{RAIDEN_RL_VERIFY_WEIGHTS_KEY!r}] must be a bool, "
+            f"got {verify_weights!r}"
         )
 
     return RaidenSyncConfig(
@@ -136,7 +157,7 @@ def get_raiden_sync_config(vllm_config: Any) -> RaidenSyncConfig:
     )
 
 
-@dataclass
+@dataclass(frozen=True)
 class BoundVariable:
     """Live TPU parameter bound to Raiden with its manifest-derived shard layout."""
 
@@ -178,6 +199,7 @@ def collect_variables_from_manifest(
     model: torch.nn.Module,
     manifest: Mapping[str, Any] | str | None = None,
     *,
+    coords: ShardingCoords | None = None,
     parallel_config: Any = None,
     model_config: Any = None,
     vllm_config: Any = None,
@@ -185,19 +207,43 @@ def collect_variables_from_manifest(
     dp_size: int | None = None,
     ep_size: int | None = None,
 ) -> list[BoundVariable]:
-    """Derive bindable Raiden variables directly from the weight_mapping manifest."""
+    """Derive bindable Raiden variables directly from the weight_mapping manifest.
+
+    Uses ``extract_sharding_map`` and (when ``coords`` is provided)
+    ``validate_stripes`` from ``weight_installer.py`` so sharding extraction and
+    mesh validation share one implementation with ``apply_converted_weights``.
+    """
     if manifest is None:
+        eff_tp = (
+            tp_size if tp_size is not None else (coords.tp_size if coords else None)
+        )
+        eff_dp = (
+            dp_size if dp_size is not None else (coords.dp_size if coords else None)
+        )
+        eff_ep = (
+            ep_size
+            if ep_size is not None
+            else (coords.ep_size if coords is not None and coords.ep_size > 1 else None)
+        )
         manifest_dict = generate_manifest_dict(
             model,
             parallel_config=parallel_config,
             model_config=model_config,
             vllm_config=vllm_config,
-            tp_size=tp_size,
-            dp_size=dp_size,
-            ep_size=ep_size,
+            tp_size=eff_tp,
+            dp_size=eff_dp,
+            ep_size=eff_ep,
         )
     else:
         manifest_dict = validate_manifest(manifest)
+
+    if coords is not None:
+        validate_stripes(manifest_dict, coords)
+
+    sharding_by_key = extract_sharding_map(manifest_dict)
+    tied_aliases = {
+        pair[1] for pair in (manifest_dict.get("tied_keys") or []) if len(pair) >= 2
+    }
 
     params_by_name = dict(model.named_parameters(remove_duplicate=False))
     stripes = manifest_dict["stripes"]
@@ -217,82 +263,87 @@ def collect_variables_from_manifest(
 
         synchronize_tensors(tpu_tensors)
 
+    # Detect duplicate non-temporary target keys across rules before deduping
+    # tied aliases.
+    rule_targets_seen: set[str] = set()
+    for rule in manifest_dict["rules"]:
+        for k in rule["target_keys"]:
+            if k.startswith(TMP_KEY_PREFIX):
+                continue
+            if not k:
+                raise ValueError("Manifest contains an empty target parameter key.")
+            if k in rule_targets_seen:
+                raise ValueError(f"Duplicate manifest target key {k!r}.")
+            rule_targets_seen.add(k)
+
     out: list[BoundVariable] = []
     seen_ptrs: dict[int, str] = {}
-    seen_names: dict[str, str] = {}
-
-    for rule in manifest_dict["rules"]:
-        real_targets = [
-            k for k in rule["target_keys"] if not k.startswith(TMP_KEY_PREFIX)
-        ]
-        if not real_targets:
+    for target_key, raw_sharding in sharding_by_key.items():
+        if target_key.startswith(TMP_KEY_PREFIX):
             continue
-        sharding: list[str | None] = rule.get("sharding") or []
+        if target_key in tied_aliases and target_key not in rule_targets_seen:
+            continue
+        if target_key not in params_by_name:
+            raise KeyError(
+                f"Manifest target key {target_key!r} not found in model parameters."
+            )
+
+        param = params_by_name[target_key]
+        raw = param.data if isinstance(param, torch.nn.Parameter) else param
+        sharding: list[str | None] = (
+            [None] * raw.dim() if raw_sharding is None else list(raw_sharding)
+        )
         sharded_axes = [(i, ax) for i, ax in enumerate(sharding) if ax is not None]
         if len(sharded_axes) > 1:
             raise NotImplementedError(
-                f"{real_targets}: multi-axis sharding {sharding} is not "
+                f"{target_key}: multi-axis sharding {sharding} is not "
                 "supported by Raiden (expected at most one sharded axis)."
             )
-
-        for target_key in real_targets:
-            if target_key not in params_by_name:
-                raise KeyError(
-                    f"Manifest target key {target_key!r} not found in model parameters."
-                )
-            param = params_by_name[target_key]
-            raw = param.data if isinstance(param, torch.nn.Parameter) else param
-            if len(sharding) != raw.dim():
-                raise ValueError(
-                    f"{target_key}: manifest sharding rank {len(sharding)} != "
-                    f"tensor rank {raw.dim()}."
-                )
-
-            if not target_key:
-                raise ValueError("Manifest contains an empty target parameter key.")
-            ptr = raw.data_ptr()
-            if ptr != 0 and ptr in seen_ptrs:
-                logger.info_once(
-                    "[raiden_sync] Skipping tied parameter %s sharing buffer with %s.",
-                    target_key,
-                    seen_ptrs[ptr],
-                )
-                continue
-            if target_key in seen_names:
-                raise ValueError(f"Duplicate manifest target key {target_key!r}.")
-
-            if sharded_axes:
-                shard_dim, axis_name = sharded_axes[0]
-                if axis_name == DOMAIN_EP:
-                    shard_domain = DOMAIN_EP
-                    num_shards = ep_stripe
-                elif axis_name == DOMAIN_TP:
-                    shard_domain = DOMAIN_TP
-                    num_shards = tp_stripe
-                elif axis_name == "moe_tp":
-                    shard_domain = DOMAIN_TP
-                    num_shards = moe_tp_stripe
-                else:
-                    raise NotImplementedError(
-                        f"{target_key}: unsupported manifest sharding axis "
-                        f"{axis_name!r}."
-                    )
-            else:
-                shard_dim = None
-                shard_domain = DOMAIN_REPLICATED
-                num_shards = 1
-
-            var = BoundVariable.create(
-                name=target_key,
-                tensor=raw,
-                shard_dim=shard_dim,
-                num_shards=num_shards,
-                shard_domain=shard_domain,
+        if len(sharding) != raw.dim():
+            raise ValueError(
+                f"{target_key}: manifest sharding rank {len(sharding)} != "
+                f"tensor rank {raw.dim()}."
             )
-            if ptr != 0:
-                seen_ptrs[ptr] = var.name
-            seen_names[var.name] = target_key
-            out.append(var)
+
+        ptr = raw.data_ptr()
+        if ptr != 0 and ptr in seen_ptrs:
+            logger.info_once(
+                "[raiden_sync] Skipping tied parameter %s sharing buffer with %s.",
+                target_key,
+                seen_ptrs[ptr],
+            )
+            continue
+
+        if sharded_axes:
+            shard_dim, axis_name = sharded_axes[0]
+            if axis_name == DOMAIN_EP:
+                shard_domain = DOMAIN_EP
+                num_shards = ep_stripe
+            elif axis_name == DOMAIN_TP:
+                shard_domain = DOMAIN_TP
+                num_shards = tp_stripe
+            elif axis_name == "moe_tp":
+                shard_domain = DOMAIN_TP
+                num_shards = moe_tp_stripe
+            else:
+                raise NotImplementedError(
+                    f"{target_key}: unsupported manifest sharding axis {axis_name!r}."
+                )
+        else:
+            shard_dim = None
+            shard_domain = DOMAIN_REPLICATED
+            num_shards = 1
+
+        var = BoundVariable.create(
+            name=target_key,
+            tensor=raw,
+            shard_dim=shard_dim,
+            num_shards=num_shards,
+            shard_domain=shard_domain,
+        )
+        if ptr != 0:
+            seen_ptrs[ptr] = var.name
+        out.append(var)
 
     out.sort(key=lambda v: v.name)
     return out
@@ -301,7 +352,9 @@ def collect_variables_from_manifest(
 def _get_ws_lib() -> Any:
     global _ws_lib
     if _ws_lib is None:
-        from tpu_sync.api.torch import weight_synchronizer as ws_mod
+        from tpu_sync.api.torch import (  # pyrefly: ignore[missing-import]
+            weight_synchronizer as ws_mod,
+        )
 
         _ws_lib = ws_mod
     return _ws_lib
@@ -330,13 +383,14 @@ def _routable_endpoint(addr: str, fallback_host: str | Callable[[], str]) -> str
 
 def _endpoint_host(addr: str) -> str:
     host, sep, _ = addr.rpartition(":")
-    return "" if (not sep or host in _WILDCARD_HOSTS) else _format_host(host)
+    return _format_host(host) if sep else ""
 
 
 def _validate_topology(tp_rank: int, tp_size: int, dp_rank: int, dp_size: int) -> None:
     if tp_size < 1 or dp_size < 1:
         raise ValueError(
-            f"tp_size and dp_size must be >= 1, got ({tp_size}, {dp_size})."
+            f"tp_size and dp_size must be >= 1, got tp_size={tp_size}, "
+            f"dp_size={dp_size}."
         )
     if not (0 <= tp_rank < tp_size):
         raise ValueError(
@@ -372,6 +426,7 @@ class RaidenWorkerSync:
         job_name: str,
         *,
         worker_index: int = 0,
+        coords: ShardingCoords | None = None,
         tp_rank: int = 0,
         tp_size: int = 1,
         dp_rank: int = 0,
@@ -384,10 +439,23 @@ class RaidenWorkerSync:
         self.worker_index = int(worker_index)
         if self.worker_index < 0:
             raise ValueError(f"worker_index must be >= 0, got {self.worker_index}.")
-        self.tp_rank = int(tp_rank)
-        self.tp_size = int(tp_size)
-        self.dp_rank = int(dp_rank)
-        self.dp_size = int(dp_size)
+        if coords is not None:
+            self.coords = coords
+        else:
+            self.coords = ShardingCoords(
+                tp_rank=int(tp_rank),
+                tp_size=int(tp_size),
+                dp_rank=int(dp_rank),
+                dp_size=int(dp_size),
+                ep_rank=0,
+                ep_size=1,
+                moe_tp_rank=int(tp_rank),
+                moe_tp_size=int(tp_size),
+            )
+        self.tp_rank = self.coords.tp_rank
+        self.tp_size = self.coords.tp_size
+        self.dp_rank = self.coords.dp_rank
+        self.dp_size = self.coords.dp_size
         _validate_topology(self.tp_rank, self.tp_size, self.dp_rank, self.dp_size)
 
         if (
@@ -405,37 +473,53 @@ class RaidenWorkerSync:
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
         self._sync: Any = None
 
+    @property
+    def auto_h2d(self) -> bool:
+        return self._auto_h2d
+
     def matches_binding(
         self,
         *,
         job_name: str,
         worker_index: int,
-        tp_rank: int,
-        tp_size: int,
-        dp_rank: int,
-        dp_size: int,
+        coords: ShardingCoords | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+        dp_rank: int | None = None,
+        dp_size: int | None = None,
         parallelism: int,
         bind_ip: str | None = None,
         auto_h2d: bool = True,
     ) -> bool:
         norm_bind_ip = (bind_ip or "").strip() or None
+        if coords is not None:
+            target_coords = coords
+        else:
+            eff_tp = self.tp_size if tp_size is None else int(tp_size)
+            eff_tp_rank = self.tp_rank if tp_rank is None else int(tp_rank)
+            eff_dp = self.dp_size if dp_size is None else int(dp_size)
+            eff_dp_rank = self.dp_rank if dp_rank is None else int(dp_rank)
+            target_coords = ShardingCoords(
+                tp_rank=eff_tp_rank,
+                tp_size=eff_tp,
+                dp_rank=eff_dp_rank,
+                dp_size=eff_dp,
+                ep_rank=self.coords.ep_rank,
+                ep_size=self.coords.ep_size,
+                moe_tp_rank=self.coords.moe_tp_rank,
+                moe_tp_size=self.coords.moe_tp_size,
+            )
         return (
             self.job_name,
             self.worker_index,
-            self.tp_rank,
-            self.tp_size,
-            self.dp_rank,
-            self.dp_size,
+            self.coords,
             self._parallelism,
             self._bind_ip,
             self._auto_h2d,
         ) == (
             job_name,
             int(worker_index),
-            int(tp_rank),
-            int(tp_size),
-            int(dp_rank),
-            int(dp_size),
+            target_coords,
             int(parallelism),
             norm_bind_ip,
             bool(auto_h2d),
@@ -444,19 +528,6 @@ class RaidenWorkerSync:
     @property
     def bound(self) -> bool:
         return self._sync is not None and bool(self.variables)
-
-    def _validate_variable_shards(self, variables: list[BoundVariable]) -> None:
-        ep_size_phys = self.dp_size * self.tp_size
-        for v in variables:
-            if v.shard_dim is None:
-                continue
-            expected = ep_size_phys if v.shard_domain == DOMAIN_EP else self.tp_size
-            if v.num_shards != expected:
-                raise NotImplementedError(
-                    f"{v.name}: {v.shard_domain.upper()} shard count {v.num_shards} "
-                    f"does not match worker size {expected} "
-                    f"(dp={self.dp_size}, tp={self.tp_size})."
-                )
 
     def bind(
         self,
@@ -473,15 +544,22 @@ class RaidenWorkerSync:
         variables = collect_variables_from_manifest(
             model,
             manifest=manifest,
+            coords=self.coords,
             parallel_config=parallel_config,
             model_config=model_config,
             vllm_config=vllm_config,
-            tp_size=self.tp_size,
-            dp_size=self.dp_size,
         )
+        ep_size_phys = self.dp_size * self.tp_size
         for v in variables:
             _check_bindable(v)
-        self._validate_variable_shards(variables)
+            if v.shard_dim is not None:
+                expected = ep_size_phys if v.shard_domain == DOMAIN_EP else self.tp_size
+                if v.num_shards != expected:
+                    raise NotImplementedError(
+                        f"{v.name}: Raiden requires {v.shard_domain.upper()} shard "
+                        f"count {expected} (dp={self.dp_size}, tp={self.tp_size}), "
+                        f"got {v.num_shards}."
+                    )
         tensors = [v.tensor for v in variables]
 
         nbytes = sum(t.numel() * t.element_size() for t in tensors)
@@ -510,9 +588,8 @@ class RaidenWorkerSync:
                 bind_ip=self._bind_ip.strip("[]") if self._bind_ip else None,
                 # Safe only while serving is paused before trainer H2H begins
                 # and synced before resume. Note: with auto_h2d=True (default),
-                # tpu_sync may DMA as soon as H2H finishes (before raiden_h2d()
-                # checks _weight_update_active), so the orchestrator must pause
-                # inference prior to triggering trainer transfer.
+                # tpu_sync may DMA as soon as H2H finishes, so the orchestrator
+                # must pause inference before starting a weight update.
                 unsafe_skip_buffer_lock=True,
                 auto_h2d=self._auto_h2d,
                 # Local 1-chip synchronizer uses local shard index [0]; global
@@ -552,7 +629,8 @@ class RaidenWorkerSync:
             raise RuntimeError(f"{self.job_name}: bind() must run before {op}.")
         return self._sync
 
-    def _check_bound_ptrs_unchanged(self) -> None:
+    def check_bound_ptrs_unchanged(self) -> None:
+        self._require("check_bound_ptrs_unchanged()")
         params_by_name = (
             dict(self._bound_model.named_parameters(remove_duplicate=False))
             if self._bound_model is not None
@@ -575,8 +653,11 @@ class RaidenWorkerSync:
                 raise RuntimeError(
                     f"{self.job_name}: parameter {v.name!r} storage pointer changed "
                     f"since bind() (bound={expected_ptr:#x}, current={cur:#x}); "
-                    "call bind() again before h2d()."
+                    "re-run init_weight_transfer_engine() / bind() before updating."
                 )
+
+    def _check_bound_ptrs_unchanged(self) -> None:
+        self.check_bound_ptrs_unchanged()
 
     def h2d(self, uuid: int) -> None:
         sync = self._require("h2d()")
@@ -589,7 +670,7 @@ class RaidenWorkerSync:
                 f"{self.job_name}: h2d() requires integer uuid in (0, 2**64), "
                 f"got {uuid!r}."
             )
-        self._check_bound_ptrs_unchanged()
+        self.check_bound_ptrs_unchanged()
         t0 = time.monotonic()
         sync.wait_for_transfer_completion(uuid)
         if not self._auto_h2d:
@@ -746,3 +827,268 @@ class RaidenWorkerSync:
             "mesh_axes": [_DP_AXIS, _TP_AXIS] if self.dp_size > 1 else [_TP_AXIS],
             "variables": variables,
         }
+
+
+@dataclass
+class RaidenWeightTransferInitInfo(WeightTransferInitInfo):
+    """Worker-side initialization info for the Raiden (``tpu_sync``) backend."""
+
+    worker_index: int = 0
+    parallelism: int | None = None
+    job_name: str = "rollout"
+    auto_h2d: bool | None = None
+    bind_ip: str | None = None
+    verify_weights: bool | None = None
+
+
+@dataclass
+class RaidenWeightTransferUpdateInfo(WeightTransferUpdateInfo):
+    """Per-round weight update info for the Raiden (``tpu_sync``) backend."""
+
+    uuid: int
+    verify_weights: bool | None = None
+
+
+class RaidenWeightTransferEngine(
+    WeightTransferEngine[RaidenWeightTransferInitInfo, RaidenWeightTransferUpdateInfo]
+):
+    """vLLM ``WeightTransferEngine`` backed by Raiden ``RaidenWorkerSync``.
+
+    Owns the Raiden synchronizer binding, per-session lifecycle flags,
+    pre-update pointer-drift check, and H2D commit/verification state so
+    ``TPUWorker`` stays a thin delegator.
+    """
+
+    init_info_cls = RaidenWeightTransferInitInfo
+    update_info_cls = RaidenWeightTransferUpdateInfo
+    supports_draft_weight_update: bool = False
+
+    def __init__(
+        self,
+        config: WeightTransferConfig,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        model: torch.nn.Module,
+    ) -> None:
+        super().__init__(config, vllm_config, device, model)
+        self._sync: RaidenWorkerSync | None = None
+        self._coords: ShardingCoords | None = None
+        self._verify_weights: bool = False
+        self._weight_update_active: bool = False
+        self._h2d_completed_in_session: bool = False
+        self._weight_update_failed: bool = False
+        self._last_checksums: dict[str, float | int] = {}
+
+    def set_sharding_coords(self, coords: ShardingCoords) -> None:
+        """Record worker-resolved sharding coordinates prior to binding."""
+        self._coords = coords
+
+    @property
+    def weight_update_active(self) -> bool:
+        return self._weight_update_active
+
+    @property
+    def has_incomplete_weight_update(self) -> bool:
+        return self._weight_update_active or self._weight_update_failed
+
+    @property
+    def last_checksums(self) -> dict[str, float | int]:
+        return dict(self._last_checksums)
+
+    def _require_sync(self, op: str) -> RaidenWorkerSync:
+        if self._sync is None:
+            raise RuntimeError(f"init_weight_transfer_engine must run before {op}.")
+        return self._sync
+
+    def init_transfer_engine(self, init_info: RaidenWeightTransferInitInfo) -> None:
+        """Bind (or rebind) live TPU parameters to Raiden ``WeightSynchronizer``."""
+        if self._weight_update_active:
+            raise RuntimeError(
+                "Cannot bind or recreate Raiden synchronizer during an active "
+                "weight update; call finish_weight_update first."
+            )
+
+        raiden_cfg = get_raiden_sync_config(self.vllm_config)
+        eff_parallelism = (
+            int(init_info.parallelism)
+            if init_info.parallelism is not None
+            else (
+                raiden_cfg.parallelism
+                if raiden_cfg.parallelism is not None
+                else DEFAULT_RAIDEN_PARALLELISM
+            )
+        )
+        eff_auto_h2d = (
+            raiden_cfg.auto_h2d
+            if init_info.auto_h2d is None
+            else bool(init_info.auto_h2d)
+        )
+        eff_bind_ip = (
+            raiden_cfg.bind_ip if init_info.bind_ip is None else init_info.bind_ip
+        )
+        eff_verify = (
+            raiden_cfg.verify_weights
+            if init_info.verify_weights is None
+            else bool(init_info.verify_weights)
+        )
+        coords = self._coords
+        if coords is None:
+            tp_size = int(getattr(self.parallel_config, "tensor_parallel_size", 1))
+            coords = ShardingCoords(
+                tp_size=tp_size,
+                moe_tp_size=tp_size,
+            )
+
+        sync = self._sync
+        if sync is not None and not sync.matches_binding(
+            job_name=init_info.job_name,
+            worker_index=int(init_info.worker_index),
+            coords=coords,
+            parallelism=eff_parallelism,
+            bind_ip=eff_bind_ip,
+            auto_h2d=eff_auto_h2d,
+        ):
+            self._sync = None
+            sync.shutdown()
+            sync = None
+
+        created = sync is None
+        if created:
+            sync = RaidenWorkerSync(
+                job_name=init_info.job_name,
+                worker_index=int(init_info.worker_index),
+                coords=coords,
+                parallelism=eff_parallelism,
+                bind_ip=eff_bind_ip,
+                auto_h2d=eff_auto_h2d,
+            )
+        assert sync is not None
+
+        try:
+            sync.bind(
+                self.model,
+                parallel_config=self.parallel_config,
+                model_config=self.model_config,
+                vllm_config=self.vllm_config,
+            )
+            sync.metadata_dict()
+        except Exception:
+            if created:
+                sync.shutdown()
+            raise
+
+        self._sync = sync
+        self._verify_weights = eff_verify
+        self._weight_update_failed = False
+        if eff_verify:
+            logger.info_once("[raiden_sync] Bound variables:\n%s", sync.describe())
+
+    def start_weight_update(self) -> None:
+        """Validate bound pointers and open an in-place Raiden weight update session.
+
+        Checks parameter storage pointers *before* opening the session so
+        pointer drift fails cleanly (allowing immediate rebind via
+        ``init_weight_transfer_engine``) and before ``auto_h2d=True`` DMA can
+        write to stale addresses.
+        """
+        if self._weight_update_active:
+            logger.warning(
+                "[raiden_sync] start_weight_update called while already active; "
+                "continuing idempotently."
+            )
+            return
+        sync = self._require_sync("start_weight_update")
+        sync.check_bound_ptrs_unchanged()
+        self._weight_update_active = True
+        self._h2d_completed_in_session = False
+        self._last_checksums = {}
+
+    def update_weights(self, update_info: dict[str, Any]) -> None:
+        """Wait for transfer completion and commit H2D for ``update_info['uuid']``."""
+        if not self._weight_update_active:
+            raise RuntimeError(
+                "start_weight_update must be called before update_weights."
+            )
+        typed_update_info = self.parse_update_info(update_info)
+        self.receive_weights(typed_update_info)
+
+    def receive_weights(self, update_info: RaidenWeightTransferUpdateInfo) -> None:
+        """Commit one Raiden transfer generation (``uuid``) into live TPU buffers."""
+        if not self._weight_update_active:
+            raise RuntimeError(
+                "start_weight_update must be called before update_weights."
+            )
+        sync = self._require_sync("update_weights")
+        try:
+            sync.h2d(uuid=update_info.uuid)
+        except Exception:
+            self._weight_update_failed = True
+            raise
+        self._weight_update_failed = False
+        self._h2d_completed_in_session = True
+        should_verify = (
+            self._verify_weights
+            if update_info.verify_weights is None
+            else bool(update_info.verify_weights)
+        )
+        if should_verify:
+            self._last_checksums = sync.checksums()
+            logger.info(
+                "[raiden_sync] Post-H2D checksums (uuid=%s): %s",
+                update_info.uuid,
+                self._last_checksums,
+            )
+        else:
+            self._last_checksums = {}
+
+    def finish_weight_update(self) -> None:
+        """Close the active Raiden weight update session.
+
+        Refuses to close after a failed ``update_weights()``. Also refuses to
+        close without a completed ``update_weights()`` when ``auto_h2d=True``,
+        because ``tpu_sync`` may already have written live parameters out of
+        band during H2H. Pre-H2D aborts without ``update_weights()`` are
+        permitted only when ``auto_h2d=False``.
+        """
+        if self._weight_update_failed:
+            raise RuntimeError(
+                "Cannot finish weight update after a failed update_weights(); live "
+                "parameters may be partially updated. Retry update_weights() or "
+                "restart/reload the worker."
+            )
+        if not self._weight_update_active:
+            logger.warning(
+                "[raiden_sync] finish_weight_update called without an active "
+                "session; ignoring idempotently."
+            )
+            return
+        if (
+            not self._h2d_completed_in_session
+            and self._sync is not None
+            and self._sync.auto_h2d
+        ):
+            raise RuntimeError(
+                "Cannot finish weight update without update_weights() when "
+                "auto_h2d=True: tpu_sync may have already written live parameters "
+                "out of band. Call update_weights(uuid) to commit or set "
+                "auto_h2d=False for explicit abortable H2H + H2D."
+            )
+        self._weight_update_active = False
+        self._h2d_completed_in_session = False
+
+    def metadata_dict(self) -> dict[str, Any]:
+        return self._require_sync("get_weight_transfer_metadata").metadata_dict()
+
+    def metrics(self) -> dict[str, Any]:
+        return self._require_sync("get_weight_transfer_metrics").metrics()
+
+    def shutdown(self) -> None:
+        sync = self._sync
+        self._sync = None
+        self._verify_weights = False
+        self._weight_update_active = False
+        self._h2d_completed_in_session = False
+        self._weight_update_failed = False
+        self._last_checksums = {}
+        if sync is not None:
+            sync.shutdown()

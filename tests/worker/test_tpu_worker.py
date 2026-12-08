@@ -1304,29 +1304,86 @@ if __name__ == "__mp_main__":
 
 
 class TestRaidenRLWeightSync:
-    """Verify TPUWorker's Raiden RL weight sync hooks and DP rank preservation."""
+    """Verify TPUWorker WeightTransferEngine delegation and Raiden integration."""
 
     @staticmethod
-    def _make_raiden_worker(tp_size: int = 2):
+    def _make_raiden_worker(tp_size: int = 2, *, with_engine: bool = True):
+        from vllm.config.weight_transfer import WeightTransferConfig
+        from vllm.distributed.weight_transfer.factory import (
+            WeightTransferEngineFactory,
+        )
+
+        from vllm_torchtpu.platforms.tpu_platform import (
+            _register_tpu_weight_transfer_engines,
+        )
+
+        _register_tpu_weight_transfer_engines()
         cfg = _make_vllm_config()
         cfg.parallel_config.tensor_parallel_size = tp_size
         cfg.parallel_config.data_parallel_size = 1
         cfg.parallel_config.data_parallel_rank = 0
+        cfg.parallel_config.data_parallel_index = 0
+        cfg.parallel_config.world_size = tp_size
         cfg.parallel_config.enable_expert_parallel = False
         cfg.parallel_config.enable_eplb = False
         cfg.parallel_config.eplb_config = None
         cfg.model_config.quantization = None
         cfg.model_config.hf_config = None
         cfg.additional_config = {}
+        cfg.weight_transfer_config = (
+            WeightTransferConfig(backend="raiden") if with_engine else None
+        )
         worker = _build_worker(cfg)
         worker.model_runner = MagicMock()
-        worker.model_runner.get_model.return_value = MagicMock()
+        model = MagicMock()
+        worker.model_runner.get_model.return_value = model
+        if with_engine:
+            worker.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
+                cfg.weight_transfer_config,
+                cfg,
+                torch.device("cpu"),
+                model,
+            )
         return cfg, worker
 
-    def test_bind_lifecycle_rpcs_and_shutdown(self):
+    def test_load_model_creates_weight_transfer_engine_from_factory(self):
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            RaidenWeightTransferEngine,
+        )
+
+        cfg, worker = self._make_raiden_worker(tp_size=1, with_engine=False)
+        from vllm.config.weight_transfer import WeightTransferConfig
+
+        cfg.weight_transfer_config = WeightTransferConfig(backend="raiden")
+        worker.devices = [torch.device("cpu")]
+
+        with (
+            patch("vllm_torchtpu.patch_registry.apply"),
+            patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap"),
+            patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
+        ):
+            worker.load_model()
+
+        assert isinstance(worker.weight_transfer_engine, RaidenWeightTransferEngine)
+
+    def test_unconfigured_worker_rejects_weight_transfer_rpcs(self):
+        _, worker = self._make_raiden_worker(tp_size=1, with_engine=False)
+        assert not worker.has_incomplete_weight_update()
+        with pytest.raises(RuntimeError, match="weight_transfer_config"):
+            worker.init_weight_transfer_engine({})
+        with pytest.raises(RuntimeError, match="weight_transfer_config"):
+            worker.start_weight_update()
+        with pytest.raises(RuntimeError, match="weight_transfer_config"):
+            worker.update_weights({"uuid": 1})
+        with pytest.raises(RuntimeError, match="weight_transfer_config"):
+            worker.finish_weight_update()
+        worker.shutdown_weight_transfer_engine()
+
+    def test_lifecycle_rpcs_and_shutdown(self):
         from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
         from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
         from vllm_torchtpu.weight_sync import raiden_worker_sync
+        from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
         assert "TPU_RAIDEN_DATA_NICS" in TpuPlatform.additional_env_vars
         for legacy_env in (
@@ -1349,14 +1406,15 @@ class TestRaidenRLWeightSync:
 
         assert not worker.has_incomplete_weight_update()
         with pytest.raises(RuntimeError, match="start_weight_update"):
-            worker.update_weights({})
-        # Idempotent finish_weight_update when inactive does not raise.
+            worker.update_weights({"uuid": 1})
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
 
         fake_sync = MagicMock()
+        fake_sync.auto_h2d = True
         fake_sync.matches_binding.return_value = True
         fake_sync.metadata_dict.return_value = {"unit": {"job_replica_id": "6"}}
+        fake_sync.metrics.return_value = {"last_h2d_time_ms": 1.0}
         with (
             patch(
                 "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
@@ -1371,53 +1429,61 @@ class TestRaidenRLWeightSync:
                 return_value=fake_sync,
             ) as mock_sync_cls,
         ):
-            meta = worker.bind_raiden_sync(
-                worker_index=0,
-                parallelism=8,
-                job_name="replica_0",
+            worker.init_weight_transfer_engine(
+                {"worker_index": 0, "parallelism": 8, "job_name": "replica_0"}
             )
 
         mock_sync_cls.assert_called_once_with(
             job_name="replica_0",
             worker_index=0,
-            tp_rank=2,
-            tp_size=4,
-            dp_rank=1,
-            dp_size=2,
+            coords=ShardingCoords(
+                tp_rank=2,
+                tp_size=4,
+                dp_rank=1,
+                dp_size=2,
+                ep_rank=0,
+                ep_size=1,
+                moe_tp_rank=2,
+                moe_tp_size=4,
+            ),
             parallelism=8,
             bind_ip=None,
             auto_h2d=True,
         )
-        assert meta == {"unit": {"job_replica_id": "6"}}
+        assert worker.get_weight_transfer_metadata() == {
+            "unit": {"job_replica_id": "6"}
+        }
 
-        with pytest.raises(RuntimeError, match="start_weight_update"):
-            worker.raiden_h2d(uuid=5)
-        worker.start_weight_update(free_kv_cache=True)
+        worker.start_weight_update()
+        fake_sync.check_bound_ptrs_unchanged.assert_called_once_with()
         assert worker.has_incomplete_weight_update()
         # Idempotent start_weight_update when already active does not raise.
         worker.start_weight_update()
-        assert worker.has_incomplete_weight_update()
         with pytest.raises(RuntimeError, match="weight update"):
             worker.shutdown_weight_transfer_engine()
-        worker.update_weights({"step": 1})
-        assert worker.raiden_h2d(uuid=5) == {}
+        # auto_h2d=True refuses close without update_weights().
+        with pytest.raises(RuntimeError, match="auto_h2d=True"):
+            worker.finish_weight_update()
+
+        worker.update_weights({"uuid": 5})
         fake_sync.h2d.assert_called_once_with(uuid=5)
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
 
-        assert worker.get_raiden_metadata() == {"unit": {"job_replica_id": "6"}}
-        fake_sync.metrics.return_value = {"last_h2d_time_ms": 1.0}
-        assert worker.raiden_metrics() == {"last_h2d_time_ms": 1.0}
-        worker.refresh_model_state_leaves()
+        # Per-rank list update_info indexes by dp_index * world_size + rank.
+        worker.rank = 1
+        worker.start_weight_update()
+        worker.update_weights([{"uuid": 10}, {"uuid": 20}, {"uuid": 30}, {"uuid": 40}])
+        fake_sync.h2d.assert_called_with(uuid=20)
+        worker.finish_weight_update()
+
+        assert worker.get_weight_transfer_metrics() == {"last_h2d_time_ms": 1.0}
 
         worker.shutdown_weight_transfer_engine()
         fake_sync.shutdown.assert_called_once()
-        assert worker._raiden_rl_weight_sync is None
 
-    def test_bind_raiden_sync_uses_worker_dp_attrs_without_fallback(self):
+    def test_init_uses_worker_dp_attrs_without_fallback(self):
         cfg, worker = self._make_raiden_worker(tp_size=2)
-        # _resolve_sharding_coords reads worker._dp_size/_dp_rank directly and
-        # does not fall back to parallel_config.data_parallel_index.
         cfg.parallel_config.data_parallel_index = 3
         fake_sync = MagicMock(
             metadata_dict=MagicMock(return_value={"unit": {"job_replica_id": "3"}})
@@ -1436,15 +1502,13 @@ class TestRaidenRLWeightSync:
                 return_value=fake_sync,
             ) as mock_single,
         ):
-            worker.bind_raiden_sync(
-                worker_index=0,
-                parallelism=4,
-                job_name="rollout",
+            worker.init_weight_transfer_engine(
+                {"worker_index": 0, "parallelism": 4, "job_name": "rollout"}
             )
-        assert mock_single.call_args.kwargs["dp_rank"] == 0
-        assert mock_single.call_args.kwargs["dp_size"] == 1
+        assert mock_single.call_args.kwargs["coords"].dp_rank == 0
+        assert mock_single.call_args.kwargs["coords"].dp_size == 1
 
-        worker._raiden_rl_weight_sync = None
+        worker.shutdown_weight_transfer_engine()
         worker._dp_rank = 1
         worker._dp_size = 2
         with (
@@ -1461,15 +1525,13 @@ class TestRaidenRLWeightSync:
                 return_value=fake_sync,
             ) as mock_multi,
         ):
-            worker.bind_raiden_sync(
-                worker_index=0,
-                parallelism=4,
-                job_name="rollout",
+            worker.init_weight_transfer_engine(
+                {"worker_index": 0, "parallelism": 4, "job_name": "rollout"}
             )
-        assert mock_multi.call_args.kwargs["dp_rank"] == 1
-        assert mock_multi.call_args.kwargs["dp_size"] == 2
+        assert mock_multi.call_args.kwargs["coords"].dp_rank == 1
+        assert mock_multi.call_args.kwargs["coords"].dp_size == 2
 
-    def test_bind_raiden_sync_reads_additional_config_and_reuses_binding(self):
+    def test_init_reads_additional_config_reuses_binding_and_handles_abort(self):
         from vllm_torchtpu.weight_sync import raiden_worker_sync
 
         cfg, worker = self._make_raiden_worker(tp_size=2)
@@ -1491,6 +1553,7 @@ class TestRaidenRLWeightSync:
         model = torch.nn.Module()
         model.norm = RMSNorm()
         worker.model_runner.get_model.return_value = model
+        worker.weight_transfer_engine.model = model
 
         ws_inst = MagicMock()
         ws_inst.num_shards = 1
@@ -1518,41 +1581,61 @@ class TestRaidenRLWeightSync:
             patch.object(raiden_worker_sync, "_check_bindable"),
             patch("vllm_torchtpu.utils.synchronize_device"),
         ):
-            worker.bind_raiden_sync()
-            first_sync = worker._raiden_rl_weight_sync
+            worker.init_weight_transfer_engine({})
+            first_sync = worker.weight_transfer_engine._sync
             assert first_sync is not None
             assert ws_cls.call_args.kwargs["parallelism"] == 8
             assert ws_cls.call_args.kwargs["auto_h2d"] is False
             assert ws_cls.call_args.kwargs["bind_ip"] == "10.0.0.9"
             # Re-binding with matching resolved config reuses the sync.
-            worker.bind_raiden_sync()
-            assert worker._raiden_rl_weight_sync is first_sync
+            worker.init_weight_transfer_engine({})
+            assert worker.weight_transfer_engine._sync is first_sync
             assert ws_cls.call_count == 1
             ws_inst.shutdown.assert_not_called()
 
-            # Checksums returned when additional_config verify_weights=True.
-            worker.start_weight_update(free_kv_cache=False)
-            sums = worker.raiden_h2d(uuid=1)
-            assert sums["__tensor_count__"] == 1
+            # Pre-H2D abort without update_weights is allowed when auto_h2d=False.
+            worker.start_weight_update()
+            worker.finish_weight_update()
+            assert not worker.has_incomplete_weight_update()
+
+            # Checksums computed when additional_config verify_weights=True,
+            # and update_weights commits explicit sync.h2d().
+            worker.start_weight_update()
+            worker.update_weights({"uuid": 1})
+            ws_inst.h2d.assert_called_once_with()
+            assert worker.weight_transfer_engine.last_checksums["__tensor_count__"] == 1
             with pytest.raises(RuntimeError, match="active weight update"):
-                worker.bind_raiden_sync(parallelism=4)
+                worker.init_weight_transfer_engine({"parallelism": 4})
             worker.finish_weight_update()
 
-            # Explicit RPC args override additional_config and recreate sync.
-            worker.bind_raiden_sync(parallelism=4, auto_h2d=True, verify_weights=False)
-            assert worker._raiden_rl_weight_sync is not first_sync
+            # Pointer drift fails in start_weight_update before session opens
+            # and recovers after rebinding via init_weight_transfer_engine.
+            model.norm.weight.data = model.norm.weight.data.clone()
+            with pytest.raises(RuntimeError, match="storage pointer changed"):
+                worker.start_weight_update()
+            assert not worker.has_incomplete_weight_update()
+            worker.init_weight_transfer_engine({})
+            worker.start_weight_update()
+            worker.update_weights({"uuid": 2})
+            worker.finish_weight_update()
+
+            # Explicit init_info overrides additional_config and recreates sync.
+            worker.init_weight_transfer_engine(
+                {"parallelism": 4, "auto_h2d": True, "verify_weights": False}
+            )
+            assert worker.weight_transfer_engine._sync is not first_sync
             assert ws_cls.call_args.kwargs["parallelism"] == 4
             assert ws_cls.call_args.kwargs["auto_h2d"] is True
             assert ws_cls.call_count == 2
             ws_inst.shutdown.assert_called_once()
-            worker.start_weight_update(free_kv_cache=False)
-            assert worker.raiden_h2d(uuid=2) == {}
-            assert (
-                worker.raiden_h2d(uuid=3, verify_weights=True)["__tensor_count__"] == 1
-            )
+            worker.start_weight_update()
+            worker.update_weights({"uuid": 3})
+            assert worker.weight_transfer_engine.last_checksums == {}
+            worker.update_weights({"uuid": 4, "verify_weights": True})
+            assert worker.weight_transfer_engine.last_checksums["__tensor_count__"] == 1
             worker.finish_weight_update()
 
-    def test_bind_raiden_sync_cleans_up_on_failure_and_forwards_init_info(self):
+    def test_init_cleans_up_on_failure_and_preserves_existing_on_rebind_error(self):
         _, worker = self._make_raiden_worker(tp_size=2)
         failing_sync = MagicMock()
         failing_sync.metadata_dict.side_effect = RuntimeError("meta failed")
@@ -1582,13 +1665,13 @@ class TestRaidenRLWeightSync:
         assert mock_cls.call_args.kwargs["auto_h2d"] is False
         assert mock_cls.call_args.kwargs["bind_ip"] == "10.0.0.2"
         failing_sync.shutdown.assert_called_once()
-        assert worker._raiden_rl_weight_sync is None
+        assert worker.weight_transfer_engine._sync is None
 
         # Failed rebind on matching sync does not shut down the existing sync.
         existing = MagicMock()
         existing.matches_binding.return_value = True
         existing.bind.side_effect = RuntimeError("rebind failed")
-        worker._raiden_rl_weight_sync = existing
+        worker.weight_transfer_engine._sync = existing
         with (
             patch(
                 "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
@@ -1600,16 +1683,16 @@ class TestRaidenRLWeightSync:
             ),
             pytest.raises(RuntimeError, match="rebind failed"),
         ):
-            worker.bind_raiden_sync()
+            worker.init_weight_transfer_engine({})
         existing.shutdown.assert_not_called()
 
-    def test_shutdown_releases_raiden_sync_and_clears_update_state(self):
+    def test_shutdown_releases_engine_and_calls_super_even_on_error(self):
         from vllm.v1.worker.worker_base import WorkerBase
 
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()
-        worker._raiden_rl_weight_sync = fake_sync
-        worker.start_weight_update(free_kv_cache=False)
+        worker.weight_transfer_engine._sync = fake_sync
+        worker.start_weight_update()
         assert worker.has_incomplete_weight_update() is True
 
         with patch.object(WorkerBase, "shutdown") as mock_base_shutdown:
@@ -1617,37 +1700,39 @@ class TestRaidenRLWeightSync:
 
         fake_sync.shutdown.assert_called_once()
         mock_base_shutdown.assert_called_once_with()
-        assert worker._raiden_rl_weight_sync is None
+        assert worker.weight_transfer_engine is None
         assert worker.has_incomplete_weight_update() is False
 
-        # Shutdown without a bound synchronizer still calls super().shutdown().
-        _, unbound_worker = self._make_raiden_worker(tp_size=2)
-        with patch.object(WorkerBase, "shutdown") as mock_unbound_shutdown:
-            unbound_worker.shutdown()
-        mock_unbound_shutdown.assert_called_once_with()
-        assert unbound_worker._raiden_rl_weight_sync is None
+        # Shutdown still calls super().shutdown() when engine.shutdown() raises.
+        _, err_worker = self._make_raiden_worker(tp_size=1)
+        err_sync = MagicMock()
+        err_sync.shutdown.side_effect = RuntimeError("native close failed")
+        err_worker.weight_transfer_engine._sync = err_sync
+        err_worker.start_weight_update()
+        with (
+            patch.object(WorkerBase, "shutdown") as super_shutdown,
+            pytest.raises(RuntimeError, match="native close failed"),
+        ):
+            err_worker.shutdown()
+        super_shutdown.assert_called_once_with()
+        assert err_worker.weight_transfer_engine is None
 
-    def test_bind_raiden_sync_rejects_serving_megakernel(self):
+    def test_init_rejects_serving_megakernel_and_default_parallelism(self):
         from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
-
-        _, worker = self._make_raiden_worker(tp_size=2)
-        worker.model_runner._megakernel = SimpleNamespace(serving=True)
-        with pytest.raises(MegakernelUnsupported, match="weight_update"):
-            worker.bind_raiden_sync()
-
-    def test_bind_raiden_sync_rejects_rebind_during_active_update_and_none_parallelism(
-        self,
-    ):
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
             DEFAULT_RAIDEN_PARALLELISM,
         )
 
+        _, mk_worker = self._make_raiden_worker(tp_size=2)
+        mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
+        with pytest.raises(MegakernelUnsupported, match="weight_update"):
+            mk_worker.init_weight_transfer_engine({})
+
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
         fake_sync.matches_binding.return_value = True
         fake_sync.metadata_dict.return_value = {"unit": {"job_replica_id": "0"}}
-
-        # init_weight_transfer_engine accepts parallelism=None and uses default.
         with (
             patch(
                 "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
@@ -1667,13 +1752,6 @@ class TestRaidenRLWeightSync:
             )
         assert mock_cls.call_args.kwargs["parallelism"] == DEFAULT_RAIDEN_PARALLELISM
 
-        # Even when matches_binding() is True, bind_raiden_sync must reject
-        # rebinding while a weight update is active.
-        worker.start_weight_update(free_kv_cache=False)
-        with pytest.raises(RuntimeError, match="active weight update"):
-            worker.bind_raiden_sync()
-        worker.finish_weight_update()
-
     @pytest.mark.parametrize(
         "target, attr, value, match",
         [
@@ -1689,7 +1767,7 @@ class TestRaidenRLWeightSync:
             ),
         ],
     )
-    def test_bind_raiden_sync_rejects_unsupported_modes(
+    def test_init_rejects_unsupported_modes(
         self, target: str, attr: str, value: object, match: str
     ):
         from vllm_torchtpu.weight_sync import raiden_worker_sync
@@ -1712,44 +1790,27 @@ class TestRaidenRLWeightSync:
             ),
             pytest.raises(NotImplementedError, match=match),
         ):
-            worker.bind_raiden_sync()
+            worker.init_weight_transfer_engine({})
 
-    def test_failed_h2d_keeps_update_incomplete_until_retry_succeeds(self):
+    def test_failed_update_weights_keeps_session_incomplete_until_retry_succeeds(self):
         _, worker = self._make_raiden_worker(tp_size=1)
         fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
         fake_sync.h2d.side_effect = [RuntimeError("dma timeout"), None]
-        worker._raiden_rl_weight_sync = fake_sync
+        worker.weight_transfer_engine._sync = fake_sync
 
-        worker.start_weight_update(free_kv_cache=False)
+        worker.start_weight_update()
         with pytest.raises(RuntimeError, match="dma timeout"):
-            worker.raiden_h2d(uuid=1)
+            worker.update_weights({"uuid": 1})
         assert worker.has_incomplete_weight_update()
 
-        with pytest.raises(RuntimeError, match="failed raiden_h2d"):
+        with pytest.raises(RuntimeError, match="failed update_weights"):
             worker.finish_weight_update()
         assert worker.has_incomplete_weight_update()
 
-        # Subsequent successful raiden_h2d clears the failure flag.
-        assert worker.raiden_h2d(uuid=2) == {}
+        # Subsequent successful update_weights clears the failure flag.
+        worker.update_weights({"uuid": 2})
         worker.finish_weight_update()
-        assert not worker.has_incomplete_weight_update()
-
-    def test_shutdown_calls_super_even_when_raiden_shutdown_raises(self):
-        from vllm.v1.worker.worker_base import WorkerBase
-
-        _, worker = self._make_raiden_worker(tp_size=1)
-        fake_sync = MagicMock()
-        fake_sync.shutdown.side_effect = RuntimeError("native close failed")
-        worker._raiden_rl_weight_sync = fake_sync
-        worker.start_weight_update(free_kv_cache=False)
-
-        with (
-            patch.object(WorkerBase, "shutdown") as super_shutdown,
-            pytest.raises(RuntimeError, match="native close failed"),
-        ):
-            worker.shutdown()
-        super_shutdown.assert_called_once_with()
-        assert worker._raiden_rl_weight_sync is None
         assert not worker.has_incomplete_weight_update()
 
 
