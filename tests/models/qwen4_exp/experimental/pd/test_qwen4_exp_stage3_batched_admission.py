@@ -382,6 +382,8 @@ def test_connector_pass_wiring():
     w._stage3_destination_waits = {}
     w._stage3_submitted_loads = {"done": 7}
     w._stage3_admission_free_map = lambda: st.free
+    w._stage3_admission_wait_hook = lambda: None
+    w._stage3_local_admission = lambda: False
     loads = [
         ("a", _LoadMeta(uuid=1, num_tokens=48, release_only=False, fail_only=False)),
         ("rel", _LoadMeta(uuid=2, num_tokens=16, release_only=True, fail_only=False)),

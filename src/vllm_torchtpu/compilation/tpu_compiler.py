@@ -319,9 +319,22 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_CPU_PIN_SKIP_CPUS",
     "VLLM_TPU_CPU_IRQ_DUMP_S",
     "VLLM_TPU_CPU_PROBE_S",
+    # Placement hook: process and thread CPU affinity only, read solely by
+    # worker/cpu_pinning.py (affinity_config). MAIN is applied at worker
+    # creation, before anything compiles, but a mask decides where threads run,
+    # never what is compiled.
+    "VLLM_TPU_AFFINITY_MAIN",
+    "VLLM_TPU_AFFINITY_STEP",
+    "VLLM_TPU_AFFINITY_RAIDEN",
+    "VLLM_TPU_AFFINITY_ENGINE",
+    "VLLM_TPU_AFFINITY_API",
+    "VLLM_TPU_AFFINITY_TOPOLOGY",
+    "VLLM_TPU_AFFINITY_POOL_WIDTH",
     "VLLM_TPU_STAGE_TIMING_OFF",
     "VLLM_TPU_SERIALIZE_COPY_WAIT",
     "VLLM_TPU_KVL_INWAIT",
+    "VLLM_TPU_KVL_OFFTHREAD",
+    "QWEN4_EXP_PD_LOCAL_ADMISSION",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
     "VLLM_TPU_KV_TWIN_GROUPS",
@@ -348,6 +361,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_L6_AOT_SKIP",
     "VLLM_TPU_L6_AOT_SKIP_CHECK",
     "VLLM_TPU_S3_SUBMARKS",
+    "VLLM_TPU_S3_REGISTER_AHEAD_CLIP",
     # q38 L6-HOST lever harness (core/l6_ab.py): host-only windows and CHECK
     # bound, read per step, never at trace time.
     "VLLM_TPU_L6_AB_PERIOD_MS",
@@ -395,7 +409,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
     "VLLM_TPU_OFFLOAD_TIER_POLICY",
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD",
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE",
+    "VLLM_TPU_OFFLOAD_LOAD_FENCE",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
@@ -426,6 +442,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # leaves compile-cache keys unchanged.
     "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
     "VLLM_TPU_MOE_DECODE_AR_REDUCE",
+    # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
+    "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
@@ -471,6 +489,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-only decode scheduler, engine-core, runner, GC, and precompile
     # orchestration knobs; none of these affect the compiled device program.
     "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_ADMIT_OFF_DEFER",
     "VLLM_TPU_FAST_COMPILED_CALL",
     "VLLM_TPU_FAST_CALL_GUARD_MEMO",
     "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
@@ -496,6 +515,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SAMPLING_PARAMS_REUSE",
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
     "VLLM_TPU_PD_CONSUMER_DEFER",
+    # Warm-up only: more request counts of the same draft seed program.
+    "VLLM_TPU_DRAFT_SEED_WARM_ALL",
     "VLLM_TPU_STAGE_ENTRIES_CACHE",
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
@@ -770,6 +791,29 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+# Knobs that change compiled programs, each with the values that leave its
+# programs unchanged. A knob joins the compile factors only when set to another
+# value (compared stripped and lower-cased), so an unset or off knob leaves every
+# key unchanged. Most are not registered in envs.py and are read at trace or
+# arming time by the qwen4_exp experimental code; a registered one is also in
+# _TPU_COMPILE_ENV_IGNORED, so the registry loop never keys its default.
+_TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
+    # models/qwen4_exp/experimental/kernels/batched_rpa/flash_attention.py
+    "VLLM_TPU_DECODE_ROW_ISOLATION": ("", "0"),
+    # models/qwen4_exp/experimental/kernels/qsa_fused_union_keys.py
+    "VLLM_TPU_QSA_DECODE_FUSED_UNION_THREADS": ("", "1"),
+    # models/qwen4_exp/experimental/gdn_batched_only.py
+    "VLLM_TPU_GDN_DECODE_BATCHED_ONLY": ("", "0"),
+    # models/qwen4_exp/experimental/ops/gdn_attention_op.py
+    "VLLM_TPU_GDN_NORM_WEIGHT_F32": ("", "0"),
+    # models/qwen4_exp/experimental/moe_decode.py
+    "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK": ("", "0"),
+    # Registered. runner/tpu_runner.py load_model: the padding state exists
+    # when the fused MoE decode kernel arms, so its padding mask can arm.
+    "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),
+}
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -790,6 +834,10 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
     if pe:
         factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    for name, off in _TPU_COMPILE_ENV_KEYED_WHEN_ON.items():
+        val = os.environ.get(name, "").strip()
+        if val.lower() not in off:
+            factors[name] = val
     if envs.VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS:
         from vllm_torchtpu.models.qwen4_exp.experimental.collectives import moe_ar_h8
 

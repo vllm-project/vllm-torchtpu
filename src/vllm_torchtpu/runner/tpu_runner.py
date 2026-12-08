@@ -9767,6 +9767,11 @@ class TPUModelRunner(GPUModelRunner):
             )
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
+        if envs.VLLM_TPU_PADDING_STATE_BEFORE_ARM:
+            # Before the model adapter's bind_model and arm_runner_models arm
+            # the fused MoE decode kernel: FUSED_MOE_DECODE_KERNEL_PADDING_MASK
+            # takes over the padded-row masks only if this state exists then.
+            self._create_token_padding_state()
         if self.model_adapter is not None:
             self.model_adapter.bind_model(model)
         if self.lora_config is not None:
@@ -9926,6 +9931,25 @@ class TPUModelRunner(GPUModelRunner):
         # Ensure attention custom ops exist before any compile/inference path,
         self._initialize_pallas_kernels()
 
+        if not envs.VLLM_TPU_PADDING_STATE_BEFORE_ARM:
+            self._create_token_padding_state()
+
+        # Last: arming needs the drafter's MTP layer and the padding mask.
+        if envs.USE_MOE_TP_DECODE_KERNEL:
+            from vllm_torchtpu.layers.adapter.moe_tp_decode import arm
+
+            draft = self._async_drafter.draft_model if self._is_async_drafter else None
+            arm(self.model, draft)
+        self._install_model_all_reduce()
+        self._arm_hier_reduce_scatter()
+        # Loading builds programs of its own, and which ones differs from run
+        # to run. Report them here, so that the next report holds only what a
+        # precompile case read.
+        self._update_num_xla_graphs("load_model")
+
+    def _create_token_padding_state(self) -> None:
+        """Creates and installs the MoE padded-row state when the target's MoE
+        skips padded tokens (TPU_MOE_SKIP_PADDED_TOKENS or MXFP4 experts)."""
         from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
             VllmCompressedTensorsW4ANMxfp4MoEMethod,
         )
@@ -9942,7 +9966,8 @@ class TPUModelRunner(GPUModelRunner):
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
                 # bucket (DFlashProposer._draft_token_paddings); it never
-                # exceeds a block per request.
+                # exceeds a block per request. The proposer exists from
+                # __init__, before its draft model loads.
                 max_padded_tokens = max(
                     max_padded_tokens, self.max_num_reqs * self.drafter.block_size
                 )
@@ -9962,19 +9987,6 @@ class TPUModelRunner(GPUModelRunner):
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
-
-        # Last: arming needs the drafter's MTP layer and the padding mask.
-        if envs.USE_MOE_TP_DECODE_KERNEL:
-            from vllm_torchtpu.layers.adapter.moe_tp_decode import arm
-
-            draft = self._async_drafter.draft_model if self._is_async_drafter else None
-            arm(self.model, draft)
-        self._install_model_all_reduce()
-        self._arm_hier_reduce_scatter()
-        # Loading builds programs of its own, and which ones differs from run
-        # to run. Report them here, so that the next report holds only what a
-        # precompile case read.
-        self._update_num_xla_graphs("load_model")
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce

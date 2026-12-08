@@ -37,7 +37,47 @@ failed allocation backs out before its first side effect and is left for
 are held and re-issued right after the next ``schedule()`` returns so the
 connector observes them through the standard in-flight load abort path.
 
-Host-only scheduling optimization; excluded from the compile cache key.
+``VLLM_TPU_ADMIT_OFF_DEFER=<K>`` (0 = off, default) adds a deferral. The
+admission in the wait is best effort: a request it misses (one that arrives
+after the wait, a wait with no read past ``OPEN_AFTER_NS``, no free slot until
+the step's output, a full cap) is admitted by the next ``schedule()``, on the
+path from a step's tokens to the next dispatch. With ``K > 0``, ``pass_kind``
+classes each pass before its scan, and a ``defer`` pass is charged the full KV
+load pacing cap, so the pacing check lets no fresh remote-load request through
+and vLLM's skip path keeps them at the head of their waiting queue in order. A
+pass defers when all of these hold:
+
+a. K > 0, the engine is attached and the pacing cap is above 0;
+b. a device wait follows this pass's send (``step_in_flight``: the batch queue
+   is full but for this pass's step, and the step the wait reads has tokens);
+c. the wait before this pass admitted no load (``window_n == 0``);
+d. the head of the next waiting queue is the narrow case (``ineligible`` is
+   None) and is not the request that last backed out of a wait as
+   ``not_async``;
+e. fewer than K deferring passes have skipped a request since the last in-wait
+   admission, pass with empty waiting queues or fallback pass.
+
+A deferring pass starts no load: by c the wait added none, and the charge lets
+the scan add none. The wait that follows admits the head as above; by c the
+pass after a wait that admitted is stock, so its connector metadata carries the
+wait's loads and its scan admits what is still queued, up to the cap, on the
+same row. When a to d hold and the count of e has reached K, the pass is a
+``fallback``: stock, and it resets the count. Every other pass is stock,
+charged the in-wait count. A deferring pass's charge does not enter
+``charged``. With the deferral on, the wait skips the ``not_async`` head of d
+instead of repeating its lookup, and the ``ADMIT_AHEAD`` line carries the
+counters in ``LINE_COUNTERS`` between ``admit_ms_mean`` and
+``unwritten_miss``: ``defer`` passes charged the full cap and ``defer_skip`` of
+them that skipped a request, ``fallback`` passes, ``defer_req`` requests a
+deferring pass skipped at least once and ``lost_slot`` of them whose next
+refusal is ``no_slot``, ``sched_admit`` fresh remote-load requests the pacing
+check let through in ``schedule()``, in all and by the pass's kind,
+``early_<reason>`` windows between two passes in which ``step_window``
+returned early for that reason, and ``inel_<reason>`` the wait's refusals of
+the head by reason. With K = 0 none of this runs.
+
+Host-only scheduling optimization; both keys are excluded from the compile
+cache key.
 """
 
 from __future__ import annotations
@@ -101,6 +141,67 @@ stats: dict[str, int] = {
     "miss_tok": 0,
     "wait_tok": 0,
 }
+# ineligible() reasons, step_window early returns and pass kinds, as counted
+# on the runtime line under the deferral.
+INELIGIBLE = (
+    "status",
+    "not_fresh",
+    "kind",
+    "stale_or_skip",
+    "no_remote_load",
+    "pending",
+    "holds_blocks",
+    "paused",
+    "inflight_load_cap",
+    "no_slot",
+    "no_budget",
+)
+EARLY = ("busy", "in_sched", "limit", "stalled")
+PASS_KINDS = ("off", "empty", "idle", "waited", "head", "fallback", "defer")
+# The wait's refusals of the head: ineligible()'s reasons, and the not_async
+# head under the deferral.
+WAIT_REFUSALS = INELIGIBLE + ("not_async",)
+stats.update(
+    {
+        "defer": 0,
+        "defer_skip": 0,
+        "fallback": 0,
+        "defer_req": 0,
+        "lost_slot": 0,
+        "sched_admit": 0,
+        **{"sched_admit_" + k: 0 for k in PASS_KINDS},
+        **{"early_" + r: 0 for r in EARLY},
+        **{"inel_" + r: 0 for r in WAIT_REFUSALS},
+    }
+)
+# Deferral counters on the runtime line between admit_ms_mean and unwritten_miss.
+LINE_COUNTERS = (
+    ("defer", "defer_skip", "fallback", "defer_req", "lost_slot", "sched_admit")
+    + tuple("sched_admit_" + k for k in ("idle", "waited", "head", "fallback", "defer"))
+    + tuple("early_" + r for r in EARLY)
+    + tuple("inel_" + r for r in WAIT_REFUSALS)
+)
+# The deferral, set by attach(): k = K (0 = off), cap = the KV load pacing cap
+# a deferring pass is charged, run = deferring passes that skipped a request
+# since the last in-wait admission, pass with empty waiting queues or fallback
+# pass, kind = this pass's pass_kind, skipped = whether this pass's pacing check
+# skipped a fresh remote-load request, extra = this pass's charge beyond the
+# in-wait count (not counted in ``charged``), not_async = id of the request
+# that last backed out of a wait as not_async, early_seq = the pass (``seq``)
+# of each early return's last count.
+_defer: dict[str, Any] = {
+    "k": 0,
+    "cap": 0,
+    "run": 0,
+    "kind": "off",
+    "skipped": False,
+    "extra": 0,
+    "not_async": None,
+    "early_seq": {},
+}
+# Request attribute: a deferring pass skipped it, and no refusal or admission
+# has followed yet.
+_DEFERRED = "_tpu_admit_off_deferred"
 
 
 def limit() -> int:
@@ -109,6 +210,10 @@ def limit() -> int:
 
 def enabled() -> bool:
     return limit() > 0
+
+
+def defer_limit() -> int:
+    return envs.VLLM_TPU_ADMIT_OFF_DEFER
 
 
 def starts_remote_load(request: Any) -> bool:
@@ -269,6 +374,8 @@ def unwritten_miss_tokens(sched: Any, request: Any, num_hit_tokens: int) -> int 
 def _back_out(request: Any, boundary_before: Any, why: str) -> bool:
     request.shared_prefix_boundary = boundary_before
     stats["backout"] += 1
+    if why == "not_async" and _defer["k"]:
+        _defer["not_async"] = request.request_id
     logger.debug("ADMIT_OFF back-out req_id=%s (%s)", request.request_id, why)
     return False
 
@@ -393,12 +500,42 @@ def admit_one(sched: Any, request: Any, request_queue: Any = None) -> bool:
     return True
 
 
+def _refused(request: Any, why: str) -> None:
+    """End a deferred request's tracking at its next refusal; lost_slot counts
+    those refused for no free slot."""
+    if request.__dict__.pop(_DEFERRED, False) and why == "no_slot":
+        stats["lost_slot"] += 1
+
+
+def _early_reason() -> str | None:
+    """Return why step_window does no work in this call, or ``None``."""
+    if _state["busy"]:
+        return "busy"
+    if _state["in_sched"]:
+        return "in_sched"
+    if _state["window_n"] >= _state["limit"]:
+        return "limit"
+    if _state["stalled_seq"] == _state["seq"]:
+        return "stalled"
+    return None
+
+
+def _early(reason: str) -> None:
+    """Count a step_window early return, once per window between two passes."""
+    if _defer["early_seq"].get(reason) != _state["seq"]:
+        _defer["early_seq"][reason] = _state["seq"]
+        stats["early_" + reason] += 1
+
+
 def step_window() -> None:
     """Perform at most one unit of admission work during the main thread's wait."""
     engine = _state["engine"]
-    if engine is None or _state["busy"] or _state["in_sched"]:
+    if engine is None:
         return
-    if _state["window_n"] >= _state["limit"] or _state["stalled_seq"] == _state["seq"]:
+    early = _early_reason()
+    if early is not None:
+        if _defer["k"]:
+            _early(early)
         return
     sched = engine.scheduler
     _state["busy"] = True
@@ -415,8 +552,14 @@ def step_window() -> None:
                 return
         request = q.peek_request()
         why = ineligible(sched, request)
+        deferral = bool(_defer["k"])
+        if why is None and deferral and request.request_id == _defer["not_async"]:
+            why = "not_async"
         if why is not None:
             stats["ineligible"] += 1
+            if deferral:
+                stats["inel_" + why] += 1
+                _refused(request, why)
             _state["stalled_seq"] = _state["seq"]
             return
         t0 = time.perf_counter_ns()
@@ -426,12 +569,20 @@ def step_window() -> None:
         stats["admit_ns"] += time.perf_counter_ns() - t0
         PENDING[request.request_id] = _state["seq"]
         _state["window_n"] += 1
+        if deferral:
+            _defer["run"] = 0
+            request.__dict__.pop(_DEFERRED, None)
         stats["admitted"] += 1
         if stats["admitted"] == 1 or stats["admitted"] % LOG_EVERY == 0:
+            counters = (
+                " ".join(f"{k}={stats[k]}" for k in LINE_COUNTERS) + " "
+                if deferral
+                else ""
+            )
             logger.info(
                 "ADMIT_AHEAD ahead=%d pulled=%d backout=%d ineligible=%d "
                 "held=%d reissued=%d charged=%d admit_ms_mean=%.3f "
-                "unwritten_miss=%d miss_tok=%d wait_tok=%d",
+                "%sunwritten_miss=%d miss_tok=%d wait_tok=%d",
                 stats["admitted"],
                 stats["pulled"],
                 stats["backout"],
@@ -440,6 +591,7 @@ def step_window() -> None:
                 stats["reissued"],
                 stats["charged"],
                 stats["admit_ns"] / stats["admitted"] / 1e6,
+                counters,
                 stats["unwritten_miss"],
                 stats["miss_tok"],
                 stats["wait_tok"],
@@ -465,18 +617,77 @@ def note_read(cond: Any) -> None:
         setattr(cond, _WAIT_START, 0)
 
 
+def step_in_flight(engine: Any) -> bool:
+    """Whether a device wait follows this pass's send.
+
+    ``EngineCore.step_with_batch_queue`` appends each sent step at the left of
+    the batch queue and, once the queue is full, blocks on the step at its
+    right end; a step without tokens returns at once.
+    """
+    queue = engine.batch_queue
+    return (
+        bool(queue)
+        and len(queue) >= engine.batch_queue_size - 1
+        and queue[-1][1].total_num_scheduled_tokens > 0
+    )
+
+
+def pass_kind(sched: Any) -> str:
+    """Class this schedule() pass for the deferral, before its scan.
+
+    Conditions a to e of the module docstring. Empty waiting queues and a
+    fallback pass reset the count of deferring passes that skipped a request.
+    """
+    engine = _state["engine"]
+    if not _defer["k"] or engine is None:
+        return "off"
+    q = _next_candidate_queue(sched)
+    if not q:
+        _defer["run"] = 0
+        _defer["not_async"] = None
+        return "empty"
+    if not step_in_flight(engine):
+        return "idle"
+    if _state["window_n"]:
+        return "waited"
+    head = q.peek_request()
+    why = ineligible(sched, head)
+    if why is not None:
+        _refused(head, why)
+        return "head"
+    if head.request_id == _defer["not_async"]:
+        return "head"
+    if _defer["run"] >= _defer["k"]:
+        _defer["run"] = 0
+        return "fallback"
+    return "defer"
+
+
 def make_schedule(orig: Any) -> Any:
     def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
         _state["in_sched"] = True
         _state["seq"] += 1
+        kind = _defer["kind"] = pass_kind(self)
+        _defer["skipped"] = False
         _state["charge_due"] = _state["window_n"]
+        # A deferring pass is charged up to the full cap: the pacing check
+        # lets no fresh remote load through.
+        _defer["extra"] = (
+            max(_defer["cap"] - _state["window_n"], 0) if kind == "defer" else 0
+        )
+        if kind in ("defer", "fallback"):
+            stats[kind] += 1
         _state["window_n"] = 0
         try:
             out = orig(self, *args, **kwargs)
         finally:
             _state["in_sched"] = False
             _state["charge_due"] = 0
+            _defer["extra"] = 0
             PENDING.clear()
+        if kind == "defer" and _defer["skipped"]:
+            _defer["run"] += 1
+            stats["defer_skip"] += 1
         if HELD:
             held = list(HELD)
             HELD.clear()
@@ -490,18 +701,45 @@ def make_schedule(orig: Any) -> Any:
     return schedule
 
 
+def fresh_remote_load(request: Any, waiting: Any) -> bool:
+    """Whether the scan looks ``request`` up for a remote load.
+
+    WAITING, and ``starts_remote_load``. vLLM's own blocked check passes such a
+    request, so a refusal of it is the pacing cap's skip (a loading request's
+    refusal is not).
+    """
+    return request.status == waiting and starts_remote_load(request)
+
+
 def make_handle_blocked(orig: Any) -> Any:
+    from vllm.v1.request import RequestStatus
+
+    waiting = RequestStatus.WAITING
+
     def _handle_blocked_waiting_request(self: Any, request: Any) -> bool:
         due = _state["charge_due"]
-        if due:
+        extra = _defer["extra"]
+        if due or extra:
             _state["charge_due"] = 0
+            _defer["extra"] = 0
             pacing = sys.modules.get("vllm_torchtpu.core.kv_load_pacing")
             state_key = getattr(pacing, "_STATE", "_tpu_kv_load_pacing")
             state = self.__dict__.get(state_key)
             if state and state[0]:
-                state[1] += due
+                state[1] += due + extra
                 stats["charged"] += due
-        return orig(self, request)
+        ready = orig(self, request)
+        if _defer["k"] and fresh_remote_load(request, waiting):
+            if ready:
+                stats["sched_admit"] += 1
+                stats["sched_admit_" + _defer["kind"]] += 1
+                request.__dict__.pop(_DEFERRED, None)
+            elif _defer["kind"] == "defer":
+                _defer["skipped"] = True
+                if not request.__dict__.get(_DEFERRED):
+                    request.__dict__[_DEFERRED] = True
+                    stats["defer_req"] += 1
+        return ready
 
     setattr(_handle_blocked_waiting_request, _PATCH_FLAG, True)
     _handle_blocked_waiting_request.__dict__["__wrapped__"] = orig
@@ -599,6 +837,17 @@ def attach(engine: Any) -> None:
     pcap = pacing_cap(sched)
     _state["limit"] = min(lim, pcap) if pcap else lim
     _state["engine"] = engine
+    k = defer_limit()
+    _defer.update(
+        k=k if pcap else 0,
+        cap=pcap,
+        run=0,
+        kind="off",
+        skipped=False,
+        extra=0,
+        not_async=None,
+        early_seq={},
+    )
     logger.info(
         "ADMIT_OFF engaged: remote-KV admissions run in the engine core's token "
         "wait (up to %d between schedules, after %.1f ms; KV load pacing cap %d)",
@@ -606,11 +855,33 @@ def attach(engine: Any) -> None:
         OPEN_AFTER_NS / 1e6,
         pcap,
     )
+    if k and not pcap:
+        logger.warning(
+            "ADMIT_OFF deferral not engaged: VLLM_TPU_ADMIT_OFF_DEFER=%d needs "
+            "the KV load pacing cap (VLLM_TPU_KV_LOAD_STARTS_PER_STEP); passes "
+            "admit as without it",
+            k,
+        )
+    elif k:
+        logger.info(
+            "ADMIT_OFF deferral engaged: while a step is in flight, a pass whose "
+            "waiting head the wait can admit is charged the pacing cap %d and "
+            "starts no remote load; after %d such passes with no in-wait "
+            "admission, passes admit as without it (batch queue size %d)",
+            pcap,
+            k,
+            engine.batch_queue_size,
+        )
 
 
 def patch_admit_off() -> None:
     """Install the engine_core patch; a no-op unless VLLM_TPU_ADMIT_OFF > 0."""
     if not enabled():
+        if defer_limit():
+            logger.warning(
+                "VLLM_TPU_ADMIT_OFF_DEFER=%d ignored: VLLM_TPU_ADMIT_OFF is 0",
+                defer_limit(),
+            )
         return
     from vllm.distributed.device_communicators import shm_broadcast
     from vllm.distributed.device_communicators.shm_broadcast import SpinCondition

@@ -197,6 +197,8 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
+        if cpu_pinning.affinity_requested():
+            cpu_pinning.affinity_at_start(rank, local_rank)
         # Arm this process's tpu_compile functions (tpu_compile options, all
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
@@ -1036,7 +1038,9 @@ class TPUWorker(WorkerBase):
         pin_mode = envs.VLLM_TPU_CPU_PIN
         pin_requested = pin_mode != "off" or cpu_pinning.enabled(self.vllm_config)
         diag_requested = (
-            envs.VLLM_TPU_CPU_PROBE_S > 0 or envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0
+            envs.VLLM_TPU_CPU_PROBE_S > 0
+            or envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0
+            or cpu_pinning.affinity_requested()
         )
         if pin_requested:
             if self.parallel_config.numa_bind:

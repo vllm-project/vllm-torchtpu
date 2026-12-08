@@ -46,7 +46,10 @@ below the tile's tokens get the same bytes from the same DMAs; the selection
 words are the same words). Positions at or past a tile's tokens hold stale,
 finite VMEM in both kernels (their words are 0): they enter only as
 ``0 * v`` or as finite partial sums a later key scales by exactly 0 (the KV
-window is zeroed at kernel start, as RPAd zeroes its own).
+window is zeroed at kernel start, as RPAd zeroes its own). The stale rows are
+an earlier item's bytes, so a non-finite V of another request would enter as
+``0 * NaN``; under VLLM_TPU_DECODE_ROW_ISOLATION their V rows are selected to
+zero before ``p @ v`` (``flash_attention.select_fetched_rows``), as in RPAd.
 
 ``issue`` (static): "serial" starts the next step's descriptors before this
 step's compute (RPAd's order); "overlap" puts a next step whose tiles are all
@@ -88,6 +91,9 @@ PT_ALIGN = 128  # HBM -> SMEM copy offsets and sizes rounded out to this many wo
 # holding U: a tile's slots must lie in one chunk (tile 640 or 128).
 WRITE_CHUNK = 160
 ISSUES = ("serial", "overlap")
+# DMA issue threads: 1 issues every KV copy on priority 0; 2 issues group i of a
+# tile on priority i % 2 (serial issue only).
+THREADS = (1, 2)
 MODES = ("full", "issue_only", "compute_only")
 # Tests set this to compile with bounds checks (as batched RPA's kernel.BOUNDS_CHECKS).
 BOUNDS_CHECKS = False
@@ -178,8 +184,9 @@ def union_rpa_configs(
     )
 
 
-def kernel_name(max_query_len, tile, lanes, issue, mode):
+def kernel_name(max_query_len, tile, lanes, issue, mode, threads=1):
     suffix = {"full": "", "issue_only": "-xi", "compute_only": "-xc"}[mode]
+    suffix += "-th2" if threads == 2 else ""
     return f"QSAF-p{RATIO}-q{max_query_len}-t{tile}-l{lanes}-{issue}{suffix}"
 
 
@@ -232,8 +239,11 @@ class _Copy:
                 )
             )
 
-    def start(self):
-        self._each(lambda c: c.start())
+    def start(self, priority=0):
+        if priority:
+            self._each(lambda c: c.start(priority=priority))
+        else:
+            self._each(lambda c: c.start())
 
     def wait(self):
         self._each(lambda c: c.wait())
@@ -292,6 +302,7 @@ def _kernel(
     tiles_per_seq,
     issue,
     mode,
+    threads,
 ):
     lanes = cfgs.batch_size
     tile = cfgs.bkv_sz
@@ -480,7 +491,9 @@ def _kernel(
         # A full tile: `groups` four-token DMAs at static VMEM offsets.
         ptb = inf(slot, b, I_PTB)
         for i in range(groups):
-            kv_copy(slot, b, pt_smem[ptb + i] * RATIO, RATIO * i, RATIO).start()
+            kv_copy(slot, b, pt_smem[ptb + i] * RATIO, RATIO * i, RATIO).start(
+                priority=i % threads
+            )
 
     def issue_partial(slot, b):
         # The request's last tile: g - 1 four-token DMAs, then its last group
@@ -488,6 +501,9 @@ def _kernel(
         ptb = inf(slot, b, I_PTB)
         tokens = inf(slot, b, I_TOK)
         g = lax.div(tokens + RATIO - 1, RATIO)
+        if threads == 2:
+            issue_partial2(slot, b, ptb, tokens, g)
+            return
 
         @pl.loop(0, g - 1)
         def _(i):
@@ -497,6 +513,38 @@ def _kernel(
         kv_copy(
             slot, b, pt_smem[ptb + last] * RATIO, RATIO * last, tokens - RATIO * last
         ).start()
+
+    def issue_partial2(slot, b, ptb, tokens, g):
+        # Two threads: group i of the tile on DMA priority i % 2. The g - 1 full
+        # groups go as pairs (0, 1), an odd one out on 0, the bounded last
+        # group on the priority of its index.
+        last = g - 1
+
+        def group(i, priority):
+            kv_copy(slot, b, pt_smem[ptb + i] * RATIO, RATIO * i, RATIO).start(
+                priority=priority
+            )
+
+        def last_group(priority):
+            src = pt_smem[ptb + last] * RATIO
+            size = tokens - RATIO * last
+            kv_copy(slot, b, src, RATIO * last, size).start(priority=priority)
+
+        @pl.loop(0, lax.div(last, 2))
+        def _(h):
+            group(2 * h, 0)
+            group(2 * h + 1, 1)
+
+        odd = lax.rem(last, 2) == 1
+
+        @pl.when(odd)
+        def _():
+            group(last - 1, 0)
+            last_group(1)
+
+        @pl.when(jnp.logical_not(odd))
+        def _():
+            last_group(0)
 
     def issue_contiguous(slot, b):
         # compute_only: one DMA of the tile's tokens from one place (wrong data).
@@ -618,6 +666,11 @@ def _kernel(
             k = jnp.stack(k_b, axis=0)
             v = jnp.stack(v_b, axis=0)
             k, v, k_scale, v_scale = rpa.get_scale_factors(k, v, cfgs=cfgs)
+            if flash_attention.row_isolation():
+                # A last tile fetches rows [0, tokens) only (issue_partial).
+                v = flash_attention.select_fetched_rows(
+                    v, [inf(slot, b, I_TOK) for b in range(lanes)], cfgs
+                )
 
             m_val = m_scr[...]
             l_val = l_scr[...]
@@ -761,6 +814,7 @@ def fused_union_attention(
     tile=640,
     lanes=4,
     interpret=False,
+    threads=1,
 ):
     """``(out, lse)`` of ``qsa_rpa.union_decode_attention`` from its
     ``union_metadata`` (see the module doc). ``q`` [T, H, D] in the caller's
@@ -774,6 +828,8 @@ def fused_union_attention(
         raise ValueError(f"issue={issue!r}: expected one of {ISSUES}")
     if mode not in MODES:
         raise ValueError(f"mode={mode!r}: expected one of {MODES}")
+    if threads not in THREADS or (threads == 2 and issue != "serial"):
+        raise ValueError(f"threads={threads!r}: expected 1, or 2 with issue='serial'")
     rows, heads, head_dim = q.shape
     reqs = starts.shape[0] - 1
     pages_per_seq = pages.shape[1]
@@ -831,6 +887,7 @@ def fused_union_attention(
         tiles_per_seq=tiles_per_seq,
         issue=issue,
         mode=mode,
+        threads=threads,
     )
     scratch = [
         pltpu.VMEM((2, *cfgs.kv_vmem_shape), cache.dtype),  # kv_win
@@ -876,7 +933,7 @@ def fused_union_attention(
             disable_bounds_checks=not BOUNDS_CHECKS,
             flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
         ),
-        name=kernel_name(max_query_len, tile, lanes, issue, mode),
+        name=kernel_name(max_query_len, tile, lanes, issue, mode, threads),
         interpret=interpret,
     )(
         starts.astype(jnp.int32),

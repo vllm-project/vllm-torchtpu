@@ -100,6 +100,18 @@ _OPTIONS = {
 }
 
 
+# VLLM_TPU_GDN_NORM_WEIGHT_F32: unset, "" or "0" off (default); "1" on;
+# anything else raises. Not registered in envs.py: tpu_compiler keys it only
+# when it is on, so the default leaves every compile key unchanged.
+NORM_WEIGHT_F32_ENV = "VLLM_TPU_GDN_NORM_WEIGHT_F32"
+
+
+def norm_weight_f32() -> bool:
+    """VLLM_TPU_GDN_NORM_WEIGHT_F32: the gated output norm's weight is held in
+    float32 from load."""
+    return envs.env_strict_bool(NORM_WEIGHT_F32_ENV)()
+
+
 def configure(**options) -> None:
     """Set `_OPTIONS` entries; unknown keys raise."""
     unknown = set(options) - set(_OPTIONS)
@@ -837,6 +849,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 "conv_weight_kmajor",
                 fresh_buffer(w.detach().permute(2, 1, 0).to(torch.float32)),
                 persistent=False,
+            )
+        if norm_weight_f32():
+            # RMSNormGated.forward_static runs `weight.float()` on every call;
+            # on a float32 weight that is the identity, so the per-layer cast
+            # leaves the program. The bf16 -> f32 conversion is exact, and the
+            # norm's output keeps the input's dtype.
+            self.norm.weight.data = fresh_buffer(
+                self.norm.weight.detach().to(torch.float32)
             )
 
     # pyrefly: ignore[bad-override]

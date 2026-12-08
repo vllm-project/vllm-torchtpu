@@ -312,6 +312,14 @@ PATCHES = (
         ("engine_core",),
     ),
     Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin", _ACTIVE),
+    # Placement hook (inert unless VLLM_TPU_AFFINITY_MAIN / _API are set):
+    # workers created on their own CPUs, the API server pinned before it starts
+    # the engine core (root process only, so worker_init does nothing).
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_worker_spawn_affinity",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.worker.cpu_pinning:patch_api_server_affinity", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

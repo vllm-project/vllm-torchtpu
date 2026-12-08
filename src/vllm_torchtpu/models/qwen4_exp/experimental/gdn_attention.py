@@ -37,9 +37,11 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 from . import envs as tpu_envs
+from . import gdn_batched_only
 from .kernels.gdn_v3 import (
     metadata as gdn_v3_metadata,
 )
@@ -57,6 +59,8 @@ from .kernels.gdn_v3.input_layout import (
     QKVColumns,
 )
 from .mamba_tail_fold import fold_unit
+
+logger = init_logger(__name__)
 
 _GDN_TP_AXIS_NAME = "tp"
 
@@ -885,6 +889,10 @@ def pooled_gdn_zero_initialize_out(
     )
 
 
+# Row counts traced under VLLM_TPU_GDN_DECODE_BATCHED_ONLY (logged once each).
+_BATCHED_ONLY_TRACED: set[int] = set()
+
+
 def run_jax_gdn_attention_pooled_local(
     mixed_qkv: jnp.ndarray | Conv1DInput | QKVColumns,
     b: jnp.ndarray,
@@ -945,6 +953,17 @@ def run_jax_gdn_attention_pooled_local(
     zero_initialize_out = pooled_gdn_zero_initialize_out(
         num_rows, seq_lens.shape[0], num_spec_tokens
     )
+    batched_only = gdn_batched_only.enabled()
+    if batched_only:
+        if packed_metadata is not None or metadata_only:
+            raise ValueError(
+                f"{gdn_batched_only.ENV} does not combine with "
+                "VLLM_TPU_GDN_STEP_KERNEL_METADATA: the packed kernel metadata "
+                "covers calls running both segments"
+            )
+        if num_rows not in _BATCHED_ONLY_TRACED:
+            _BATCHED_ONLY_TRACED.add(num_rows)
+            logger.info("GDN BATCHED_ONLY traced: rows %d (no PER_SEQ call)", num_rows)
     # Fused conv+GDN kernel: both state regions stream directly
     # between the pool and the kernel's double-buffered pipeline (one
     # contiguous DMA per slot per region) — no external gather/scatter
@@ -1008,6 +1027,7 @@ def run_jax_gdn_attention_pooled_local(
         packed_size=packed_size,
         factored_window=window_factored,
         slot_rows=slot_rows,
+        batched_only=batched_only,
     )
     if metadata_only:
         return result

@@ -759,12 +759,15 @@ def union_decode_attention(
         from .qsa_fused_union import fused_union_attention
 
         issue = qsa_fused_union_keys.issue()
+        threads = qsa_fused_union_keys.threads()
         key = (len(q), len(starts) - 1, len(metadata[0]) - 1, issue)
         if key not in FUSED_UNION_TRACED:
             FUSED_UNION_TRACED[key] = True
             logger.info(
-                "QSA fused union decode traced: rows %d slots %d covered %d issue %s",
+                "QSA fused union decode traced: rows %d slots %d covered %d issue %s "
+                "threads %d",
                 *key,
+                threads,
             )
         out, lse = fused_union_attention(
             q,
@@ -778,6 +781,7 @@ def union_decode_attention(
             issue=issue,
             tile=tile,
             lanes=envs.VLLM_TPU_QSA_DECODE_RPA_LANES,
+            threads=threads,
         )
         return out, lse, cache
     starts, pages, sel, meta, live = metadata

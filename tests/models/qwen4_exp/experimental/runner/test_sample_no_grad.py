@@ -226,3 +226,16 @@ def test_served_keys_compile_again_with_grad_on(seen):
         "seed": len(_stock_seed_keys()),
     }
     assert grad == [True]
+
+
+def test_seed_at_every_count_after_warmup(seen, monkeypatch):
+    """With VLLM_TPU_DRAFT_SEED_WARM_ALL on, the served seed at every request
+    count adds no entry."""
+    monkeypatch.setenv(SEED_ENV, "1")
+    decode, drafter = _decode_runner(), _drafter()
+    _warm(decode, drafter)
+    warmed = len(seen["seed"])
+    assert warmed == 180
+    keys = [(T, n) for T in TOKENS for n in range(1, min(T, MAX_REQS) + 1)]
+    assert _serve(decode, drafter, keys) is False
+    assert len(seen["seed"]) == warmed

@@ -557,6 +557,22 @@ class TestTpuCompilerCache:
         assert not stale, f"ignored but no longer in envs.py: {sorted(stale)}"
         assert set(_tpu_compile_env_factors()) | _TPU_COMPILE_ENV_IGNORED == registry
 
+    def test_keyed_when_on_registry_entries_are_ignored(self):
+        """A registered knob keyed only when on stays out of the registry loop,
+        which would otherwise key its default."""
+        from vllm_torchtpu import envs
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            _TPU_COMPILE_ENV_IGNORED,
+            _TPU_COMPILE_ENV_KEYED_WHEN_ON,
+        )
+
+        registered = set(_TPU_COMPILE_ENV_KEYED_WHEN_ON) & set(
+            envs.environment_variables
+        )
+        assert registered <= _TPU_COMPILE_ENV_IGNORED
+        for name, off in _TPU_COMPILE_ENV_KEYED_WHEN_ON.items():
+            assert "" in off and all(v == v.strip().lower() for v in off), name
+
     def test_aot_hash_includes_tpu_compiler_hash(self):
         from vllm.compilation import caching
 

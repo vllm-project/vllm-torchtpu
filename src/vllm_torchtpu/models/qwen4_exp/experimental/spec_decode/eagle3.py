@@ -4069,13 +4069,22 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         max_loop_bucket = _get_padded_token_len(
             runner.num_tokens_paddings, runner.max_num_reqs
         )
-        idx_sizes = sorted(
-            set(runner.num_reqs_paddings)
-            | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
-        )
+        idx_sizes = set(runner.num_reqs_paddings) | {
+            t for t in runner.num_tokens_paddings if t <= max_loop_bucket
+        }
+        if (
+            runner._mtp_prefill_only
+            and shared_envs.VLLM_TPU_DRAFT_SEED_WARM_ALL  # experimental-env-read: warm
+        ):
+            # A prefill-only drafter seeds from device_seed on every step, and
+            # that bootstrap scatter takes the real request count as its index
+            # length (_prepare_draft_inputs; under
+            # VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD, when the loop bucket is larger
+            # than the token bucket): every count up to max_num_reqs is a key.
+            idx_sizes |= set(range(1, runner.max_num_reqs + 1))
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in runner.num_tokens_paddings:
-                for p in idx_sizes:
+                for p in sorted(idx_sizes):
                     if p > T:
                         continue
                     ids = torch.zeros(T, dtype=torch.int32).to(runner.device)

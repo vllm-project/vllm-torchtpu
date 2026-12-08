@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    VLLM_TPU_PADDING_STATE_BEFORE_ARM: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
@@ -220,7 +221,9 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
+    VLLM_TPU_OFFLOAD_YOUNG_GUARD: str = "passes"
     VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
+    VLLM_TPU_OFFLOAD_LOAD_FENCE: str = "off"
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
@@ -320,6 +323,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PD_PROMPT_TAIL: int = 0
     VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
     VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_ADMIT_OFF_DEFER: int = 0
     VLLM_TPU_POSTFWD_FUSED: bool = False
     VLLM_TPU_FAST_COMPILED_CALL: bool = False
     VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
@@ -351,6 +355,7 @@ if TYPE_CHECKING:
     VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_PD_CONSUMER_DEFER: bool = False
+    VLLM_TPU_DRAFT_SEED_WARM_ALL: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
@@ -362,6 +367,13 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
     VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
     VLLM_TPU_CPU_PROBE_S: float = 0.0
+    VLLM_TPU_AFFINITY_MAIN: str = ""
+    VLLM_TPU_AFFINITY_STEP: str = ""
+    VLLM_TPU_AFFINITY_RAIDEN: str = ""
+    VLLM_TPU_AFFINITY_ENGINE: str = ""
+    VLLM_TPU_AFFINITY_API: str = ""
+    VLLM_TPU_AFFINITY_TOPOLOGY: str = ""
+    VLLM_TPU_AFFINITY_POOL_WIDTH: str = ""
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
     VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
@@ -378,6 +390,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
+    VLLM_TPU_KVL_OFFTHREAD: bool = False
+    QWEN4_EXP_PD_LOCAL_ADMISSION: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
@@ -404,6 +418,7 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_AOT_SKIP: str = ""
     VLLM_TPU_L6_AOT_SKIP_CHECK: int = 0
     VLLM_TPU_S3_SUBMARKS: bool = False
+    VLLM_TPU_S3_REGISTER_AHEAD_CLIP: bool = False
     VLLM_TPU_L6_AB_PERIOD_MS: int = 0
     VLLM_TPU_L6_AB_CLASSES: int = 2
     VLLM_TPU_L6_AB_STEPS: int = 0
@@ -1103,6 +1118,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # TPUModelRunner.load_model creates the MoE padded-row state
+    # (TokenPaddingState) right after the target loads, before the model
+    # adapter's bind_model and arm_runner_models arm the fused MoE decode
+    # kernel, so FUSED_MOE_DECODE_KERNEL_PADDING_MASK can take over the padded
+    # rows' masks (it declines when no state exists at arming). Changes the
+    # armed MoE decode programs only with the padding mask on; keyed in
+    # _tpu_compile_env_factors() only when set.
+    "VLLM_TPU_PADDING_STATE_BEFORE_ARM": env_bool(
+        "VLLM_TPU_PADDING_STATE_BEFORE_ARM", default=False
+    ),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
@@ -1661,6 +1686,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
         "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
     ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: when a freed block is old enough
+    # for a victim store (either path) to copy it. "passes" (default):
+    # pipeline_parallel_size + 2 connector passes since the free. "written":
+    # the engine has taken the model output of the pass the block was freed in
+    # (or the next one, for a free between passes); the last stage replies only
+    # after the copy gate, so every stage's writes of that pass have run, at any
+    # number of passes in flight. A young block is skipped, never waited on.
+    # Host-only (offload/victim.py, offload/raiden_connector.py).
+    "VLLM_TPU_OFFLOAD_YOUNG_GUARD": env_with_choices(
+        "VLLM_TPU_OFFLOAD_YOUNG_GUARD", "passes", ["passes", "written"]
+    ),
     # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: exclusive restore. Once a load
     # from the host tier lands, its local host copy is evicted via
     # KVCacheStore.evict (which erases only unpinned host entries), so the tier
@@ -1668,6 +1704,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stores it again. Needs a Raiden build with KVCacheStore.evict. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
+    ),
+    # Host-tier loads (TPURaidenOffloadingConnector): a load into a block that
+    # a request scheduled in a pass not yet taken held (the last pass that
+    # scheduled any holder, kept across frees) may land under that pass's
+    # last-stage write. "on": such a load waits for the device fence store jobs
+    # wait on; every other load is submitted at once. "count": every load is
+    # submitted at once and those against the rule are counted
+    # (loads_violating on the tier telemetry line). "off" (default): no hooks,
+    # no counts. Host-only (offload/load_fence.py).
+    "VLLM_TPU_OFFLOAD_LOAD_FENCE": env_with_choices(
+        "VLLM_TPU_OFFLOAD_LOAD_FENCE", "off", ["on", "count", "off"]
     ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
@@ -2136,6 +2183,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Max remote-KV admissions run during the engine core's token wait between
     # schedule() passes (0 disables).
     "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # With VLLM_TPU_ADMIT_OFF and the KV load pacing cap on: while a step is in
+    # flight and the waiting head is a fresh async remote-KV load, a schedule
+    # pass starts no remote load, so the wait that follows admits the head;
+    # after this many such passes with no in-wait admission, passes admit as
+    # without it (core/admit_off.py). 0 disables. Host-only.
+    "VLLM_TPU_ADMIT_OFF_DEFER": env_nonnegative_int("VLLM_TPU_ADMIT_OFF_DEFER", 0),
     # Fuse deferred rejected-draft subtraction, placeholder substitution, and
     # draft-token extraction into one compiled program per chunk.
     "VLLM_TPU_POSTFWD_FUSED": env_bool("VLLM_TPU_POSTFWD_FUSED", default=False),
@@ -2265,6 +2318,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PD_CONSUMER_DEFER": env_bool(
         "VLLM_TPU_PD_CONSUMER_DEFER", default=False
     ),
+    # Qwen3.8 MTP warm-up (experimental spec_decode/eagle3.py
+    # _precompile_draft_seed): a prefill-only drafter also warms the draft seed
+    # program at every request count 1..max_num_reqs, the index lengths its
+    # device_seed bootstrap can take. Warm-up only: the same programs.
+    "VLLM_TPU_DRAFT_SEED_WARM_ALL": env_bool(
+        "VLLM_TPU_DRAFT_SEED_WARM_ALL", default=False
+    ),
     # Spec decode on hybrid models: scatter post-verify mamba read offsets of
     # all groups in one compiled program.
     "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
@@ -2302,6 +2362,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0 = off). Read-only, log-only.
     "VLLM_TPU_CPU_IRQ_DUMP_S": env_nonnegative_float("VLLM_TPU_CPU_IRQ_DUMP_S", 0.0),
     "VLLM_TPU_CPU_PROBE_S": env_nonnegative_float("VLLM_TPU_CPU_PROBE_S", 0.0),
+    # Placement hook (worker/cpu_pinning.py affinity_config; all unset by
+    # default). A CPU set is a cpulist with "+" between ranges
+    # ("24-31+136-143"); a per-rank key holds one set per local rank joined by
+    # ";", or one set for every rank. MAIN: every worker thread except raiden's
+    # socket threads, applied when the worker process is created and at the
+    # end of warmup in place of VLLM_TPU_CPU_PIN's plan. STEP: the step thread
+    # alone. RAIDEN: raiden's socket threads, found as they appear. ENGINE /
+    # API: the EngineCore (at its start) and the API server (at platform
+    # activation); both need MAIN. Host affinity only.
+    "VLLM_TPU_AFFINITY_MAIN": env_str("VLLM_TPU_AFFINITY_MAIN", ""),
+    "VLLM_TPU_AFFINITY_STEP": env_str("VLLM_TPU_AFFINITY_STEP", ""),
+    "VLLM_TPU_AFFINITY_RAIDEN": env_str("VLLM_TPU_AFFINITY_RAIDEN", ""),
+    "VLLM_TPU_AFFINITY_ENGINE": env_str("VLLM_TPU_AFFINITY_ENGINE", ""),
+    "VLLM_TPU_AFFINITY_API": env_str("VLLM_TPU_AFFINITY_API", ""),
+    # TOPOLOGY: the host node CPU lists the sets were written for (";" between
+    # nodes); required with any set, and on a host that differs the hook stays
+    # off with a log line. POOL_WIDTH: the CPUs each worker is created on (its
+    # MAIN set's first whole cores), which sizes the libtpu / XLA thread pools;
+    # MAIN replaces it at warmup end.
+    "VLLM_TPU_AFFINITY_TOPOLOGY": env_str("VLLM_TPU_AFFINITY_TOPOLOGY", ""),
+    "VLLM_TPU_AFFINITY_POOL_WIDTH": env_str("VLLM_TPU_AFFINITY_POOL_WIDTH", ""),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
@@ -2368,6 +2449,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (token copy, message queue, Stage-3 admission collective) and run the
     # step's Stage-3 submit pass before deferred repacks. Host-only.
     "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
+    # With VLLM_TPU_KVL_INWAIT (runner/kvl_offthread.py): each rank plans a
+    # load's repack in a planner process from the inputs snapshotted when the
+    # load is reserved; the named step's repack takes that plan (inline if it
+    # is missing or no longer valid). With QWEN4_EXP_PD_EARLY_POLL a rank whose
+    # previous-results copy has landed skips that step's Raiden poll, for at
+    # most 4 steps in a row. Every program and its inputs are the same.
+    # Host-only.
+    "VLLM_TPU_KVL_OFFTHREAD": env_bool("VLLM_TPU_KVL_OFFTHREAD", default=False),
+    # A staged Qwen4Exp decode admits Stage-3 loads without the TP CPU
+    # collectives of the submit pass (models/qwen4_exp/experimental/
+    # admit_local.py): staging pages are released only in an engine-named
+    # step, each rank reserves from its own free map with the engine's clock
+    # for parked deadlines, followers stage no submit task, and the engine
+    # compares a per-pass digest of every rank's admission state. The outcome
+    # broadcast stays. Read here rather than in the experimental envs, whose
+    # every name enters the qwen4_exp compile key. Host-only.
+    "QWEN4_EXP_PD_LOCAL_ADMISSION": env_bool(
+        "QWEN4_EXP_PD_LOCAL_ADMISSION", default=False
+    ),
     # Incremental block-table staging (layers/core/attention_metadata.py):
     # track dirty rows per BlockTable and pack only mutated rows when geometry
     # is unchanged.
@@ -2457,6 +2557,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Diagnostic sub-marks for Stage-3 KV load submit phases
     # (distributed/kv_transfer/stage3_async.py; host-only).
     "VLLM_TPU_S3_SUBMARKS": env_bool("VLLM_TPU_S3_SUBMARKS", default=False),
+    # Stage-3 register-ahead (TPU_RAIDEN_STAGE3_REGISTER_AHEAD) clips each
+    # token group's block table to the pages the computed tokens cover before
+    # it publishes the send, as vLLM's finish clips its tables. Without it, a
+    # prompt whose computed prefix ends on a page boundary carries the page the
+    # speculative lookahead slot opened, and the send is refused as incomplete.
+    # Host-only (scheduler side).
+    "VLLM_TPU_S3_REGISTER_AHEAD_CLIP": env_bool(
+        "VLLM_TPU_S3_REGISTER_AHEAD_CLIP", default=False
+    ),
     # q38 L6-HOST step-time host levers (core/l6_ab.py; resolved once per
     # process, read per step, never at trace time). A lever value is 0 / 1 /
     # ab:<classes>: the A/B window clock (period in ms, or a step count; set

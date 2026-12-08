@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from ... import envs
 from ...kernels.batched_rpa import (
     configs,
     utils,
@@ -129,6 +130,40 @@ def flash_attention_qk_softmax(
     l_next = jnp.stack(l_next_list, axis=0)
 
     return p, alpha_list, m_next, l_next, m_prev, l_prev
+
+
+# VLLM_TPU_DECODE_ROW_ISOLATION: unset, "" or "0" off (default); "1" on;
+# anything else raises. Not registered in envs.py: tpu_compiler keys it only
+# when it is on, so the default leaves every compile key unchanged.
+ROW_ISOLATION_ENV = "VLLM_TPU_DECODE_ROW_ISOLATION"
+
+
+def row_isolation() -> bool:
+    """Whether decode attention selects unfetched window rows out of ``p @ v``
+    (VLLM_TPU_DECODE_ROW_ISOLATION, read at trace time)."""
+    return envs.env_strict_bool(ROW_ISOLATION_ENV)()
+
+
+def select_fetched_rows(
+    v: jax.Array,  # [B, KV, S, H] or [B, KV, H, S]
+    rows: list[jax.Array],  # B scalars: the window rows this step fetched
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """``v`` with each lane's window rows at or past ``rows[b]`` set to zero.
+
+    Those rows still hold the bytes of an earlier item that used the window (or
+    of a cache page's previous owner). They enter ``p @ v`` with ``p == 0``, and
+    ``0 * NaN`` is NaN, so a sequence whose cache holds a non-finite value would
+    reach every later sequence that reuses the window; a select keeps them out.
+    """
+    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        pos = lax.broadcasted_iota(jnp.int32, (1, 1, v.shape[-1]), 2)
+    else:
+        pos = lax.broadcasted_iota(jnp.int32, (1, v.shape[-2], 1), 1)
+    zero = jnp.zeros((), v.dtype)
+    return jnp.stack(
+        [jnp.where(pos < rows[b], v[b], zero) for b in range(v.shape[0])], axis=0
+    )
 
 
 def flash_attention_pv(

@@ -65,11 +65,21 @@ except ImportError:
 
     class _NoOpKvlInwait:
         ENABLED = False
+        OFFTHREAD = False
         ACTIVE = False
+
+        @staticmethod
+        def poll_skipped() -> bool:
+            return False
+
+        @staticmethod
+        def reserved(req_meta) -> None:
+            return None
 
     kvl_inwait = _NoOpKvlInwait  # type: ignore[assignment]
 
 from . import (
+    admit_local,  # QWEN4_EXP_PD_LOCAL_ADMISSION, default off
     envs,
     land_pace,  # q38 SVGAP-3 LAND-PACE (VLLM_TPU_LAND_PACE, default off)
 )
@@ -85,6 +95,10 @@ from .pd_identity import canonical_rank_identity, merged_identity, merged_record
 from .pd_manifest import build_transfer_manifest, measure_transfer_layout
 
 logger = init_logger(__name__)
+
+# QWEN4_EXP_PD_LOCAL_ADMISSION: a state line every this many submit passes
+# with candidates.
+_ADMIT_STATE_EVERY = 500
 
 
 def sync_repack_enabled() -> bool:
@@ -266,6 +280,15 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         self._producer_draft_hits: dict[str, int] | None = (
             {} if (producer_mtp and draft_cache_enabled()) else None
         )
+        # QWEN4_EXP_PD_LOCAL_ADMISSION, consumer: the engine's clock in each
+        # step's metadata and the per-pass digest comparison (admit_local.py).
+        self._admit_checker: admit_local.DigestChecker | None = None
+        if admit_local.enabled() and not (
+            transfer is not None and transfer.is_kv_producer
+        ):
+            self._admit_checker = admit_local.DigestChecker(
+                admit_local.world_size(vllm_config)
+            )
 
     # --- QWEN4_EXP_PD_SYNC_REPACK -----------------------------------------
 
@@ -375,6 +398,25 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         return delay_free_blocks, params
 
     def update_connector_output(self, connector_output: Any) -> None:
+        checker = self.__dict__.get("_admit_checker")
+        digests = getattr(connector_output, "kv_connector_worker_meta", None)
+        if checker is not None and isinstance(digests, admit_local.AdmitDigests):
+            try:
+                before = checker.complete
+                checker.add(digests.digests, digests.drift)
+                if checker.complete // 2000 != before // 2000:
+                    logger.info(
+                        "q38 ADMIT-LOCAL detector passes_complete=%d "
+                        "pending_passes=%d loads_waiting=%d",
+                        checker.complete,
+                        len(checker.pending),
+                        len(self._loads()),
+                    )
+            except admit_local.DigestMismatch as exc:
+                # A difference is a code defect and loads may already be on
+                # differing page lists: stop the engine.
+                logger.error("q38 ADMIT-LOCAL detector: %s", exc)
+                raise
         super().update_connector_output(connector_output)
         if not self._sync_repack or self.connector_scheduler is None:
             return
@@ -465,6 +507,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
 
     def build_connector_meta(self, scheduler_output):
         meta = super().build_connector_meta(scheduler_output)
+        if self.__dict__.get("_admit_checker") is not None:
+            # QWEN4_EXP_PD_LOCAL_ADMISSION: every rank decides parked-load
+            # expiry at this time.
+            meta.qwen_engine_time = time.time()
         self._record_producer_hits(scheduler_output)
         if self._sync_repack:
             named = self._landed_on_all_ranks
@@ -512,6 +558,20 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             meta.qwen_drop_req_ids = self._failed_on_some_rank
             self._landed_on_all_ranks, self._failed_on_some_rank = carried, []
         return meta
+
+    def build_connector_worker_meta(self):
+        """QWEN4_EXP_PD_LOCAL_ADMISSION: this rank's pass digests since its last
+        reply."""
+        worker = self.connector_worker
+        if (
+            isinstance(worker, Qwen4ExpRaidenWorker)
+            and worker._stage3_local_admission()
+        ):
+            digests, drift = worker.take_admit_digests(), worker.take_admit_drift()
+            if not digests and not drift:
+                return None
+            return admit_local.AdmitDigests(digests, drift)
+        return super().build_connector_worker_meta()
 
     def start_load_kv(self, *args, **kwargs) -> None:
         worker = self.connector_worker
@@ -763,6 +823,11 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         failed_before = set(self._failed_recving)
         sending, recving = super().get_finished(finished_req_ids)
         self.last_failed_recving = set(recving) & (failed_before | self._failed_recving)
+        if self._stage3_local_admission():
+            now = admit_local.drained(self)
+            if now and not self._admit_was_drained:
+                logger.info("%s", admit_local.state_line(self, "drained"))
+            self._admit_was_drained = now
         if self.last_failed_recving:
             logger.warning(
                 "Qwen4ExpRaidenWorker rank%d --> KV loads failed for %s; "
@@ -772,6 +837,18 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 sorted(self.last_failed_recving),
             )
         return sending, recving
+
+    def _poll_finished(self, engine) -> None:
+        if (
+            kvl_inwait.ACTIVE
+            and kvl_inwait.poll_skipped()
+            and self._stage3_sharded_consumer()
+        ):
+            # VLLM_TPU_KVL_OFFTHREAD poll defer: this rank's copy had landed at
+            # the early poll. On a sharded consumer the Raiden poll is rank-local
+            # (the outcome drain and its broadcast run in get_finished before it).
+            return
+        super()._poll_finished(engine)
 
     def register_runner(self, runner) -> None:
         from .inputs import Qwen4ExpAdapter
@@ -939,9 +1016,11 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
 
         A staged consumer compiles its repack programs (null chunk, pool null
         page only), so no served load pays the first-call compile."""
-        if kvl_inwait.ENABLED:
+        if kvl_inwait.ENABLED or kvl_inwait.OFFTHREAD:
             kvl_inwait.engage(self)
         staging = getattr(self, "_staging", None)
+        if staging is not None and admit_local.enabled():
+            self._engage_local_admission(staging)
         if staging is None:
             return
         staging.warm_repack()
@@ -987,6 +1066,82 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             and int(self.tp_size) > 1
         )
 
+    # --- QWEN4_EXP_PD_LOCAL_ADMISSION (admit_local.py) -----------------------
+
+    def _engage_local_admission(self, staging) -> None:
+        """Engine start, every rank of a staged consumer: refuses a
+        configuration that releases at a rank's own time or keeps a collective,
+        else engages."""
+        why = admit_local.refusals(self)
+        if why:
+            raise ValueError(
+                "QWEN4_EXP_PD_LOCAL_ADMISSION is refused: " + "; ".join(why)
+            )
+        admit_local.track_free_map(staging)
+        self._admit_local = True
+        self._admit_to_drop: dict[str, int] = {}
+        self._admit_pass = 0
+        self._admit_digests: dict[int, int] = {}
+        self._admit_drift: dict[int, tuple[int, int]] = {}
+        self._admit_was_drained = True
+        self._admit_drops = 0
+        logger.info(
+            "q38 ADMIT-LOCAL engaged=1 rank=%d: release in named steps, no "
+            "admission or staged-check collective, outcome broadcast kept, "
+            "per-pass digest",
+            int(self.tp_rank),
+        )
+
+    def _stage3_local_admission(self) -> bool:
+        return bool(self.__dict__.get("_admit_local"))
+
+    def _stage3_local_pass_done(self, admission) -> None:
+        self._admit_pass += 1
+        staging = self._staging
+        read = None
+        if self._admit_pass % admit_local.ANCHOR_EVERY == 0:
+            # The anchor: the free map read whole enters this pass's digest (so
+            # the ranks compare it), and the running digest must equal it.
+            read = admit_local.full_free_hash(staging)
+            running = staging.__dict__["_free_hash"]
+            if read != running:
+                self._admit_drift[self._admit_pass] = (running, read)
+        self._admit_digests[self._admit_pass] = admit_local.state_digest(
+            staging, self._stage3_destination_waits, read
+        )
+        if self._admit_pass % _ADMIT_STATE_EVERY == 0:
+            logger.info("%s", admit_local.state_line(self, "passes"))
+
+    def take_admit_digests(self) -> dict[int, dict[int, int]]:
+        """This rank's pass digests since the last call, ``{pass: {rank:
+        digest}}``."""
+        held = self._admit_digests
+        if not held:
+            return {}
+        self._admit_digests = {}
+        rank = int(self.tp_rank)
+        return {p: {rank: digest} for p, digest in held.items()}
+
+    def take_admit_drift(self) -> dict[int, dict[int, tuple[int, int]]]:
+        """This rank's anchor drifts since the last call, ``{pass: {rank:
+        (running, read)}}``."""
+        held = self._admit_drift
+        if not held:
+            return {}
+        self._admit_drift = {}
+        rank = int(self.tp_rank)
+        return {p: {rank: pair} for p, pair in held.items()}
+
+    def _admit_drop(self, destination_req_id, uuid: int) -> None:
+        """Holds a load's pages after a failed terminal at this rank's own time.
+
+        The pages stay reserved until the engine names the load. Idempotent;
+        the uuid is kept because abort cleanup drops the load's metadata first.
+        """
+        if destination_req_id not in self._admit_to_drop:
+            self._admit_drops += 1
+        self._admit_to_drop[destination_req_id] = int(uuid)
+
     def _stage3_reserve_destination(
         self, destination_req_id, req_meta, tp_group
     ) -> bool:
@@ -1001,6 +1156,9 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
             draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
+        if ok and kvl_inwait.ACTIVE:
+            # VLLM_TPU_KVL_OFFTHREAD: snapshot the plan's inputs for the planner.
+            kvl_inwait.reserved(req_meta)
         if not ok:
             # The load parks and is re-attempted each step until room frees
             # (or the wait budget ends; the connector logs that fallback).
@@ -1055,7 +1213,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging = getattr(self, "_staging", None)
         if staging is None:
             return True
-        return staging.reserve(
+        ok = staging.reserve(
             int(req_meta.uuid),
             int(req_meta.num_tokens),
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
@@ -1063,6 +1221,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
             draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
+        if ok and kvl_inwait.ACTIVE:
+            # VLLM_TPU_KVL_OFFTHREAD: snapshot the plan's inputs for the planner.
+            kvl_inwait.reserved(req_meta)
+        return ok
 
     def _stage3_destination_pages_needed(self, req_meta) -> int:
         staging = getattr(self, "_staging", None)
@@ -1092,6 +1254,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             return
         free, reservations, skips = saved[:3]
         staging.free.copy_(free)
+        if staging.__dict__.get("_free_keys") is not None:
+            admit_local.start_free_hash(staging)
         staging.reservations.clear()
         staging.reservations.update(reservations)
         staging.skips.clear()
@@ -1108,12 +1272,17 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging = getattr(self, "_staging", None)
         if staging is None:
             return
+        local = self._stage3_local_admission()
         if not ok:
             # Cleaned up (aborted, failed or finished) before the scheduler
-            # named it for the synchronized repack: free its staging pages.
+            # named it for the synchronized repack: free its staging pages
+            # (QWEN4_EXP_PD_LOCAL_ADMISSION: at the engine's drop name).
             pending = self._pending_repacks.pop(destination_req_id, None)
             if pending is not None:
-                staging.release(pending[0])
+                if local:
+                    self._admit_drop(destination_req_id, pending[0])
+                else:
+                    staging.release(pending[0])
                 return
         req_meta = self._stage3_submitted_load_metas.get(destination_req_id)
         if req_meta is None or int(req_meta.uuid) not in staging.reservations:
@@ -1130,6 +1299,9 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             if kvl_inwait.ACTIVE:
                 kvl_inwait.enqueue(destination_req_id)
             return
+        if local and not ok:
+            self._admit_drop(destination_req_id, uuid)
+            return
         try:
             if ok:
                 staging.repack(uuid, req_meta.group_block_ids, int(req_meta.num_tokens))
@@ -1144,11 +1316,23 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging = getattr(self, "_staging", None)
         if staging is None:
             return
+        to_drop = self.__dict__.get("_admit_to_drop")
         for req_id in drop:
             pending = self._pending_repacks.pop(req_id, None)
             if pending is not None:
                 staging.release(pending[0])
+            if to_drop:
+                uuid = to_drop.pop(req_id, None)
+                if uuid is not None:
+                    staging.release(uuid)
         for req_id in req_ids:
+            if to_drop and req_id in to_drop:
+                # QWEN4_EXP_PD_LOCAL_ADMISSION: failed or cleaned up on this
+                # rank (an aborted load can be named for repack): release it,
+                # never repack it.
+                self._pending_repacks.pop(req_id, None)
+                staging.release(to_drop.pop(req_id))
+                continue
             pending = self._pending_repacks.pop(req_id, None)
             if pending is None:
                 logger.warning(

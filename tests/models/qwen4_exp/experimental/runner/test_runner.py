@@ -74,7 +74,9 @@ NEW_METHODS = {
     "_kv_early_poll",
     "_decide_kv_early_poll",
     "_early_poll_kv_connector",
+    "_prev_copy_landed",
     "_pd_consumer_defer",
+    "_gdn_batched_only",
 }
 
 # Methods where Qwen38Runner extends TPUModelRunner's signature with Qwen3.8-specific

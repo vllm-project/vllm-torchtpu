@@ -93,7 +93,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental import envs, gdn_batched_only
 from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch import (
     tpu_compile as _tpu_compile,
 )
@@ -136,6 +136,7 @@ from vllm_torchtpu.runner import (
     distributed_sampling,
     greedy_top_tokens,
     hostdiet,
+    kvl_inwait,
     pp_last_async_drafter,
     prompt_logprobs,
     spec_boundary_state,
@@ -706,6 +707,15 @@ class Qwen38Runner(TPUModelRunner):
             type(get_kv_transfer_group()).__name__,
         )
         return True
+
+    def _prev_copy_landed(self) -> bool:
+        """Whether the previous step's sampled-token copy has completed (no
+        copy pending counts as landed)."""
+        prev = self._pre_async_results
+        state = getattr(prev, "copy_state", None) if prev is not None else None
+        if state is None or state.completed:
+            return True
+        return not kvl_inwait.event_pending(state.copy_ready_event)
 
     def _early_poll_kv_connector(self, scheduler_output) -> None:
         """QWEN4_EXP_PD_EARLY_POLL: run sample_tokens' save and poll right
@@ -3523,6 +3533,12 @@ class Qwen38Runner(TPUModelRunner):
             local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
                 scheduler_output
             )
+        if self._gdn_batched_only() and self.warmup_done:
+            # Warm-up steps (spec-decode warmup's synthetic prefill and mixed
+            # requests) pass: their values are not used.
+            gdn_batched_only.check_step(
+                self.input_batch, scheduler_output, num_windowed_reqs
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
             local_num_chunks,
@@ -4468,6 +4484,13 @@ class Qwen38Runner(TPUModelRunner):
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
 
+    def _gdn_batched_only(self) -> bool:
+        """VLLM_TPU_GDN_DECODE_BATCHED_ONLY on this runner (gdn_batched_only.py),
+        read once."""
+        on = self.__dict__.get("_gdn_batched_only_on")
+        if on is None:
+            on = self._gdn_batched_only_on = gdn_batched_only.enabled()
+        return on
     def _pd_consumer_defer(self) -> bool:
         """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner
         (runner/consumer_defer.py). Decided once, at the first step that asks,
@@ -4826,6 +4849,10 @@ class Qwen38Runner(TPUModelRunner):
         if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT or envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK:
             self._submit_deferred_kv_loads()
         if envs.QWEN4_EXP_PD_EARLY_POLL and self._kv_early_poll():
+            if kvl_inwait.ACTIVE and kvl_inwait.poll_defer_on():
+                # VLLM_TPU_KVL_OFFTHREAD: a rank whose copy has landed defers
+                # its Raiden poll.
+                kvl_inwait.poll_point(self._prev_copy_landed())
             self._early_poll_kv_connector(scheduler_output)
         if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()

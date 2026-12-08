@@ -17,12 +17,18 @@
   anything else raises.
 - ``VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE``: unset / "" / "serial" (default) or
   "overlap"; anything else raises.
+- ``VLLM_TPU_QSA_DECODE_FUSED_UNION_THREADS``: unset / "" / "1" (default) or
+  "2"; anything else raises. "2" issues the KV group copies of a tile on two
+  DMA priorities (group i on priority i % 2) and needs the serial issue. Not
+  registered in envs.py: ``tpu_compiler`` keys it only when it is set to a
+  value other than "1", so the default leaves every compile key unchanged.
 """
 
 from .. import envs
 
 ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION"
 ISSUE_ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE"
+THREADS_ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION_THREADS"
 ISSUES = ("serial", "overlap")
 
 
@@ -35,9 +41,23 @@ def issue() -> str:
     return "serial" if not value else str(value)
 
 
+def threads() -> int:
+    value = envs.env_with_choices(THREADS_ENV, "1", ["", "1", "2"])()
+    if value != "2":
+        return 1
+    if issue() != "serial":
+        raise ValueError(f"{THREADS_ENV}=2 needs {ISSUE_ENV}=serial.")
+    return 2
+
+
 def compile_factors() -> dict[str, str]:
-    """Compile-key factors: ``{}`` when off; both keys when on."""
+    """Compile-key factors: ``{}`` when off; the lever and issue keys when on,
+    plus the threads key when it is 2."""
     issue_value = issue()  # validate even when off
+    threads_value = threads()
     if not enabled():
         return {}
-    return {ENV: "1", ISSUE_ENV: issue_value}
+    factors = {ENV: "1", ISSUE_ENV: issue_value}
+    if threads_value != 1:
+        factors[THREADS_ENV] = str(threads_value)
+    return factors

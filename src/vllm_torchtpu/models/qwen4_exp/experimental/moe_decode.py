@@ -102,6 +102,7 @@ from . import envs
 from .kernels.fused_moe_decode import fused_moe_decode as _kernel_body
 from .kernels.fused_moe_decode import plan_weight_ring, vmem_bytes
 from .kernels.fused_moe_decode.kernel import (
+    _AR2D_RANKS,
     ROUTED_BLOCK,
     ar2d_applies,
     routed_tile_rows,
@@ -144,6 +145,19 @@ def prime_early_enabled() -> bool:
     if v == "1":
         return True
     raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
+
+
+# FUSED_MOE_DECODE_KERNEL_AR2D_CHECK: not registered in envs.py; tpu_compiler
+# keys it only when it is on, so the default leaves every compile key unchanged.
+AR2D_CHECK_ENV = "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK"
+
+
+def ar2d_check_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_AR2D_CHECK: at arming, check that AR2D's partners
+    (mesh indices me ^ 1, me ^ 2, me ^ 4) are each device's chip mate and its
+    chip's two direct ICI neighbours, and arm without AR2D when they are not.
+    Unset, "" or "0" off; "1" on; anything else raises."""
+    return envs.env_strict_bool(AR2D_CHECK_ENV)()
 
 
 # VLLM_TPU_FP4_DECODE_EXPERTS=1 requantizes the target model's armed experts
@@ -530,13 +544,15 @@ def _build_op(
     padding_mask: bool = False,
     fp4: bool = False,
     ar_h8: tuple | None = None,
+    ar2d: bool = True,
 ):
     """The op for one closure. ``ar_h8`` (MFC-AR) is _mfcar_config(mesh),
     computed once at arming; None (the default, flag unset) leaves the key and
-    the closure exactly as without MFC-AR."""
+    the closure exactly as without MFC-AR. ``ar2d`` False (_ar2d_allowed
+    declined it) takes the all-to-all exchange at every row count."""
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
-    ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
+    ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS if ar2d else 0
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
     compact_rows = envs.FUSED_MOE_DECODE_COMPACT_ROWS
     pipe_min = envs.FUSED_MOE_DECODE_COMPACT_PIPE
@@ -701,6 +717,89 @@ def _mesh_device_ids(mesh) -> tuple[int, ...]:
             "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS set but EP is off (no EP device ids)"
         )
     return tuple(int(unordered[e]) for e in _ep_mesh_order(unordered))
+
+
+def ar2d_partners(device_ids) -> tuple[tuple[int, int, int], ...]:
+    """AR2D's partner device ids (mate, x, y) at each EP mesh index."""
+    # kernel._ar2d_exchange pairs mesh index ``me`` with ``me ^ 1``, ``me ^ 2``
+    # and ``me ^ 4``; ``device_ids`` are the global TPU device ids in mesh
+    # order.
+    ids = tuple(int(d) for d in device_ids)
+    return tuple((ids[me ^ 1], ids[me ^ 2], ids[me ^ 4]) for me in range(len(ids)))
+
+
+def ar2d_partner_problem(device_ids) -> str | None:
+    """Why AR2D's partners are not the chip mate and two ICI neighbours, or
+    None when they are."""
+    # Device ``d`` is core ``d % 2`` of chip ``d // 2``. Chip ``c`` of the
+    # 2x2x1 tray sits at ``(c & 1, c >> 1)``: its direct neighbours are
+    # ``c ^ 1`` and ``c ^ 2``, and ``c ^ 3`` is the diagonal. The mesh-index
+    # partners match that only while the EP mesh is in device-id order.
+    ids = tuple(int(d) for d in device_ids)
+    if len(ids) != _AR2D_RANKS or len(set(ids)) != len(ids):
+        return f"EP mesh device ids {ids} are not {_AR2D_RANKS} distinct devices"
+    if sorted(d // 2 for d in ids) != sorted(c for c in range(4) for _ in range(2)):
+        return f"EP mesh device ids {ids} are not 4 chips x 2 cores"
+    for me, (mate, x, y) in enumerate(ar2d_partners(ids)):
+        chip = ids[me] // 2
+        if mate // 2 != chip:
+            return (
+                f"mesh {me} (device {ids[me]}): mate device {mate} is on chip "
+                f"{mate // 2}, not {chip}"
+            )
+        if {x // 2 ^ chip, y // 2 ^ chip} != {1, 2}:
+            return (
+                f"mesh {me} (device {ids[me]}, chip {chip}): x/y partners devices "
+                f"{x}, {y} on chips {x // 2}, {y // 2}, not the direct neighbours "
+                f"{chip ^ 1}, {chip ^ 2}"
+            )
+    return None
+
+
+def _ep_mesh_device_ids() -> tuple[int, ...] | None:
+    """The EP mesh's global device ids in mesh order, or None when EP is off."""
+    from vllm_torchtpu.distributed.ep_mesh import ep_device_ids, ep_rank_order
+
+    # Both gather over the EP group: every rank arms in the same order.
+    device_ids, order = ep_device_ids(), ep_rank_order()
+    if device_ids is None or order is None:
+        return None
+    return tuple(int(device_ids[e]) for e in order)
+
+
+def _ar2d_allowed(n_ranks: int, what: str) -> bool:
+    """Whether the layers may take AR2D, from its partners' placement
+    (FUSED_MOE_DECODE_KERNEL_AR2D_CHECK; always True when the check is off)."""
+    if (
+        not ar2d_check_enabled()
+        or envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS <= 0
+        or n_ranks != _AR2D_RANKS
+    ):
+        return True
+    device_ids = _ep_mesh_device_ids()
+    if device_ids is None:
+        problem, partners = "no EP group device ids", None
+    else:
+        problem, partners = ar2d_partner_problem(device_ids), ar2d_partners(device_ids)
+    if problem is not None:
+        logger.warning(
+            "Fused MoE decode kernel: AR2D declined for the %s (all-to-all "
+            "exchange instead): %s; mesh device ids %s, partners (mate, x, y) by "
+            "mesh index %s",
+            what,
+            problem,
+            device_ids,
+            partners,
+        )
+        return False
+    logger.info(
+        "Fused MoE decode kernel: AR2D partners of the %s checked: mesh device "
+        "ids %s, partners (mate, x, y) by mesh index %s",
+        what,
+        device_ids,
+        partners,
+    )
+    return True
 
 
 def _shared_mlp_is_ungated_silu(mlp) -> bool:
@@ -1159,6 +1258,7 @@ def arm_model(
     # MFC-AR: once per arming (fail-closed: a set flag that cannot apply raises
     # here, on every rank).
     ar_h8 = _mfcar_config(mesh) if mesh is not None else None
+    ar2d = _ar2d_allowed(n_ranks, what) if plan else True
     armed = 0
     fp4_layers = 0
     for runner, shared, expert_parallel, routed_scale in plan:
@@ -1209,6 +1309,7 @@ def arm_model(
                 padding_mask,
                 fp4=fp4_experts,
                 **({} if ar_h8 is None else {"ar_h8": ar_h8}),
+                ar2d=ar2d,
             ),
         )
         setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
