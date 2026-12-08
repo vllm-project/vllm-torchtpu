@@ -76,6 +76,10 @@ WINDOW_SKIP = -1
 # [0, WINDOW_PIECES) of the first hold each window piece's first cache row.
 WINDOW_META_ROWS = 8
 WINDOW_BUFFERS = 4
+# Largest `read_ring`: its per-slot tiles (NOPE 32 KiB, ROPE 4 or 8 KiB, ROPE
+# staging 4 or 8 KiB: 40-48 KiB a slot, <= 384 KiB at 8) fit a subcore's
+# memory beside the index and write-phase scratch (compiled at 2, 4 and 8).
+MAX_READ_RING = 8
 
 
 def _delta_swap(x, y, shift, mask):
@@ -188,6 +192,12 @@ def _kernel(
     early_dma: bool = False,
     packed_out: bool = False,
     nope_words: int = 128,
+    read_ring: int = 0,
+    ring_nope_ref: Any = None,
+    ring_rope_ref: Any = None,
+    ring_out_ref: Any = None,
+    ring_read_sem: Any = None,
+    ring_write_sem: Any = None,
 ):
     # `nope_words == 64` (TurboQuant's 256 B NoPE codes): pairs of tokens are
     # delta-swapped into one 128-word output row so the TensorCore `bitcast`
@@ -449,7 +459,168 @@ def _kernel(
 
         lax.fori_loop(0, num_batches, serve_prefetched, jnp.int32(0))
 
-    if live_batches is None:
+    def serve_ring(owner_batches):
+        """The owner's atoms in one loop with `read_ring` atoms' row reads in
+        flight (one shared semaphore per slot, as `_window_kernel`'s fill),
+        each atom's NOPE written out from its read slot."""
+        buffers = read_ring
+        batch_shift = atoms_per_batch.bit_length() - 1
+        last_atom = atoms_per_batch - 1
+        rope_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
+        own_batches = owner_batches
+        if guard_tail and live_batches is not None:
+            last_batch = owner + (owner_batches - 1) * num_owners
+            own_batches = owner_batches - (last_batch >= live_batches).astype(
+                jnp.int32
+            )
+
+        def batch_of(atom):
+            return lax.shift_right_logical(atom, batch_shift)
+
+        def reads(atom, slot):
+            half = batch_of(atom) & 1
+            first = (atom & last_atom) * OCCURRENCES_PER_ATOM
+            out = []
+            for stream in range(ROPE_PACKING):
+                rows = index_vmem_ref[
+                    half, pl.ds(first + stream * NUM_LANES, NUM_LANES)
+                ]
+                lanes = pl.ds(stream * NUM_LANES, NUM_LANES)
+                out.append(
+                    pltpu.make_async_copy(
+                        nope_hbm_ref.at[rows],
+                        ring_nope_ref.at[slot, lanes],
+                        ring_read_sem.at[slot],
+                    )
+                )
+                out.append(
+                    pltpu.make_async_copy(
+                        rope_hbm_ref.at[rows],
+                        ring_rope_ref.at[slot, lanes],
+                        ring_read_sem.at[slot],
+                    )
+                )
+            return out
+
+        def writes(atom, slot):
+            block = (owner + batch_of(atom) * num_owners) * atoms_per_batch + (
+                atom & last_atom
+            )
+            return (
+                pltpu.make_async_copy(
+                    ring_nope_ref.at[slot],
+                    nope_out_hbm_ref.at[
+                        pl.ds(block * OCCURRENCES_PER_ATOM, OCCURRENCES_PER_ATOM)
+                    ],
+                    ring_write_sem.at[slot],
+                ),
+                pltpu.make_async_copy(
+                    ring_out_ref.at[slot],
+                    rope_out_hbm_ref.at[pl.ds(block * rope_rows, rope_rows)],
+                    ring_write_sem.at[slot],
+                ),
+            )
+
+        def drain(atom, slot):
+            for cp in writes(atom, slot):
+                cp.wait()
+
+        def pack_rope(slot):
+            for row in range(QUADS_PER_ATOM):
+                for off in range(0, rope_words, NUM_LANES):
+                    data = transpose_quad(
+                        [
+                            ring_rope_ref[
+                                slot, row * ROPE_PACKING + t, pl.ds(off, NUM_LANES)
+                            ]
+                            for t in range(ROPE_PACKING)
+                        ]
+                    )
+                    if packed_out:
+                        out_row = row % PACKED_OUT_ROWS
+                        first_word = row // PACKED_OUT_ROWS * QUAD_ROPE_WORDS
+                        for band in range(QUAD_ROPE_WORDS // rope_words):
+                            ring_out_ref[
+                                slot,
+                                out_row,
+                                pl.ds(first_word + band * rope_words + off, NUM_LANES),
+                            ] = data[band]
+                        continue
+                    for band in range(ROPE_PACKING):
+                        ring_out_ref[
+                            slot, row, pl.ds(band * rope_words + off, NUM_LANES)
+                        ] = data[band]
+
+        if not packed_out:
+            # The zero ROPE tail of every padded output row, written once.
+            zero = jnp.zeros((NUM_LANES,), jnp.uint32)
+
+            @plsc.parallel_loop(0, buffers * QUADS_PER_ATOM, unroll=8)
+            def _zero_out(i):
+                tail = range(ROPE_PACKING * rope_words // NUM_LANES, 128 // NUM_LANES)
+                for part in tail:
+                    ring_out_ref[
+                        i // QUADS_PER_ATOM,
+                        i % QUADS_PER_ATOM,
+                        pl.ds(part * NUM_LANES, NUM_LANES),
+                    ] = zero
+
+        def fill():
+            atoms = own_batches * atoms_per_batch
+            for atom in range(buffers - 1):
+                for cp in reads(atom, atom):
+                    cp.start()
+
+            def step(group, carry):
+                for slot in range(buffers):
+                    atom = group * buffers + slot
+                    batch = batch_of(atom)
+                    ahead = atom + buffers - 1
+                    ahead_slot = (slot + buffers - 1) % buffers
+
+                    @pl.when(((atom & last_atom) == 0) & (batch + 1 < own_batches))
+                    def _next_indices(*, batch=batch):
+                        index_copy(batch + 1, (batch + 1) & 1).start()
+
+                    @pl.when(ahead < atoms)
+                    def _prefetch(*, ahead=ahead, ahead_slot=ahead_slot):
+                        # The slot's last atom wrote out from its read tile.
+                        @pl.when(ahead >= buffers)
+                        def _reuse():
+                            drain(ahead - buffers, ahead_slot)
+
+                        @pl.when(((ahead & last_atom) == 0) & (ahead > 0))
+                        def _indices():
+                            next_batch = batch_of(ahead)
+                            index_copy(next_batch, next_batch & 1).wait()
+
+                        for cp in reads(ahead, ahead_slot):
+                            cp.start()
+
+                    for cp in reads(atom, slot):
+                        cp.wait()
+                    pack_rope(slot)
+                    for cp in writes(atom, slot):
+                        cp.start()
+                return carry
+
+            lax.fori_loop(0, own_batches * (atoms_per_batch // buffers), step, 0)
+            for slot in range(buffers):
+                drain(atoms - buffers + slot, slot)
+
+        if isinstance(own_batches, int):  # no live bound: a static trip count
+            if own_batches > 0:
+                fill()
+        else:
+            pl.when(own_batches > 0)(fill)
+
+    if read_ring:
+        if live_batches is None:
+            serve_ring(batches_per_owner)
+        else:
+            ring_batches = live_vmem_ref[pl.ds(NUM_LANES, NUM_LANES)][0]
+            pl.when(ring_batches > 0)(lambda: serve_ring(ring_batches))
+    elif live_batches is None:
         serve_owner_batches(batches_per_owner)
     else:
         # Traced grid length for emit_pipeline on a VectorSubcoreMesh, and
@@ -1087,6 +1258,17 @@ def pack_write_rows(
     return jnp.concatenate([jnp.pad(x, ((0, tp - t), (0, 0))) for x in parts], 0)
 
 
+def read_ring_supported(out_size: int, atoms_per_batch: int, read_ring: int) -> bool:
+    """Whether `dsa_gather_native_sc(read_ring=...)` takes this geometry: a
+    ring of 2 to `MAX_READ_RING` slots dividing the resolved
+    (`live_vec_geometry`), power-of-two atoms per batch, so every owner batch
+    is whole ring rounds."""
+    if not 2 <= read_ring <= MAX_READ_RING:
+        return False
+    atoms = live_vec_geometry(out_size, atoms_per_batch)[2]
+    return atoms & (atoms - 1) == 0 and atoms % read_ring == 0
+
+
 def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
     """Static gather geometry exactly as `dsa_gather_native_sc` resolves it.
 
@@ -1148,6 +1330,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "packed_out",
         "window_cache",
         "nope_words",
+        "read_ring",
     ),
 )
 def dsa_gather_native_sc(
@@ -1173,6 +1356,7 @@ def dsa_gather_native_sc(
     packed_out: bool = False,
     window_cache: bool = False,
     nope_words: int = 128,
+    read_ring: int = 0,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1259,7 +1443,27 @@ def dsa_gather_native_sc(
     the window into Spmem once, reads window streams from there and skips
     streams without a live slot. Every live slot gets the same bytes; a
     skipped or window stream's dead slots get other finite rows.
+
+    ``read_ring`` (TPU_MLA_GATHER_READ_RING; 0 = the atom pipeline) serves
+    each owner's atoms in one loop with that many atoms' row reads in flight
+    (a slot ring, one semaphore per slot) instead of the double-buffered
+    per-batch atom pipeline. Takes ``linear_indices`` without
+    ``row_live_atoms``, ``is_dcp_mode`` or ``window_cache``, 128-word NOPE and
+    `read_ring_supported` geometry. Same rows.
     """
+    if read_ring and (
+        not read_ring_supported(out_size, atoms_per_batch, read_ring)
+        or not linear_indices
+        or row_live_atoms is not None
+        or is_dcp_mode
+        or window_cache
+        or nope_words != 128
+    ):
+        raise ValueError(
+            f"read_ring={read_ring} needs linear indices, no row_live_atoms, "
+            "is_dcp_mode or window_cache, 128-word NOPE and `read_ring_supported` "
+            f"(out_size {out_size}, atoms_per_batch {atoms_per_batch})"
+        )
     if nope_words not in (64, 128):
         raise ValueError(f"nope_words must be 64 or 128, got {nope_words}")
     if packed_out and nope_words != 128:
@@ -1461,7 +1665,20 @@ def dsa_gather_native_sc(
         scratch_types["write_dst_sem"] = pltpu.SemaphoreType.DMA((sems,))
         scratch_types["write_sem"] = pltpu.SemaphoreType.DMA((2 * sems,))
         write_tokens = padded
-    if early_dma and not row_kwargs:
+    if read_ring:
+        rope_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
+        scratch_types["ring_nope_ref"] = pltpu.VMEM(
+            (read_ring, OCCURRENCES_PER_ATOM, nope_words), jnp.uint32
+        )
+        scratch_types["ring_rope_ref"] = pltpu.VMEM(
+            (read_ring, OCCURRENCES_PER_ATOM, rope_words), jnp.uint32
+        )
+        scratch_types["ring_out_ref"] = pltpu.VMEM(
+            (read_ring, rope_rows, 128), jnp.uint32
+        )
+        scratch_types["ring_read_sem"] = pltpu.SemaphoreType.DMA((read_ring,))
+        scratch_types["ring_write_sem"] = pltpu.SemaphoreType.DMA((read_ring,))
+    if (early_dma or read_ring) and not row_kwargs:
         scratch_types["index_vmem_ref"] = pltpu.VMEM(
             (2, occurrences_per_batch)
             if linear_indices
@@ -1488,6 +1705,7 @@ def dsa_gather_native_sc(
         early_dma=early_dma,
         packed_out=packed_out,
         nope_words=nope_words,
+        read_ring=read_ring,
     )
 
     def body(*refs, write_dst_vmem=None, write_dst_sem=None, write_sem=None, **scr):
@@ -1532,6 +1750,7 @@ def dsa_gather_native_sc(
             f"{'_packedrope' if packed_rope else ''}"
             f"{'_early' if early_dma else ''}"
             f"{'_packedout' if packed_out else ''}"
+            f"{f'_ring{read_ring}' if read_ring else ''}"
         ),
     )(*operands)
     if kv_write is None:

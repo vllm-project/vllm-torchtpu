@@ -1852,6 +1852,7 @@ def sparse_mla_attention_dcp(
             sparsecore_atoms_per_batch=dcp_mixed_gather_atoms(topk_idx.shape[0]),
             small_chunk_gather_atoms=dcp_small_chunk_gather_atoms(topk_idx.shape[0]),
             sparsecore_gather_early_dma=dcp_gather_early_dma(topk_idx.shape[0]),
+            sparsecore_gather_read_ring=envs.TPU_MLA_GATHER_READ_RING,
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,
