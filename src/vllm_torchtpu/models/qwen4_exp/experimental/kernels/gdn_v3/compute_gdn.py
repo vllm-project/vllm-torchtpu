@@ -781,6 +781,10 @@ def chunked_gdn(
             state_prev[idx],
             cfg,
         )
+        if envs.VLLM_TPU_GDN_DIRECT_SOLVE:
+            # The caller stores act_out: cast before the token-major swap, so
+            # it shuffles half the vregs. Same values (the cast is elementwise).
+            out = out.astype(cfg.dtypes.act_out)
         out_list.append(out.swapaxes(0, 1))
         state_list.append(state)
     out = jnp.stack(out_list, axis=0)
