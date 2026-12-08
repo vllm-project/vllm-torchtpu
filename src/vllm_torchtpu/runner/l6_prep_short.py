@@ -218,10 +218,9 @@ def _cached(runner: Any, so: Any, p: _Plan) -> bool:
     what another step may have replaced (the spec cache, the two stored uploads)."""
     ib = runner.input_batch
     n, total = p.n, p.total
-    tr = _tr()
     nc = ib.num_computed_tokens_cpu[:n]
     np.add(nc[p.req_idx], p.ar, out=runner.positions_np[:total])
-    tr.fill_step_seq_lens(runner.seq_lens_np, nc, p.nsched)
+    np.add(nc, p.nsched, out=runner.seq_lens_np[:n])
     runner._check_attention_schedule(n, p.nsched, p.nd, p.use_max)
     mgr = runner.spec_decode_manager
     if mgr._meta_cache is not p.md_cache or mgr._meta_cache_key is not p.md_key:
@@ -305,7 +304,7 @@ def _full(
     qsl[0] = 0
     qsl[1 : n + 1] = cum
     qsl[n + 1 :] = qsl[n]
-    tr.fill_step_seq_lens(runner.seq_lens_np, nc, nsched)
+    np.add(nc, nsched, out=runner.seq_lens_np[:n])
     runner._check_attention_schedule(n, nsched, nd, p.use_max)
     # Spec-decode metadata: this step's key must be the manager's cached key.
     req_ids = ib.req_ids
