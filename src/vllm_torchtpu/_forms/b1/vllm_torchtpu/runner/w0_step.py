@@ -1166,6 +1166,9 @@ class Pending:
     phase: str
     ctx: list[int]
     req_ids: tuple = ()
+    # A shadow step's previous-step rejected drafts subtracted from each
+    # request's context (``W0._true_context``), empty where none was.
+    rejected: tuple = ()
 
 
 @dataclasses.dataclass
@@ -1198,6 +1201,9 @@ class ShadowPrep:
     # Non-finite f32 words in each GDN region of span 0 (the program's first
     # GDN layer, request 0) as the step reads it, before the dry run.
     gdn0: tuple[int, ...] = ()
+    # The wait for the previous step's rejected-draft counts (``_true_context``),
+    # None where there was none.
+    reject_span: tuple[int, int] | None = None
 
 
 class W0:
@@ -1218,6 +1224,9 @@ class W0:
     # time (ns) where the TP group has more than one rank.
     entry_agreements: int = 0
     entry_ns: MutableSequence[int]
+    # The scheduler runs ahead of the device (async scheduling): a step's host
+    # contexts count every draft of the step before as accepted.
+    async_spec: bool = False
 
     def __init__(self, runner: Any) -> None:
         mode, schedule = mode_and_schedule()
@@ -1406,6 +1415,9 @@ class W0:
         self.layout = mesh_layout(mesh, self.mesh_order)
         self.tp, self.mesh, self.axis = tp, mesh, EP_AXIS_NAME
         self._runner = runner
+        self.async_spec = bool(
+            runner.scheduler_config.async_scheduling and runner.speculative_config
+        )
         self._load_phase = "spec"
         backbone = runner.model.model
         layers = backbone.layers
@@ -2451,6 +2463,8 @@ class W0:
             self.stale_program(self.pool, pages)
             synchronize_tensors([self.pool])
         times: dict[str, tuple[int, int]] = {}
+        if sp.reject_span is not None:
+            times["reject"] = sp.reject_span
         if sp.arrays is not None:
             times["host"], times["pack"] = sp.host_span, sp.pack_span
         t = time.perf_counter_ns()
@@ -2724,6 +2738,7 @@ class W0:
 
         from vllm_torchtpu.utils import synchronize_tensors
 
+        reject_span = self._true_context(d)
         md = get_forward_context().attn_metadata
         indices = [md[p].mamba_state_indices for p in self.gdn_prefixes]
         read = md[self.gdn_prefixes[0]].mamba_slot_read_offsets
@@ -2832,9 +2847,41 @@ class W0:
                 key_dev=key_dev,
                 key_spans=[(part, p, r, lay) for part, (p, r), lay in key_spans],
                 gdn0=gdn0,
+                reject_span=reject_span,
             ),
             None,
         )
+
+    def _true_context(self, d: Pending) -> tuple[int, int] | None:
+        """Sets the shadow step's contexts (``d.ctx``) to the device's (Flash
+        Ruling 211 L974 (A)). Under async scheduling with drafts the host's
+        computed tokens count every draft of the step before as accepted, and
+        the device subtracts each request's rejected drafts from its sequence
+        length and positions before the forward (tpu_runner.py,
+        ``subtract_num_rejected_tokens``, keyed by ``req_id_to_index_copy``);
+        the host builder reads the contexts, so this step waits for the
+        previous step's rejected-draft counts (a host copy of
+        ``spec_decode_num_rejected_tokens``) and subtracts them the same way,
+        under the same condition. Returns the wait's span, None where the
+        device corrects nothing."""
+        pre = self._runner._pre_async_results if self.async_spec else None
+        if (
+            pre is None
+            or pre.spec_decode_num_rejected_tokens is None
+            or not pre.req_id_to_index_copy
+        ):
+            return None
+        t = time.perf_counter_ns()
+        counts = pre.spec_decode_num_rejected_tokens.cpu().numpy()
+        span = (t, time.perf_counter_ns())
+        rejected = []
+        for req_id in d.req_ids[: len(d.ctx)]:
+            pos = pre.req_id_to_index_copy.get(req_id)
+            rejected.append(0 if pos is None else int(counts[pos]))
+        rejected += [0] * (len(d.ctx) - len(rejected))
+        d.ctx = [c - r for c, r in zip(d.ctx, rejected)]
+        d.rejected = tuple(rejected)
+        return span
 
     def _pieces(self, input_ids, positions, kw, tables, plant, host_pack, times):
         """The step model's work as programs of their own, each timed: the
@@ -2862,6 +2909,11 @@ class W0:
 
     # The pieces of a shadow step's line (Ruling 132 L620): key, label.
     TIME_PIECES = (
+        (
+            "reject",
+            "wait for the previous step's rejected-draft counts (the builder's "
+            "true context; Flash Ruling 211 L974)",
+        ),
         ("host", "W0 host step (owner tables read, Compare's builder; L599)"),
         ("pack", "W0 host pack and upload (L599)"),
         ("front", "stock front (embedding, layer 0, PLE; once, shared)"),
@@ -2933,13 +2985,19 @@ class W0:
             )
         ctx = float(np.mean(d.ctx)) if d.ctx else 0.0
         rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        rejected = np.asarray(d.rejected, np.int64)
         logger.info(
-            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f; %s",
+            "q38 W0 SHADOW TIMES (%s, shadow %d, rank %d): live %d, mean ctx %.0f "
+            "(%s); %s",
             d.phase,
             self.shadows,
             rank,
             d.num_reqs,
             ctx,
+            "no rejected-draft counts read"
+            if not rejected.size
+            else f"{int((rejected > 0).sum())} requests' contexts lowered by "
+            f"{int(rejected.sum())} rejected drafts of the step before",
             "; ".join(parts),
         )
 
