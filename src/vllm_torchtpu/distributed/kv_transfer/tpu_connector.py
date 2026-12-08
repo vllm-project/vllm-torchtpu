@@ -56,6 +56,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import RequestStatus
 
+from vllm_torchtpu.distributed.pcp import pcp_splits_tokens
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
 if TYPE_CHECKING:
@@ -525,6 +526,15 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     """A pipeline-parallel engine: each stage transfers its own layers, so
     the transfer ranks are the pipeline stages (or their PCP ranks)."""
     return _pipeline_parallel_size(vllm_config) > 1
+
+
+def _token_pcp_size(vllm_config: VllmConfig) -> int:
+    """PCP size as the scheduler's token layout sees it, from the config: the
+    configured size, or 1 for a model that keeps whole steps under PCP
+    (``pcp.pcp_splits_tokens``)."""
+    if not pcp_splits_tokens(vllm_config):
+        return 1
+    return int(vllm_config.parallel_config.prefill_context_parallel_size or 1)
 
 
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
@@ -1714,7 +1724,10 @@ class TPURaidenConnectorScheduler:
         returns the consumer-facing transfer parameters. ``ahead`` marks a
         send published in the prompt-completing step, before the finish."""
         parallel_config = self.vllm_config.parallel_config
-        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+        # PCP as the scheduler sees it: a model that keeps whole steps under
+        # PCP publishes logical group tables, split per rank only in its
+        # transfer units.
+        pcp_size = _token_pcp_size(self.vllm_config)
         if (
             not _uses_tp_stage3_source(self.vllm_config)
             and not _use_raiden_dsv4_admission()
@@ -1861,16 +1874,22 @@ class TPURaidenConnectorScheduler:
                 )
         elif _engine_is_pipeline(self.vllm_config):
             pp_size = _pipeline_parallel_size(self.vllm_config)
-            if src_parallelism != pp_size * pcp_size:
+            # Transfer units are ranks: every PCP rank of a stage ships its
+            # own units, whatever the scheduler's token layout.
+            unit_pcp = _pipeline_stage_pcp_size(self.vllm_config)
+            if src_parallelism != pp_size * unit_pcp:
                 raise ValueError(
                     "Stage-3 pipeline producer transfer parallelism must "
                     f"equal PP * PCP size: parallelism={src_parallelism}, "
-                    f"pp_size={pp_size}, pcp_size={pcp_size}"
+                    f"pp_size={pp_size}, pcp_size={unit_pcp}"
                 )
-        elif src_parallelism != pcp_size * int(parallel_config.tensor_parallel_size):
+        elif src_parallelism != int(
+            parallel_config.prefill_context_parallel_size or 1
+        ) * int(parallel_config.tensor_parallel_size):
             raise ValueError(
                 "Stage-3 producer transfer parallelism must equal PCP * TP size: "
-                f"parallelism={src_parallelism}, pcp_size={pcp_size}"
+                f"parallelism={src_parallelism}, "
+                f"pcp_size={parallel_config.prefill_context_parallel_size}"
             )
         if src_data_replica_idx < 0:
             raise ValueError("Producer data-parallel rank must be non-negative")
@@ -2233,6 +2252,16 @@ class TPURaidenConnectorWorker:
             return
 
         topology = self._raiden_hybrid_admission_topology()
+        if (
+            self.is_producer
+            and not pcp_splits_tokens(self.vllm_config)
+            and int(self.vllm_config.parallel_config.prefill_context_parallel_size or 1)
+            > 1
+        ):
+            raise NotImplementedError(
+                "Stage-3 hybrid producer does not yet support whole-step PCP "
+                "with prefill_context_parallel_size > 1"
+            )
         head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
         if self.is_producer and head_geometry is not None:
             self._validate_gdn_transfer_geometry(head_geometry)
@@ -3321,7 +3350,8 @@ class TPURaidenConnectorWorker:
     def _gdn_head_geometry(self) -> GdnHeadGeometry:
         """Use the compute path's QK replication and V-head ownership."""
         parallel_config = self.vllm_config.parallel_config
-        degree = int(parallel_config.prefill_context_parallel_size or 1) * int(
+        # PCP splits GDN heads only where it splits tokens across PCP ranks.
+        degree = _token_pcp_size(self.vllm_config) * int(
             parallel_config.tensor_parallel_size or self.tp_size
         )
         return derive_gdn_head_geometry(
@@ -3448,6 +3478,15 @@ class TPURaidenConnectorWorker:
         facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
             raise RuntimeError("Stage-3 producer work unit is not registered")
+        if (
+            not pcp_splits_tokens(self.vllm_config)
+            and int(self.vllm_config.parallel_config.prefill_context_parallel_size or 1)
+            > 1
+        ):
+            raise NotImplementedError(
+                "Stage-3 producer block lowering does not yet support "
+                "whole-step PCP with prefill_context_parallel_size > 1"
+            )
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
         if transfer_rank < 0 or transfer_rank >= parallelism:
@@ -6230,7 +6269,8 @@ class TPURaidenConnectorWorker:
         # the same context axis, so one logical page spans all CP ranks.
         # Their supported configurations use at most one of PCP/DCP > 1.
         parallel = self.vllm_config.parallel_config
-        pcp_size = parallel.prefill_context_parallel_size
+        # A model that keeps whole steps under PCP addresses scheduler pages.
+        pcp_size = _token_pcp_size(self.vllm_config)
         dcp_size = parallel.decode_context_parallel_size
         if pcp_size > 1 and dcp_size > 1:
             raise ValueError(
