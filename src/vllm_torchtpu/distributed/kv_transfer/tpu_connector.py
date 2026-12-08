@@ -1726,7 +1726,8 @@ class TPURaidenConnectorScheduler:
         if isinstance(finish_params, dict) and bool(
             finish_params.get("_p_side_truncated")
         ):
-            # The producer already dropped one token; N-1 is already applied.
+            # The producer already stopped at the handoff prefix (N-1, or
+            # shorter when TPU_RAIDEN_HANDOFF_ALIGN_TOKENS is set).
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
             # computed_tokens, and any other value picks a different page
