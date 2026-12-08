@@ -91,6 +91,9 @@ built, so the decisions enter the compile cache key as `model:qwen3_5`
   tensor's largest magnitude. The kernel's f32 norm (XLA:CPU) and torch's
   differ in the last few bits, so a value next to a bf16 rounding tie can
   round one step apart on the two paths.
+- **In-graph RoPE:** with `tpu_rope_in_graph`, and in an export, whose rope
+  sweep drops `cos_sin_cache`, the bridge computes the rope rows from the
+  rope's in-graph spec, as the rope's own forward does.
 - **When a layer keeps the eager path:** the attention has no output gate,
   the rope is not NeoX style, the rope cache is narrower than the rotary
   dims, the rotary width is odd, the head dim is not a multiple of 128, or
