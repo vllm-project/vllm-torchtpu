@@ -485,6 +485,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HC_DECODE_FUSED_MAX_ROWS": env_str(
         "VLLM_TPU_HC_DECODE_FUSED_MAX_ROWS", ""
     ),
+    "VLLM_TPU_HC_DECODE_PREFER_FUSED": env_bool(
+        "VLLM_TPU_HC_DECODE_PREFER_FUSED", default=False
+    ),
     "VLLM_TPU_HC_PREFILL_COMBINE_MIX": env_bool("VLLM_TPU_HC_PREFILL_COMBINE_MIX"),
     "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
     "VLLM_TPU_HC_PREFILL_TILE": _env_hc_prefill_tile,

@@ -337,6 +337,7 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
         "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ",
         "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE",
         "TPU_STREAMIDX_SC2_OVERLAP",
+        "VLLM_TPU_HC_DECODE_PREFER_FUSED",
         "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT",
         "VLLM_TPU_QSA_UNION_LOCAL_TAKE",
         "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE",

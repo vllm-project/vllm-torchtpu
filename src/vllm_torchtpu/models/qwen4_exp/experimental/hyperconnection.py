@@ -42,6 +42,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy impor
 )
 
 from .kernels.hc_decode import (
+    MAX_TOKENS as DECODE_MAX_TOKENS,
+)
+from .kernels.hc_decode import (
     decode_fused_allows,
     decode_fused_max_rows,
     decode_tile_rows,
@@ -227,6 +230,7 @@ class GatedResidual(common_hc.GatedResidual):
         self._decode_combine_mix_op = None
         self._hcx_max_rows = decode_xla_max_rows()
         self._hcf_max_rows = decode_fused_max_rows()
+        self._decode_prefer_fused = bool(envs.VLLM_TPU_HC_DECODE_PREFER_FUSED)
 
         if (
             self.use_mix
@@ -421,6 +425,10 @@ class GatedResidual(common_hc.GatedResidual):
         inject_fold = bool(envs.TPU_QWEN4_HC_DECODE_INJECT_FOLD)
         w1_sched = envs.TPU_QWEN4_HC_DECODE_W1_SCHED == "1"
         up_t = bool(envs.TPU_QWEN4_HC_DECODE_UP_T)
+        if self._decode_prefer_fused and not wide and max_tile > 256:
+            # A 512-row single tile in hc_decode.py exceeds 56 MiB VMEM; two
+            # 256-row tiles fit under 51 MiB while wide=1 serves 512 directly.
+            max_tile = 256
         extra_kw: dict = {}
         if up_transposed:
             extra_kw["up_transposed"] = True
@@ -434,6 +442,8 @@ class GatedResidual(common_hc.GatedResidual):
             extra_kw["wide"] = wide
             if wide_min_rows:
                 extra_kw["wide_min_rows"] = wide_min_rows
+            if self._decode_prefer_fused:
+                extra_kw["wide_max_rows"] = DECODE_MAX_TOKENS
         if inject_fold:
             extra_kw["inject_fold"] = True
         if w1_sched:
@@ -672,8 +682,10 @@ class GatedResidual(common_hc.GatedResidual):
         if decode_token_tile(hyper_input.shape[0]) is None:
             return False
         if self._decode_mix_op is self._tpu_decode_mix_op:
-            if self.prefill_full_tile not in ("auto", 0) and self._use_prefill_mix(
-                hyper_input
+            if (
+                not self._decode_prefer_fused
+                and self.prefill_full_tile not in ("auto", 0)
+                and self._use_prefill_mix(hyper_input)
             ):
                 return False
             return _same_tpu_bf16(hyper_input, *self._decode_weights())

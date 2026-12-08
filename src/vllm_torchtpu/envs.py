@@ -375,6 +375,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
     TPU_QWEN4_HC_DECODE_UP_T: bool = False
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
+    VLLM_TPU_HC_DECODE_PREFER_FUSED: bool = False
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
@@ -2375,6 +2376,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Minimum token rows to engage HC wide decode kernel (0 = default MIN_TOKENS).
     "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
         "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
+    ),
+    # Keep fused decode HC kernels across all <= 512 decode buckets even when
+    # explicit prefill HC tiles (e.g. hc_prefill_full_tile=256) are configured.
+    "VLLM_TPU_HC_DECODE_PREFER_FUSED": env_bool(
+        "VLLM_TPU_HC_DECODE_PREFER_FUSED", default=False
     ),
     # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
