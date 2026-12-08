@@ -24,7 +24,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 
 # The op, built once outside torch.compile tracing (Dynamo traces through a
 # functools.cache wrapper and cannot build a jax_op inside a graph).

@@ -32,6 +32,7 @@ import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import token_id_logprobs
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -204,7 +205,11 @@ def step_eligible(
     """Whether the step's tokens are fully determined by the top tokens:
     every request greedy, no logprobs and no grammar, which needs the full
     logits to mask."""
-    if not input_batch.all_greedy or input_batch.max_num_logprobs is not None:
+    if (
+        not input_batch.all_greedy
+        or input_batch.max_num_logprobs is not None
+        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    ):
         return False
     for req_id in input_batch.req_ids:
         if req_id is None:

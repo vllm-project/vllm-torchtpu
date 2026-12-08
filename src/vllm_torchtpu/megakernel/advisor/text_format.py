@@ -148,10 +148,12 @@ def _format_gain_summary_lines(report: AdvisorReport) -> list[str]:
             if calibrated
             else "fused-scope device estimate"
         )
+        e2e_tag = "E2E " if report.step_floor_kind != "single" else ""
         lines.append(
-            f"{prefix}Fusion gain (estimate): "
+            f"{prefix}{e2e_tag}Fusion gain (estimate): "
             f"{_mapping_float(physics_gain_metric, 'value'):+.2f} us "
-            f"[{_gain_band_text(physics_gain_metric)}] | Dispatch Bubble Gain: "
+            f"[{_gain_band_text(physics_gain_metric)}] | "
+            f"{e2e_tag}Dispatch Bubble Gain: "
             f"{_mapping_float(dispatch_gain_metric, 'value'):+.2f} us "
             f"[basis: {basis}]"
         )
@@ -164,7 +166,7 @@ def _format_gain_summary_lines(report: AdvisorReport) -> list[str]:
     return lines
 
 
-def _format_scope_line(scope_est: ScopeEstimate) -> str:
+def _format_scope_line(scope_est: ScopeEstimate, *, unit_note: str = "") -> str:
     """Format one evaluated `ScopeEstimate` row for terminal output."""
     upper_us = max(scope_est.step_bound_us, scope_est.step_upper_us)
     critical_weight_clause = (
@@ -175,7 +177,7 @@ def _format_scope_line(scope_est: ScopeEstimate) -> str:
     ring = f"({scope_est.selected_dense_slots},{scope_est.selected_expert_slots})"
     return (
         f"  - {scope_est.scope:12s} "
-        f"[floor {scope_est.step_bound_us:7.1f} .. {upper_us:7.1f} us] "
+        f"[floor {scope_est.step_bound_us:7.1f} .. {upper_us:7.1f} us]{unit_note} "
         f"(Derated Achievable Step={scope_est.step_achievable_us:9.1f} us) "
         f"[rows/pass<={scope_est.max_vmem_tokens:4d}, "
         f"passes={scope_est.num_vmem_splits:2d}, "
@@ -239,6 +241,13 @@ def format_advisor_summary(
         else ""
     )
     layout_suffix = f" ({layout_source})" if layout_source else ""
+    scope_unit_note = (
+        " [1 stage]"
+        if advisor_report.step_floor_kind == "pipeline"
+        else (
+            " [1 microbatch]" if advisor_report.step_floor_kind == "microbatch" else ""
+        )
+    )
     lines = [
         (
             f"Model: {advisor_report.model} | Chip: {advisor_report.chip} | "
@@ -282,8 +291,42 @@ def format_advisor_summary(
             f"(T_ridge={advisor_report.ridge_tokens})"
         ),
         *_format_gain_summary_lines(advisor_report),
-        *(_format_scope_line(scope_est) for scope_est in advisor_report.scopes),
+        *(
+            _format_scope_line(scope_est, unit_note=scope_unit_note)
+            for scope_est in advisor_report.scopes
+        ),
     ]
+    step_metric = advisor_report.metrics.get("step_floor_us")
+    rec_scope = next(
+        (
+            scope_est
+            for scope_est in advisor_report.scopes
+            if scope_est.scope == advisor_report.recommended_scope
+        ),
+        None,
+    )
+    if step_metric is not None and rec_scope is not None:
+        e2e_lo = _mapping_float(step_metric, "value")
+        if e2e_lo > rec_scope.step_bound_us + 0.01:
+            band = step_metric.get("band")
+            band_hi = (
+                as_scalar_number(band[1])
+                if type(band) is list and len(band) >= MIN_PROVENANCE_BAND_LEN
+                else None
+            )
+            e2e_hi = e2e_lo if band_hi is None else band_hi
+            if advisor_report.step_floor_kind == "pipeline":
+                floor_label, unit_label = "End-to-End Pipeline Step Floor", "1 stage"
+            else:
+                floor_label, unit_label = (
+                    "End-to-End Microbatch Step Floor",
+                    "1 microbatch",
+                )
+            lines.append(
+                f"{floor_label}: {e2e_lo:.2f} us "
+                f"[{e2e_lo:.2f} .. {e2e_hi:.2f} us] "
+                f"(scope lines above are {unit_label})"
+            )
     if explain:
         lines.extend(_format_explain_lines(advisor_report))
     if unresolved and advisor_report.unresolved_assumptions:
@@ -404,22 +447,49 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
         f" [core={regime_entry.core_support}, "
         f"core_ready={regime_entry.core_ready_scope}]"
     )
+    step_metric = regime_entry.metrics.get("step_floor_us")
+    e2e_lo = _metric_float(
+        regime_entry.metrics, "step_floor_us", regime_entry.step_bound_us
+    )
+    if e2e_lo > regime_entry.step_bound_us + 0.01:
+        band = step_metric.get("band") if step_metric is not None else None
+        band_hi = (
+            as_scalar_number(band[1])
+            if type(band) is list and len(band) >= MIN_PROVENANCE_BAND_LEN
+            else None
+        )
+        e2e_hi = upper_us if band_hi is None else band_hi
+        if regime_entry.step_floor_kind == "pipeline":
+            unit_prefix, e2e_label = "1-Stage", "E2E Pipeline Floor"
+        else:
+            unit_prefix, e2e_label = "1-Microbatch", "E2E Microbatch Floor"
+        floor_label = (
+            f"{unit_prefix} Peak Floor Band=[{regime_entry.step_bound_us:.1f} .. "
+            f"{upper_us:.1f}] us | {e2e_label}=[{e2e_lo:.1f} .. {e2e_hi:.1f}]"
+        )
+        achievable_prefix = f"{unit_prefix} "
+        gain_prefix = "E2E "
+    else:
+        floor_label = (
+            f"Peak Floor Band=[{regime_entry.step_bound_us:.1f} .. {upper_us:.1f}]"
+        )
+        achievable_prefix = ""
+        gain_prefix = ""
     triage_lines = [
         (
-            f"  * {regime_entry.label}: Peak Floor Band="
-            f"[{regime_entry.step_bound_us:.1f} .. {upper_us:.1f}] "
+            f"  * {regime_entry.label}: {floor_label} "
             f"us (bind={regime_entry.binding_unit})"
             f"{core_tag}{oom_tag}{pool_overflow_tag}{invalid_tag}"
         ),
         (
-            f"    Derated Achievable=[{achievable_low_us:.1f} .. "
+            f"    {achievable_prefix}Derated Achievable=[{achievable_low_us:.1f} .. "
             f"{achievable_high_us:.1f}] us | "
-            f"Derated Achievable Step={achievable_low_us:.1f} us "
+            f"{achievable_prefix}Derated Achievable Step={achievable_low_us:.1f} us "
             f"({recommended_gain_pct:+.1f}% vs per_op)"
             f"{core_ready_note} | ring={_format_ring_pair(scope_dict)} | "
-            f"Fusion gain (estimate)={physics_gain_us:+.1f} us "
+            f"{gain_prefix}Fusion gain (estimate)={physics_gain_us:+.1f} us "
             f"({physics_gain_pct:+.1f}%; {gain_band_text}) | "
-            f"Dispatch Bubble Gain={dispatch_gain_us:+.1f} us"
+            f"{gain_prefix}Dispatch Bubble Gain={dispatch_gain_us:+.1f} us"
             f"{break_even_suffix}{low_gain_tag}"
         ),
     ]
@@ -556,6 +626,26 @@ def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) 
         f"{'Peak Floor Band (eta=1.0, us)':>29s} | "
         f"{'Core Blockers':{blocker_col_width}s}"
     )
+    scaled_entries = [
+        entry
+        for entry in sweep.regimes
+        if entry.step_floor_kind != "single"
+        and _metric_float(entry.metrics, "step_floor_us", entry.step_bound_us)
+        > entry.step_bound_us + 0.01
+    ]
+    scaled_notes: list[str] = []
+    if any(entry.step_floor_kind == "pipeline" for entry in scaled_entries):
+        scaled_notes.append(
+            "PP>1 rows list 1-stage floor in the table; see E2E Pipeline Floor in "
+            "Investment Triage and metrics['step_floor_us'] for full-pipeline "
+            "step latency."
+        )
+    if any(entry.step_floor_kind == "microbatch" for entry in scaled_entries):
+        scaled_notes.append(
+            "Multi-microbatch rows list 1-microbatch floor in the table; see E2E "
+            "Microbatch Floor in Investment Triage and metrics['step_floor_us'] for "
+            "full-step latency."
+        )
     lines = [
         *_format_sweep_header_lines(sweep),
         "",
@@ -576,6 +666,7 @@ def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) 
         ),
         "eta is the efficiency factor applied to peak hardware rates; "
         "eta=1.0 means peak rates.",
+        *scaled_notes,
     ]
     if sweep.regimes:
         lines.extend(
@@ -638,13 +729,16 @@ def format_layer_group_search(search: LayerGroupSearchReport) -> str:
         Formatted table comparing candidate `layer_group` partitions.
     """
     header = (
-        f"{'Partition':28s} | {'Calls':>5s} | {'Feasible':>8s} | "
+        f"{'Partition':28s} | {'Calls':>5s} | {'MoE Mode':15s} | {'Feasible':>8s} | "
         f"{'Peak Floor (us)':>15s} | {'Peak Upper (us)':>15s} | "
         f"{'Derated Achievable (us)':>23s}"
     )
+    is_pp = any(tok.startswith("PP") for tok in search.layout.split(" x "))
+    unit_suffix = " (E2E pipeline times)" if is_pp else ""
     lines = [
         f"=== Layer-Group Partition Search: {search.model} on {search.chip} "
-        f"({search.phase}, {search.layout}, active_tokens={search.active_tokens}) ===",
+        f"({search.phase}, {search.layout}, active_tokens={search.active_tokens})"
+        f"{unit_suffix} ===",
         *(
             (f"Measurements: {search.measurements_source}",)
             if search.measurements_source
@@ -652,7 +746,8 @@ def format_layer_group_search(search: LayerGroupSearchReport) -> str:
         ),
         f"Note: {search.note}",
         (
-            f"per_op baseline: bound={search.per_op_step_bound_us:.1f} us | "
+            f"per_op baseline{unit_suffix}: "
+            f"bound={search.per_op_step_bound_us:.1f} us | "
             f"achievable={search.per_op_step_achievable_us:.1f} us | "
             f"upper={search.per_op_step_upper_us:.1f} us"
         ),
@@ -660,6 +755,7 @@ def format_layer_group_search(search: LayerGroupSearchReport) -> str:
         "-" * len(header),
         *(
             f"{candidate.label:28s} | {candidate.num_groups:5d} | "
+            f"{candidate.moe_mode:15s} | "
             f"{('yes' if candidate.feasible else 'no'):>8s} | "
             f"{candidate.step_bound_us:15.1f} | {candidate.step_upper_us:15.1f} | "
             f"{candidate.step_achievable_us:23.1f}"

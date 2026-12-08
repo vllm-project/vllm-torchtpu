@@ -266,6 +266,58 @@ def test_helper_compile_decorator_replays_bound_method_across_starts(
     helper_cache.reset()
 
 
+def test_cached_helpers_keep_fast_dispatch_across_starts(tmp_path, monkeypatch):
+    """helper_compile compiles with tpu_compile. With the tpu_compile option
+    fast_compiled_call armed, a cached helper is called directly once Dynamo
+    has its entry, and a later start replays the graph the first one saved
+    under the same key, then calls it directly again."""
+    from vllm_torchtpu.compilation import fast_dispatch
+
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setattr(
+        tpu_compiler,
+        "compute_tpu_compilation_hash",
+        lambda config, *, include_kv=True: "tpu1",
+    )
+    fake = _install_fake_backend(monkeypatch)
+    custom_cache = tmp_path / "custom_cache"
+
+    @helper_cache.helper_compile("scale")
+    def scale(x: torch.Tensor) -> torch.Tensor:
+        return x * 2 + 1
+
+    assert not scale._fast_dispatch_state["disabled"]
+    x = torch.zeros(2, 4)
+
+    def start():
+        helper_cache.reset()
+        helper_cache.configure(_make_config(cache_dir=str(custom_cache)))
+        torch._dynamo.reset()
+        before = list(fast_dispatch._STATS)
+        outs = [scale(x) for _ in range(3)]
+        fast, slow = (a - b for a, b in zip(fast_dispatch._STATS, before))
+        assert outs[1] == outs[0] and outs[2] == outs[0]
+        return fast, slow
+
+    fast_dispatch.configure(fast=True)
+    try:
+        # The first call goes through Dynamo, which compiles and saves the
+        # graph through the helper cache; the next two run it directly.
+        assert start() == (2, 1)
+        assert len(fake.compiled) == 1
+        assert len(fake.replayed) == 1
+        # A later start replays the saved graph instead of compiling it.
+        assert start() == (2, 1)
+        assert len(fake.compiled) == 1
+        assert len(fake.replayed) == 2
+        (digest,) = os.listdir(custom_cache / "tpu_helper_cache")
+        saved = custom_cache / "tpu_helper_cache" / digest / "rank_0_0" / "scale"
+        assert len(os.listdir(saved)) == 1
+    finally:
+        fast_dispatch.configure(fast=False)
+        helper_cache.reset()
+
+
 def test_helper_compile_cache_switch_and_worker_gate(monkeypatch):
     """additional_config.helper_compile_cache defaults to False, rejects non-bools,
     and gates helper_cache.configure alongside VLLM_DISABLE_COMPILE_CACHE."""
