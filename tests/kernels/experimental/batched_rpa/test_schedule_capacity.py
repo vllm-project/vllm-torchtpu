@@ -42,6 +42,7 @@ def _stand_in(
     pages=2050,
     ub=128,
     scope=configs.AttentionScope.FULL,
+    window=None,
 ):
     serve = SimpleNamespace(
         num_seqs=num_seqs,
@@ -53,7 +54,7 @@ def _stand_in(
     )
     return SimpleNamespace(
         serve=serve,
-        model=SimpleNamespace(causal=True),
+        model=SimpleNamespace(causal=True, sliding_window=window),
         mode=mode,
         bq_sz=bq,
         bkv_sz=bkv,
@@ -93,6 +94,81 @@ def test_the_worst_case_counts_no_more_sequences_than_tokens(scope, batch, chunk
     sequences with a token; the others schedule no step."""
     cfgs = _stand_in(configs.RpaCase.DECODE, 256, 64, 4, 4096, batch, scope=scope)
     assert configs.worst_case_schedule_chunks(cfgs) == chunks
+
+
+def test_a_sliding_window_bounds_the_kv_blocks_of_every_q_block():
+    """256 DECODE sequences of 131,072 tokens (128-token pages) under a
+    1,024-token window, 512-token KV blocks, 8 lanes and 384 steps per chunk:
+    each 1-token q block visits at most cdiv(1024 + 1 - 2, 512) + 1 = 3 KV
+    blocks, so 96 steps fill 1 chunk; the block table bound gives 22."""
+    args = (configs.RpaCase.DECODE, 256, 256, 1, 512, 8)
+    shape = dict(pages=1024, ub=384)
+    no_window = _stand_in(*args, **shape)
+    assert configs.worst_case_schedule_chunks(no_window) == 22
+    window = _stand_in(*args, **shape, window=1024)
+    assert configs.worst_case_schedule_chunks(window) == 1
+
+
+def test_a_window_bound_q_block_gets_a_schedule_for_all_its_steps(monkeypatch):
+    """Runs the schedule kernel in Pallas TPU interpret mode on TPU7x's chip
+    info: 48 DECODE sequences of 4 new tokens under a 127-token window with
+    128-token KV blocks, each placed so that its q block visits
+    cdiv(127 + 4 - 2, 128) + 1 = 3 KV blocks, the most a window allows. The
+    schedule is sized by the worst case alone, in 128-step chunks: 144 steps
+    take 2 chunks, all scheduled. A window bound one block short gives 1
+    chunk, and the steps past it are dropped."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    num_seqs, q_len, window, blk, page, pages_per_seq = 48, 4, 127, 128, 16, 512
+    serve = configs.ServingConfigs(
+        num_seqs=num_seqs,
+        page_size=page,
+        total_q_tokens=num_seqs * q_len,
+        num_page_indices=num_seqs * pages_per_seq,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.bfloat16),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        decode_query_size=q_len,
+        # Size the schedule by the worst case alone, in chunks of the fewest
+        # steps (one lane group).
+        max_schedule_size_multiplier=1,
+        smem_fraction_limit_for_schedule_generation=1e-3,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=q_len, bq_c_sz=q_len, bkv_sz=blk, batch_size=1),
+        model=configs.ModelConfigs(
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_dim=128,
+            mask_value=-1e30,
+            sm_scale=1.0,
+            soft_cap=None,
+            sliding_window=window,
+        ),
+        serve=serve,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=64 << 20,
+    )
+    assert cfgs.max_steps_ub == 128
+    # Sequence i's new tokens start at 128 * (i + 1) + 125: they end in the
+    # next KV block, and the first one's window starts at the last token of
+    # the block before, so the q block visits 3 KV blocks.
+    cache = blk * np.arange(1, num_seqs + 1) + blk - 3
+    steps = 3 * num_seqs
+    i32 = lambda x: jnp.asarray(x, jnp.int32)  # noqa: E731
+    out = schedule.generate_rpa_metadata(
+        i32(np.arange(num_seqs + 1) * q_len),  # cu_q_lens
+        i32(cache),  # q_offsets: the new tokens follow the cache
+        i32(cache),  # kv_cache_lens
+        i32(np.full(num_seqs, q_len)),  # kv_new_lens
+        i32([num_seqs, num_seqs, num_seqs]),  # distribution: all DECODE
+        jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),  # page_indices
+        cfgs,
+        interpret=pltpu.InterpretParams(),
+    )
+    assert int(jax.device_get(out.actual_steps)[0]) == steps
+    assert configs.worst_case_schedule_chunks(cfgs) == 2
 
 
 @pytest.mark.parametrize(

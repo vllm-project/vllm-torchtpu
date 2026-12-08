@@ -230,8 +230,9 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     q block of each sequence paired with every KV block it can visit. That is
     every block of a full block table, except in the new-token pass
     (NEW_TOKENS_ONLY), which visits only the blocks of the sequence's new
-    tokens; under context parallelism those are global positions, so they
-    can span more blocks than the rank-local block table holds."""
+    tokens (under context parallelism those are global positions, so they
+    can span more blocks than the rank-local block table holds), and except
+    under a sliding window, which bounds the blocks of every q block."""
     # A sequence without new tokens has no q block (schedule.py's seq_loop),
     # so a call of total_q_tokens tokens has at most that many sequences
     # with one, whatever num_seqs its bucket pads to.
@@ -242,6 +243,21 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     extra_q_blocks = 0
     if cfgs.mode != RpaCase.DECODE:
         extra_q_blocks = cfgs.serve.total_q_tokens // cfgs.bq_sz
+    # Under a sliding window a causal q block visits only the KV blocks from
+    # its first query's window start to its last query (schedule.py's
+    # q_loop): a span of sliding_window + bq - 1 tokens, which touches at
+    # most cdiv(sliding_window + bq - 2, bkv) + 1 blocks.
+    window_kv_blocks = None
+    if cfgs.model.causal and cfgs.model.sliding_window is not None:
+        window_kv_blocks = (
+            pl.cdiv(cfgs.model.sliding_window + cfgs.bq_sz - 2, cfgs.bkv_sz) + 1
+        )
+
+    def capped(kv_blocks: int) -> int:
+        if window_kv_blocks is None:
+            return kv_blocks
+        return min(kv_blocks, window_kv_blocks)
+
     if cfgs.serve.attention_scope == AttentionScope.NEW_TOKENS_ONLY:
         # The j-th q block of a sequence visits the KV blocks from the one
         # holding the sequence's first new token to the one holding the q
@@ -249,14 +265,14 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
         # them. visits grows with j, so the worst case puts every q block
         # past the sequences' first ones in one sequence.
         def visits(j: int) -> int:
-            return pl.cdiv((j + 1) * cfgs.bq_sz - 1, cfgs.bkv_sz) + 1
+            return capped(pl.cdiv((j + 1) * cfgs.bq_sz - 1, cfgs.bkv_sz) + 1)
 
         pairs = active_seqs * visits(0)
         pairs += sum(visits(j) for j in range(1, extra_q_blocks + 1))
     else:
         kv_tokens = cfgs.serve.pages_per_seq * cfgs.serve.page_size
         q_blocks = active_seqs + extra_q_blocks
-        pairs = q_blocks * pl.cdiv(kv_tokens, cfgs.bkv_sz)
+        pairs = q_blocks * capped(pl.cdiv(kv_tokens, cfgs.bkv_sz))
     steps = pl.cdiv(pairs, cfgs.batch_size)
     return pl.cdiv(steps, cfgs.max_steps_ub)
 
