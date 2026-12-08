@@ -209,7 +209,7 @@ def test_a_dcp_new_token_pass_gets_a_schedule_for_all_its_steps(monkeypatch):
         dtype_q=jnp.dtype(jnp.bfloat16),
         dtype_kv=jnp.dtype(jnp.bfloat16),
         dtype_out=jnp.dtype(jnp.bfloat16),
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
         cp_group_size=cp,
         attention_scope=configs.AttentionScope.NEW_TOKENS_ONLY,
         return_lse=True,
