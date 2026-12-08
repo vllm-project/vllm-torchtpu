@@ -922,6 +922,17 @@ if _KERNEL_MERGE_MIN_CANDIDATES != 64:
         _KERNEL_MERGE_MIN_CANDIDATES,
     )
 _MERGE_BLOCK_TOKENS = 256
+# Steps of `_TRANSPOSED_ROWS` up to this many tokens merge as one row block of
+# whole transposed tiles: the call's cost follows its padded rows, so T=192
+# no longer takes the lane-major kernel (15.0 -> 5.0 us standalone) and 288..384
+# pad to 384 rows, not 512 (8.5 -> 6.5 us).
+_MERGE_ONE_BLOCK_MAX_TOKENS = 512
+
+
+def _merge_block_tokens(num_tokens: int) -> int:
+    if _TRANSPOSED_ROWS <= num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS:
+        return -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+    return min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
 
 
 def merge_head_candidates(
@@ -935,7 +946,7 @@ def merge_head_candidates(
     if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
         rows = candidates.reshape(dcp, num_tokens * num_heads, 2 * topk)
         return merge_candidates(rows, topk).reshape(num_tokens, num_heads, topk)
-    block_t = min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
+    block_t = _merge_block_tokens(num_tokens)
     pad = -num_tokens % block_t
     c = jnp.pad(candidates, ((0, 0), (0, pad), (0, 0)))
     kernel = _merge_kernel_t if block_t % _TRANSPOSED_ROWS == 0 else _merge_kernel
