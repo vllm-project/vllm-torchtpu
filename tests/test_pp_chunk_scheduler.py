@@ -15,13 +15,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from vllm.config import ModelConfig
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
-from tests.test_srpt_prefill_scheduler import (
-    MODEL,
+from tests.scheduler_test_utils import (
     _build_real_scheduler,
+    _local_model_config,
     _make_real_request,
 )
 from vllm_torchtpu.core import pp_chunk_scheduler
@@ -567,27 +566,27 @@ def test_a_padded_last_prompt_token_is_cut_back_to_the_prompt_end():
 
 
 @pytest.fixture(scope="module")
-def opt_model_config():
-    return ModelConfig(model=MODEL, dtype="float16", seed=42, max_model_len=2048)
+def model_config(tmp_path_factory):
+    return _local_model_config(tmp_path_factory)
 
 
 def test_the_real_waiting_loop_schedules_a_last_prompt_token_without_padding(
-    opt_model_config,
+    model_config,
 ):
-    """vLLM's own waiting loop on a real scheduler (the SRPT tests' builder)
-    with a speculative draft: a waiting request with one prompt token left
-    after its 48-token prefix hit arrives padded to 1 + num_spec_tokens
-    rows. A pipeline runs the draft over the prompt only and refuses verify
-    steps, so the chunk ends at the prompt and vLLM drops the padding: one
-    token, no speculative rows."""
+    """vLLM's own waiting loop on a real scheduler with a speculative draft:
+    a waiting request with one prompt token left after its 48-token prefix
+    hit arrives padded to 1 + num_spec_tokens rows. A pipeline runs the
+    draft over the prompt only and refuses verify steps, so the chunk ends at
+    the prompt and vLLM drops the padding: one token, no speculative rows."""
     scheduler, hasher = _build_real_scheduler(
-        opt_model_config,
+        model_config,
         scheduler_cls=TpuPipelineChunkScheduler,
         num_blocks=64,
         max_num_seqs=4,
         max_num_batched_tokens=64,
     )
-    # A pipeline engine with a one-token draft (as the MTP prefill legs run).
+    # The one-token draft vLLM pads by. This is a one-stage scheduler on
+    # CPU, not a pipeline producer.
     scheduler.num_spec_tokens = 1
     shared = list(range(500, 548))
     seed = _make_real_request("seed", 48, hasher, shared_prefix=shared)
