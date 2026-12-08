@@ -118,12 +118,13 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ### MoE reference parity
 
-RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on two independent `--additional-config` settings, each of which changes one rounding point:
+RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on three independent `--additional-config` settings, each of which changes one rounding point:
 
 - `"tpu_moe_topk_weights_float32": true` keeps the top-k routing weights and the expert combine of the grouped-matmul MoE path (`fused_moe_gmm`) in `float32` instead of the activation dtype. The `FUSED_MOE_DECODE_KERNEL` and `USE_MOE_TP_DECODE_KERNEL` kernels round the weights to `bfloat16`, so they are not used for MoE layers while it is set. It replaces the removed `TPU_MOE_TOPK_WEIGHTS_FLOAT32` environment variable; startup fails if that variable is still set.
 - `"tpu_moe_silu_bf16": true` rounds the `gmm_v2`-fused SwiGLU `gate`, `up`, and `silu(gate)` to `bfloat16`, as upstream `SiluAndMul` does. It applies only to the `silu` activation: other activations, and the clamped SiLU of DeepSeek-V4 MXFP4 layers (`silu_and_mul_with_clamp`), keep `float32` intermediates. SiLU layers then run on `gmm_v2`, so the v2 fused EP (`USE_MOE_FUSED_EP_KERNEL`), `FUSED_MOE_DECODE_KERNEL`, `USE_MOE_TP_DECODE_KERNEL`, and `TPU_MOE_DENSE_EXPERT_THRESHOLD` paths are not used for them, and `MOE_FUSED_EP_KERNEL_IMPL=adaptive` fails at startup.
+- `"tpu_moe_router_fp32_accum": true` accumulates `GateLinear` router logits in `float32` for gates with a `bfloat16` weight, no bias, the plain `UnquantizedLinearMethod`, and `float32` output, matching upstream's cuBLAS tier on CUDA instead of returning `bfloat16` values cast to `float32`. This can change top-k expert picks (DeepSeek-V4, Gemma 4 MoE, GLM-5.2, and `latent_moe` models build such gates), so it stays off until per-model evals show it is safe. Gates with another linear method and `float32` output keep the stock path and log a warning once.
 
-Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
+All three are off by default; set `"tpu_moe_topk_weights_float32"` and `"tpu_moe_silu_bf16"` (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding, and add `"tpu_moe_router_fp32_accum": true` for `float32`-accumulated `bfloat16` router logits.
 
 ---
 
