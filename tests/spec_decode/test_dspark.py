@@ -104,7 +104,6 @@ def test_bonus_anchor_keeps_dflash_layout():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("draft_sample_method", "probabilistic"),
         ("dspark_draft_topk", 8),
     ],
 )
@@ -122,6 +121,20 @@ def test_warns_on_unsupported_drafting_options(field, value):
     assert p.block_size == 4
     log.warning.assert_called_once()
     assert "does not support" in log.warning.call_args.args[0]
+
+
+def test_probabilistic_drafting_is_honored():
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_proposer(
+            {
+                "dspark_noise_token_id": 7,
+                "dspark_block_size": 4,
+                **_LAYER_IDS,
+            },
+            draft_sample_method="probabilistic",
+        )
+    assert p.probabilistic
+    log.warning.assert_not_called()
 
 
 @pytest.mark.parametrize(
