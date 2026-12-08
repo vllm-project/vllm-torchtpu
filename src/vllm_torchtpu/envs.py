@@ -373,6 +373,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_unit_float(env_name: str, default: float) -> Callable[[], float]:
+    """Fraction knob in ``[0, 1]``."""
+    parse = env_nonnegative_float(env_name, default)
+
+    def _get_unit_float_env() -> float:
+        value = parse()
+        if value > 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be in [0, 1]."
+            )
+        return value
+
+    return _get_unit_float_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -1326,11 +1341,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PIN_WAITING_PREFIX": env_bool(
         "VLLM_TPU_PIN_WAITING_PREFIX", default=False
     ),
-    "VLLM_TPU_PIN_WAITING_MAX_FRAC": lambda: float(
-        os.getenv("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.35") or "0.35"
+    # Max fraction of the KV block pool that waiting-prefix pins may hold;
+    # must be in [0, 1]. Default 0.35.
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
     ),
-    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": lambda: float(
-        os.getenv("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.25") or "0.25"
+    # Minimum fraction of the KV block pool kept free for active scheduling
+    # (pins are released latest-queued first to maintain it); must be in [0, 1].
+    # Default 0.25.
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
