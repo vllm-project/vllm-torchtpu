@@ -136,17 +136,26 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     merges them itself (`_merge_parts`, ahead of the barrier) instead of
 #     the XLA `msa_dcp.split_merge` between the lane exchange and the call:
 #     the same candidates, so bitwise. Not with ai / cs (`takes_parts`).
+#   pes (with pair; off without it): early send under "pair" ("et"'s sends,
+#     which pair mode drops): each tile's partial rows of the partner's heads
+#     and its lse row go to the partner as soon as `_pair_loop` stores them
+#     (a pair's two tiles after their one store, a tile run alone after its
+#     own write), under the later tiles' attention, not after the whole
+#     attention; the same copies and semaphores as "et" (the last tiles' on
+#     4, 5). No head split ("es"' `row_split` does not run with pair). The
+#     same values: bitwise against pair without it.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
-    "one", "pv1", "g32", "ip",
+    "one", "pv1", "g32", "ip", "pes",
 )
 
 
-# Items that do not run with "pair" (its own group loop: no early-send hook,
-# and its first table-row copies do not adopt "rp"'s entry windows, which then
-# stay unwaited: a semaphore left nonzero at exit, j-2f9c4c80) and "cs"
-# (scores in; tested without pair, and one 128-row block at most).
+# Items that do not run with "pair" (its own group loop: "es"' head split does
+# not run there and "et"'s sends take "pes" instead; its first table-row copies
+# do not adopt "rp"'s entry windows, which then stay unwaited: a semaphore
+# left nonzero at exit, j-2f9c4c80) and "cs" (scores in; tested without pair,
+# and one 128-row block at most).
 _NOT_WITH_PAIR = ("es", "et", "rp", "cs")
 CS_MAX_TOKENS = 128
 _G32_PAGES = 32
@@ -398,6 +407,8 @@ def _kernel_packed(
     three ``[T, 1]`` scratch refs last that the words are split into.
     `rows_ahead` ("rp"): the scalar prefetch also holds, from word 4, the
     table word of each table-row ring slot's early window copy (-1 none)."""
+    if kwargs.pop("stage_build", False):  # the last 3 scratch: `_body`'s `stage`
+        kwargs["stage"], refs = refs[-3:], refs[:-3]
     if kwargs.pop("parts_build", False):  # the last scratch: `_merge_parts`'
         kwargs["merge_ref"], refs = refs[-1], refs[:-1]
     if from_scores is not None:  # "cs": the scores in, the local top-k here
@@ -466,7 +477,10 @@ def _kernel(
     only for selection "return". `rows`: the page table is the input after
     `base_ref` (HBM), not a scalar prefetch, and the last three scratch refs
     are the table-row ring (rows, semaphores, windows). `parts_build`: the
-    last scratch ref is `_merge_parts`' (after those)."""
+    last scratch ref is `_merge_parts`' (after those); `stage_build`: the
+    last three are `_body`'s `stage` (after all)."""
+    if kwargs.pop("stage_build", False):
+        kwargs["stage"], refs = refs[-3:], refs[:-3]
     if kwargs.pop("parts_build", False):  # the last scratch: `_merge_parts`'
         kwargs["merge_ref"], refs = refs[-1], refs[:-1]
     if rows:
@@ -551,6 +565,7 @@ def _body(
     async_in=None,
     cand_fill=None,
     merge_ref=None,  # VMEM [2, parts * topk, >= T] f32 (`_merge_parts`)
+    stage=None,  # interpret "pes": VMEM [Hl, T, D], [1, tiles, 1, 2 Hl Bq] f32, SMEM [tiles]
     levers: frozenset = frozenset(),
     pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
     step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
@@ -763,8 +778,12 @@ def _body(
             rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
             late = tile >= split
             o_sem, lse_sem = jnp.where(late, 4, 2), jnp.where(late, 5, 3)
+            src_o = part_o.at[mine_heads if _MUTATE_ES else theirs, rows]
+            src_lse = part_lse.at[:, pl.ds(tile, 1)]
+            if stage is not None:  # the rows the write hook saw
+                src_o, src_lse = stage[0].at[:, rows], stage[1].at[:, pl.ds(tile, 1)]
             _remote(
-                part_o.at[mine_heads if _MUTATE_ES else theirs, rows],
+                src_o,
                 recv_o.at[:, rows],
                 send_sem.at[o_sem],
                 recv_sem.at[o_sem],
@@ -773,7 +792,7 @@ def _body(
                 interpret,
             ).start()
             _remote(
-                part_lse.at[:, pl.ds(tile, 1)],
+                src_lse,
                 recv_lse.at[:, pl.ds(tile, 1)],
                 send_sem.at[lse_sem],
                 recv_sem.at[lse_sem],
@@ -794,6 +813,22 @@ def _body(
         # ranks: they cannot sit in a branch one rank skips (a padding
         # tile's). The same per-tile copies run after the attention.
         attn_write = None
+    if interpret and stage is not None and on_write is not None:
+        # "pes" (CPU interpret): the write hook (`_pair_loop`'s) copies the
+        # rows a send would read into `stage` and counts the tile; the
+        # sends after the attention read `stage`, so a hook that ran before
+        # its tile's store (or not at all) changes the output, and each
+        # tile's count must be 1 at exit.
+        stage_o, stage_lse, stage_n = stage
+        for t in range(tiles):
+            stage_n[t] = 0
+
+        def attn_write(tile, part, parts):
+            if parts == 1 or part == 0:
+                rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
+                stage_o[:, rows] = part_o.at[theirs][:, rows]
+                stage_lse[:, pl.ds(tile, 1)] = part_lse[:, pl.ds(tile, 1)]
+                stage_n[tile] = stage_n[tile] + 1
 
     def attend(first_copies=""):
         """The attention body; `first_copies` "start" only starts the first
@@ -847,9 +882,13 @@ def _body(
         part_lse[...] = jnp.zeros_like(part_lse)
     else:
         attend("started" if early_copies else "")
-    if on_write is not None and attn_write is None:
+    if on_write is not None and (attn_write is None or stage is not None):
         for t in range(tiles):
             send_tile(t)
+    if stage is not None and on_write is not None:
+        jax.debug.callback(
+            _hooked_once, jnp.stack([stage[2][t] for t in range(tiles)])
+        )
 
     # 4. The partner's heads' partial and every LSE go to the partner (the
     # earlier tiles' and the last ones' on their own semaphores).
@@ -976,6 +1015,15 @@ def _body(
             for idx in itertools.product(*(range(n) for n in ref.shape)):
                 vals.append(pl.semaphore_read(ref.at[idx]))
         jax.debug.callback(_sems_at_exit, jnp.stack(vals))
+
+
+def _hooked_once(counts):
+    """Test hook ("pes", interpret): the write hook ran once per tile."""
+    import numpy as np
+
+    counts = np.asarray(counts)
+    if (counts != 1).any():
+        raise AssertionError(f"write hook calls per tile: {counts.tolist()}")
 
 
 def _sems_at_exit(vals):
@@ -1191,6 +1239,18 @@ def fused_attend_and_merge(
         if parts_build
         else []
     )
+    tile_send = ("et" in opt or ("pes" in opt and pair)) and "es" not in opt
+    # "pes" in the CPU interpreter: the write hook's rows (`_body` `stage`).
+    stage_build = interpret and pair and tile_send and "noxout" not in probes
+    stage_scratch = (
+        [
+            pltpu.VMEM((num_heads, num_tokens, head_dim), jnp.float32),
+            pltpu.VMEM((1, tiles, 1, rows), jnp.float32),
+            pltpu.SMEM((tiles,), jnp.int32),
+        ]
+        if stage_build
+        else []
+    )
     if packed:
         num_sp = 1 if stream_rows else 2
         in_specs = (
@@ -1268,6 +1328,7 @@ def fused_attend_and_merge(
             *rows_scratch,
             *pk_scratch,
             *parts_scratch,
+            *stage_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -1296,7 +1357,8 @@ def fused_attend_and_merge(
             pair=pair,
             merge_t="mt" in opt,
             **({"early_send": True} if "es" in opt else {}),
-            **({"tile_send": True} if "et" in opt and "es" not in opt else {}),
+            **({"tile_send": True} if tile_send else {}),
+            **({"stage_build": True} if stage_build else {}),
             **({"static_head": True} if "sh" in opt else {}),
             **({"union_sub": True} if "wu" in opt else {}),
             **({"probes": probes} if probes else {}),

@@ -162,6 +162,9 @@ _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 _FP4_PREFETCH = 2
 # Page copies a group's start loop issues per iteration (`_kernel`).
 _START_UNROLL = 4
+# Tests: `_pair_loop` calls `on_write` for a pair before its store (a fault
+# the fused DCP call's interpret-mode check must catch).
+_MUTATE_PAIR_WRITE = False
 _LOG2_E = math.log2(math.e)
 _LN_2 = math.log(2.0)
 
@@ -758,7 +761,8 @@ def _kernel(
 
     `on_write` ``(tile, part, parts)``: called after a tile's output and lse
     rows of query-head part `part` of `parts` are stored (the fused DCP
-    call starts the partner's copy of them there).
+    call starts the partner's copy of them there); with `pair`, a pair's two
+    tiles' after their one store (`_pair_loop`).
 
     `rows_prefetched` (with `table_rows`): an SMEM ref of one table word per
     ring slot, where the caller already started a window copy into that
@@ -1219,7 +1223,7 @@ def _kernel(
         def write(out, lse, part=0, parts=1):
             """Rows of query-head part `part` of `parts` (all heads by default)."""
             _write(out, lse, part, parts)
-            if on_write is not None:
+            if on_write is not None and sink is None:  # `_pair_loop` calls it after its store
                 on_write(msa_attention._meta_tile(meta, groups_per_tile), part, parts)
 
         def _write(out, lse, part=0, parts=1):
@@ -2030,6 +2034,7 @@ def _kernel(
             if table_rows is None
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
+        **({"on_write": on_write} if on_write is not None else {}),
     )
 
 
@@ -2037,7 +2042,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None,
+    group_head, o_ref, rows=None, on_write=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2057,7 +2062,10 @@ def _pair_loop(
     call's start, group ``g + 2``'s when group ``g``'s page copies start
     (after they read their own rows), so every group's rows are in flight
     for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots."""
+    same: the same pages into the same slots.
+
+    `on_write` (`_kernel`'s): a pair's two tiles' after their one store;
+    the groups run one by one call it from their own `write`."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
@@ -2167,6 +2175,14 @@ def _pair_loop(
         block_q = o_ref.shape[1] // tiles_per_step
         rows = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
 
+        def written():
+            tile = b * tiles_per_step + 2 * i
+            on_write(tile, 0, 1)
+            on_write(tile + 1, 0, 1)
+
+        if on_write is not None and _MUTATE_PAIR_WRITE:
+            written()
+
         def store():
             o_ref[:, rows, :] = jnp.concatenate(
                 [outs[0].pop(), outs[1].pop()], axis=1
@@ -2189,6 +2205,8 @@ def _pair_loop(
             gb.empty()
             store()
 
+        if on_write is not None and not _MUTATE_PAIR_WRITE:
+            written()  # one of the branches above stored both tiles
         return carry
 
     if tiles_per_step % 2:  # no pairs in a step

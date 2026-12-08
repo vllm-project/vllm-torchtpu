@@ -219,6 +219,51 @@ def test_fused_merges_earlier_tiles_first(kind, modes):
     _run(kind, _T96, "8", "0", modes)
 
 
+_SERVED_PAIR = "pair+rows+mt+rls+one+pv1+g32"
+_PAIR_BITWISE = "pair+rows+mt+rls+one"
+# T96 (11 requests and a padding tile), T16 (two requests), T48 (6 requests).
+_PAIR_STEPS = [
+    (_T96, "8"),
+    ("6000,2600", "0"),
+    (",".join(str(2000 + 700 * i) for i in range(6)), "0"),
+]
+
+
+def _pair_item_modes(item):
+    """Served pair options (pv1 / g32: close to the unfused call) and the
+    bitwise ones, each with `item`: bit for bit the same options without it,
+    every DMA semaphore 0 at exit."""
+    return [
+        f"shared,maxfree,close,checksems,pps128,opt={_SERVED_PAIR}+{item},vs={_SERVED_PAIR}",
+        f"shared,maxfree,checksems,pps128,opt={_PAIR_BITWISE}+{item},vs={_PAIR_BITWISE}",
+    ]
+
+
+@pytest.mark.parametrize("ctx,pad", _PAIR_STEPS)
+@pytest.mark.parametrize("modes", _pair_item_modes("pes"))
+def test_fused_pair_early_send(ctx, pad, modes):
+    """fused_opt "pes": under "pair" each tile's partner rows and lse row go
+    to the partner from `_pair_loop`'s write hook (here, CPU interpret: the
+    hook stages the rows the sends then read, once per tile): fused ==
+    unfused bit for bit (pv1 / g32: close), == pair without "pes" bit for
+    bit, every DMA semaphore 0 at exit."""
+    _run("fp4", ctx, pad, "0", modes)
+
+
+def test_fused_pair_early_send_hook_before_store_detected():
+    """A `_pair_loop` write hook ahead of its pair's store sends stale rows:
+    the "pes" interpret check changes the output."""
+    _run("fp4", _T96, "8", "0", f"maxfree,pps128,opt={_PAIR_BITWISE}+pes,mutpes")
+
+
+def test_fused_opt_pair_items_gate():
+    """"pes" runs with "pair"; the served string is unchanged."""
+    e = msa_dcp_fused.effective_opt
+    assert e(96, _SERVED_PAIR + "+pes") == set(_SERVED_PAIR.split("+")) | {"pes"}
+    assert "et" not in e(96, _SERVED_PAIR + "+et")  # still dropped under pair
+    assert e(96, _SERVED_PAIR) == set(_SERVED_PAIR.split("+"))
+
+
 def test_eligible():
     e = msa_dcp_fused.eligible
     assert e(8, 32, dcp=2, kv_heads=1)
@@ -326,6 +371,24 @@ def test_fused_opt_parse():
 def test_compiles_for_tpu7x(kind, tokens):
     """Mosaic lowers the fused call at the served shapes (TP 8: 8 query heads
     per rank, top-16, 128-token blocks) within its 32 MiB VMEM limit."""
+    _compile_tpu7x(kind, tokens)
+
+
+@pytest.mark.parametrize(
+    "opt",
+    [
+        _SERVED_PAIR,
+        _SERVED_PAIR + "+pes",
+    ],
+)
+@pytest.mark.parametrize("tokens", [16, 48, 96, 128, 192])
+def test_compiles_for_tpu7x_pair_items(opt, tokens, monkeypatch):
+    """The served pair options with "pes" lower for tpu7x (4-bit)."""
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, opt)
+    _compile_tpu7x("fp4", tokens)
+
+
+def _compile_tpu7x(kind, tokens):
     import jax
     import jax.numpy as jnp
     import numpy as np
