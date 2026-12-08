@@ -145,6 +145,7 @@ def _hook_config(**overrides) -> SimpleNamespace:
             cp_kv_cache_interleave_size=values["cp_kv_cache_interleave_size"],
         ),
         speculative_config=values["speculative_config"],
+        kv_transfer_config=None,
         scheduler_config=SimpleNamespace(
             disable_hybrid_kv_cache_manager=values["disable_hybrid_kv_cache_manager"]
         ),
