@@ -243,14 +243,26 @@ def compose_by_request_count(
     return _merge([(n, variants[n]) for n in ns], index_lines)
 
 
-def compose_by_selector(variants: Sequence[str], selector: str) -> str:
+def compose_by_selector(
+    variants: Sequence[str],
+    selector: str,
+    *,
+    selector_args: Sequence[int] | None = None,
+) -> str:
     """Merges `variants` (MLIR texts whose `@main` share one signature) into
     one module whose `@main` runs variant `i`, where `i` is the i32 scalar that
-    `selector`'s `@main` returns for the same arguments, clamped to the
-    variants. TorchTPU cannot lower `torch.cond`, so a sampler with a cheaper
-    path for some batches is lowered once per path and chosen here."""
+    `selector`'s `@main` returns for the same arguments (or the subset given by
+    `selector_args`), clamped to the variants. TorchTPU cannot lower `torch.cond`,
+    so a graph with a cheaper path for some batches is lowered once per path and
+    chosen here."""
     sel = _Main(selector)
-    if sel.arg_types != _Main(variants[-1]).arg_types:
+    main_arg_types = _Main(variants[-1]).arg_types
+    expected_arg_types = (
+        main_arg_types
+        if selector_args is None
+        else [main_arg_types[i] for i in selector_args]
+    )
+    if sel.arg_types != expected_arg_types:
         raise ValueError("selector has another @main argument list")
     if len(sel.ret_types) != 1:
         raise ValueError("selector must return one i32 scalar")
@@ -258,7 +270,9 @@ def compose_by_selector(variants: Sequence[str], selector: str) -> str:
     i32 = "tensor<i32>"
 
     def index_lines(names: list[str], types: list[str]) -> list[str]:
-        call = f"({', '.join(names)}) : ({', '.join(types)}) -> ({sel_type})"
+        sel_names = names if selector_args is None else [names[i] for i in selector_args]
+        sel_types = types if selector_args is None else [types[i] for i in selector_args]
+        call = f"({', '.join(sel_names)}) : ({', '.join(sel_types)}) -> ({sel_type})"
         if sel_type == i32:
             lines = [f"    %sel = func.call @branch_sel{call}"]
         else:
