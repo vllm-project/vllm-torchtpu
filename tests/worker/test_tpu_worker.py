@@ -1347,17 +1347,31 @@ class TestRaidenRLWeightSync:
         return cfg, worker
 
     def test_load_model_creates_weight_transfer_engine_from_factory(self):
+        from vllm.config.weight_transfer import WeightTransferConfig
+        from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+
+        from vllm_torchtpu.platforms import tpu_platform
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            RAIDEN_WEIGHT_TRANSFER_BACKEND,
             RaidenWeightTransferEngine,
         )
 
         cfg, worker = self._make_raiden_worker(tp_size=1, with_engine=False)
-        from vllm.config.weight_transfer import WeightTransferConfig
-
         cfg.weight_transfer_config = WeightTransferConfig(backend="raiden")
         worker.devices = [torch.device("cpu")]
 
+        # Simulate a freshly spawned worker process where check_and_update_config()
+        # only ran in the parent driver/EngineCore process.
+        fresh_registry = {
+            k: v
+            for k, v in WeightTransferEngineFactory._registry.items()
+            if k != RAIDEN_WEIGHT_TRANSFER_BACKEND
+        }
         with (
+            patch.object(
+                tpu_platform, "_tpu_weight_transfer_engines_registered", False
+            ),
+            patch.object(WeightTransferEngineFactory, "_registry", fresh_registry),
             patch("vllm_torchtpu.patch_registry.apply"),
             patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap"),
             patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),

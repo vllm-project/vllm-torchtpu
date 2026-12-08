@@ -1014,6 +1014,13 @@ class TPUWorker(WorkerBase):
         if weight_transfer_config is not None:
             from vllm.distributed.weight_transfer import WeightTransferEngineFactory
 
+            from vllm_torchtpu.platforms.tpu_platform import (
+                _register_tpu_weight_transfer_engines,
+            )
+
+            # Spawned worker processes do not re-run check_and_update_config(),
+            # so ensure TPU engines are registered in this process's factory.
+            _register_tpu_weight_transfer_engines()
             wt_device = self.devices[0] if self.devices else torch.device("tpu")
             self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
                 weight_transfer_config,
