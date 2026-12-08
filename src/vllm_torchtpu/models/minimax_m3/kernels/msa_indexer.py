@@ -298,6 +298,15 @@ class DecodeOpt(NamedTuple):
     # per score vreg, selected into the group's 128-lane output block
     # (`_fold_maxima_lanes`) instead of `_maxima_t`'s relayout.
     lanes: bool = False
+    # With `lanes` and without `defer`: each page scored against the unpaired
+    # query tile (`_chunk_lanes_unpaired`), no zero half in the contraction.
+    unpair: bool = False
+    # One kernel body for all ring slots (the slot a traced index), as K20 "ds".
+    dyn_slot: bool = False
+    # Ahead-group descriptors issued per page pair (0: over the first
+    # `_DMA_ISSUE_CHUNKS` chunks); fewer spread the scalar issue work over
+    # more of the body's matmuls.
+    per_pair: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -424,6 +433,12 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(defer=True)
         elif item == "lanes":
             opt = opt._replace(lanes=True)
+        elif item == "unpair":
+            opt = opt._replace(unpair=True)
+        elif item == "ds":
+            opt = opt._replace(dyn_slot=True)
+        elif item.startswith("pp") and item[2:].isdigit() and int(item[2:]) >= 1:
+            opt = opt._replace(per_pair=int(item[2:]))
         elif item in ("tm", "tm8"):
             opt = opt._replace(token_scores=16 if item == "tm" else 8)
         elif item.startswith("tail") and item[4:] in ("4", "8", "16"):
@@ -439,7 +454,7 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s.",
+            "defer=%s lanes=%s unpair=%s ds=%s pp=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -451,6 +466,9 @@ def decode_opt() -> DecodeOpt:
             opt.token_scores,
             opt.defer,
             opt.lanes,
+            opt.unpair,
+            opt.dyn_slot,
+            opt.per_pair,
         )
     return opt
 
@@ -582,15 +600,22 @@ def _chunk_maxima_t(
     reduce=True,
     lanes_acc=None,
     lane_base=0,
+    paired=True,
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
     is ``2 Bq`` rows rather than ``chunk * S / 2``. A folded 4-bit page's
     per-token scales are a lane vector (the page's last word row), applied by
     a sublane broadcast. `issue(j)` runs among the keys of page pair ``j``.
+    With `paired` False, `q_pair` is the plain ``[Bq, D]`` tile and folded
+    pages are scored into `lanes_acc` by `_chunk_lanes_unpaired`.
     """
     rows = buf.shape[1]
     half = chunk // 2
+    if not paired:
+        return _chunk_lanes_unpaired(
+            q_pair, buf, first, chunk, issue, lanes_acc, lane_base, dtype
+        )
     block_q = q_pair.shape[0] // 2
     keys, scale_rows = [], [[], []]
     for j in range(half):
@@ -633,6 +658,37 @@ def _chunk_maxima_t(
     if lanes_acc is not None:
         return _fold_maxima_lanes(lanes_acc, s, half, page_size, base=lane_base)
     return _maxima_t(s, half, page_size)
+
+
+def _chunk_lanes_unpaired(q, buf, first, chunk, issue, acc, lane_base, dtype):
+    """`_chunk_maxima_t` of folded pages against the unpaired ``[Bq, D]``
+    query: ``q @ [k_0 | ... | k_n]^T``, a contraction of ``D`` with each
+    page's keys as their own MXU columns, rather than two pages per row
+    against the paired query, half of whose contraction is zeros (the same
+    products and f32 sums). Each page's maxima go into lane ``lane_base + p``
+    of `acc` (`_fold_maxima_lanes`)."""
+    rows = buf.shape[1]
+    keys, scales = [], []
+    for p in range(chunk):
+        if p % 2 == 0:
+            issue(p // 2)
+        keys.append(_transposed_keys(buf, first + p, None, dtype, True, False))
+        s = pltpu.bitcast(buf[first + p, rows - 1 :], jnp.float32)  # [1, S]
+        # Stale VMEM past the request's end, unwritten slots: scale 0.
+        scales.append(jnp.where(jnp.isfinite(s), s, 0.0))
+    page_size = keys[0].shape[0]
+    s = jax.lax.dot_general(
+        q,
+        jnp.concatenate(keys, axis=0),
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )  # [Bq, chunk * S]
+    s = s * jnp.concatenate(scales, axis=1)
+    lane = jax.lax.broadcasted_iota(jnp.int32, acc.shape, 1)
+    for p in range(chunk):
+        col = jnp.max(s[:, p * page_size : (p + 1) * page_size], axis=1, keepdims=True)
+        acc = jnp.where(lane == lane_base + p, col, acc)
+    return acc
 
 
 def _maxima_t(s, half, page_size) -> jax.Array:
@@ -761,6 +817,7 @@ def _kernel_v3(
     unpaired=False,
     max_chunk=0,
     dyn_slot=False,
+    issue_per_pair=0,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -928,6 +985,9 @@ def _kernel_v3(
     # late: both slower, benches j-9956cd34 / j-2e0b290e).
     issue_chunks = min(_DMA_ISSUE_CHUNKS, num_chunks)
     per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
+    if issue_per_pair:
+        # At least enough per pair that every chunk's pairs issue the group.
+        per_pair = max(issue_per_pair, -(-pages_per_step // (num_chunks * (chunk // 2))))
 
     def score_chunk(
         slot,
@@ -977,6 +1037,7 @@ def _kernel_v3(
                 reduce=not deferred,
                 lanes_acc=None if deferred else acc,
                 lane_base=first,
+                paired=not unpaired,
             )  # [Bq, size]
             if acc is not None and not deferred:
                 return m  # the group's [Bq, pages_per_step] block so far
@@ -1140,7 +1201,7 @@ def _kernel_v3(
         counts = list(range(1, num_chunks + 1))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
-    if dyn_slot and not defer and not lane_maxima:
+    if dyn_slot and not defer:
         # One body for all ring slots (the slot a traced index): per-slot
         # bodies x counts (x full) grow the kernel's code past the
         # instruction overlays the grid steps can keep resident.
@@ -1510,6 +1571,13 @@ def _class_scores(
                 + ring
                 + (16 << 20),
             )
+        lane_maxima = (
+            dopt.lanes
+            and token_major
+            and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q)
+        )
+        # The unpaired lane scores take folded pages and reduce every chunk.
+        lane_unpair = dopt.unpair and lane_maxima and folded and not dopt.defer
         v3_options = dict(
             transposed=token_major,
             # fp8 x fp8 only for fp8 / 4-bit pages (keys exact in fp8).
@@ -1522,12 +1590,11 @@ def _class_scores(
             every_count=dopt.every_count,
             token_scores=dopt.token_scores,
             defer=dopt.defer,
-            lane_maxima=dopt.lanes
-            and token_major
-            and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
-            unpaired=popt.unpair,
+            lane_maxima=lane_maxima,
+            unpaired=popt.unpair or lane_unpair,
             max_chunk=popt.chunk,
-            dyn_slot="ds" in k20,
+            dyn_slot="ds" in k20 or dopt.dyn_slot,
+            issue_per_pair=dopt.per_pair,
         )
         ring_scratch = [
             pltpu.VMEM(

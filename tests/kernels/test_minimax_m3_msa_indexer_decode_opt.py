@@ -1,5 +1,5 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes: the decode (token-major, transposed) block_scores tiles give
+defer / lanes / unpair / ds / pp<N>: the decode (token-major, transposed) block_scores tiles give
 the same bits as the default kernel on a folded 4-bit index cache (Pallas
 interpret mode)."""
 
@@ -43,10 +43,10 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
     return args, cu
 
 
-def _run(monkeypatch, spec, args, lower=False):
+def _run(monkeypatch, spec, args, lower=False, index_heads=1):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", spec)
     jax.clear_caches()
-    opts = msa.block_score_options(1)
+    opts = msa.block_score_options(index_heads)
     f = jax.jit(
         functools.partial(
             msa_indexer.block_scores.__wrapped__, interpret=True, fp8_q=False, **opts
@@ -80,6 +80,10 @@ CTX = [128 * 300 + 5, 128 * 150, 128 * 33 + 1, 128 * 130, 128 * 470 + 77]
         "noclamp,lanes,defer",
         "noclamp,lanes,full",
         "lanes,defer,counts",
+        "noclamp,lanes,unpair",
+        "noclamp,lanes,unpair,ds,pp3,counts",
+        "noclamp,lanes,ds",
+        "noclamp,lanes,pp2",
     ],
 )
 def test_decode_opt_same_bits(monkeypatch, spec):
@@ -95,12 +99,35 @@ def test_decode_opt_same_bits(monkeypatch, spec):
     )
 
 
+@pytest.mark.parametrize("spec", ["noclamp,lanes,unpair,ds,pp3,counts"])
+def test_decode_opt_same_bits_folded_heads(monkeypatch, spec):
+    """32-row tiles: 4 index heads folded per request (DCP 8 decode)."""
+    ctx = CTX[:3]
+    args, cu = _case(5, ctx, 6, 471)
+    q = jnp.repeat(args[0], 4, axis=0) * jnp.tile(
+        jnp.array([1.0, -0.5, 0.25, 2.0], jnp.bfloat16), len(ctx) * 8
+    )[:, None, None]
+    cu4 = 4 * cu
+    args = (q, *args[1:4], jnp.asarray(cu4), args[5])
+    base = _valid(_run(monkeypatch, "noclamp,lanes", args, index_heads=4), cu4, ctx)
+    got = _valid(_run(monkeypatch, spec, args, index_heads=4), cu4, ctx)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+
+
 def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp,full,counts,tail16"
     )
     o = msa_indexer.decode_opt()
     assert (o.noclamp, o.full, o.every_count, o.tail) == (True, True, True, 16)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "lanes,unpair,ds,pp3")
+    o = msa_indexer.decode_opt()
+    assert (o.lanes, o.unpair, o.dyn_slot, o.per_pair) == (True, True, True, 3)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pp0")
+    with pytest.raises(ValueError):
+        msa_indexer.decode_opt()
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "tail5")
     with pytest.raises(ValueError):
         msa_indexer.decode_opt()
