@@ -762,12 +762,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert policy is not None and self._block_pool is not None
         queue = self._block_pool.free_block_queue
         picked: dict[str, set[int]] = {}
+        if not self._wb_owners:
+            return picked
+        # Runs every step over the whole window: keep the loop to locals.
+        holders_of = self._wb_owners.get
+        tail = queue.fake_free_list_tail
         block = queue.fake_free_list_head.next_free_block
         for _ in range(policy.window_blocks):
-            if block is None or block is queue.fake_free_list_tail:
+            if block is None or block is tail:
                 break
-            for req_id in self._wb_owners.get(block.block_id, ()):
-                picked.setdefault(req_id, set()).add(block.block_id)
+            holders = holders_of(block.block_id)
+            if holders:
+                for req_id in holders:
+                    picked.setdefault(req_id, set()).add(block.block_id)
             block = block.next_free_block
         return picked
 
