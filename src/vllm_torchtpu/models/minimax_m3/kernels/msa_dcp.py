@@ -1067,13 +1067,16 @@ def merge_head_candidates(
 _MAX_PICK_ROWS = 1024
 
 
-def _pick_rows(block_q: int, transposed: bool) -> dict:
+def _pick_rows(block_q: int, transposed: bool, num_cols: int) -> dict:
     """`local_candidates`' `block_rows` for a tile class of `block_q`-row
-    tiles: a whole tile per row block for pretransposed classes whose tiles
-    hold whole multiples of the default block, else the default."""
+    tiles over `num_cols` score columns: a whole tile per row block for
+    pretransposed classes whose tiles hold whole multiples of the default
+    block, while the streamed pick's two f32 column buffers fit in half
+    its VMEM limit; else the default."""
     default = msa_select.DEFAULT_BLOCK_ROWS
+    fits = 2 * num_cols * block_q * 4 <= msa_select._VMEM_LIMIT_BYTES // 2
     if transposed and block_q % default == 0 and default < block_q <= _MAX_PICK_ROWS:
-        return {"block_rows": block_q}
+        return {"block_rows": block_q} if fits else {}
     return {}
 
 
@@ -1154,6 +1157,8 @@ def _class_candidates(
         scores = scored.scores
         in_group = contextlib.nullcontext()
         if group is not None:
+            # `scores` is the scoring kernel's own output: the annotation
+            # lands on the kernel call.
             scores = xla_metadata.set_xla_metadata(scores, _scheduling_group_id=group)
             in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
         with in_group:
@@ -1161,7 +1166,7 @@ def _class_candidates(
                 scores if transposed else scores[:, None, :],
                 col_pos,
                 live_rows=scored.num_tiles * block_q,
-                **_pick_rows(block_q, transposed),
+                **_pick_rows(block_q, transposed, scores.shape[0]),
             )
         # A token's G rows are consecutive in every tile (tiles start at
         # multiples of _ROW_ALIGN rows), so its picks move as one row of G

@@ -1490,12 +1490,16 @@ def _get_msa_dcp_fp4_op(
         write_hm_op = _get_msa_dcp_write_op(
             dcp, suffix, True, scale_row0=scale_row0, head_major=True
         )
-    # Each layer's own indexer ops (`prepare_layer`), whose scheduling group
-    # ids differ between the layers of a program.
+    # Under the SparseCore page exchange, each layer's own indexer ops
+    # (`prepare_layer`), whose scheduling group ids differ between the
+    # layers of a program; the shared ops otherwise (nothing to group).
     layer_indexed_ops: dict[int, tuple] = {}
 
     def prepare_layer(layer_id: int) -> None:
-        if indexed_op is not None:
+        replicas = kv_head_replicas
+        if indexed_op is not None and msa_dcp_heads.exchange_sc(
+            replicas, msa_dcp_heads.exchange_direct(replicas)
+        ):
             layer_indexed_ops[layer_id] = indexed_ops(group=layer_id + 1)
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
@@ -1563,10 +1567,8 @@ def _get_msa_dcp_fp4_op(
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
-        indexed, indexed_hm = (
-            layer_indexed_ops[layer_id]
-            if layer_id is not None and indexed_op is not None
-            else (indexed_op, indexed_hm_op)
+        indexed, indexed_hm = layer_indexed_ops.get(
+            layer_id, (indexed_op, indexed_hm_op)
         )
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
