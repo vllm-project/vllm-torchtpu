@@ -1022,6 +1022,34 @@ def _get_msa_dcp_write_op(
             msa_fp4.k29_route(
                 "kvhm", False, k.shape, "token-major write (reuse layer or T % replicas)"
             )
+        return _write_fp4(
+            k,
+            v,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            q,
+        )
+
+    def _write_fp4(
+        k,
+        v,
+        index_k,
+        kv_cache,
+        index_cache,
+        scale_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        q,
+        kv_head_major=None,
+    ):
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1034,6 +1062,7 @@ def _get_msa_dcp_write_op(
             rank=dcp_rank,
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            kv_head_major=kv_head_major,
         )
         return (
             kv_cache,
@@ -1056,7 +1085,7 @@ def _get_msa_dcp_write_op(
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         msa_fp4.k29_route("kvhm", True, kvq.shape)
         k, v, _ = split_head_major_kv(kvq)
-        return _write_fp4_jax(
+        return _write_fp4(
             k,
             v,
             index_k,
@@ -1068,6 +1097,7 @@ def _get_msa_dcp_write_op(
             query_start_loc,
             dcp_rank,
             q,
+            kv_head_major=kvq,
         )
 
     if fp4 and head_major:

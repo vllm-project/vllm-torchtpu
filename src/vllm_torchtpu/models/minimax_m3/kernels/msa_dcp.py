@@ -1166,10 +1166,11 @@ def _write_tokens(
     *,
     max_num_seqs: int,
     interpret: bool,
+    kv_head_major: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Write a step's K/V rows and index keys at their owner `pages`
-    (4-bit caches with `scale_cache`): ``(kv_cache, index_cache,
-    scale_cache)``."""
+    (4-bit caches with `scale_cache`; `kv_head_major` as `msa.write_fp4`):
+    ``(kv_cache, index_cache, scale_cache)``."""
     if scale_cache is not None:
         return msa.write_fp4(
             kv_cache,
@@ -1181,6 +1182,7 @@ def _write_tokens(
             pages,
             pos,
             max_num_seqs=max_num_seqs,
+            kv_head_major=kv_head_major,
             interpret=interpret,
         )
     kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
@@ -1208,11 +1210,13 @@ def msa_write_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    kv_head_major: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """The writes of `msa_write_and_candidates_dcp` alone, the same cache
     bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
     over a Full layer's selection, so it scores nothing). Returns
-    ``(kv_cache, index_cache[, scale_cache])``."""
+    ``(kv_cache, index_cache[, scale_cache])``; `kv_head_major` as
+    `msa.write_fp4`."""
     num_tokens = k.shape[0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
@@ -1239,6 +1243,7 @@ def msa_write_dcp(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        kv_head_major=kv_head_major,
     )
     if scale_cache is None:
         return kv_cache, index_cache

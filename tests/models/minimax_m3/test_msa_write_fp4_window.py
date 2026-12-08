@@ -140,3 +140,17 @@ def test_window_write_fault_caught():
                         max_num_seqs=2, interpret=True)  # fmt: skip
     with pytest.raises(AssertionError):
         _assert_same(ref, got)
+
+
+def test_window_write_from_group_gather():
+    """`write_fp4` with `kv_head_major`: K and V read at lanes 0 / 128 of one
+    head-major [G, T, 3D] group gather, the same bytes as the XLA path."""
+    heads = 4
+    rng = np.random.default_rng(11)
+    caches, (k, v, ik), pages, pos = _case(rng, heads, [700, 324], [60, 2000])
+    iq = jnp.asarray(rng.standard_normal(k.shape), jnp.bfloat16)
+    kvq = jnp.concatenate([k, v, iq], axis=-1).transpose(1, 0, 2)
+    kw = dict(max_num_seqs=3, interpret=True)
+    ref = msa.write_fp4_xla(*caches, k, v, ik, pages, pos, **kw)
+    got = msa.write_fp4(*caches, k, v, ik, pages, pos, kv_head_major=kvq, **kw)
+    _assert_same(ref, got)
