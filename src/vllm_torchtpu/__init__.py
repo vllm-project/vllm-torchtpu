@@ -846,7 +846,6 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import model_features, patch_registry, tpu_info
-    from vllm_torchtpu.kv_group_size import apply_model_kv_group_size_rule
 
     # Before the engine-core patches: some install only for the features the
     # served model directory turns on (model_features).
@@ -854,7 +853,6 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     model_features.configure(vllm_config)
     tpu_info.configure_num_chips(vllm_config)
     patch_registry.apply("engine_core", vllm_config=vllm_config)
-    apply_model_kv_group_size_rule(kwargs.get("vllm_config"))
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
