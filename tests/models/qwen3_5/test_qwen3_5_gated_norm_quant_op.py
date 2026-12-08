@@ -253,8 +253,9 @@ def test_fused_gated_norm_and_out_proj_match_norm_then_linear(
     make_gdn_attention, host_ops, monkeypatch
 ):
     """The layer flattens z before the hook, so a 3D z (the pooled PCP op's)
-    and a 2D z (the input projection's) take the same path, and that path
-    runs the kernel's op."""
+    and a 2D z (the input projection's) take the same path. That path runs
+    the kernel's op, and out_proj contracts its rows with the pre-quantized
+    matmul, never the quantizing one."""
     attention = _loaded_gdn(make_gdn_attention, host_ops)
     core, z = _gdn_outputs(attention)
     want = attention._apply_output_projection(core, z, core.shape[0])
@@ -268,6 +269,22 @@ def test_fused_gated_norm_and_out_proj_match_norm_then_linear(
         return norm_quant_op(*args)
 
     monkeypatch.setitem(gated_norm_quant_op._norm_quant_ops, eps, counted)
+    matmuls = []
+    prequant_matmul = fp8_linear_op._ops["matmul"]
+    quantizing_matmul = linear_common._get_quantized_matmul_op()
+
+    def counted_prequant(*args):
+        matmuls.append("pre-quantized")
+        return prequant_matmul(*args)
+
+    def counted_quantizing(*args):
+        matmuls.append("quantizing")
+        return quantizing_matmul(*args)
+
+    monkeypatch.setitem(fp8_linear_op._ops, "matmul", counted_prequant)
+    monkeypatch.setattr(
+        linear_common, "_quantized_matmul_kernel_op", counted_quantizing
+    )
     got_3d = attention._apply_output_projection(core, z, core.shape[0])
     # With 32 value heads (4096 columns) the default tiles at 16 rows or more
     # never meet the 2D-gate kernel's block rule, so the 2D gate is reshaped
@@ -286,6 +303,10 @@ def test_fused_gated_norm_and_out_proj_match_norm_then_linear(
     # attribute the layer does not read would leave RMSNormGated running,
     # with the same output and nothing else failing.
     assert calls == [core.shape, core.shape]
+    # out_proj took the kernel's rows as they are. An FP8 linear that
+    # dequantized and re-quantized them would give the same output while
+    # redoing the quantization the kernel exists to remove.
+    assert matmuls == ["pre-quantized", "pre-quantized"]
 
 
 def test_out_proj_all_reduces_the_fused_rows_under_tp(

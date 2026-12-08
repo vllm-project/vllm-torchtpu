@@ -393,6 +393,62 @@ class TestTpuCompilerCache:
             "fused_qk_norm_rope": True,
         }
 
+    @pytest.mark.parametrize("gdn_first", [False, True], ids=["qk_first", "gdn_first"])
+    def test_both_qwen3_5_patches_register_one_factor(self, monkeypatch, gdn_first):
+        """The q/k norm + rope patch and the GDN patch both register
+        hooks.fused_kernel_cache_factors under "qwen3_5". Run in one process
+        in either order, the second registration is a no-op, even after the
+        hash, and the key holds both kernels' decisions."""
+        from vllm.model_executor.model_loader import base_loader
+        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.models.qwen3_5 import hooks
+
+        # Both patches wrap something process-wide: undo that after the test.
+        for name in ("__init__", "_project_qkv_gate"):
+            monkeypatch.setattr(
+                Qwen3NextAttention, name, getattr(Qwen3NextAttention, name)
+            )
+        monkeypatch.setattr(
+            base_loader,
+            "process_weights_after_loading",
+            base_loader.process_weights_after_loading,
+        )
+        monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+        monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+        # A validation entry's decode leg (TP8 + DCP4), where both rules hold.
+        config = self._config(
+            architecture="Qwen3_5MoeForConditionalGeneration",
+            kv_role="kv_consumer",
+            tp=8,
+            dcp=4,
+        )
+        patches = [
+            hooks.maybe_install_fused_qk_norm_rope,
+            hooks.maybe_install_fused_gdn_norm_quant,
+        ]
+        if gdn_first:
+            patches.reverse()
+
+        assert patches[0](config.model_config) is None
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            key = compute_tpu_compilation_hash(config)
+            assert patches[1](config.model_config) is None
+            assert compute_tpu_compilation_hash(config) == key
+
+        assert tpu_compiler._MODEL_ENV_FACTORS["qwen3_5"] is (
+            hooks.fused_kernel_cache_factors
+        )
+        assert tpu_compiler._model_env_factors(config)["model:qwen3_5"] == {
+            "fused_gdn_norm_quant": True,
+            "fused_qk_norm_rope": True,
+        }
+
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without
         changing the config, so an executable traced with one value must not
