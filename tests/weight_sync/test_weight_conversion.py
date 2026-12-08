@@ -570,6 +570,34 @@ def test_passthrough_default_float_dtype_batched_concat_split_and_tmp_isolation(
     with pytest.raises(ValueError, match="duplicate target key"):
         invert_manifest(m_fanout)
 
+    # 6. Bare "__tmp__:" key is rejected even when produced then consumed.
+    m_bare_tmp = _m(
+        [
+            {"source_keys": ["a"], "target_keys": ["__tmp__:"], "ops": []},
+            {"source_keys": ["__tmp__:"], "target_keys": ["b"], "ops": []},
+        ]
+    )
+    with pytest.raises(ValueError, match="invalid manifest key"):
+        validate_manifest(m_bare_tmp)
+
+    # 7. tied_keys overwrites an existing target in out, and tied_dst in
+    # src_weights does not pass through when src_k is dropped.
+    m_tied_overwrite = _m(
+        [
+            {"source_keys": ["a_src"], "target_keys": ["a"], "ops": []},
+            {"source_keys": ["b_src"], "target_keys": ["b"], "ops": []},
+        ],
+        tied_keys=[["a", "b"]],
+    )
+    a_val = torch.ones(2, 2, dtype=torch.float32)
+    b_val = torch.full((2, 2), 9.0, dtype=torch.float32)
+    out_tied = execute_manifest(m_tied_overwrite, {"a_src": a_val, "b_src": b_val})
+    assert torch.equal(out_tied["b"], a_val)
+
+    m_tied_dropped = _m([], tied_keys=[["a", "b"]], dropped_keys=["a"])
+    out_dropped = execute_manifest(m_tied_dropped, {"a": a_val, "b": b_val})
+    assert "a" not in out_dropped and "b" not in out_dropped
+
 
 def test_runtime_mismatches_raise_errors() -> None:
     t = torch.zeros(4, 4, dtype=torch.float32)
@@ -587,6 +615,16 @@ def test_runtime_mismatches_raise_errors() -> None:
         execute_manifest(
             _op_m({"concat": {"axis": 0, "sizes": [2, 4]}}, ["a", "b"], ["c"]),
             {"a": t, "b": t},
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        execute_manifest(
+            _op_m({"concat": {"axis": 0, "sizes": [4, 4]}}, ["a", "b", "c"], ["d"]),
+            {"a": t, "b": t, "c": t},
+        )
+    with pytest.raises(ValueError, match="rank"):
+        execute_manifest(
+            _op_m({"concat": {"axis": 0, "sizes": [4, 4]}}, ["a", "b"], ["c"]),
+            {"a": t, "b": torch.zeros(4, dtype=torch.float32)},
         )
     with pytest.raises(ValueError, match="axis"):
         execute_manifest(_op_m({"pad": {"axis": 5, "sizes": [0, 1]}}), {"a": t})
