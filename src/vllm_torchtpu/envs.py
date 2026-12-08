@@ -1317,14 +1317,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Lossy. Host-only.
     "VLLM_TPU_OFFLOAD_FP4": env_bool("VLLM_TPU_OFFLOAD_FP4", default=False),
     # HBM staging slots per main-KV region for VLLM_TPU_OFFLOAD_FP4 (one FP4 page each).
-    "VLLM_TPU_OFFLOAD_FP4_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_SLOTS", 256),
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS": env_nonnegative_int(
+        "VLLM_TPU_OFFLOAD_FP4_SLOTS", 256
+    ),
     # With VLLM_TPU_OFFLOAD_FP4: the GDN state classes (gdn-*) keep MXFP4 on the host
     # too, quantized from the pages' FP32 state words (13% of the page). Lossy:
     # the recurrent state resumes from the dequantized values. Host-only.
     "VLLM_TPU_OFFLOAD_FP4_GDN": env_bool("VLLM_TPU_OFFLOAD_FP4_GDN", default=False),
     # HBM staging slots per GDN region for VLLM_TPU_OFFLOAD_FP4_GDN (0: as
     # VLLM_TPU_OFFLOAD_FP4_SLOTS).
-    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS", 0),
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS": env_nonnegative_int(
+        "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS", 0
+    ),
     # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
     # report "divergent local hybrid hits", so the local prefix hit is the
     # attention groups' cached run even when HBM keeps no recurrent-state

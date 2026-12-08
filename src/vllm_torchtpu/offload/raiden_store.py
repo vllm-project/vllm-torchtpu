@@ -4179,11 +4179,15 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.tier_plan = self._build_tier_plan(
                 config, vllm_config, int(cpu_bytes_to_use)
             )
-        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS or envs.VLLM_TPU_OFFLOAD_FP4:
+        elif (
+            envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS
+            or envs.VLLM_TPU_OFFLOAD_FP4
+            or envs.VLLM_TPU_OFFLOAD_FP4_GDN
+        ):
             raise ValueError(
-                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS and "
-                "VLLM_TPU_OFFLOAD_FP4 are modes of the host tier classes and "
-                "need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS, "
+                "VLLM_TPU_OFFLOAD_FP4, and VLLM_TPU_OFFLOAD_FP4_GDN are modes of "
+                "the host tier classes and need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
             )
 
         self._manager: OffloadingManager | None = None
@@ -4227,6 +4231,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 refused.append(
                     "VLLM_TPU_OFFLOAD_FP4 without the victim policy "
                     "(VLLM_TPU_OFFLOAD_TIER_POLICY=victim)"
+                )
+            if envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC:
+                refused.append(
+                    "VLLM_TPU_OFFLOAD_VICTIM_ASYNC with VLLM_TPU_OFFLOAD_FP4"
                 )
         elif envs.VLLM_TPU_OFFLOAD_FP4_GDN:
             refused.append("VLLM_TPU_OFFLOAD_FP4_GDN without VLLM_TPU_OFFLOAD_FP4")

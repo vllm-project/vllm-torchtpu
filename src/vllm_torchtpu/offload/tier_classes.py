@@ -500,6 +500,9 @@ class TieredOffloadingManager(OffloadingManager):
     def fp4_free_by_kind(self) -> dict[str, int]:
         return {kind: pool.free for kind, pool in self._fp4_pools.items()}
 
+    def fp4_total_by_kind(self) -> dict[str, int]:
+        return {kind: pool.total for kind, pool in self._fp4_pools.items()}
+
     def _fp4_count(self, name: str, kind: str, n: int) -> None:
         self.fp4_counts[name + ("" if kind == "main" else f"_{kind}")] += n
 

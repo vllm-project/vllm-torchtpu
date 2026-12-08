@@ -156,6 +156,18 @@ def test_transcoder_validation_routing_and_hbm_estimate(monkeypatch):
     ) + 1 * 64 * fp4.fp4_gdn_page_bytes(3_276_800)
     assert fp4.estimate_staging_hbm_bytes(cfg) == expected
 
+    # configured_slot_layout rejects slot counts below the largest warmup bucket.
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_FP4_SLOTS", "32")
+    with pytest.raises(ValueError, match="VLLM_TPU_OFFLOAD_FP4_SLOTS"):
+        fp4.configured_slot_layout()
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_FP4_SLOTS", "128")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS", "16")
+    with pytest.raises(ValueError, match="VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS"):
+        fp4.configured_slot_layout()
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_FP4_SLOTS", "-5")
+    with pytest.raises(ValueError, match="must be >= 0"):
+        fp4.configured_slot_layout()
+
 
 def test_slot_pool():
     pool = fp4.SlotPool(4)
@@ -171,7 +183,8 @@ def test_slot_pool():
 @pytest.mark.tpu_test
 def test_pallas_page_dma_helpers():
     rng = np.random.default_rng(7)
-    raw = rng.integers(0, 256, size=(6, 64, 4, 256), dtype=np.uint8)
+    # 128 rows with tile=64 exercises >= 2 tiles per page in page_gather_u8.
+    raw = rng.integers(0, 256, size=(6, 128, 4, 256), dtype=np.uint8)
     src = lax.bitcast_convert_type(jnp.asarray(raw), jnp.float8_e4m3fn)
     ids = jnp.asarray([4, 1, 5], dtype=jnp.int32)
 
@@ -187,7 +200,7 @@ def test_pallas_page_dma_helpers():
         raw[[4, 1, 5]].reshape(-1, 4, 256),
     )
 
-    target = jnp.zeros((6, 64, 4, 256), dtype=jnp.uint8)
+    target = jnp.zeros((6, 128, 4, 256), dtype=jnp.uint8)
     vals = jnp.asarray(raw[:3])
     dst = jnp.asarray([5, 2, 0], dtype=jnp.int32)
     scattered = np.asarray(fp4.page_scatter(target, vals, dst))

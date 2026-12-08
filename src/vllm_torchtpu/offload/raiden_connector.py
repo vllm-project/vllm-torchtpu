@@ -338,7 +338,13 @@ def _region_tensor(kv_caches, storage) -> torch.Tensor:
 
 
 def _build_fp4_transcoder(
-    kv_cache_config, kv_caches, pool_storages, group_regions, num_blocks, kind="main"
+    kv_cache_config,
+    kv_caches,
+    pool_storages,
+    group_regions,
+    num_blocks,
+    kind="main",
+    hooks=None,
 ):
     """VLLM_TPU_OFFLOAD_FP4: this worker's regions of the groups the plan calls
     ``kind`` (``main``; ``gdn`` with VLLM_TPU_OFFLOAD_FP4_GDN) as the model's typed
@@ -347,7 +353,8 @@ def _build_fp4_transcoder(
     from vllm_torchtpu.offload import fp4
     from vllm_torchtpu.offload.model_hooks import get_default_offload_hooks
 
-    hooks = get_default_offload_hooks()
+    if hooks is None:
+        hooks = get_default_offload_hooks()
     if hooks is None:
         raise ValueError("VLLM_TPU_OFFLOAD_FP4: no model offload hooks registered")
     tier_group_kind = hooks.tier_group_kind
@@ -1465,13 +1472,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def _fp4_slots_fit(self, keys) -> bool:
         """Whether a load's FP4 keys find staging slots now, in every FP4 kind's pool
-        (main, gdn). A load needing more slots of a kind than its pool holds is let
-        through (it fails, as before) rather than waiting forever."""
+        (main, gdn). Limitation: a load needing more slots of a kind than its pool
+        holds is let through (and fails its load) rather than waiting forever; raise
+        VLLM_TPU_OFFLOAD_FP4_SLOTS / VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS for longer hits."""
         manager = self._raiden_manager
-        kinds = getattr(manager, "fp4_kinds", None)
+        assert isinstance(manager, TieredOffloadingManager)
+        kinds = manager.fp4_kinds
         if not kinds:
             return True
-        assert isinstance(manager, TieredOffloadingManager)
         need: dict[str, int] = {}
         for k in keys:
             kind = kinds.get(manager.class_of(k))
@@ -1480,10 +1488,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if not need:
             return True
         free = manager.fp4_free_by_kind()
-        pools = getattr(manager, "_fp4_pools", {})
+        totals = manager.fp4_total_by_kind()
         for kind, n in need.items():
-            total = getattr(pools.get(kind), "total", None)
-            if n > free.get(kind, 0) and not (total is not None and n > total):
+            total = totals.get(kind)
+            if total is not None and n > total:
+                logger.warning_once(
+                    "VLLM_TPU_OFFLOAD_FP4: load needs %d %s staging slots, "
+                    "exceeding pool capacity %d; load will fail (increase "
+                    "VLLM_TPU_OFFLOAD_FP4_SLOTS / VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS)",
+                    n,
+                    kind,
+                    total,
+                )
+                continue
+            if n > free.get(kind, 0):
                 return False
         return True
 
@@ -1709,14 +1727,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def has_pending_push_work(self) -> bool:
-        """Also True while staged parts hold staging rows.
+        """Also True while staged parts hold staging rows or FP4 work is in flight.
 
         A load's rows wait for every rank's unpack ack after vLLM's job has
-        finished, and a cancelled store's rows for every rank's pack ack. The
-        acks arrive only in later steps, so the engine keeps stepping until
-        they do, also when no request is left.
+        finished, and a cancelled store's rows for every rank's pack ack. FP4
+        tokens similarly need every worker's ack before victim saves submit and
+        load slots are released. The acks arrive only in later steps, so the
+        engine keeps stepping until they do, also when no request is left.
         """
         if self._staged is not None and self._staged.has_pending_work():
+            return True
+        if self.__dict__.get("_fp4", False) and (
+            self._fp4_pending or self._fp4_victim_jobs or self._fp4_deferred_loads
+        ):
             return True
         return super().has_pending_push_work()
 
@@ -2114,9 +2137,20 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                     group_regions,
                     num_blocks,
                     kind=kind,
+                    hooks=hooks,
                 )
                 for kind in kinds
             ]
+            reserved = self.estimate_hbm_reserve_bytes(
+                getattr(self, "_vllm_config", None)
+            )
+            allocated = sum(t.staging_bytes for t in fp4_ts)
+            if reserved > 0 and allocated > reserved:
+                raise RuntimeError(
+                    "TPURaidenOffloadingConnector: FP4 staging takes "
+                    f"{allocated} bytes of HBM but the KV cache budget reserved "
+                    f"{reserved}; the buffers would be uncounted"
+                )
         self.connector_worker._init_worker(
             CanonicalKVCaches(tensors=pool_tensors, group_data_refs=group_data_refs)
         )
