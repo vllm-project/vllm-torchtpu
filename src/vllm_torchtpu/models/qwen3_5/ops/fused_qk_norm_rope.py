@@ -34,6 +34,7 @@ import torch
 from torch_tpu._internal import pallas
 from vllm.config import get_current_vllm_config
 
+from vllm_torchtpu import rope_in_graph
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.kernels.qk_norm_rope_gate import (
@@ -41,6 +42,7 @@ from vllm_torchtpu.models.qwen3_5.kernels.qk_norm_rope_gate import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
 logger = init_logger(__name__)
@@ -160,6 +162,22 @@ def _prebuild(layer: torch.nn.Module, model_config) -> bool:
     return True
 
 
+def _cos_sin_rows(
+    rope: "RotaryEmbeddingBase", positions: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """The rope's ``[cos | sin]`` rows at ``positions``. A rope converted to
+    in-graph RoPE (``tpu_rope_in_graph``, and every export:
+    ``rope_patch.patch_in_graph_rotary_embedding`` drops ``cos_sin_cache``)
+    computes them from its spec as its own forward does
+    (``rope_in_graph.in_graph_spec_forward``, for queries of ``dtype``);
+    any other rope's rows come from its ``cos_sin_cache``."""
+    spec = getattr(rope, "_in_graph_spec", None)
+    if spec is None:
+        return rope.cos_sin_cache.index_select(0, positions.to(torch.int64))
+    target_dtype = dtype if spec.match_query_dtype else spec.cache_dtype
+    return rope_in_graph.eval_spec_cos_sin(spec, positions, target_dtype)
+
+
 def project_qkv_gate(
     layer: torch.nn.Module, qkv: torch.Tensor, positions: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -169,7 +187,7 @@ def project_qkv_gate(
     if positions.ndim == 2:
         # Text-only M-RoPE: the three position rows agree.
         positions = positions[0]
-    cos_sin = layer.rotary_emb.cos_sin_cache.index_select(0, positions.to(torch.int64))
+    cos_sin = _cos_sin_rows(layer.rotary_emb, positions, q_gate.dtype)
     # Built by _prebuild: registering an op inside a traced forward is not allowed.
     q, k, gate = _ops[_op_key(layer)](
         q_gate,

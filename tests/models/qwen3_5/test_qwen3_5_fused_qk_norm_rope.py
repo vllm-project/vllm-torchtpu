@@ -41,7 +41,11 @@ from vllm.config import (
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
-from vllm_torchtpu.layers.adapter.rotary_embedding import TpuRotaryEmbedding
+from vllm_torchtpu import rope_in_graph_flag, rope_patch
+from vllm_torchtpu.layers.adapter.rotary_embedding import (
+    TPU_MROPE_CLASSES,
+    TpuRotaryEmbedding,
+)
 from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as fused
 
@@ -178,7 +182,7 @@ def _assert_matches_the_eager_path(got, want):
         assert diff.max().item() <= 4 * step, (name, diff.max().item(), step)
         # A flip needs a value within a few f32 units in the last place of a
         # bf16 tie (a few in 2**16 values) and moves at most 2 outputs: allow
-        # 1 element in 2048, and at least 2 flips.
+        # 1 element in 2048 (rounded down), and at least 4 elements (2 flips).
         changed = int((diff != 0).sum())
         assert changed <= max(4, b.numel() // 2048), (name, changed, b.numel())
 
@@ -204,6 +208,70 @@ def test_text_only_mrope_positions_take_the_first_row():
         torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
     first, second = _HostOp.calls
     torch.testing.assert_close(second[4], first[4], atol=0, rtol=0)
+
+
+def _in_graph_rope(mrope, tier1):
+    """Main's TPU rope with in-graph RoPE: the plain rope of the tests above,
+    or Qwen3.5's (an interleaved M-RoPE over 64 rotary dims, base 1e7). With
+    ``tier1`` it is built under ``tpu_rope_in_graph`` (an
+    ``InGraphCosSinCache`` stands in for the table); otherwise it gets the
+    sweep every export runs, which drops ``cos_sin_cache``."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={rope_in_graph_flag.KEY: tier1},
+    )
+    with _custom_ops_native(), set_current_vllm_config(config):
+        if mrope:
+            rope = TPU_MROPE_CLASSES["MRotaryEmbedding"](
+                HEAD_DIM,
+                ROT,
+                4096,
+                1e7,
+                True,
+                torch.bfloat16,
+                mrope_section=[11, 11, 10],
+                mrope_interleaved=True,
+            )
+        else:
+            rope = TpuRotaryEmbedding(
+                head_size=HEAD_DIM,
+                rotary_dim=ROT,
+                max_position_embeddings=4096,
+                base=10000.0,
+                is_neox_style=True,
+                dtype=torch.bfloat16,
+            )
+    if not tier1:
+        assert rope_patch.patch_in_graph_rotary_embedding(
+            rope, allow_table_recovery=True
+        )
+        assert not hasattr(rope, "cos_sin_cache")
+    assert rope._in_graph_spec is not None
+    return rope
+
+
+@pytest.mark.parametrize("tier1", [False, True], ids=["export", "tpu_rope_in_graph"])
+@pytest.mark.parametrize("mrope", [False, True], ids=["rope", "qwen3_5_mrope"])
+def test_the_fused_projection_reads_an_in_graph_rope(mrope, tier1):
+    """With in-graph RoPE the rope computes its cos/sin rows from positions,
+    and an exported model's rope has no cos_sin_cache. The layer still arms,
+    and the fused projection takes its rows from the rope's spec, so it
+    matches the eager path through the same rope."""
+    layer = _layer(fused_qk_norm_rope=False)
+    layer.rotary_emb = _in_graph_rope(mrope, tier1)
+    if tier1:
+        # Built under tpu_rope_in_graph, the layer arms on the stand-in.
+        with set_current_vllm_config(_vllm_config(16, 0)):
+            assert fused._prebuild(layer, model_config=None)
+    else:
+        fused._build_op(fused._op_key(layer))
+    qkv, positions = _inputs(13)
+    if mrope:
+        positions = positions.expand(3, -1).contiguous()
+    want = Qwen3NextAttention._project_qkv_gate(layer, qkv, positions)
+    got = fused.project_qkv_gate(layer, qkv, positions)
+    assert len(_HostOp.calls) == 1
+    _assert_matches_the_eager_path(got, want)
 
 
 def test_the_op_registers_with_the_real_bridge_and_its_fake_gives_the_shapes(
@@ -280,8 +348,8 @@ def test_the_patch_runs_the_kernel_for_an_armed_layer(patched, rows, enabled):
 
 
 @pytest.mark.parametrize("rows", [8192, 16384, 16385, 32768])
-def test_every_bucket_runs_the_kernel(rows):
-    """Buckets above the validation entries' largest (8192) run the kernel
+def test_every_bucket_traces_the_kernel(rows):
+    """Buckets above the validation entries' largest (8192) trace the kernel
     too; the op has no row bound. The op is traced for its shapes only."""
     layer = _layer()
     fn = fused._ops[fused._op_key(layer)].fn
@@ -298,15 +366,7 @@ def test_every_bucket_runs_the_kernel(rows):
 
 @pytest.fixture
 def restore_attention(monkeypatch):
-    """Undo whatever a test installs on Qwen3NextAttention, and the GDN
-    routing the Qwen3.5 rule wraps around vLLM's loader post-processing."""
-    from vllm.model_executor.model_loader import base_loader
-
-    monkeypatch.setattr(
-        base_loader,
-        "process_weights_after_loading",
-        base_loader.process_weights_after_loading,
-    )
+    """Undo whatever a test installs on Qwen3NextAttention."""
     monkeypatch.setattr(Qwen3NextAttention, "__init__", Qwen3NextAttention.__init__)
     monkeypatch.setattr(
         Qwen3NextAttention,
@@ -631,8 +691,8 @@ def test_prebuild_arms_a_head_dim_of_128():
 
 
 def test_prebuild_arms_both_backbone_and_eagle_head_graphs():
-    """Because the row-count fork lives inside the lowered JAX op rather than
-    in Python during Dynamo tracing, both 'backbone' and 'eagle_head' arm."""
+    """The op has no row-count fork in Python (the kernel tiles the rows
+    inside qk_norm_rope_gate), so both 'backbone' and 'eagle_head' arm."""
     from vllm.compilation import backends
 
     layer = _layer(fused_qk_norm_rope=False)

@@ -48,6 +48,14 @@ that needs it:
 - `experimental/`: hill-climbing kernels and features that are not yet part of
   the production configs.
 
+The compile cache key covers the paths in `_RUNTIME_CACHE_KEY_PATHS` plus
+every `kernels/`, `ops/` and `adapter/` directory under `vllm_torchtpu/models/`, so keep
+custom-op bridges and kernel copies in those directories. Another file the graphs
+depend on, or a model setting that changes a graph, enters the key through
+`register_compile_cache_key` (`compilation/tpu_compiler.py`), called from
+runner-side code that runs before the first compile, such as the runner's
+`__init__`, not from `register()`.
+
 ## Settings
 
 | Setting | Type | Default | What it does |
@@ -65,7 +73,10 @@ setting. Unset, a kernel runs exactly on the validation entries' legs
 (`kv_producer`) at TP1 without context parallelism, or as a decode leg
 (`kv_consumer`) at TP2 without decode context parallelism or at TP8 with
 DCP4. Every other engine, including C1 and both legs of C3 below, keeps
-vLLM's path unless the setting is `true`.
+vLLM's path unless the setting is `true`. Each layer decides when it is
+built, so the decisions enter the compile cache key as `model:qwen3_5`
+(`hooks.fused_kernel_cache_factors`), which the patch registers with
+`register_compile_cache_key`.
 
 ### q/k norm + rope + gate (`fused_qk_norm_rope`)
 
@@ -75,8 +86,15 @@ vLLM's path unless the setting is `true`.
   `ops/fused_qk_norm_rope.py`), in every attention layer including the MTP
   draft's.
 - **Numerics:** the normed q and k are rounded to the activation dtype and
-  rotated in f32, as main's eager norm and TPU rope do. On the host, the
-  fused projection equals the eager one bit for bit.
+  rotated in f32, as main's eager norm and TPU rope do. On the host, v and
+  the gate equal the eager path's bit for bit; q and k may differ in at most
+  1 element in 2,048 (at least 4), each by at most 4 bf16 steps of the
+  tensor's largest magnitude. The kernel's f32 norm (XLA:CPU) and torch's
+  differ in the last few bits, so a value next to a bf16 rounding tie can
+  round one step apart on the two paths.
+- **In-graph RoPE:** with `tpu_rope_in_graph`, and in an export, whose rope
+  sweep drops `cos_sin_cache`, the bridge computes the rope rows from the
+  rope's in-graph spec, as the rope's own forward does.
 - **When a layer keeps the eager path:** the attention has no output gate,
   the rope is not NeoX style, the rope cache is narrower than the rotary
   dims, the rotary width is odd, the head dim is not a multiple of 128, or

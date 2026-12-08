@@ -14,9 +14,8 @@
 
 import dataclasses
 import functools
-import itertools
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +25,7 @@ from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -36,8 +36,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
-    BlockMajorPoolLayout,
-    flat_manager_ids,
+    BlockMajorPoolBindable,
     kernel_view,
     unified_block_major_enabled,
 )
@@ -51,6 +50,10 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
+)
+from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
+    extract_mamba_step_metadata,
+    get_shared_mamba_jax_op,
 )
 from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
@@ -70,6 +73,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.utils import fresh_buffer
 
 _GDN_PCP_AXIS_NAME = "pcp"
@@ -77,19 +81,17 @@ _GDN_TP_AXIS_NAME = "tp"
 _GDN_PCP_TP_STATE_AXIS = (_GDN_TP_AXIS_NAME, _GDN_PCP_AXIS_NAME)
 
 if TYPE_CHECKING:
+    from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
+        MambaAttentionMetadata,
+    )
 
-    class _GdnAttentionMetadata(Protocol):
+    class _GdnAttentionMetadata(MambaAttentionMetadata, Protocol):
         """The per-layer AttentionMetadata fields that GDN reads.
 
         The runner fills them with torch tensors, while AttentionMetadata
         annotates them as jax.Array.
         """
 
-        block_tables: torch.Tensor
-        seq_lens: torch.Tensor
-        query_start_loc: torch.Tensor
-        request_distribution: torch.Tensor
-        mamba_state_indices: torch.Tensor | None
         mamba_prefill_ckpt_offsets: torch.Tensor | None
         mamba_prefill_ckpt_indices: torch.Tensor | None
 
@@ -350,40 +352,26 @@ def _localize_gdn_mamba_spec_for_pcp(
     )
 
 
-# GDN custom ops shared by every layer with the same kernel config. A
-# JaxCallable caches its jax.export per instance, so one op per layer re-exported
-# (and re-lowered) the identical kernel for every layer at every compile bucket.
-_shared_gdn_ops: dict[tuple, Any] = {}
-_shared_gdn_op_ids = itertools.count()
-
-
-def _get_shared_gdn_op(kind: str, key: tuple, build: Callable[[str], Any]) -> Any:
-    """Return the ``pallas::<kind>_<n>`` op for ``(kind, key)``, building it once.
-
-    ``kind`` and ``key`` together must cover every value that the op's kernel
-    and fake capture.
-    """
-    op = _shared_gdn_ops.get((kind, key))
-    if op is None:
-        op = build(f"pallas::{kind}_{next(_shared_gdn_op_ids)}")
-        _shared_gdn_ops[(kind, key)] = op
-    return op
-
-
 @QwenGatedDeltaNetAttention.register_oot
-class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
-    # Whether pooled ops consume the merged block-major unified pool, along
-    # with `(pool_index, layout)` once bound by `set_block_major_pool()`.
-    # Class-level defaults support test/mock instances constructed without `__init__`.
-    _bm_kernel: bool = False
-    _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
+class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBindable):
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
+        {PcpShardingPlanName.INTERLEAVED}
+    )
+    # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
+    # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
-    # An output projection fused with the gated norm, called as
-    # fn(layer, core_attn_out, z) with z 2D ([tokens, local value dim]) or 3D
-    # (the pooled PCP op's), or None for RMSNormGated followed by out_proj. A
-    # model rule sets it on the layers it serves once their weights are loaded.
-    fused_output_projection: (
-        Callable[[Any, torch.Tensor, torch.Tensor], torch.Tensor] | None
+    # `_fused_gdn_gated_rms_norm` is upstream's fused gated norm hook, set by
+    # QwenGatedDeltaNetAttention.__init__: None unless the model passes one or
+    # a model rule sets it on the layers it serves once their weights are
+    # loaded. When it is set, z stays [tokens, local value dim], the hook is
+    # called with upstream's arguments and out_proj runs on what it returns
+    # (_apply_output_projection). Setting it changes the traced graph, which
+    # neither the compile cache's graph check (placeholders only) nor
+    # compute_tpu_compilation_hash sees, so a rule that sets it must add its
+    # decision to the compile cache key. Declared here, like
+    # _checkpoint_alignment, for a layer built without that __init__.
+    _fused_gdn_gated_rms_norm: (
+        Callable[..., torch.Tensor | QuantizedActivation] | None
     ) = None
 
     # Narrowed to the layer that _create_conv1d installs.
@@ -439,20 +427,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
         if pcp_enabled or not kernel_layout:
             setattr(self.in_proj_qkvz, KEEP_VLLM_LAYOUT_ATTR, True)
-
-    def set_block_major_pool(
-        self, pool_index: int, layout: BlockMajorPoolLayout
-    ) -> None:
-        """Binds this layer to its region index within the merged block-major pool."""
-        assert self._bm_kernel, "pooled ops were built for per-region pools"
-        self._bm_region = (pool_index, layout)
-
-    def _bm_state_ids(self, ids: torch.Tensor) -> torch.Tensor:
-        if not self._bm_kernel:
-            return ids
-        assert self._bm_region is not None
-        pool_index, layout = self._bm_region
-        return flat_manager_ids(ids, pool_index, layout.num_pools)
 
     def _prefill_ckpt_operands(
         self, attn_metadata: "_GdnAttentionMetadata"
@@ -576,7 +550,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         conv_state_dtype = torch.float32
         return conv_state_dtype, temporal_state_dtype
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Back the conv weight with a buffer of its own 3-D shape.
 
         The upstream layer rebinds `conv1d.weight` to an `unsqueeze(1)` view
@@ -587,7 +561,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         standalone `tt_jit_as_strided` program before every forward. One
         `fresh_buffer` copy at load time removes that per-step program.
         """
-        del act_dtype
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
 
@@ -840,23 +813,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             new_pool, output = result
             return new_pool.reshape(recurrent_state.shape), output
 
-        def _fake_gdn(mixed_qkv, _b, _a, recurrent_state, *args, **kwargs):
-            num_tokens = mixed_qkv.size(0)
-            out_shape = (num_tokens, local_num_v_heads, d_v)
-            out = torch.empty(out_shape, dtype=mixed_qkv.dtype, device=mixed_qkv.device)
-            return torch.empty_like(recurrent_state), out
-
-        def build_op(op_name: str):
-            # The recurrent state (arg 3) is the attention-shaped pool: the ssm
-            # and conv byte-regions are read/written through it by the pool
-            # adapters, so it is the only donated input. inplace-donation
-            # aliases its program-level output to the input buffer so the
-            # ~pool-sized update is not double-counted at compile.
-            op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3,))
-            op.register_fake(_fake_gdn)
-            return op
-
-        gdn_jax_op = _get_shared_gdn_op(
+        # The recurrent state (arg 3) is the attention-shaped pool: the ssm
+        # and conv byte-regions are read/written through it by the pool
+        # adapters, so it is the only donated input. In-place donation
+        # aliases its program-level output to the input buffer so the
+        # ~pool-sized update is not double-counted at compile.
+        return get_shared_mamba_jax_op(
             "gdn_attention_pooled_bm" if block_major else "gdn_attention_pooled",
             (
                 id(mesh),
@@ -869,54 +831,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 recurrent_state_dtype,
                 num_spec_tokens,
             ),
-            build_op,
+            wrapped_fn,
+            (local_num_v_heads, d_v),
+            donate_argnums=(3,),
         )
-
-        def gdn_impl(
-            mixed_qkv: torch.Tensor,
-            b: torch.Tensor,
-            a: torch.Tensor,
-            recurrent_state: torch.Tensor,
-            conv_weight: torch.Tensor,
-            conv_bias: torch.Tensor | None,
-            A_log: torch.Tensor,
-            dt_bias: torch.Tensor,
-            state_indices: torch.Tensor,
-            query_start_loc: torch.Tensor,
-            request_distribution: torch.Tensor,
-            seq_lens: torch.Tensor,
-            slot_read_offsets: torch.Tensor | None = None,
-            ckpt_indices: torch.Tensor | None = None,
-            prefill_ckpt_offsets: torch.Tensor | None = None,
-            prefill_ckpt_indices: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            # Keep optional operands after the donated pool tensor so dropping
-            # None args at the TorchTPU boundary does not shift donate_argnums.
-            new_rec, outputs = gdn_jax_op(
-                mixed_qkv,
-                b,
-                a,
-                recurrent_state,
-                conv_weight,
-                conv_bias,
-                A_log,
-                dt_bias,
-                state_indices,
-                query_start_loc,
-                request_distribution,
-                seq_lens,
-                slot_read_offsets,
-                ckpt_indices,
-                prefill_ckpt_offsets,
-                prefill_ckpt_indices,
-            )
-
-            # Plain donation + copy_ writeback (aliased in-place by XLA).
-            recurrent_state.copy_(new_rec)
-
-            return outputs
-
-        return gdn_impl
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
@@ -1147,11 +1065,27 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self, core_attn_out: torch.Tensor, z: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:
         local_num_v_heads = self.num_v_heads // self.tp_size
+        if self._fused_gdn_gated_rms_norm is not None:
+            # Upstream's call (forward_cuda), with z flattened here: the
+            # input projection keeps it 2D, the pooled PCP op returns heads.
+            out2d = core_attn_out.view(num_tokens, -1)
+            out_proj_input = self._fused_gdn_gated_rms_norm(
+                x=out2d,
+                z=z.reshape(num_tokens, -1),
+                weight=self.norm.weight,
+                out=out2d,
+                out_proj=self.out_proj,
+                eps=self.norm.eps,
+                num_v_heads=local_num_v_heads,
+                head_v_dim=self.head_v_dim,
+                norm_before_gate=self.norm.norm_before_gate,
+                activation=self.norm.activation,
+            )
+            output, _ = self.out_proj(out_proj_input)
+            return output
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
-        if self.fused_output_projection is not None:
-            return self.fused_output_projection(self, core_attn_out, z)
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         output, _ = self.out_proj(core_attn_out)
@@ -1231,7 +1165,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
-            if self.fused_output_projection is None:
+            if self._fused_gdn_gated_rms_norm is None:
                 z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
@@ -1246,7 +1180,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
             z_size = self.value_dim // self.tp_size
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-            if self.fused_output_projection is None:
+            if self._fused_gdn_gated_rms_norm is None:
                 z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
@@ -1292,23 +1226,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 # metadata builder.
                 (recurrent_state,) = kv_cache
                 assert attn_metadata.mamba_state_indices is not None
-                state_indices = self._bm_state_ids(
-                    attn_metadata.mamba_state_indices.to(torch.int32)
-                )
-                # Speculative decoding: the GDN kernel's windowed segment
-                # covers both 1-token decodes and speculative verify
-                # windows (the batch is ordered [decode][verify][prefill]);
-                # ragged paged attention keeps `request_distribution` with
-                # its 1-token decode front segment.
-                request_distribution = attn_metadata.request_distribution
+                (
+                    state_indices,
+                    query_start_loc,
+                    request_distribution,
+                    seq_lens,
+                ) = extract_mamba_step_metadata(self.prefix, attn_metadata)
+                state_indices = self._bm_state_ids(state_indices)
                 slot_read_offsets = getattr(
                     attn_metadata, "mamba_slot_read_offsets", None
                 )
-                mamba_request_distribution = getattr(
-                    attn_metadata, "mamba_request_distribution", None
-                )
-                if mamba_request_distribution is not None:
-                    request_distribution = mamba_request_distribution
                 if self.num_spec > 0:
                     assert slot_read_offsets is not None, (
                         "Speculative decoding with GDN layers requires "
@@ -1328,9 +1255,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     self.A_log,
                     self.dt_bias,
                     state_indices,
-                    attn_metadata.query_start_loc,
+                    query_start_loc,
                     request_distribution,
-                    attn_metadata.seq_lens,
+                    seq_lens,
                     slot_read_offsets,
                     ckpt_indices,
                     prefill_ckpt_offsets,
@@ -1343,38 +1270,15 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 assert attn_metadata.mamba_prefill_ckpt_offsets is None, (
                     "GDN prefill checkpoints need the unified KV pool."
                 )
-                # Recurrent-state slot id per persistent-batch position.
-                # Compact-mamba: the mamba pool has only `_mamba_num_blocks` slots
-                # (< attention `num_blocks`), so the slot id is carried explicitly
-                # in `mamba_state_indices` (in [0, _mamba_num_blocks)) rather than
-                # derived from the attention `block_tables[:, 0]`. Fall back to
-                # `block_tables[:, 0]` only when compact sizing was skipped and
-                # mamba shares the attention block pool (uniform layout).
-                if attn_metadata.mamba_state_indices is not None:
-                    state_indices = attn_metadata.mamba_state_indices.to(torch.int32)
-                else:
-                    max_reqs = attn_metadata.seq_lens.shape[0]
-                    max_blocks_per_req = attn_metadata.block_tables.shape[0] // max_reqs
-                    block_tables_2d = torch.reshape(
-                        attn_metadata.block_tables,
-                        (max_reqs, max_blocks_per_req),
-                    )
-                    state_indices = block_tables_2d[:, 0].to(torch.int32)
-
-                # Speculative decoding: the GDN kernel's windowed segment
-                # covers both 1-token decodes and speculative verify windows
-                # (the batch is ordered [decode][verify][prefill/mixed]);
-                # ragged paged attention keeps using `request_distribution`
-                # with its 1-token decode front segment.
-                request_distribution = attn_metadata.request_distribution
+                (
+                    state_indices,
+                    query_start_loc,
+                    request_distribution,
+                    seq_lens,
+                ) = extract_mamba_step_metadata(self.prefix, attn_metadata)
                 slot_read_offsets = getattr(
                     attn_metadata, "mamba_slot_read_offsets", None
                 )
-                mamba_request_distribution = getattr(
-                    attn_metadata, "mamba_request_distribution", None
-                )
-                if mamba_request_distribution is not None:
-                    request_distribution = mamba_request_distribution
                 use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
                 if not use_pcp_streaming and self.num_spec > 0:
                     assert slot_read_offsets is not None, (
@@ -1395,9 +1299,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                         self.A_log,
                         self.dt_bias,
                         state_indices,
-                        attn_metadata.query_start_loc,
+                        query_start_loc,
                         request_distribution,
-                        attn_metadata.seq_lens,
+                        seq_lens,
                         slot_read_offsets,
                     )
                 else:

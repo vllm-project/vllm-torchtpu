@@ -274,6 +274,29 @@ def test_known_and_foreign_sections_pass():
     assert cfg.cache_config.prefix_match_unit == 128
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tpu_artifact_store",
+        "tpu_auto_runai_memory_limit",
+        "tpu_collectives",
+        "tpu_compile",
+        "tpu_cpu_pinning",
+        "tpu_dense_sequence_parallel",
+        "tpu_moe_silu_bf16",
+        "tpu_moe_topk_weights_float32",
+        "tpu_rope_in_graph",
+        "tpu_sparse_mla_sc_gather_ring",
+        "tpu_vocab_parallel_sampling",
+    ],
+)
+def test_the_tpu_sections_the_tree_reads_pass(key):
+    """Every tpu_* section a reader in this tree parses passes the hook's
+    section check on a Qwen3.5 engine."""
+    assert key in additional_config_sections.KNOWN_SECTIONS
+    _run_hook(_vllm_config(additional={key: {}}))
+
+
 @pytest.mark.parametrize("arch", OTHER_ARCHS)
 def test_other_models_are_not_checked(restore_config_map, arch):
     from vllm.config import VllmConfig

@@ -43,7 +43,8 @@ entries (``validation/``). Every other engine keeps main's behaviour.
 
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
-:func:`maybe_install_fused_gdn_norm_quant`).
+:func:`maybe_install_fused_gdn_norm_quant`), and so is the fused kernels'
+entry in the TPU compile-cache key (:func:`fused_kernel_cache_factors`).
 """
 
 from __future__ import annotations
@@ -199,7 +200,11 @@ def fused_kernel_cache_factors(vllm_config: VllmConfig) -> dict[str, bool]:
     when vLLM's loader finishes the model (:func:`fused_gdn_norm_quant`, in
     ``ops/gated_norm_quant_op.route_loaded_model``). The traced program
     depends on them while neither the config hash nor the traced files show
-    them. Empty for other models."""
+    them. Empty for other models.
+
+    :func:`maybe_install_fused_qk_norm_rope` registers it with
+    ``register_compile_cache_key``, so it lands under ``model:qwen3_5`` in the
+    key of a process that serves Qwen3.5, and in no other."""
     if not settings.is_qwen3_5(vllm_config.model_config):
         return {}
     return {
@@ -213,18 +218,27 @@ def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
     (``ops/fused_qk_norm_rope.install``) in a Qwen3.5 engine. The wrapper is
     inert until a layer is built in an engine where :func:`fused_qk_norm_rope`
     holds; it reads that from the engine's config when the layer is built.
+    Also adds the fused kernels' decisions (:func:`fused_kernel_cache_factors`)
+    to the compile-cache key with ``register_compile_cache_key``: the patch
+    runs at platform activation and at model load, so in every process that
+    compiles and before its first compile.
 
     Registered as a model-specific patch (``patch_registry``). Returns False
     until a Qwen3.5 model config is available, so other models, Qwen3-Next
-    (which shares ``Qwen3NextAttention``) among them, never install it.
+    (which shares ``Qwen3NextAttention``) among them, never install it and
+    their compile-cache keys carry no Qwen3.5 entry.
     """
     if getattr(model_config, "architectures", None) is None:
         return False
     if not settings.is_qwen3_5(model_config):
         return False
-    # Imported here: the bridge imports this module for the rule.
+    # Imported here: the bridge imports this module for the rule, and the
+    # compiler imports torch_tpu's compile backend, which no other code here
+    # needs.
+    from vllm_torchtpu.compilation.tpu_compiler import register_compile_cache_key
     from vllm_torchtpu.models.qwen3_5.ops import fused_qk_norm_rope as bridge
 
+    register_compile_cache_key("qwen3_5", env_factors=fused_kernel_cache_factors)
     bridge.install()
     return None
 
