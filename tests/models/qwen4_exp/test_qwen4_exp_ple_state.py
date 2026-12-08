@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import functools
+import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -150,23 +152,94 @@ def test_write_touches_only_the_given_valid_blocks(
         np.testing.assert_array_equal(after[block], before[block])
 
 
+@pytest.mark.tpu_test
+def test_fp8_donated_write_preserves_untouched_bytes_on_tpu() -> None:
+    """Donated FP8 write keeps null block 0 and unlisted blocks identical on TPU."""
+    assert jax.default_backend() == "tpu"
+    raw = (
+        (np.arange(math.prod(_POOL_SHAPE), dtype=np.int64) % 256)
+        .astype(np.uint8)
+        .reshape(_POOL_SHAPE)
+    )
+    pool = jax.device_put(jnp.asarray(raw.view(np.dtype(jnp.float8_e4m3fn))))
+    jax.block_until_ready(pool)
+
+    num_blocks = _POOL_SHAPE[0] // _PAGES_PER_BLOCK
+    # Compare device-relative host uint8 views so any device FP8 NaN
+    # canonicalization on upload is separated from write_states behavior.
+    before = np.asarray(pool).view(np.uint8).reshape(num_blocks, -1).copy()
+    assert len(np.unique(before)) >= 254
+
+    rng = np.random.default_rng(1)
+    window = jnp.asarray(rng.standard_normal((3, *_WINDOW)), jnp.bfloat16)
+    context = jnp.asarray([[248044, 0x12345678], [-1, 0], [11, 12]], jnp.int32)
+    blocks = jnp.asarray([[3, 5, 0]], jnp.int32)
+    ends = jnp.zeros((1, 3), jnp.int32)
+    conv_input = jnp.zeros((4, _WINDOW[1]), jnp.bfloat16)
+    token_ids = jnp.zeros((4,), jnp.int32)
+    query_start_loc = jnp.asarray([0, 1, 2, 2], jnp.int32)
+
+    @functools.partial(jax.jit, donate_argnums=(0,))
+    def _run(
+        p: jax.Array,
+        b: jax.Array,
+        e: jax.Array,
+        ci: jax.Array,
+        pw: jax.Array,
+        ti: jax.Array,
+        pc: jax.Array,
+        q: jax.Array,
+    ) -> jax.Array:
+        return write_states(
+            pool=p,
+            block_ids=b,
+            ends=e,
+            conv_input=ci,
+            prev_windows=pw,
+            token_ids=ti,
+            prev_context=pc,
+            query_start_loc=q,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+
+    out_pool = _run(
+        pool, blocks, ends, conv_input, window, token_ids, context, query_start_loc
+    )
+    jax.block_until_ready(out_pool)
+
+    after = np.asarray(out_pool).view(np.uint8).reshape(num_blocks, -1)
+    for block in (0, 1, 2, 4):
+        np.testing.assert_array_equal(after[block], before[block])
+
+    got_window, got_context = _read(out_pool, blocks[0, :2])
+    jax.block_until_ready((got_window, got_context))
+    np.testing.assert_array_equal(
+        np.asarray(got_window).view(np.uint16),
+        np.asarray(window[:2]).view(np.uint16),
+    )
+    np.testing.assert_array_equal(np.asarray(got_context), np.asarray(context[:2]))
+
+
 @_POOL_DTYPES
-@pytest.mark.parametrize("num_tokens", [1, 3, 8, 24], ids=["T1", "T3", "T8", "T24"])
+@pytest.mark.parametrize(
+    ("num_tokens", "qsl_list"),
+    [
+        (1, [0, 1, 1, 1]),
+        (3, [0, 2, 3, 3]),
+        (8, [0, 5, 7, 8]),
+        (24, [0, 11, 15, 19]),
+    ],
+    ids=["T1", "T3", "T8", "T24"],
+)
 def test_ragged_write_matches_torch_ragged_tail(
-    pool_dtype: jax.typing.DTypeLike, num_tokens: int
+    pool_dtype: jax.typing.DTypeLike,
+    num_tokens: int,
+    qsl_list: list[int],
 ) -> None:
     """Read-after-write matches PyTorch ragged_tail across slots, T<W, and T>=W."""
     rng = np.random.default_rng(10 + num_tokens)
     pool = _random_pool(pool_dtype)
-    num_reqs = 3
-    if num_tokens == 1:
-        qsl_list = [0, 1, 1, 1]
-    elif num_tokens == 3:
-        qsl_list = [0, 2, 3, 3]
-    elif num_tokens == 8:
-        qsl_list = [0, 5, 7, 8]
-    else:
-        qsl_list = [0, 11, 15, 19]
+    num_reqs = len(qsl_list) - 1
     qsl = torch.tensor(qsl_list, dtype=torch.int32)
     lens = qsl[1:] - qsl[:-1]
 
@@ -358,6 +431,54 @@ def test_mismatched_state_shapes_are_rejected() -> None:
             token_ids=jnp.zeros((0,), jnp.int32),
             prev_context=ctx,
             query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="conv_input"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=jnp.zeros((4, _WINDOW[1] + 1), jnp.bfloat16),
+            prev_windows=window,
+            token_ids=tok_ids,
+            prev_context=ctx,
+            query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="token_ids"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=conv_in,
+            prev_windows=window,
+            token_ids=jnp.zeros((3,), jnp.int32),
+            prev_context=ctx,
+            query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="token_ids"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=conv_in,
+            prev_windows=window,
+            token_ids=jnp.zeros((4,), jnp.float32),
+            prev_context=ctx,
+            query_start_loc=qsl,
+            pages_per_block=_PAGES_PER_BLOCK,
+        )
+    with pytest.raises(ValueError, match="query_start_loc"):
+        write_states(
+            pool=pool,
+            block_ids=blocks,
+            ends=ends,
+            conv_input=conv_in,
+            prev_windows=window,
+            token_ids=tok_ids,
+            prev_context=ctx,
+            query_start_loc=jnp.asarray([0, 4], jnp.int32),
             pages_per_block=_PAGES_PER_BLOCK,
         )
 
@@ -599,7 +720,7 @@ class _StateCacheHarness:
             prev_windows=poison_w,
             token_ids=jnp.zeros((1,), jnp.int32),
             prev_context=poison_c,
-            query_start_loc=jnp.zeros((_NUM_BLOCKS,), jnp.int32),
+            query_start_loc=jnp.zeros((all_blocks.shape[1] + 1,), jnp.int32),
             pages_per_block=_HARNESS_PAGES_PER_BLOCK,
         )
 

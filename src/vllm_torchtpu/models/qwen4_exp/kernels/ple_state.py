@@ -92,13 +92,14 @@ def write_states(
     query_start_loc: jax.Array,
     pages_per_block: int,
 ) -> jax.Array:
-    """Writes valid PLE checkpoint entries into ``pool`` in place without padding.
+    """Returns ``pool`` with valid PLE checkpoint entries updated without padding.
 
     ``block_ids`` and ``ends`` have shape ``[slots, num_reqs]`` where column
     ``r`` belongs to request ``r``. Entries outside ``(0, num_blocks)`` (such as
     null block 0) are skipped without materializing a ``[slots * num_reqs, ...]``
     window or encoded-state buffer. Remaining entries are written in row-major
-    ``(slot, req)`` order so later slots win on duplicate block IDs.
+    ``(slot, req)`` order so later slots win on duplicate block IDs. In-place
+    buffer reuse happens through pool donation in ``adapter/ple_state.py``.
     """
     if block_ids.ndim != _MATRIX_NDIM or ends.shape != block_ids.shape:
         raise ValueError(
