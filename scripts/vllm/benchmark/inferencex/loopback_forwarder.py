@@ -52,6 +52,24 @@ class _ForwardServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses directly instead of following redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def parse_timeout(raw: str) -> float:
     """Validate a positive finite forwarder timeout in seconds."""
     try:
@@ -142,6 +160,10 @@ def create_server(
                 length = 0
 
             body = self.rfile.read(length) if length > 0 else None
+            if body is not None and len(body) < length:
+                self.close_connection = True
+                self._send_plain_response(400, b"400 Bad Request")
+                return
             connection_tokens = {
                 token.strip().lower()
                 for val in (self.headers.get_all("Connection") or ())
@@ -177,10 +199,12 @@ def create_server(
             )
             headers_sent = False
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                     ctype = resp.headers.get("Content-Type", "application/json")
                     clen = resp.headers.get("Content-Length")
-                    if clen is not None and not ctype.startswith("text/event-stream"):
+                    if resp.status in (204, 304) or (
+                        clen is not None and not ctype.startswith("text/event-stream")
+                    ):
                         payload = resp.read()
                         headers_sent = True
                         self.send_response(resp.status)
@@ -194,6 +218,7 @@ def create_server(
                         self.send_response(resp.status)
                         self.send_header("Content-Type", ctype)
                         self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Transfer-Encoding", "chunked")
                         self.send_header("Connection", "close")
                         self.end_headers()
                         read_chunk = getattr(resp, "read1", resp.read)
@@ -201,13 +226,24 @@ def create_server(
                             chunk = read_chunk(4096)
                             if not chunk:
                                 break
-                            self.wfile.write(chunk)
+                            self.wfile.write(
+                                f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                            )
+                            self.wfile.flush()
+                        # read1() returns b"" on early EOF for Content-Length
+                        # streams without raising IncompleteRead, leaving
+                        # resp.length > 0. Write the terminating zero chunk only
+                        # when the upstream stream completed cleanly.
+                        remaining = getattr(resp, "length", None)
+                        if remaining is None or remaining == 0:
+                            self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
             except urllib.error.HTTPError as err:
                 try:
                     payload = err.read()
                     code = err.code
                     err_ctype = err.headers.get("Content-Type", "application/json")
+                    err_location = err.headers.get("Location")
                 except (OSError, http.client.HTTPException):
                     if headers_sent:
                         self.close_connection = True
@@ -220,6 +256,8 @@ def create_server(
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", err_ctype)
+                    if err_location:
+                        self.send_header("Location", err_location)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
