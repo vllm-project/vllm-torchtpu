@@ -30,7 +30,7 @@ to ``dcp`` ranks and ``G`` KV heads):
    ``[rank]`` (and local copies), so each rank holds the group's
    ``[dcp * Hl, T, D]`` heads and ``[dcp, T, G * 2 * topk]`` candidates;
 2. the candidate merge of each KV head (`msa_dcp._merge_kernel[_t]`, the
-   kernel `msa_dcp.merge_head_candidates` runs at ``dcp * topk >= 64``),
+   selection `msa_dcp.merge_head_candidates` makes at ``dcp * topk >= 64``),
    this rank's page keys of the selected blocks, and each head's decode work
    list (`msa_attention_lse._work_list_kernel`) in VMEM, copied to SMEM;
 3. per KV head, the sparse attention as `msa_attention_lse._kernel` itself

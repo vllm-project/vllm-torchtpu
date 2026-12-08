@@ -1228,11 +1228,11 @@ def _merge_kernel_rank_t(c_ref, o_ref, *, topk: int):
     o_ref[...] = jnp.concatenate(out, axis=0).T
 
 
-# Merges of more than this many candidates per token (DCP 8: 128) run
-# `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
-# of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
-# c64 mixed step (32768 rows; j-c1444339). Narrower merges (DCP 2, as c4/c16/c48
-# serve) keep the dense ranking, cheap at n = 32.
+# Merges of at least this many candidates per token (DCP 4 / 8 at topk 16) run
+# the Pallas merge (`_merge_kernel_t`): `merge_candidates`' [rows, n, n]
+# ranking and the relayouts of the [dcp, rows, 2 * topk] candidates into rows
+# cost ~3 ms per layer in the c64 mixed step (32768 rows; j-c1444339).
+# Narrower merges (DCP 2) keep the dense ranking, cheap at n = 32.
 _KERNEL_MERGE_MIN_CANDIDATES = envs.TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES
 if _KERNEL_MERGE_MIN_CANDIDATES != 64:
     init_logger(__name__).warning(
