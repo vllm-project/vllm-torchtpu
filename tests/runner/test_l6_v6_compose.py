@@ -1,54 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L6-V6 compose (q38-l6-v6): tests of the places where the composed pieces meet.
-Host-only: runs in a CDK
-CPU pod, like every L6 harness.
+"""L6 composition tests covering interactions between steady-step, carry,
+prepare-short, adapter-carry, and fence-skip levers (host-only CPU tests).
 
-1. CARRY-LEAN x K-step U2 (brief V6_COMPOSE item 3; scratch/kstep/U2_review_L6.md item
-5; the coordination
-   addendum of scratch/overflow/l6_h2_lean.md). U2's ``carry_rerecord`` (q38-kstep-io
-   e5027f502,
-   src/vllm_torchtpu/kstep/accounting.py:140-167, copied below byte for byte and pinned
-   by sha256) shifts CARRY's
-   record fields ``S`` / ``pos`` / ``seq_lens`` / ``positions`` by (K_sched - 1)(1 + k)
-   after a burst. Applied to
-   a record that lever ``clean`` wrote in place, the next head must carry exactly as it
-   does on a stock record:
-   the same CARRY decisions, outputs and carry state as STEADY + CARRY alone, at every
-   step, and the head's
-   sequence lengths and positions equal to the upload path's (every L6 lever unset).
-2. PREP-SHORT x ADC (scratch/overflow/l6_h2_lean_status.md section 8 caveat 5). The
-short path builds lever
-   adcarry's merge context as the full path does and passes it to
-   ``_postfwd_fused_prepare``, so a carried short
-   step runs the merged carry program exactly where the full path would: the same
-   digests (every device input of
-   the forward, the real Qwen3.8 adapter's included), the same uploads, and the merged
-   carry program on the same
-   steps, with and without the short path.
-3. PREP-SHORT x L6-INSTR: the short path's copy of the full path's tail emits the tail's
-sub-marks
-   (``~pi_subst2`` / ``~pi_cross``) in the same order as the full path.
-4. ADMIT-INC x P-METER's admission census: every staged block-table upload in
-layers/core/attention_metadata.py,
-   ADMIT-INC's count-change pack included, sits between ``~am_pack`` and ``~am_h2d``.
-5. NODEFER's VfyCall wraps the two VPS verify compiled calls whether the census is on or
-off: with it off (every L6
-   lever unset, or l6_ab active through another lever) a wrapped call returns the
-   unwrapped call's very outputs, passes
-   every positional and keyword argument through unchanged, leaves the arguments' bytes
-   alone and counts nothing.
-6. FENCE-SKIP x PREP-SHORT: the short path sets fskip's carried mark as the full path
-does on a carried chunk, so with
-   fskip on the fence is skipped on exactly the steps the full path skips it, and never
-   after an upload.
-7. TOKEN-LISTS-ONCE with its flag off: get_output's result is byte-identical to the
-stock path's, the base tree's
-   (b488e1cb0) own get_output, loaded from Q38_L6_BASE3_SRC.
+1. CARRY-LEAN x K-step ``carry_rerecord``: shifting CARRY's record fields
+   ``S`` / ``pos`` / ``seq_lens`` / ``positions`` by ``(K_sched - 1)(1 + k)``
+   after a burst, applied to a record that lever ``clean`` wrote in place, must
+   produce the same CARRY decisions, outputs, and carry state as STEADY + CARRY
+   alone at every step, with sequence lengths and positions equal to the upload
+   path.
+2. PREP-SHORT x ADC: the short path builds lever ``adcarry``'s merge context
+   like the full path and passes it to ``_postfwd_fused_prepare``, producing
+   identical digests, uploads, and merged carry execution.
+3. FENCE-SKIP x PREP-SHORT: the short path sets ``fskip``'s carried mark like
+   the full path on a carried chunk, so fences are skipped on the exact same
+   steps as the full path and never after an upload.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -121,8 +92,7 @@ def carry_rerecord(runner: Any, k_sched: int, stride: int) -> bool:
     note(CARRY_SHIFT)
     return True
 '''  # noqa: E501
-# sha256 of q38-kstep-io e5027f502:src/vllm_torchtpu/kstep/accounting.py
-# lines 140-167 (the two functions above).
+# sha256 pin for the test copy of carry_rerecord above.
 U2_SHA = "4c971ea6924dbe7b"
 U2_NOTES: list[str] = []
 U2 = {
@@ -142,9 +112,18 @@ def test_u2_copy_is_byte_for_byte():
 # ---------------------------------------------------------------- fixture
 
 
+def _clear_l6_env(monkeypatch) -> None:
+    for k in list(os.environ):
+        if k.startswith("VLLM_TPU_L6_"):
+            monkeypatch.delenv(k, raising=False)
+    for k in ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+
+
 @pytest.fixture
 def env(monkeypatch):
-    for k in ENV_KEYS + A.ADAPTER_ENV:
+    _clear_l6_env(monkeypatch)
+    for k in A.ADAPTER_ENV:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VLLM_TPU_POSTFWD_FUSED", "1")
     undo = A.install_eager_programs()
@@ -167,8 +146,7 @@ def env(monkeypatch):
     monkeypatch.setattr(l6_ab, "note", note)
 
     def lever(arm=None):
-        for k in ENV_KEYS:
-            monkeypatch.delenv(k, raising=False)
+        _clear_l6_env(monkeypatch)
         for k, v in dict(arm or {}).items():
             monkeypatch.setenv(k, v)
         l6_ab._resolve()
@@ -178,8 +156,7 @@ def env(monkeypatch):
 
     yield NS(lever=lever, errors=errors, monkeypatch=monkeypatch, lnotes=lnotes)
     undo()
-    for k in ENV_KEYS:
-        monkeypatch.delenv(k, raising=False)
+    _clear_l6_env(monkeypatch)
     l6_ab._resolve()
     for mod in (l6_steady, l6_carry_lean, l6_prep_short):
         mod._CHECK[0] = None
@@ -435,26 +412,29 @@ def test_fence_skip_on_short_steps_is_the_full_paths(env, name):
 
     env.monkeypatch.setattr(torch, "tpu", NS(Event=_Ev), raising=False)
     runs = {}
-    for arm, cfg in (("full", dict(BASE, **FS)), ("short", dict(SHORT, **FS))):
-        env.lever(cfg)
+    try:
+        for arm, cfg in (("full", dict(BASE, **FS)), ("short", dict(SHORT, **FS))):
+            env.lever(cfg)
+            l6_fskip.S.n, l6_fskip.S.carried = 0, False
+            fences, last = [], [0]
+            g = _H2D()
+
+            def around(sim, call, so, start, nd, nw, g=g, fences=fences, last=last):
+                out = call(so, start, nd, nw)
+                since = g.n - last[0]
+                rec0 = _Ev.records
+                TPUModelRunner._record_input_staging_fence(sim.r)
+                fences.append((sim.n, _Ev.records == rec0, since))
+                last[0] = g.n
+                return out
+
+            with g:
+                rows, _ = S.run_stream(
+                    S.SHAPES[name], 24, seed=17, rand=False, around=around
+                )
+            runs[arm] = (rows, fences, list(env.lnotes))
+    finally:
         l6_fskip.S.n, l6_fskip.S.carried = 0, False
-        fences, last = [], [0]
-        g = _H2D()
-
-        def around(sim, call, so, start, nd, nw, g=g, fences=fences, last=last):
-            out = call(so, start, nd, nw)
-            since = g.n - last[0]
-            rec0 = _Ev.records
-            TPUModelRunner._record_input_staging_fence(sim.r)
-            fences.append((sim.n, _Ev.records == rec0, since))
-            last[0] = g.n
-            return out
-
-        with g:
-            rows, _ = S.run_stream(
-                S.SHAPES[name], 24, seed=17, rand=False, around=around
-            )
-        runs[arm] = (rows, fences, list(env.lnotes))
     (frows, ffen, _), (srows, sfen, sln) = runs["full"], runs["short"]
     for arm, fen in (("full", ffen), ("short", sfen)):
         bad = [(st, n) for st, skipped, n in fen if skipped and n]

@@ -314,6 +314,7 @@ def am_try(runner: Any, ctx: Any, num_reqs_padded: int):
     if (
         c is None
         or c.q is None
+        or getattr(runner, "pcp_manager", None) is not None
         or _am._BLOCK_TABLE_VERSION[0] != c.version
         or ctx.position_ids_override is not None
         or ctx.staged_block_tables is not None
@@ -424,6 +425,7 @@ def am_record(
     plan = _am_plan(runner)
     if (
         per_layer is None
+        or getattr(runner, "pcp_manager", None) is not None
         or ctx.position_ids_override is not None
         or ctx.mamba_state_indices is not None
         or ctx.staged_block_tables is None

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""q38 L6-MK: host trims of the D14 MK-type compiled calls (levers ``mkctx`` and
-``mkthin``).
+"""L6-MK: host-overhead trims for compiled megakernel calls (levers ``mkctx``
+and ``mkthin``).
 
 Both levers are L6 step-time switches (``core/l6_ab.py``: 0 / 1 / ab:<classes>), read
 per call
@@ -9,8 +9,7 @@ changes,
 so an arm that sets them reuses the other arm's programs and nothing extra is
 precompiled.
 
-``mkctx`` (VLLM_TPU_L6_MK_CTX; host_levers_h1.md §4.2 MK-CTX, driver part; hunt_4 v1
-§5):
+``mkctx`` (``VLLM_TPU_L6_MK_CTX``):
 in ``Qwen38SegmentDriver.try_forward`` on a whole-step call
 
 * the contexts the whole-step program runs under (``set_model_tag("model_mk_whole")``
@@ -42,7 +41,7 @@ compared with what ``_contexts`` would build; a mismatch turns the lever off for
 process
 (one ERROR, ``mkctx.mismatch`` on the L6AB line).
 
-``mkthin`` (VLLM_TPU_L6_MK_THIN_TT; host_levers_h1.md §4.2 MK-THIN-TT; hunt_4 v1 §5):
+``mkthin`` (``VLLM_TPU_L6_MK_THIN_TT``):
 torch_tpu
 calls every compiled program through ``_SplitCompiledExecutable.__call__`` → its split
 fx

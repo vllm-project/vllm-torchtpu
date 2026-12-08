@@ -654,7 +654,11 @@ class EngineAllocFast:
             ):
                 within = True
                 if c.active:
-                    if not (self.check and self._check_turn() and _ab.check_allowed()):
+                    if not (
+                        self.check
+                        and self._check_turn()
+                        and _ab.check_allowed("engine_core")
+                    ):
                         self._replay(c)
                         self.n["fast"] += 1
                         return self.empty
@@ -687,7 +691,11 @@ class EngineAllocFast:
         if c is not None and c.nlo <= num_computed_tokens <= c.nhi:
             within = True
             if c.active:
-                if not (self.check and self._check_turn() and _ab.check_allowed()):
+                if not (
+                    self.check
+                    and self._check_turn()
+                    and _ab.check_allowed("engine_core")
+                ):
                     self._replay(c)
                     self.n["fast"] += 1
                     return None
