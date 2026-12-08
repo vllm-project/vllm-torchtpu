@@ -734,6 +734,16 @@ def _placeholder_runnable(
 
     def for_size(size: int | None) -> Callable[..., Any]:
         def run(*args: Any) -> Any:
+            from vllm_torchtpu import envs
+
+            if envs.TPU_HOST_PIECEWISE_SHAPE_CACHE and not deferring():
+                # A cached dispatch must never reach a placeholder: its
+                # output is shapes only (zeros), not the model's.
+                raise ShapeSpecializationError(
+                    f"deferred placeholder runnable for bucket {size} was "
+                    "invoked outside shape_variants.trace_only(); a stale "
+                    "runnable reference survived deferred compilation"
+                )
             tokens = int(args[sym_shape_indices[0]]) if sym_shape_indices else size
             substitution = {symbol: tokens for symbol in symbols}
             device = next(

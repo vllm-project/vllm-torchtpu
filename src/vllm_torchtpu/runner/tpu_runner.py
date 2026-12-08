@@ -3101,17 +3101,23 @@ class TPUModelRunner(GPUModelRunner):
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
-        pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
-        max_gen_len = pre_next_tokens_cpu.shape[-1]
-
-        if max_gen_len == 1:
-            valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+        copy_state = self._pre_async_results.copy_state
+        if envs.TPU_HOST_ASYNC_PARSE_ONCE and copy_state is not None:
+            # One parse per step, shared with get_output().
+            valid_sampled_token_ids, _ = copy_state.parse_valid_token_ids(
+                len(pre_req_ids)
+            )
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
-            valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
-            ]
+            pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
+            if pre_next_tokens_cpu.shape[-1] == 1:
+                valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
+            else:
+                valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
+                gen_lens = valid_mask.sum(dim=1).tolist()
+                valid_sampled_token_ids = [
+                    seq.tolist()
+                    for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
+                ]
 
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
