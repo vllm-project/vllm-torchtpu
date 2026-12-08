@@ -1061,7 +1061,10 @@ def test_moe_tp_decode_arming_on_tiny_target_and_drafter_model(monkeypatch, poli
         return _stub_op
 
     monkeypatch.setattr(moe_tp_decode, "_get_op", _get_op)
-    monkeypatch.setattr(moe_tp_decode, "_selftest", lambda topo, buckets, device: [])
+    # Newer trees also pass the kernel's chip-pair and piece settings.
+    monkeypatch.setattr(
+        moe_tp_decode, "_selftest", lambda topo, buckets, device, *settings: []
+    )
     monkeypatch.setattr(moe_tp_decode, "_RANK_BUFFER", None)
     # moe_tp_decode records its self-test either as one flag (_SELFTEST_DONE)
     # or per bucket (_SELFTESTED_BUCKETS, with #2885); reset whichever this
