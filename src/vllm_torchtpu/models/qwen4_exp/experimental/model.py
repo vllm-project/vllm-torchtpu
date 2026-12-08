@@ -50,6 +50,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_torchtpu import envs as shared_envs  # experimental-env-read: GDN layout guard
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -60,6 +61,7 @@ from .attention import QSAMetadata, Qwen4ExpQSA
 from .config import (
     gdn_cache_spec,
     num_speculative_tokens,
+    pd_transfer_enabled,
     use_unified_pool,
 )
 from .gdn import Qwen4ExpGatedDeltaNetAttention
@@ -74,6 +76,7 @@ from .ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
 from .parallel import PLEParallel
+from .pd_identity import LoadedWeightIdentity
 from .ple import PLEInputs, merged_embed_all_reduce
 from .ple_geometry import ple_state_shape
 from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
@@ -1727,6 +1730,14 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         super().__init__()
         # This worker's model plan (and the kernel options it sets).
         plan.bind(vllm_config)
+        # Only PD peers compare weight fingerprints; host offload stays local.
+        self._pd_weight_identity_enabled = pd_transfer_enabled(vllm_config)
+        self.pd_loaded_weight_identity: str | None = None
+        self.pd_loaded_ple_identity: str | None = None
+        self.pd_loaded_weight_records: dict | None = None
+        self.pd_gdn_qk_pair_layout = (
+            shared_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT  # experimental-env-read: deployment config
+        )  # experimental-env-read: layout guard
         self.config = vllm_config.model_config.hf_text_config
         self.model = Qwen4ExpBackbone(vllm_config)
         self.model_sp = None
@@ -1956,7 +1967,13 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     def is_unused_checkpoint_weight(self, weight_name: str) -> bool:
         """Checkpoint tensors this rank does not load, skipped before their
-        bytes are read: other EP ranks' routed-expert FP8 block scales."""
+        bytes are read: other EP ranks' routed-expert FP8 block scales.
+
+        When PD weight identity is enabled, observe every checkpoint tensor so
+        producer and consumer agree on the exact checkpoint fingerprint.
+        """
+        if getattr(self, "_pd_weight_identity_enabled", False):
+            return False
         if not weight_name.endswith(".weight_scale_inv"):
             return False
         # Called once per checkpoint tensor: resolve this rank's experts once.
@@ -1968,6 +1985,12 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return is_remote_expert_block_scale(weight_name, self._unused_check_local_ids)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self.pd_loaded_weight_identity = None
+        self.pd_loaded_ple_identity = None
+        self.pd_loaded_weight_records = None
+        identity = LoadedWeightIdentity() if self._pd_weight_identity_enabled else None
+        if identity is not None:
+            weights = identity.observe(weights)
         parameters = dict(self.named_parameters())
         loaded, source = set(), set()
         moe_mapper = moe_weights_mapper()
@@ -2090,4 +2113,8 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         for module in self.modules():
             if isinstance(module, GatedResidual) and module.use_mix:
                 module.transpose_up_weight()
+        if identity is not None:
+            self.pd_loaded_weight_identity = identity.finish()
+            self.pd_loaded_ple_identity = identity.finish(name_fragment=".ple.")
+            self.pd_loaded_weight_records = identity.records()
         return set(dict(self.named_parameters()))
