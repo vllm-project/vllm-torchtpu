@@ -746,6 +746,14 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             scores = scores.masked_fill(self.vocab_shard_pad_mask, float("-inf"))
         return shard_argmax_pair(scores, self.vocab_shard_start)
 
+    def markov_bias_shard(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        """This rank's vocab shard of ``markov_bias`` (pad columns zero): the
+        same matmul rows as the gathered bias, for probabilistic drafting on
+        the shard (`dspark._probabilistic_markov_shard`)."""
+        if self._markov_cast_dtype is not None:
+            markov_embed = markov_embed.to(self._markov_cast_dtype)
+        return F.linear(markov_embed, self.markov_w2_shard)
+
     def markov_argmax_shard(
         self, logits_shard: torch.Tensor, markov_embed: torch.Tensor
     ) -> torch.Tensor:

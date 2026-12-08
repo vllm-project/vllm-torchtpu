@@ -100,3 +100,111 @@ def test_take_draft_probs_maps_rows_by_request(monkeypatch):
     assert torch.allclose(out, torch.softmax(flat[expect_rows], -1))
     # Unknown request -> None (verifier falls back to one-hot, still exact).
     assert DSparkProposer.take_draft_probs(stub, ["zz"], [1], 1) is None
+
+
+class _FakeDraftShard:
+    """Rank ``rank`` of ``_FakeDraft`` with a vocab-parallel head of
+    ``width`` columns per rank (the last shard padded past V)."""
+
+    def __init__(self, full, rank, tp, width):
+        self.full, self.rank, self.width = full, rank, width
+        pad = tp * width - V
+        self.w = torch.nn.functional.pad(full.w, (0, pad))
+        self.markov = torch.nn.functional.pad(full.markov, (0, pad))
+        self.cols = slice(rank * width, (rank + 1) * width)
+        self.vocab_shard_start = torch.tensor(float(rank * width))
+        mask = torch.arange(width) >= V - rank * width
+        self.vocab_shard_pad_mask = mask if bool(mask.any()) else None
+        self.lm_head = SimpleNamespace(org_vocab_size=V, tp_size=tp)
+
+    def compute_draft_logits_shard(self, h):
+        return (h @ self.w)[:, self.cols]
+
+    def markov_embed(self, prev):
+        return prev
+
+    def markov_bias_shard(self, prev):
+        return self.markov[prev][:, self.cols]
+
+    def map_draft_to_target(self, ids):
+        return ids
+
+
+def _shard_run(full, tp, width, args):
+    import threading
+    from unittest import mock
+
+    slots, barrier, local = {}, threading.Barrier(tp), threading.local()
+
+    def gather(x, dim=-1):
+        slots[local.rank] = x.clone()
+        barrier.wait()
+        out = torch.cat([slots[r] for r in range(tp)], dim=dim)
+        barrier.wait()
+        return out
+
+    outs, errors = [None] * tp, []
+
+    def run(r):
+        local.rank = r
+        try:
+            outs[r] = dspark._probabilistic_markov_shard(
+                _FakeDraftShard(full, r, tp, width), *args
+            )
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+            barrier.abort()
+
+    with mock.patch("vllm.distributed.tensor_model_parallel_all_gather", gather):
+        threads = [threading.Thread(target=run, args=(r,)) for r in range(tp)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    if errors:
+        raise errors[0]
+    return outs
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("tp,width", [(2, 4), (3, 3)], ids=["even", "padded"])
+def test_shard_draws_equal_gathered(tp, width):
+    """Per-rank Gumbel-max + (max, id) exchange draws the gathered path's
+    tokens, greedy and sampled rows alike, including a padded last shard."""
+    full = _FakeDraft()
+    rows = 64
+    g = torch.Generator().manual_seed(3)
+    hidden = torch.randn(rows * BLOCK, H, generator=g)
+    prev = torch.arange(rows) % V
+    temps = torch.tensor([0.0, 0.7, 1.0, 1.3] * (rows // 4))
+    for step in range(3):
+        counter = torch.tensor(step * 7 + 1, dtype=torch.int32)
+        args = (hidden, prev, rows, BLOCK, 0, temps, counter)
+        expect, _ = _probabilistic_markov(full, *args)
+        for out in _shard_run(full, tp, width, args):
+            assert torch.equal(out, expect)
+
+
+def test_shard_draws_catch_wrong_shard():
+    """Positive control: a rank holding the wrong vocab start changes draws."""
+    full = _FakeDraft()
+    rows = 64
+    hidden = torch.randn(rows * BLOCK, H, generator=torch.Generator().manual_seed(4))
+    prev = torch.arange(rows) % V
+    temps = torch.ones(rows)
+    args = (hidden, prev, rows, BLOCK, 0, temps, torch.tensor(9, dtype=torch.int32))
+    expect, _ = _probabilistic_markov(full, *args)
+    orig = _FakeDraftShard.__init__
+
+    def bad_init(self, full_, rank, tp, width):
+        orig(self, full_, rank, tp, width)
+        self.vocab_shard_start = torch.tensor(float(((rank + 1) % tp) * width))
+
+    _FakeDraftShard.__init__ = bad_init
+    try:
+        outs = _shard_run(full, 2, 4, args)
+    finally:
+        _FakeDraftShard.__init__ = orig
+    assert not torch.equal(outs[0], expect)
