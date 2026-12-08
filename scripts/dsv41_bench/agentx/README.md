@@ -64,6 +64,7 @@ Compare against GPUs only at 3600 s.
 | the full recipe, this README's one command | 3600 | 1084.9 | 124.8 |
 | + MoE scale lookup as a one-hot up to 256 verify rows (code default; decode step -0.11 ms, chunk p50 25.38 vs 25.65 ms; same-day run without it 880.7 at 122.7) | 900 | 868.8 | 123.5 |
 | + `MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER=32,64,128` (same-time run without it: 872.9 at 125.3) | 900 | 875.5 | 125.5 |
+| the full recipe, this README's one command | 3600 | 1090.0 | 125.3 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
