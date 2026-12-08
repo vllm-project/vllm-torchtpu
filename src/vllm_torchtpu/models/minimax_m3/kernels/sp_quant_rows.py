@@ -178,3 +178,62 @@ def quantize_rows_pow2(
         interpret=interpret,
         name="minimax_m3_sp_rows_quant1",
     )(x)
+
+
+def _rescale_rotated_kernel(rank_ref, q_ref, r_ref, o_ref):
+    """One row tile of block ``j``: source block ``(rank + j) % E``'s e4m3
+    rows shifted onto their largest scale over the E blocks."""
+    blocks = r_ref.shape[0]
+    src = (pl.program_id(1) + rank_ref[0]) % blocks
+    top = jnp.max(r_ref[...], axis=0)
+    shift = r_ref[src] / top
+    o_ref[0] = (q_ref[0].astype(jnp.float32) * shift).astype(FP8)
+
+
+# Elements of one row tile: its f32 temporary is 2 MiB.
+_RESCALE_TILE_ELEMS = 512 * 1024
+
+
+def rescale_rotated_tile(rows: int, width: int) -> int | None:
+    """Row tile of `rescale_rotated` for ``[E, rows, width]`` blocks, or None
+    where it does not tile (the caller keeps the XLA gather + rescale)."""
+    if width % 128:
+        return None
+    for tm in (512, 256, 128):
+        if rows % tm == 0 and tm * width <= _RESCALE_TILE_ELEMS:
+            return tm
+    return None
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def rescale_rotated(
+    q: jax.Array, r: jax.Array, rank: jax.Array, *, interpret: bool = False
+) -> jax.Array:
+    """e4m3 rows ``q [E, R, K]`` with power-of-two scales ``r [E, R, 1]``,
+    block ``e`` from source rank ``e``, as the blocks of a weight replicated
+    from ``rank`` on: block ``j`` is source ``(rank + j) % E``'s, each row
+    shifted onto ``top = max(r, axis=0)``: ``e4m3(q * (r / top))``, the bits
+    of the XLA gather + rescale. The rotation is the input DMA's index map,
+    so the blocks are read and written once."""
+    blocks, rows, width = q.shape
+    tm = rescale_rotated_tile(rows, width)
+    assert tm is not None, q.shape
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(rows // tm, blocks),
+        in_specs=[
+            pl.BlockSpec((1, tm, width), lambda i, j, rk: ((j + rk[0]) % blocks, i, 0)),
+            pl.BlockSpec((blocks, tm, 1), lambda i, j, rk: (0, i, 0)),
+        ],
+        out_specs=pl.BlockSpec((1, tm, width), lambda i, j, rk: (j, i, 0)),
+    )
+    return pl.pallas_call(
+        _rescale_rotated_kernel,
+        grid_spec=grid_spec,
+        out_shape=jax.ShapeDtypeStruct(q.shape, FP8),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary"), vmem_limit_bytes=32 << 20
+        ),
+        interpret=interpret,
+        name="minimax_m3_sp_rows_rescale_rotated",
+    )(jnp.reshape(rank, (-1,)).astype(jnp.int32), q, r)

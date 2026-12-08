@@ -62,6 +62,17 @@ def _cases():
             ],
             lambda t: [((t, N), BF16)],
         ),
+        "o_proj_e4m3_rotated": (
+            sp._o_proj_e4m3_rotated_op,
+            lambda t: [
+                e((TP, t, K), dtype=E4M3),
+                e((TP, t, 1), dtype=F32),
+                e((1, 1), dtype=torch.int32),
+                e((TP, K, N), dtype=E4M3),
+                e((N,), dtype=BF16),
+            ],
+            lambda t: [((t, N), BF16)],
+        ),
         "e4m3_rows_matmul": (
             quant._e4m3_matmul,
             lambda t: [
@@ -85,7 +96,14 @@ def _outs(out):
 
 
 @pytest.mark.parametrize(
-    "name", ["quantize_rows_pow2", "o_proj_e4m3", "e4m3_rows_matmul", "add_norm_quant"]
+    "name",
+    [
+        "quantize_rows_pow2",
+        "o_proj_e4m3",
+        "o_proj_e4m3_rotated",
+        "e4m3_rows_matmul",
+        "add_norm_quant",
+    ],
 )
 def test_fake_symbolic(name):
     op, args, want = _cases()[name]
@@ -103,14 +121,21 @@ def test_fake_symbolic(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["quantize_rows_pow2", "o_proj_e4m3", "e4m3_rows_matmul", "add_norm_quant"]
+    "name",
+    [
+        "quantize_rows_pow2",
+        "o_proj_e4m3",
+        "o_proj_e4m3_rotated",
+        "e4m3_rows_matmul",
+        "add_norm_quant",
+    ],
 )
 def test_dynamo_meta(name):
     op, args, want = _cases()[name]
     meta = [a.to("meta") for a in args(TOKENS)]
     # The token dim: axis 1 of the [TP, T, ...] o_proj operands, else axis 0.
     for a in meta:
-        if a.dim() >= 2:
+        if a.dim() >= 2 and a.is_floating_point():
             torch._dynamo.mark_dynamic(a, 1 if a.dim() == 3 else 0)
     torch._dynamo.reset()
     outs = _outs(torch.compile(lambda *xs: op(*xs), backend="eager", fullgraph=True)(*meta))
