@@ -270,7 +270,7 @@ class DSparkProposer(DFlashProposer):
         q_all = qs[0] if len(qs) == 1 else torch.cat(qs, dim=0)
         q_all = q_all.reshape(-1, q_all.shape[-1])
         index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
-        return _draft_probs_from_logits(q_all, index)
+        return draft_probs_softmax(q_all.index_select(0, index))
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -525,6 +525,9 @@ def _probabilistic_markov(
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _draft_probs_from_logits(q_logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    """float32 q rows for the verifier: softmax of the stored bf16 logits."""
-    return torch.softmax(q_logits.index_select(0, index).to(torch.float32), dim=-1)
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def draft_probs_softmax(q_rows: torch.Tensor) -> torch.Tensor:
+    """float32 q rows for the verifier: softmax of the gathered bf16 logits.
+    Shaped like the verify bucket's target logits; the runner warms it with
+    the rejection sampler."""
+    return torch.softmax(q_rows.to(torch.float32), dim=-1)

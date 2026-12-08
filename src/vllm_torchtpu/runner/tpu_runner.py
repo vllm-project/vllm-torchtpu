@@ -8233,6 +8233,17 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, self.vocab_size),
                     dtype=torch.float32,
                 ).to(self.device)
+                # A probabilistic drafter's verify takes its q
+                # (`_verify_draft_probs`), a separate program per bucket.
+                warm_draft_probs = None
+                if getattr(getattr(self, "drafter", None), "probabilistic", False):
+                    from vllm_torchtpu.spec_decode.dspark import draft_probs_softmax
+
+                    warm_draft_probs = draft_probs_softmax(
+                        torch.zeros(
+                            target_logits_ng.shape, dtype=torch.bfloat16
+                        ).to(self.device)
+                    )
                 out = self.rejection_sampler(
                     draft_token_ids=draft_token_ids,
                     num_draft_tokens=draft_lengths,
@@ -8247,6 +8258,7 @@ class TPUModelRunner(GPUModelRunner):
                     accept_u=warm_accept_u,
                     recover_u=warm_recover_u,
                     do_sampling=True,
+                    draft_probs=warm_draft_probs,
                 )
                 synchronize_tensors(out)
                 # Same path without top-k/top-p (no request sets them).
@@ -8264,6 +8276,7 @@ class TPUModelRunner(GPUModelRunner):
                     accept_u=warm_accept_u,
                     recover_u=warm_recover_u,
                     do_sampling=True,
+                    draft_probs=warm_draft_probs,
                     apply_topk_topp=False,
                 )
                 synchronize_tensors(out)
@@ -8282,6 +8295,7 @@ class TPUModelRunner(GPUModelRunner):
                     accept_u=warm_accept_u,
                     recover_u=warm_recover_u,
                     do_sampling=True,
+                    draft_probs=warm_draft_probs,
                     apply_top_k=False,
                 )
                 synchronize_tensors(out)
@@ -8301,6 +8315,7 @@ class TPUModelRunner(GPUModelRunner):
                         recover_u=warm_recover_u,
                         do_sampling=True,
                         topk_candidates=blocks,
+                        draft_probs=warm_draft_probs,
                     )
                     synchronize_tensors(out)
                 if envs.TPU_SAMPLER_KEYED_RNG:
