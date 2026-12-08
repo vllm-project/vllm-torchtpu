@@ -19,6 +19,7 @@ The dummy-run suppression scope is run in `tests/runner/test_tpu_runner.py`
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -30,14 +31,15 @@ class _FakeIntermediateTensors(list):
     returns it whole: the list unwrapping after it would return its element."""
 
 
-def _runner_forward_model() -> Any:
-    """`TPUModelRunner.forward_model`; compiled from source without torch_tpu."""
+def _runner_forward_model(name: str = "forward_model") -> Any:
+    """`TPUModelRunner.forward_model` (or `_forward_model_with_kwargs`, which it
+    delegates to); compiled from source without torch_tpu."""
     try:
         from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
     except ImportError:
         pass
     else:
-        return TPUModelRunner.forward_model
+        return getattr(TPUModelRunner, name)
     import ast
     import textwrap
     from pathlib import Path
@@ -47,18 +49,24 @@ def _runner_forward_model() -> Any:
 
     path = Path(vllm_torchtpu.__file__).parent / "runner" / "tpu_runner.py"
     src = path.read_text(encoding="utf-8")
-    fn = next(
-        n
-        for n in ast.walk(ast.parse(src))
-        if isinstance(n, ast.FunctionDef) and n.name == "forward_model"
-    )
-    fn_src = textwrap.dedent(ast.get_source_segment(src, fn) or "")
     ns: dict[str, Any] = {
+        "Any": Any,
         "megakernel_adapter": megakernel_adapter,
         "IntermediateTensors": _FakeIntermediateTensors,
     }
-    exec(compile(fn_src, str(path), "exec"), ns)
-    return ns["forward_model"]
+    for fn_name in ("forward_model", "_forward_model_with_kwargs"):
+        fn = next(
+            n
+            for n in ast.walk(ast.parse(src))
+            if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        )
+        fn_src = textwrap.dedent(ast.get_source_segment(src, fn) or "")
+        exec(compile(fn_src, str(path), "exec"), ns)
+    ns["TPUModelRunner"] = SimpleNamespace(
+        forward_model=ns["forward_model"],
+        _forward_model_with_kwargs=ns["_forward_model_with_kwargs"],
+    )
+    return ns[name]
 
 
 def _raw_outputs() -> list[Any]:
@@ -160,6 +168,39 @@ def test_runner_declined_step_runs_the_stock_forward_unchanged() -> None:
     assert drv.ctx.intermediate_tensors is it
     assert stock_calls == [
         dict(input_ids=ids, positions=pos, inputs_embeds=None, intermediate_tensors=it)
+    ]
+
+
+def test_runner_passes_model_adapter_kwargs_to_the_megakernel_and_stock() -> None:
+    """Model-adapter kwargs reach the megakernel as `StepContext.model_kwargs`
+    (so it can decline them) and, on a declined step, the stock model."""
+    import torch
+
+    fwd = _runner_forward_model("_forward_model_with_kwargs")
+    stock_calls: list[dict[str, Any]] = []
+    h = torch.zeros(2, 2)
+
+    def model(**kw: Any) -> Any:
+        stock_calls.append(kw)
+        return h
+
+    class _Decline:
+        ctx: Any = None
+
+        def try_forward(self, runner: Any, ctx: Any) -> tuple[bool, Any]:
+            self.ctx = ctx
+            return False, None
+
+    drv = _Decline()
+    runner = SimpleNamespace(_megakernel=drv, model=model)
+    ids = torch.zeros((2,), dtype=torch.int32)
+    pos = torch.zeros((2,), dtype=torch.int32)
+    extra = {"adapter_state": object()}
+    out = fwd(runner, ids, pos, None, None, extra)
+    assert out[0] is h and out[1] is None
+    assert drv.ctx.model_kwargs == extra
+    assert stock_calls == [
+        dict(input_ids=ids, positions=pos, inputs_embeds=None, **extra)
     ]
 
 
