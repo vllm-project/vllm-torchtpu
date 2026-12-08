@@ -644,3 +644,73 @@ def test_streamidx_shared_meta_is_off_for_the_mtp_indexer(monkeypatch, flag):
         )
         is flag
     )
+
+
+def _streamidx_pass_steps_fit(monkeypatch, num_tokens, kv_pages, q_per_block,
+                              num_seqs, pages_per_seq, page_size, chunk_tokens):
+    """Build every pass's metadata under a 1 MiB SMEM; raises if one overflows."""
+    import types
+
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import metadata
+
+    info = types.SimpleNamespace(smem_capacity_bytes=1 << 20, num_lanes=128)
+    monkeypatch.setattr(metadata.pltpu, "get_tpu_info", lambda: info)
+    starts = (
+        tuple(range(0, num_tokens, chunk_tokens)) if num_tokens > chunk_tokens else (0,)
+    )
+    for bkvp, bq, static_q_len, seq_batch in (
+        (kv_pages[0], q_per_block[0], 1, 4),
+        (kv_pages[0], q_per_block[0], 1, 1),
+        (kv_pages[2], q_per_block[2], None, 1),
+    ):
+        metadata.compute_batched_seq_metadata(
+            jnp.zeros(num_seqs, jnp.int32),
+            jnp.zeros(num_seqs + 1, jnp.int32),
+            0,
+            num_seqs,
+            bq,
+            bkvp * page_size,
+            pages_per_seq,
+            page_size,
+            num_tokens,
+            static_q_len=static_q_len,
+            seq_batch_size=seq_batch,
+            chunk_token_start=starts,
+            chunk_tokens=min(chunk_tokens, num_tokens),
+            cp_size=2,
+            interleave_c=4,
+        )
+
+
+def test_streamidx_explicit_mixed_kv_pages_widens_for_smem(monkeypatch):
+    """PP4xTP2xDCP2 prefill at block 256, 16 seqs, 1M: an explicit MIXED kv-pages
+    value of 4 overflows the SMEM step budget at the 4096 bucket, so it widens."""
+    sizes = mla_attention_op._streamidx_block_sizes
+    cap = 31360  # generate_max_steps(16, 2048) on a 1 MiB SMEM
+    shape = dict(num_seqs=16, pages_per_seq=2048, page_size=256, chunk_tokens=256)
+    for t in (16, 64, 128, 256, 512, 1024, 2048, 4096):
+        kv_pages, q_per_block = sizes(t, 4, None, 128, 4, smem_cap=cap, **shape)
+        assert kv_pages[2] >= 4
+        _streamidx_pass_steps_fit(monkeypatch, t, kv_pages, q_per_block, **shape)
+    assert sizes(4096, 4, None, 128, 4, smem_cap=cap, **shape) == (
+        (4, 2, 8),
+        (1, 128, 128),
+    )
+    # Negative control: the pinned value of 4 is what the check refuses.
+    with pytest.raises(ValueError, match="max_steps=32768"):
+        _streamidx_pass_steps_fit(monkeypatch, 4096, (4, 2, 4), (1, 128, 128), **shape)
+
+
+def test_streamidx_explicit_mixed_kv_pages_kept_when_it_fits():
+    """Where the explicit value fits (the TP8xDCP8 decode leg, the block-512
+    PP4 prefill) it is used as is."""
+    sizes = mla_attention_op._streamidx_block_sizes
+    decode = dict(num_seqs=24, pages_per_seq=512, page_size=256, chunk_tokens=None)
+    for t in (256, 1024, 4096):
+        assert sizes(t, 4, None, 128, 4, smem_cap=10**6, **decode)[0][2] == 4
+    prefill512 = dict(num_seqs=16, pages_per_seq=1024, page_size=512, chunk_tokens=256)
+    cap512 = 36736  # generate_max_steps(16, 1024) on a 1 MiB SMEM
+    for t in (512, 2048, 4096):
+        assert sizes(t, 4, None, 128, 4, smem_cap=cap512, **prefill512)[0] == (2, 2, 4)
