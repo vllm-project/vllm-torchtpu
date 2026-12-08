@@ -128,7 +128,7 @@ def test_replicated_impl_skips_the_dcp_kernels(monkeypatch, replicated):
         impl = _impl(replicated)
     monkeypatch.setattr(impl, "_build_rpa_kernel", lambda *a, **k: "rpa")
     layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0)
-    vllm_config = SimpleNamespace(parallel_config=_parallel(2))
+    vllm_config = SimpleNamespace(parallel_config=_parallel(2), model_config=None)
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=vllm_config):
         impl.initialize_kernel(layer)
     if replicated:
@@ -148,11 +148,13 @@ def _runner(dcp: int, layers: dict, hma_disabled: bool = True) -> SimpleNamespac
     return SimpleNamespace(
         vllm_config=vllm_config,
         kv_cache_dtype=DTYPE,
-        _unified_kv_layout=True,  # skips the page padding pass
+        _unified_kv_layout=False,  # a DCP drafter needs it off
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=hma_disabled),
         _hybrid_uniform_page_size_bytes=None,
         shared_kv_cache_layers={},
         _is_async_drafter=False,
+        _uniform_mamba_layout=False,
+        _mamba_num_blocks=None,
     )
 
 
@@ -162,6 +164,7 @@ def _owned(width: int, prefix: str) -> MiniMaxM3Cache:
     cache.row_width, cache.dtype, cache.prefix = width, DTYPE, prefix
     cache.block_size = BLOCK
     cache.scales_in_page = False
+    cache.token_shards = 1
     return cache
 
 
@@ -180,8 +183,15 @@ def _specs(monkeypatch, dcp: int, replicated: bool, hma_disabled: bool = True):
         "_find_dense_attention_backend",
         classmethod(lambda cls, vllm_config: PallasAttentionBackend),
     )
+    # The page padding pass needs a whole runner; these specs do not pad.
+    monkeypatch.setattr(
+        kv_cache_manager.KVCacheManager,
+        "_update_attention_page_size_padded",
+        lambda self, *args, **kwargs: None,
+    )
     manager = kv_cache_manager.KVCacheManager.__new__(kv_cache_manager.KVCacheManager)
     manager.runner = runner
+    manager.model_adapter = None
     return manager.get_kv_cache_spec()
 
 
