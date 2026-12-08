@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.compilation.test_graph_fingerprint import (
     _trace_all_reduce_graph,
@@ -93,6 +94,7 @@ class TestTpuCompilerCache:
         num_gpu_blocks=1024,
         mamba_cache_mode="none",
         prefix_match_unit=None,
+        kv_cache_layout=KVCacheLayout.LBNHC,
     ):
         return SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -102,6 +104,7 @@ class TestTpuCompilerCache:
                 mamba_cache_mode=mamba_cache_mode,
                 mamba_block_size=3072,
                 prefix_match_unit=prefix_match_unit,
+                get_resolved_kv_cache_layout=lambda: kv_cache_layout,
             ),
             model_config=SimpleNamespace(
                 max_model_len=4096, architecture="Qwen3_5MoeForCausalLM"
@@ -141,24 +144,27 @@ class TestTpuCompilerCache:
         assert base != different_kv
         assert no_kv_base == no_kv_diff
 
-    def test_tpu_hash_covers_vllm_kv_cache_layout(self, monkeypatch):
-        """vLLM resolves HND and LBHNC to one layout (one config hash), but the
-        pooled GDN op reads the raw value and builds a different program."""
+    def test_tpu_hash_follows_the_resolved_kv_cache_layout(self, monkeypatch):
+        """The pooled GDN op reshapes its pool by the resolved layout, which a
+        KV connector or the platform can pick without VLLM_KV_CACHE_LAYOUT."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
-        def layout_hash(value):
-            if value is None:
+        def layout_hash(env, layout):
+            if env is None:
                 monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
             else:
-                monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", value)
-            return compute_tpu_compilation_hash(self._config())
+                monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env)
+            return compute_tpu_compilation_hash(self._config(kv_cache_layout=layout))
 
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
         ):
-            hashes = {layout_hash(v) for v in (None, "HND", "LBHNC")}
-        assert len(hashes) == 3
+            nhd = layout_hash(None, KVCacheLayout.LBNHC)
+            hnd = layout_hash(None, KVCacheLayout.LBHNC)
+            hnd_from_env = layout_hash("HND", KVCacheLayout.LBHNC)
+        assert nhd != hnd
+        assert hnd == hnd_from_env
 
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
