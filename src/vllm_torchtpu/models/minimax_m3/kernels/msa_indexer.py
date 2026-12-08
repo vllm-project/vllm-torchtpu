@@ -62,12 +62,18 @@ if DEFAULT_PAGES_PER_STEP <= 0 or DEFAULT_PAGES_PER_STEP % 32:
 # The block_q class (decode, MTP verify) runs the v3 DMA ring; 128 pages per
 # step keep more bytes in flight (j-dba77583: 32 req x 8 tokens at 128K,
 # 1.95 -> 1.66 ms). The large prefill class keeps DEFAULT_PAGES_PER_STEP.
-# TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP: a multiple of 128 (token-major
-# blocks); 256 halves the decode grid steps at long context and, with
-# DECODE_OPT counts + ds, pads a request's last group to 32 pages instead of
-# a power-of-two chunk count. Bit-identical (each page maximum is one dot).
+# TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP=<pages>[@<min rows>]: pages a
+# multiple of 128 (token-major blocks); 256 halves the decode grid steps at
+# long context and, with DECODE_OPT counts + ds, pads a request's last group
+# to 32 pages instead of a power-of-two chunk count. Calls of fewer than
+# <min rows> query rows (few requests: the bigger groups' fill and predicated
+# descriptor slots are not amortized) keep 128. Checked on folded 4-bit index
+# caches (DCP 8 decode). Bit-identical (each page maximum is one dot).
 SMALL_PAGES_PER_STEP_ENV = "TPU_MINIMAX_M3_INDEXER_SMALL_PAGES_PER_STEP"
-DEFAULT_SMALL_PAGES_PER_STEP = int(os.environ.get(SMALL_PAGES_PER_STEP_ENV, "128"))
+_small_spec = os.environ.get(SMALL_PAGES_PER_STEP_ENV, "128")
+_small_pages, _, _small_rows = _small_spec.partition("@")
+DEFAULT_SMALL_PAGES_PER_STEP = int(_small_pages)
+SMALL_PAGES_MIN_ROWS = int(_small_rows or 0)
 if DEFAULT_SMALL_PAGES_PER_STEP <= 0 or DEFAULT_SMALL_PAGES_PER_STEP % 128:
     raise ValueError(
         f"{SMALL_PAGES_PER_STEP_ENV} must be a positive multiple of 128, got "
@@ -121,10 +127,11 @@ if DEFAULT_PAGES_PER_STEP != 32:
 
 if DEFAULT_SMALL_PAGES_PER_STEP != 128:
     logger.info(
-        "%s=%d: MSA indexer decode tiles score %d pages per grid step.",
+        "%s: MSA indexer decode tiles score %d pages per grid step from %d query "
+        "rows.",
         SMALL_PAGES_PER_STEP_ENV,
         DEFAULT_SMALL_PAGES_PER_STEP,
-        DEFAULT_SMALL_PAGES_PER_STEP,
+        SMALL_PAGES_MIN_ROWS,
     )
 
 if fp8_queries_enabled():
@@ -1695,7 +1702,7 @@ class _ClassPlan(NamedTuple):
     large: Callable
     small_block_q: int
     large_block_q: int
-    large_pages: int
+    pad_pages: int  # the score width both classes pad to
     max_large: int
     is_large: jax.Array
     token_major: bool
@@ -1787,6 +1794,13 @@ def class_plan(
         scale_row = None
     large_block_q = kv4_large_block_q(index_cache, num_tokens, large_block_q)
     max_num_seqs = seq_lens.shape[0]
+    pages_per_seq = block_tables.shape[0] // max_num_seqs
+    # The score width stays that of the asked group size whatever the call uses.
+    pad_pages = max(
+        -(-pages_per_seq // n) * n for n in (pages_per_step, small_pages_per_step)
+    )
+    if small_pages_per_step > 128 and num_tokens < SMALL_PAGES_MIN_ROWS:
+        small_pages_per_step = 128
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     active = seq_ids < num_seqs
@@ -1862,13 +1876,12 @@ def class_plan(
         # the key stream into the MXU, not its rate, and gain nothing.
         fp8_q=fp8_q,
     )
-    pages_per_seq = block_tables.shape[0] // max_num_seqs
     return _ClassPlan(
         small=small,
         large=large,
         small_block_q=tile,
         large_block_q=large_block_q,
-        large_pages=-(-pages_per_seq // pages_per_step) * pages_per_step,
+        pad_pages=pad_pages,
         max_large=max_large,
         is_large=is_large,
         token_major=token_major,
@@ -1971,7 +1984,7 @@ def block_scores(
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
     small, small_col, *_ = plan.small()
     # The classes may pad pages to different group multiples; pad to the wider.
-    pages = max(small.shape[1 if token_major else 0], plan.large_pages)
+    pages = max(small.shape[1 if token_major else 0], plan.pad_pages)
 
     prefill = is_prefill_step(num_tokens, max_num_seqs)
     small_col_rows = None
