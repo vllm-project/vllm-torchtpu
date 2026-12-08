@@ -981,7 +981,7 @@ def rpa_metadata_schedule_kernel(
             cfgs=cfgs,
         )
 
-    def _flush_actual_steps_only():
+    def _flush_scalars_only():
         _write_schedule_to_hbm(
             schedule_ref,
             schedule_hbm_ref,
@@ -996,7 +996,7 @@ def rpa_metadata_schedule_kernel(
     # remain in SMEM (`count == 0`, e.g. empty RPAm on pure-decode steps or an
     # exact chunk boundary), only DMA the scalar leaves (e.g. `actual_steps`)
     # so we avoid flushing an unused `max_steps_ub` schedule chunk.
-    jax.lax.cond(count > 0, _flush_steps, _flush_actual_steps_only)
+    jax.lax.cond(count > 0, _flush_steps, _flush_scalars_only)
 
 
 def generate_rpa_metadata(

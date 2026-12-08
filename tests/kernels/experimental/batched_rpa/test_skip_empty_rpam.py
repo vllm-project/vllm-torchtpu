@@ -132,7 +132,7 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
 
 
 @pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
-def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps(
+def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
     kv_layout: configs.KVLayout,
 ):
     """When count == 0, schedule flush must only DMA scalar leaves to HBM."""
@@ -149,12 +149,22 @@ def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps(
     ]
     assert len(sched_eqns) == 2
 
+    carry_treedef = jax.tree_util.tree_structure(schedule.LoopCarry(0, 0))
+    carry_num_leaves = carry_treedef.num_leaves
+
     for eqn in sched_eqns:
         sched_eqns_inner = eqn.params["jaxpr"].eqns
+        whiles = [e for e in sched_eqns_inner if e.primitive.name == "while"]
+        assert len(whiles) == 1
+        carry_vars = jax.tree_util.tree_unflatten(
+            carry_treedef, whiles[0].outvars[-carry_num_leaves:]
+        )
+
         conds = [e for e in sched_eqns_inner if e.primitive.name == "cond"]
         assert len(conds) >= 1
 
-        # Verify the final flush cond predicate is strictly `count > 0`.
+        # Verify the final flush cond predicate is strictly `count > 0`, where
+        # `count` is the `LoopCarry.count` output from `computer.compute`.
         producer = {e.outvars[0]: e for e in sched_eqns_inner if len(e.outvars) == 1}
         pred_eqn = producer[conds[-1].invars[0]]
         if pred_eqn.primitive.name == "convert_element_type":
@@ -163,7 +173,11 @@ def test_rpa_metadata_schedule_empty_count_writes_only_actual_steps(
             f"schedule flush cond predicate is {pred_eqn.primitive.name}, "
             "expected 'gt' (count > 0)"
         )
-        _, rhs = pred_eqn.invars
+        lhs, rhs = pred_eqn.invars
+        assert lhs == carry_vars.count, (
+            f"schedule flush cond lhs is {lhs}, expected LoopCarry.count "
+            f"({carry_vars.count})"
+        )
         assert isinstance(rhs, jax_core.Literal) and rhs.val == 0
 
         false_branch, true_branch = conds[-1].params["branches"]
