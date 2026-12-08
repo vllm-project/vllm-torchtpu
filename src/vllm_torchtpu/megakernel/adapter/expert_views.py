@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
 import torch
@@ -47,7 +46,7 @@ def get_routed_experts(mlp: Any) -> Any:
     )
 
 
-FP4MK_ENGAGED = "q38 FP4MK FP4_DECODE_EXPERTS engaged"
+FP4MK_ENGAGED = "megakernel FP4 decode experts engaged"
 _F4X2 = getattr(torch, "float4_e2m1fn_x2", None)
 _FP4MK_STATE = {"layers": 0}
 _FP4MK_NATIVE_OP: Any = None
@@ -79,7 +78,7 @@ def fp4mk_native(q: torch.Tensor) -> torch.Tensor:
             )
 
             _FP4MK_NATIVE_OP = pallas.jax_op(
-                "pallas::q38_fp4mk_native", fp4mk_native_jax
+                "pallas::megakernel_fp4_native", fp4mk_native_jax
             )
         out = _FP4MK_NATIVE_OP(q)
     else:
@@ -143,8 +142,6 @@ def _fp4mk_requant_experts(experts: Any) -> None:
         _F4X2 is not None,
         "VLLM_TPU_FP4_DECODE_EXPERTS=1 needs torch.float4_e2m1fn_x2",
     )
-    from vllm_torchtpu.utils import fresh_buffer
-
     if experts.w13_weight.dtype == _F4X2:
         return
     shapes = []
@@ -161,7 +158,12 @@ def _fp4mk_requant_experts(experts: Any) -> None:
             f"{name}_weight",
             torch.nn.Parameter(fp4mk_native(q), requires_grad=False),
         )
-        s_own = fresh_buffer(s.reshape(s_raw.shape))
+        if s.device.type == "tpu":
+            from vllm_torchtpu.utils import fresh_buffer
+
+            s_own = fresh_buffer(s.reshape(s_raw.shape))
+        else:
+            s_own = s.reshape(s_raw.shape).clone().contiguous()
         _fp4mk_need_own(s_own, s, s_name)
         _need(
             bool(torch.equal(s_own, s.reshape(s_raw.shape))),
@@ -171,10 +173,9 @@ def _fp4mk_requant_experts(experts: Any) -> None:
     _FP4MK_STATE["layers"] += 1
     if _FP4MK_STATE["layers"] == 1:
         logger.info(
-            "%s form=%s first layer requantized FP8 -> FP4 e2m1 "
-            "(float4_e2m1fn_x2): %s; q38 FP4MK-ASFIX own buffers",
+            "%s: first layer requantized FP8 -> FP4 e2m1 "
+            "(float4_e2m1fn_x2, own buffers): %s",
             FP4MK_ENGAGED,
-            os.environ.get("Q38_FORM", "?"),
             "; ".join(shapes),
         )
 
