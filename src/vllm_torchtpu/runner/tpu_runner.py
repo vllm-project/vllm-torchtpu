@@ -7304,9 +7304,9 @@ class TPUModelRunner(GPUModelRunner):
         use_max_model_len: bool = True,
     ) -> None:
         """Refuse a step whose attention schedule would overrun the
-        batched kernel's SMEM, which halts the TPU core. The first
-        ``num_decode`` requests run in the decode kernel, the rest in the
-        mixed kernel; each has its own capacity."""
+        batched kernel's schedule, past which the kernel drops steps. The
+        first ``num_decode`` requests run in the decode kernel, the rest in
+        the mixed kernel; each has its own capacity."""
         capacity = self._attention_schedule_capacity(use_max_model_len)
         if capacity is None or num_reqs <= 0:
             return
@@ -7325,8 +7325,9 @@ class TPUModelRunner(GPUModelRunner):
                 raise RuntimeError(
                     f"This step's {mode} attention needs {need} (query "
                     f"block, KV block) pairs but the batched attention "
-                    f"kernel's SMEM schedule holds {pairs} (tiles {bq}x"
-                    f"{bkv}); running it would halt the TPU core. Use a "
+                    f"kernel's schedule holds {pairs} (tiles {bq}x{bkv}); "
+                    "running it would drop the steps past it, which give "
+                    "wrong attention output and skip KV cache writes. Use a "
                     "smaller --max-num-batched-tokens or fewer long-context "
                     "requests per step."
                 )
@@ -7395,7 +7396,7 @@ class TPUModelRunner(GPUModelRunner):
         """The chunk granularity and the batched attention kernel's
         (pairs, bq, bkv) schedule capacity the pipeline chunk scheduler
         sizes chunks with. Refuses a full step from one request that would
-        overrun the kernel's SMEM schedule."""
+        overrun the kernel's schedule."""
         from vllm_torchtpu.core.pp_chunks import chunk_pairs
 
         capacity = self._attention_schedule_capacity()
@@ -7406,9 +7407,10 @@ class TPUModelRunner(GPUModelRunner):
                 raise RuntimeError(
                     f"A full step of {self.max_num_tokens} tokens from one "
                     f"request needs {need} (query block, KV block) pairs "
-                    f"but the batched attention kernel's SMEM schedule "
-                    f"holds {schedule[0]}; running it would halt the TPU "
-                    "core. Use a smaller --max-num-batched-tokens, or "
+                    f"but the batched attention kernel's schedule holds "
+                    f"{schedule[0]}; running it would drop the steps past "
+                    "it, which give wrong attention output and skip KV "
+                    "cache writes. Use a smaller --max-num-batched-tokens, or "
                     "fewer --max-num-seqs or a shorter --max-model-len."
                 )
         # A bucket counts this rank's rows; under prefill context parallelism
