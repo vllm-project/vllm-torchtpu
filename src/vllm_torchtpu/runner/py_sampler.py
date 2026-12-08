@@ -81,21 +81,11 @@ def _run(target_ident: int, seconds: float, interval: float, rank: int) -> None:
 
 def start(rank: int) -> None:
     """Sample the calling (step) thread; call once after warmup."""
-    seconds = float(envs.VLLM_TPU_PY_SAMPLER_S)
-    interval = float(envs.VLLM_TPU_PY_SAMPLER_INTERVAL_MS) / 1e3
-    delay = float(envs.VLLM_TPU_PY_SAMPLER_DELAY_S)
+    seconds = envs.VLLM_TPU_PY_SAMPLER_S
     if seconds <= 0:
         return
-    if interval <= 0:
-        raise ValueError(
-            "VLLM_TPU_PY_SAMPLER_INTERVAL_MS must be positive, "
-            f"got {envs.VLLM_TPU_PY_SAMPLER_INTERVAL_MS}."
-        )
-    if delay < 0:
-        raise ValueError(
-            "VLLM_TPU_PY_SAMPLER_DELAY_S must be non-negative, "
-            f"got {envs.VLLM_TPU_PY_SAMPLER_DELAY_S}."
-        )
+    interval = envs.VLLM_TPU_PY_SAMPLER_INTERVAL_MS / 1e3
+    delay = envs.VLLM_TPU_PY_SAMPLER_DELAY_S
     target = threading.get_ident()
 
     def delayed():
