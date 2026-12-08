@@ -1585,12 +1585,12 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         # before the KV cache is sized from what remains.
         for engram in self.model._hbm_engrams():
             engram.upload_hbm_table()
-        # Split the LM head over the vocab where it can be (else it stays
-        # whole): drop the other ranks' vocab rows before the KV cache is
-        # sized, and before the drafter shares this head.
-        vocab_parallel_head.shard_lm_head(
-            self.lm_head, self.logits_processor, self._vllm_config
-        )
+        # With DSpark, qualify its Markov table before slicing the shared
+        # head. An ineligible table needs the stock whole-head slot sampler.
+        if self._vllm_config.speculative_config is None:
+            vocab_parallel_head.shard_lm_head(
+                self.lm_head, self.logits_processor, self._vllm_config
+            )
         return loaded
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -115,6 +115,39 @@ class DSparkProposer(DFlashProposer):
                     "Qwen3DSpark/Gemma4DSpark-family model."
                 )
 
+        from vllm_torchtpu import envs
+
+        if envs.TPU_DEEPSEEK_V41_EP_VOCAB:
+            from vllm.model_executor.models.interfaces import supports_multimodal
+
+            from vllm_torchtpu.models.vllm.deepseek_v41.common import (
+                vocab_parallel_head,
+            )
+            from vllm_torchtpu.models.vllm.deepseek_v41.v2.dspark import (
+                DSparkDeepseekV41ForCausalLM,
+            )
+            from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
+                DeepseekV41ForCausalLM,
+            )
+
+            owner = (
+                target_model.get_language_model()
+                if supports_multimodal(target_model)
+                else target_model
+            )
+            draft = self.draft_model
+            if (
+                isinstance(owner, DeepseekV41ForCausalLM)
+                and isinstance(draft, DSparkDeepseekV41ForCausalLM)
+                and draft.lm_head is owner.lm_head
+            ):
+                vocab_parallel_head.shard_lm_head(
+                    owner.lm_head,
+                    owner.logits_processor,
+                    self.vllm_config,
+                    markov_w1=draft.model.markov_head.markov_w1.weight,
+                )
+
         # Optional model capability, initialized after target weight sharing.
         # Returning None keeps the standard DSpark sampling contract.
         prepare = getattr(self.draft_model, "prepare_tpu_draft_sampler", None)

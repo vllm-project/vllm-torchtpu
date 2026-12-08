@@ -5340,7 +5340,6 @@ class TPUModelRunner(GPUModelRunner):
             )
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
-        self._init_fused_greedy_head()
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -5376,6 +5375,8 @@ class TPUModelRunner(GPUModelRunner):
                 # fails at launch with RuntimeProgramInputMismatch.
                 runner_utils.relayout_rope_tables(draft_model)
 
+        # DSpark may have just split the shared weight or vetoed the split.
+        self._init_fused_greedy_head()
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
 
@@ -7851,12 +7852,15 @@ class TPUModelRunner(GPUModelRunner):
         count."""
         max_reqs = max(1, max_reqs)
         spec = self.speculative_config
-        rows_per_req = 1 + (spec.num_speculative_tokens if spec is not None else 0)
-        rows = min(max_reqs * rows_per_req, self.num_tokens_paddings[-1])
-        return max(
-            _get_padded_token_len(self.num_tokens_paddings, rows),
-            _get_padded_num_reqs_with_upper_limit(max_reqs, self.max_num_reqs),
+        request_rows = _get_padded_num_reqs_with_upper_limit(
+            max_reqs, self.max_num_reqs
         )
+        if spec is None:
+            return request_rows
+        rows = min(
+            max_reqs * (1 + spec.num_speculative_tokens), self.num_tokens_paddings[-1]
+        )
+        return max(_get_padded_token_len(self.num_tokens_paddings, rows), request_rows)
 
     def _vocab_parallel_rows(self) -> int | None:
         """The logits row count every DP rank uses this step when the LM head

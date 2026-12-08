@@ -324,10 +324,6 @@ class DSparkDeepseekV41Model(nn.Module):
         return collapse(hidden_states, pre_mix)
 
 
-def _supports_local_markov_gather(w1: torch.Tensor) -> bool:
-    return w1.dtype == torch.bfloat16 and bool(torch.isfinite(w1).all())
-
-
 class DSparkDeepseekV41ForCausalLM(nn.Module):
     """Registry entry for ``architectures=["DSparkV41DraftModel"]`` on TPU."""
 
@@ -455,21 +451,6 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             is not None
         ):
             logger.info("DSpark vocab picks disabled: unsupported draft head or layout")
-            return None
-        # A corrupt replica must not choose a different collective sequence
-        # from its peers. This CPU-group vote happens once at load, not per K.
-        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
-
-        group = get_ep_group()
-        assert group is not None
-        eligible = torch.tensor(int(_supports_local_markov_gather(w1)), device="cpu")
-        torch.distributed.all_reduce(
-            eligible, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
-        )
-        if not bool(eligible):
-            logger.info(
-                "DSpark vocab picks disabled: using full draft logits and Markov"
-            )
             return None
         # This rank's rows of markov_w2, the slice its picks score.
         self._vp_markov_w2 = markov.markov_w2.weight[rank * shard : (rank + 1) * shard]

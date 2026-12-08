@@ -132,15 +132,28 @@ def test_auto_bf16_verify_is_not_replaced_by_fp32(monkeypatch):
     assert vocab_parallel_head.whole_head_reason(*setup) is None
 
 
-def test_finite_bf16_table_required_for_local_gather():
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None])
+def test_any_replica_veto_leaves_shared_head_intact(monkeypatch, bad):
     import torch
 
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.dspark import (
-        _supports_local_markov_gather,
-    )
+    from vllm_torchtpu.distributed import ep_mesh
 
-    w = torch.ones(4, 3, dtype=torch.bfloat16)
-    assert _supports_local_markov_gather(w)
-    assert not _supports_local_markov_gather(w.float())
-    w[2, 0] = float("nan")
-    assert not _supports_local_markov_gather(w)
+    head, processor, config = _head_setup(monkeypatch)
+    weight = head.weight
+    table = torch.ones(VOCAB, 3, dtype=torch.bfloat16)
+    if bad is not None:
+        table[-1, 0] = bad  # Not an anchor; the load-time check must still veto.
+
+    def vote(local, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN and group == "ep-cpu"
+        assert bool(local) == (bad is None)
+        local.zero_()  # A peer can veto even when our own table is finite.
+
+    monkeypatch.setattr(
+        ep_mesh, "get_ep_group", lambda: SimpleNamespace(cpu_group="ep-cpu")
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    assert not vocab_parallel_head.shard_lm_head(
+        head, processor, config, markov_w1=table
+    )
+    assert head.weight is weight and not vocab_parallel_head.is_vocab_parallel(head)

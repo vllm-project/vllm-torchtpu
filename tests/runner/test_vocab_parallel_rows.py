@@ -167,6 +167,15 @@ def test_bound_covers_every_chunk_of_the_step(monkeypatch, setup):
                 assert runner._padded_logits_rows(rows) == bound
 
 
+@pytest.mark.parametrize("requests", [0, 1, 3])
+def test_plain_logits_do_not_pad_to_the_first_token_bucket(monkeypatch, requests):
+    runner = _runner(monkeypatch, 48, [2048], None)
+    runner._dp_step_max_reqs = requests
+    expected = _get_padded_num_reqs_with_upper_limit(max(1, requests), 48)
+    assert runner._vocab_parallel_rows() == expected < 2048
+    assert max(padded for _, padded in runner._vocab_parallel_logits_shapes()) <= 48
+
+
 def test_rows_over_the_bound_raise(monkeypatch):
     runner = _runner(monkeypatch, *SETUPS[0])
     runner._dp_step_max_reqs = 1

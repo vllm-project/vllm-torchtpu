@@ -138,7 +138,13 @@ def whole_head_reason(lm_head, logits_processor, vllm_config) -> str | None:
     return None
 
 
-def shard_lm_head(lm_head: torch.nn.Module, logits_processor, vllm_config) -> bool:
+def shard_lm_head(
+    lm_head: torch.nn.Module,
+    logits_processor,
+    vllm_config,
+    *,
+    markov_w1: torch.Tensor | None = None,
+) -> bool:
     """Keep only this rank's vocab slice of ``lm_head.weight`` and attach the
     head op where the head can be split; returns whether it was split."""
     from vllm_torchtpu.distributed.ep_mesh import ep_device_ids, ep_mesh_index
@@ -147,6 +153,23 @@ def shard_lm_head(lm_head: torch.nn.Module, logits_processor, vllm_config) -> bo
     if reason is not None:
         logger.info("LM head kept whole (not vocab-parallel): %s", reason)
         return False
+    if markov_w1 is not None:
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        group = get_ep_group()
+        assert group is not None
+        finite = markov_w1.dtype == torch.bfloat16 and bool(
+            torch.isfinite(markov_w1).all()
+        )
+        eligible = torch.tensor(int(finite), device="cpu")
+        torch.distributed.all_reduce(
+            eligible, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        if not bool(eligible):
+            logger.info(
+                "LM head kept whole: Markov w1 must be finite BF16 on every EP rank"
+            )
+            return False
     ids, rank = ep_device_ids(), ep_mesh_index()
     assert ids is not None and rank is not None
     world = len(ids)
