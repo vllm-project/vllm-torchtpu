@@ -204,6 +204,10 @@
 /src/vllm_torchtpu/models/beam/ @foxxyanya @HazyRaven
 /tests/models/beam/ @foxxyanya @HazyRaven
 
+# Models: Muse Spark
+/src/vllm_torchtpu/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
+/tests/models/muse_spark/ @majunze2001 @Nanfang-Li @yiw-wang
+
 # Megakernel (root package and shared test setup)
 /src/vllm_torchtpu/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3
 /tests/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3
