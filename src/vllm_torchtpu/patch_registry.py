@@ -74,6 +74,7 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
+    Patch("vllm_torchtpu.compilation.stage_fast_call:install", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_disable_sequence_parallel_moe", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),

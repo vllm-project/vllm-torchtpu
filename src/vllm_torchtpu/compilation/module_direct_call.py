@@ -38,6 +38,7 @@ from vllm.config import CompilationMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import stage_fast_call
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -350,6 +351,10 @@ def install(cls: type) -> None:
             "(patch_module_direct_call did not run)"
         )
 
+    # VLLM_TPU_STAGE_FAST_CALL: the direct forward also skips Dynamo's
+    # re-gathering of fixed graph inputs (compilation/stage_fast_call.py).
+    fast_call = envs.VLLM_TPU_STAGE_FAST_CALL
+
     def call(self, *args, **kwargs):
         code = self.__dict__.get("_compiled_bytecode")
         state = self.__dict__.get("_tpu_direct_forward")
@@ -363,6 +368,8 @@ def install(cls: type) -> None:
             or (is_forward_context_available() and get_forward_context().skip_compiled)
         ):
             return original(self, *args, **kwargs)
+        if fast_call:
+            return stage_fast_call.direct_call(self, code, fn, args, kwargs)
         return fn(self, *args, **kwargs)
 
     call._tpu_module_direct = True  # pyrefly: ignore[missing-attribute]
