@@ -1,7 +1,7 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / unpair / ds / pp<N>: the decode (token-major, transposed) block_scores tiles give
-the same bits as the default kernel on a folded 4-bit index cache (Pallas
-interpret mode)."""
+defer / lanes / unpair / ds / pp<N>: the decode (token-major, transposed)
+block_scores tiles give the same bits as the default kernel on a folded 4-bit
+index cache (Pallas interpret mode)."""
 
 import functools
 

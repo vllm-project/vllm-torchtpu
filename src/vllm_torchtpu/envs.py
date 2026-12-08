@@ -1551,7 +1551,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # N page groups in the DMA ring (default 3); "quad" = fp8 queries and four
     # pages per MXU row (contraction 4 x 128) instead of two. "issue" and
     # "slots" are bit-identical; "quad" rounds the queries to fp8 (scores keep
-    # their order up to that rounding). Empty = off.
+    # their order up to that rounding). The other items (noclamp, full,
+    # counts, tail<N>, defer, lanes, tm/tm8, unpair, ds, pp<N>) are the
+    # `msa_indexer.DecodeOpt` fields; all but tm/tm8 are bit-identical.
+    # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""
     ),

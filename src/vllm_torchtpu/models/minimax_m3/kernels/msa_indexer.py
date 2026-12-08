@@ -411,7 +411,7 @@ def decode_k21() -> frozenset:
 
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
-    time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
+    time): comma- or ``+``-separated items, one per `DecodeOpt` field."""
     global _DECODE_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -987,7 +987,9 @@ def _kernel_v3(
     per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
     if issue_per_pair:
         # At least enough per pair that every chunk's pairs issue the group.
-        per_pair = max(issue_per_pair, -(-pages_per_step // (num_chunks * (chunk // 2))))
+        per_pair = max(
+            issue_per_pair, -(-pages_per_step // (num_chunks * (chunk // 2)))
+        )
 
     def score_chunk(
         slot,
