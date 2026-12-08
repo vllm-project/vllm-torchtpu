@@ -567,6 +567,29 @@ class TPUMooncakeConnectorScheduler:
         self.is_producer = bool(self.kv_transfer_config.is_kv_producer)
         self.block_size = int(vllm_config.cache_config.block_size)
 
+        pc = vllm_config.parallel_config
+        self.dp_rank, self.dp_rank_local, self.dp_size = _resolve_dp_coords(vllm_config)
+        self.tp_size = int(pc.tensor_parallel_size) if pc is not None else 1
+        self.dcp_size = (
+            max(1, int(getattr(pc, "decode_context_parallel_size", 1) or 1))
+            if pc is not None
+            else 1
+        )
+        self.pcp_size = (
+            max(1, int(getattr(pc, "prefill_context_parallel_size", 1) or 1))
+            if pc is not None
+            else 1
+        )
+        self.cp_size = self.pcp_size * self.dcp_size
+        self.cp_interleave_size = (
+            max(1, int(getattr(pc, "cp_kv_cache_interleave_size", 1) or 1))
+            if pc is not None and self.cp_size > 1
+            else 1
+        )
+        # Under CP (DCP/PCP), each scheduler block spans `block_size * cp_size`
+        # global tokens while each worker holds `block_size` rank-local tokens.
+        self.logical_block_size = self.block_size * self.cp_size
+
         self._attention_groups: list[_AttentionGroup] = []
         self._mamba_groups: list[tuple[int, int]] = []
         groups = (
@@ -584,13 +607,14 @@ class TPUMooncakeConnectorScheduler:
                     self._attention_groups.append(
                         _AttentionGroup(
                             group_id=gid,
-                            block_size=_group_block_size(spec, self.block_size),
+                            block_size=_group_block_size(spec, self.block_size)
+                            * self.cp_size,
                             window_tokens=_group_window_tokens(spec),
                             prefix_cacheable=_group_prefix_cacheable(spec),
                         )
                     )
         if not self._attention_groups and not self._mamba_groups:
-            self._attention_groups.append(_AttentionGroup(0, self.block_size))
+            self._attention_groups.append(_AttentionGroup(0, self.logical_block_size))
 
         self._has_sliding_window = any(
             g.window_tokens is not None for g in self._attention_groups
@@ -604,10 +628,6 @@ class TPUMooncakeConnectorScheduler:
                 + [gid for gid, _ in self._mamba_groups]
             )
         )
-
-        pc = vllm_config.parallel_config
-        self.dp_rank, self.dp_rank_local, self.dp_size = _resolve_dp_coords(vllm_config)
-        self.tp_size = int(pc.tensor_parallel_size) if pc is not None else 1
 
         self.ctrl_endpoints: list[str] = []
         for r in range(self.tp_size):
@@ -685,6 +705,29 @@ class TPUMooncakeConnectorScheduler:
                 f"remote_ctrl_endpoints length ({len(endpoints)}) != "
                 f"local_tp_size ({self.tp_size})"
             )
+
+        raw_dcp = params.get("remote_dcp_size")
+        raw_pcp = params.get("remote_pcp_size")
+        remote_dcp = 1 if raw_dcp is None else _as_int(raw_dcp)
+        remote_pcp = 1 if raw_pcp is None else _as_int(raw_pcp)
+        if remote_dcp is None or remote_dcp <= 0:
+            return f"remote_dcp_size must be a positive int, got {raw_dcp!r}"
+        if remote_pcp is None or remote_pcp <= 0:
+            return f"remote_pcp_size must be a positive int, got {raw_pcp!r}"
+        if remote_dcp != self.dcp_size or remote_pcp != self.pcp_size:
+            return (
+                f"CP size mismatch: remote=(pcp={remote_pcp}, dcp={remote_dcp}), "
+                f"local=(pcp={self.pcp_size}, dcp={self.dcp_size})"
+            )
+        if self.cp_size > 1:
+            raw_il = params.get("remote_cp_interleave_size")
+            remote_il = _as_int(raw_il)
+            if remote_il != self.cp_interleave_size:
+                return (
+                    "CP interleave mismatch: "
+                    f"remote_cp_interleave_size={raw_il!r}, "
+                    f"local={self.cp_interleave_size}"
+                )
 
         raw_num_tokens = params.get("num_tokens")
         if raw_num_tokens is not None:
@@ -765,7 +808,7 @@ class TPUMooncakeConnectorScheduler:
         align_block_size = (
             min(g.block_size for g in self._attention_groups)
             if self._uses_grouped_transfer and self._attention_groups
-            else self.block_size
+            else self.logical_block_size
         )
         assert num_computed_tokens % align_block_size == 0
         assert request.prompt_token_ids is not None
@@ -788,8 +831,8 @@ class TPUMooncakeConnectorScheduler:
 
         remote_blocks = len(params["remote_block_ids"])
         rounded_prompt_tokens = min(
-            round_down(len(request.prompt_token_ids), self.block_size),
-            remote_blocks * self.block_size,
+            round_down(len(request.prompt_token_ids), self.logical_block_size),
+            remote_blocks * self.logical_block_size,
         )
         count = max(rounded_prompt_tokens - num_computed_tokens, 0)
         if count > 0:
@@ -813,10 +856,10 @@ class TPUMooncakeConnectorScheduler:
                     request, blocks, params, num_external_tokens, remote_endpoints
                 )
             else:
-                assert num_external_tokens % self.block_size == 0
+                assert num_external_tokens % self.logical_block_size == 0
                 local_all = list(blocks.get_block_ids()[0])
                 remote_all: list[int] = list(params["remote_block_ids"])
-                num_ext_blocks = num_external_tokens // self.block_size
+                num_ext_blocks = num_external_tokens // self.logical_block_size
                 # Skip any locally cached prefix blocks already resident on Decode.
                 prefix_total = min(len(local_all), len(remote_all))
                 start_block = max(0, prefix_total - num_ext_blocks)
@@ -976,7 +1019,7 @@ class TPUMooncakeConnectorScheduler:
             return False, None
 
         # check if the last block is only partially filled
-        all_full = request.num_computed_tokens % self.block_size == 0
+        all_full = request.num_computed_tokens % self.logical_block_size == 0
         computed_block_ids = list(block_ids) if all_full else list(block_ids[:-1])
         if not computed_block_ids:
             return False, {}
@@ -994,6 +1037,10 @@ class TPUMooncakeConnectorScheduler:
             "remote_ctrl_endpoints": list(self.ctrl_endpoints),
             "remote_tp_size": self.tp_size,
         }
+        if self.cp_size > 1:
+            kv_transfer_params["remote_dcp_size"] = self.dcp_size
+            kv_transfer_params["remote_pcp_size"] = self.pcp_size
+            kv_transfer_params["remote_cp_interleave_size"] = self.cp_interleave_size
         return True, kv_transfer_params
 
     def request_finished_all_groups(
@@ -1113,6 +1160,10 @@ class TPUMooncakeConnectorScheduler:
             "remote_ctrl_endpoints": list(self.ctrl_endpoints),
             "remote_tp_size": self.tp_size,
         }
+        if self.cp_size > 1:
+            kv_transfer_params["remote_dcp_size"] = self.dcp_size
+            kv_transfer_params["remote_pcp_size"] = self.pcp_size
+            kv_transfer_params["remote_cp_interleave_size"] = self.cp_interleave_size
         return True, kv_transfer_params
 
 

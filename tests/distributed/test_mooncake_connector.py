@@ -1625,3 +1625,104 @@ def test_dsv4_six_group_overlaid_p2p_window_trim_prefix_hit_and_recycled_guard(
     )
     assert delay_free_bad is False
     assert params_bad == {}
+
+
+def test_scheduler_dcp8_tp8_logical_block_sizing_and_mismatch_rejection():
+    """GLM-5.2 symmetric TP=8, DCP=8, DP=1: rank-local block_size=256 maps to
+    logical scheduler block_size=2048 (`256 * 8`) with interleave=4."""
+
+    def _dcp_vcfg(*, is_producer: bool, dcp_size: int = 8, interleave: int = 4):
+        return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(is_kv_producer=is_producer),
+            cache_config=SimpleNamespace(block_size=256),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=dcp_size,
+                cp_kv_cache_interleave_size=interleave,
+                data_parallel_size=1,
+                data_parallel_rank=0,
+                data_parallel_rank_local=0,
+            ),
+        )
+
+    p_vcfg = _dcp_vcfg(is_producer=True, dcp_size=8, interleave=4)
+    d_vcfg = _dcp_vcfg(is_producer=False, dcp_size=8, interleave=4)
+    p_cfg = parse_mooncake_p2p_config(
+        p_vcfg, {"local_hostname": "10.0.0.1", "ctrl_port": 27600}
+    )
+    d_cfg = parse_mooncake_p2p_config(
+        d_vcfg, {"local_hostname": "10.0.0.2", "ctrl_port": 27600}
+    )
+    p_sched = TPUMooncakeConnectorScheduler(p_vcfg, p_cfg)
+    d_sched = TPUMooncakeConnectorScheduler(d_vcfg, d_cfg)
+    assert p_sched.logical_block_size == 2048
+    assert d_sched.logical_block_size == 2048
+
+    # 4352 tokens = 2 full logical blocks (4096) + 1 partial tail (256 = 1 rank-local
+    # block, NOT a full logical block!). Must publish only the 2 full blocks.
+    req_p = SimpleNamespace(
+        request_id="req-glm-dcp-1",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        num_computed_tokens=4352,
+        prompt_token_ids=list(range(4352)),
+        kv_transfer_params=None,
+    )
+    delay_free, params = p_sched.request_finished(req_p, [10, 11, 12])
+    assert delay_free is True
+    assert params is not None
+    assert params["remote_block_ids"] == [10, 11]
+    assert params["remote_tp_size"] == 8
+    assert params["remote_dcp_size"] == 8
+    assert params["remote_pcp_size"] == 1
+    assert params["remote_cp_interleave_size"] == 4
+    assert len(params["remote_ctrl_endpoints"]) == 8
+
+    # Consumer with 0 local prefix hit matches all 4096 tokens (2 logical blocks).
+    req_d = SimpleNamespace(
+        request_id="req-glm-dcp-1",
+        prompt_token_ids=list(range(4352)),
+        kv_transfer_params=dict(params),
+    )
+    matched, is_async = d_sched.get_num_new_matched_tokens(req_d, 0)
+    assert (matched, is_async) == (4096, True)
+    d_sched.update_state_after_alloc(req_d, _fake_blocks([20, 21, 22]), 4096)
+    load_meta = d_sched.build_connector_meta().reqs_to_load["req-glm-dcp-1"]
+    assert load_meta.local_block_ids == [20, 21]
+    assert load_meta.remote_block_ids == [10, 11]
+
+    # Consumer with 1 logical block (2048 tokens) already in local HBM skips block 0
+    # and pulls only block 1 ([11] -> [31]).
+    req_d_hit = SimpleNamespace(
+        request_id="req-glm-dcp-hit",
+        prompt_token_ids=list(range(4352)),
+        kv_transfer_params=dict(params),
+    )
+    matched_hit, is_async_hit = d_sched.get_num_new_matched_tokens(req_d_hit, 2048)
+    assert (matched_hit, is_async_hit) == (2048, True)
+    d_sched.update_state_after_alloc(req_d_hit, _fake_blocks([30, 31, 32]), 2048)
+    hit_meta = d_sched.build_connector_meta().reqs_to_load["req-glm-dcp-hit"]
+    assert hit_meta.local_block_ids == [31]
+    assert hit_meta.remote_block_ids == [11]
+
+    # Mismatched interleave or DCP degree must fail closed (matched=0).
+    d_bad_il = TPUMooncakeConnectorScheduler(
+        _dcp_vcfg(is_producer=False, dcp_size=8, interleave=8), d_cfg
+    )
+    req_bad_il = SimpleNamespace(
+        request_id="req-bad-il",
+        prompt_token_ids=list(range(4352)),
+        kv_transfer_params=dict(params),
+    )
+    assert d_bad_il.get_num_new_matched_tokens(req_bad_il, 0) == (0, False)
+
+    d_bad_dcp = TPUMooncakeConnectorScheduler(
+        _dcp_vcfg(is_producer=False, dcp_size=1, interleave=1), d_cfg
+    )
+    req_bad_dcp = SimpleNamespace(
+        request_id="req-bad-dcp",
+        prompt_token_ids=list(range(4352)),
+        kv_transfer_params=dict(params),
+    )
+    assert d_bad_dcp.get_num_new_matched_tokens(req_bad_dcp, 0) == (0, False)

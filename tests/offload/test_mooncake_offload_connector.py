@@ -220,6 +220,34 @@ def test_parse_offload_config_and_key_prefix(monkeypatch):
     assert p1 != p2
     assert p1 == build_mooncake_key_prefix(vllm_cfg, namespace="a")
 
+    # DCP > 1 isolates key prefixes by cp_kv_cache_interleave_size without
+    # altering the dcp=1/pcp=1 fingerprint.
+    vllm_dcp_il4 = SimpleNamespace(
+        model_config=SimpleNamespace(model="nvidia/GLM-5.2-NVFP4", dtype="bfloat16"),
+        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=256),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=4,
+        ),
+    )
+    vllm_dcp_il8 = SimpleNamespace(
+        model_config=vllm_dcp_il4.model_config,
+        cache_config=vllm_dcp_il4.cache_config,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=8,
+            cp_kv_cache_interleave_size=8,
+        ),
+    )
+    assert build_mooncake_key_prefix(vllm_dcp_il4) != build_mooncake_key_prefix(
+        vllm_dcp_il8
+    )
+
 
 def test_manager_lookup_requires_all_ranks_and_dedups_stores():
     store = _FakeMooncakeStore()

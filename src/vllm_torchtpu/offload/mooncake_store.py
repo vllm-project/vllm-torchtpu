@@ -351,6 +351,9 @@ def build_mooncake_key_prefix(
         f"tp={tp}|pp={pp}|pcp={pcp}|dcp={dcp}|bm={block_major}|"
         f"layout={kv_layout}|mamba={mamba_mode}|ubp={ubp_tag}|ns={namespace}"
     )
+    if pcp > 1 or dcp > 1:
+        cp_interleave = int(getattr(pc, "cp_kv_cache_interleave_size", 1) or 1)
+        fingerprint_src = f"{fingerprint_src}|cpi={cp_interleave}"
     if blocks_per_chunk != 1:
         fingerprint_src = f"{fingerprint_src}|bpc={blocks_per_chunk}"
     digest = hashlib.blake2b(fingerprint_src.encode("utf-8"), digest_size=8).hexdigest()
