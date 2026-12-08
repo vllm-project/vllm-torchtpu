@@ -1772,7 +1772,7 @@ def qsa_cache_writes(
     compressed_dcp: tuple[jax.Array, int] | None = None,
     write_indexer: bool = True,
     ring_pool: jax.Array | None = None,
-) -> tuple[Any, ...]:
+) -> tuple[jax.Array, ...]:
     """One QSA layer's cache writes for a step's tokens: main K/V, the completed groups'
     compressed keys, ring rows and tags. Returns ``(pool, req, logical, valid)``.
 
